@@ -32,6 +32,9 @@ struct Viewed(HashMap<(String, String), HashSet<SharedString>>);
 
 impl Global for Viewed {}
 
+/// A file's path with its added and removed lines.
+type FileStat = (SharedString, usize, usize);
+
 /// A line comment being drafted.
 struct Draft {
     id: u64,
@@ -46,8 +49,9 @@ pub struct PrCode {
     pub(super) head_sha: String,
     url: String,
     diff: Entity<DiffState>,
-    /// The files, as parsed, in order: `None` while loading.
-    files: Option<Result<Vec<(SharedString, usize, usize)>, String>>,
+    /// The files with their added and removed lines, in order: `None`
+    /// while loading.
+    files: Option<Result<Vec<FileStat>, String>>,
     viewed: HashSet<SharedString>,
     drafts: Vec<Draft>,
     next_id: u64,

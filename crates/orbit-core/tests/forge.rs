@@ -460,7 +460,6 @@ fn a_watched_pull_request_wakes_the_agent_when_it_needs_it() {
     // A reviewer comments and the branch conflicts.
     let changed = PR_VIEW
         .replace(r#""mergeable":"MERGEABLE""#, r#""mergeable":"CONFLICTING""#)
-        .replace(r#""body":"Ship it","#, r#""body":"Ship it","#)
         .replace(
             r#"{"author":{"login":"carol"},"body":"Ship it","createdAt":"2026-11-21T09:30:00Z"}]"#,
             r#"{"author":{"login":"carol"},"body":"Ship it","createdAt":"2026-11-21T09:30:00Z"},{"author":{"login":"erin"},"body":"Please rename `search`.","createdAt":"2026-11-22T09:30:00Z"}]"#,

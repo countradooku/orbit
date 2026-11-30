@@ -71,7 +71,7 @@ impl GitActivity {
                 };
                 if first {
                     // The pill switches to the progress.
-                    let _ = cx.update(|cx| cx.refresh_windows());
+                    cx.update(|cx| cx.refresh_windows());
                 }
                 if finished || !shown {
                     break;
@@ -79,14 +79,14 @@ impl GitActivity {
                 cx.background_executor().timer(POLL).await;
             }
             // The branch, ahead/behind and pull request may have changed.
-            let _ = cx.update(|cx| app.update(cx, |_, cx| cx.emit(AppEvent::Workspace(thread))));
+            cx.update(|cx| app.update(cx, |_, cx| cx.emit(AppEvent::Workspace(thread))));
             let failed = this.read_with(cx, |this, _| this.progress.as_ref().is_some_and(|p| p.error.is_some())).unwrap_or(false);
             cx.background_executor().timer(if failed { SHOW_FAILED } else { SHOW_DONE }).await;
             let _ = this.update(cx, |this, cx| {
                 this.progress = None;
                 cx.notify();
             });
-            let _ = cx.update(|cx| cx.refresh_windows());
+            cx.update(|cx| cx.refresh_windows());
         }));
     }
 }
