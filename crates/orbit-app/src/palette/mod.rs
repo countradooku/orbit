@@ -524,13 +524,20 @@ fn activity_boost(ctx: &Ctx, thread: &Thread) -> i32 {
 /// commands and the searches.
 fn home_groups(ctx: &Ctx) -> Groups {
     let mut groups: Groups = Vec::new();
+    // The sidebar's Needs you: a question or approval, a failure or a usage
+    // limit; questions first.
     let mut needs: Vec<&Thread> = ctx
         .state
         .threads
         .values()
-        .filter(|t| !t.archived && t.snoozed_until.is_none() && Attention::of(t) == Attention::Waiting)
+        .filter(|t| {
+            !t.archived
+                && t.settled_ms.is_none()
+                && t.snoozed_until.is_none()
+                && matches!(Attention::of(t), Attention::Waiting | Attention::Failed | Attention::RateLimited)
+        })
         .collect();
-    needs.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
+    needs.sort_by_key(|t| (std::cmp::Reverse(attention_boost(t)), std::cmp::Reverse(t.updated_ms)));
     needs.truncate(5);
     groups.push(("Needs you".into(), needs.iter().map(|t| thread_row(ctx, t, None, None)).collect()));
     // Recency (opened here lately, changed lately) plus frequency (picked
