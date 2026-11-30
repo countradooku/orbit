@@ -1161,7 +1161,8 @@ impl Sidebar {
         let theme = cx.theme();
         let state = self.app.read(cx).state();
         let mut counts: Vec<(Glyph, usize)> = Vec::new();
-        for thread in state.threads.values().filter(|t| t.project == project && !t.archived && t.settled_ms.is_none()) {
+        // Side chats have no row of their own, so no count either.
+        for thread in state.threads.values().filter(|t| t.project == project && !t.archived && !t.side && t.settled_ms.is_none()) {
             let glyph = match Glyph::live(thread, state) {
                 Glyph::Approval => Glyph::Question,
                 Glyph::Idle | Glyph::Settled => continue,
