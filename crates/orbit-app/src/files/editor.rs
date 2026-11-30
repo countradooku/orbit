@@ -1,5 +1,5 @@
 //! Opening files and folders in the user's own tools: an editor at
-//! `file:line`, a terminal, or the file manager.
+//! `file:line:column`, a terminal, or the file manager.
 //!
 //! Installed editors are found once, off the UI thread, on PATH and in their
 //! usual install folders. The choice is this computer's (it is kept in the
@@ -24,7 +24,7 @@ enum Goto {
     Flag,
     /// `file:line:column` (Zed, Sublime Text).
     Suffix,
-    /// `--line line file` (JetBrains).
+    /// `--line line --column column file` (JetBrains).
     LineFlag,
 }
 
@@ -210,8 +210,15 @@ fn remote_host(cx: &App) -> Option<orbit_net::remote::HostEntry> {
     (!entry.is_local()).then(|| entry.clone())
 }
 
-/// Opens `path` (a file at `line`, or a folder) on another computer.
-fn open_remote(host: &orbit_net::remote::HostEntry, path: &Path, line: Option<u32>, cx: &App) -> Result<(), String> {
+/// Opens `path` (a file at `line` and `column`, or a folder) on another
+/// computer.
+fn open_remote(
+    host: &orbit_net::remote::HostEntry,
+    path: &Path,
+    line: Option<u32>,
+    column: Option<u32>,
+    cx: &App,
+) -> Result<(), String> {
     use orbit_net::remote::HostKind;
     let label = host.label();
     let unreachable = || format!("{} is on {label}. Open it there, or use VS Code with Remote - SSH or WSL.", path.display());
@@ -225,14 +232,14 @@ fn open_remote(host: &orbit_net::remote::HostEntry, path: &Path, line: Option<u3
         // VS Code, Cursor, Windsurf.
         Goto::Flag => {
             let mut args: Vec<std::ffi::OsString> = vec!["--remote".into(), remote.into()];
-            args.extend(goto_args(editor.goto, path, line));
+            args.extend(goto_args(editor.goto, path, line, column));
             spawn(&editor.path, &args, None)
         }
         Goto::Suffix if editor.id == "zed" => match &host.kind {
             HostKind::Ssh { target, port, .. } => {
                 let port = port.map(|p| format!(":{p}")).unwrap_or_default();
-                let line = line.filter(|l| *l > 0).map(|l| format!(":{l}")).unwrap_or_default();
-                let url = format!("ssh://{target}{port}/{}{line}", path.display().to_string().trim_start_matches('/'));
+                let at = position_suffix(line, column);
+                let url = format!("ssh://{target}{port}/{}{at}", path.display().to_string().trim_start_matches('/'));
                 spawn(&editor.path, &[url.into()], None)
             }
             _ => Err(unreachable()),
@@ -243,8 +250,14 @@ fn open_remote(host: &orbit_net::remote::HostEntry, path: &Path, line: Option<u3
 
 /// Opens `file` at `line` (1-based) in the preferred editor.
 pub fn open_file(file: &Path, line: Option<u32>, cx: &mut App) {
+    open_file_at(file, line, None, cx);
+}
+
+/// Opens `file` at `line` and `column` (both 1-based) in the preferred
+/// editor. The column is used only with a line.
+pub fn open_file_at(file: &Path, line: Option<u32>, column: Option<u32>, cx: &mut App) {
     if let Some(host) = remote_host(cx) {
-        let result = open_remote(&host, file, line, cx);
+        let result = open_remote(&host, file, line, column, cx);
         report(result, cx);
         return;
     }
@@ -252,9 +265,9 @@ pub fn open_file(file: &Path, line: Option<u32>, cx: &mut App) {
     let (choice, custom) = (prefs.editor.clone(), prefs.editor_command.clone());
     let result = if choice == CUSTOM && !custom.trim().is_empty() {
         let folder = file.parent().unwrap_or(file);
-        run_custom(&custom, Some(file), line, folder)
+        run_custom(&custom, Some(file), line, column, folder)
     } else if let Some(editor) = preferred(cx).filter(|_| choice != SYSTEM) {
-        let args = goto_args(editor.goto, file, line);
+        let args = goto_args(editor.goto, file, line, column);
         spawn(&editor.path, &args, None)
     } else {
         cx.open_with_system(file);
@@ -266,14 +279,14 @@ pub fn open_file(file: &Path, line: Option<u32>, cx: &mut App) {
 /// Opens a folder (a worktree, a project) in the preferred editor.
 pub fn open_folder(folder: &Path, cx: &mut App) {
     if let Some(host) = remote_host(cx) {
-        let result = open_remote(&host, folder, None, cx);
+        let result = open_remote(&host, folder, None, None, cx);
         report(result, cx);
         return;
     }
     let prefs = crate::prefs::get(cx);
     let (choice, custom) = (prefs.editor.clone(), prefs.editor_command.clone());
     let result = if choice == CUSTOM && !custom.trim().is_empty() {
-        run_custom(&custom, None, None, folder)
+        run_custom(&custom, None, None, None, folder)
     } else if let Some(editor) = preferred(cx).filter(|_| choice != SYSTEM) {
         spawn(&editor.path, &[folder.as_os_str().to_owned()], None)
     } else {
@@ -352,33 +365,70 @@ pub fn file_manager() -> &'static str {
     }
 }
 
-fn goto_args(goto: Goto, file: &Path, line: Option<u32>) -> Vec<std::ffi::OsString> {
+/// `:line` or `:line:column` (empty without a line; a column needs a line).
+fn position_suffix(line: Option<u32>, column: Option<u32>) -> String {
+    match (line.filter(|l| *l > 0), column.filter(|c| *c > 0)) {
+        (Some(line), Some(column)) => format!(":{line}:{column}"),
+        (Some(line), None) => format!(":{line}"),
+        (None, _) => String::new(),
+    }
+}
+
+fn goto_args(goto: Goto, file: &Path, line: Option<u32>, column: Option<u32>) -> Vec<std::ffi::OsString> {
     let file = file.as_os_str().to_owned();
     let Some(line) = line.filter(|l| *l > 0) else { return vec![file] };
+    let column = column.filter(|c| *c > 0);
     match goto {
         Goto::Flag => {
             let mut target = file;
-            target.push(format!(":{line}"));
+            target.push(position_suffix(Some(line), column));
             vec!["--goto".into(), target]
         }
         Goto::Suffix => {
             let mut target = file;
-            target.push(format!(":{line}"));
+            target.push(position_suffix(Some(line), column));
             vec![target]
         }
-        Goto::LineFlag => vec!["--line".into(), line.to_string().into(), file],
+        Goto::LineFlag => {
+            let mut args = vec!["--line".into(), line.to_string().into()];
+            if let Some(column) = column {
+                args.extend(["--column".into(), column.to_string().into()]);
+            }
+            args.push(file);
+            args
+        }
     }
 }
 
 /// Runs the user's command: `{file}`, `{line}`, `{column}` and `{folder}`
-/// are replaced, then it is split like a shell would (quotes respected).
-fn run_custom(template: &str, file: Option<&Path>, line: Option<u32>, folder: &Path) -> Result<(), String> {
+/// are replaced (`{line}` and `{column}` are 1 when unknown), then it is
+/// split like a shell would (quotes respected).
+fn run_custom(
+    template: &str,
+    file: Option<&Path>,
+    line: Option<u32>,
+    column: Option<u32>,
+    folder: &Path,
+) -> Result<(), String> {
+    let (program, args) = custom_command(template, file, line, column, folder)?;
+    let resolved = orbit_core::provider::process::resolve_binary(&program, None, &[]).unwrap_or_else(|| PathBuf::from(&program));
+    spawn(&resolved, &args, Some(folder))
+}
+
+/// The program and arguments of the user's command, placeholders filled.
+fn custom_command(
+    template: &str,
+    file: Option<&Path>,
+    line: Option<u32>,
+    column: Option<u32>,
+    folder: &Path,
+) -> Result<(String, Vec<std::ffi::OsString>), String> {
     let words = split_command(template);
     let Some((program, rest)) = words.split_first() else { return Err("The custom editor command is empty.".into()) };
     let fill = |word: &str| {
         word.replace("{file}", &file.map(|f| f.display().to_string()).unwrap_or_else(|| folder.display().to_string()))
-            .replace("{line}", &line.unwrap_or(1).to_string())
-            .replace("{column}", "1")
+            .replace("{line}", &line.filter(|l| *l > 0).unwrap_or(1).to_string())
+            .replace("{column}", &line.and(column).filter(|c| *c > 0).unwrap_or(1).to_string())
             .replace("{folder}", &folder.display().to_string())
     };
     let mut args: Vec<std::ffi::OsString> = rest.iter().map(|w| fill(w).into()).collect();
@@ -386,9 +436,7 @@ fn run_custom(template: &str, file: Option<&Path>, line: Option<u32>, folder: &P
     if !template.contains('{') {
         args.push(file.unwrap_or(folder).as_os_str().to_owned());
     }
-    let program = fill(program);
-    let resolved = orbit_core::provider::process::resolve_binary(&program, None, &[]).unwrap_or_else(|| PathBuf::from(&program));
-    spawn(&resolved, &args, Some(folder))
+    Ok((fill(program), args))
 }
 
 /// Splits a command line into words: spaces separate, quotes group.
@@ -519,19 +567,40 @@ pub fn settings_group() -> gpui_kit::component::setting::SettingGroup {
 
 #[cfg(test)]
 mod tests {
-    use super::{Goto, goto_args, split_command};
+    use super::{Goto, custom_command, goto_args, split_command};
     use std::path::Path;
 
     #[test]
     fn editors_are_told_where_to_go_their_own_way() {
         let file = Path::new("src/main.rs");
-        let args = |goto, line| -> Vec<String> {
-            goto_args(goto, file, line).into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        let args = |goto, line, column| -> Vec<String> {
+            goto_args(goto, file, line, column).into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
         };
-        assert_eq!(args(Goto::Flag, Some(12)), ["--goto", "src/main.rs:12"]);
-        assert_eq!(args(Goto::Suffix, Some(3)), ["src/main.rs:3"]);
-        assert_eq!(args(Goto::LineFlag, Some(7)), ["--line", "7", "src/main.rs"]);
-        assert_eq!(args(Goto::Flag, None), ["src/main.rs"]);
+        assert_eq!(args(Goto::Flag, Some(12), None), ["--goto", "src/main.rs:12"]);
+        assert_eq!(args(Goto::Suffix, Some(3), None), ["src/main.rs:3"]);
+        assert_eq!(args(Goto::LineFlag, Some(7), None), ["--line", "7", "src/main.rs"]);
+        assert_eq!(args(Goto::Flag, None, None), ["src/main.rs"]);
+        // The column goes along, each editor its own way.
+        assert_eq!(args(Goto::Flag, Some(12), Some(5)), ["--goto", "src/main.rs:12:5"]);
+        assert_eq!(args(Goto::Suffix, Some(3), Some(9)), ["src/main.rs:3:9"]);
+        assert_eq!(args(Goto::LineFlag, Some(7), Some(2)), ["--line", "7", "--column", "2", "src/main.rs"]);
+        // No column without a line; a zero column is none.
+        assert_eq!(args(Goto::Flag, None, Some(5)), ["src/main.rs"]);
+        assert_eq!(args(Goto::Suffix, Some(3), Some(0)), ["src/main.rs:3"]);
+    }
+
+    #[test]
+    fn custom_commands_fill_the_line_and_column() {
+        let folder = Path::new("/work");
+        let file = Path::new("/work/src/a.rs");
+        let words = |template, line, column| -> Vec<String> {
+            let (program, args) = custom_command(template, Some(file), line, column, folder).unwrap();
+            std::iter::once(program).chain(args.into_iter().map(|a| a.to_string_lossy().into_owned())).collect()
+        };
+        assert_eq!(words("ed +{line}:{column} {file}", Some(12), Some(5)), ["ed", "+12:5", "/work/src/a.rs"]);
+        assert_eq!(words("ed +{line}:{column} {file}", Some(12), None), ["ed", "+12:1", "/work/src/a.rs"]);
+        assert_eq!(words("ed +{line}:{column} {file}", None, Some(5)), ["ed", "+1:1", "/work/src/a.rs"]);
+        assert_eq!(words("ed", Some(3), Some(4)), ["ed", "/work/src/a.rs"]);
     }
 
     #[test]
