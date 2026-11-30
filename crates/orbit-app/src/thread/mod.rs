@@ -1588,6 +1588,7 @@ impl Render for ThreadView {
         let rows = self.rows.clone();
         let empty = self.loaded && rows.is_empty();
         let (probe, probe_rows) = tail::probe(self);
+        let view_id = cx.entity_id();
         let row_probe = probe.clone();
         let timeline = MessageScroller::new("timeline", self.scroller.clone(), move |ix, window, cx| {
             let Some(view) = view.upgrade() else { return div().into_any_element() };
@@ -1640,8 +1641,9 @@ impl Render for ThreadView {
                     if let Some(viewport) = bounds.get(timeline_ix)
                         && probe.settle(&probe_rows, *viewport)
                     {
-                        // Drawn now; the pill comes or goes with the next frame.
-                        window.request_animation_frame();
+                        // Drawn now; the pill comes or goes with the next
+                        // frame (one redraw, not a frame loop).
+                        window.on_next_frame(move |_, cx| cx.notify(view_id));
                     }
                 })
                 .children(find_bar)
