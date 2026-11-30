@@ -3,7 +3,8 @@
 //! **First run** ([`flow`]) is a full-window guide shown once, on a fresh
 //! data folder: welcome, the agents Orbit found (with exact install and
 //! sign-in steps for missing ones), appearance with a live preview, the
-//! first project (a folder or a clone), and an optional first task. It can
+//! first project (repositories Claude Code, Codex and Pi worked in, a
+//! folder, or a clone; see [`import`]), and an optional first task. It can
 //! be skipped at any step and run again from Settings › About.
 //!
 //! **The checklist** ([`checklist`]) sits on Home until every step is done
@@ -16,6 +17,7 @@
 
 pub mod checklist;
 mod flow;
+mod import;
 pub mod sample;
 pub mod teach;
 
