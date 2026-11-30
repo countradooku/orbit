@@ -37,7 +37,8 @@ pub(crate) struct WorktreesState {
     /// Threads whose worktree is being made by [`Orchestrator::spawn_worktree`]:
     /// setup runs in a terminal once it is ready.
     setup_pending: HashSet<ThreadId>,
-    /// Threads told to work in the checkout while their worktree was made.
+    /// Threads told to work in the checkout while their worktree was made
+    /// (by any path that ends in `Internal::WorktreeReady`).
     local: HashSet<ThreadId>,
     /// Folders being removed or made again, with the threads waiting on
     /// them to send their messages.
@@ -297,7 +298,10 @@ impl Orchestrator {
         if !making && !matches!(record.status, ThreadStatus::Failed { .. }) {
             return Err("This thread already works in the project folder.".into());
         }
-        if making && self.workspaces.worktrees.setup_pending.contains(&thread) {
+        // Every worktree being made reports back (here, from a pull
+        // request's checkout, a team's): that report must not move the
+        // thread back into it.
+        if making {
             self.workspaces.worktrees.local.insert(thread);
         }
         self.update_thread(thread, |t| {
