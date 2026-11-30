@@ -44,10 +44,9 @@ impl Panels {
             cx.subscribe_in(&self.dock, window, |this, _, event: &RunDockEvent, window, cx| match event {
                 RunDockEvent::Urls(urls) => this.offer_urls(urls.clone(), cx),
                 RunDockEvent::Preview(url) => this.open_preview(url.clone(), window, cx),
-                RunDockEvent::CloseShell => {
-                    if this.terminal.is_some() {
-                        this.toggle_terminal(window, cx);
-                    }
+                RunDockEvent::CloseShell => this.hide_terminal(window, cx),
+                RunDockEvent::OpenPath { path, line, column, cwd } => {
+                    this.open_printed_path(path, *line, *column, cwd, window, cx)
                 }
             }),
             cx.subscribe_in(&self.files, window, |this, _, event: &FilesEvent, window, cx| match event {
@@ -132,7 +131,7 @@ impl ThreadView {
 
     /// The terminal toggle: also brings back the targets' tabs.
     pub(super) fn sync_dock_shell(&mut self, cx: &mut Context<Self>) {
-        let shell = self.terminal.clone();
+        let shell = self.terminal.clone().filter(|t| t.read(cx).is_open());
         self.panels.dock.update(cx, |d, cx| d.set_shell(shell, cx));
     }
 }

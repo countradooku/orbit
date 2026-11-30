@@ -31,6 +31,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     Server, Laptop, Share2, KeyRound, RefreshCw, Unplug, FolderUp, House, Wifi,
     // Plugins: the page, the browser, logs, snippets.
     Puzzle, TextQuote, ScrollText, PackagePlus,
+    // Terminal: splits, the drawer, jump to latest.
+    SquareSplitHorizontal, SquareSplitVertical, PanelBottomClose, ArrowDownToLine,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

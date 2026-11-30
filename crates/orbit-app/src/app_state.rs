@@ -63,7 +63,7 @@ pub enum AppEvent {
     /// The connection came back after it was lost (the host may have
     /// restarted): screens attached to the host attach again.
     Reconnected,
-    /// The host's kept terminals were read ([`AppState::take_kept_terminal`]).
+    /// The host's kept terminals were read ([`AppState::take_kept_terminals`]).
     HostTerminals,
     /// Something to tell the user about the background host.
     Host(HostNotice),
@@ -124,7 +124,7 @@ struct Session {
     host: Option<LocalHost>,
     link: Option<Arc<RemoteLink>>,
     /// Terminals the host kept for threads, until a view shows them.
-    kept_terminals: HashMap<ThreadId, TermSession>,
+    kept_terminals: HashMap<ThreadId, Vec<TermSession>>,
     was_connected: bool,
     /// The last measured round trip (remote hosts).
     latency: Option<Duration>,
@@ -310,15 +310,17 @@ impl AppState {
     }
 
     /// Views are closing without closing what they show on the host: the
-    /// window closes, or it switches to another host.
+    /// window closes, or it switches to another host. (Terminal panels no
+    /// longer ask: they never close their terminals when they go.)
+    #[allow(dead_code)]
     pub fn detaching(&self) -> bool {
         self.detaching || self.switching
     }
 
-    /// The terminal the host kept for `thread`, once: the view that shows
-    /// it takes it.
-    pub fn take_kept_terminal(&mut self, thread: ThreadId) -> Option<TermSession> {
-        self.active.kept_terminals.remove(&thread)
+    /// The terminals the host kept for `thread`, once: the view that shows
+    /// them takes them.
+    pub fn take_kept_terminals(&mut self, thread: ThreadId) -> Vec<TermSession> {
+        self.active.kept_terminals.remove(&thread).unwrap_or_default()
     }
 
     pub fn state(&self) -> &ClientState {
@@ -668,7 +670,13 @@ impl AppState {
                     if this.active.serial != serial {
                         return;
                     }
-                    this.active.kept_terminals = sessions.into_iter().filter_map(|s| Some((s.thread?, s))).collect();
+                    let mut kept: HashMap<ThreadId, Vec<TermSession>> = HashMap::new();
+                    for session in sessions {
+                        if let Some(thread) = session.thread {
+                            kept.entry(thread).or_default().push(session);
+                        }
+                    }
+                    this.active.kept_terminals = kept;
                     cx.emit(AppEvent::HostTerminals);
                 });
             }

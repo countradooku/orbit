@@ -53,7 +53,7 @@ use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_pane
 use orbit_browser::{BrowserEvent, BrowserView, Url};
 use minimap::{Mark, Minimap};
 use questions::Questions;
-use terminal::{TerminalPanel, TerminalPanelEvent};
+use terminal::TerminalPanel;
 use crate::actions::ToggleBrowser;
 use crate::forge::{ShipAction, ShipPill};
 use crate::{format, ui};
@@ -279,14 +279,16 @@ impl ThreadView {
             }
         }));
         view.refresh_ship(false, Duration::ZERO, cx);
-        // A terminal the background host kept while Orbit was closed.
+        // The thread's terminals: the ones shown before this view was
+        // dropped, and the ones the background host kept while Orbit was
+        // closed.
         let app = view.app.clone();
         view._subscriptions.push(cx.subscribe_in(&app, window, |this, _, event: &AppEvent, window, cx| {
             if matches!(event, AppEvent::HostTerminals) {
-                this.restore_terminal(window, cx);
+                this.restore_terminals(window, cx);
             }
         }));
-        view.restore_terminal(window, cx);
+        view.restore_terminals(window, cx);
         view
     }
 
@@ -307,73 +309,9 @@ impl ThreadView {
         &self.composer
     }
 
-    /// Types `text` into the thread's terminal, opening it first.
-    pub fn run_in_terminal(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal.is_none() {
-            self.show_terminal(false, window, cx);
-        }
-        if let Some(terminal) = &self.terminal {
-            terminal.update(cx, |t, cx| t.type_text(text, cx));
-        }
-    }
-
     pub fn focus_composer(view: &Entity<Self>, window: &mut Window, cx: &mut App) {
         let composer = view.read(cx).composer.clone();
         Composer::focus(&composer, window, cx);
-    }
-
-    /// Opens the thread's terminal in its folder, or closes it.
-    pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal.take().is_some() {
-            self.sync_dock_shell(cx);
-            Composer::focus(&self.composer.clone(), window, cx);
-            cx.notify();
-            return;
-        }
-        self.show_terminal(false, window, cx);
-    }
-
-    /// Shows the terminal the background host kept for this thread, if it
-    /// kept one (Orbit was closed with it open). It is not focused, and a
-    /// sleeping one stays asleep until it is.
-    fn restore_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.id;
-        if self.terminal.is_none() && self.app.update(cx, |app, _| app.take_kept_terminal(id)).is_some() {
-            self.show_terminal(true, window, cx);
-        }
-    }
-
-    fn show_terminal(&mut self, restored: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread) = self.thread(cx).cloned() else { return };
-        // Shown now: not to be restored again later.
-        let id = self.id;
-        self.app.update(cx, |app, _| app.take_kept_terminal(id));
-        let state = self.app.read(cx).state();
-        let cwd = thread
-            .workspace
-            .worktree
-            .clone()
-            .or_else(|| thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p)).map(|p| p.path.clone()))
-            .unwrap_or_else(|| orbit_core::EngineOptions::default_data_dir().display().to_string());
-        let panel = cx.new(|cx| TerminalPanel::new(self.app.clone(), self.id, cwd, !restored, window, cx));
-        let sub = cx.subscribe_in(&panel, window, |this, _, event: &TerminalPanelEvent, window, cx| match event {
-            TerminalPanelEvent::Close => this.toggle_terminal(window, cx),
-            TerminalPanelEvent::Urls(urls) => this.offer_urls(urls.clone(), cx),
-            TerminalPanelEvent::AddToComposer { text, cwd } => {
-                let chip = crate::composer::ContextChip::TerminalSelection { text: text.clone(), cwd: Some(cwd.clone()) };
-                let composer = this.composer.clone();
-                composer.update(cx, |composer, cx| composer.add_context(chip, window, cx));
-                Composer::focus(&composer, window, cx);
-            }
-        });
-        self._subscriptions.push(sub);
-        if !restored {
-            let focus = panel.clone();
-            window.defer(cx, move |window, cx| TerminalPanel::focus(&focus, window, cx));
-        }
-        self.terminal = Some(panel);
-        self.sync_dock_shell(cx);
-        cx.notify();
     }
 
     // ── Ship pill ────────────────────────────────────────────────────────
@@ -931,8 +869,8 @@ impl ThreadView {
     /// Runs `ORBIT_DEBUG_THREAD` steps: `find:<query>`, `next`, `open-folds`,
     /// `inspect` (the first step with output), `quote` (the last reply),
     /// `top` (scroll to the top), `questions` (the question panel),
-    /// `browser` or `browser:<address>`, `review`, `terminal`, `edit`,
-    /// `settings`.
+    /// `browser` or `browser:<address>`, `review`, `terminal` (and
+    /// `terminal:<step>`, see `terminal_debug_step`), `edit`, `settings`.
     fn run_debug_steps(&mut self, steps: &str, window: &mut Window, cx: &mut Context<Self>) {
         for step in steps.split(';') {
             let items: Vec<Item> = self.app.read(cx).state().timeline(self.id).map(|t| t.items().to_vec()).unwrap_or_default();
@@ -996,6 +934,7 @@ impl ThreadView {
                 }
                 _ if step == "review" => crate::review::open(self.app.clone(), self.id, window, cx),
                 _ if step == "terminal" => self.toggle_terminal(window, cx),
+                Some(("terminal", rest)) => self.terminal_debug_step(rest, window, cx),
                 _ if step == "settings" => window.dispatch_action(Box::new(crate::actions::OpenSettings), cx),
                 // Edit and resend the first message (the dialog only).
                 _ if step == "edit" => {

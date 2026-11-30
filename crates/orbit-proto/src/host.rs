@@ -57,6 +57,16 @@ pub enum HostCommand {
     /// Sharing this computer with other devices over the network; handled
     /// by the background host. Replies [`HostReply::Share`].
     Share(ShareCommand),
+    /// Opens another terminal for the thread in `cwd`, beside the ones it
+    /// has (a split or a new tab). Replies [`HostReply::Terminal`] with
+    /// an empty scrollback; send `TerminalReady` once it is drawn.
+    NewTerminal { thread: ThreadId, cwd: String, cols: u16, rows: u16 },
+    /// Re-attaches one terminal by id, with its scrollback: a screen that
+    /// went away (its thread view was dropped, or the connection came
+    /// back) and shows that terminal again. `wake` as for
+    /// `AttachTerminal`. Fails when the terminal is closed. Replies
+    /// [`HostReply::Terminal`].
+    ReattachTerminal { term: TermId, cols: u16, rows: u16, wake: bool },
 }
 
 /// What [`HostCommand::Share`] asks (see `docs/REMOTE.md`, "Share this
@@ -300,6 +310,13 @@ mod tests {
     fn host_messages_round_trip() {
         let cmd = Command::Host(HostCommand::AttachTerminal { thread: ThreadId(3), cwd: "/r".into(), cols: 80, rows: 24, wake: true });
         assert_eq!(decode::<Command>(&encode(&cmd)).unwrap(), cmd);
+        for cmd in [
+            HostCommand::NewTerminal { thread: ThreadId(3), cwd: "/r".into(), cols: 80, rows: 24 },
+            HostCommand::ReattachTerminal { term: TermId(4), cols: 80, rows: 24, wake: false },
+        ] {
+            let cmd = Command::Host(cmd);
+            assert_eq!(decode::<Command>(&encode(&cmd)).unwrap(), cmd);
+        }
         let reply = Reply::Host(HostReply::Terminal {
             session: TermSession { term: TermId(4), thread: Some(ThreadId(3)), cwd: "/r".into(), cols: 80, rows: 24, sleeping: false, busy: true },
             scrollback: b"hello\r\n".to_vec(),

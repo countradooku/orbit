@@ -552,15 +552,15 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | PTY on the host with default shell resolution (pwsh, powershell, cmd; `$SHELL`) | srv/terminal/Manager.ts:100-140 | Done | core/terminal.rs:126, :176 | ConPTY with a Job Object; the whole tree dies on close. | P1 |
 | Shell override | `T3CODE_TERMINAL_SHELL` | Partial | core/terminal.rs:92 | `Shell` parameter exists; always `None` from the engine. | P2 |
 | Terminal renderer | web/terminal/ghostty/* (libghostty-vt WASM on Canvas 2D) | Done | term/view.rs, app/thread/terminal.rs:23, app/project/runs.rs:24 | TerminalView is mounted by the thread's terminal panel (mod+j) and by the run dock. | P1 |
-| Per-thread terminal drawer with groups and splits | web/components/ThreadTerminalDrawer.tsx | Missing | | No hard limit of 4 per group (§1 C bugs). | P1 |
-| Terminal keys (toggle, split, split vertical, new, close) | sh/keybindings.ts:67-75 | Missing | | | P1 |
-| Focused terminal keeps Ctrl chords, Escape and Ctrl+W | sh/keybindings.ts:410 | Partial | term/keys.rs:1 | Encoder is complete; app key contexts not wired. T3 #6362 (Escape never reached nvim), #731 (Ctrl+W on Windows). | P1 |
+| Per-thread terminal drawer with groups and splits | web/components/ThreadTerminalDrawer.tsx | Done | app/thread/terminal.rs:582, :788, :1118 | Tabs of terminals split side by side or stacked (a split the other way re-arranges the tab), with a list naming them once there are two; panes are resizable. No hard limit of 4: a pane splits while it stays at least 40 columns wide or 10 rows high (§1 C bugs). Also in the run dock's Terminal tab. | P1 |
+| Terminal keys (toggle, split, split vertical, new, close) | sh/keybindings.ts:67-75 | Done | app/thread/terminal.rs:80 | Toggle Ctrl+` (keeps the terminals running), split right Cmd+D / Ctrl+Alt+R, split down Cmd+Shift+D / Ctrl+Alt+D, new Cmd+T / Ctrl+Shift+T, close Cmd+W / Ctrl+Shift+W, next and previous Cmd+Alt+] / [ (Ctrl+Alt+] / [), find Cmd+F / Ctrl+Shift+F; all rebindable in keybindings.json and shown on the toolbar's tooltips. | P1 |
+| Focused terminal keeps Ctrl chords, Escape and Ctrl+W | sh/keybindings.ts:410 | Done | term/lib.rs:116, :128, app/thread/terminal.rs:80, :1515 | Every Ctrl, Alt and Ctrl+Alt chord, Escape, the function, editing and arrow keys reach the shell, also when the app binds them without a context; a test resolves every one of them through the whole keymap. The app keeps Cmd chords (macOS), Ctrl+Shift chords, Ctrl+Tab, Ctrl+` and Ctrl with digits, = and -. T3 #6362, #731 avoided. | P1 |
 | Tab label from the foreground process | srv/terminal/Manager.ts:395-410 | Partial | term/view.rs:198 | OSC title available; no process lookup (T3 polls the process table every second). | P2 |
-| Terminals keep running across thread switches | web/components/PersistentThreadTerminals.tsx | Partial | core/terminal.rs, app/thread/terminal.rs:115, app/shell.rs:624 | PTYs live in the engine and survive switching, but only 6 thread views stay live (LIVE_VIEWS); an evicted view's panel sends CloseTerminal, killing that thread's terminals. | P1 |
+| Terminals keep running across thread switches | web/components/PersistentThreadTerminals.tsx | Done | core/engine/host.rs:155, app/thread/terminal.rs:633, :1387, app/shell.rs:670 | PTYs live in the engine. A view dropped past LIVE_VIEWS detaches: its tabs and splits are remembered, and the next view re-attaches every terminal by id with its scrollback (HostCommand::ReattachTerminal). Terminals close only when the user closes them or the thread is deleted. | P1 |
 | Scrollback saved to disk and replayed after restart (5,000 lines / 8 MiB) | srv/terminal/Manager.ts:1208-1240 | Missing | | | P2 |
-| Context menu: Add to chat, Copy, Paste, Select all, Jump to latest | web/components/ThreadTerminalDrawer.tsx:414-441 | Partial | term/view.rs:447-485 | Copy, paste, clear, select all; no "Add to chat". | P1 |
+| Context menu: Add to chat, Copy, Paste, Select all, Jump to latest | web/components/ThreadTerminalDrawer.tsx:414-441 | Done | app/thread/terminal.rs:476 | Copy, Paste, Add selection to composer, Select all, Find, Jump to latest, Clear, Split right / down, Close. Scrolled back, a "Jump to latest" button floats over the output. | P1 |
 | Scroll keys (Shift+PgUp / PgDn, jump to start / end) | web/components/ThreadTerminalDrawer.tsx | Done | term/lib.rs:80-85 | | P2 |
-| Link detection (URLs, `file:line:col`, TypeScript errors, wrapped paths) | web/terminal-links.ts | Partial | term/links.rs:1, term/view.rs:623 | URLs only. | P1 |
+| Link detection (URLs, `file:line:col`, TypeScript errors, wrapped paths) | web/terminal-links.ts | Done | term/links.rs:39, :83, app/thread/terminal.rs:1412 | URLs and file paths with a position (`a.rs:12:5`, TypeScript `a.ts(12,5)`, Maven `Foo.java:[3,1]`, Python `"file", line N`), also across wrapped rows. Ctrl+click (Cmd+click) opens a path in the thread's folder in the file viewer at its line, and one outside it in the editor at line and column. Prose, host:port and Git remotes stay text. | P1 |
 | Read-only observers with paste disabled | srv/terminal/OutputProtocol.ts | Missing | | | P2 |
 | Answers device-attribute and cursor queries | (T3 #6058: fish stalled 10 s) | Done | term/lib.rs:17-20, core/terminal.rs:19-22 | | P1 |
 | Layout-aware input (AltGr, dead keys, IME) | (T3 #13046: `@` on German layout) | Done | term/keys.rs:1-6 | | P1 |
@@ -694,7 +694,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
 | Open in editor or file manager (Cursor, VS Code, Zed, JetBrains IDEs, …) | ct/editor.ts | Done | app/files/editor.rs:43, app/files/mod.rs:654, app/project/mod.rs:182 | Detects VS Code, Cursor, Windsurf, Zed, Sublime, JetBrains, system default and a custom command; Settings "Open files in". | P1 |
-| Open at `file:line:col` (goto, line-column, direct-path styles) | ct/editor.ts | Partial | app/files/editor.rs:20, app/files/editor.rs:355 | goto, file:line and --line styles work for a line, but the column is never passed ({column} is always 1). | P1 |
+| Open at `file:line:col` (goto, line-column, direct-path styles) | ct/editor.ts | Done | app/files/editor.rs:377 | `--goto file:line:column` (VS Code and forks), `file:line:column` (Zed, Sublime), `--line --column` (JetBrains), an ssh:// address for Zed over SSH; a custom command's `{column}` is filled in. The file viewer and terminal links send the column. | P1 |
 | Remote editors through URL schemes (`vscode://`, `cursor://`, `jetbrains://`) | ct/editor.ts | Missing | | | P2 |
 | Preferred editor remembered; "Open with ▸" installed editors; `mod+o` opens the favourite | web/editorPreferences.ts | Missing | | | P1 |
 
@@ -905,8 +905,8 @@ Not T3 features, so they are not in the counts above, but the design commits to 
 | Large diffs cut at 10 MB with only a `[truncated]` marker | Partly | No truncation; also no cap, so a huge diff is held in memory. |
 | Diff-panel state leaks for archived threads | Yes | Review state is not persisted per thread. |
 | Turn fallback depends on list order | Yes | Review asks for the turn by number (app/review.rs:40-47). |
-| Hard limit of 4 terminals per split group | Not yet | No terminal UI. |
-| Terminal paste before ready drops the text | Partly | Engine input goes through a writer thread per terminal (core/terminal.rs:7-10); not mounted in the UI. |
+| Hard limit of 4 terminals per split group | Yes | No count limit: a pane splits while it stays at least 40 columns wide or 10 rows high (app/thread/terminal.rs:73). |
+| Terminal paste before ready drops the text | Yes | A pane keeps what is typed or pasted before its shell exists and sends it once attached (app/thread/terminal.rs, `pending`). |
 | PR and issue saved views do not sync | Not yet | Store them on the host. |
 | Host gaps (GitCafe line comments, Bitbucket reopen, Azure comment edit) | Not yet | |
 | A `when` typo silently makes a rule fire everywhere | Partly | GPUI key contexts are fixed in code; no user file to mistype yet. |
@@ -1027,7 +1027,7 @@ Not T3 features, so they are not in the counts above, but the design commits to 
 | #25450 update fails while the old process lives on | Yes | The update helper waits for the data folder's instance lock before swapping files (app/update/install.rs). |
 | #192, #14393, #13738, #19735, #17090 WSL support and connection | Partly | orbitd can run in WSL by hand. |
 | #40498 duplicate `git log` per turn diff | Yes | One diff per tree pair, cached and shared (core/git/mod.rs:14-16). |
-| #731 Ctrl+W does not close the terminal | Not yet | |
+| #731 Ctrl+W does not close the terminal | Yes | Ctrl+W reaches the shell (it deletes a word); closing is Ctrl+Shift+W (Cmd+W on macOS) (app/thread/terminal.rs:80). |
 | #2115 approval stuck "Pending" | Partly | Request cards settle on answer, withdrawal and turn end (core/engine/orchestrator.rs:1067-1087, :1180). |
 | Claude adapter drops stderr on win32 and has no tree kill | Yes | stderr drained; Job Object with kill-on-close (core/provider/process.rs:4-10). |
 | Codex `.cmd` shim run through a shell; killing the wrapper orphans `codex.exe` | Yes | Shims resolved through PATHEXT; the tree is in a Job Object. |
@@ -1038,10 +1038,10 @@ Not T3 features, so they are not in the counts above, but the design commits to 
 | T3 bug | Avoided? | Why |
 |---|---|---|
 | #13046 `@` cannot be typed on a German layout | Yes | Text comes through platform input (term/keys.rs:1-6). |
-| #6362 Escape does not reach nvim; #731 Ctrl+W | Partly | Encoder sends them; app key contexts not wired yet. |
+| #6362 Escape does not reach nvim; #731 Ctrl+W | Yes | A focused terminal takes every shell key back from the app's bindings, tested through the whole keymap (term/lib.rs:116, app/thread/terminal.rs). |
 | #6058 no reply to device-attribute queries (fish stalls 10 s) | Yes | The view answers DA, DSR and colour queries (term/lib.rs:17-20). |
 | #8574 raw mouse sequences shown | Yes | Mouse reported only in modes the program requested. |
-| #19536, #16114 toolbar covers line one; selection spawns menus | Not yet | |
+| #19536, #16114 toolbar covers line one; selection spawns menus | Yes | The toolbar sits in a header above the screen; menus open only on right-click. |
 | #24154 "cwd does not exist" after cleanup removed a worktree | Not yet | Recreate the worktree before opening (WP2). |
 
 ### F.9 Git, worktrees, checkpoints (§5.7)

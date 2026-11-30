@@ -247,6 +247,10 @@ fn main() {
         forge::init(app.clone(), cx);
         bots::init(app.clone(), cx);
         usage::init(app.clone(), cx);
+        // Last of the defaults: a focused terminal gets its keys back from
+        // every context-free binding above; the user's file still wins.
+        thread::terminal::bind_keys(cx);
+        keymap::reload(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(820.)), cx))),
             window_min_size: Some(size(px(720.), px(480.))),

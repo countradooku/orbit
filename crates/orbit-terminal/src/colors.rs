@@ -27,6 +27,9 @@ pub struct Palette {
     pub cursor: Hsla,
     pub selection: Hsla,
     pub link: Hsla,
+    /// Find matches, and the current one (blended over the cell).
+    pub search: Hsla,
+    pub search_current: Hsla,
 }
 
 impl Palette {
@@ -54,7 +57,16 @@ impl Palette {
             theme.cyan_light,
             bright_white,
         ];
-        Self { ansi, foreground: fg, background: bg, cursor: theme.caret, selection: theme.selection, link: theme.link }
+        Self {
+            ansi,
+            foreground: fg,
+            background: bg,
+            cursor: theme.caret,
+            selection: theme.selection,
+            link: theme.link,
+            search: theme.warning.opacity(0.3),
+            search_current: theme.warning.opacity(0.7),
+        }
     }
 
     /// Resolves a cell color. `overrides` are the program's OSC palette
