@@ -240,21 +240,23 @@ pub fn preview_item(app: Entity<AppState>) -> SettingItem {
             .child(
                 h_flex()
                     .w_full()
+                    .justify_between()
                     .gap_3()
+                    // Laid out like the setting items above it: the same
+                    // title and description sizes, and width.
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_0p5()
+                            .max_w_3_5()
                             .child(
                                 h_flex()
                                     .gap_2()
                                     .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
                                     .when(loading, |el| el.child(Spinner::new().xsmall()))
                                     .child(headline),
                             )
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                            .child(div().text_sm().text_color(theme.muted_foreground).child(
                                 "Never a worktree with uncommitted changes, one a running thread works in, or one shared with a thread the policies keep. Orbit also checks every six hours.",
                             )),
                     )
