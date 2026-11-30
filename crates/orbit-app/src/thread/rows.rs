@@ -40,9 +40,12 @@ use super::find::Part;
 use crate::assets::Lucide;
 use crate::format;
 
-/// A message longer than this collapses until opened.
-const LONG_MESSAGE_LINES: usize = 18;
-const LONG_MESSAGE_CHARS: usize = 1_600;
+/// A message longer than this many lines (as wrapped in the bubble, about
+/// `WRAP_CHARS` to a line) is clipped to `CLIPPED_HEIGHT`, about 176px,
+/// until opened.
+const CLIPPED_LINES: usize = 8;
+const WRAP_CHARS: usize = 90;
+const CLIPPED_HEIGHT: Rems = Rems(11.);
 
 /// Tool output shown inline: the end of it. The inspector has all of it.
 const INLINE_LINES: usize = 60;
@@ -305,7 +308,7 @@ fn column(content: impl IntoElement, width: Length) -> Div {
 }
 
 /// `text` with find matches painted behind it; the current one stronger.
-fn marked(text: SharedString, hits: &[(Range<usize>, bool)], theme: &gpui_kit::component::Theme) -> StyledText {
+pub(crate) fn marked(text: SharedString, hits: &[(Range<usize>, bool)], theme: &gpui_kit::component::Theme) -> StyledText {
     let runs: Vec<(Range<usize>, HighlightStyle)> = hits
         .iter()
         .filter(|(r, _)| r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
@@ -372,7 +375,13 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
             // not the envelope the agent reads.
             match team_mail(&message.text) {
                 Some(mail) => render_team_mail(item.id, &mail, &theme),
-                None => render_user(this, &weak, item, message, busy, now, &theme).into_any_element(),
+                None => match this.editing.as_ref().filter(|e| e.item == item.id) {
+                    Some(edit) => v_flex().pt_5().child(super::message_edit::render(edit, &weak, busy, cx)).into_any_element(),
+                    None => {
+                        let archived = thread.is_some_and(|t| t.archived);
+                        render_user(this, &weak, item, message, busy, archived, now, &theme).into_any_element()
+                    }
+                },
             }
         }
         Row::Assistant(id) => {
@@ -527,7 +536,7 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
             let hits = this.hits(item.id, Part::Body);
             // A change waiting for approval shows its diff, not patch text.
             let diff = match &request.kind {
-                RequestKind::FileChange { path, diff } if request.resolution.is_none() => {
+                RequestKind::FileChange { path, diff } if request.resolution.is_none() || this.debug_pending => {
                     super::edits::from_patch(path, diff, this.root.as_deref()).map(|d| {
                         let (key, toggle) = (item.id, weak.clone());
                         super::edits::render(
@@ -543,7 +552,7 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
                 }
                 _ => None,
             };
-            render_request(&this.app, this.id, request, diff, &hits, &theme)
+            super::approvals::render(this, &weak, item.id, request, diff, &hits, &theme)
         }
         Row::Notice(id) => {
             let Some(item) = item(*id) else { return empty() };
@@ -714,64 +723,67 @@ fn render_user(
     item: &Item,
     message: &UserMessage,
     busy: bool,
+    archived: bool,
     now: u64,
     theme: &gpui_kit::component::Theme,
 ) -> impl IntoElement {
-    let (id, turn) = (item.id, item.turn);
+    let id = item.id;
     let text = message.text.clone();
-    let long = text.len() > LONG_MESSAGE_CHARS || text.lines().count() > LONG_MESSAGE_LINES;
+    let long = clipped(&text);
     let expanded = this.expanded.contains(&id);
-    let shown: SharedString = if long && !expanded { collapsed(&text).into() } else { text.clone().into() };
     let hits = this.hits(id, Part::Body);
-    let app = this.app.clone();
-    let thread_id = this.id;
+    let body = div().child(marked(text.clone().into(), &hits, theme));
     v_flex()
         .items_end()
         .gap_1()
         .pt_5()
         .group("user-msg")
-        .child(
-            v_flex()
-                .max_w(relative(0.85))
-                .px_4()
-                .py_2p5()
-                .rounded(theme.radius_lg)
-                .bg(theme.secondary)
-                .text_color(theme.secondary_foreground)
-                .text_sm()
-                .when(message.steer, |el| el.border_1().border_color(theme.ring))
-                .child(marked(shown, &hits, theme))
-                .when(long, |el| {
-                    let weak = weak.clone();
-                    el.child(
-                        div().pt_1().child(
-                            Button::new(("long-msg", id.0))
-                                .ghost()
-                                .xsmall()
-                                .label(if expanded { "Show less" } else { "Show full message" })
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak.update(cx, |this, cx| this.toggle_expanded(id, cx));
-                                }),
-                        ),
-                    )
-                }),
-        )
-        .when(!message.attachments.is_empty(), |el| {
-            el.child(h_flex().gap_1().flex_wrap().justify_end().children(message.attachments.iter().map(|a| {
-                h_flex()
-                    .gap_1()
-                    .px_2()
-                    .py_0p5()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(Icon::new(Lucide::Paperclip).xsmall())
-                    .child(a.name.clone())
-                    .child(div().child(format::bytes(a.size)))
-            })))
+        .when(!text.is_empty(), |el| {
+            el.child(
+                v_flex()
+                    .max_w(relative(0.85))
+                    .px_4()
+                    .py_2p5()
+                    .rounded(theme.radius_lg)
+                    .bg(theme.secondary)
+                    .text_color(theme.secondary_foreground)
+                    .text_sm()
+                    .when(message.steer, |el| el.border_1().border_color(theme.ring))
+                    .child(if long && !expanded {
+                        // About 176px of the message, fading out above
+                        // "Show full message".
+                        div()
+                            .relative()
+                            .max_h(CLIPPED_HEIGHT)
+                            .overflow_hidden()
+                            .child(body)
+                            .child(
+                                div().absolute().left_0().right_0().bottom_0().h_10().bg(linear_gradient(
+                                    180.,
+                                    linear_color_stop(theme.secondary.opacity(0.), 0.),
+                                    linear_color_stop(theme.secondary, 1.),
+                                )),
+                            )
+                    } else {
+                        body
+                    })
+                    .when(long, |el| {
+                        let weak = weak.clone();
+                        el.child(
+                            div().pt_1().child(
+                                Button::new(("long-msg", id.0))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(if expanded { "Show less" } else { "Show full message" })
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak.update(cx, |this, cx| this.toggle_expanded(id, cx));
+                                    }),
+                            ),
+                        )
+                    }),
+            )
         })
+        .children(super::attachments::render(this, weak, id, &message.attachments, theme))
         .child(
             h_flex()
                 .gap_0p5()
@@ -782,7 +794,8 @@ fn render_user(
                 })
                 .child(time_label(("user-time", id.0), id.created_ms(), now, theme))
                 .child(Clipboard::new(("copy-user", id.0)).value(text.clone()))
-                .when(!busy, |el| {
+                .when(!busy && !archived, |el| {
+                    let weak = weak.clone();
                     el.child(
                         Button::new(("edit-user", id.0))
                             .ghost()
@@ -790,25 +803,18 @@ fn render_user(
                             .icon(Lucide::Pencil)
                             .tooltip("Edit and resend from here")
                             .on_click(move |_, window, cx| {
-                                crate::review::edit_message(app.clone(), thread_id, id, turn, text.clone(), window, cx)
+                                let _ = weak.update(cx, |this, cx| this.start_edit(id, window, cx));
                             }),
                     )
                 }),
         )
 }
 
-/// The first lines of a long message.
-fn collapsed(text: &str) -> String {
-    let mut out: String = text.lines().take(LONG_MESSAGE_LINES - 6).collect::<Vec<_>>().join("\n");
-    if out.len() > LONG_MESSAGE_CHARS * 2 / 3 {
-        let mut cut = LONG_MESSAGE_CHARS * 2 / 3;
-        while !out.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out.truncate(cut);
-    }
-    out.push('…');
-    out
+/// Whether a message is long enough to clip: more than about eight lines
+/// of the bubble, counting long lines as the lines they wrap to.
+pub fn clipped(text: &str) -> bool {
+    let lines: usize = text.lines().map(|l| l.chars().count().div_ceil(WRAP_CHARS).max(1)).sum();
+    lines > CLIPPED_LINES
 }
 
 fn render_assistant(
@@ -1325,150 +1331,6 @@ fn render_turn_end(
                     }),
             )
         })
-}
-
-fn render_request(
-    app: &Entity<crate::app_state::AppState>,
-    thread: ThreadId,
-    request: &AgentRequest,
-    diff: Option<AnyElement>,
-    hits: &[(Range<usize>, bool)],
-    theme: &gpui_kit::component::Theme,
-) -> AnyElement {
-    // Questions are answered in the panel above the composer; the timeline
-    // keeps a one-line record.
-    if let RequestKind::Question { question, .. } = &request.kind {
-        let answer = match &request.resolution {
-            Some(Decision::Answer { text }) => Some(format!("Answered: {}", text.replace('\n', ", "))),
-            Some(_) => Some("Not answered".to_owned()),
-            None => None,
-        };
-        let pending = answer.is_none();
-        return v_flex()
-            .mt_2()
-            .gap_0p5()
-            .text_xs()
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .text_color(if pending { theme.warning } else { theme.muted_foreground })
-                    .child(Icon::new(Lucide::MessageSquare).xsmall())
-                    .child(div().min_w_0().child(marked(question.clone().into(), hits, theme))),
-            )
-            .child(div().pl_5().text_color(theme.muted_foreground).child(match answer {
-                Some(answer) => answer,
-                None => "Waiting for your answer below".to_owned(),
-            }))
-            .into_any_element();
-    }
-    let (title, body): (String, Option<String>) = match &request.kind {
-        RequestKind::Command { command, cwd, reason } => (
-            if reason.is_empty() { "Run this command?".into() } else { reason.clone() },
-            Some(if cwd.is_empty() { command.clone() } else { format!("{command}\n  in {cwd}") }),
-        ),
-        RequestKind::FileChange { path, diff: patch } => (
-            format!("Change {}?", path.replace('\\', "/").rsplit('/').next().unwrap_or(path)),
-            // Shown as a diff when it parses; as text otherwise.
-            (diff.is_none() && !patch.is_empty()).then(|| patch.lines().take(24).collect::<Vec<_>>().join("\n")),
-        ),
-        RequestKind::Tool { name, input } => (format!("Use {name}?"), Some(format::pretty_json(input))),
-        RequestKind::Plan { plan } => ("Carry out this plan?".into(), Some(plan.clone())),
-        RequestKind::Question { .. } => unreachable!("handled above"),
-    };
-    if let Some(decision) = &request.resolution {
-        let (icon, text) = match decision {
-            Decision::Allow => (IconName::Check, "Allowed"),
-            Decision::AllowForSession => (IconName::Check, "Allowed for this session"),
-            Decision::Deny { .. } => (IconName::Close, "Denied"),
-            Decision::Answer { .. } | Decision::Choose { .. } => (IconName::Check, "Answered"),
-            Decision::AllowAlways => (IconName::Check, "Always allowed"),
-            Decision::Cancel => (IconName::Close, "Denied and stopped"),
-        };
-        return h_flex()
-            .mt_1()
-            .gap_1p5()
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .child(Icon::new(icon).xsmall())
-            .child(text)
-            .child("·")
-            .child(div().truncate().child(title))
-            .into_any_element();
-    }
-    let resolve = |decision: Decision| {
-        let app = app.clone();
-        let request = request.id;
-        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-            let decision = decision.clone();
-            app.update(cx, |app, cx| app.run(Command::Resolve { thread, request, decision }, window, cx));
-        }
-    };
-    let mut actions = h_flex().gap_2().justify_end().pt_1();
-    match &request.kind {
-        RequestKind::Plan { .. } => {
-            actions = actions
-                .child(
-                    Button::new(("deny", request.id.0))
-                        .outline()
-                        .small()
-                        .label("Keep planning")
-                        .on_click(resolve(Decision::Deny { feedback: String::new() })),
-                )
-                .child(Button::new(("allow", request.id.0)).primary().small().label("Start building").on_click(resolve(Decision::Allow)));
-        }
-        _ => {
-            actions = actions
-                .child(
-                    Button::new(("deny", request.id.0))
-                        .outline()
-                        .small()
-                        .label("Deny")
-                        .on_click(resolve(Decision::Deny { feedback: String::new() })),
-                )
-                .child(
-                    Button::new(("session", request.id.0))
-                        .small()
-                        .label("Allow for this session")
-                        .on_click(resolve(Decision::AllowForSession)),
-                )
-                .child(Button::new(("allow", request.id.0)).primary().small().label("Allow").on_click(resolve(Decision::Allow)));
-        }
-    }
-    v_flex()
-        .mt_3()
-        .p_3()
-        .gap_2()
-        .rounded(theme.radius_lg)
-        .border_1()
-        .border_color(theme.warning.opacity(0.55))
-        .bg(theme.warning.opacity(0.06))
-        .child(
-            h_flex()
-                .gap_2()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .child(Icon::new(Lucide::Hand).small().text_color(theme.warning))
-                .child(title),
-        )
-        .when_some(body, |el, body| {
-            el.child(
-                div()
-                    .id(("request-body", request.id.0))
-                    .p_2()
-                    .max_h(rems(16.))
-                    .overflow_y_scroll()
-                    .rounded(theme.radius)
-                    .bg(theme.background)
-                    .border_1()
-                    .border_color(theme.border)
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs()
-                    .child(body),
-            )
-        })
-        .children(diff)
-        .child(actions)
-        .into_any_element()
 }
 
 #[cfg(test)]

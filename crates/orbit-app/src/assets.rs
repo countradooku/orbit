@@ -35,6 +35,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     SquareSplitHorizontal, SquareSplitVertical, PanelBottomClose, ArrowDownToLine,
     // Git and pull requests: thread links, whole-file diffs.
     Link, UnfoldVertical,
+    // Timeline: attachments and context, the image viewer, code blocks.
+    MessagesSquare, SquareTerminal, MessageSquareText, ClipboardPaste, Image, ImageOff, ZoomIn, ZoomOut, Play,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

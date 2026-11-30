@@ -787,7 +787,7 @@ impl Orchestrator {
             }
             Command::Send { thread, text, attachments, steer } => self.send(thread, text, attachments, steer),
             Command::EditQueued { thread, item, text } => self.edit_queued(thread, item, text),
-            Command::EditAndResend { thread, item, text } => self.edit_and_resend(thread, item, text),
+            Command::EditAndResend { thread, item, text, attachments } => self.edit_and_resend(thread, item, text, attachments),
             Command::Interrupt { thread } => self.interrupt(thread),
             Command::ForceStop { thread } => self.force_stop(thread),
             Command::Retry { thread } => self.retry(thread),
@@ -1345,10 +1345,27 @@ impl Orchestrator {
         Ok(Reply::Done)
     }
 
-    pub(crate) fn edit_and_resend(&mut self, thread_id: ThreadId, item_id: ItemId, text: String) -> CommandResult {
+    pub(crate) fn edit_and_resend(
+        &mut self,
+        thread_id: ThreadId,
+        item_id: ItemId,
+        text: String,
+        attachments: Vec<Attachment>,
+    ) -> CommandResult {
         if self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some()) {
             return Err("Stop the current turn before editing an earlier message.".into());
         }
+        // Everything `send` would refuse is refused before anything is
+        // removed: a refused edit leaves the thread as it was.
+        let thread = self.store.thread(thread_id).cloned().ok_or("That thread no longer exists.")?;
+        if thread.archived {
+            return Err("This thread is archived. Unarchive it to continue.".into());
+        }
+        if text.trim().is_empty() && attachments.is_empty() {
+            return Err("Write a message first.".into());
+        }
+        validate_message(&text, &attachments)?;
+        self.plugin_prompt_gate(thread_id, &text)?;
         let (target_turn, removed, cursor) = {
             let timeline = self.store.load_timeline(thread_id).map_err(|e| e.to_string())?;
             let ix = timeline.items().iter().position(|i| i.id == item_id).ok_or("That message no longer exists.")?;
@@ -1381,7 +1398,7 @@ impl Orchestrator {
                 t.session = None;
             }
         });
-        self.send(thread_id, text, Vec::new(), false)
+        self.send(thread_id, text, attachments, false)
     }
 
     pub(crate) fn interrupt(&mut self, thread: ThreadId) -> CommandResult {
@@ -1791,6 +1808,8 @@ impl Orchestrator {
                 }
             }
             AgentEvent::Notice { level, text } => self.notice(thread_id, level, text),
+            // Live state only (`status_on_agent`).
+            AgentEvent::Compacting(_) => {}
             AgentEvent::Checkpoint { provider_message } => {
                 if let Some(t) = self.runtimes.get_mut(&thread_id).and_then(|r| r.turn.as_mut()) {
                     t.cursor = Some(provider_message);

@@ -121,6 +121,12 @@ fn fake_launcher() -> Launcher {
                                     finish(&emit);
                                 }
                             }
+                            "compact" => {
+                                emit(AgentEvent::Compacting(true));
+                                emit(AgentEvent::Compacting(false));
+                                emit(AgentEvent::BlockDone { block: block.clone(), kind: BlockKind::Text, text: "compacted".into() });
+                                finish(&emit);
+                            }
                             "write" => {
                                 std::fs::write(spec.cwd.join("written-by-agent.txt"), "hello
 ").unwrap();
@@ -248,6 +254,8 @@ struct Harness {
     threads: std::collections::HashMap<ThreadId, Thread>,
     items: std::collections::HashMap<ItemId, Item>,
     settings: Settings,
+    /// Every live-status event, in order.
+    lives: Vec<(ThreadId, ThreadLive)>,
     _dir: Option<tempfile::TempDir>,
 }
 
@@ -273,6 +281,7 @@ impl Harness {
             threads: snapshot.threads.into_iter().map(|t| (t.id, t)).collect(),
             items: Default::default(),
             settings: *snapshot.settings,
+            lives: Vec::new(),
             _dir: None,
         }
     }
@@ -321,6 +330,7 @@ impl Harness {
                 self.items.remove(&item);
             }
             Event::SettingsChanged(settings) => self.settings = *settings,
+            Event::ThreadLive { thread, live } => self.lives.push((thread, *live)),
             _ => {}
         }
     }
@@ -457,6 +467,18 @@ fn a_subagents_approval_reaches_the_parent_thread() {
 }
 
 #[test]
+fn compacting_is_a_live_state_of_the_turn() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "compact");
+    h.wait("turn", |h| h.thread(id).turns == 1 && h.thread(id).status == ThreadStatus::Idle);
+    let states: Vec<bool> = h.lives.iter().filter(|(t, _)| *t == id).map(|(_, l)| l.compacting).collect();
+    let on = states.iter().position(|c| *c).expect("compacting was published");
+    assert!(states[on..].contains(&false), "and cleared: {states:?}");
+    assert!(!states.last().unwrap(), "{states:?}");
+}
+
+#[test]
 fn an_agent_crash_fails_the_turn_with_its_error() {
     let mut h = Harness::new();
     let id = h.new_thread();
@@ -508,12 +530,48 @@ fn editing_an_earlier_message_replaces_the_rest_of_the_thread() {
         .find(|i| matches!(&i.body, ItemBody::User(m) if m.text == "second"))
         .unwrap()
         .id;
-    h.call(Command::EditAndResend { thread: id, item: second, text: "rewritten".into() });
+    h.call(Command::EditAndResend { thread: id, item: second, text: "rewritten".into(), attachments: Vec::new() });
     h.wait("replacement turn", |h| {
         h.thread(id).status == ThreadStatus::Idle && h.texts(2).contains(&"agent: echo: rewritten".to_string())
     });
     assert_eq!(h.texts(2), vec!["user: rewritten", "agent: echo: rewritten"]);
     assert_eq!(h.texts(1), vec!["user: first", "agent: echo: first"]);
+}
+
+#[test]
+fn editing_a_message_keeps_its_attachments_and_an_archived_thread_refuses_before_removing_anything() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    let Reply::Blob(file) = h.call(Command::PutBlob { name: "notes.txt".into(), mime: "text/plain".into(), data: b"hello".to_vec() })
+    else {
+        panic!()
+    };
+    h.call(Command::Send { thread: id, text: "read this".into(), attachments: vec![file.clone()], steer: false });
+    h.wait("turn 1", |h| h.thread(id).turns == 1 && h.thread(id).status == ThreadStatus::Idle);
+    let first = h.items.values().find(|i| matches!(&i.body, ItemBody::User(_))).unwrap().id;
+    h.call(Command::EditAndResend { thread: id, item: first, text: "read this, carefully".into(), attachments: vec![file.clone()] });
+    h.wait("replacement turn", |h| h.thread(id).status == ThreadStatus::Idle && h.texts(1).len() == 2 && h.texts(1)[0] == "user: read this, carefully");
+    let sent = h.items.values().find_map(|i| match &i.body {
+        ItemBody::User(m) => Some(m.clone()),
+        _ => None,
+    });
+    assert_eq!(sent.unwrap().attachments, vec![file.clone()], "the attachment went with the edit");
+
+    // Archived: refused, and the thread is left as it was.
+    h.call(Command::UpdateThread { id, patch: ThreadPatch { archived: Some(true), ..Default::default() } });
+    let before = h.items.len();
+    let edited = h.items.values().find(|i| matches!(&i.body, ItemBody::User(_))).unwrap().id;
+    let refused = h
+        .engine
+        .call(Command::EditAndResend { thread: id, item: edited, text: "again".into(), attachments: vec![file] })
+        .recv()
+        .unwrap();
+    assert!(refused.unwrap_err().contains("archived"));
+    h.wait("the archive", |h| h.thread(id).archived);
+    while let Ok(env) = h.events.try_recv() {
+        h.apply(env.event);
+    }
+    assert_eq!(h.items.len(), before, "nothing was removed");
 }
 
 #[test]

@@ -267,8 +267,10 @@ pub enum Command {
     Send { thread: ThreadId, text: String, attachments: Vec<Attachment>, steer: bool },
     /// Replace a queued message, or remove it with empty text.
     EditQueued { thread: ThreadId, item: ItemId, text: String },
-    /// Remove the timeline after `item` and send `text` in its place.
-    EditAndResend { thread: ThreadId, item: ItemId, text: String },
+    /// Remove the timeline from `item` on and send `text` and
+    /// `attachments` in its place. Refused, with nothing removed, when the
+    /// new message could not be sent (an archived thread, an empty message).
+    EditAndResend { thread: ThreadId, item: ItemId, text: String, attachments: Vec<Attachment> },
     Interrupt { thread: ThreadId },
     /// End the agent's process now, for when Stop did not take. The turn
     /// ends as stopped; the next message resumes the session.

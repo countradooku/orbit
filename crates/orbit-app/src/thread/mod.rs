@@ -16,12 +16,15 @@
 //! Shift+F3 next and previous match, Esc closes it; Alt+Up / Alt+Down step
 //! between your messages.
 
+mod approvals;
+mod attachments;
 mod banners;
 pub(crate) mod browser;
 pub(crate) mod edits;
 mod find;
 mod focus;
 mod inspector;
+mod message_edit;
 mod minimap;
 pub(crate) mod panels;
 mod questions;
@@ -135,6 +138,17 @@ pub struct ThreadView {
     composer: Entity<Composer>,
     minimap: Entity<Minimap>,
     find: Option<Find>,
+    /// Your message being edited in place.
+    editing: Option<message_edit::MessageEdit>,
+    /// Attachments read from the host (thumbnails, previews), by hash.
+    blobs: HashMap<String, attachments::Blob>,
+    /// Requests whose answer is on its way: their buttons are disabled.
+    sending: HashSet<RequestId>,
+    /// A card's open "Deny with feedback" field.
+    feedback: Option<approvals::Feedback>,
+    /// Debug builds: request cards drawn as if unanswered (`pending` step),
+    /// for screenshots of cards a restart closed.
+    debug_pending: bool,
     questions: Option<Questions>,
     focus: FocusHandle,
     /// The timeline's and the composer's F6 regions (`focus.rs`).
@@ -241,6 +255,11 @@ impl ThreadView {
             composer,
             minimap,
             find: None,
+            editing: None,
+            blobs: HashMap::new(),
+            sending: HashSet::new(),
+            feedback: None,
+            debug_pending: false,
             questions: None,
             focus: cx.focus_handle(),
             regions: focus::RegionFocus::new(cx),
@@ -650,7 +669,7 @@ impl ThreadView {
     fn rebuild(&mut self, full: bool, cx: &mut Context<Self>) {
         // Read the timeline in place (no copy of every item per new step);
         // collect only what needs a mutable context afterwards.
-        let (layout, item_row, marks, texts, live, urls) = {
+        let (layout, item_row, marks, texts, live, urls, sent) = {
             let state = self.app.read(cx).state();
             let Some(timeline) = state.timeline(self.id) else { return };
             let items = timeline.items();
@@ -683,9 +702,19 @@ impl ThreadView {
                 })
                 .collect();
             let live: HashSet<ItemId> = items.iter().map(|i| i.id).collect();
+            let sent: Vec<Attachment> = items
+                .iter()
+                .filter_map(|i| match &i.body {
+                    ItemBody::User(m) if !m.attachments.is_empty() => Some(m.attachments.iter().filter(|a| !self.blobs.contains_key(&a.hash))),
+                    _ => None,
+                })
+                .flatten()
+                .cloned()
+                .collect();
             let urls: Vec<Url> = if full { items.iter().flat_map(browser::item_urls).collect() } else { Vec::new() };
-            (layout, item_row, marks, texts, live, urls)
+            (layout, item_row, marks, texts, live, urls, sent)
         };
+        self.read_thumbnails(&sent, cx);
         if !urls.is_empty() {
             self.offer_urls(urls, cx);
         }
@@ -719,6 +748,14 @@ impl ThreadView {
     }
 
     fn on_composer(&mut self, event: &ComposerEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Typing while an approval waits denies it with your words.
+        if let ComposerEvent::Submit { text, attachments, .. } = event
+            && attachments.is_empty()
+            && !text.trim().is_empty()
+            && self.deny_pending_with(text, window, cx)
+        {
+            return;
+        }
         let command = match event {
             ComposerEvent::Submit { text, attachments, steer } => Command::Send {
                 thread: self.id,
@@ -885,6 +922,21 @@ impl ThreadView {
                     self.search(true, cx);
                 }
                 _ if step == "next" => self.step_find(true, cx),
+                // Request cards as if still waiting (a restart answered them).
+                _ if step == "pending" => {
+                    self.debug_pending = true;
+                    self.scroller.update(cx, |s, cx| s.remeasure(cx));
+                }
+                Some(("feedback", _)) | None if step == "feedback" || step.starts_with("feedback") => {
+                    self.debug_pending = true;
+                    let request = items.iter().find_map(|i| match &i.body {
+                        ItemBody::Request(r) if !matches!(r.kind, RequestKind::Question { .. }) => Some(r.id),
+                        _ => None,
+                    });
+                    if let Some(request) = request {
+                        self.open_feedback(request, window, cx);
+                    }
+                }
                 _ if step == "top" => self.scroller.update(cx, |s, cx| {
                     s.scroll_to_item(0, cx);
                 }),
@@ -937,12 +989,10 @@ impl ThreadView {
                 _ if step == "terminal" => self.toggle_terminal(window, cx),
                 Some(("terminal", rest)) => self.terminal_debug_step(rest, window, cx),
                 _ if step == "settings" => window.dispatch_action(Box::new(crate::actions::OpenSettings), cx),
-                // Edit and resend the first message (the dialog only).
+                // Edit the first message in place (not sent).
                 _ if step == "edit" => {
-                    if let Some(item) = items.iter().find(|i| matches!(i.body, ItemBody::User(_)))
-                        && let ItemBody::User(m) = &item.body
-                    {
-                        crate::review::edit_message(self.app.clone(), self.id, item.id, item.turn, m.text.clone(), window, cx);
+                    if let Some(item) = items.iter().find(|i| matches!(i.body, ItemBody::User(_))) {
+                        self.start_edit(item.id, window, cx);
                     }
                 }
                 _ if step == "quote" => {
