@@ -194,6 +194,96 @@ pub(crate) fn list_dir(root: &Path, relative: &str) -> Result<Vec<DirEntry>, Str
     Ok(entries)
 }
 
+/// Matching lines [`search_text`] returns when asked for none in particular.
+const SEARCH_LIMIT: usize = 200;
+/// The most [`search_text`] returns, whatever is asked.
+const SEARCH_MAX: usize = 2_000;
+/// Files larger than this are not searched (bundles, data, logs).
+const SEARCH_FILE_BYTES: u64 = 1024 * 1024;
+/// A search stops after this long and says it found more.
+const SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+/// A matching line is cut to about this many characters around its match.
+const SEARCH_LINE_CHARS: usize = 240;
+
+/// The lines under `root` that contain `query` as plain text, case
+/// ignored: ignored files, `.git`, binaries and large files left out. Paths
+/// are in natural order, lines in file order.
+pub(crate) fn search_text(root: &Path, query: &str, limit: u32) -> Result<TextMatches, String> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Ok(TextMatches::default());
+    }
+    let root = canonical(root).map_err(|e| format!("Couldn’t open the workspace {}: {e}", root.display()))?;
+    let limit = if limit == 0 { SEARCH_LIMIT } else { (limit as usize).min(SEARCH_MAX) };
+    let started = std::time::Instant::now();
+    let walker = ignore::WalkBuilder::new(&root)
+        .hidden(false)
+        .require_git(false)
+        .follow_links(false)
+        .filter_entry(|e| e.file_name() != ".git")
+        .sort_by_file_path(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()))
+        .build();
+    let mut out = TextMatches::default();
+    for entry in walker.flatten() {
+        if !entry.file_type().is_some_and(|t| t.is_file()) || entry.metadata().map_or(true, |m| m.len() > SEARCH_FILE_BYTES) {
+            continue;
+        }
+        if out.matches.len() >= limit || started.elapsed() > SEARCH_BUDGET {
+            out.truncated = true;
+            break;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+        if is_binary(&bytes) {
+            continue;
+        }
+        out.files += 1;
+        let text = String::from_utf8_lossy(&bytes);
+        let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
+        for (ix, line) in text.lines().enumerate() {
+            let Some(found) = match_line(line, &needle) else { continue };
+            if out.matches.len() >= limit {
+                out.truncated = true;
+                break;
+            }
+            out.matches.push(TextMatch { path: relative.clone(), line: ix as u32 + 1, text: found.0, ranges: found.1 });
+        }
+    }
+    Ok(out)
+}
+
+/// `line` trimmed and cut around its first match, with the byte ranges of
+/// every match of `needle` (lowercase) in what is kept; `None` without one.
+fn match_line(line: &str, needle: &str) -> Option<(String, Vec<(u32, u32)>)> {
+    // Lowercasing can change byte lengths; search char by char instead.
+    let lower: Vec<(usize, char)> = line.char_indices().collect();
+    let pattern: Vec<char> = needle.chars().collect();
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i + pattern.len() <= lower.len() {
+        if (0..pattern.len()).all(|k| fold(lower[i + k].1) == pattern[k]) {
+            let start = lower[i].0;
+            let end = lower.get(i + pattern.len()).map_or(line.len(), |(at, _)| *at);
+            hits.push((start, end));
+            i += pattern.len();
+        } else {
+            i += 1;
+        }
+    }
+    let first = *hits.first()?;
+    // The window kept: from a little before the first match, trimmed.
+    let lead = line[..first.0].char_indices().rev().nth(SEARCH_LINE_CHARS / 3).map_or(0, |(at, _)| at);
+    let from = if lead == 0 { line.len() - line.trim_start().len() } else { lead };
+    let to = line[from..].char_indices().nth(SEARCH_LINE_CHARS).map_or(line.len(), |(at, _)| from + at);
+    let kept = line[from..to].trim_end();
+    let ranges = hits
+        .into_iter()
+        .filter(|(start, end)| *start >= from && *end <= from + kept.len())
+        .map(|(start, end)| ((start - from) as u32, (end - from) as u32))
+        .collect();
+    Some((kept.to_owned(), ranges))
+}
+
 /// Compares names the way people count: digit runs by value, letters
 /// without regard to case (case only breaks ties).
 pub(crate) fn natural_cmp(a: &str, b: &str) -> Ordering {
@@ -318,6 +408,29 @@ fn memory_kind(path: &Path) -> Option<MemoryKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_search_finds_lines_case_ignored_and_skips_what_is_ignored() {
+        let dir = tree(&[
+            ("src/main.rs", "fn main() {\n    let Total = 1;\n}\n"),
+            ("src/lib.rs", "// total: the sum\nconst TOTAL: u32 = 2; // total again\n"),
+            ("target/debug/out.txt", "total"),
+            (".gitignore", "target/\n"),
+            ("image.bin", "total\0\0\0"),
+        ]);
+        let found = search_text(dir.path(), "total", 0).unwrap();
+        let places: Vec<(&str, u32)> = found.matches.iter().map(|m| (m.path.as_str(), m.line)).collect();
+        assert_eq!(places, vec![("src/lib.rs", 1), ("src/lib.rs", 2), ("src/main.rs", 2)]);
+        let line = &found.matches[1];
+        assert_eq!(line.text, "const TOTAL: u32 = 2; // total again");
+        assert_eq!(line.ranges, vec![(6, 11), (25, 30)]);
+        assert_eq!(found.matches[2].text, "let Total = 1;", "leading space trimmed");
+        assert!(!found.truncated);
+        let first = search_text(dir.path(), "TOTAL", 1).unwrap();
+        assert_eq!(first.matches.len(), 1);
+        assert!(first.truncated);
+        assert!(search_text(dir.path(), "  ", 0).unwrap().matches.is_empty());
+    }
 
     fn tree(files: &[(&str, &str)]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

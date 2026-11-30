@@ -134,6 +134,9 @@ impl Orchestrator {
                 }))
             }
             WorkspaceCommand::TryCommand { project, command } => self.try_command(project, command),
+            WorkspaceCommand::SearchText { root, query, limit } => self.blocking(root, move |dir| {
+                fs::search_text(&dir, &query, limit).map(|found| WorkspaceReply::TextMatches(Box::new(found)))
+            }),
         }
     }
 
