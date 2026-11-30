@@ -450,12 +450,16 @@ impl Orchestrator {
     fn user_facts(&self, id: ThreadId) -> Option<UserFacts> {
         let thread = self.store.thread(id)?;
         let runtime = self.runtimes.get(&id);
+        // A side chat lives and goes with its parent (it is never archived
+        // or settled itself): the parent's state decides, and only the side
+        // chat's own work or activity holds the folder.
+        let owner = thread.parent.filter(|_| thread.side).and_then(|p| self.store.thread(p)).unwrap_or(thread);
         Some(UserFacts {
-            archived: thread.archived,
-            settled: thread.settled_ms.is_some(),
-            updated_ms: thread.updated_ms,
+            archived: owner.archived,
+            settled: owner.settled_ms.is_some(),
+            updated_ms: thread.updated_ms.max(owner.updated_ms),
             busy: thread.status.is_busy() || runtime.is_some_and(|r| r.turn.is_some() || r.checkpointing || !r.background.is_empty()),
-            open: self.open.contains(&id),
+            open: self.open.contains(&id) || self.open.contains(&owner.id),
         })
     }
 
