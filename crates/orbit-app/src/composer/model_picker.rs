@@ -2,8 +2,10 @@
 //! thinks.
 //!
 //! One pill for all of it; the picker opens with the pointer, `/model` or
-//! Ctrl+Shift+M, and typing filters models across every agent (↑↓ and Enter
-//! pick). Ctrl+Shift+E steps the reasoning effort without opening anything.
+//! `OpenModelPicker` (Ctrl+Shift+M), and typing filters models across every
+//! agent (↑↓ and Enter pick). `CycleEffort` (Ctrl+Shift+E) steps the
+//! reasoning effort without opening anything; the pill's tooltip and the
+//! effort row show the keys from the live keymap.
 
 use std::rc::Rc;
 
@@ -71,7 +73,11 @@ impl ModelPicker {
         let query = self.search.read(cx).value().trim().to_owned();
         let search = self.search.clone();
         let selected = self.selected;
+        // A floating surface: the kit keeps its surface and shadow, Orbit
+        // its floating corner radius.
+        let radius = crate::theme::radius_float(cx);
         Popover::new("model-picker")
+            .rounded(radius)
             .anchor(Anchor::BottomRight)
             .open(self.open)
             .on_open_change(cx.listener(|this, open: &bool, window, cx| {
@@ -87,7 +93,7 @@ impl ModelPicker {
                 Button::new("model-pill")
                     .ghost()
                     .small()
-                    .tooltip("Agent and model (Ctrl+Shift+M) · effort (Ctrl+Shift+E)")
+                    .tooltip_with_action("Agent, model and effort", &super::OpenModelPicker, Some("Composer"))
                     .child(
                         h_flex()
                             .gap_1p5()
@@ -357,7 +363,7 @@ fn render_option(option: &OptionDescriptor, config: &ThreadConfig, this: &WeakEn
                         .py_1()
                         .rounded(theme.radius)
                         .text_center()
-                        .text_xs()
+                        .text_sm()
                         .cursor_default()
                         .when(selected, |el| el.bg(theme.background).shadow_xs().font_weight(FontWeight::MEDIUM))
                         .when(!selected, |el| {
@@ -385,7 +391,9 @@ fn render_option(option: &OptionDescriptor, config: &ThreadConfig, this: &WeakEn
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(option.label.clone())
-                        .when(is_effort, |el| el.child(div().flex_1()).child("Ctrl+Shift+E")),
+                        .when_some(is_effort.then(|| ui::keycaps(&super::CycleEffort, cx)).flatten(), |el, keys| {
+                            el.child(div().flex_1()).child(keys)
+                        }),
                 )
                 .child(group)
                 .into_any_element()

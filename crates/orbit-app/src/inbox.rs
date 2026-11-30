@@ -702,13 +702,14 @@ impl InboxView {
                 )
             });
         match arrival {
-            Some((generation, _)) => card
-                .with_animation(
-                    ElementId::NamedInteger("deck-enter".into(), id.0 ^ ((generation as u64) << 48)),
-                    Animation::new(ENTER).with_easing(ease_out_quint()),
-                    |el, t| el.opacity(t).mt(rems(-0.5 * (1.0 - t))),
-                )
-                .into_any_element(),
+            Some((generation, _)) => ui::animate(
+                card,
+                ElementId::NamedInteger("deck-enter".into(), id.0 ^ ((generation as u64) << 48)),
+                Animation::new(ENTER).with_easing(ease_out_quint()),
+                1.,
+                |el, t| el.opacity(t).mt(rems(-0.5 * (1.0 - t))),
+                cx,
+            ),
             None => card.into_any_element(),
         }
     }

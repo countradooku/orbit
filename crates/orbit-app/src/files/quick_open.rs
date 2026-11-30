@@ -45,7 +45,7 @@ pub fn open(
     let shown: Rc<RefCell<Vec<String>>> = Rc::default();
     let first = Rc::new(std::cell::Cell::new(true));
     let width = window.rem_size() * 36.;
-    window.open_dialog(cx, move |dialog, _, _| {
+    crate::ui::open_dialog(window, cx, move |dialog, _, _| {
         let (state, results, shown, first, app, dock, recent) =
             (state.clone(), results.clone(), shown.clone(), first.clone(), app.clone(), dock.clone(), recent.clone());
         dialog.close_button(false).p_0().w(width).content(move |content, window, cx| {

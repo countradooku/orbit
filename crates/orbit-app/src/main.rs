@@ -50,6 +50,7 @@ mod theme;
 mod thread;
 mod thread_menu;
 mod tiles;
+mod regions;
 mod ui;
 mod usage;
 mod update;

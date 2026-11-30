@@ -59,7 +59,7 @@ pub fn rename(app: Entity<AppState>, thread: &Thread, window: &mut Window, cx: &
         let handle = focus.read(cx).focus_handle(cx);
         handle.focus(window, cx);
     });
-    window.open_dialog(cx, move |dialog, _, _| {
+    crate::ui::open_dialog(window, cx, move |dialog, _, _| {
         let (input, app) = (input.clone(), app.clone());
         dialog
             .title("Rename thread")

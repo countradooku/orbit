@@ -116,6 +116,8 @@ pub struct Workspace {
     /// Where closing settings returns to.
     before_settings: Route,
     settings_focus: FocusHandle,
+    /// Where focus last was in each F6 region.
+    region_memory: crate::regions::Memory,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -190,6 +192,15 @@ impl Workspace {
         // file are shown once the window is up.
         let report = keymap::reload(cx);
         cx.defer_in(window, move |this, window, cx| this.show_keymap_report(&report, false, window, cx));
+        // A window that opens with nothing focused (the home page) still
+        // takes the workspace's keys, F6 among them.
+        let focus = cx.focus_handle();
+        let initial = focus.clone();
+        window.defer(cx, move |window, cx| {
+            if window.focused(cx).is_none() {
+                initial.focus(window, cx);
+            }
+        });
         Self {
             app,
             route: Route::Home,
@@ -212,7 +223,7 @@ impl Workspace {
             tile_recency: Vec::new(),
             maximized: false,
             tile_focus: HashMap::new(),
-            focus: cx.focus_handle(),
+            focus,
             debug_route: if cfg!(debug_assertions) { std::env::var("ORBIT_DEBUG_ROUTE").ok() } else { None },
             tracker: notify::Tracker::default(),
             burst: Vec::new(),
@@ -221,6 +232,7 @@ impl Workspace {
             title_count: 0,
             before_settings: Route::Home,
             settings_focus: cx.focus_handle(),
+            region_memory: Default::default(),
             _subscriptions: subs,
         }
     }
@@ -372,6 +384,21 @@ impl Workspace {
                 window.defer(cx, move |window, cx| palette::open(this, "", window, cx));
             }
             _ => {}
+        }
+        // Debug builds: keys to press once the screen is up, a moment
+        // apart (`ORBIT_DEBUG_KEYS="f6 f6 tab"`), for focus screenshots.
+        #[cfg(debug_assertions)]
+        if let Ok(keys) = std::env::var("ORBIT_DEBUG_KEYS") {
+            // `Keystroke::parse` wants static text; a debug run leaks a few bytes.
+            let keys: Vec<&'static str> = keys.split_whitespace().map(|k| &*Box::leak(k.to_owned().into_boxed_str())).collect();
+            cx.spawn_in(window, async move |_, cx| {
+                for key in keys {
+                    cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
+                    let Ok(stroke) = Keystroke::parse(key) else { continue };
+                    let _ = cx.update(|window, cx| window.dispatch_keystroke(stroke, cx));
+                }
+            })
+            .detach();
         }
     }
 
@@ -1096,6 +1123,31 @@ impl Workspace {
         }
     }
 
+    /// F6 and Shift+F6: the next or previous region on screen.
+    fn cycle_region(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::regions::{Region, Target};
+        let mut targets = Vec::new();
+        if self.sidebar_open && self.route != Route::Settings {
+            targets.push(Sidebar::region(&self.sidebar, cx));
+        }
+        match (&self.route, self.current_thread_view()) {
+            (Route::Thread(_), Some(view)) => targets.extend(ThreadView::regions(view, cx)),
+            (Route::Home, _) => {
+                // The home page is one region around its composer: focus
+                // anywhere outside the sidebar (listed first) is in it.
+                let home = self.home.clone();
+                targets.push(Target::new(Region::Composer, self.focus.clone(), move |window, cx| {
+                    HomeView::focus_composer(&home, window, cx)
+                }));
+            }
+            (Route::Inbox, _) => targets.push(Target::container(Region::Main, self.inbox.focus_handle(cx))),
+            (Route::Forge, _) => targets.push(Target::container(Region::Main, self.forge.focus_handle(cx))),
+            (Route::Usage, _) => targets.push(Target::container(Region::Main, self.usage.focus_handle(cx))),
+            _ => {}
+        }
+        crate::regions::cycle(&targets, forward, &mut self.region_memory, window, cx);
+    }
+
     fn patch_current(&mut self, patch: impl FnOnce(&Thread) -> ThreadPatch, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.current_thread(cx) else { return };
         let patch = patch(&thread);
@@ -1485,6 +1537,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::add_project))
             .on_action(cx.listener(Self::stop_turn))
             .on_action(cx.listener(Self::focus_composer))
+            .on_action(cx.listener(|this, _: &FocusNextRegion, window, cx| this.cycle_region(true, window, cx)))
+            .on_action(cx.listener(|this, _: &FocusPreviousRegion, window, cx| this.cycle_region(false, window, cx)))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::next_thread))
             .on_action(cx.listener(Self::previous_thread))

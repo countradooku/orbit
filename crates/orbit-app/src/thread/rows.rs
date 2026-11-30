@@ -329,11 +329,19 @@ fn time_label(id: impl Into<ElementId>, ms: u64, now: u64, theme: &gpui_kit::com
         .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
 }
 
+/// Enter and Space on a focused row: what its click does.
+fn toggle(weak: &WeakEntity<ThreadView>, key: ItemId) -> impl Fn(&mut Window, &mut App) + 'static {
+    let weak = weak.clone();
+    move |_, cx| {
+        let _ = weak.update(cx, |this, cx| this.toggle_expanded(key, cx));
+    }
+}
+
 fn chevron(open: bool) -> Icon {
     Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall()
 }
 
-pub fn render_row(view: &Entity<ThreadView>, row: &Row, _: &mut Window, cx: &mut App) -> AnyElement {
+pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx: &mut App) -> AnyElement {
     let this = view.read(cx);
     let state = this.app.read(cx).state();
     let Some(timeline) = state.timeline(this.id) else { return div().into_any_element() };
@@ -378,11 +386,14 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, _: &mut Window, cx: &mut
             let streaming = item.status == ItemStatus::Streaming;
             let open = this.expanded.contains(id);
             let key = *id;
-            let header = h_flex()
-                .id(("reasoning", id.0))
+            let header = crate::ui::focusable_row(h_flex().id(("reasoning", id.0)), &crate::ui::row_focus(("reasoning-focus", id.0), window, cx), toggle(&weak, key), &theme)
                 .gap_1p5()
                 .py_1()
-                .text_xs()
+                .px_1()
+                // The text stays on the column's edge; the ring and hover reach past it.
+                .mx_neg_1()
+                .rounded(theme.radius)
+                .text_sm()
                 .text_color(theme.muted_foreground)
                 .cursor_default()
                 .hover(|s| s.text_color(theme.foreground))
@@ -437,11 +448,14 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, _: &mut Window, cx: &mut
                 calls.len(),
                 if calls.len() == 1 { "" } else { "s" }
             );
-            let header = h_flex()
-                .id(("work", key.0))
+            let header = crate::ui::focusable_row(h_flex().id(("work", key.0)), &crate::ui::row_focus(("work-focus", key.0), window, cx), toggle(&weak, key), &theme)
                 .gap_1p5()
                 .py_1()
-                .text_xs()
+                .px_1()
+                // The text stays on the column's edge; the ring and hover reach past it.
+                .mx_neg_1()
+                .rounded(theme.radius)
+                .text_sm()
                 .text_color(theme.muted_foreground)
                 .cursor_default()
                 .hover(|s| s.text_color(theme.foreground))
@@ -458,14 +472,14 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, _: &mut Window, cx: &mut
             let mut list = v_flex().gap_0p5().pl_1();
             if open {
                 for call in &calls {
-                    list = list.child(render_tool(this, &weak, call, &theme));
+                    list = list.child(render_tool(this, &weak, call, &theme, window, cx));
                 }
             }
             v_flex().pt_2().when(!*nested, |el| el.child(header)).when(open, |el| el.child(list)).into_any_element()
         }
         Row::Task(id) => {
             let Some(item) = item(*id) else { return empty() };
-            render_task(&weak, item, &theme)
+            render_task(&weak, item, &theme, window, cx)
         }
         Row::Plan(id) => {
             let Some(item) = item(*id) else { return empty() };
@@ -571,7 +585,7 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, _: &mut Window, cx: &mut
                 .child(div().flex_1().min_w_0().child(marked(text.clone().into(), &hits, &theme)))
                 .into_any_element()
         }
-        Row::Fold(fold) => render_fold(&weak, fold, timeline, &theme).into_any_element(),
+        Row::Fold(fold) => render_fold(&weak, fold, timeline, &theme, window, cx).into_any_element(),
         Row::Working => {
             let waiting = thread.is_some_and(|t| t.status == ThreadStatus::Waiting);
             let since = this.turn_started.unwrap_or_else(std::time::Instant::now);
@@ -900,13 +914,8 @@ fn tool_icon(kind: ToolKind) -> Icon {
 }
 
 fn spinner(id: impl Into<ElementId>, theme: &gpui_kit::component::Theme) -> AnyElement {
-    Icon::new(IconName::LoaderCircle)
-        .xsmall()
-        .text_color(theme.muted_foreground)
-        .with_animation(id, Animation::new(Duration::from_millis(900)).repeat(), |icon, t| {
-            icon.transform(Transformation::rotate(percentage(t)))
-        })
-        .into_any_element()
+    let icon = Icon::new(IconName::LoaderCircle).xsmall().text_color(theme.muted_foreground);
+    crate::ui::SpinningIcon::new(id, icon, Duration::from_millis(900)).into_any_element()
 }
 
 /// The end of a tool's output, for the inline peek, and whether earlier
@@ -919,7 +928,14 @@ pub fn output_peek(call: &ToolCall) -> (&str, bool) {
     (tail, cut)
 }
 
-fn render_tool(this: &ThreadView, weak: &WeakEntity<ThreadView>, item: &Item, theme: &gpui_kit::component::Theme) -> impl IntoElement {
+fn render_tool(
+    this: &ThreadView,
+    weak: &WeakEntity<ThreadView>,
+    item: &Item,
+    theme: &gpui_kit::component::Theme,
+    window: &mut Window,
+    cx: &App,
+) -> impl IntoElement {
     let ItemBody::Tool(call) = &item.body else { return v_flex() };
     let running = item.status == ItemStatus::Streaming;
     let failed = item.status == ItemStatus::Failed;
@@ -945,14 +961,13 @@ fn render_tool(this: &ThreadView, weak: &WeakEntity<ThreadView>, item: &Item, th
     let inspect = weak.clone();
     v_flex()
         .child(
-            h_flex()
-                .id(("tool", key.0))
+            crate::ui::focusable_row(h_flex().id(("tool", key.0)), &crate::ui::row_focus(("tool-focus", key.0), window, cx), toggle(weak, key), theme)
                 .group("tool-row")
                 .gap_2()
                 .py_0p5()
                 .px_1()
                 .rounded(theme.radius)
-                .text_xs()
+                .text_sm()
                 .cursor_default()
                 .hover(|s| s.bg(theme.muted))
                 .when(open, |el| el.bg(theme.muted))
@@ -986,6 +1001,9 @@ fn render_tool(this: &ThreadView, weak: &WeakEntity<ThreadView>, item: &Item, th
                             .xsmall()
                             .icon(Lucide::ScanSearch)
                             .tooltip("Inspect: full input and output")
+                            // Shown on hover only, so Tab skips it: Enter
+                            // opens the row, whose Inspect button shows.
+                            .tab_stop(false)
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
                                 let _ = inspect.update(cx, |this, cx| this.inspect(key, false, window, cx));
@@ -1077,7 +1095,13 @@ pub fn subagent_steps(call: &ToolCall) -> Vec<&str> {
     call.output.lines().filter(|l| !l.trim().is_empty()).collect()
 }
 
-fn render_task(weak: &WeakEntity<ThreadView>, item: &Item, theme: &gpui_kit::component::Theme) -> AnyElement {
+fn render_task(
+    weak: &WeakEntity<ThreadView>,
+    item: &Item,
+    theme: &gpui_kit::component::Theme,
+    window: &mut Window,
+    cx: &App,
+) -> AnyElement {
     let ItemBody::Tool(call) = &item.body else { return div().into_any_element() };
     let key = item.id;
     let running = item.status == ItemStatus::Streaming;
@@ -1096,8 +1120,13 @@ fn render_task(weak: &WeakEntity<ThreadView>, item: &Item, theme: &gpui_kit::com
         call.output.lines().map(str::trim).filter(|l| !l.is_empty()).take(3).map(str::to_owned).collect()
     };
     let weak = weak.clone();
-    v_flex()
-        .id(("task", key.0))
+    let open = {
+        let weak = weak.clone();
+        move |window: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| this.inspect(key, false, window, cx));
+        }
+    };
+    crate::ui::focusable_row(v_flex().id(("task", key.0)), &crate::ui::row_focus(("task-focus", key.0), window, cx), open, theme)
         .mt_2()
         .p_3()
         .gap_1p5()
@@ -1145,6 +1174,8 @@ fn render_fold(
     fold: &Fold,
     timeline: &orbit_net::state::Timeline,
     theme: &gpui_kit::component::Theme,
+    window: &mut Window,
+    cx: &App,
 ) -> impl IntoElement {
     let items: Vec<&Item> = fold.items.iter().filter_map(|id| timeline.get(*id)).collect();
     let steps = items.iter().filter(|i| matches!(i.body, ItemBody::Tool(_))).count();
@@ -1186,12 +1217,21 @@ fn render_fold(
     let key = fold.key;
     let open = fold.open;
     let weak = weak.clone();
-    h_flex()
-        .id(("fold", key.0))
+    let fold_toggle = {
+        let weak = weak.clone();
+        move |_: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| this.toggle_fold(key, cx));
+        }
+    };
+    crate::ui::focusable_row(h_flex().id(("fold", key.0)), &crate::ui::row_focus(("fold-focus", key.0), window, cx), fold_toggle, theme)
         .mt_2()
         .gap_1p5()
         .py_1()
-        .text_xs()
+        .px_1()
+        // The text stays on the column's edge; the ring and hover reach past it.
+        .mx_neg_1()
+        .rounded(theme.radius)
+        .text_sm()
         .text_color(theme.muted_foreground)
         .cursor_default()
         .hover(|s| s.text_color(theme.foreground))

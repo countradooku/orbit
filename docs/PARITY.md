@@ -712,7 +712,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Settings → Keybindings (record, edit `when`, Unassign, Reset, conflict warnings) | web/components/settings/KeybindingsSettings.tsx | Missing | | Flag overlapping conditions, not only identical ones (T3 bug). | P2 |
 | Fixed keys: F2 rename, Shift+F10 / Menu key for the thread menu, arrow-key sidebar navigation | doc/keybindings.md | Missing | | | P1 |
 | Quit confirmation (hold or double-press Ctrl+Q) | desk/window/QuitHold.ts, web/components/QuitHoldOverlay.tsx | Missing | app/actions.rs:41 | Ctrl+Q quits at once, even with agents running. #10697 asks for a confirm while agents run. | P1 |
-| F6 cycles focus between sidebar, conversation, composer and panels | doc/keyboard-focus.md | Missing | | | P2 |
+| F6 cycles focus between sidebar, conversation, composer and panels | doc/keyboard-focus.md | Done | app/regions.rs, app/thread/focus.rs, app/sidebar.rs (`Sidebar::region`), app/shell.rs (`cycle_region`), app/actions.rs | F6 and Shift+F6 cycle the sidebar, timeline, composer and each open panel (files, dock, preview browser), skipping hidden ones; each area remembers its last focused control. Sidebar rows, section and project headers, timeline tool rows, folds and subagent cards are Tab stops with one 2px inset focus ring (`ui::focusable_row`); Enter or Space opens or expands them. | P2 |
 | Command palette (`mod+k`) | sh/keybindings.ts | Done | app/actions.rs:29-30 | | P0 |
 | New thread variants (`mod+n`, `mod+shift+n` in project, `mod+alt+n` without project) | sh/keybindings.ts:113-116 | Partial | app/actions.rs:28 | `Ctrl+N` only. | P1 |
 | Stop the turn | `thread.stop` (unbound in T3) | Done | app/actions.rs:37 | `Ctrl+.` by default. | P0 |

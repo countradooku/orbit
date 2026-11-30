@@ -23,6 +23,8 @@ gpui_kit::actions!(
 
 pub(super) struct Panels {
     pub dock: Entity<RunDock>,
+    /// The dock as an F6 region (`focus.rs`).
+    pub dock_focus: FocusHandle,
     pub files: Entity<FilesDock>,
     files_split: Entity<ResizableState>,
     /// The split while a file is open beside the tree (wider).
@@ -33,7 +35,7 @@ impl Panels {
     pub fn new(app: &Entity<crate::app_state::AppState>, thread: ThreadId, window: &mut Window, cx: &mut Context<ThreadView>) -> Self {
         let dock = cx.new(|cx| RunDock::new(app.clone(), thread, window, cx));
         let files = cx.new(|cx| FilesDock::new(app.clone(), thread, cx));
-        Self { dock, files, files_split: cx.new(|_| ResizableState::default()), viewer_split: cx.new(|_| ResizableState::default()) }
+        Self { dock, dock_focus: cx.focus_handle(), files, files_split: cx.new(|_| ResizableState::default()), viewer_split: cx.new(|_| ResizableState::default()) }
     }
 
     /// Subscriptions that connect the panels to the thread view.
@@ -60,7 +62,10 @@ impl Panels {
             v_resizable("thread-split")
                 .with_state(terminal_split)
                 .child(resizable_panel().child(conversation))
-                .child(resizable_panel().size(px(300.)).size_range(px(120.)..px(900.)).child(self.dock.clone()))
+                .child(resizable_panel().size(px(300.)).size_range(px(120.)..px(900.)).child(crate::ui::focus_ring(
+                    div().size_full().track_focus(&self.dock_focus).child(self.dock.clone()),
+                    cx.theme(),
+                )))
                 .into_any_element()
         } else {
             conversation
