@@ -1068,6 +1068,8 @@ impl Orchestrator {
     }
 
     pub(crate) fn delete_thread(&mut self, id: ThreadId) -> CommandResult {
+        // Its terminals go with it (they outlive its views, not the thread).
+        self.host_thread_deleted(id);
         if let Some(thread) = self.store.thread(id)
             && let Some(path) = thread.workspace.worktree.clone()
         {
