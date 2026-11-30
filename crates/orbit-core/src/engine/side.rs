@@ -43,6 +43,11 @@ impl Orchestrator {
             return Err("Write a message first.".into());
         }
         validate_message(&text, &attachments)?;
+        // A side chat asks beside a conversation; a new thread has none, and
+        // would be left empty with a hidden chat.
+        if side_question(&text).is_some() {
+            return Err("A side chat asks beside a thread: start the thread first, then use /side in it.".into());
+        }
         let reply = match project {
             Some(project) => self.create_thread_at(project, config, place)?,
             None => self.create_thread(None, config, false)?,

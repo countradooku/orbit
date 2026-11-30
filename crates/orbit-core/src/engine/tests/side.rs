@@ -30,6 +30,7 @@ fn a_thread_begins_with_its_first_message_or_not_at_all() {
     let too_many: Vec<Attachment> =
         (0..=MAX_ATTACHMENTS).map(|n| Attachment { name: format!("{n}.txt"), mime: "text/plain".into(), hash: String::new(), size: 1 }).collect();
     assert!(h.engine.call(begin("files", too_many)).recv().unwrap().is_err());
+    assert!(h.engine.call(begin("/btw what is this?", vec![])).recv().unwrap().is_err(), "no side chat of an empty thread");
     std::thread::sleep(Duration::from_millis(50));
     h.wait("events", |_| true);
     while let Ok(env) = h.events.try_recv() {
