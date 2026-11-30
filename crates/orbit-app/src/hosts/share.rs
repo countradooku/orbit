@@ -358,15 +358,17 @@ fn devices(disabled: bool, cx: &mut App) -> AnyElement {
 /// The address a paired device should use: the one listened on, or (on
 /// every network) the first address, Tailscale's first.
 fn pair_host(status: &ShareStatus) -> Option<String> {
-    let (ip, port) = status.listen.rsplit_once(':')?;
-    let ip = if ip == "0.0.0.0" {
+    let listen: std::net::SocketAddr = status.listen.trim().parse().ok()?;
+    let ip = if listen.ip().is_unspecified() {
+        // Every network (0.0.0.0 or [::]): the first address, Tailscale's first.
         let mut addresses: Vec<_> = status.addresses.iter().collect();
         addresses.sort_by_key(|a| !a.encrypted);
-        addresses.first()?.ip.clone()
+        addresses.first()?.ip.parse().ok()?
     } else {
-        ip.to_owned()
+        listen.ip()
     };
-    Some(format!("ws://{ip}:{port}/"))
+    // SocketAddr brackets an IPv6 address.
+    Some(format!("ws://{}/", std::net::SocketAddr::new(ip, listen.port())))
 }
 
 /// `orbit://pair?host=<address>&code=<code>`.
@@ -418,7 +420,25 @@ fn qr_code(link: &str) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{pair_link, parse_pair_link};
+    use orbit_proto::{ShareAddress, ShareStatus};
+
+    use super::{pair_host, pair_link, parse_pair_link};
+
+    #[test]
+    fn the_link_names_an_address_another_device_can_reach() {
+        let address = |ip: &str, encrypted| ShareAddress { ip: ip.into(), label: String::new(), encrypted };
+        let status = |listen: &str| ShareStatus {
+            listen: listen.into(),
+            addresses: vec![address("192.168.1.24", false), address("100.101.102.103", true)],
+            ..Default::default()
+        };
+        assert_eq!(pair_host(&status("192.168.1.24:7840")).as_deref(), Some("ws://192.168.1.24:7840/"));
+        // Every network: Tailscale's address first.
+        assert_eq!(pair_host(&status("0.0.0.0:7840")).as_deref(), Some("ws://100.101.102.103:7840/"));
+        assert_eq!(pair_host(&status("[::]:7840")).as_deref(), Some("ws://100.101.102.103:7840/"));
+        assert_eq!(pair_host(&status("[fd7a:115c::1]:7840")).as_deref(), Some("ws://[fd7a:115c::1]:7840/"));
+        assert_eq!(pair_host(&status("nonsense")), None);
+    }
 
     #[test]
     fn pairing_links_carry_the_address_and_the_code() {
