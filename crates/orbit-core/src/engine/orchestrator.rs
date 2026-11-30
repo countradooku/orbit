@@ -820,6 +820,7 @@ impl Orchestrator {
             Command::ExportThread { thread } => futures_block_on(self.export_thread(thread)),
             Command::UpdateSettings { settings } => self.update_settings(*settings),
             Command::NewSession { thread } => self.new_session(thread),
+            Command::RestartSession { thread } => self.restart_session(thread),
             // Needs the engine's runtime free; only `handle` runs it.
             Command::GenerateText { .. } => Err("Text generation runs asynchronously.".into()),
             Command::Team(command) => match self.team_command(*command) {

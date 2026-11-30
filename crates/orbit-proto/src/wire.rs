@@ -409,6 +409,11 @@ pub enum Command {
     /// Branches, commit, pull, sync, publish and init on a thread's
     /// checkout; see [`crate::GitCommand`].
     Git(crate::git::GitCommand),
+    /// Ends the thread's agent process but keeps its session: the next
+    /// message starts the agent again, resuming the same conversation (so
+    /// it re-reads its skills, plugins and MCP servers). A running turn
+    /// ends as stopped first.
+    RestartSession { thread: ThreadId },
 }
 
 /// Storage upkeep on request (Settings › Maintenance).

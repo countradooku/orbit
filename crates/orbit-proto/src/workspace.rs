@@ -360,6 +360,39 @@ pub enum WorkspaceCommand {
     /// server) is stopped, and what it printed so far comes back. Replies
     /// [`WorkspaceReply::Tried`].
     TryCommand { project: ProjectId, command: String },
+    /// Finds `query` in the text of the root's files (gitignore-aware,
+    /// binary and very large files skipped): literal, case-insensitive
+    /// unless the query has a capital letter. At most `limit` matching
+    /// lines. Replies [`WorkspaceReply::Contents`].
+    SearchContents { root: WorkspaceRoot, query: String, limit: u32 },
+}
+
+/// Lines of a workspace's files that contain a query
+/// ([`WorkspaceCommand::SearchContents`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ContentResults {
+    /// In walk order: files by path, lines in order within a file.
+    pub matches: Vec<ContentMatch>,
+    /// The limit cut the search short: more lines match.
+    pub truncated: bool,
+    /// Files read.
+    pub files: u32,
+}
+
+/// One matching line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ContentMatch {
+    /// Relative to the root, with `/` separators.
+    pub path: String,
+    /// 1-based.
+    pub line: u32,
+    /// The line, cut around the first match when it is long (an ellipsis
+    /// marks a cut), without its line break.
+    pub text: String,
+    /// Byte ranges of the matches in `text`.
+    pub ranges: Vec<(u32, u32)>,
 }
 
 /// How long [`WorkspaceCommand::TryCommand`] lets a command run.
@@ -442,6 +475,7 @@ pub enum WorkspaceReply {
     /// Newest first.
     Repos(Vec<FoundRepo>),
     Tried(Box<TriedCommand>),
+    Contents(Box<ContentResults>),
 }
 
 /// Replaces `$PORT` / `${PORT}` in a target's address with the worktree's
