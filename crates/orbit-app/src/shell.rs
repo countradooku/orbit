@@ -1333,7 +1333,9 @@ impl Workspace {
         let needs_you = InboxView::waiting(state);
         let working = state.threads.values().filter(|t| !t.archived && Attention::of(t) == Attention::Working).count();
         let rings = crate::usage::rings::title_bar(&self.app, cx);
-        TitleBar::new().child(
+        // Where Orbit draws the window controls (client-side decorations, as
+        // on Wayland) its close button quits through the same question.
+        TitleBar::new().on_close_window(|_, window, cx| close_window(window, cx)).child(
             h_flex()
                 .w_full()
                 .pr_2()
@@ -1720,6 +1722,18 @@ pub fn quit(window: &mut Window, cx: &mut App) {
     }
     let working = agents_quitting_stops(cx);
     ask_quit(window, cx, working);
+}
+
+/// The close button of the title bar Orbit draws (client-side
+/// decorations, as on Wayland). gpui-kit's default removes the window
+/// without asking the platform, which skips `on_window_should_close`:
+/// closing quits, so it asks first the same way.
+pub fn close_window(window: &mut Window, cx: &mut App) {
+    if quit_needs_asking(cx) {
+        quit(window, cx);
+    } else {
+        window.remove_window();
+    }
 }
 
 /// Debug builds: a screen shows the confirmation whatever runs.

@@ -156,7 +156,7 @@ impl Render for HostFrame {
             Some(workspace) => workspace.clone().into_any_element(),
             // For the frame between closing one host's views and showing
             // the next: the window keeps its chrome.
-            None => v_flex().size_full().bg(cx.theme().background).child(TitleBar::new()).into_any_element(),
+            None => v_flex().size_full().bg(cx.theme().background).child(TitleBar::new().on_close_window(|_, window, cx| crate::shell::close_window(window, cx))).into_any_element(),
         };
         div()
             .size_full()
