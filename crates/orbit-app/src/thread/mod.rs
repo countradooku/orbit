@@ -27,6 +27,7 @@ pub(crate) mod panels;
 mod questions;
 pub(crate) mod rows;
 mod setup;
+pub(crate) mod side;
 pub(crate) mod terminal;
 mod transcript;
 
@@ -155,6 +156,8 @@ pub struct ThreadView {
     shown: bool,
     /// Files, the file viewer and the run targets' dock (`panels.rs`).
     panels: panels::Panels,
+    /// The side chat beside the thread (`side.rs`).
+    side: Entity<side::SidePanel>,
     /// Releases a hidden page after a while.
     browser_suspend: Task<()>,
     /// Where the thread's work stands for shipping (the header's pill).
@@ -223,6 +226,7 @@ impl ThreadView {
         app.update(cx, |app, cx| app.retain_timeline(id, cx));
         let panels = panels::Panels::new(&app, id, window, cx);
         subscriptions.extend(panels.subscribe(window, cx));
+        let side = cx.new(|cx| side::SidePanel::new(id, app.clone(), window, cx));
         let mut view = Self {
             id,
             app,
@@ -254,6 +258,7 @@ impl ThreadView {
             urls: browser::Suggestions::default(),
             shown: true,
             panels,
+            side,
             browser_suspend: Task::ready(()),
             ship: None,
             ship_busy: false,
@@ -1504,7 +1509,7 @@ impl Render for ThreadView {
             .on_action(cx.listener(Self::project_settings))
             .child(self.render_header(cx))
             .child({
-                let main = self.panels.wrap(conversation.into_any_element(), &self.split, cx);
+                let main = side::beside(self.panels.wrap(conversation.into_any_element(), &self.split, cx), &self.side, cx);
                 let body = div().flex_1().min_h_0();
                 match self.browser.as_ref().filter(|_| self.browser_open) {
                     None => body.child(main),
