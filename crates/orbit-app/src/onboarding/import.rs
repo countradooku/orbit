@@ -142,7 +142,11 @@ impl Render for RepoImport {
                     let picked = self.picked.contains(&repo.path);
                     let path = repo.path.clone();
                     let agents = repo.agents.iter().map(|a| a.label()).collect::<Vec<_>>().join(", ");
-                    let detail = format!("{agents} · {}", crate::format::relative_time(repo.last_ms, now));
+                    let age = match crate::format::relative_time(repo.last_ms, now) {
+                        now if now == "now" => "just now".to_owned(),
+                        age => format!("{age} ago"),
+                    };
+                    let detail = format!("{agents} · {age}");
                     h_flex()
                         .id(SharedString::from(format!("repo-{}", repo.path)))
                         .gap_3()
