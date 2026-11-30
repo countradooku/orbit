@@ -1198,12 +1198,22 @@ impl Workspace {
                 .gap_3()
                 .child(
                     h_flex()
-                        .gap_1p5()
+                        .gap_2()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(Icon::new(Lucide::Orbit).small().text_color(theme.primary))
+                        .child(
+                            h_flex()
+                                .size_6()
+                                .justify_center()
+                                .rounded(theme.radius)
+                                .bg(theme.primary.opacity(0.14))
+                                .border_1()
+                                .border_color(theme.primary.opacity(0.32))
+                                .child(Icon::new(Lucide::Orbit).small().text_color(theme.primary)),
+                        )
                         .child("Orbit"),
                 )
+                .when(!in_guide, |el| el.child(div().h_4().w(px(1.)).bg(theme.title_bar_border)))
                 .when(!in_settings && !in_guide, |el| {
                     el.child(
                         Button::new("title-forge")
@@ -1356,6 +1366,31 @@ impl Focusable for Workspace {
     }
 }
 
+/// The work area as one rounded panel floating on the shell's color, set off
+/// from the title bar and sidebar around it by a gutter and its own hairline.
+/// `leading` adds the gutter on the leading edge, for when nothing sits there.
+fn work_panel(content: impl IntoElement, leading: bool, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .size_full()
+        .min_w_0()
+        .pr_1p5()
+        .pb_1p5()
+        .when(leading, |el| el.pl_1p5())
+        .bg(theme.sidebar)
+        .child(
+            div()
+                .size_full()
+                .min_w_0()
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .overflow_hidden()
+                .child(content),
+        )
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_shown_threads(window, cx);
@@ -1373,7 +1408,10 @@ impl Render for Workspace {
                 .on_action(|_: &gpui_kit::component::input::Escape, window, cx| {
                     window.dispatch_action(Box::new(CloseSettings), cx)
                 })
-                .child(settings::page(self.app.clone(), window, cx))
+                .child({
+                    let page = settings::page(self.app.clone(), window, cx).into_any_element();
+                    work_panel(page, true, cx)
+                })
                 .into_any_element()
         } else {
             let main = self.render_main(window, cx);
@@ -1387,12 +1425,23 @@ impl Render for Workspace {
             } else {
                 main
             };
+            let panel = work_panel(main, !self.sidebar_open, cx);
             div()
                 .flex_1()
                 .min_h_0()
+                .bg(theme.sidebar)
                 .child(
                     h_resizable("shell")
                         .with_state(&self.split)
+                        // The panel's gap and hairline already mark this edge;
+                        // the divider shows only while it is being used.
+                        .with_handle_appearance({
+                            let divider = gpui_kit::component::resize_handle_appearance();
+                            std::rc::Rc::new(move |handle, window, cx| match handle.state() {
+                                gpui_kit::base::ResizeHandleState::Idle => None,
+                                _ => divider(handle, window, cx),
+                            })
+                        })
                         .child(
                             resizable_panel()
                                 .size(px(272.))
@@ -1400,7 +1449,7 @@ impl Render for Workspace {
                                 .visible(self.sidebar_open)
                                 .child(self.sidebar.clone()),
                         )
-                        .child(resizable_panel().child(div().size_full().min_w_0().child(main))),
+                        .child(resizable_panel().child(panel)),
                 )
                 .into_any_element()
         };

@@ -43,8 +43,8 @@ pub const ORBIT_DARK: &str = "Orbit Dark";
 
 /// The base font at 100 % zoom; the whole interface is derived from it.
 const BASE_FONT: f32 = 14.;
-const RADIUS: f32 = 7.;
-const RADIUS_LG: f32 = 10.;
+const RADIUS: f32 = 8.;
+const RADIUS_LG: f32 = 12.;
 
 pub fn install(cx: &mut App) {
     let registry = ThemeRegistry::global_mut(cx);

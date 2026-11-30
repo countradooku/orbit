@@ -326,8 +326,19 @@ impl Render for HomeView {
                         v_flex()
                             .items_center()
                             .gap_2()
-                            .child(Icon::new(Lucide::Orbit).large().text_color(theme.primary))
-                            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("What should we build?"))
+                            // The mark on a tinted tile: the one bit of color on the page.
+                            .child(
+                                h_flex()
+                                    .size_12()
+                                    .mb_1()
+                                    .justify_center()
+                                    .rounded(theme.radius_lg)
+                                    .bg(theme.primary.opacity(0.12))
+                                    .border_1()
+                                    .border_color(theme.primary.opacity(0.3))
+                                    .child(Icon::new(Lucide::Orbit).large().text_color(theme.primary)),
+                            )
+                            .child(div().text_3xl().font_weight(FontWeight::SEMIBOLD).child("What should we build?"))
                             .child(
                                 h_flex()
                                     .gap_1()
@@ -352,8 +363,16 @@ impl Render for HomeView {
                         el.child(
                             v_flex()
                                 .mt_6()
+                                .gap_1()
+                                .child(crate::ui::section_label("Recent", cx).px_1())
+                                .child(
+                                v_flex()
+                                .p_1()
                                 .gap_0p5()
-                                .child(crate::ui::section_label("Recent", cx).px_2())
+                                .rounded(theme.radius_lg)
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.group_box)
                                 .children(recent.iter().map(|thread| {
                                     let id = thread.id;
                                     let project = thread
@@ -363,12 +382,12 @@ impl Render for HomeView {
                                     h_flex()
                                         .id(("recent", id.0))
                                         .h_9()
-                                        .px_2()
-                                        .gap_2()
+                                        .px_2p5()
+                                        .gap_2p5()
                                         .rounded(theme.radius)
                                         .text_sm()
                                         .cursor_default()
-                                        .hover(|s| s.bg(theme.muted))
+                                        .hover(|s| s.bg(theme.secondary_hover))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let _ = this.workspace.update(cx, |ws, cx| ws.navigate(Route::Thread(id), window, cx));
                                         }))
@@ -386,6 +405,7 @@ impl Render for HomeView {
                                                 .child(format::relative_time(thread.updated_ms, now)),
                                         )
                                 })),
+                                ),
                         )
                     }),
             )

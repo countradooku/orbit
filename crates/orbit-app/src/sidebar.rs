@@ -896,8 +896,14 @@ impl Sidebar {
                         .px_2()
                         .gap_2p5()
                         .rounded(theme.radius_lg)
+                        .border_1()
+                        .border_color(transparent_black())
                         .cursor_default()
-                        .when(open, |el| el.bg(theme.sidebar_accent).text_color(theme.sidebar_accent_foreground))
+                        .when(open, |el| {
+                            el.bg(theme.sidebar_accent)
+                                .border_color(theme.border.opacity(0.7))
+                                .text_color(theme.sidebar_accent_foreground)
+                        })
                         .when(picked && !open, |el| el.bg(theme.primary.opacity(0.12)))
                         .when(!open && !picked, |el| el.hover(|s| s.bg(theme.sidebar_accent.opacity(0.55))))
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| this.click_thread(id, event, window, cx)))
@@ -1054,13 +1060,15 @@ impl Render for Sidebar {
                 .rounded(theme.radius)
                 .text_sm()
                 .cursor_default()
-                .when(selected, |el| el.bg(theme.sidebar_accent).text_color(theme.sidebar_accent_foreground))
+                .when(selected, |el| {
+                    el.bg(theme.sidebar_accent).text_color(theme.sidebar_accent_foreground).font_weight(FontWeight::MEDIUM)
+                })
                 .when(!selected, |el| el.hover(|s| s.bg(theme.sidebar_accent.opacity(0.6))))
                 .on_click(cx.listener(move |this, _, window, cx| this.navigate(route.clone(), window, cx)))
                 .tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(label).action(action.as_ref(), None).build(window, cx)
                 })
-                .child(icon.small().text_color(theme.muted_foreground))
+                .child(icon.small().text_color(if selected { theme.primary } else { theme.muted_foreground }))
                 .child(div().flex_1().child(label))
                 .when_some(badge.filter(|n| *n > 0), |el, n| {
                     el.child(
@@ -1094,6 +1102,7 @@ impl Render for Sidebar {
                         Button::new("new-thread")
                             .flex_1()
                             .small()
+                            .outline()
                             .icon(Icon::new(Lucide::SquarePen))
                             .label("New thread")
                             .tooltip_with_action("New thread", &NewThread, None)

@@ -1362,6 +1362,7 @@ impl Render for Composer {
         let token_muted = theme.muted_foreground;
         let this = cx.weak_entity();
         let pill = self.model_picker.render_pill(&self.config, &self.app, window, cx);
+        let composer_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         v_flex()
             .w_full()
             .key_context("Composer")
@@ -1382,7 +1383,8 @@ impl Render for Composer {
                     .w_full()
                     .rounded(theme.radius_lg)
                     .border_1()
-                    .border_color(theme.input)
+                    // A soft ring while typing, so the active box is obvious.
+                    .border_color(if composer_focused { theme.ring.opacity(0.55) } else { theme.input })
                     .drag_over::<ExternalPaths>(|style, _, _, cx| {
                         style.border_color(cx.theme().drag_border).bg(cx.theme().drop_target)
                     })
