@@ -69,6 +69,9 @@ pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut 
                 PrFilter::Mine => format!("No open {noun}s involve you"),
                 PrFilter::Merged => format!("No merged {noun}s"),
                 PrFilter::Closed => format!("No closed {noun}s"),
+                PrFilter::ReviewRequested => format!("No open {noun}s wait on your review"),
+                PrFilter::Authored => format!("You have no open {noun}s"),
+                PrFilter::Assigned => format!("No open {noun}s are assigned to you"),
             };
             ui::empty_state(
                 Icon::new(Lucide::GitPullRequest),

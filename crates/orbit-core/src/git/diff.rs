@@ -82,6 +82,24 @@ impl Git {
             .await
     }
 
+    /// One file's diff from `from` to `to` (the working tree when `None`)
+    /// with `context` unchanged lines around each change, for showing more
+    /// of the file than the review's patch carries. Not cached: it is asked
+    /// for one file at a time, when the reader expands it.
+    pub async fn diff_file(&self, repo: &Path, from: &TreeId, to: Option<&TreeId>, path: &str, context: u32) -> Result<String> {
+        let to = match to {
+            Some(t) => t.clone(),
+            None => self.snapshot(repo).await?,
+        };
+        let info = self.checkpoint_repo(repo).await?;
+        let unified = format!("-U{}", context.min(1_000_000));
+        let mut argv: Vec<&str> = vec!["diff", unified.as_str()];
+        argv.extend_from_slice(DIFF_FLAGS);
+        argv.extend([from.as_str(), to.as_str(), "--", path]);
+        let out = self.git(&info.root, &argv).await?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
     /// The diff a review scope shows; see [`Git::scope_range`].
     pub async fn diff_scope(&self, repo: &Path, thread: ThreadId, scope: &DiffScope) -> Result<Arc<DiffResult>> {
         let (from, to) = self.scope_range(repo, thread, scope).await?;

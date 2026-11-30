@@ -50,7 +50,7 @@ pub use checkpoint::{Checkpoint, Restored};
 pub use conflicts::{Conflict, LiveWorktree};
 pub use diff::DiffResult;
 pub use merge::MergePlan;
-pub use remote::{CommitResult, PushResult, parse_pr_url};
+pub use remote::{CommitResult, OnLine, PushResult, parse_pr_url};
 pub use status::{Branch, Status};
 pub use watch::{Changes, RepoWatcher, WatchOptions, watch, watch_with};
 pub use worktree::{
@@ -372,6 +372,13 @@ impl Git {
     pub(crate) fn shadow_for(&self, cwd: &Path) -> Option<Arc<RepoInfo>> {
         let shadows = self.inner.shadows.lock().unwrap();
         shadows.iter().find(|(root, _)| cwd.starts_with(root)).map(|(_, info)| info.clone())
+    }
+
+    /// Stops treating `root` as a folder without a repository (it is about
+    /// to become one).
+    pub(crate) fn forget_shadow(&self, root: &Path) {
+        let key = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
+        self.inner.shadows.lock().unwrap().retain(|r, _| *r != key && r != root);
     }
 
     /// The async mutex serializing all writers of one index file.

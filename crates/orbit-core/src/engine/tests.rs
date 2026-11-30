@@ -9,6 +9,7 @@ use super::*;
 use crate::provider::{AgentEvent, BlockKind, SessionHandle, SessionInput, SessionSpec, TurnOutcome};
 
 mod automations;
+mod git_actions;
 mod host;
 mod maintenance;
 mod review;
@@ -61,6 +62,30 @@ fn fake_launcher() -> Launcher {
                                 std::fs::write(spec.cwd.join("written-by-agent.txt"), "hello
 ").unwrap();
                                 emit(AgentEvent::BlockDone { block: block.clone(), kind: BlockKind::Text, text: "wrote it".into() });
+                                finish(&emit);
+                            }
+                            t if t.starts_with("open-pr ") => {
+                                // Runs `gh pr create`, which prints the new address.
+                                let url = t.trim_start_matches("open-pr ").to_owned();
+                                let call = ToolCall {
+                                    call_id: format!("call-{turn}"),
+                                    kind: ToolKind::Command,
+                                    name: "Bash".into(),
+                                    title: "gh pr create --fill".into(),
+                                    input: r#"{"command":"gh pr create --fill"}"#.into(),
+                                    output: String::new(),
+                                    output_blob: None,
+                                    exit_code: None,
+                                    files: Vec::new(),
+                                };
+                                emit(AgentEvent::ToolStarted(call));
+                                emit(AgentEvent::ToolFinished {
+                                    call_id: format!("call-{turn}"),
+                                    output: format!("Creating pull request for topic into main\n\n{url}\n"),
+                                    is_error: false,
+                                    exit_code: Some(0),
+                                    files: Vec::new(),
+                                });
                                 finish(&emit);
                             }
                             "crash" => {

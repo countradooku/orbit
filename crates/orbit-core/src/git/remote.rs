@@ -1,9 +1,15 @@
-//! Commit, push and pull requests (through the user's own `gh`).
+//! Commit, push, pull and pull requests (through the user's own `gh`),
+//! branch switches and `git init`: the git actions a thread's checkout
+//! offers. The long ones report every line git prints, so the control that
+//! started them can show progress.
 
 use std::path::{Path, PathBuf};
 
 use super::cmd::{Opts, args, failed, first_line};
 use super::{Git, GitError, Result};
+
+/// Where a long git action reports each line it prints.
+pub type OnLine<'a> = &'a mut (dyn FnMut(&str) + Send);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitResult {
@@ -46,16 +52,17 @@ impl Git {
 
     /// Pushes the current branch, setting its upstream on first push.
     pub async fn push(&self, repo: &Path) -> Result<PushResult> {
+        self.push_with(repo, &mut |_| {}).await
+    }
+
+    /// [`Self::push`], handing each line git prints to `on_line`.
+    pub async fn push_with(&self, repo: &Path, on_line: OnLine<'_>) -> Result<PushResult> {
         let info = self.repo(repo).await?;
         let root = &info.root;
         let branch = self.current_branch(repo).await?.ok_or(GitError::DetachedHead)?;
-        let upstream = self
-            .git_output(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], Opts::default())
-            .await?;
-        if upstream.ok() {
-            let up = first_line(&upstream.stdout);
+        if let Some(up) = self.upstream(root).await? {
             let remote = up.split('/').next().unwrap_or("origin").to_owned();
-            self.git(root, ["push", "--porcelain"]).await?;
+            self.run_lines(root, &["push", "--progress", "--porcelain"], on_line).await?;
             return Ok(PushResult { remote, branch, set_upstream: false });
         }
         let remotes = String::from_utf8_lossy(&self.git(root, ["remote"]).await?).into_owned();
@@ -65,8 +72,130 @@ impl Git {
         } else {
             remotes.first().ok_or(GitError::NoRemote)?.to_string()
         };
-        self.git(root, ["push", "--porcelain", "-u", &remote, &branch]).await?;
+        self.run_lines(root, &["push", "--progress", "--porcelain", "-u", &remote, &branch], on_line).await?;
         Ok(PushResult { remote, branch, set_upstream: true })
+    }
+
+    /// The branch's upstream (`origin/topic`), if it has one.
+    pub async fn upstream(&self, root: &Path) -> Result<Option<String>> {
+        let out = self.git_output(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], Opts::default()).await?;
+        Ok(out.ok().then(|| first_line(&out.stdout)).filter(|u| !u.is_empty()))
+    }
+
+    /// Brings the upstream's commits in: fast-forward only, or with
+    /// `rebase`, replaying local commits on top (uncommitted work is set
+    /// aside and restored).
+    pub async fn pull(&self, repo: &Path, rebase: bool, on_line: OnLine<'_>) -> Result<()> {
+        let info = self.repo(repo).await?;
+        let root = &info.root;
+        self.current_branch(repo).await?.ok_or(GitError::DetachedHead)?;
+        if self.upstream(root).await?.is_none() {
+            return Err(GitError::Invalid("This branch isn’t on the remote yet; publish it first.".into()));
+        }
+        let argv: &[&str] =
+            if rebase { &["pull", "--progress", "--rebase", "--autostash"] } else { &["pull", "--progress", "--ff-only"] };
+        self.run_lines(root, argv, on_line).await
+    }
+
+    /// Commits `paths` (every change when empty) with `message`, on a new
+    /// branch `branch` when given (created from the current commit). Paths
+    /// outside the list stay uncommitted, staged or not.
+    pub async fn commit_paths(&self, repo: &Path, message: &str, paths: &[String], branch: Option<&str>) -> Result<CommitResult> {
+        if paths.is_empty() && branch.is_none() {
+            return self.commit(repo, message, false).await;
+        }
+        let info = self.repo(repo).await?;
+        let root = &info.root;
+        if message.trim().is_empty() {
+            return Err(GitError::Invalid("commit message is empty".into()));
+        }
+        if let Some(branch) = branch {
+            self.check_branch_name(root, branch).await?;
+            self.git(root, ["switch", "-q", "-c", branch]).await?;
+        }
+        if paths.is_empty() {
+            return self.commit(repo, message, false).await;
+        }
+        let mut add: Vec<&str> = vec!["-c", "core.safecrlf=false", "add", "-A", "--"];
+        add.extend(paths.iter().map(String::as_str));
+        self.git(root, &add).await?;
+        let mut argv: Vec<&str> = vec!["commit", "-q", "--no-edit", "-F", "-", "--"];
+        argv.extend(paths.iter().map(String::as_str));
+        let out = self.git_output(root, &argv, Opts { stdin: Some(message.as_bytes()), ..Opts::default() }).await?;
+        if !out.ok() {
+            let text = format!("{}{}", out.stdout_text(), out.stderr_text());
+            if text.contains("nothing to commit") || text.contains("nothing added to commit") || text.contains("did not match any file") {
+                return Err(GitError::NothingToCommit);
+            }
+            return Err(failed("git", &args(argv), &out));
+        }
+        let commit = first_line(&self.git(root, ["rev-parse", "HEAD"]).await?);
+        Ok(CommitResult { commit, pushed: None })
+    }
+
+    /// Switches the checkout to `branch`. With `create` the branch is new,
+    /// starting at `from` (or HEAD). A remote branch (`origin/topic`) with
+    /// no local branch of that name becomes a local branch tracking it.
+    /// Returns the branch checked out afterwards.
+    pub async fn switch_branch(&self, repo: &Path, branch: &str, create: bool, from: Option<&str>) -> Result<String> {
+        let info = self.repo(repo).await?;
+        let root = &info.root;
+        if create {
+            self.check_branch_name(root, branch).await?;
+            let mut argv = vec!["switch", "-q", "-c", branch];
+            if let Some(from) = from.filter(|f| !f.is_empty()) {
+                argv.push(from);
+            }
+            self.git(root, &argv).await?;
+            return Ok(branch.to_owned());
+        }
+        let local = format!("refs/heads/{branch}");
+        let remote = format!("refs/remotes/{branch}");
+        let exists = |r: String| async move { self.git_output(root, ["rev-parse", "--verify", "-q", r.as_str()], Opts::default()).await.is_ok_and(|o| o.ok()) };
+        if exists(local).await {
+            self.git(root, ["switch", "-q", branch]).await?;
+            return Ok(branch.to_owned());
+        }
+        if exists(remote).await
+            && let Some((_, short)) = branch.split_once('/')
+        {
+            if exists(format!("refs/heads/{short}")).await {
+                self.git(root, ["switch", "-q", short]).await?;
+            } else {
+                self.git(root, ["switch", "-q", "--track", branch]).await?;
+            }
+            return Ok(short.to_owned());
+        }
+        Err(GitError::Invalid(format!("There is no branch named {branch}.")))
+    }
+
+    /// Makes `path` a git repository with a first commit of what is in it
+    /// (ignored files aside). Orbit's shadow store for the folder, if any,
+    /// is dropped: from now on its checkpoints live in the new repository.
+    pub async fn init_repo(&self, path: &Path) -> Result<()> {
+        if self.repo(path).await.is_ok() {
+            return Err(GitError::Invalid(format!("{} is already a git repository.", path.display())));
+        }
+        self.forget_shadow(path);
+        self.git(path, ["init", "-q"]).await?;
+        self.git(path, ["-c", "core.safecrlf=false", "add", "-A"]).await?;
+        self.git(path, ["commit", "-q", "--allow-empty", "-m", "Initial commit"]).await?;
+        Ok(())
+    }
+
+    async fn check_branch_name(&self, root: &Path, branch: &str) -> Result<()> {
+        let out = self.git_output(root, ["check-ref-format", "--branch", branch], Opts::default()).await?;
+        if out.ok() && !branch.starts_with('-') {
+            Ok(())
+        } else {
+            Err(GitError::Invalid(format!("“{branch}” isn’t a valid branch name.")))
+        }
+    }
+
+    /// Runs git, streaming its lines, and fails with its last words.
+    async fn run_lines(&self, root: &Path, argv: &[&str], on_line: OnLine<'_>) -> Result<()> {
+        let out = self.git_lines(root, argv, on_line).await?;
+        if out.ok() { Ok(()) } else { Err(failed("git", &args(argv), &out)) }
     }
 
     /// Pushes the branch and opens a pull request with the GitHub CLI.

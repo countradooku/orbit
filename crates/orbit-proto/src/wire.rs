@@ -395,6 +395,9 @@ pub enum Command {
     /// Storage upkeep the engine also does on its own schedule; see
     /// [`MaintenanceCommand`]. Replies [`Reply::Maintenance`].
     Maintenance(MaintenanceCommand),
+    /// Branches, commit, pull, sync, publish and init on a thread's
+    /// checkout; see [`crate::GitCommand`].
+    Git(crate::git::GitCommand),
 }
 
 /// Storage upkeep on request (Settings › Maintenance).
@@ -499,6 +502,7 @@ pub enum Reply {
     Host(HostReply),
     Plugin(Box<PluginReply>),
     Maintenance(MaintenanceReport),
+    Git(crate::git::GitReply),
 }
 
 /// A local merge of a thread's branch, previewed or done.

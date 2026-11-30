@@ -118,7 +118,8 @@ impl PrState {
     }
 }
 
-/// Which pull requests a list shows.
+/// Which pull requests a list shows: a state, or open ones by how the
+/// signed-in user is involved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
 pub enum PrFilter {
@@ -129,18 +130,43 @@ pub enum PrFilter {
     Mine,
     Merged,
     Closed,
+    /// Open ones waiting on the user's review.
+    ReviewRequested,
+    /// Open ones the user wrote.
+    Authored,
+    /// Open ones assigned to the user.
+    Assigned,
 }
 
 impl PrFilter {
+    /// The lists by state.
     pub const ALL: [PrFilter; 4] = [PrFilter::Open, PrFilter::Mine, PrFilter::Merged, PrFilter::Closed];
+    /// Every list: by state, then by involvement.
+    pub const EVERY: [PrFilter; 7] = [
+        PrFilter::Open,
+        PrFilter::Mine,
+        PrFilter::ReviewRequested,
+        PrFilter::Authored,
+        PrFilter::Assigned,
+        PrFilter::Merged,
+        PrFilter::Closed,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             PrFilter::Open => "Open",
-            PrFilter::Mine => "Mine",
+            PrFilter::Mine => "Involving me",
             PrFilter::Merged => "Merged",
             PrFilter::Closed => "Closed",
+            PrFilter::ReviewRequested => "Review requested",
+            PrFilter::Authored => "Created by me",
+            PrFilter::Assigned => "Assigned to me",
         }
+    }
+
+    /// The list holds open pull requests only.
+    pub fn open_only(self) -> bool {
+        !matches!(self, PrFilter::Merged | PrFilter::Closed)
     }
 }
 
@@ -388,6 +414,82 @@ pub struct PullRequestList {
     pub stale: Option<String>,
 }
 
+/// A change to a pull request's state on its host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum PrAction {
+    /// A draft becomes ready for review.
+    MarkReady,
+    /// Back to draft.
+    MarkDraft,
+    Close,
+    Reopen,
+    /// Deletes the source branch on the host (after a merge or close).
+    DeleteBranch,
+    /// Brings the base branch's new commits into the source branch.
+    UpdateBranch,
+}
+
+impl PrAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            PrAction::MarkReady => "Mark ready for review",
+            PrAction::MarkDraft => "Convert to draft",
+            PrAction::Close => "Close",
+            PrAction::Reopen => "Reopen",
+            PrAction::DeleteBranch => "Delete branch",
+            PrAction::UpdateBranch => "Update branch",
+        }
+    }
+}
+
+/// A submitted review's verdict.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum ReviewEvent {
+    #[default]
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+impl ReviewEvent {
+    pub fn label(self) -> &'static str {
+        match self {
+            ReviewEvent::Comment => "Comment",
+            ReviewEvent::Approve => "Approve",
+            ReviewEvent::RequestChanges => "Request changes",
+        }
+    }
+}
+
+/// A line comment written in the Code tab, sent with the review.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ReviewDraft {
+    pub path: String,
+    /// The last line the comment covers.
+    pub line: u32,
+    /// The first line when it covers several.
+    pub start_line: Option<u32>,
+    /// On the old side of the diff (a removed line), else the new side.
+    pub old_side: bool,
+    /// Markdown.
+    pub body: String,
+}
+
+/// A thread's link with what is known about it now.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct LinkState {
+    pub link: crate::model::ThreadLink,
+    /// The pull request as the host reports it; `None` for issues and when
+    /// the host couldn't be asked.
+    pub pr: Option<PullRequest>,
+    /// The agent is woken when this pull request needs it.
+    pub watched: bool,
+}
+
 // ── Issues ───────────────────────────────────────────────────────────────
 
 /// Where issues come from.
@@ -559,6 +661,36 @@ pub enum ForgeCommand {
     Integrations,
     /// Replaces them (sanitized). Replies `Reply::Done`.
     SetIntegrations { settings: IntegrationSettings },
+    /// The thread's links with their pull requests' state, after looking
+    /// up the pull request for the thread's branch. Replies
+    /// [`ForgeReply::Links`].
+    Links { thread: ThreadId, refresh: bool },
+    /// Links a pull request to the thread by hand: its number (`12`,
+    /// `#12`, `!12`) on the project's host, or its web address. Replies
+    /// [`ForgeReply::Links`].
+    Link { thread: ThreadId, target: String },
+    /// Removes the link with this address. Replies [`ForgeReply::Links`].
+    Unlink { thread: ThreadId, url: String },
+    /// Watches a linked pull request (or stops): the thread's agent gets a
+    /// message when its checks fail, a review asks for changes, someone
+    /// comments, or it stops merging cleanly. Replies [`ForgeReply::Links`].
+    Watch { thread: ThreadId, url: String, watch: bool },
+    /// The pull request's whole diff. Replies `Reply::Diff`.
+    PullRequestDiff { project: ProjectId, number: u64 },
+    /// Submits a review with its line comments, pinned to `head_sha`.
+    SubmitReview { project: ProjectId, number: u64, event: ReviewEvent, body: String, comments: Vec<ReviewDraft>, head_sha: String },
+    /// A check's log: the failing part when it failed, else its end.
+    /// Replies `Reply::Text`.
+    CheckLog { project: ProjectId, check: Check },
+    /// Runs the pull request's failed checks again (every check of their
+    /// runs when `failed_only` is off).
+    RerunChecks { project: ProjectId, number: u64, failed_only: bool },
+    /// Changes the pull request's state; see [`PrAction`].
+    Update { project: ProjectId, number: u64, action: PrAction },
+    /// Checks the pull request's branch out in the project folder itself
+    /// (refused while it has uncommitted changes) and returns the thread
+    /// working there. Replies `Reply::Thread`.
+    CheckoutHere { project: ProjectId, number: u64, config: ThreadConfig },
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -571,6 +703,7 @@ pub enum ForgeReply {
     Issue(Box<IssueDetail>),
     Ship(Box<ShipState>),
     Integrations(IntegrationSettings),
+    Links(Vec<LinkState>),
 }
 
 // ── Integration settings ─────────────────────────────────────────────────
