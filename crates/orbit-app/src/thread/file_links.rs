@@ -27,6 +27,15 @@ pub fn target(link: &str, root: Option<&Path>) -> Target {
     if ["http://", "https://", "mailto:"].iter().any(|p| lower.starts_with(p)) {
         return Target::Web(link.to_owned());
     }
+    // Any other address (`vscode://…`, `ftp://…`) goes to the system, as
+    // every link did before; only `file://` and bare paths are files.
+    if let Some((scheme, _)) = lower.split_once("://")
+        && scheme != "file"
+        && scheme.len() > 1
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return Target::Web(link.to_owned());
+    }
     let raw = link.strip_prefix("file://").unwrap_or(link);
     let (path, line) = split_line(raw);
     let path = percent_decode(path);
@@ -99,5 +108,6 @@ mod tests {
         assert_eq!(target("file:///home/me/repo/src/a%20b.rs", root), Target::Workspace { path: "src/a b.rs".into(), line: None });
         assert_eq!(target("/home/me/repo/README.md#L3-L9", root), Target::Workspace { path: "README.md".into(), line: Some(3) });
         assert_eq!(target("/etc/hosts", root), Target::Elsewhere("/etc/hosts".into()));
+        assert_eq!(target("vscode://file/home/me/repo/a.rs", root), Target::Web("vscode://file/home/me/repo/a.rs".into()));
     }
 }
