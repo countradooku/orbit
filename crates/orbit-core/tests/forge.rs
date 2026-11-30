@@ -21,7 +21,14 @@ const FAKE: &str = env!("CARGO_BIN_EXE_orbit-fake-forge");
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/forge");
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Process::new("git").args(args).current_dir(dir).output().expect("git runs");
+    // The tests push to a bare repository; machines with
+    // `safe.bareRepository=explicit` would refuse to use it.
+    let out = Process::new("git")
+        .args(["-c", "safe.bareRepository=all"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git runs");
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
