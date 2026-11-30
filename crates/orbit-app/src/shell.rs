@@ -1006,6 +1006,7 @@ impl Workspace {
                     }
                 }
                 Intent::Folder(path) => self.add_project_path(path.display().to_string(), window, cx),
+                Intent::Pair { url, code } => crate::hosts::add::open_pairing(url, code, window, cx),
             }
         }
     }
