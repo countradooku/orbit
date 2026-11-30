@@ -58,6 +58,8 @@ pub struct SidePanel {
     app: Entity<AppState>,
     /// The side chat shown, with its composer.
     chat: Option<(ThreadId, Entity<Composer>)>,
+    /// The shown chat's composer events; replaced with the chat.
+    _composer_events: Option<Subscription>,
     open: bool,
     /// Side chats this panel has seen, so only new ones open it.
     known: HashSet<ThreadId>,
@@ -81,7 +83,16 @@ impl SidePanel {
                 }
             }),
         ];
-        let mut panel = Self { parent, app, chat: None, open: false, known, scroll: ScrollHandle::new(), _subscriptions: subscriptions };
+        let mut panel = Self {
+            parent,
+            app,
+            chat: None,
+            _composer_events: None,
+            open: false,
+            known,
+            scroll: ScrollHandle::new(),
+            _subscriptions: subscriptions,
+        };
         // Debug builds: `ORBIT_DEBUG_SIDE=1` shows the latest side chat (screenshots).
         if cfg!(debug_assertions) && std::env::var("ORBIT_DEBUG_SIDE").is_ok() {
             panel.open_latest(window, cx);
@@ -140,7 +151,7 @@ impl SidePanel {
             this.app.update(cx, |app, cx| app.run(command, window, cx));
             this.scroll.scroll_to_bottom();
         });
-        self._subscriptions.push(sub);
+        self._composer_events = Some(sub);
         self.chat = Some((id, composer));
         self.scroll.scroll_to_bottom();
         cx.notify();
@@ -148,6 +159,7 @@ impl SidePanel {
 
     fn close(&mut self, cx: &mut Context<Self>) {
         self.open = false;
+        self._composer_events = None;
         if let Some((id, _)) = self.chat.take() {
             self.app.update(cx, |app, _| app.release_timeline(id));
         }
