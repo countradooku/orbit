@@ -136,7 +136,7 @@ impl AutomationsView {
                 this.starting.remove(&id);
                 if let Err(message) = result {
                     window.push_notification(
-                        gpui_kit::component::notification::Notification::error(message).title("Couldn’t start the run"),
+                        crate::notify::error(message).title("Couldn’t start the run"),
                         cx,
                     );
                 }

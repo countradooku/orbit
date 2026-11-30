@@ -152,8 +152,7 @@ impl CompareView {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
                 if let Err(message) = result {
-                    use gpui_kit::component::notification::Notification;
-                    window.push_notification(Notification::error(format!("Couldn’t take the hunk: {message}")), cx);
+                    window.push_notification(crate::notify::error(format!("Couldn’t take the hunk: {message}")), cx);
                 }
                 // The comparison changed with it.
                 this.comparison.clear();
@@ -178,8 +177,7 @@ impl CompareView {
                     }
                     Ok(_) => {}
                     Err(message) => {
-                        use gpui_kit::component::notification::Notification;
-                        window.push_notification(Notification::error(message), cx);
+                        window.push_notification(crate::notify::error(message), cx);
                     }
                 }
                 cx.notify();

@@ -199,7 +199,7 @@ impl HomeView {
                         // Put the whole message back, attachments too.
                         Composer::restore(&this.composer.clone(), &text, attachments, window, cx);
                         window.push_notification(
-                            gpui_kit::component::notification::Notification::error(message).title("Couldn’t start the thread"),
+                            crate::notify::error(message).title("Couldn’t start the thread"),
                             cx,
                         );
                     });

@@ -274,9 +274,8 @@ pub fn edit_guard(edit: impl FnOnce(&mut GuardSettings), cx: &mut App) {
 /// Shows a failure in the window in front.
 fn report(message: String, cx: &mut App) {
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::component::notification::Notification;
     if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
-        let _ = window.update(cx, |_, window, cx| window.push_notification(Notification::error(message), cx));
+        let _ = window.update(cx, |_, window, cx| window.push_notification(crate::notify::error(message), cx));
     }
 }
 

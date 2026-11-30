@@ -588,7 +588,7 @@ fn import(app: &Entity<AppState>, window: &mut Window, cx: &mut App) {
                     Ok(Reply::Workspace(WorkspaceReply::Imported { project, config, sources })) => (*project, *config, sources),
                     Ok(_) => return,
                     Err(message) => {
-                        window.push_notification(gpui_kit::component::notification::Notification::error(message), cx);
+                        window.push_notification(crate::notify::error(message), cx);
                         return;
                     }
                 };

@@ -11,7 +11,6 @@ use std::collections::HashMap;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -148,7 +147,7 @@ impl BranchPicker {
                         this.app.update(cx, |_, cx| cx.emit(crate::app_state::AppEvent::Workspace(thread)));
                     }
                     Err(message) => window.push_notification(
-                        Notification::error(message).title(if create { "Couldn’t create the branch" } else { "Couldn’t switch the branch" }),
+                        crate::notify::error(message).title(if create { "Couldn’t create the branch" } else { "Couldn’t switch the branch" }),
                         cx,
                     ),
                 }

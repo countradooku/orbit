@@ -320,7 +320,7 @@ fn models_list(_: &mut Window, cx: &mut App) -> AnyElement {
                             .on_click(move |_, window, cx| {
                                 if let Err(e) = delete.update(cx, |m, cx| m.delete(model, cx)) {
                                     use gpui_kit::component::WindowExt as _;
-                                    window.push_notification(gpui_kit::component::notification::Notification::error(e), cx);
+                                    window.push_notification(crate::notify::error(e), cx);
                                 }
                             }),
                     )

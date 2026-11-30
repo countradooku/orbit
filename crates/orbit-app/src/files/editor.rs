@@ -511,8 +511,7 @@ fn report(result: Result<(), String>, cx: &mut App) {
     if let Some(window) = cx.active_window() {
         let _ = window.update(cx, |_, window, cx| {
             use gpui_kit::component::WindowExt as _;
-            use gpui_kit::component::notification::Notification;
-            window.push_notification(Notification::error(message), cx);
+            window.push_notification(crate::notify::error(message), cx);
         });
     }
 }

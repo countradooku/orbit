@@ -638,7 +638,7 @@ impl ForgeView {
                     }
                     Ok(_) => {}
                     Err(message) => window.push_notification(
-                        gpui_kit::component::notification::Notification::error(message).title(match label {
+                        crate::notify::error(message).title(match label {
                             "checkout" | "checkout-here" => "Couldn’t check out the branch",
                             "fix" => "Couldn’t send the failing checks",
                             _ => "Couldn’t start the thread",
@@ -823,7 +823,7 @@ impl ForgeView {
                         "update-branch" => "Couldn’t update the branch",
                         _ => "Couldn’t change auto-merge",
                     };
-                    window.push_notification(gpui_kit::component::notification::Notification::error(message).title(title), cx);
+                    window.push_notification(crate::notify::error(message).title(title), cx);
                 }
                 this.load_prs(true, cx);
                 this.load_pr(true, cx);

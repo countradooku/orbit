@@ -60,7 +60,7 @@ pub fn open(app: Entity<AppState>, thread: ThreadId, context: String, after: Aft
                 }
                 Ok(Reply::Git(GitReply::Status(status))) => dialog(app, thread, context, *status, after, window, cx),
                 Ok(_) => {}
-                Err(message) => window.push_notification(Notification::error(message).title("Couldn’t read the changes"), cx),
+                Err(message) => window.push_notification(crate::notify::error(message).title("Couldn’t read the changes"), cx),
             });
         })
         .detach();
@@ -333,7 +333,7 @@ fn commit(app: Entity<AppState>, plan: Plan, after: AfterGit, window: &mut Windo
                     (Ok(Reply::Text(target)), _) => window.push_notification(Notification::success(format!("Committed and pushed to {target}")), cx),
                     (Ok(_), Some(branch)) => window.push_notification(Notification::success(format!("Committed on {branch}")), cx),
                     (Ok(_), None) => window.push_notification(Notification::success("Committed"), cx),
-                    (Err(message), _) => window.push_notification(Notification::error(message).title("Couldn’t commit"), cx),
+                    (Err(message), _) => window.push_notification(crate::notify::error(message).title("Couldn’t commit"), cx),
                 }
                 after(window, cx);
             });

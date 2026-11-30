@@ -17,7 +17,6 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::menu::PopupMenuItem;
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -200,7 +199,7 @@ pub(super) fn run_git(app: &Entity<AppState>, thread: ThreadId, command: GitComm
     window
         .spawn(cx, async move |cx| {
             if let Err(message) = task.await {
-                let _ = cx.update(|window, cx| window.push_notification(Notification::error(message).title(title), cx));
+                let _ = cx.update(|window, cx| window.push_notification(crate::notify::error(message).title(title), cx));
             }
         })
         .detach();

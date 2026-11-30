@@ -241,7 +241,7 @@ fn save_bundle(input: BundleInput, window: &mut Window, cx: &mut App) {
                     );
                 }
                 Err(err) => window.push_notification(
-                    Notification::error(format!("{err}")).title("Couldn’t save the diagnostics"),
+                    crate::notify::error(format!("{err}")).title("Couldn’t save the diagnostics"),
                     cx,
                 ),
             });
