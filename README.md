@@ -9,7 +9,8 @@ or speak to an agent by name with on-device Whisper ([docs/VOICE.md](docs/VOICE.
 It is written in
 Rust on [GPUI Kit](https://github.com/longbridge/gpui-kit) and
 [GPUI Fast](https://github.com/longbridge/gpui-fast), and runs on Windows,
-macOS and Linux (X11 and Wayland). See [docs/DESIGN.md](docs/DESIGN.md).
+macOS and Linux (natively on Wayland, or on X11; the built-in preview needs
+X11). See [docs/DESIGN.md](docs/DESIGN.md).
 
 | Crate | What it is |
 | --- | --- |

@@ -92,8 +92,19 @@ what T3 Code does not have.
 ### Shell and platform
 - Command palette for every command; every command also has a menu path and
   a key binding where natural.
-- Native notifications for requests, finishes and failures; taskbar badge.
+- Native notifications for requests, finishes and failures; a dock or
+  taskbar badge with the number of threads that need you (Linux:
+  LauncherEntry; macOS and Windows not yet).
 - Light and dark themes from the system; interface zoom through the base font.
+- Linux runs natively on Wayland when the session has it, and on X11
+  otherwise. The built-in preview (WebKitGTK) embeds only into X11 windows,
+  so on Wayland it explains and opens pages in the system browser, and
+  Settings › General › Window switches Orbit to X11 (XWayland) at the next
+  start; `ORBIT_DISPLAY=x11|wayland` overrides it for one run. The window
+  opens where it was left (size and state only on Wayland, which places
+  windows itself).
+- While agents work the engine keeps the computer awake, and a restart
+  continues the turns it cut off (both in Settings › General).
 - Remote host: run `orbitd` on another machine or in WSL and connect over the
   Orbit protocol on WebSockets (sockudo-ws) with a token, reconnecting with
   `since: seq` replay so nothing is lost.
