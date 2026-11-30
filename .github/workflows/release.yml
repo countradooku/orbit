@@ -1,8 +1,17 @@
 name: Release
 
 # Builds the release bundles (scripts/bundle.sh, scripts/bundle.ps1) on every
-# OS. A pushed `v*` tag also publishes them as a GitHub release; a manual run
-# only uploads them as workflow artifacts.
+# OS and checks each finished archive (scripts/verify-bundle.sh). A pushed
+# `v*` tag also publishes them as a GitHub release; a manual run only uploads
+# them as workflow artifacts.
+#
+# macOS: a tag release is signed with a Developer ID identity, notarized and
+# stapled, and refuses to publish otherwise. Secrets (docs/RELEASING.md):
+#   MACOS_CERTIFICATE           base64 of the Developer ID Application .p12
+#   MACOS_CERTIFICATE_PASSWORD  its password
+#   MACOS_SIGN_IDENTITY         "Developer ID Application: Name (TEAMID)"
+#   APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD   notarytool credentials
+# A manual run without them builds an ad-hoc signed app (local testing only).
 on:
   push:
     tags: ["v*"]
@@ -57,15 +66,73 @@ jobs:
         shell: pwsh
         run: ./scripts/bundle.ps1 -Target ${{ matrix.target }} -Out dist
 
-      # MACOS_SIGN_IDENTITY is empty unless the repository defines it (and
-      # imports the certificate into the keychain); then the app is ad-hoc
-      # signed.
+      # A temporary keychain holding the Developer ID certificate, when the
+      # repository has one.
+      - name: Import the signing certificate (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          if [[ -z "$MACOS_CERTIFICATE" ]]; then
+            echo "No MACOS_CERTIFICATE secret: the app will be ad-hoc signed."
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/orbit-signing.keychain-db"
+          password="$(uuidgen)"
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+      # A tag release must be notarized: `--notarize` fails without the
+      # identity and credentials instead of shipping an app Gatekeeper
+      # blocks. A manual run notarizes only when the secrets are there.
       - name: Bundle (Linux, macOS)
         if: runner.os != 'Windows'
         shell: bash
         env:
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-        run: scripts/bundle.sh --target ${{ matrix.target }} --out dist
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          args=(--target ${{ matrix.target }} --out dist)
+          if [[ "$RUNNER_OS" == macOS && ( "$IS_TAG" == true || -n "$MACOS_SIGN_IDENTITY" ) ]]; then
+            args+=(--notarize)
+          fi
+          scripts/bundle.sh "${args[@]}"
+
+      # Independently of the bundling scripts' own check: unpack each
+      # finished archive and require every executable, orbit-hook included
+      # (and, for a notarized macOS app, signature, ticket and Gatekeeper).
+      - name: Verify the archive
+        shell: bash
+        env:
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          shopt -s nullglob
+          archives=(dist/*.zip dist/*.tar.gz)
+          [[ ${#archives[@]} -gt 0 ]] || { echo "no archive in dist/"; exit 1; }
+          for archive in "${archives[@]}"; do
+            if [[ "$RUNNER_OS" == macOS && ( "$IS_TAG" == true || -n "$MACOS_SIGN_IDENTITY" ) ]]; then
+              scripts/verify-bundle.sh "$archive" --notarized
+            else
+              scripts/verify-bundle.sh "$archive"
+            fi
+          done
+
+      - name: Remove the signing keychain (macOS)
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: security delete-keychain "$RUNNER_TEMP/orbit-signing.keychain-db" 2>/dev/null || true
 
       - uses: actions/upload-artifact@v4
         with:

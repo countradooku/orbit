@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# The package also builds `orbit-hook` (src/bin): `cargo run -p orbit-app`
+# starts the app.
+default-run = "orbit-desktop"
 
 [[bin]]
 name = "orbit-desktop"

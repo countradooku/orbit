@@ -48,12 +48,16 @@ cargo test --workspace    # live agent tests are #[ignore]d: add -- --ignored
 ## Run
 
 ```sh
-cargo run -p orbit-app --release
+cargo run -p orbit-app --release --bin orbit-desktop
 ```
+
+(`orbit-desktop` is also the package's default binary, so `--bin` may be
+left out; the package's other binary is the `orbit-hook` helper.)
 
 Data lives in `%APPDATA%\Orbit` (Windows), `~/Library/Application Support/Orbit`
 (macOS) or `~/.local/share/Orbit` (Linux); set `ORBIT_DATA` to use another
-folder.
+folder. On macOS and Linux Orbit creates that folder owner-only (`0700`),
+since it holds every conversation and attachment.
 
 ### Compare rendering backends
 
@@ -61,7 +65,7 @@ folder.
 upstream GPUI that GPUI Kit pins:
 
 ```sh
-cargo run -p orbit-app --release --no-default-features
+cargo run -p orbit-app --release --bin orbit-desktop --no-default-features
 ```
 
 ### Run the engine elsewhere (`orbitd`)
@@ -76,7 +80,7 @@ cargo run -p orbitd --release -- --print-token
 Then point the app at it:
 
 ```sh
-ORBIT_HOST=ws://host:7840/ ORBIT_TOKEN=<token> cargo run -p orbit-app --release
+ORBIT_HOST=ws://host:7840/ ORBIT_TOKEN=<token> cargo run -p orbit-app --release --bin orbit-desktop
 ```
 
 It listens on loopback by default; reach it from other machines through an
