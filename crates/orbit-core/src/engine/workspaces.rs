@@ -15,9 +15,16 @@
 //!   for each root at that folder, only when it changed.
 //! * **Files** are read on the blocking pool, bounded, and never outside
 //!   the root (see [`fs`]).
+//! * **Worktrees** through a thread's life: where it starts, setup in a
+//!   terminal, a missing folder made again, and the cleanup policies (see
+//!   [`worktrees`]).
+//! * **History**: repositories other agents worked in, for the welcome
+//!   page (see [`history`]).
 
 pub(crate) mod fs;
+mod history;
 mod import;
+pub(crate) mod worktrees;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -37,6 +44,7 @@ pub(crate) struct WorkspacesState {
     by_folder: HashMap<PathBuf, GitSummary>,
     runs: HashMap<(ThreadId, String), TargetRun>,
     run_terms: HashMap<TermId, (ThreadId, String)>,
+    pub(crate) worktrees: worktrees::WorktreesState,
 }
 
 impl WorkspacesState {
@@ -108,6 +116,19 @@ impl Orchestrator {
                     return Outcome::Ready(Err(format!("“{target}” is not running.")));
                 }
                 Outcome::Ready(Ok(Reply::Done))
+            }
+            WorkspaceCommand::Worktrees { project } => Outcome::Deferred(self.list_worktrees(project)),
+            WorkspaceCommand::WorkLocally { thread } => self.work_locally(thread).into(),
+            WorkspaceCommand::FindRepos => {
+                let known: Vec<PathBuf> = self.store.projects().iter().map(|p| PathBuf::from(&p.path)).collect();
+                Outcome::Deferred(Box::pin(async move {
+                    tokio::task::spawn_blocking(move || {
+                        let dirs = history::HistoryDirs::from_env(dirs::home_dir().as_deref());
+                        Reply::Workspace(WorkspaceReply::Repos(history::find_repos(&dirs, &known, std::time::SystemTime::now())))
+                    })
+                    .await
+                    .map_err(|e| format!("Couldn’t read the agents’ history: {e}"))
+                }))
             }
         }
     }
@@ -293,27 +314,43 @@ impl Orchestrator {
 
     fn run_target(&mut self, thread_id: ThreadId, name: String, cols: u16, rows: u16) -> CommandResult {
         let thread = self.store.thread(thread_id).cloned().ok_or("That thread no longer exists.")?;
-        let project = thread.project.ok_or("This thread has no project, so it has no run targets.")?;
-        let config = self.project_config(project);
-        let target = config.target(&name).cloned().ok_or_else(|| format!("The project has no target named “{name}”."))?;
         if thread.status == ThreadStatus::Starting && thread.workspace.worktree.is_none() {
             return Err("The thread’s worktree is still being set up.".into());
         }
+        // The setup script runs again from its tab.
+        if name == SETUP_TARGET {
+            return self.start_setup(thread_id).map(|run| Reply::Workspace(WorkspaceReply::Run(Box::new(run))));
+        }
+        let project = thread.project.ok_or("This thread has no project, so it has no run targets.")?;
+        let config = self.project_config(project);
+        let target = config.target(&name).cloned().ok_or_else(|| format!("The project has no target named “{name}”."))?;
+        let size = TermSize::new(if cols == 0 { 160 } else { cols.max(2) }, if rows == 0 { 40 } else { rows.max(1) });
+        let url = expand_port(&target.url, thread.workspace.port_base);
+        let state = self.open_run_sized(thread_id, name, target.command, url, size)?;
+        Ok(Reply::Workspace(WorkspaceReply::Run(Box::new(state))))
+    }
+
+    /// Runs `command` in the thread's workspace in an engine-owned terminal,
+    /// as the run `name` (restarting it if it runs).
+    pub(crate) fn open_run(&mut self, thread: ThreadId, name: String, command: String, url: Option<String>) -> Result<TargetRun, String> {
+        self.open_run_sized(thread, name, command, url, TermSize::new(160, 40))
+    }
+
+    fn open_run_sized(&mut self, thread_id: ThreadId, name: String, command: String, url: Option<String>, size: TermSize) -> Result<TargetRun, String> {
+        let thread = self.store.thread(thread_id).cloned().ok_or("That thread no longer exists.")?;
         // Running again restarts.
-        self.stop_target(thread_id, &name);
+        self.stop_run(thread_id, &name);
         let cwd = self.workspace_dir(&thread);
-        let mut shell = super::cli::command_shell(&target.command);
+        let mut shell = super::cli::command_shell(&command);
         for (key, value) in self.workspace_env(&thread) {
             shell = shell.env(key, value);
         }
-        let size = TermSize::new(if cols == 0 { 160 } else { cols.max(2) }, if rows == 0 { 40 } else { rows.max(1) });
-        let url = expand_port(&target.url, thread.workspace.port_base);
         let now = now_ms();
         let state = match self.terminals.open(&cwd, size, Some(shell)) {
             Ok(term) => {
                 // Kept like any command terminal: readable later, answered
                 // when it asks for the cursor with no screen attached.
-                self.cli.record(term, target.command.clone(), cwd.display().to_string());
+                self.cli.record(term, command.clone(), cwd.display().to_string());
                 self.workspaces.run_terms.insert(term, (thread_id, name.clone()));
                 TargetRun { thread: thread_id, target: name.clone(), term: Some(term), status: TargetStatus::Running, url, started_ms: now, ended_ms: None }
             }
@@ -321,7 +358,7 @@ impl Orchestrator {
                 thread: thread_id,
                 target: name.clone(),
                 term: None,
-                status: TargetStatus::Failed { message: format!("Couldn’t start “{}”: {err}", target.command) },
+                status: TargetStatus::Failed { message: format!("Couldn’t start “{command}”: {err}") },
                 url,
                 started_ms: now,
                 ended_ms: Some(now),
@@ -329,11 +366,20 @@ impl Orchestrator {
         };
         self.workspaces.runs.insert((thread_id, name), state.clone());
         self.emit(Event::RunChanged(Box::new(state.clone())));
-        Ok(Reply::Workspace(WorkspaceReply::Run(Box::new(state))))
+        Ok(state)
     }
 
-    /// Stops a running target; `false` when it was not running.
+    /// Stops a running target; `false` when it was not running. Stopping
+    /// the setup script lets the thread go on without it.
     fn stop_target(&mut self, thread: ThreadId, name: &str) -> bool {
+        let stopped = self.stop_run(thread, name);
+        if stopped && name == SETUP_TARGET {
+            self.setup_ended(thread, None, true);
+        }
+        stopped
+    }
+
+    fn stop_run(&mut self, thread: ThreadId, name: &str) -> bool {
         let key = (thread, name.to_owned());
         let Some(state) = self.workspaces.runs.get_mut(&key).filter(|s| s.status.is_running()) else { return false };
         state.status = TargetStatus::Stopped;
@@ -352,7 +398,7 @@ impl Orchestrator {
     pub(crate) fn stop_thread_runs(&mut self, thread: ThreadId) {
         let names: Vec<String> = self.workspaces.runs.keys().filter(|(t, _)| *t == thread).map(|(_, n)| n.clone()).collect();
         for name in names {
-            self.stop_target(thread, &name);
+            self.stop_run(thread, &name);
             self.workspaces.runs.remove(&(thread, name));
         }
     }
@@ -368,6 +414,9 @@ impl Orchestrator {
         state.ended_ms = Some(now_ms());
         let state = state.clone();
         self.emit(Event::RunChanged(Box::new(state)));
+        if key.1 == SETUP_TARGET {
+            self.setup_ended(key.0, code, false);
+        }
     }
 
     // ── Git status ───────────────────────────────────────────────────────

@@ -20,6 +20,10 @@ pub const MAX_READ_TEXT: u32 = 8 * 1024 * 1024;
 pub const MAX_READ_IMAGE: u32 = 16 * 1024 * 1024;
 /// Entries one [`WorkspaceCommand::ListDir`] returns at most.
 pub const MAX_DIR_ENTRIES: usize = 5_000;
+/// The name a worktree's setup script runs under, as a [`TargetRun`] beside
+/// the project's own targets: its output and exit code show in the thread's
+/// terminal dock. No project target may take this name.
+pub const SETUP_TARGET: &str = "Worktree setup";
 
 /// How a project is set up, beyond its name, folder, base branch and
 /// worktree scripts (which live on [`crate::Project`]).
@@ -74,7 +78,8 @@ impl ProjectConfig {
         self.include.dedup();
         self.ports = self.ports.min(100);
         self.targets.retain(|t| !t.name.trim().is_empty() && !t.command.trim().is_empty());
-        let mut names: Vec<String> = Vec::new();
+        // The setup script's run has a name of its own.
+        let mut names: Vec<String> = vec![SETUP_TARGET.to_owned()];
         for target in &mut self.targets {
             target.name = target.name.trim().to_owned();
             target.command = target.command.trim().to_owned();
@@ -334,8 +339,68 @@ pub enum WorkspaceCommand {
     /// Starts a run target in the thread's workspace, restarting it if it
     /// runs. Replies [`WorkspaceReply::Run`].
     Run { thread: ThreadId, target: String, cols: u16, rows: u16 },
-    /// Stops a running target.
+    /// Stops a running target. Stopping [`SETUP_TARGET`] while the thread
+    /// waits for it skips the rest of the setup: queued messages go out.
     Stop { thread: ThreadId, target: String },
+    /// The worktrees threads work in (a project's, or every project's):
+    /// their branch, the threads in each, latest activity and uncommitted
+    /// changes. Replies [`WorkspaceReply::Worktrees`].
+    Worktrees { project: Option<ProjectId> },
+    /// A thread whose worktree is being made, or failed to be made, works in
+    /// the project's own checkout instead; a worktree made meanwhile is
+    /// removed. Queued messages go out.
+    WorkLocally { thread: ThreadId },
+    /// Repositories Claude Code, Codex and Pi worked in during the last
+    /// month, read from their session history (never changed), that are not
+    /// projects yet. Replies [`WorkspaceReply::Repos`].
+    FindRepos,
+}
+
+/// Where a new thread works; see [`crate::Command::CreateThreadAt`].
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum ThreadPlace {
+    /// The project's own checkout.
+    Checkout,
+    /// A new worktree on a new branch that starts from `base` (`None`: the
+    /// project's base branch).
+    NewWorktree { base: Option<String> },
+    /// A worktree another thread of the project works in, shared with it.
+    Worktree { path: String },
+}
+
+/// A worktree threads work in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct WorktreeEntry {
+    pub project: Option<ProjectId>,
+    /// Absolute path.
+    pub path: String,
+    pub branch: Option<String>,
+    /// The threads working in it, most recently active first; empty when
+    /// its thread was deleted and the worktree kept.
+    pub threads: Vec<ThreadId>,
+    /// Latest activity of its threads (Unix ms).
+    pub active_ms: u64,
+    /// Files with uncommitted changes; `None` when it couldn't be read.
+    pub changed: Option<u32>,
+    /// The folder is on disk (a removed one comes back on the next turn).
+    pub exists: bool,
+}
+
+/// A repository an agent worked in, found in its session history.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct FoundRepo {
+    /// The repository's root folder.
+    pub path: String,
+    pub name: String,
+    /// Which agents worked there.
+    pub agents: Vec<crate::model::ProviderKind>,
+    /// Sessions found there.
+    pub sessions: u32,
+    /// The newest session's last write (Unix ms).
+    pub last_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -350,6 +415,9 @@ pub enum WorkspaceReply {
     /// names the files that contributed.
     Imported { project: Box<crate::model::Project>, config: Box<ProjectConfig>, sources: Vec<String> },
     Run(Box<TargetRun>),
+    Worktrees(Vec<WorktreeEntry>),
+    /// Newest first.
+    Repos(Vec<FoundRepo>),
 }
 
 /// Replaces `$PORT` / `${PORT}` in a target's address with the worktree's
@@ -393,6 +461,13 @@ mod tests {
         assert_eq!(names, vec!["Dev", "dev 2"]);
         assert_eq!(config.ports, 100);
         assert_eq!(config.clone().sanitized(), config);
+        // The setup script's run keeps its name to itself.
+        let taken = ProjectConfig {
+            targets: vec![ProjectTarget { name: SETUP_TARGET.into(), command: "make".into(), ..Default::default() }],
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(taken.targets[0].name, format!("{SETUP_TARGET} 2"));
     }
 
     #[test]

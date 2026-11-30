@@ -17,7 +17,7 @@ use crate::provider::{
     AgentEvent, BlockKind, EventSender, PromptAttachment, SessionHandle, SessionInput, SessionSpec,
     TurnOutcome,
 };
-use crate::git::{BranchCleanup, Git, NewWorktree, RemoveWorktree, TreeId, WorktreeExtras};
+use crate::git::{Git, TreeId};
 use crate::store::Store;
 use crate::terminal::{ExitSender, OutputSender, TermSize, Terminals};
 
@@ -681,30 +681,7 @@ impl Orchestrator {
                     self.unload_timeline(thread);
                 }
             }
-            Internal::WorktreeReady { thread, result, setup_log } => {
-                if self.store.thread(thread).is_none() {
-                    return; // deleted while it was being set up
-                }
-                match result {
-                    Ok(workspace) => {
-                        self.update_thread(thread, |t| {
-                            t.workspace = workspace;
-                            t.status = ThreadStatus::Idle;
-                        });
-                        if let Some(log) = setup_log {
-                            self.notice(thread, NoticeLevel::Warning, format!("The setup script failed:\n{log}"));
-                        }
-                        self.start_next_queued(thread);
-                        if self.open.contains(&thread) {
-                            self.watch_workspace(thread);
-                        }
-                    }
-                    Err(message) => {
-                        self.notice(thread, NoticeLevel::Error, message.clone());
-                        self.update_thread(thread, |t| t.status = ThreadStatus::Failed { message });
-                    }
-                }
-            }
+            Internal::WorktreeReady { thread, result, setup_log } => self.worktree_ready(thread, result, setup_log),
             Internal::SnoozeEnded { thread, until } => {
                 // Ignore timers for snoozes that were changed since.
                 if self.store.thread(thread).is_some_and(|t| t.snoozed_until == Some(until)) {
@@ -787,6 +764,11 @@ impl Orchestrator {
                 Ok(Reply::Done)
             }
             Command::CreateThread { project, config, worktree } => self.create_thread(project, config, worktree),
+            Command::CreateThreadAt { project, config, place } => self.create_thread_at(project, config, place),
+            Command::DeleteThreadWith { id, worktree } => {
+                use super::workspaces::worktrees::WorktreeFate;
+                self.delete_thread_with(id, if worktree { WorktreeFate::Remove } else { WorktreeFate::Keep })
+            }
             Command::UpdateThread { id, patch } => self.patch_thread(id, patch),
             Command::DeleteThread { id } => self.delete_thread(id),
             Command::ForkThread { id, at } => self.fork_thread(id, at),
@@ -967,49 +949,9 @@ impl Orchestrator {
 
     /// Like [`Self::create_worktree`], branching from `base` (`None`: the
     /// main checkout's HEAD).
+    /// The setup script then runs in a terminal (`workspaces/worktrees.rs`).
     pub(crate) fn create_worktree_from(&mut self, thread: ThreadId, project: Project, base: Option<String>) {
-        let (git, tx) = (self.git.clone(), self.internal_tx.clone());
-        let branch = worktree_branch(thread);
-        let config = self.project_config(project.id);
-        let extras = WorktreeExtras {
-            env: config.env.iter().map(|v| (v.name.clone(), v.value.clone())).collect(),
-            include: config.include.clone(),
-            ports: (config.ports > 0).then_some(config.ports),
-        };
-        tokio::spawn(async move {
-            let mut log = String::new();
-            let mut on_output = |_: crate::git::OutputStream, line: &str| {
-                if log.len() < 16 * 1024 {
-                    log.push_str(line);
-                    log.push('\n');
-                }
-            };
-            let spec = NewWorktree {
-                project_root: PathBuf::from(&project.path),
-                thread,
-                branch,
-                base,
-                path: None,
-                setup: project.scripts.setup.clone(),
-            };
-            let result = git.create_worktree_with(spec, extras, &mut on_output).await;
-            let (result, setup_log) = match result {
-                Ok(info) => {
-                    let failed = info.setup.as_ref().is_some_and(|s| s.code != Some(0));
-                    let setup_log = info.setup.as_ref().map(|s| s.tail.clone()).filter(|_| failed);
-                    (
-                        Ok(Workspace {
-                            branch: Some(info.record.branch.clone()),
-                            worktree: Some(info.record.path.display().to_string()),
-                            port_base: Some(info.record.port_base),
-                        }),
-                        setup_log,
-                    )
-                }
-                Err(err) => (Err(format!("Couldn’t create the worktree: {err}")), None),
-            };
-            let _ = tx.send(Internal::WorktreeReady { thread, result, setup_log });
-        });
+        self.spawn_worktree(thread, project, worktree_branch(thread), base, None);
     }
 
     pub(crate) fn patch_thread(&mut self, id: ThreadId, patch: ThreadPatch) -> CommandResult {
@@ -1050,6 +992,10 @@ impl Orchestrator {
                 t.woke = false;
             }
         });
+        // Settling or archiving may let the worktree go (cleanup policies).
+        if patch.settled == Some(true) || patch.archived == Some(true) {
+            self.worktree_policy_check(id);
+        }
         if let Some(Some(until)) = patch.snooze_until {
             let wait = Duration::from_millis(until.saturating_sub(now_ms()));
             let tx = self.internal_tx.clone();
@@ -1068,19 +1014,12 @@ impl Orchestrator {
     }
 
     pub(crate) fn delete_thread(&mut self, id: ThreadId) -> CommandResult {
-        if let Some(thread) = self.store.thread(id)
-            && let Some(path) = thread.workspace.worktree.clone()
-        {
-            let teardown = thread.project.and_then(|p| self.store.project(p)).and_then(|p| p.scripts.teardown.clone());
-            let env = thread.project.map(|p| self.project_config(p).env).unwrap_or_default();
-            let env = env.into_iter().map(|v| (v.name, v.value)).collect();
-            let git = self.git.clone();
-            tokio::spawn(async move {
-                let opts = RemoveWorktree { teardown, branch: BranchCleanup::DeleteIfMerged, force: true, env };
-                if let Err(err) = git.remove_worktree(Path::new(&path), opts, &mut |_, _| {}).await {
-                    log::warn!("removing worktree {path}: {err}");
-                }
-            });
+        self.delete_thread_with(id, super::workspaces::worktrees::WorktreeFate::Policy)
+    }
+
+    pub(crate) fn delete_thread_with(&mut self, id: ThreadId, worktree: super::workspaces::worktrees::WorktreeFate) -> CommandResult {
+        if let Some(thread) = self.store.thread(id).cloned() {
+            self.dispose_worktree(&thread, worktree);
         }
         if let Some(repo) = self.store.thread(id).and_then(|t| self.repo_of(t)) {
             let git = self.git.clone();
@@ -1184,9 +1123,12 @@ impl Orchestrator {
         }
         self.store.load_timeline(thread_id).map_err(|e| e.to_string())?;
         let in_turn = self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some());
+        // A worktree folder that went away is made again first.
+        let restoring = !in_turn && self.restore_worktree_if_missing(&thread);
         // Between a turn's end and its snapshot nothing can be steered; new
         // messages queue behind the snapshot instead.
         let busy = in_turn
+            || restoring
             || self.runtimes.get(&thread_id).is_some_and(|r| r.checkpointing)
             || thread.status == ThreadStatus::Starting;
         let rate_limited = matches!(thread.status, ThreadStatus::RateLimited { .. });
@@ -1359,7 +1301,9 @@ impl Orchestrator {
         // A turn already runs (a failover resent the limited one), or the
         // thread waits for its usage limit: the queue keeps until then.
         let limited = matches!(self.store.thread(thread_id).map(|t| &t.status), Some(ThreadStatus::RateLimited { .. }));
-        if limited || self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some()) {
+        // A worktree being made (or set up) holds the queue until it's ready.
+        let starting = self.store.thread(thread_id).is_some_and(|t| t.status == ThreadStatus::Starting);
+        if limited || starting || self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some()) {
             return;
         }
         let Some(next) = self.runtimes.get_mut(&thread_id).and_then(|r| r.queue.pop_front()) else { return };

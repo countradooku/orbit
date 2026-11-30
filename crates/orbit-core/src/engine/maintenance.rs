@@ -14,6 +14,10 @@
 //!   threads this engine doesn't know ([`crate::git::Git::prune_orphans`]):
 //!   another Orbit data folder may work in the same repository, and its
 //!   threads look like orphans from here.
+//! * **Worktrees.** The same sweep, and settling or archiving a thread,
+//!   apply the cleanup policies in `maintenance.worktrees` (see
+//!   `workspaces/worktrees.rs`); `Command::Maintenance` previews and runs
+//!   them on request.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -66,6 +70,14 @@ impl Orchestrator {
                 tokio::spawn(async move {
                     if let Err(err) = future.await {
                         log::debug!("checkpoint pruning: {err}");
+                    }
+                });
+            }
+            if super::workspaces::worktrees::policies_on(&self.store.settings().maintenance.worktrees) {
+                let future = self.clean_worktrees(false, None);
+                tokio::spawn(async move {
+                    if let Err(err) = future.await {
+                        log::debug!("worktree cleanup: {err}");
                     }
                 });
             }
@@ -163,6 +175,7 @@ impl Orchestrator {
                 let plan = self.prune_plan(all, true, now_ms());
                 Outcome::Deferred(self.run_prune(plan))
             }
+            MaintenanceCommand::CleanWorktrees { dry_run } => Outcome::Deferred(self.clean_worktrees(dry_run, None)),
         }
     }
 }

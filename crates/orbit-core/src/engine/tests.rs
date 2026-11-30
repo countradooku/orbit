@@ -15,6 +15,7 @@ mod review;
 mod status;
 mod teams;
 mod workspaces;
+mod worktrees;
 mod usage;
 
 /// A fake agent whose behavior is chosen by the prompt text:
