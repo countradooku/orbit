@@ -11,6 +11,7 @@
 //! * A plan to approve is Markdown with a Plan badge, clipped until
 //!   expanded; once answered it folds to one line that opens again.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -107,9 +108,10 @@ pub(crate) fn resolution_label(request: &AgentRequest, decision: &Decision) -> S
     }
 }
 
-/// The approval (not a question) the thread waits on, oldest first.
-pub(crate) fn pending_approval(thread: &Thread) -> Option<&PendingRequest> {
-    thread.pending.iter().find(|p| !matches!(p.request.kind, RequestKind::Question { .. }))
+/// The approval (not a question) the thread waits on, oldest first,
+/// leaving out those whose answer is already on its way (`sending`).
+pub(crate) fn pending_approval<'a>(thread: &'a Thread, sending: &HashSet<RequestId>) -> Option<&'a PendingRequest> {
+    thread.pending.iter().find(|p| !matches!(p.request.kind, RequestKind::Question { .. }) && !sending.contains(&p.request.id))
 }
 
 impl ThreadView {
@@ -176,9 +178,13 @@ impl ThreadView {
     }
 
     /// What you sent from the composer while an approval waits: it denies
-    /// the approval with your words. Returns false when nothing waits.
+    /// the approval with your words. Returns false when nothing waits; an
+    /// approval answered a moment ago (its answer still on its way) doesn't
+    /// count, so the message is sent instead of being dropped.
     pub(crate) fn deny_pending_with(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(request) = self.thread(cx).and_then(pending_approval).map(|p| p.request.id) else { return false };
+        let Some(request) = self.thread(cx).and_then(|t| pending_approval(t, &self.sending)).map(|p| p.request.id) else {
+            return false;
+        };
         self.decide(request, Decision::Deny { feedback: text.trim().to_owned() }, window, cx);
         true
     }
@@ -563,9 +569,14 @@ mod tests {
             created_ms: 0,
         };
         let question = RequestKind::Question { header: String::new(), question: "?".into(), options: vec![], multi_select: false };
+        let none = std::collections::HashSet::new();
         let thread = Thread { pending: vec![pending(question.clone())], ..Default::default() };
-        assert!(pending_approval(&thread).is_none());
+        assert!(pending_approval(&thread, &none).is_none());
         let thread = Thread { pending: vec![pending(question), pending(RequestKind::Plan { plan: "x".into() })], ..Default::default() };
-        assert!(matches!(pending_approval(&thread).unwrap().request.kind, RequestKind::Plan { .. }));
+        assert!(matches!(pending_approval(&thread, &none).unwrap().request.kind, RequestKind::Plan { .. }));
+        // Its answer is on its way: what you type is a message again, not
+        // a second answer that would be dropped.
+        let answering = std::collections::HashSet::from([thread.pending[1].request.id]);
+        assert!(pending_approval(&thread, &answering).is_none());
     }
 }
