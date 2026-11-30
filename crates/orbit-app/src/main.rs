@@ -239,6 +239,9 @@ fn main() {
             }
             instance::remove_endpoint_file(&quit_data_dir);
             settings::flush(cx);
+            // The window's place and a display server just chosen, which a
+            // restart reads at once.
+            display::flush(cx);
             async move {
                 for backend in backends.into_iter().flatten() {
                     backend.shutdown();

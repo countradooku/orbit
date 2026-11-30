@@ -133,12 +133,27 @@ fn read(path: &Path) -> ShellPrefs {
     std::fs::read_to_string(path).ok().and_then(|text| sonic_rs::from_str(&text).ok()).unwrap_or_default()
 }
 
+/// Writes the preferences now, on this thread, for when the process is
+/// about to end (a quit, a restart that reads them at once) and a
+/// background save could be cut off.
+pub fn save_now(cx: &App) {
+    let Some(prefs) = cx.try_global::<Prefs>() else { return };
+    // Its own temporary file: a background save may be writing the other.
+    if let Err(err) = write_via(&prefs.path, &prefs.current, "now.tmp") {
+        log::warn!("couldn’t save {}: {err}", prefs.path.display());
+    }
+}
+
 fn write(path: &Path, prefs: &ShellPrefs) -> std::io::Result<()> {
+    write_via(path, prefs, "tmp")
+}
+
+fn write_via(path: &Path, prefs: &ShellPrefs, tmp_extension: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let text = sonic_rs::to_string_pretty(prefs).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(tmp_extension);
     std::fs::write(&tmp, text)?;
     std::fs::rename(tmp, path)
 }

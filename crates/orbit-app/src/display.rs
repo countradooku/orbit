@@ -165,7 +165,10 @@ fn place_of(bounds: WindowBounds) -> WindowPlace {
 /// The pending save of the window's place: a resize sends many changes,
 /// and only where it ends up is written.
 #[derive(Default)]
-struct PendingSave(Option<Task<()>>);
+struct PendingSave {
+    place: Option<WindowPlace>,
+    _task: Option<Task<()>>,
+}
 
 impl Global for PendingSave {}
 
@@ -180,9 +183,24 @@ pub fn remember(window: &Window, cx: &mut App) {
     }
     let task = cx.spawn(async move |cx| {
         cx.background_executor().timer(Duration::from_millis(400)).await;
-        cx.update(|cx| prefs::update(cx, |p| p.window = Some(place)));
+        cx.update(save_pending);
     });
-    cx.default_global::<PendingSave>().0 = Some(task);
+    *cx.default_global::<PendingSave>() = PendingSave { place: Some(place), _task: Some(task) };
+}
+
+fn save_pending(cx: &mut App) {
+    let Some(place) = cx.try_global::<PendingSave>().and_then(|p| p.place) else { return };
+    cx.global_mut::<PendingSave>().place = None;
+    prefs::update(cx, |p| p.window = Some(place));
+}
+
+/// Before the process ends (a quit, a restart): the window's place still
+/// waiting for its save, and the preferences (a display server just
+/// chosen, say), written at once. A background save would be cut off, and
+/// a restarted Orbit reads them as soon as this one is gone.
+pub fn flush(cx: &mut App) {
+    save_pending(cx);
+    prefs::save_now(cx);
 }
 
 // ── Settings ─────────────────────────────────────────────────────────────
