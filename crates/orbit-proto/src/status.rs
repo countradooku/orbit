@@ -73,6 +73,8 @@ pub struct ThreadLive {
     /// Queued messages wait for [`crate::Command::ResumeQueue`]: the user
     /// stopped the turn ahead of them, or the host restarted.
     pub queue_held: bool,
+    /// The agent is compacting the conversation ("Compacting…").
+    pub compacting: bool,
 }
 
 impl ThreadLive {

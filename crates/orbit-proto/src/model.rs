@@ -674,6 +674,49 @@ pub enum Decision {
     AllowForSession,
     Deny { feedback: String },
     Answer { text: String },
+    /// Allow this and similar requests from now on, past this session: the
+    /// provider keeps the rule (its "always allow").
+    AllowAlways,
+    /// Decline and stop the turn.
+    Cancel,
+    /// One of the request's own [`AgentRequest::choices`], by its id.
+    Choose { id: String },
+}
+
+impl Decision {
+    /// What the decision amounts to for `request` (a chosen
+    /// [`RequestChoice`] by its kind).
+    pub fn kind(&self, request: &AgentRequest) -> ChoiceKind {
+        match self {
+            Decision::Allow => ChoiceKind::Allow,
+            Decision::AllowForSession => ChoiceKind::AllowForSession,
+            Decision::AllowAlways => ChoiceKind::AllowAlways,
+            Decision::Deny { .. } => ChoiceKind::Deny,
+            Decision::Cancel => ChoiceKind::Cancel,
+            Decision::Answer { .. } => ChoiceKind::Other,
+            Decision::Choose { id } => request.choice(id).map(|c| c.kind).unwrap_or(ChoiceKind::Other),
+        }
+    }
+}
+
+impl ChoiceKind {
+    /// Whether choosing it lets the request go ahead.
+    pub fn allows(self) -> bool {
+        matches!(self, ChoiceKind::Allow | ChoiceKind::AllowForSession | ChoiceKind::AllowAlways)
+    }
+}
+
+impl AgentRequest {
+    /// The provider's choice with this id.
+    pub fn choice(&self, id: &str) -> Option<&RequestChoice> {
+        self.choices.iter().find(|c| c.id == id)
+    }
+}
+
+impl RequestChoice {
+    pub fn new(id: impl Into<String>, label: impl Into<String>, kind: ChoiceKind) -> Self {
+        Self { id: id.into(), label: label.into(), kind }
+    }
 }
 
 /// The closing record of a turn.

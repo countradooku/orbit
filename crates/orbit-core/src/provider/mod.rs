@@ -324,7 +324,9 @@ pub enum AgentEvent {
     /// The agent's todo list or plan steps.
     Plan(Vec<PlanStep>),
     /// The agent needs the user. Answer with [`SessionInput::Resolve`].
-    Request { provider_ref: String, kind: RequestKind },
+    /// `choices` are the answers the provider offers of its own (empty when
+    /// it offers none); see [`AgentRequest::choices`].
+    Request { provider_ref: String, kind: RequestKind, choices: Vec<RequestChoice> },
     /// The runtime withdrew a request (it was cancelled or timed out).
     RequestWithdrawn { provider_ref: String },
     /// Running usage of the current turn (context fill updates as it streams).
@@ -332,6 +334,10 @@ pub enum AgentEvent {
     /// Account quota state; `utilization` is 0.0–1.0 of the current window.
     Quota { window: String, utilization: Option<f32>, resets_ms: u64, rejected: bool },
     Notice { level: NoticeLevel, text: String },
+    /// The runtime started (`true`) or finished (`false`) compacting the
+    /// conversation to free context; the thread shows "Compacting…" until
+    /// it is done or the turn ends.
+    Compacting(bool),
     /// The provider message id at the end of this turn: the rollback cursor.
     Checkpoint { provider_message: String },
     TurnFinished { outcome: TurnOutcome, usage: Usage, duration_ms: u64 },

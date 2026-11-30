@@ -120,7 +120,7 @@ async fn permissions_ask_and_remember_session_grants_without_an_allow_always_opt
     let (session, rx) = fake.start(ProviderKind::Acp, fake.spec(ThreadConfig { provider: ProviderKind::Acp, ..Default::default() }));
     session.send(SessionInput::Prompt { uuid: "u1".into(), text: "test".into(), attachments: vec![], steer: false });
     let events = until(&rx, |e| matches!(e, AgentEvent::Request { .. })).await;
-    let AgentEvent::Request { provider_ref, kind } = events.last().unwrap().clone() else { panic!() };
+    let AgentEvent::Request { provider_ref, kind, .. } = events.last().unwrap().clone() else { panic!() };
     assert_eq!(kind, RequestKind::Command { command: "cargo test".into(), cwd: fake.dir.path().display().to_string(), reason: "Run tests".into() });
     session.send(SessionInput::Resolve { provider_ref, decision: Decision::AllowForSession });
     let events = until(&rx, finished).await;

@@ -37,6 +37,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     Link, UnfoldVertical,
     // Composer: what the send button does, starred models.
     ListPlus, CornerUpRight, Play, MessageSquareX, SendToBack, Star,
+    // Timeline: attachments and context, the image viewer, code blocks.
+    MessagesSquare, SquareTerminal, MessageSquareText, ClipboardPaste, Image, ImageOff, ZoomIn, ZoomOut,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

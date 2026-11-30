@@ -267,8 +267,10 @@ pub enum Command {
     Send { thread: ThreadId, text: String, attachments: Vec<Attachment>, steer: bool },
     /// Replace a queued message, or remove it with empty text.
     EditQueued { thread: ThreadId, item: ItemId, text: String },
-    /// Remove the timeline after `item` and send `text` in its place.
-    EditAndResend { thread: ThreadId, item: ItemId, text: String },
+    /// Remove the timeline from `item` on and send `text` and
+    /// `attachments` in its place. Refused, with nothing removed, when the
+    /// new message could not be sent (an archived thread, an empty message).
+    EditAndResend { thread: ThreadId, item: ItemId, text: String, attachments: Vec<Attachment> },
     Interrupt { thread: ThreadId },
     /// End the agent's process now, for when Stop did not take. The turn
     /// ends as stopped; the next message resumes the session.
@@ -417,6 +419,10 @@ pub enum Command {
     /// Sends the queued messages a Stop or a restart held, oldest first.
     /// Replies `Done`; a thread with nothing held is left as it is.
     ResumeQueue { thread: ThreadId },
+    /// A thread waiting out a usage limit stops waiting: it is not retried
+    /// at the reset, and what it queued stays queued until sent. Refused
+    /// when the thread is not waiting for a limit.
+    CancelAutoResume { thread: ThreadId },
 }
 
 /// Storage upkeep on request (Settings › Maintenance).
@@ -674,6 +680,7 @@ mod tests {
                     detail: "Bash".into(),
                 }],
                 queue_held: true,
+                compacting: true,
             }),
         };
         assert!(!live.is_durable());

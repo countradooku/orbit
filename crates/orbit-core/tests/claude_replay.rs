@@ -59,7 +59,7 @@ fn replay_with(
         r.replies.append(&mut out.replies);
         for event in produced {
             let answer = match &event {
-                AgentEvent::Request { provider_ref, kind } => decide(provider_ref, kind).map(|d| (provider_ref.clone(), d)),
+                AgentEvent::Request { provider_ref, kind, .. } => decide(provider_ref, kind).map(|d| (provider_ref.clone(), d)),
                 _ => None,
             };
             r.events.push(event);
@@ -135,13 +135,14 @@ fn sig(e: &AgentEvent) -> String {
             let s: Vec<String> = steps.iter().map(|s| format!("{:?}:{}", s.state, s.text)).collect();
             format!("Plan {s:?}")
         }
-        AgentEvent::Request { provider_ref, kind } => format!("Request {provider_ref} {}", request_sig(kind)),
+        AgentEvent::Request { provider_ref, kind, .. } => format!("Request {provider_ref} {}", request_sig(kind)),
         AgentEvent::RequestWithdrawn { provider_ref } => format!("Withdrawn {provider_ref}"),
         AgentEvent::Usage(u) => format!("Usage ctx={} window={}", u.context_tokens, u.context_window),
         AgentEvent::Quota { window, utilization, resets_ms, rejected } => {
             format!("Quota {window} {utilization:?} {resets_ms} rejected={rejected}")
         }
         AgentEvent::Notice { level, text } => format!("Notice {level:?} {text}"),
+        AgentEvent::Compacting(on) => format!("Compacting {on}"),
         AgentEvent::Checkpoint { provider_message } => format!("Checkpoint {provider_message}"),
         AgentEvent::TurnFinished { outcome, usage, .. } => format!(
             "TurnFinished {outcome:?} cost={} ctx={} window={} in={} out={} cr={} cw={}",
@@ -545,4 +546,70 @@ fn force_finish_withdraws_open_requests() {
     let s = sigs(&out.events);
     assert!(s.contains(&"Withdrawn f1dd1c66-c4b1-44f9-be13-a464a18fe255".to_owned()), "{s:#?}");
     assert!(s.last().unwrap().starts_with("TurnFinished Interrupted"), "{s:#?}");
+}
+
+#[test]
+fn questions_carry_their_header_and_option_previews() {
+    let r = replay("question_previews_and_choices.jsonl", "/repo");
+    let question = r.events.iter().find_map(|e| match e {
+        AgentEvent::Request { kind: RequestKind::Question { header, question, options, .. }, .. } => Some((header, question, options)),
+        _ => None,
+    });
+    let (header, question, options) = question.expect("the question is raised");
+    assert_eq!(header, "Layout");
+    assert_eq!(question, "Which layout should the settings page use?");
+    assert!(options[0].preview.contains("| Groups | Settings  |"), "{:?}", options[0].preview);
+    assert_eq!(options[1].preview, "```\n[ General | Appearance ]\n```", "the `markdown` spelling is read too");
+    assert_eq!(options[2].preview, "");
+    assert_eq!(options[2].description, "Everything in one scroll");
+}
+
+#[test]
+fn permission_suggestions_become_choices_and_a_choice_applies_its_suggestion() {
+    let choices = |r: &Replay| {
+        r.events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::Request { provider_ref, choices, .. } if provider_ref == "p-1" => Some(choices.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let r = replay_with("question_previews_and_choices.jsonl", "/repo", Access::Ask, |_| {}, |provider_ref, _| {
+        (provider_ref == "p-1").then(|| Decision::Choose { id: "s0".into() })
+    });
+    let offered: Vec<(String, ChoiceKind)> = choices(&r).into_iter().map(|c| (c.label, c.kind)).collect();
+    assert_eq!(
+        offered,
+        vec![
+            ("Allow".to_owned(), ChoiceKind::Allow),
+            ("Always allow Bash(npm test:*) in this project".to_owned(), ChoiceKind::AllowAlways),
+            ("Allow all edits this session".to_owned(), ChoiceKind::AllowForSession),
+            ("Deny".to_owned(), ChoiceKind::Deny),
+            ("Deny and stop".to_owned(), ChoiceKind::Cancel),
+        ]
+    );
+    let resp = reply(r.replies.last().unwrap());
+    assert_eq!(resp["response"]["behavior"].as_str(), Some("allow"));
+    let perms = resp["response"]["updatedPermissions"].as_array().unwrap();
+    assert_eq!(perms.len(), 1, "only the chosen suggestion");
+    assert_eq!(perms[0]["destination"].as_str(), Some("localSettings"));
+    assert_eq!(perms[0]["rules"][0]["ruleContent"].as_str(), Some("npm test:*"));
+
+    // Always allow without a choice keeps a scoped rule past the session.
+    let r = replay_with("question_previews_and_choices.jsonl", "/repo", Access::Ask, |_| {}, |provider_ref, _| {
+        (provider_ref == "p-1").then_some(Decision::AllowAlways)
+    });
+    let resp = reply(r.replies.last().unwrap());
+    let perms = resp["response"]["updatedPermissions"].as_array().unwrap();
+    assert_eq!(perms[0]["destination"].as_str(), Some("localSettings"));
+    assert_eq!(perms[0]["rules"][0]["ruleContent"].as_str(), Some("npm test:*"));
+
+    // Deny and stop interrupts the turn.
+    let r = replay_with("question_previews_and_choices.jsonl", "/repo", Access::Ask, |_| {}, |provider_ref, _| {
+        (provider_ref == "p-1").then_some(Decision::Cancel)
+    });
+    let resp = reply(r.replies.last().unwrap());
+    assert_eq!(resp["response"]["behavior"].as_str(), Some("deny"));
+    assert_eq!(resp["response"]["interrupt"].as_bool(), Some(true));
 }

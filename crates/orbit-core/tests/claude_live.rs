@@ -79,7 +79,7 @@ async fn real_cli_initialize_prompt_approval_and_interrupt() {
         "Use the Write tool to create a file named orbit.txt containing exactly: ok. Then reply with only the word done."
     )));
     let request = wait_for(&rx, "the write approval", 90, |e| match e {
-        AgentEvent::Request { provider_ref, kind: RequestKind::FileChange { path, diff } } => {
+        AgentEvent::Request { provider_ref, kind: RequestKind::FileChange { path, diff }, .. } => {
             assert!(path.ends_with("orbit.txt"), "{path}");
             assert!(diff.contains("+ok"), "{diff}");
             Some(provider_ref.clone())
@@ -104,7 +104,7 @@ async fn real_cli_initialize_prompt_approval_and_interrupt() {
     let command = if cfg!(windows) { "ping -n 30 127.0.0.1" } else { "sleep 30" };
     assert!(session.send(prompt(&format!("Run the shell command `{command}` with the Bash tool, then reply done."))));
     let request = wait_for(&rx, "the command approval", 90, |e| match e {
-        AgentEvent::Request { provider_ref, kind: RequestKind::Command { command: c, .. } } => {
+        AgentEvent::Request { provider_ref, kind: RequestKind::Command { command: c, .. }, .. } => {
             assert!(c.contains("127.0.0.1") || c.contains("sleep"), "{c}");
             Some(provider_ref.clone())
         }

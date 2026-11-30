@@ -619,6 +619,9 @@ impl Hub {
             Decision::AllowForSession => "Approved for this session".to_owned(),
             Decision::Deny { .. } => "Denied".to_owned(),
             Decision::Answer { text } => format!("Answered: {}", text.lines().collect::<Vec<_>>().join(", ")),
+            Decision::AllowAlways => "Always allowed".to_owned(),
+            Decision::Cancel => "Denied and stopped".to_owned(),
+            Decision::Choose { .. } => "Answered".to_owned(),
         };
         let mut msg = asked.msg.clone();
         msg.buttons.clear();

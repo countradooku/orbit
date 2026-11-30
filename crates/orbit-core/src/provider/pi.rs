@@ -361,12 +361,13 @@ impl Session {
                     return;
                 }
                 let Some((id, method)) = self.asks.remove(&provider_ref) else { return };
+                let allows = matches!(decision, Decision::Allow | Decision::AllowForSession | Decision::AllowAlways);
                 let response = match (method.as_str(), decision) {
-                    ("confirm", Decision::Allow | Decision::AllowForSession) => json!({"confirmed": true}),
+                    ("confirm", _) if allows => json!({"confirmed": true}),
                     ("confirm", _) => json!({"confirmed": false}),
                     (_, Decision::Answer { text }) => json!({"value": text}),
-                    (_, Decision::Allow | Decision::AllowForSession) => json!({"confirmed": true}),
-                    (_, Decision::Deny { .. }) => json!({"cancelled": true}),
+                    _ if allows => json!({"confirmed": true}),
+                    _ => json!({"cancelled": true}),
                 };
                 self.ui_response(&id, response);
             }
@@ -472,6 +473,7 @@ impl Session {
                 provider_ref,
                 // Reads "Use Pi without approvals?" on the request card.
                 kind: RequestKind::Tool { name: "Pi without approvals".into(), input },
+                choices: Vec::new(),
             });
             return;
         }
@@ -485,12 +487,14 @@ impl Session {
     /// The user's answer to a consent request.
     fn on_consent(&mut self, decision: Decision) {
         match decision {
-            Decision::Allow | Decision::AllowForSession => {
-                self.consented |= decision == Decision::AllowForSession;
+            Decision::Allow | Decision::AllowForSession | Decision::AllowAlways => {
+                self.consented |= decision != Decision::Allow;
                 let Some((_, (uuid, text, attachments))) = self.held.take() else { return };
                 self.send_prompt(uuid, text, attachments);
             }
-            Decision::Deny { .. } | Decision::Answer { .. } => self.cancel_held(TurnOutcome::Interrupted),
+            Decision::Deny { .. } | Decision::Answer { .. } | Decision::Cancel | Decision::Choose { .. } => {
+                self.cancel_held(TurnOutcome::Interrupted)
+            }
         }
     }
 
@@ -618,6 +622,13 @@ impl Session {
             }
             "setWidget" | "setStatus" | "setTitle" => return,
             "confirm" => RequestKind::Tool { name: if title.is_empty() { "Pi asks".into() } else { title.clone() }, input: body },
+            // The title is the question's header when a message says more.
+            "select" if !title.is_empty() && !body.is_empty() => RequestKind::Question {
+                header: title.clone(),
+                question: body,
+                options: array(message, "options").filter_map(|o| o.as_str().map(str::to_owned).or_else(|| str_of(o, "label"))).map(QuestionOption::from).collect(),
+                multi_select: false,
+            },
             "select" => RequestKind::Question {
                 header: String::new(),
                 question: text,
@@ -628,7 +639,7 @@ impl Session {
         };
         let provider_ref = format!("pi-{id}");
         self.asks.insert(provider_ref.clone(), (id, method));
-        self.emit(AgentEvent::Request { provider_ref, kind });
+        self.emit(AgentEvent::Request { provider_ref, kind, choices: Vec::new() });
     }
 
     fn on_message_update(&mut self, message: &Value) {

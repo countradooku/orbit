@@ -447,6 +447,9 @@ impl Printer {
                         Decision::Deny { feedback } if feedback.is_empty() => "denied".to_owned(),
                         Decision::Deny { feedback } => format!("denied: {feedback}"),
                         Decision::Answer { text } => format!("answered: {}", json::one_line(text, 100)),
+                        Decision::AllowAlways => "always allowed".to_owned(),
+                        Decision::Cancel => "denied and stopped".to_owned(),
+                        Decision::Choose { id } => format!("chose {id}"),
                     };
                     format!("  ? {} → {what}\n", json::request_summary(&r.kind))
                 }

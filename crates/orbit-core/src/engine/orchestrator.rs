@@ -807,7 +807,7 @@ impl Orchestrator {
             }
             Command::Send { thread, text, attachments, steer } => self.send(thread, text, attachments, steer),
             Command::EditQueued { thread, item, text } => self.edit_queued(thread, item, text),
-            Command::EditAndResend { thread, item, text } => self.edit_and_resend(thread, item, text),
+            Command::EditAndResend { thread, item, text, attachments } => self.edit_and_resend(thread, item, text, attachments),
             Command::Interrupt { thread } => {
                 self.hold_queue(thread);
                 self.interrupt(thread)
@@ -818,6 +818,7 @@ impl Orchestrator {
             }
             Command::ResumeQueue { thread } => self.resume_queue(thread),
             Command::Retry { thread } => self.retry(thread),
+            Command::CancelAutoResume { thread } => self.cancel_auto_resume(thread),
             Command::ReadBlob { hash } => futures_block_on(self.read_blob(hash)),
             Command::Resolve { thread, request, decision } => self.resolve_guarded(thread, request, decision),
             Command::Search { query, limit } => {
@@ -1379,10 +1380,27 @@ impl Orchestrator {
         Ok(Reply::Done)
     }
 
-    pub(crate) fn edit_and_resend(&mut self, thread_id: ThreadId, item_id: ItemId, text: String) -> CommandResult {
+    pub(crate) fn edit_and_resend(
+        &mut self,
+        thread_id: ThreadId,
+        item_id: ItemId,
+        text: String,
+        attachments: Vec<Attachment>,
+    ) -> CommandResult {
         if self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some()) {
             return Err("Stop the current turn before editing an earlier message.".into());
         }
+        // Everything `send` would refuse is refused before anything is
+        // removed: a refused edit leaves the thread as it was.
+        let thread = self.store.thread(thread_id).cloned().ok_or("That thread no longer exists.")?;
+        if thread.archived {
+            return Err("This thread is archived. Unarchive it to continue.".into());
+        }
+        if text.trim().is_empty() && attachments.is_empty() {
+            return Err("Write a message first.".into());
+        }
+        validate_message(&text, &attachments)?;
+        self.plugin_prompt_gate(thread_id, &text)?;
         let (target_turn, removed, cursor) = {
             let timeline = self.store.load_timeline(thread_id).map_err(|e| e.to_string())?;
             let ix = timeline.items().iter().position(|i| i.id == item_id).ok_or("That message no longer exists.")?;
@@ -1415,7 +1433,7 @@ impl Orchestrator {
                 t.session = None;
             }
         });
-        self.send(thread_id, text, Vec::new(), false)
+        self.send(thread_id, text, attachments, false)
     }
 
     pub(crate) fn interrupt(&mut self, thread: ThreadId) -> CommandResult {
@@ -1443,6 +1461,13 @@ impl Orchestrator {
             .thread(thread)
             .and_then(|t| t.pending.iter().find(|p| p.request.id == request).cloned())
             .ok_or("That request was already answered.")?;
+        // A provider reads a choice it doesn't know as its own default (Claude
+        // Code allows), so only the request's own choices are passed on.
+        if let Decision::Choose { id } = &decision
+            && pending.request.choice(id).is_none()
+        {
+            return Err("That answer isn’t one the agent offered.".into());
+        }
         let provider_ref = pending.request.provider_ref.clone();
         let delivered = self
             .runtimes
@@ -1772,11 +1797,11 @@ impl Orchestrator {
                     t.plan = Some(id);
                 }
             }
-            AgentEvent::Request { provider_ref, kind } => {
+            AgentEvent::Request { provider_ref, kind, choices } => {
                 let turn = self.active_turn_number(thread_id).unwrap_or_else(|| {
                     self.store.thread(thread_id).map(|t| t.turns).unwrap_or(0)
                 });
-                let request = AgentRequest { id: RequestId::new(), provider_ref: provider_ref.clone(), kind, resolution: None, choices: Vec::new() };
+                let request = AgentRequest { id: RequestId::new(), provider_ref: provider_ref.clone(), kind, resolution: None, choices };
                 let item = Item { id: ItemId::new(), turn, status: ItemStatus::Streaming, body: ItemBody::Request(request.clone()) };
                 let pending = PendingRequest { item: item.id, request: request.clone(), created_ms: now_ms() };
                 if let Some(t) = self.runtimes.get_mut(&thread_id).and_then(|r| r.turn.as_mut()) {
@@ -1825,6 +1850,8 @@ impl Orchestrator {
                 }
             }
             AgentEvent::Notice { level, text } => self.notice(thread_id, level, text),
+            // Live state only (`status_on_agent`).
+            AgentEvent::Compacting(_) => {}
             AgentEvent::Checkpoint { provider_message } => {
                 if let Some(t) = self.runtimes.get_mut(&thread_id).and_then(|r| r.turn.as_mut()) {
                     t.cursor = Some(provider_message);

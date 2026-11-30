@@ -2,7 +2,6 @@
 //! to before a turn (with undo), and editing a message with its files.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogClose};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::notification::Notification;
@@ -310,81 +309,39 @@ pub fn undo_restore(app: Entity<AppState>, thread: ThreadId, window: &mut Window
         .detach();
 }
 
-/// Edit an earlier message and resend it. With "Restore files too", the
-/// workspace first goes back to how it was before that message's turn, so
-/// the new reply starts from the same files the original did. For the
-/// thread view's "Edit" on a message.
-pub fn edit_message(
+/// Sends an edited message in place of `item` (the timeline edits it in
+/// place). With `restore_files`, the files go back to before `turn` first;
+/// if that fails nothing is resent.
+#[allow(clippy::too_many_arguments)]
+pub fn resend_edited(
     app: Entity<AppState>,
     thread: ThreadId,
     item: ItemId,
     turn: u32,
     text: String,
+    attachments: Vec<Attachment>,
+    restore_files: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 16).default_value(text));
-    crate::voice::register_field(crate::voice::Field::textarea(&input), cx);
-    let has_files = app.read(cx).state().threads.get(&thread).is_some_and(|t| t.project.is_some());
-    let restore_files = std::rc::Rc::new(std::cell::Cell::new(has_files));
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let (input, app, restore_files) = (input.clone(), app.clone(), restore_files.clone());
-        let toggle = restore_files.clone();
-        let muted = cx.theme().muted_foreground;
-        dialog
-            .title("Edit message")
-            .w(px(600.))
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(Textarea::new(&input))
-                    .child(div().text_xs().text_color(muted).child("Later messages in this thread are replaced by the new reply."))
-                    .child(
-                        Checkbox::new("restore-files")
-                            .label(format!("Restore files to before turn {turn} too"))
-                            .checked(toggle.get())
-                            .disabled(!has_files)
-                            .on_click(move |checked: &bool, _, _| toggle.set(*checked)),
-                    )
-                    .when(!has_files, |el| {
-                        el.child(div().text_xs().text_color(muted).child("This thread isn’t in a project, so it has no files to restore."))
-                    }),
-            )
-            .footer(
-                h_flex()
-                    .gap_2()
-                    .justify_end()
-                    .child(DialogClose::new().child(Button::new("cancel").outline().label("Cancel")))
-                    .child(DialogAction::new().child(Button::new("resend").primary().label("Resend"))),
-            )
-            .on_ok(move |_, window, cx| {
-                let text = input.read(cx).value().trim().to_owned();
-                if text.is_empty() {
-                    return false;
+    let restore_task = restore_files.then(|| app.update(cx, |app, cx| app.call(Command::RestoreCheckpoint { thread, turn }, cx)));
+    window
+        .spawn(cx, async move |cx| {
+            if let Some(task) = restore_task
+                && let Err(message) = task.await
+            {
+                // Nothing was resent: the user decides again.
+                let _ = cx.update(|window, cx| notify_error(window, "Couldn’t restore the files, so nothing was resent", message, cx));
+                return;
+            }
+            let _ = cx.update(|window, cx| {
+                if restore_files {
+                    ReviewMarks::update(cx, thread, |m| m.restored = Some(turn));
                 }
-                let restore = restore_files.get();
-                let app = app.clone();
-                let restore_task = restore.then(|| app.update(cx, |app, cx| app.call(Command::RestoreCheckpoint { thread, turn }, cx)));
-                window
-                    .spawn(cx, async move |cx| {
-                        if let Some(task) = restore_task
-                            && let Err(message) = task.await
-                        {
-                            // Nothing was resent: the user decides again.
-                            let _ = cx.update(|window, cx| notify_error(window, "Couldn’t restore the files, so nothing was resent", message, cx));
-                            return;
-                        }
-                        let _ = cx.update(|window, cx| {
-                            if restore {
-                                ReviewMarks::update(cx, thread, |m| m.restored = Some(turn));
-                            }
-                            app.update(cx, |app, cx| app.run(Command::EditAndResend { thread, item, text }, window, cx));
-                        });
-                    })
-                    .detach();
-                true
-            })
-    });
+                app.update(cx, |app, cx| app.run(Command::EditAndResend { thread, item, text, attachments }, window, cx));
+            });
+        })
+        .detach();
 }
 
 // ── Merge ─────────────────────────────────────────────────────────────────

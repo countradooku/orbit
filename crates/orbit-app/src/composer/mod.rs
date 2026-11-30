@@ -60,6 +60,7 @@ use crate::{settings, ui};
 
 pub use attach::ContextChip;
 pub use banner::Banner;
+pub use attach::{ContextKind, context_kind};
 use history::Recall;
 use menu::{Builtin, Suggestion};
 pub use queue::QueuePanel;

@@ -46,7 +46,7 @@ use orbit_proto::diff::Side;
 use orbit_proto::*;
 
 pub use branch::banner as branch_banner;
-pub use dialogs::{confirm_restore, edit_message};
+pub use dialogs::{confirm_restore, resend_edited};
 use model::{Comment, ReviewData};
 use state::{ReviewMarks, prefs, update_prefs};
 

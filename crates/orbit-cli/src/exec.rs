@@ -785,8 +785,10 @@ async fn resolve(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Value>,
     let verb = match &decision {
         Decision::Allow => "Approved",
         Decision::AllowForSession => "Approved for the session",
+        Decision::AllowAlways => "Always allowed",
         Decision::Deny { .. } => "Denied",
-        Decision::Answer { .. } => "Answered",
+        Decision::Cancel => "Denied and stopped",
+        Decision::Answer { .. } | Decision::Choose { .. } => "Answered",
     };
     let value = json!({
         "thread": id.to_string(),
