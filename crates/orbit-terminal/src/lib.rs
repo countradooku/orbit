@@ -29,7 +29,7 @@ mod view;
 
 pub use colors::Palette;
 pub use keys::{encode_keystroke, encode_paste};
-pub use view::{TerminalEvent, TerminalView};
+pub use view::{FindStatus, MAX_FIND_MATCHES, TerminalEvent, TerminalView};
 
 use gpui_kit::{App, KeyBinding, NoAction, actions};
 

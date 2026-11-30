@@ -272,6 +272,11 @@ impl TerminalView {
         self.scroll_to(Scroll::Bottom, cx);
     }
 
+    /// One screen back into the scrollback.
+    pub fn scroll_page_up(&mut self, cx: &mut Context<Self>) {
+        self.scroll_to(Scroll::PageUp, cx);
+    }
+
     // Find in the scrollback.
 
     /// Finds `query` (plain text; smart case: a capital letter matches case
@@ -342,10 +347,12 @@ impl TerminalView {
         search.matches =
             RegexIter::new(start, end, Direction::Right, &self.term, &mut search.regex).take(MAX_FIND_MATCHES).collect();
         let total = search.matches.len();
+        // The latest match until the user moves (a query typed before the
+        // output arrived finds its matches as they come).
         search.current = match search.current {
             _ if total == 0 => None,
             Some(ix) => Some(ix.min(total - 1)),
-            None => None,
+            None => Some(total - 1),
         };
     }
 

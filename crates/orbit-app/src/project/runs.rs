@@ -204,8 +204,11 @@ pub enum RunDockEvent {
     Urls(Vec<orbit_browser::Url>),
     /// Show this address in the preview browser.
     Preview(orbit_browser::Url),
-    /// The user closed the shell's tab.
+    /// The user hid the terminals' tab.
     CloseShell,
+    /// The user opened a file path a target printed (Ctrl+click); `cwd` is
+    /// the folder it runs in (empty: the thread's).
+    OpenPath { path: String, line: Option<u32>, column: Option<u32>, cwd: String },
 }
 
 /// Which tab the dock shows.
@@ -417,6 +420,10 @@ impl RunDock {
                     self.app.update(cx, |app, _| app.send(Command::ResizeTerminal { term, cols: *cols, rows: *rows }));
                 }
             }
+            TerminalEvent::OpenPath { path, line, column } => {
+                // Targets run in the thread's folder.
+                cx.emit(RunDockEvent::OpenPath { path: path.clone(), line: *line, column: *column, cwd: String::new() });
+            }
             _ => {}
         }
     }
@@ -446,26 +453,18 @@ impl RunDock {
 
     fn render_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let Active::Run(name) = &self.active else {
-            let ended = self.shell.as_ref().is_some_and(|s| s.read(cx).ended());
-            let shell = self.shell.clone();
+            // The terminals' own commands, and hiding them.
             return h_flex()
                 .gap_1()
-                .when_some(shell.filter(|_| ended), |el, shell| {
-                    el.child(
-                        Button::new("dock-restart-shell")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .label("Restart")
-                            .on_click(move |_, window, cx| shell.update(cx, |s, cx| s.restart(window, cx))),
-                    )
-                })
-                .child(Button::new("dock-close-shell")
-                .ghost()
-                .xsmall()
-                .icon(IconName::Close)
-                .tooltip("Close terminal (Ctrl+`)")
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(RunDockEvent::CloseShell))))
+                .when_some(self.shell.as_ref(), |el, shell| el.child(TerminalPanel::toolbar(shell, cx)))
+                .child(
+                    Button::new("dock-close-shell")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(Lucide::PanelBottomClose))
+                        .tooltip_with_action("Hide terminal", &crate::actions::ToggleTerminal, None)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(RunDockEvent::CloseShell))),
+                )
                 .into_any_element();
         };
         let run = self.run_of(name, cx);

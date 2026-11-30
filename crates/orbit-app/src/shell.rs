@@ -64,7 +64,9 @@ pub struct WindowMemory {
 }
 
 /// Threads whose views stay alive for instant switching (tiles always do).
-/// Older views are dropped and their timelines released.
+/// Older views are dropped and their timelines released; their terminals
+/// keep running in the engine and come back, with their scrollback and
+/// layout, when the thread is shown again (`thread::terminal`).
 const LIVE_VIEWS: usize = 6;
 
 /// Marks a thread's toast, so opening the thread closes it.
@@ -341,6 +343,28 @@ impl Workspace {
                 if route == "terminal" {
                     self.toggle_terminal(&ToggleTerminal, window, cx);
                 }
+            }
+            // The latest thread (its ORBIT_DEBUG_THREAD steps open
+            // terminals), then every other thread, so its view is dropped,
+            // then the latest again: its terminals come back.
+            "evict" => {
+                let Some(first) = recent.first().copied() else { return };
+                let others: Vec<ThreadId> = state.threads.keys().copied().filter(|t| *t != first).collect();
+                self.navigate(Route::Thread(first), window, cx);
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        for id in &others {
+                            this.navigate(Route::Thread(*id), window, cx);
+                        }
+                        let dropped = this.view(first).is_none();
+                        log::info!("debug evict: the first thread's view was dropped: {dropped}");
+                        // Steps would open more terminals in the views to come.
+                        crate::thread::terminal::DEBUG_STEPS_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+                        this.navigate(Route::Thread(first), window, cx);
+                    });
+                })
+                .detach();
             }
             "tiles" => {
                 if let Some(first) = recent.first() {
@@ -640,7 +664,10 @@ impl Workspace {
         while self.threads.len() > keep {
             match self.threads.iter().position(|(t, _)| !self.tiles.contains(t) && *t != id) {
                 Some(ix) => {
-                    self.threads.remove(ix);
+                    let (_, view) = self.threads.remove(ix);
+                    // Now, so a view made for it before this one is released
+                    // (in this same update) finds its terminals.
+                    view.update(cx, |v, cx| v.detach_terminals(cx));
                 }
                 None => break,
             }
