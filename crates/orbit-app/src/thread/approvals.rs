@@ -4,6 +4,10 @@
 //!   permission suggestions, Codex's answers, an ACP agent's options): the
 //!   deny, the session-wide allow and the plain allow show; the rest
 //!   ("Always allow …", "Deny and stop") wait in More.
+//! * Without the provider's own buttons Orbit offers Allow, Allow for this
+//!   session, Deny and Deny and stop, and Always allow too except for Claude
+//!   Code: its lasting rules come only from its own suggestions, so Orbit
+//!   never writes Claude's settings files by itself.
 //! * "Deny with feedback…" opens a field in the card; anything typed in the
 //!   composer while an approval waits denies it with those words too.
 //! * Once a decision is on its way every button of the card is disabled, so
@@ -45,17 +49,30 @@ pub(crate) struct Answer {
     pub kind: ChoiceKind,
 }
 
+/// Whether Orbit's own "Always allow" is offered for a request of
+/// `provider` that brings no choices of its own: not for Claude Code, whose
+/// "always" is only ever one of its permission suggestions (which come as
+/// choices), applied as it suggested them.
+pub(crate) fn offers_always(provider: Option<ProviderKind>) -> bool {
+    provider != Some(ProviderKind::Claude)
+}
+
 /// The answers a request offers, split into the buttons shown (deny,
 /// allow for the session, allow; in that order) and the rest, for More.
-pub(crate) fn answers(request: &AgentRequest) -> (Vec<Answer>, Vec<Answer>) {
+/// `always`: whether Orbit's own "Always allow" is among them when the
+/// request brings no choices ([`offers_always`]).
+pub(crate) fn answers(request: &AgentRequest, always: bool) -> (Vec<Answer>, Vec<Answer>) {
     let all: Vec<Answer> = if request.choices.is_empty() {
-        vec![
+        let mut all = vec![
             Answer { label: "Allow".into(), decision: Decision::Allow, kind: ChoiceKind::Allow },
             Answer { label: "Allow for this session".into(), decision: Decision::AllowForSession, kind: ChoiceKind::AllowForSession },
-            Answer { label: "Always allow".into(), decision: Decision::AllowAlways, kind: ChoiceKind::AllowAlways },
-            Answer { label: "Deny".into(), decision: Decision::Deny { feedback: String::new() }, kind: ChoiceKind::Deny },
-            Answer { label: "Deny and stop".into(), decision: Decision::Cancel, kind: ChoiceKind::Cancel },
-        ]
+        ];
+        if always {
+            all.push(Answer { label: "Always allow".into(), decision: Decision::AllowAlways, kind: ChoiceKind::AllowAlways });
+        }
+        all.push(Answer { label: "Deny".into(), decision: Decision::Deny { feedback: String::new() }, kind: ChoiceKind::Deny });
+        all.push(Answer { label: "Deny and stop".into(), decision: Decision::Cancel, kind: ChoiceKind::Cancel });
+        all
     } else {
         request
             .choices
@@ -178,6 +195,7 @@ pub(crate) fn render(
     weak: &WeakEntity<ThreadView>,
     item: ItemId,
     request: &AgentRequest,
+    always: bool,
     diff: Option<AnyElement>,
     hits: &[(Range<usize>, bool)],
     theme: &gpui_kit::component::Theme,
@@ -248,7 +266,7 @@ pub(crate) fn render(
             )
         })
         .children(diff)
-        .child(actions(this, weak, request, theme))
+        .child(actions(this, weak, request, always, theme))
         .into_any_element()
 }
 
@@ -287,7 +305,13 @@ fn render_question(
 }
 
 /// The buttons of a waiting card, or its feedback field.
-fn actions(this: &ThreadView, weak: &WeakEntity<ThreadView>, request: &AgentRequest, theme: &gpui_kit::component::Theme) -> AnyElement {
+fn actions(
+    this: &ThreadView,
+    weak: &WeakEntity<ThreadView>,
+    request: &AgentRequest,
+    always: bool,
+    theme: &gpui_kit::component::Theme,
+) -> AnyElement {
     let id = request.id;
     let sending = this.sending.contains(&id);
     if let Some(feedback) = this.feedback.as_ref().filter(|f| f.request == id) {
@@ -321,7 +345,7 @@ fn actions(this: &ThreadView, weak: &WeakEntity<ThreadView>, request: &AgentRequ
             let _ = weak.update(cx, |this, cx| this.decide(id, decision, window, cx));
         }
     };
-    let (shown, more) = answers(request);
+    let (shown, more) = answers(request, always);
     let more_weak = weak.clone();
     h_flex()
         .gap_2()
@@ -476,7 +500,8 @@ fn plan_actions(this: &ThreadView, weak: &WeakEntity<ThreadView>, request: &Agen
     let id = request.id;
     let sending = this.sending.contains(&id);
     if this.feedback.as_ref().is_some_and(|f| f.request == id) {
-        return actions(this, weak, request, theme);
+        // Only the feedback field shows, so `always` doesn't matter.
+        return actions(this, weak, request, false, theme);
     }
     let (keep, build) = (weak.clone(), weak.clone());
     h_flex()
@@ -502,7 +527,7 @@ fn plan_actions(this: &ThreadView, weak: &WeakEntity<ThreadView>, request: &Agen
 
 #[cfg(test)]
 mod tests {
-    use super::{answers, resolution_label};
+    use super::{answers, offers_always, resolution_label};
     use orbit_proto::*;
 
     fn request(choices: Vec<RequestChoice>) -> AgentRequest {
@@ -524,7 +549,7 @@ mod tests {
             RequestChoice::new("deny", "No", ChoiceKind::Deny),
             RequestChoice::new("cancel", "Deny and stop", ChoiceKind::Cancel),
         ]);
-        let (shown, more) = answers(&r);
+        let (shown, more) = answers(&r, offers_always(Some(ProviderKind::Claude)));
         assert_eq!(shown.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["No", "Allow all edits this session", "Yes"]);
         assert_eq!(more.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["Always allow npm test", "Deny and stop"]);
         assert_eq!(shown[2].decision, Decision::Choose { id: "allow".into() });
@@ -532,13 +557,33 @@ mod tests {
 
     #[test]
     fn without_choices_orbit_offers_its_own() {
-        let (shown, more) = answers(&request(Vec::new()));
+        let (shown, more) = answers(&request(Vec::new()), offers_always(Some(ProviderKind::Codex)));
         assert_eq!(shown.iter().map(|a| a.decision.clone()).collect::<Vec<_>>(), [
             Decision::Deny { feedback: String::new() },
             Decision::AllowForSession,
             Decision::Allow
         ]);
         assert_eq!(more.iter().map(|a| a.decision.clone()).collect::<Vec<_>>(), [Decision::AllowAlways, Decision::Cancel]);
+    }
+
+    #[test]
+    fn claude_code_without_a_suggestion_gets_no_always() {
+        assert!(!offers_always(Some(ProviderKind::Claude)));
+        let (shown, more) = answers(&request(Vec::new()), offers_always(Some(ProviderKind::Claude)));
+        assert_eq!(shown.iter().map(|a| a.decision.clone()).collect::<Vec<_>>(), [
+            Decision::Deny { feedback: String::new() },
+            Decision::AllowForSession,
+            Decision::Allow
+        ]);
+        assert_eq!(more.iter().map(|a| a.decision.clone()).collect::<Vec<_>>(), [Decision::Cancel]);
+        // Claude's own suggestion still shows, in More.
+        let suggested = request(vec![
+            RequestChoice::new("allow", "Allow", ChoiceKind::Allow),
+            RequestChoice::new("s0", "Always allow Bash(npm test:*) in this project", ChoiceKind::AllowAlways),
+            RequestChoice::new("deny", "Deny", ChoiceKind::Deny),
+        ]);
+        let (_, more) = answers(&suggested, false);
+        assert_eq!(more.iter().map(|a| a.decision.clone()).collect::<Vec<_>>(), [Decision::Choose { id: "s0".into() }]);
     }
 
     #[test]

@@ -465,7 +465,8 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
                 }
                 _ => None,
             };
-            super::approvals::render(this, &weak, item.id, request, diff, &hits, &theme)
+            let always = super::approvals::offers_always(thread.map(|t| t.config.provider));
+            super::approvals::render(this, &weak, item.id, request, always, diff, &hits, &theme)
         }
         Row::Notice(id) => {
             let Some(item) = item(*id) else { return empty() };

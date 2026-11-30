@@ -1477,6 +1477,18 @@ impl Orchestrator {
         {
             return Err("That answer isn’t one the agent offered.".into());
         }
+        // Claude Code keeps a rule past the session only as it suggested it
+        // (one of its own choices); Orbit never writes its settings files.
+        // Without such a choice, "Always allow" is an allow for the session,
+        // and the timeline says so.
+        let claude = self.store.thread(thread).is_some_and(|t| t.config.provider == ProviderKind::Claude);
+        let decision = match decision {
+            Decision::AllowAlways if claude && !pending.request.choices.iter().any(|c| c.kind == ChoiceKind::AllowAlways) => {
+                log::info!("{thread}: Always allow for Claude Code without its suggestion; allowed for this session");
+                Decision::AllowForSession
+            }
+            d => d,
+        };
         let provider_ref = pending.request.provider_ref.clone();
         let delivered = self
             .runtimes

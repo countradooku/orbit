@@ -565,6 +565,43 @@ fn questions_carry_their_header_and_option_previews() {
 }
 
 #[test]
+fn always_allow_without_a_suggestion_is_an_allow_for_the_session() {
+    // Claude suggested nothing for `cargo build`: no choices of its own, and
+    // Orbit writes no rule into Claude's settings files.
+    let r = replay_with("question_previews_and_choices.jsonl", "/repo", Access::Ask, |_| {}, |provider_ref, _| {
+        (provider_ref == "p-2").then_some(Decision::AllowAlways)
+    });
+    let offered = r.events.iter().find_map(|e| match e {
+        AgentEvent::Request { provider_ref, choices, .. } if provider_ref == "p-2" => Some(choices.clone()),
+        _ => None,
+    });
+    assert_eq!(offered, Some(Vec::new()));
+    let resp = reply(r.replies.last().unwrap());
+    assert_eq!(resp["response"]["behavior"].as_str(), Some("allow"));
+    let perms = resp["response"]["updatedPermissions"].as_array().unwrap();
+    assert_eq!(perms.len(), 1);
+    assert_eq!(perms[0]["destination"].as_str(), Some("session"));
+    assert_eq!(perms[0]["rules"][0]["toolName"].as_str(), Some("Bash"));
+    assert_eq!(perms[0]["rules"][0]["ruleContent"].as_str(), Some("cargo build"));
+    // The same answer as Allow for this session.
+    let session = replay_with("question_previews_and_choices.jsonl", "/repo", Access::Ask, |_| {}, |provider_ref, _| {
+        (provider_ref == "p-2").then_some(Decision::AllowForSession)
+    });
+    assert_eq!(reply(session.replies.last().unwrap()), resp);
+
+    // A suggestion that ends with the session (accept edits) is no lasting
+    // rule either: the session's own scoped rule.
+    let r = replay_with("tools_plan_subagent.jsonl", "/repo", Access::Ask, |_| {}, |provider_ref, _| {
+        (provider_ref == "req-edit-2").then_some(Decision::AllowAlways)
+    });
+    let edit = reply(&r.replies[0]);
+    let perm = &edit["response"]["updatedPermissions"][0];
+    assert_eq!(perm["destination"].as_str(), Some("session"));
+    assert_eq!(perm["rules"][0]["toolName"].as_str(), Some("Edit"));
+    assert_eq!(perm["rules"][0]["ruleContent"].as_str(), Some("src/lib.rs"));
+}
+
+#[test]
 fn permission_suggestions_become_choices_and_a_choice_applies_its_suggestion() {
     let choices = |r: &Replay| {
         r.events
@@ -596,13 +633,19 @@ fn permission_suggestions_become_choices_and_a_choice_applies_its_suggestion() {
     assert_eq!(perms[0]["destination"].as_str(), Some("localSettings"));
     assert_eq!(perms[0]["rules"][0]["ruleContent"].as_str(), Some("npm test:*"));
 
-    // Always allow without a choice keeps a scoped rule past the session.
+    // Always allow without a choice applies Claude's lasting suggestion,
+    // exactly as it suggested it.
     let r = replay_with("question_previews_and_choices.jsonl", "/repo", Access::Ask, |_| {}, |provider_ref, _| {
         (provider_ref == "p-1").then_some(Decision::AllowAlways)
     });
     let resp = reply(r.replies.last().unwrap());
     let perms = resp["response"]["updatedPermissions"].as_array().unwrap();
+    assert_eq!(perms.len(), 1, "only the lasting suggestion");
+    assert_eq!(perms[0]["type"].as_str(), Some("addRules"));
+    assert_eq!(perms[0]["behavior"].as_str(), Some("allow"));
     assert_eq!(perms[0]["destination"].as_str(), Some("localSettings"));
+    assert_eq!(perms[0]["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(perms[0]["rules"][0]["toolName"].as_str(), Some("Bash"));
     assert_eq!(perms[0]["rules"][0]["ruleContent"].as_str(), Some("npm test:*"));
 
     // Deny and stop interrupts the turn.

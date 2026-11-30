@@ -487,6 +487,27 @@ fn the_providers_own_choices_reach_the_card_and_a_choice_reaches_the_agent() {
 }
 
 #[test]
+fn always_allow_for_claude_code_without_its_suggestion_is_for_the_session() {
+    for (provider, expected) in [(ProviderKind::Claude, Decision::AllowForSession), (ProviderKind::Codex, Decision::AllowAlways)] {
+        let mut h = Harness::new();
+        let config = ThreadConfig { provider, ..Default::default() };
+        let Reply::Thread(id) = h.call(Command::CreateThread { project: None, config, worktree: false }) else { panic!() };
+        h.send(id, "ask");
+        h.wait("request", |h| h.thread(id).status == ThreadStatus::Waiting);
+        let request = h.thread(id).pending[0].request.clone();
+        assert!(request.choices.is_empty(), "the agent suggested nothing");
+        h.call(Command::Resolve { thread: id, request: request.id, decision: Decision::AllowAlways });
+        h.wait("turn to finish", |h| h.thread(id).status == ThreadStatus::Idle && h.thread(id).turns == 1);
+        assert_eq!(h.texts(1).last().unwrap(), &format!("agent: decision: {expected:?}"), "{provider:?}");
+        let settled = h.items.values().find_map(|i| match &i.body {
+            ItemBody::Request(r) => Some(r.clone()),
+            _ => None,
+        });
+        assert_eq!(settled.unwrap().resolution, Some(expected), "{provider:?}: the timeline says what it was");
+    }
+}
+
+#[test]
 fn a_guarded_request_turns_a_lasting_choice_into_the_providers_allow_once() {
     let mut h = Harness::new();
     let guard = GuardSettings { enabled: true, rules: vec![GuardRule::new("npm test", "Runs the tests")] };
