@@ -632,6 +632,7 @@ fn render_team_mail(id: ItemId, mail: &[TeamMail], theme: &gpui_kit::component::
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_user(
     this: &ThreadView,
     weak: &WeakEntity<ThreadView>,

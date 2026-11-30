@@ -191,11 +191,6 @@ impl Questions {
                             .id(SharedString::from(format!("question-preview-{}", q.request.0)))
                             .max_h(rems(16.))
                             .overflow_y_scroll()
-                            .px_3()
-                            .rounded(theme.radius)
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.muted.opacity(0.4))
                             .text_sm()
                             .child(TextView::markdown(SharedString::from(format!("preview-{}-{}", q.request.0, o.label)), o.preview.clone())),
                     )

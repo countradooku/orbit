@@ -126,6 +126,7 @@ fn pinned_scroll(this: &ThreadView, key: ItemId, live: bool) -> ScrollHandle {
 }
 
 /// A row of tool calls: the group line, and the steps once opened.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_work(
     this: &ThreadView,
     weak: &WeakEntity<ThreadView>,
