@@ -32,6 +32,16 @@ pub struct ShellPrefs {
     /// Dictation: the model, the microphone, the shortcut's mode (Settings ›
     /// Voice). This computer's, like the microphone it names.
     pub voice: crate::voice::VoicePrefs,
+    /// Keys the user gave project run targets (the script editor).
+    pub target_keys: Vec<TargetKey>,
+}
+
+/// A run target's own key: `keys` as GPUI writes them (`ctrl-shift-d`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetKey {
+    pub project: u64,
+    pub target: String,
+    pub keys: String,
 }
 
 impl Default for ShellPrefs {
@@ -43,6 +53,7 @@ impl Default for ShellPrefs {
             editor: String::new(),
             editor_command: String::new(),
             voice: crate::voice::VoicePrefs::default(),
+            target_keys: Vec::new(),
         }
     }
 }

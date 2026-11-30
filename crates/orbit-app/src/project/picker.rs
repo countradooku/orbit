@@ -273,10 +273,11 @@ impl WorkspacePicker {
                         .on_click(choose(Place::NewWorktree)),
                 );
             if previous.is_empty() {
-                return menu.item(PopupMenuItem::new("No previous worktrees").icon(Lucide::FolderClock).disabled(true));
+                return menu.item(PopupMenuItem::new("No previous worktrees").disabled(true));
             }
             let (entries, current, this) = (previous.clone(), place.clone(), this.clone());
-            menu.submenu_with_icon(Some(Icon::new(Lucide::FolderClock)), "Previous worktree", window, cx, move |mut menu, _, _| {
+            // The rows above use the check column alone; an icon here would sit in it.
+            menu.submenu("Previous worktree", window, cx, move |mut menu, _, _| {
                 let now = now_ms();
                 for entry in &entries {
                     let target = Place::Existing { path: entry.path.clone(), branch: entry.branch.clone() };

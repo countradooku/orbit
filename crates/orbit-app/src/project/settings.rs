@@ -14,6 +14,7 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::setting::{NumberFieldOptions, RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -95,6 +96,19 @@ fn edit(app: &Entity<AppState>, id: ProjectId, cx: &mut App, change: impl FnOnce
         cx.update(|cx| flush(&app, cx));
     });
     cx.default_global::<Model>().save = Some(save);
+}
+
+/// Edits a project's configuration and sends it now (from outside the
+/// page: the run target editor, the Run menu).
+pub(super) fn update_now(app: &Entity<AppState>, id: ProjectId, cx: &mut App, change: impl FnOnce(&mut Project, &mut ProjectConfig)) {
+    edit(app, id, cx, change);
+    cx.default_global::<Model>().save = None;
+    flush(app, cx);
+}
+
+/// A project's configuration as edited here or as the engine has it.
+pub(super) fn config_of(app: &Entity<AppState>, id: ProjectId, cx: &App) -> Option<ProjectConfig> {
+    current(app, id, cx).map(|(_, config)| config)
 }
 
 /// Sends every pending edit.
@@ -742,7 +756,7 @@ fn targets_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElem
                             // "Test · Tests" says nothing twice.
                             !target.kind.label().to_lowercase().starts_with(&target.name.to_lowercase()),
                             |el| el.child(div().text_xs().text_color(theme.muted_foreground).child(target.kind.label())),
-                        ))
+                        ).children(super::scripts::key_of(id, &target.name, cx).map(Kbd::new)))
                         .child(
                             div()
                                 .truncate()
@@ -760,7 +774,7 @@ fn targets_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElem
                         .ghost()
                         .xsmall()
                         .label("Edit…")
-                        .on_click(move |_, window, cx| edit_target_dialog(&edit_app, id, Some(edit_target.clone()), window, cx)),
+                        .on_click(move |_, window, cx| super::scripts::open_editor(&edit_app, id, Some(edit_target.clone()), window, cx)),
                 )
                 .child(
                     Button::new(("target-remove", ix))
@@ -768,10 +782,7 @@ fn targets_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElem
                         .xsmall()
                         .icon(Lucide::Trash)
                         .tooltip(format!("Remove {name}"))
-                        .on_click(move |_, _, cx| {
-                            let name = name.clone();
-                            edit(&remove_app, id, cx, move |_, c| c.targets.retain(|t| t.name != name));
-                        }),
+                        .on_click(move |_, _, cx| super::scripts::delete(&remove_app, id, &name, cx)),
                 )
         }))
         .child(
@@ -781,90 +792,10 @@ fn targets_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElem
                     .small()
                     .icon(IconName::Plus)
                     .label("Add target…")
-                    .on_click(move |_, window, cx| edit_target_dialog(&add_app, id, None, window, cx)),
+                    .on_click(move |_, window, cx| super::scripts::open_editor(&add_app, id, None, window, cx)),
             ),
         )
         .into_any_element()
-}
-
-/// Adds a target (`None`) or edits one.
-fn edit_target_dialog(app: &Entity<AppState>, project: ProjectId, target: Option<ProjectTarget>, window: &mut Window, cx: &mut App) {
-    let original = target.as_ref().map(|t| t.name.clone());
-    let target = target.unwrap_or_default();
-    let name = cx.new(|cx| InputState::new(window, cx).placeholder("Dev").default_value(target.name.clone()));
-    let command = cx.new(|cx| InputState::new(window, cx).placeholder("npm run dev -- --port $PORT").default_value(target.command.clone()));
-    let url = cx.new(|cx| InputState::new(window, cx).placeholder("http://localhost:$PORT").default_value(target.url.clone()));
-    let kind = Rc::new(std::cell::Cell::new(target.kind));
-    let focus = name.clone();
-    window.defer(cx, move |window, cx| focus.update(cx, |input, cx| input.focus(window, cx)));
-    let app = app.clone();
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let theme = cx.theme().clone();
-        let (name, command, url, kind, app, original) = (name.clone(), command.clone(), url.clone(), kind.clone(), app.clone(), original.clone());
-        let field = |label: &'static str, input: AnyElement, help: Option<&'static str>| {
-            v_flex()
-                .gap_1()
-                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
-                .child(input)
-                .when_some(help, |el, help| el.child(div().text_xs().text_color(theme.muted_foreground).child(help)))
-        };
-        let kind_menu = kind.clone();
-        let kind_button = Button::new("target-kind").outline().small().label(kind.get().label()).dropdown_caret(true).dropdown_menu(
-            move |mut menu, _, _| {
-                for k in TargetKind::ALL {
-                    let kind = kind_menu.clone();
-                    menu = menu.item(PopupMenuItem::new(k.label()).checked(kind.get() == k).on_click(move |_, window, _| {
-                        kind.set(k);
-                        window.refresh();
-                    }));
-                }
-                menu
-            },
-        );
-        dialog
-            .title(if original.is_some() { "Edit run target" } else { "Add run target" })
-            .w(px(520.))
-            .child(
-                v_flex()
-                    .gap_4()
-                    .child(field("Name", Input::new(&name).into_any_element(), None))
-                    .child(field(
-                        "Command",
-                        div().font_family(theme.mono_font_family.clone()).child(Input::new(&command)).into_any_element(),
-                        Some("Runs through your shell in the thread’s folder, with PORT and the project’s environment."),
-                    ))
-                    .child(field("Kind", kind_button.into_any_element(), None))
-                    .child(field(
-                        "Address",
-                        Input::new(&url).into_any_element(),
-                        Some("Optional. Offered to the preview browser; addresses the command prints are found too."),
-                    )),
-            )
-            .footer(
-                h_flex()
-                    .gap_2()
-                    .justify_end()
-                    .child(DialogClose::new().child(Button::new("cancel").outline().label("Cancel")))
-                    .child(DialogAction::new().child(Button::new("save").primary().label(if original.is_some() { "Save" } else { "Add" }))),
-            )
-            .on_ok(move |_, _, cx| {
-                let target = ProjectTarget {
-                    name: name.read(cx).value().trim().to_owned(),
-                    command: command.read(cx).value().trim().to_owned(),
-                    kind: kind.get(),
-                    url: url.read(cx).value().trim().to_owned(),
-                };
-                if target.name.is_empty() || target.command.is_empty() {
-                    return false;
-                }
-                let original = original.clone();
-                edit(&app, project, cx, move |_, c| match original.and_then(|o| c.targets.iter().position(|t| t.name == o)) {
-                    Some(ix) => c.targets[ix] = target,
-                    None => c.targets.push(target),
-                });
-                true
-            })
-    });
 }
 
 #[cfg(test)]
