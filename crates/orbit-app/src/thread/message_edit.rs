@@ -9,7 +9,7 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
@@ -85,6 +85,16 @@ impl ThreadView {
         let Some(edit) = self.editing.as_ref() else { return };
         let (text, attachments) = edit.message(cx);
         if !sendable(&text, &attachments) || self.busy {
+            return;
+        }
+        // The engine refuses an archived thread's edit, but the files would
+        // be restored first: refuse here, before anything changes.
+        if self.thread(cx).is_some_and(|t| t.archived) {
+            window.push_notification(
+                gpui_kit::component::notification::Notification::error("This thread is archived. Unarchive it to continue.")
+                    .title("Couldn’t resend"),
+                cx,
+            );
             return;
         }
         let (item, turn, restore) = (edit.item, edit.turn, edit.restore_files && edit.has_files);
