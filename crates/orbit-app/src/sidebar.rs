@@ -938,7 +938,7 @@ impl Sidebar {
                         let _ = this.update(cx, |this, cx| this.toggle_section(section, cx));
                     };
                     let handle = self.row_focus[&key].clone();
-                    ui::focusable_row(h_flex().id(("section", section as usize)).track_focus(&handle), toggle, &theme)
+                    ui::focusable_row(h_flex().id(("section", section as usize)), &handle, toggle, &theme)
                         .rounded(theme.radius)
                         .h_8()
                         .px_2()
@@ -963,7 +963,7 @@ impl Sidebar {
                         let _ = this.update(cx, |this, cx| this.toggle_project(id, cx));
                     };
                     let handle = self.row_focus[&key].clone();
-                    let row = ui::focusable_row(h_flex().id(("project", seed)).track_focus(&handle), toggle, &theme)
+                    let row = ui::focusable_row(h_flex().id(("project", seed)), &handle, toggle, &theme)
                         .h_8()
                         .px_2()
                         .gap_2()
@@ -1043,7 +1043,7 @@ impl Sidebar {
                         }
                     };
                     let handle = self.row_focus[&key].clone();
-                    let base = ui::focusable_row(h_flex().id(("thread-row", id.0)).track_focus(&handle), open_row, &theme)
+                    let base = ui::focusable_row(h_flex().id(("thread-row", id.0)), &handle, open_row, &theme)
                         .h(rems(entry.height() - CARD_GAP))
                         .px_2p5()
                         .gap_2p5()

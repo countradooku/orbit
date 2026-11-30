@@ -285,16 +285,41 @@ pub fn focus_ring<E: InteractiveElement>(el: E, theme: &gpui_kit::component::The
 /// [`crate::actions::ActivateRow`] in it.
 pub const ROW_CONTEXT: &str = "FocusRow";
 
-/// Makes a row or card reachable with Tab and F6: a tab stop with the
-/// shared [`focus_ring`], where Enter and Space do what a click does
-/// (`activate`: open, expand or toggle).
+/// Makes a row or card reachable with Tab and F6: a tab stop on `focus`
+/// with the shared [`focus_ring`], where Enter and Space do what a click
+/// does (`activate`: open, expand or toggle).
+///
+/// Only the row itself answers them: a control inside it (a button) that
+/// has focus keeps Enter and Space, and they press it. `focus` is a tab
+/// stop the caller keeps ([`row_focus`] for rows drawn afresh each frame).
 pub fn focusable_row(
     el: Stateful<Div>,
+    focus: &FocusHandle,
     activate: impl Fn(&mut Window, &mut App) + 'static,
     theme: &gpui_kit::component::Theme,
 ) -> Stateful<Div> {
-    focus_ring(el.tab_index(0).key_context(ROW_CONTEXT), theme)
-        .on_action(move |_: &crate::actions::ActivateRow, window, cx| activate(window, cx))
+    let own = focus.clone();
+    focus_ring(el.track_focus(focus).tab_index(0).key_context(ROW_CONTEXT), theme).on_action(
+        move |_: &crate::actions::ActivateRow, window, cx| {
+            if own.is_focused(window) {
+                activate(window, cx);
+            } else {
+                cx.propagate();
+            }
+        },
+    )
+}
+
+/// The tab stop of the row `id`, kept in the window's element state for as
+/// long as the row is drawn: for [`focusable_row`]s a view does not keep
+/// handles for, such as timeline rows. Call it while rendering the row.
+pub fn row_focus(id: impl Into<ElementId>, window: &mut Window, cx: &App) -> FocusHandle {
+    window.with_global_id(id.into(), |id, window| {
+        window.with_element_state(id, |handle: Option<FocusHandle>, _| {
+            let handle = handle.unwrap_or_else(|| cx.focus_handle().tab_index(0).tab_stop(true));
+            (handle.clone(), handle)
+        })
+    })
 }
 
 // ── Floating surfaces ────────────────────────────────────────────────────
@@ -838,6 +863,7 @@ mod ui_tests {
     use std::time::Duration;
 
     use gpui_kit::base::{ReduceMotionPreference, set_reduce_motion_preference};
+    use gpui_kit::component::button::Button;
     use gpui_kit::component::{Icon, IconName};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
@@ -845,64 +871,80 @@ mod ui_tests {
         Styled as _, TestAppContext, Window, WindowHandle, WindowOptions, div,
     };
 
-    /// A row that logs activations, beside a spinner and an entrance.
+    /// A row that logs activations, with a button inside it that logs its
+    /// presses, beside a spinner and an entrance.
     struct Host {
         row: FocusHandle,
+        button: FocusHandle,
         log: Rc<RefCell<usize>>,
+        pressed: Rc<RefCell<usize>>,
     }
 
     impl Render for Host {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let log = self.log.clone();
+            let (log, pressed) = (self.log.clone(), self.pressed.clone());
             let theme = gpui_kit::component::ActiveTheme::theme(&**cx).clone();
+            let button = Button::new("inside").label("Inside").track_focus(&self.button).on_click(move |_, _, _| *pressed.borrow_mut() += 1);
             div()
                 .size_full()
-                .child(super::focusable_row(div().id("row").track_focus(&self.row).size_4(), move |_, _| *log.borrow_mut() += 1, &theme))
+                .child(super::focusable_row(div().id("row").child(button), &self.row, move |_, _| *log.borrow_mut() += 1, &theme))
                 .child(super::SpinningIcon::new("spin", Icon::new(IconName::LoaderCircle), Duration::from_millis(900)))
                 .child(super::animate(div().size_4(), "enter", Animation::new(Duration::from_millis(200)), 1., |el, t| el.opacity(t), cx))
         }
     }
 
-    fn open(cx: &mut TestAppContext, motion: ReduceMotionPreference) -> (WindowHandle<Host>, FocusHandle, Rc<RefCell<usize>>) {
+    fn open(cx: &mut TestAppContext, motion: ReduceMotionPreference) -> WindowHandle<Host> {
         let dir = tempfile::tempdir().unwrap();
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::keymap::install(dir.path(), cx);
             set_reduce_motion_preference(motion, cx);
         });
-        let log = Rc::new(RefCell::new(0));
         let window = cx.update(|cx| {
-            let log = log.clone();
-            cx.open_window(WindowOptions::default(), move |_, cx| cx.new(|cx| Host { row: cx.focus_handle(), log })).unwrap()
+            cx.open_window(WindowOptions::default(), move |_, cx| {
+                cx.new(|cx| Host { row: cx.focus_handle(), button: cx.focus_handle(), log: Rc::default(), pressed: Rc::default() })
+            })
+            .unwrap()
         });
-        let row = window.update(cx, |host, _, _| host.row.clone()).unwrap();
         cx.run_until_parked();
-        (window, row, log)
+        window
     }
 
-    #[gpui_kit::test]
-    fn enter_and_space_activate_a_focused_row(cx: &mut TestAppContext) {
-        let (window, row, log) = open(cx, ReduceMotionPreference::Reduce);
+    /// Focuses `pick` and presses Enter and Space; returns the row's
+    /// activations and the button's presses.
+    fn press_on(cx: &mut TestAppContext, pick: fn(&Host) -> FocusHandle) -> (usize, usize) {
+        let window = open(cx, ReduceMotionPreference::Reduce);
+        let (target, log, pressed) = window.update(cx, |host, _, _| (pick(host), host.log.clone(), host.pressed.clone())).unwrap();
         cx.update_window(window.into(), |_, window, cx| {
-            row.focus(window, cx);
+            target.focus(window, cx);
             window.render_frame(cx);
             window.press("enter", cx);
             window.press("space", cx);
         })
         .unwrap();
-        assert_eq!(*log.borrow(), 2);
+        (*log.borrow(), *pressed.borrow())
+    }
+
+    #[gpui_kit::test]
+    fn enter_and_space_activate_a_focused_row(cx: &mut TestAppContext) {
+        assert_eq!(press_on(cx, |host| host.row.clone()), (2, 0));
+    }
+
+    #[gpui_kit::test]
+    fn a_focused_button_inside_a_row_keeps_enter_and_space(cx: &mut TestAppContext) {
+        assert_eq!(press_on(cx, |host| host.button.clone()), (0, 2), "the button is pressed, the row left alone");
     }
 
     #[gpui_kit::test]
     fn reduced_motion_draws_still_frames(cx: &mut TestAppContext) {
-        let (window, _, _) = open(cx, ReduceMotionPreference::Reduce);
+        let window = open(cx, ReduceMotionPreference::Reduce);
         let frames = window.update(cx, |_, window, cx| window.simulate_next_frame(cx)).unwrap();
         assert_eq!(frames, 0, "nothing asks for another frame");
     }
 
     #[gpui_kit::test]
     fn allowed_motion_animates(cx: &mut TestAppContext) {
-        let (window, _, _) = open(cx, ReduceMotionPreference::Allow);
+        let window = open(cx, ReduceMotionPreference::Allow);
         let frames = window.update(cx, |_, window, cx| window.simulate_next_frame(cx)).unwrap();
         assert!(frames > 0, "the spinner and the entrance ask for frames");
     }

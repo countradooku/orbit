@@ -341,7 +341,7 @@ fn chevron(open: bool) -> Icon {
     Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall()
 }
 
-pub fn render_row(view: &Entity<ThreadView>, row: &Row, _: &mut Window, cx: &mut App) -> AnyElement {
+pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx: &mut App) -> AnyElement {
     let this = view.read(cx);
     let state = this.app.read(cx).state();
     let Some(timeline) = state.timeline(this.id) else { return div().into_any_element() };
@@ -386,7 +386,7 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, _: &mut Window, cx: &mut
             let streaming = item.status == ItemStatus::Streaming;
             let open = this.expanded.contains(id);
             let key = *id;
-            let header = crate::ui::focusable_row(h_flex().id(("reasoning", id.0)), toggle(&weak, key), &theme)
+            let header = crate::ui::focusable_row(h_flex().id(("reasoning", id.0)), &crate::ui::row_focus(("reasoning-focus", id.0), window, cx), toggle(&weak, key), &theme)
                 .gap_1p5()
                 .py_1()
                 .px_1()
@@ -448,7 +448,7 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, _: &mut Window, cx: &mut
                 calls.len(),
                 if calls.len() == 1 { "" } else { "s" }
             );
-            let header = crate::ui::focusable_row(h_flex().id(("work", key.0)), toggle(&weak, key), &theme)
+            let header = crate::ui::focusable_row(h_flex().id(("work", key.0)), &crate::ui::row_focus(("work-focus", key.0), window, cx), toggle(&weak, key), &theme)
                 .gap_1p5()
                 .py_1()
                 .px_1()
@@ -472,14 +472,14 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, _: &mut Window, cx: &mut
             let mut list = v_flex().gap_0p5().pl_1();
             if open {
                 for call in &calls {
-                    list = list.child(render_tool(this, &weak, call, &theme));
+                    list = list.child(render_tool(this, &weak, call, &theme, window, cx));
                 }
             }
             v_flex().pt_2().when(!*nested, |el| el.child(header)).when(open, |el| el.child(list)).into_any_element()
         }
         Row::Task(id) => {
             let Some(item) = item(*id) else { return empty() };
-            render_task(&weak, item, &theme)
+            render_task(&weak, item, &theme, window, cx)
         }
         Row::Plan(id) => {
             let Some(item) = item(*id) else { return empty() };
@@ -585,7 +585,7 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, _: &mut Window, cx: &mut
                 .child(div().flex_1().min_w_0().child(marked(text.clone().into(), &hits, &theme)))
                 .into_any_element()
         }
-        Row::Fold(fold) => render_fold(&weak, fold, timeline, &theme).into_any_element(),
+        Row::Fold(fold) => render_fold(&weak, fold, timeline, &theme, window, cx).into_any_element(),
         Row::Working => {
             let waiting = thread.is_some_and(|t| t.status == ThreadStatus::Waiting);
             let since = this.turn_started.unwrap_or_else(std::time::Instant::now);
@@ -928,7 +928,14 @@ pub fn output_peek(call: &ToolCall) -> (&str, bool) {
     (tail, cut)
 }
 
-fn render_tool(this: &ThreadView, weak: &WeakEntity<ThreadView>, item: &Item, theme: &gpui_kit::component::Theme) -> impl IntoElement {
+fn render_tool(
+    this: &ThreadView,
+    weak: &WeakEntity<ThreadView>,
+    item: &Item,
+    theme: &gpui_kit::component::Theme,
+    window: &mut Window,
+    cx: &App,
+) -> impl IntoElement {
     let ItemBody::Tool(call) = &item.body else { return v_flex() };
     let running = item.status == ItemStatus::Streaming;
     let failed = item.status == ItemStatus::Failed;
@@ -954,7 +961,7 @@ fn render_tool(this: &ThreadView, weak: &WeakEntity<ThreadView>, item: &Item, th
     let inspect = weak.clone();
     v_flex()
         .child(
-            crate::ui::focusable_row(h_flex().id(("tool", key.0)), toggle(weak, key), theme)
+            crate::ui::focusable_row(h_flex().id(("tool", key.0)), &crate::ui::row_focus(("tool-focus", key.0), window, cx), toggle(weak, key), theme)
                 .group("tool-row")
                 .gap_2()
                 .py_0p5()
@@ -1085,7 +1092,13 @@ pub fn subagent_steps(call: &ToolCall) -> Vec<&str> {
     call.output.lines().filter(|l| !l.trim().is_empty()).collect()
 }
 
-fn render_task(weak: &WeakEntity<ThreadView>, item: &Item, theme: &gpui_kit::component::Theme) -> AnyElement {
+fn render_task(
+    weak: &WeakEntity<ThreadView>,
+    item: &Item,
+    theme: &gpui_kit::component::Theme,
+    window: &mut Window,
+    cx: &App,
+) -> AnyElement {
     let ItemBody::Tool(call) = &item.body else { return div().into_any_element() };
     let key = item.id;
     let running = item.status == ItemStatus::Streaming;
@@ -1110,7 +1123,7 @@ fn render_task(weak: &WeakEntity<ThreadView>, item: &Item, theme: &gpui_kit::com
             let _ = weak.update(cx, |this, cx| this.inspect(key, false, window, cx));
         }
     };
-    crate::ui::focusable_row(v_flex().id(("task", key.0)), open, theme)
+    crate::ui::focusable_row(v_flex().id(("task", key.0)), &crate::ui::row_focus(("task-focus", key.0), window, cx), open, theme)
         .mt_2()
         .p_3()
         .gap_1p5()
@@ -1158,6 +1171,8 @@ fn render_fold(
     fold: &Fold,
     timeline: &orbit_net::state::Timeline,
     theme: &gpui_kit::component::Theme,
+    window: &mut Window,
+    cx: &App,
 ) -> impl IntoElement {
     let items: Vec<&Item> = fold.items.iter().filter_map(|id| timeline.get(*id)).collect();
     let steps = items.iter().filter(|i| matches!(i.body, ItemBody::Tool(_))).count();
@@ -1205,7 +1220,7 @@ fn render_fold(
             let _ = weak.update(cx, |this, cx| this.toggle_fold(key, cx));
         }
     };
-    crate::ui::focusable_row(h_flex().id(("fold", key.0)), fold_toggle, theme)
+    crate::ui::focusable_row(h_flex().id(("fold", key.0)), &crate::ui::row_focus(("fold-focus", key.0), window, cx), fold_toggle, theme)
         .mt_2()
         .gap_1p5()
         .py_1()
