@@ -12,16 +12,18 @@
 //! to the window asks for a refresh, which the engine turns into a request
 //! only when its data is more than a few seconds old.
 
+pub mod activity;
+pub mod branches;
+mod code;
 mod detail;
 mod glyph;
 pub mod integrations;
 mod issues;
+pub mod links;
 mod list;
-// Mounted by the thread header (see its module docs); until then only its
-// tests use it.
-#[allow(dead_code)]
 pub mod ship_pill;
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -40,8 +42,23 @@ use crate::assets::Lucide;
 use crate::shell::{Route, Workspace};
 use crate::ui;
 
-#[allow(unused_imports)]
 pub use ship_pill::{ShipAction, ShipPill};
+
+/// Debug builds: `ORBIT_DEBUG_THREAD=git:<what>` opens a git surface of
+/// the thread for screenshots: `commit`, `branches` or `links`, or runs
+/// `pull` so the ship pill shows its progress.
+pub fn debug_git(app: &Entity<AppState>, thread: ThreadId, what: &str, window: &mut Window, cx: &mut App) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    match what {
+        "commit" => crate::review::commit_changes(app.clone(), thread, std::rc::Rc::new(|_, _| {}), window, cx),
+        "branches" => branches::open(app, thread, window, cx),
+        "links" => links::open(app, thread, window, cx),
+        "pull" => ship_pill::run_git(app, thread, GitCommand::Pull { thread }, window, cx),
+        _ => {}
+    }
+}
 
 gpui_kit::actions!(orbit_forge, [GoPullRequests, RefreshForge, SelectNextItem, SelectPreviousItem]);
 
@@ -54,6 +71,14 @@ pub fn init(app: Entity<AppState>, cx: &mut App) {
         KeyBinding::new("down", SelectNextItem, Some("Forge")),
         KeyBinding::new("up", SelectPreviousItem, Some("Forge")),
     ]);
+}
+
+/// The pull request detail's tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrTab {
+    #[default]
+    Overview,
+    Code,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,9 +142,19 @@ pub struct ForgeView {
     pub(crate) project: Option<ProjectId>,
     pub(crate) info: Slot<ForgeInfo>,
     pub(crate) filter: PrFilter,
+    /// The last "who is involved" choice, kept while another state shows.
+    pub(crate) involvement: PrFilter,
+    /// The client-side narrowing of the list.
+    pub(crate) refine: list::Refine,
     pub(crate) prs: Slot<PullRequestList>,
     pub(crate) selected_pr: Option<u64>,
     pub(crate) pr: Slot<PullRequestDetail>,
+    pub(crate) pr_tab: PrTab,
+    /// The Code tab of the selected pull request, made when it opens.
+    pub(crate) code: Option<Entity<code::PrCode>>,
+    code_subscription: Option<Subscription>,
+    /// Check logs shown under their rows, by [`check_key`].
+    pub(crate) logs: HashMap<String, Slot<String>>,
     pub(crate) tracker: TrackerKind,
     pub(crate) query: Entity<InputState>,
     pub(crate) issues: Slot<IssueList>,
@@ -163,16 +198,24 @@ impl ForgeView {
             }),
         ];
         let on_worktree = crate::settings::get(cx).workspace.worktree_by_default;
-        // Debug builds: `ORBIT_DEBUG_FORGE` = `issues`, `pr:<number>` or
-        // `filter:<mine|merged|closed>` opens that view, for visual checks.
+        // Debug builds: `ORBIT_DEBUG_FORGE` = `issues`, `pr:<number>`,
+        // `code:<number>` (its Code tab), `log:<number>` (its first failing
+        // check's log), `refine:<number>` (the list filtered to failing
+        // checks) or `filter:<label>` opens that view, for visual checks.
         let debug = if cfg!(debug_assertions) { std::env::var("ORBIT_DEBUG_FORGE").unwrap_or_default() } else { String::new() };
         let (page, selected_pr, filter) = match debug.split_once(':') {
-            Some(("pr", n)) => (Page::PullRequests, n.parse().ok(), PrFilter::Open),
+            Some(("pr" | "code" | "log" | "refine", n)) => (Page::PullRequests, n.parse().ok(), PrFilter::Open),
             Some(("filter", f)) => {
-                (Page::PullRequests, None, PrFilter::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(f)).unwrap_or_default())
+                (Page::PullRequests, None, PrFilter::EVERY.into_iter().find(|x| x.label().eq_ignore_ascii_case(f)).unwrap_or_default())
             }
             _ if debug == "issues" => (Page::Issues, None, PrFilter::Open),
             _ => (Page::PullRequests, None, PrFilter::Open),
+        };
+        let pr_tab = if debug.starts_with("code:") { PrTab::Code } else { PrTab::Overview };
+        let refine = if debug.starts_with("refine:") {
+            list::Refine { checks: Some(CheckState::Failed), ..Default::default() }
+        } else {
+            list::Refine::default()
         };
         Self {
             app,
@@ -182,9 +225,15 @@ impl ForgeView {
             project: None,
             info: Slot::default(),
             filter,
+            involvement: if filter.open_only() { filter } else { PrFilter::Open },
+            refine,
             prs: Slot::default(),
             selected_pr,
             pr: Slot::default(),
+            pr_tab,
+            code: None,
+            code_subscription: None,
+            logs: HashMap::new(),
             tracker: TrackerKind::GitHub,
             query,
             issues: Slot::default(),
@@ -241,6 +290,8 @@ impl ForgeView {
         self.info.clear();
         self.prs.clear();
         self.pr.clear();
+        self.code = None;
+        self.logs.clear();
         self.issues.clear();
         self.issue.clear();
         self.selected_pr = None;
@@ -333,14 +384,7 @@ impl ForgeView {
                 if this.prs.finish(generation, result) {
                     // Keep the selection while it is in the list, else take
                     // the first one, so the detail is never blank.
-                    let items = this.prs.value.as_ref().map(|l| l.items.as_slice()).unwrap_or(&[]);
-                    let keep = this.selected_pr.filter(|n| items.iter().any(|p| p.number == *n));
-                    let next = keep.or(items.first().map(|p| p.number));
-                    if next != this.selected_pr || (next.is_some() && this.pr.value.is_none() && !this.pr.loading) {
-                        this.selected_pr = next;
-                        this.pr.clear();
-                        this.load_pr(false, cx);
-                    }
+                    this.keep_selection_visible(cx);
                     cx.notify();
                 }
             });
@@ -366,6 +410,8 @@ impl ForgeView {
                     {
                         this.method = d.merge_methods[0];
                     }
+                    this.sync_code(cx);
+                    this.debug_open_log(cx);
                     cx.notify();
                 }
             });
@@ -457,6 +503,63 @@ impl ForgeView {
         }
     }
 
+    /// The fetched pull requests the client-side filters keep, in order.
+    pub(crate) fn visible_prs(&self) -> Vec<&PullRequest> {
+        self.prs.value.as_ref().map(|l| l.items.iter().filter(|p| self.refine.matches(p)).collect()).unwrap_or_default()
+    }
+
+    pub(crate) fn set_refine(&mut self, refine: list::Refine, cx: &mut Context<Self>) {
+        if self.refine != refine {
+            self.refine = refine;
+            self.keep_selection_visible(cx);
+            cx.notify();
+        }
+    }
+
+    /// Keeps the selection while it is in the list, else takes the first
+    /// one shown, so the detail is never blank.
+    fn keep_selection_visible(&mut self, cx: &mut Context<Self>) {
+        let shown: Vec<u64> = self.visible_prs().iter().map(|p| p.number).collect();
+        let keep = self.selected_pr.filter(|n| shown.contains(n));
+        let next = keep.or(shown.first().copied());
+        if next != self.selected_pr || (next.is_some() && self.pr.value.is_none() && !self.pr.loading) {
+            self.selected_pr = next;
+            self.pr.clear();
+            self.code = None;
+            self.logs.clear();
+            self.load_pr(false, cx);
+        }
+    }
+
+    pub(crate) fn set_pr_tab(&mut self, tab: PrTab, cx: &mut Context<Self>) {
+        self.pr_tab = tab;
+        self.sync_code(cx);
+        cx.notify();
+    }
+
+    /// Makes the Code tab for the selected pull request when it shows (a
+    /// new head commit makes a new one).
+    fn sync_code(&mut self, cx: &mut Context<Self>) {
+        if self.pr_tab != PrTab::Code {
+            return;
+        }
+        let (Some(project), Some(detail)) = (self.project, self.pr.value.as_ref()) else { return };
+        let current = self.code.as_ref().is_some_and(|c| {
+            let c = c.read(cx);
+            c.number == detail.pr.number && c.head_sha == detail.head_sha
+        });
+        if !current {
+            let (app, detail) = (self.app.clone(), detail.clone());
+            let code = cx.new(|cx| code::PrCode::new(app, project, &detail, cx));
+            // A submitted review shows in the conversation and the list.
+            self.code_subscription = Some(cx.subscribe(&code, |this, _, _: &code::ReviewSubmitted, cx| {
+                this.load_prs(true, cx);
+                this.load_pr(true, cx);
+            }));
+            self.code = Some(code);
+        }
+    }
+
     pub(crate) fn set_tracker(&mut self, tracker: TrackerKind, cx: &mut Context<Self>) {
         if self.tracker != tracker {
             self.tracker = tracker;
@@ -471,6 +574,8 @@ impl ForgeView {
         if self.selected_pr != Some(number) {
             self.selected_pr = Some(number);
             self.pr.clear();
+            self.code = None;
+            self.logs.clear();
             self.load_pr(false, cx);
         }
     }
@@ -495,7 +600,7 @@ impl ForgeView {
         };
         match self.page {
             Page::PullRequests => {
-                let items: Vec<u64> = self.prs.value.as_ref().map(|l| l.items.iter().map(|p| p.number).collect()).unwrap_or_default();
+                let items: Vec<u64> = self.visible_prs().iter().map(|p| p.number).collect();
                 let current = self.selected_pr.and_then(|n| items.iter().position(|x| *x == n));
                 if let Some(ix) = at(current, items.len()) {
                     self.select_pr(items[ix], cx);
@@ -534,7 +639,7 @@ impl ForgeView {
                     Ok(_) => {}
                     Err(message) => window.push_notification(
                         gpui_kit::component::notification::Notification::error(message).title(match label {
-                            "checkout" => "Couldn’t check out the branch",
+                            "checkout" | "checkout-here" => "Couldn’t check out the branch",
                             "fix" => "Couldn’t send the failing checks",
                             _ => "Couldn’t start the thread",
                         }),
@@ -556,6 +661,14 @@ impl ForgeView {
         let (Some(project), Some(number)) = (self.project, self.selected_pr) else { return };
         let config = self.config(cx);
         self.run_to_thread("checkout", ForgeCommand::Checkout { project, number, config }, window, cx);
+    }
+
+    /// Checks the branch out in the project folder itself and opens the
+    /// thread working there.
+    pub(crate) fn checkout_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(project), Some(number)) = (self.project, self.selected_pr) else { return };
+        let config = self.config(cx);
+        self.run_to_thread("checkout-here", ForgeCommand::CheckoutHere { project, number, config }, window, cx);
     }
 
     pub(crate) fn fix_checks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -611,6 +724,83 @@ impl ForgeView {
         self.write(if on { "auto" } else { "auto-off" }, command, window, cx);
     }
 
+    /// Runs the failed checks again (or every check of their runs).
+    pub(crate) fn rerun_checks(&mut self, failed_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(project), Some(number)) = (self.project, self.selected_pr) else { return };
+        self.write(if failed_only { "rerun" } else { "rerun-all" }, ForgeCommand::RerunChecks { project, number, failed_only }, window, cx);
+    }
+
+    /// Changes the pull request's state; closing and deleting the branch
+    /// ask first.
+    pub(crate) fn update_pr(&mut self, action: PrAction, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(project), Some(detail)) = (self.project, self.pr.value.clone()) else { return };
+        let number = detail.pr.number;
+        let command = ForgeCommand::Update { project, number, action };
+        let confirm = match action {
+            PrAction::Close => Some((
+                format!("Close {}{number}?", self.forge_kind().review_sigil()),
+                format!("“{}” is closed without merging. It can be reopened later.", detail.pr.title),
+            )),
+            PrAction::DeleteBranch => Some((
+                format!("Delete {}?", detail.pr.head),
+                format!("The {} branch is deleted on {}. Local copies stay.", detail.pr.head, self.forge_kind().label()),
+            )),
+            _ => None,
+        };
+        let Some((title, description)) = confirm else {
+            self.write(update_label(action), command, window, cx);
+            return;
+        };
+        let view = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (view, command) = (view.clone(), command.clone());
+            alert.title(title.clone()).description(description.clone()).show_cancel(true).ok_text(action.label()).on_ok(move |_, window, cx| {
+                let command = command.clone();
+                let _ = view.update(cx, |this, cx| this.write(update_label(action), command, window, cx));
+                true
+            })
+        });
+    }
+
+    /// Shows a check's log under its row, or hides it.
+    pub(crate) fn toggle_log(&mut self, check: &Check, cx: &mut Context<Self>) {
+        let key = check_key(check);
+        if self.logs.remove(&key).is_some() {
+            cx.notify();
+            return;
+        }
+        let Some(project) = self.project else { return };
+        let slot = self.logs.entry(key.clone()).or_default();
+        let generation = slot.begin();
+        let task = self.call(ForgeCommand::CheckLog { project, check: check.clone() }, cx);
+        cx.spawn(async move |this, cx| {
+            let result = task.await.and_then(|reply| match reply {
+                Reply::Text(text) => Ok(text),
+                _ => Err("Unexpected reply.".into()),
+            });
+            let _ = this.update(cx, |this, cx| {
+                if let Some(slot) = this.logs.get_mut(&key) {
+                    slot.finish(generation, result);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Debug builds, `ORBIT_DEBUG_FORGE=log:<n>`: opens the first failing
+    /// check's log once the pull request loads.
+    fn debug_open_log(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(debug_assertions) || !std::env::var("ORBIT_DEBUG_FORGE").is_ok_and(|v| v.starts_with("log:")) || !self.logs.is_empty() {
+            return;
+        }
+        let failing = self.pr.value.as_ref().and_then(|d| d.checks.iter().find(|c| c.state == CheckState::Failed).cloned());
+        if let Some(check) = failing {
+            self.toggle_log(&check, cx);
+        }
+    }
+
     /// Runs a write to the host, then reloads the list and the detail.
     fn write(&mut self, label: &'static str, command: ForgeCommand, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
@@ -625,6 +815,12 @@ impl ForgeView {
                 if let Err(message) = result {
                     let title = match label {
                         "merge" => "Couldn’t merge",
+                        "rerun" | "rerun-all" => "Couldn’t rerun the checks",
+                        "ready" | "draft" => "Couldn’t change the draft state",
+                        "close" => "Couldn’t close it",
+                        "reopen" => "Couldn’t reopen it",
+                        "delete-branch" => "Couldn’t delete the branch",
+                        "update-branch" => "Couldn’t update the branch",
                         _ => "Couldn’t change auto-merge",
                     };
                     window.push_notification(gpui_kit::component::notification::Notification::error(message).title(title), cx);
@@ -836,6 +1032,23 @@ impl ForgeView {
         };
         Some(element.into_any_element())
     }
+}
+
+/// The busy label of a state change, for its spinner and error title.
+fn update_label(action: PrAction) -> &'static str {
+    match action {
+        PrAction::MarkReady => "ready",
+        PrAction::MarkDraft => "draft",
+        PrAction::Close => "close",
+        PrAction::Reopen => "reopen",
+        PrAction::DeleteBranch => "delete-branch",
+        PrAction::UpdateBranch => "update-branch",
+    }
+}
+
+/// What tells checks apart in the log map: the job, else the name.
+pub(crate) fn check_key(check: &Check) -> String {
+    format!("{}\u{1f}{}\u{1f}{}", check.group, check.name, check.job)
 }
 
 pub(crate) fn short_sha(sha: &str) -> &str {

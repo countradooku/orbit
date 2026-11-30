@@ -4,13 +4,20 @@
 //! pull request open → checks → mergeable or merged) and offers the next
 //! step as its click. The pill is presentational: it takes a [`ShipState`]
 //! (from `ForgeCommand::Ship`, see [`fetch`]) and reports the
-//! [`ShipAction`] clicked; [`perform`] runs the forge-side actions, and the
-//! mounting view handles the git-side ones (commit, push, create the pull
-//! request) with its own dialogs.
+//! [`ShipAction`] clicked; [`perform`] runs the forge-side actions and the
+//! git actions that need no dialog (pull, sync, publish, init), and the
+//! mounting view handles commit, push and creating the pull request with
+//! its own dialogs.
+//!
+//! With [`ShipPill::git`] the pill also offers every git action in a menu,
+//! and while one runs it shows the step, the seconds and git's last line
+//! (see [`super::activity`]), then a check.
 
 use std::rc::Rc;
 
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
+use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -35,6 +42,14 @@ pub enum ShipAction {
     Merge,
     /// Show the pull request.
     View,
+    /// Fast-forward from the upstream.
+    Pull,
+    /// Pull (rebasing local commits), then push.
+    Sync,
+    /// Push a branch the remote doesn't have yet.
+    Publish,
+    /// Make the project folder a git repository.
+    Init,
 }
 
 impl ShipAction {
@@ -49,6 +64,10 @@ impl ShipAction {
             ShipAction::FixChecks => "Fix checks".into(),
             ShipAction::Merge => "Merge…".into(),
             ShipAction::View => "View".into(),
+            ShipAction::Pull => "Pull".into(),
+            ShipAction::Sync => "Sync".into(),
+            ShipAction::Publish => "Publish branch".into(),
+            ShipAction::Init => "Create repository".into(),
         }
     }
 }
@@ -85,6 +104,44 @@ pub fn fetch(app: &Entity<AppState>, thread: ThreadId, refresh: bool, cx: &mut A
 /// Runs the forge-side actions for `thread` (fix checks, merge, view) and
 /// returns `false` for the git-side ones the caller handles.
 pub fn perform(app: &Entity<AppState>, thread: ThreadId, state: &ShipState, action: ShipAction, window: &mut Window, cx: &mut App) -> bool {
+    let git = match action {
+        ShipAction::Pull => Some(GitCommand::Pull { thread }),
+        ShipAction::Sync => Some(GitCommand::Sync { thread }),
+        ShipAction::Publish => Some(GitCommand::Publish { thread }),
+        ShipAction::Init => {
+            let project = app.read(cx).state().threads.get(&thread).and_then(|t| t.project);
+            project.map(|project| GitCommand::Init { project })
+        }
+        _ => None,
+    };
+    if let Some(command) = git {
+        run_git(app, thread, command, window, cx);
+        return true;
+    }
+    // Pushing the default branch skips review: ask first.
+    if action == ShipAction::Push && state.on_default {
+        let app = app.clone();
+        let branch = state.branch.clone().unwrap_or_else(|| "the default branch".into());
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let app = app.clone();
+            alert
+                .title(format!("Push to {branch}?"))
+                .description(format!(
+                    "{branch} is the project’s default branch: the commits land there without a pull request. To have them reviewed, commit them on a new branch instead."
+                ))
+                .show_cancel(true)
+                .ok_text(format!("Push to {branch}"))
+                .on_ok(move |_, window, cx| {
+                    let notify = app.clone();
+                    let after: crate::review::AfterGit = std::rc::Rc::new(move |_, cx| {
+                        notify.update(cx, |_, cx| cx.emit(crate::app_state::AppEvent::Workspace(thread)));
+                    });
+                    crate::review::push(app.clone(), thread, after, window, cx);
+                    true
+                })
+        });
+        return true;
+    }
     let Some(pr) = state.pr.clone() else { return false };
     let Some(project) = app.read(cx).state().threads.get(&thread).and_then(|t| t.project) else { return false };
     match action {
@@ -128,6 +185,48 @@ pub fn perform(app: &Entity<AppState>, thread: ThreadId, state: &ShipState, acti
     }
 }
 
+/// Sends a git action and shows its progress on the pill; failures are
+/// on the pill too, and in a notification with the whole message.
+pub(super) fn run_git(app: &Entity<AppState>, thread: ThreadId, command: GitCommand, window: &mut Window, cx: &mut App) {
+    let title = match &command {
+        GitCommand::Pull { .. } => "Couldn’t pull",
+        GitCommand::Sync { .. } => "Couldn’t sync",
+        GitCommand::Publish { .. } => "Couldn’t publish the branch",
+        GitCommand::Init { .. } => "Couldn’t create the repository",
+        _ => "Couldn’t run git",
+    };
+    let task = app.update(cx, |app, cx| app.call(Command::Git(command), cx));
+    super::activity::track(app, thread, cx);
+    window
+        .spawn(cx, async move |cx| {
+            if let Err(message) = task.await {
+                let _ = cx.update(|window, cx| window.push_notification(Notification::error(message).title(title), cx));
+            }
+        })
+        .detach();
+}
+
+/// The git actions the pill's menu offers in `state`, with whether each
+/// can run now.
+pub fn menu_actions(state: &ShipState) -> Vec<(ShipAction, bool)> {
+    if state.stage == ShipStage::NoRepo {
+        return vec![(ShipAction::Init, true)];
+    }
+    let pushed = matches!(
+        state.stage,
+        ShipStage::Pushed | ShipStage::ChecksRunning | ShipStage::ChecksFailed | ShipStage::Blocked | ShipStage::Mergeable
+    ) || state.pr.is_some();
+    let can_pr = state.forge.is_some() && state.note.is_none() && state.pr.as_ref().is_none_or(|p| !p.state.is_open()) && !state.on_default;
+    vec![
+        (ShipAction::Commit, state.files > 0),
+        (ShipAction::Push, state.ahead > 0),
+        (ShipAction::Pull, state.behind > 0 || pushed),
+        (ShipAction::Sync, pushed),
+        (ShipAction::Publish, !pushed && state.branch.is_some()),
+        (ShipAction::CreatePullRequest, can_pr),
+    ]
+}
+
 type OnAction = Rc<dyn Fn(ShipAction, &mut Window, &mut App)>;
 
 /// One control showing where the work stands, whose click is the next step.
@@ -137,11 +236,20 @@ pub struct ShipPill {
     state: ShipState,
     loading: bool,
     on_action: Option<OnAction>,
+    /// The thread, for the git menu and its progress.
+    thread: Option<ThreadId>,
 }
 
 impl ShipPill {
     pub fn new(id: impl Into<ElementId>, state: ShipState) -> Self {
-        Self { id: id.into(), state, loading: false, on_action: None }
+        Self { id: id.into(), state, loading: false, on_action: None, thread: None }
+    }
+
+    /// Offers every git action in a menu beside the next step, and shows a
+    /// running action's progress in the pill.
+    pub fn git(mut self, thread: ThreadId) -> Self {
+        self.thread = Some(thread);
+        self
     }
 
     /// Shows a spinner while the next step runs.
@@ -195,8 +303,31 @@ impl RenderOnce for ShipPill {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme().clone();
         let state = self.state;
+        // A git action runs (or just ended): the pill shows it.
+        if let Some(activity) = self.thread.and_then(|t| super::activity::get(t, cx)) {
+            return h_flex()
+                .id(self.id)
+                .h_6()
+                .px_2()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .child(activity)
+                .into_any_element();
+        }
         if state.stage == ShipStage::NoRepo {
-            return div().into_any_element();
+            // A project folder without git can become a repository.
+            return match (self.thread, self.on_action.clone()) {
+                (Some(_), Some(handler)) => Button::new(self.id)
+                    .small()
+                    .ghost()
+                    .icon(Lucide::GitBranch)
+                    .label("Create repository")
+                    .tooltip("Run git init in the project folder and commit what is there")
+                    .on_click(move |_, window, cx| handler(ShipAction::Init, window, cx))
+                    .into_any_element(),
+                _ => div().into_any_element(),
+            };
         }
         let action = next_action(&state);
         let glyph_id = ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "glyph".into());
@@ -224,7 +355,8 @@ impl RenderOnce for ShipPill {
             (None, _) => status_text(&state),
         };
         let on_action = self.on_action.clone();
-        Button::new(self.id)
+        let menu_id = ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "menu".into());
+        let main = Button::new(self.id)
             .small()
             .outline()
             .loading(self.loading)
@@ -246,10 +378,51 @@ impl RenderOnce for ShipPill {
                         )
                     }),
             )
-            .when_some(action.zip(on_action), |button, (a, handler)| {
+            .when_some(action.zip(on_action.clone()), |button, (a, handler)| {
                 button.on_click(move |_, window, cx| handler(a, window, cx))
-            })
-            .into_any_element()
+            });
+        match (self.thread, on_action) {
+            (Some(_), Some(handler)) => {
+                let actions = menu_actions(&state);
+                let forge = state.forge;
+                DropdownButton::new(menu_id)
+                    .button(main)
+                    .small()
+                    .outline()
+                    .menu_accessibility_label("Git actions")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        menu = menu.min_w(px(220.));
+                        for (a, enabled) in &actions {
+                            let (a, handler) = (*a, handler.clone());
+                            if a == ShipAction::CreatePullRequest {
+                                menu = menu.separator();
+                            }
+                            menu = menu.item(
+                                PopupMenuItem::new(a.label(forge))
+                                    .icon(action_icon(a))
+                                    .disabled(!enabled)
+                                    .on_click(move |_, window, cx| handler(a, window, cx)),
+                            );
+                        }
+                        menu
+                    })
+                    .into_any_element()
+            }
+            _ => main.into_any_element(),
+        }
+    }
+}
+
+fn action_icon(action: ShipAction) -> Icon {
+    match action {
+        ShipAction::Commit => Icon::new(Lucide::GitCommitHorizontal),
+        ShipAction::Push | ShipAction::Publish => Icon::new(IconName::ArrowUp),
+        ShipAction::Pull => Icon::new(IconName::ArrowDown),
+        ShipAction::Sync => Icon::new(IconName::RefreshCw),
+        ShipAction::CreatePullRequest | ShipAction::View => Icon::new(Lucide::GitPullRequest),
+        ShipAction::Merge => Icon::new(Lucide::GitMerge),
+        ShipAction::FixChecks => Icon::new(Lucide::Wrench),
+        ShipAction::Init => Icon::new(Lucide::GitBranch),
     }
 }
 
@@ -257,7 +430,7 @@ impl RenderOnce for ShipPill {
 mod tests {
     use orbit_proto::*;
 
-    use super::{ShipAction, next_action, status_text};
+    use super::{ShipAction, menu_actions, next_action, status_text};
 
     fn with(stage: ShipStage) -> ShipState {
         ShipState { stage, forge: Some(ForgeKind::GitHub), ..Default::default() }
@@ -279,6 +452,22 @@ mod tests {
         auto.auto_merge = true;
         assert_eq!(next_action(&auto), Some(ShipAction::View));
         assert_eq!(next_action(&with(ShipStage::Merged)), Some(ShipAction::View));
+    }
+
+    #[test]
+    fn the_menu_offers_what_can_run_now() {
+        let mut s = with(ShipStage::Uncommitted);
+        s.files = 2;
+        s.branch = Some("topic".into());
+        let enabled = |s: &ShipState| -> Vec<ShipAction> { menu_actions(s).into_iter().filter(|(_, on)| *on).map(|(a, _)| a).collect() };
+        assert_eq!(enabled(&s), [ShipAction::Commit, ShipAction::Publish, ShipAction::CreatePullRequest]);
+        s.stage = ShipStage::Pushed;
+        s.files = 0;
+        s.behind = 2;
+        assert_eq!(enabled(&s), [ShipAction::Pull, ShipAction::Sync, ShipAction::CreatePullRequest]);
+        s.on_default = true;
+        assert!(!enabled(&s).contains(&ShipAction::CreatePullRequest), "no pull request from the default branch");
+        assert_eq!(enabled(&with(ShipStage::NoRepo)), [ShipAction::Init]);
     }
 
     #[test]

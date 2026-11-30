@@ -33,6 +33,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     Puzzle, TextQuote, ScrollText, PackagePlus,
     // Terminal: splits, the drawer, jump to latest.
     SquareSplitHorizontal, SquareSplitVertical, PanelBottomClose, ArrowDownToLine,
+    // Git and pull requests: thread links, whole-file diffs.
+    Link, UnfoldVertical,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

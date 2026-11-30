@@ -1,11 +1,15 @@
 //! The pull request list and the master–detail split around it.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
+use std::rc::Rc;
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
@@ -47,17 +51,111 @@ pub fn split(view: &ForgeView, id: &'static str, list: impl IntoElement, detail:
     )
 }
 
+/// Narrows the fetched list on the client: drafts, review, checks, labels
+/// and authors. The host does state and involvement (see [`PrFilter`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Refine {
+    /// `Some(true)`: drafts only; `Some(false)`: no drafts.
+    pub drafts: Option<bool>,
+    pub review: Option<ReviewDecision>,
+    pub checks: Option<CheckState>,
+    pub labels: BTreeSet<String>,
+    pub authors: BTreeSet<String>,
+}
+
+impl Refine {
+    pub fn is_empty(&self) -> bool {
+        *self == Refine::default()
+    }
+
+    /// How many conditions are set, for the button's badge.
+    pub fn count(&self) -> usize {
+        usize::from(self.drafts.is_some())
+            + usize::from(self.review.is_some())
+            + usize::from(self.checks.is_some())
+            + usize::from(!self.labels.is_empty())
+            + usize::from(!self.authors.is_empty())
+    }
+
+    /// Every condition holds; labels and authors match any of those chosen.
+    pub fn matches(&self, pr: &PullRequest) -> bool {
+        self.drafts.is_none_or(|d| d == (pr.state == PrState::Draft))
+            && self.review.is_none_or(|r| r == pr.review)
+            && self.checks.is_none_or(|c| pr.checks.overall() == Some(c))
+            && (self.labels.is_empty() || pr.labels.iter().any(|l| self.labels.contains(l)))
+            && (self.authors.is_empty() || self.authors.contains(&pr.author))
+    }
+}
+
+/// The state tabs above the list; involvement is a menu beside them.
+const STATES: [PrFilter; 3] = [PrFilter::Open, PrFilter::Merged, PrFilter::Closed];
+/// Who the open list is about.
+const INVOLVEMENT: [PrFilter; 5] = [PrFilter::Open, PrFilter::Mine, PrFilter::ReviewRequested, PrFilter::Authored, PrFilter::Assigned];
+
+fn involvement_label(filter: PrFilter) -> &'static str {
+    if filter == PrFilter::Open { "Everyone" } else { filter.label() }
+}
+
 pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut Context<ForgeView>) -> impl IntoElement {
-    let filter_ix = PrFilter::ALL.iter().position(|f| *f == view.filter).unwrap_or(0);
+    let theme = cx.theme().clone();
+    let open = view.filter.open_only();
+    let state_ix = if open { 0 } else { STATES.iter().position(|f| *f == view.filter).unwrap_or(0) };
     let noun = view.forge_kind().review_noun();
-    let filters = h_flex().flex_none().px_3().py_2().child(
-        TabBar::new("forge-filter")
-            .segmented()
+    let handle = cx.weak_entity();
+    let involvement = {
+        let (handle, current) = (handle.clone(), view.involvement);
+        Button::new("forge-involvement")
+            .ghost()
             .xsmall()
-            .selected_index(filter_ix)
-            .on_click(cx.listener(|this, ix: &usize, _, cx| this.set_filter(PrFilter::ALL[*ix], cx)))
-            .children(PrFilter::ALL.iter().map(|f| Tab::new().label(f.label()))),
-    );
+            .label(involvement_label(view.involvement))
+            .dropdown_caret(true)
+            .disabled(!open)
+            .tooltip(if open { "Whose pull requests" } else { "Who is involved narrows open ones only" })
+            .dropdown_menu(move |mut menu, _, _| {
+                for f in INVOLVEMENT {
+                    let handle = handle.clone();
+                    menu = menu.item(PopupMenuItem::new(involvement_label(f)).checked(f == current).on_click(move |_, _, cx| {
+                        let _ = handle.update(cx, |this, cx| {
+                            this.involvement = f;
+                            this.set_filter(f, cx);
+                        });
+                    }));
+                }
+                menu
+            })
+    };
+    let refine_button = {
+        let count = view.refine.count();
+        let (refine, options) = (view.refine.clone(), view.prs.value.as_ref().map(refine_options).unwrap_or_default());
+        let handle = handle.clone();
+        Button::new("forge-refine")
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(Lucide::ListFilter))
+            .when(count > 0, |b| b.label(count.to_string()).selected(true))
+            .tooltip("Filter by draft, review, checks, labels or author")
+            .dropdown_menu(move |menu, window, cx| refine_menu(menu, &refine, &options, handle.clone(), window, cx))
+    };
+    let filters = h_flex()
+        .flex_none()
+        .px_3()
+        .py_2()
+        .gap_1()
+        .child(
+            TabBar::new("forge-filter")
+                .segmented()
+                .xsmall()
+                .selected_index(state_ix)
+                .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                    let filter = if *ix == 0 { this.involvement } else { STATES[*ix] };
+                    this.set_filter(filter, cx)
+                }))
+                .children(STATES.iter().map(|f| Tab::new().label(f.label()))),
+        )
+        .child(div().flex_1())
+        .child(involvement)
+        .child(refine_button);
+    let shown = view.visible_prs();
     let body = match (&view.prs.value, &view.prs.error) {
         (None, Some(error)) => {
             ui::empty_state(Icon::new(IconName::CircleAlert), format!("Couldn’t load {noun}s"), error.clone(), None, cx).into_any_element()
@@ -69,6 +167,9 @@ pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut 
                 PrFilter::Mine => format!("No open {noun}s involve you"),
                 PrFilter::Merged => format!("No merged {noun}s"),
                 PrFilter::Closed => format!("No closed {noun}s"),
+                PrFilter::ReviewRequested => format!("No open {noun}s wait on your review"),
+                PrFilter::Authored => format!("You have no open {noun}s"),
+                PrFilter::Assigned => format!("No open {noun}s are assigned to you"),
             };
             ui::empty_state(
                 Icon::new(Lucide::GitPullRequest),
@@ -79,14 +180,125 @@ pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut 
             )
             .into_any_element()
         }
-        (Some(list), _) => uniform_list("forge-pr-rows", list.items.len(), cx.processor(ForgeView::render_pr_rows))
+        (Some(list), _) if shown.is_empty() => ui::empty_state(
+            Icon::new(Lucide::ListFilter),
+            format!("None of {} match", list.items.len()),
+            "The filters hide every one in this list.",
+            Some(
+                Button::new("forge-refine-clear-empty")
+                    .outline()
+                    .label("Clear filters")
+                    .on_click(cx.listener(|this, _, _, cx| this.set_refine(Refine::default(), cx)))
+                    .into_any_element(),
+            ),
+            cx,
+        )
+        .into_any_element(),
+        (Some(_), _) => uniform_list("forge-pr-rows", shown.len(), cx.processor(ForgeView::render_pr_rows))
             .track_scroll(&view.scroll)
             .flex_1()
             .into_any_element(),
     };
-    let list = v_flex().size_full().child(filters).child(body);
+    let total = view.prs.value.as_ref().map_or(0, |l| l.items.len());
+    let summary = (!view.refine.is_empty() && !shown.is_empty()).then(|| {
+        h_flex()
+            .flex_none()
+            .px_3()
+            .pb_1()
+            .gap_1()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(format!("{} of {total} shown", shown.len()))
+            .child(
+                Button::new("forge-refine-clear")
+                    .xsmall()
+                    .ghost()
+                    .label("Clear")
+                    .on_click(cx.listener(|this, _, _, cx| this.set_refine(Refine::default(), cx))),
+            )
+    });
+    let list = v_flex().size_full().child(filters).children(summary).child(body);
     let detail = super::detail::render(view, window, cx);
     split(view, "forge-prs", list, detail, cx)
+}
+
+/// The labels and authors in the list, for the filter menu.
+#[derive(Clone, Default)]
+struct RefineOptions {
+    labels: Vec<String>,
+    authors: Vec<String>,
+}
+
+fn refine_options(list: &PullRequestList) -> RefineOptions {
+    let labels: BTreeSet<String> = list.items.iter().flat_map(|p| p.labels.iter().cloned()).collect();
+    let authors: BTreeSet<String> = list.items.iter().map(|p| p.author.clone()).filter(|a| !a.is_empty()).collect();
+    RefineOptions { labels: labels.into_iter().collect(), authors: authors.into_iter().collect() }
+}
+
+fn refine_menu(
+    menu: PopupMenu,
+    refine: &Refine,
+    options: &RefineOptions,
+    view: WeakEntity<ForgeView>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    // Each item changes one condition (clicking a chosen one clears it).
+    let item = |label: &str, checked: bool, change: Rc<dyn Fn(&mut Refine)>| {
+        let (view, refine) = (view.clone(), refine.clone());
+        PopupMenuItem::new(label.to_owned()).checked(checked).on_click(move |_, _, cx| {
+            let mut next = refine.clone();
+            change(&mut next);
+            let _ = view.update(cx, |this, cx| this.set_refine(next, cx));
+        })
+    };
+    let mut menu = menu.min_w(px(220.)).label("Draft");
+    for (label, value) in [("Drafts only", true), ("Hide drafts", false)] {
+        let on = refine.drafts == Some(value);
+        menu = menu.item(item(label, on, Rc::new(move |r| r.drafts = (!on).then_some(value))));
+    }
+    menu = menu.separator().label("Review");
+    for (label, value) in
+        [("Approved", ReviewDecision::Approved), ("Changes requested", ReviewDecision::ChangesRequested), ("Review required", ReviewDecision::ReviewRequired)]
+    {
+        let on = refine.review == Some(value);
+        menu = menu.item(item(label, on, Rc::new(move |r| r.review = (!on).then_some(value))));
+    }
+    menu = menu.separator().label("Checks");
+    for (label, value) in [("Failing", CheckState::Failed), ("Running", CheckState::Running), ("Passing", CheckState::Passed)] {
+        let on = refine.checks == Some(value);
+        menu = menu.item(item(label, on, Rc::new(move |r| r.checks = (!on).then_some(value))));
+    }
+    menu = menu.separator();
+    let sub = |title: &'static str, names: Vec<String>, chosen: BTreeSet<String>, pick: fn(&mut Refine) -> &mut BTreeSet<String>| {
+        let (view, refine) = (view.clone(), refine.clone());
+        move |mut sub: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            sub = sub.max_h(px(320.)).scrollable(true);
+            if names.is_empty() {
+                return sub.item(PopupMenuItem::new(format!("No {title} in this list")).disabled(true));
+            }
+            for name in &names {
+                let (view, refine, name) = (view.clone(), refine.clone(), name.clone());
+                sub = sub.item(PopupMenuItem::new(name.clone()).checked(chosen.contains(&name)).on_click(move |_, _, cx| {
+                    let mut next = refine.clone();
+                    let set = pick(&mut next);
+                    if !set.remove(&name) {
+                        set.insert(name.clone());
+                    }
+                    let _ = view.update(cx, |this, cx| this.set_refine(next, cx));
+                }));
+            }
+            sub
+        }
+    };
+    let labels_title = if refine.labels.is_empty() { "Labels".to_owned() } else { format!("Labels ({})", refine.labels.len()) };
+    let authors_title = if refine.authors.is_empty() { "Authors".to_owned() } else { format!("Authors ({})", refine.authors.len()) };
+    menu = menu.submenu(labels_title, window, cx, sub("labels", options.labels.clone(), refine.labels.clone(), |r| &mut r.labels));
+    menu = menu.submenu(authors_title, window, cx, sub("authors", options.authors.clone(), refine.authors.clone(), |r| &mut r.authors));
+    let view = view.clone();
+    menu.separator().item(PopupMenuItem::new("Clear filters").disabled(refine.is_empty()).on_click(move |_, _, cx| {
+        let _ = view.update(cx, |this, cx| this.set_refine(Refine::default(), cx));
+    }))
 }
 
 impl ForgeView {
@@ -94,8 +306,8 @@ impl ForgeView {
         let theme = cx.theme().clone();
         let now = now_ms();
         let sigil = self.forge_kind().review_sigil();
-        let Some(list) = &self.prs.value else { return Vec::new() };
-        list.items[range.start.min(list.items.len())..range.end.min(list.items.len())]
+        let shown = self.visible_prs();
+        shown[range.start.min(shown.len())..range.end.min(shown.len())]
             .iter()
             .map(|pr| {
                 let number = pr.number;
@@ -147,5 +359,52 @@ fn review_mark(review: ReviewDecision, theme: &gpui_kit::component::Theme) -> Di
         ReviewDecision::Approved => slot.child(Icon::new(IconName::Check).xsmall().text_color(theme.success)),
         ReviewDecision::ChangesRequested => slot.child(Icon::new(IconName::CircleAlert).xsmall().text_color(theme.warning)),
         _ => slot,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use orbit_proto::*;
+
+    use super::Refine;
+
+    fn pr(author: &str, state: PrState, review: ReviewDecision, failed: u16, labels: &[&str]) -> PullRequest {
+        PullRequest {
+            author: author.into(),
+            state,
+            review,
+            checks: ChecksSummary { failed, passed: 1, ..Default::default() },
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn refining_keeps_what_every_condition_allows() {
+        let a = pr("dana", PrState::Open, ReviewDecision::Approved, 0, &["perf"]);
+        let b = pr("lee", PrState::Draft, ReviewDecision::None, 2, &["docs", "perf"]);
+        let all = Refine::default();
+        assert!(all.is_empty() && all.matches(&a) && all.matches(&b));
+
+        let drafts = Refine { drafts: Some(true), ..Default::default() };
+        assert!(!drafts.matches(&a) && drafts.matches(&b));
+        let no_drafts = Refine { drafts: Some(false), ..Default::default() };
+        assert!(no_drafts.matches(&a) && !no_drafts.matches(&b));
+
+        let failing = Refine { checks: Some(CheckState::Failed), ..Default::default() };
+        assert!(!failing.matches(&a) && failing.matches(&b));
+
+        let approved = Refine { review: Some(ReviewDecision::Approved), ..Default::default() };
+        assert!(approved.matches(&a) && !approved.matches(&b));
+
+        let mut labels = Refine::default();
+        labels.labels.insert("docs".into());
+        labels.labels.insert("ui".into());
+        assert!(!labels.matches(&a) && labels.matches(&b), "any chosen label");
+
+        let mut both = labels.clone();
+        both.authors.insert("dana".into());
+        assert_eq!(both.count(), 2);
+        assert!(!both.matches(&a) && !both.matches(&b), "every condition");
     }
 }

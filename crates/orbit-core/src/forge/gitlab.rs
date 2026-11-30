@@ -11,7 +11,7 @@ use tokio::sync::Semaphore;
 
 use super::cli::{self, Call, Output};
 use super::json::{self, arr, b, s, time, u};
-use super::{BoxFuture, ForgeError, ForgeHost, IssueTracker, MergeRequest};
+use super::{BoxFuture, ForgeError, ForgeHost, IssueTracker, MergeRequest, ReviewSubmission};
 
 const TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -71,10 +71,16 @@ impl ForgeHost for GitLab {
     fn pull_requests(&self, filter: PrFilter) -> BoxFuture<'_, Vec<PullRequest>> {
         Box::pin(async move {
             let scope = match filter {
-                PrFilter::Open => "state=opened",
-                PrFilter::Mine => "state=opened&scope=assigned_to_me",
-                PrFilter::Merged => "state=merged",
-                PrFilter::Closed => "state=closed",
+                PrFilter::Open => "state=opened".to_owned(),
+                PrFilter::Mine | PrFilter::Assigned => "state=opened&scope=assigned_to_me".to_owned(),
+                PrFilter::ReviewRequested => {
+                    // GitLab filters by reviewer name, so ask who "me" is.
+                    let me = s(&self.get("user", "account").await?, "username");
+                    format!("state=opened&scope=all&reviewer_username={}", encode(&me))
+                }
+                PrFilter::Authored => "state=opened&scope=created_by_me".to_owned(),
+                PrFilter::Merged => "state=merged".to_owned(),
+                PrFilter::Closed => "state=closed".to_owned(),
             };
             let endpoint = format!("{}/merge_requests?{scope}&per_page=50&order_by=updated_at", self.project());
             let v = self.get(&endpoint, "merge requests").await?;
@@ -154,6 +160,130 @@ impl ForgeHost for GitLab {
     fn pr_ref(&self, number: u64) -> String {
         format!("refs/merge-requests/{number}/head")
     }
+
+    fn diff(&self, number: u64) -> BoxFuture<'_, String> {
+        Box::pin(async move {
+            let endpoint = format!("{}/merge_requests/{number}/diffs?per_page=100", self.project());
+            let v = self.get(&endpoint, "merge request diff").await?;
+            Ok(patch_from_diffs(&v))
+        })
+    }
+
+    fn submit_review(&self, number: u64, review: ReviewSubmission) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let base = format!("{}/merge_requests/{number}", self.project());
+            // Line comments need diff positions glab can't send as fields;
+            // they go in one note that names each line.
+            let note = review_note(&review);
+            if !note.trim().is_empty() {
+                self.api("POST", &format!("{base}/notes"), &[("body", note)]).await?;
+            }
+            if review.event == ReviewEvent::Approve {
+                let mut fields = Vec::new();
+                if !review.head_sha.is_empty() {
+                    fields.push(("sha", review.head_sha.clone()));
+                }
+                self.api("POST", &format!("{base}/approve"), &fields).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn job_log(&self, check: &Check) -> BoxFuture<'_, String> {
+        let job = check.job.clone();
+        Box::pin(async move {
+            let out = self.api("GET", &format!("{}/jobs/{job}/trace", self.project()), &[]).await?;
+            Ok(clean_trace(&out.stdout_text()))
+        })
+    }
+
+    fn rerun(&self, checks: Vec<Check>, _failed_only: bool) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            for check in checks {
+                self.api("POST", &format!("{}/jobs/{}/retry", self.project(), check.job), &[]).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn update(&self, number: u64, action: PrAction, head: String) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let base = format!("{}/merge_requests/{number}", self.project());
+            match action {
+                PrAction::Close => self.api("PUT", &base, &[("state_event", "close".into())]).await.map(drop),
+                PrAction::Reopen => self.api("PUT", &base, &[("state_event", "reopen".into())]).await.map(drop),
+                PrAction::UpdateBranch => self.api("PUT", &format!("{base}/rebase"), &[]).await.map(drop),
+                PrAction::MarkReady | PrAction::MarkDraft => {
+                    let title = s(&self.get(&base, "merge request").await?, "title");
+                    let title = draft_title(&title, action == PrAction::MarkDraft);
+                    self.api("PUT", &base, &[("title", title)]).await.map(drop)
+                }
+                PrAction::DeleteBranch => {
+                    let endpoint = format!("{}/repository/branches/{}", self.project(), encode(&head));
+                    match self.api("DELETE", &endpoint, &[]).await {
+                        Err(ForgeError::NotFound(_)) => Ok(()),
+                        other => other.map(drop),
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// A merge request title marked as a draft, or not.
+pub(crate) fn draft_title(title: &str, draft: bool) -> String {
+    let mut bare = title.trim();
+    for prefix in ["Draft:", "[Draft]", "(Draft)", "WIP:", "[WIP]"] {
+        if bare.len() >= prefix.len() && bare[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            bare = bare[prefix.len()..].trim_start();
+        }
+    }
+    if draft { format!("Draft: {bare}") } else { bare.to_owned() }
+}
+
+/// The note a review becomes on GitLab: the summary, then each line
+/// comment under its file and line.
+pub(crate) fn review_note(review: &ReviewSubmission) -> String {
+    let mut out = review.body.trim().to_owned();
+    for c in &review.comments {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        let lines = match c.start_line.filter(|s| *s < c.line) {
+            Some(start) => format!("{start}-{}", c.line),
+            None => c.line.to_string(),
+        };
+        out.push_str(&format!("**`{}:{lines}`**\n\n{}", c.path, c.body.trim()));
+    }
+    out
+}
+
+/// A git patch from GitLab's per-file diffs (which leave out the headers).
+pub(crate) fn patch_from_diffs(v: &Value) -> String {
+    let mut out = String::new();
+    for d in json::items(v) {
+        let (old, new) = (s(d, "old_path"), s(d, "new_path"));
+        out.push_str(&format!("diff --git a/{old} b/{new}\n"));
+        if b(d, "new_file") {
+            out.push_str("new file mode 100644\n--- /dev/null\n");
+        } else {
+            if b(d, "renamed_file") {
+                out.push_str(&format!("rename from {old}\nrename to {new}\n"));
+            }
+            out.push_str(&format!("--- a/{old}\n"));
+        }
+        if b(d, "deleted_file") {
+            out.push_str("+++ /dev/null\n");
+        } else {
+            out.push_str(&format!("+++ b/{new}\n"));
+        }
+        let body = s(d, "diff");
+        out.push_str(&body);
+        if !body.is_empty() && !body.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 impl IssueTracker for GitLab {
@@ -456,6 +586,28 @@ mod tests {
         assert_eq!(encode("group/sub proj"), "group%2Fsub%20proj");
         assert!(matches!(classify("glab: 401 Unauthorized (HTTP 401)", "gitlab.com"), ForgeError::SignedOut { .. }));
         assert!(matches!(classify("glab: 404 Not Found (HTTP 404)", "gitlab.com"), ForgeError::NotFound(_)));
+    }
+
+    #[test]
+    fn drafts_reviews_and_diffs_take_gitlab_shapes() {
+        assert_eq!(draft_title("Draft: Fix it", false), "Fix it");
+        assert_eq!(draft_title("Fix it", true), "Draft: Fix it");
+        assert_eq!(draft_title("WIP: Fix it", true), "Draft: Fix it");
+        let review = ReviewSubmission {
+            body: "Looks close.".into(),
+            comments: vec![ReviewDraft { path: "src/a.rs".into(), line: 4, start_line: Some(2), body: "Why?".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(review_note(&review), "Looks close.\n\n**`src/a.rs:2-4`**\n\nWhy?");
+        let v: Value = sonic_rs::from_str(
+            r#"[{"old_path":"a.rs","new_path":"a.rs","diff":"@@ -1 +1 @@\n-a\n+b\n"},
+                {"old_path":"n.rs","new_path":"n.rs","new_file":true,"diff":"@@ -0,0 +1 @@\n+n\n"}]"#,
+        )
+        .unwrap();
+        let files = orbit_proto::diff::parse(&patch_from_diffs(&v));
+        assert_eq!(files.len(), 2);
+        assert_eq!((files[0].additions, files[0].deletions), (1, 1));
+        assert_eq!(files[1].kind, orbit_proto::FileDiffKind::Added);
     }
 
     #[test]

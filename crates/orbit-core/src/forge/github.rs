@@ -10,7 +10,7 @@ use tokio::sync::Semaphore;
 
 use super::cli::{self, Call, Output};
 use super::json::{self, arr, b, s, time, u};
-use super::{BoxFuture, ForgeError, ForgeHost, IssueTracker, MergeRequest};
+use super::{BoxFuture, ForgeError, ForgeHost, IssueTracker, MergeRequest, ReviewSubmission};
 
 const TIMEOUT: Duration = Duration::from_secs(45);
 /// Pull requests per list. One GraphQL query; enough for a working set.
@@ -52,6 +52,18 @@ impl GitHub {
         args
     }
 
+    /// `gh api` against this repository's host.
+    async fn api(&self, method: &str, endpoint: &str, input: Option<&[u8]>) -> Result<Output, ForgeError> {
+        let mut args = vec!["api".to_owned(), "-X".into(), method.into(), endpoint.to_owned()];
+        if self.repo.host != "github.com" {
+            args.extend(["--hostname".into(), self.repo.host.clone()]);
+        }
+        if input.is_some() {
+            args.extend(["--input".into(), "-".into()]);
+        }
+        self.run(args, input).await
+    }
+
     async fn merge_methods(&self) -> Vec<MergeMethod> {
         let args = vec![
             "repo".into(),
@@ -91,9 +103,13 @@ impl ForgeHost for GitHub {
     fn pull_requests(&self, filter: PrFilter) -> BoxFuture<'_, Vec<PullRequest>> {
         Box::pin(async move {
             let mut args = self.args(&["pr", "list", "--limit", LIST_LIMIT, "--json", PR_FIELDS]);
+            let open_search = |q: &str| ["--state".to_owned(), "open".into(), "--search".into(), q.to_owned()];
             match filter {
                 PrFilter::Open => args.extend(["--state".into(), "open".into()]),
-                PrFilter::Mine => args.extend(["--state".into(), "open".into(), "--search".into(), "involves:@me".into()]),
+                PrFilter::Mine => args.extend(open_search("involves:@me")),
+                PrFilter::ReviewRequested => args.extend(open_search("review-requested:@me")),
+                PrFilter::Authored => args.extend(open_search("author:@me")),
+                PrFilter::Assigned => args.extend(open_search("assignee:@me")),
                 PrFilter::Merged => args.extend(["--state".into(), "merged".into()]),
                 PrFilter::Closed => args.extend(["--state".into(), "closed".into()]),
             }
@@ -187,6 +203,113 @@ impl ForgeHost for GitHub {
     fn pr_ref(&self, number: u64) -> String {
         format!("refs/pull/{number}/head")
     }
+
+    fn diff(&self, number: u64) -> BoxFuture<'_, String> {
+        Box::pin(async move {
+            let n = number.to_string();
+            let out = self.run(self.args(&["pr", "diff", &n, "--color", "never"]), None).await?;
+            Ok(out.stdout_text())
+        })
+    }
+
+    fn submit_review(&self, number: u64, review: ReviewSubmission) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let endpoint = format!("repos/{}/pulls/{number}/reviews", self.repo.path);
+            let body = review_json(&review);
+            self.api("POST", &endpoint, Some(body.as_bytes())).await.map(|_| ())
+        })
+    }
+
+    fn job_log(&self, check: &Check) -> BoxFuture<'_, String> {
+        let job = check.job.clone();
+        Box::pin(async move {
+            let out = self.run(self.args(&["run", "view", "--job", &job, "--log"]), None).await?;
+            Ok(clean_actions_log(&out.stdout_text()))
+        })
+    }
+
+    fn rerun(&self, checks: Vec<Check>, failed_only: bool) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut runs: Vec<String> = checks.iter().filter_map(|c| actions_run(&c.url)).collect();
+            runs.sort();
+            runs.dedup();
+            if runs.is_empty() {
+                return Err(ForgeError::NotConfigured("These checks don’t run on GitHub Actions; rerun them where they ran.".into()));
+            }
+            for run in runs {
+                let mut args = self.args(&["run", "rerun", &run]);
+                if failed_only {
+                    args.push("--failed".into());
+                }
+                self.run(args, None).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn update(&self, number: u64, action: PrAction, head: String) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let n = number.to_string();
+            match action {
+                PrAction::MarkReady => self.run(self.args(&["pr", "ready", &n]), None).await.map(drop),
+                PrAction::MarkDraft => self.run(self.args(&["pr", "ready", &n, "--undo"]), None).await.map(drop),
+                PrAction::Close => self.run(self.args(&["pr", "close", &n]), None).await.map(drop),
+                PrAction::Reopen => self.run(self.args(&["pr", "reopen", &n]), None).await.map(drop),
+                PrAction::UpdateBranch => {
+                    self.api("PUT", &format!("repos/{}/pulls/{number}/update-branch", self.repo.path), None).await.map(drop)
+                }
+                PrAction::DeleteBranch => {
+                    if head.is_empty() {
+                        return Err(ForgeError::NotFound("The pull request has no branch to delete.".into()));
+                    }
+                    let endpoint = format!("repos/{}/git/refs/heads/{head}", self.repo.path);
+                    match self.api("DELETE", &endpoint, None).await {
+                        Err(e) if e.to_string().contains("Reference does not exist") => Ok(()),
+                        other => other.map(drop),
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// The REST body of a review: verdict, summary and line comments.
+pub(crate) fn review_json(review: &ReviewSubmission) -> String {
+    use super::json::quote;
+    let event = match review.event {
+        ReviewEvent::Comment => "COMMENT",
+        ReviewEvent::Approve => "APPROVE",
+        ReviewEvent::RequestChanges => "REQUEST_CHANGES",
+    };
+    let comments: Vec<String> = review
+        .comments
+        .iter()
+        .map(|c| {
+            let side = if c.old_side { "LEFT" } else { "RIGHT" };
+            let start = match c.start_line.filter(|s| *s < c.line) {
+                Some(start) => format!(r#","start_line":{start},"start_side":"{side}""#),
+                None => String::new(),
+            };
+            format!(r#"{{"path":{},"line":{},"side":"{side}"{start},"body":{}}}"#, quote(&c.path), c.line, quote(&c.body))
+        })
+        .collect();
+    let commit = if review.head_sha.is_empty() { String::new() } else { format!(r#""commit_id":{},"#, quote(&review.head_sha)) };
+    format!(r#"{{{commit}"event":"{event}","body":{},"comments":[{}]}}"#, quote(&review.body), comments.join(","))
+}
+
+/// The Actions run id in `…/actions/runs/<run>/job/<job>`.
+pub(crate) fn actions_run(url: &str) -> Option<String> {
+    let mut parts = url.split('/');
+    while let Some(part) = parts.next() {
+        if part == "runs"
+            && let Some(id) = parts.next()
+            && !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(id.to_owned());
+        }
+    }
+    None
 }
 
 impl IssueTracker for GitHub {
@@ -612,6 +735,29 @@ mod tests {
         ));
         assert!(matches!(classify("GraphQL: Could not resolve to a PullRequest with the number of 9.", "github.com"), ForgeError::NotFound(_)));
         assert!(matches!(classify("something else", "github.com"), ForgeError::Failed(_)));
+    }
+
+    #[test]
+    fn reviews_become_one_rest_body() {
+        let review = ReviewSubmission {
+            event: ReviewEvent::RequestChanges,
+            body: "Two \"things\"".into(),
+            comments: vec![
+                ReviewDraft { path: "src/a.rs".into(), line: 12, start_line: Some(10), old_side: false, body: "Why?".into() },
+                ReviewDraft { path: "b.rs".into(), line: 3, start_line: None, old_side: true, body: "gone".into() },
+            ],
+            head_sha: "abc".into(),
+        };
+        let v: Value = sonic_rs::from_str(&review_json(&review)).unwrap();
+        assert_eq!(s(&v, "event"), "REQUEST_CHANGES");
+        assert_eq!(s(&v, "commit_id"), "abc");
+        assert_eq!(s(&v, "body"), "Two \"things\"");
+        let comments = arr(&v, "comments");
+        assert_eq!((u(&comments[0], "start_line"), u(&comments[0], "line"), s(&comments[0], "side").as_str()), (10, 12, "RIGHT"));
+        assert_eq!(s(&comments[1], "side"), "LEFT");
+        assert!(json::at(&comments[1], "start_line").is_none());
+        assert_eq!(actions_run("https://github.com/o/r/actions/runs/11/job/22").as_deref(), Some("11"));
+        assert_eq!(actions_run("https://ci.example/1"), None);
     }
 
     #[test]

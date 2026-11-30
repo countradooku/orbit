@@ -1,8 +1,12 @@
-//! A pull request: what it is, whether it can merge, its checks, and the
-//! conversation, with the actions that move it on.
+//! A pull request: what it is, whether it can merge, and two tabs: the
+//! overview (checks with their logs, the description and the conversation)
+//! and the code (see [`super::code`]), with the actions that move it on.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -10,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
 
-use super::{ForgeView, glyph};
+use super::{ForgeView, PrTab, check_key, glyph};
 use crate::assets::Lucide;
 use crate::{format, ui};
 
@@ -59,24 +63,34 @@ pub fn render(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeView>)
 
     let actions = render_actions(view, &detail, cx);
     let merge_line = merge_status(&detail, cx);
-    let checks = render_checks(&detail, cx);
-    let conversation = render_conversation(&detail, cx);
+    let files = if detail.changed_files > 0 { format!("Code · {}", detail.changed_files) } else { "Code".to_owned() };
+    let tabs = TabBar::new("forge-pr-tabs")
+        .underline()
+        .small()
+        .selected_index(if view.pr_tab == PrTab::Code { 1 } else { 0 })
+        .on_click(cx.listener(|this, ix: &usize, _, cx| this.set_pr_tab(if *ix == 1 { PrTab::Code } else { PrTab::Overview }, cx)))
+        .child(Tab::new().label("Overview"))
+        .child(Tab::new().label(files));
+    let top = v_flex().w_full().max_w(rems(60.)).px_6().pt_5().gap_4().child(header).child(actions).child(merge_line).child(tabs);
 
+    if view.pr_tab == PrTab::Code {
+        // The diff scrolls on its own, under the header.
+        let code = view.code.clone().map(|c| c.into_any_element()).unwrap_or_else(|| super::list::skeleton(cx).into_any_element());
+        return v_flex()
+            .id(("forge-pr-detail", number))
+            .size_full()
+            .child(top)
+            .child(div().flex_1().min_h_0().px_3().pt_3().child(code))
+            .into_any_element();
+    }
+    let checks = render_checks(view, &detail, cx);
+    let conversation = render_conversation(&detail, cx);
     v_flex()
         .id(("forge-pr-detail", number))
         .size_full()
         .overflow_y_scroll()
-        .child(
-            v_flex()
-                .w_full()
-                .max_w(rems(60.))
-                .px_6()
-                .py_5()
-                .gap_6()
-                .child(v_flex().gap_4().child(header).child(actions).child(merge_line))
-                .child(checks)
-                .child(conversation),
-        )
+        .child(top)
+        .child(v_flex().w_full().max_w(rems(60.)).px_6().pt_5().pb_5().gap_6().child(checks).child(conversation))
         .into_any_element()
 }
 
@@ -175,27 +189,100 @@ fn render_actions(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context
                 .on_click(cx.listener(|this, _, window, cx| this.fix_checks(window, cx))),
         );
     }
-    if pr.state.is_open() {
+    if pr.state.is_open() && detail.mergeable == Mergeability::Behind {
         row = row.child(
-            Button::new("forge-checkout")
+            Button::new("forge-update-branch")
                 .small()
                 .outline()
-                .icon(Lucide::GitBranch)
-                .label("Open in a thread")
-                .tooltip("Check out the branch on its own worktree, or go to the thread that has it")
-                .loading(busy == Some("checkout"))
+                .icon(IconName::RefreshCw)
+                .label("Update branch")
+                .tooltip(format!("Bring {}’s new commits into {}", pr.base, pr.head))
+                .loading(busy == Some("update-branch"))
                 .disabled(busy.is_some())
-                .on_click(cx.listener(|this, _, window, cx| this.checkout(window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.update_pr(PrAction::UpdateBranch, window, cx))),
+        );
+    }
+    if pr.state.is_open() {
+        let view_handle = cx.weak_entity();
+        row = row.child(
+            DropdownButton::new("forge-checkout-menu")
+                .button(
+                    Button::new("forge-checkout")
+                        .small()
+                        .outline()
+                        .icon(Lucide::GitBranch)
+                        .label("Open in a thread")
+                        .tooltip("Check out the branch on its own worktree, or go to the thread that has it")
+                        .loading(matches!(busy, Some("checkout" | "checkout-here")))
+                        .on_click(cx.listener(|this, _, window, cx| this.checkout(window, cx))),
+                )
+                .small()
+                .outline()
+                .disabled(busy.is_some())
+                .menu_accessibility_label("Check out options")
+                .dropdown_menu(move |menu, _, _| {
+                    let (worktree, here) = (view_handle.clone(), view_handle.clone());
+                    menu.min_w(px(260.))
+                        .item(PopupMenuItem::new("On its own worktree").icon(Lucide::GitFork).on_click(move |_, window, cx| {
+                            let _ = worktree.update(cx, |this, cx| this.checkout(window, cx));
+                        }))
+                        .item(PopupMenuItem::new("In the project folder").icon(IconName::Folder).on_click(move |_, window, cx| {
+                            let _ = here.update(cx, |this, cx| this.checkout_here(window, cx));
+                        }))
+                }),
         );
     }
     row.child(div().flex_1()).child(
-        Button::new("forge-open-pr")
-            .ghost()
-            .small()
-            .icon(IconName::ExternalLink)
-            .label(format!("Open on {}", view.forge_kind().label()))
-            .on_click(move |_, _, cx| ForgeView::open_url(&url, cx)),
+        h_flex().gap_1().child(render_more(view, detail, cx)).child(
+            Button::new("forge-open-pr")
+                .ghost()
+                .small()
+                .icon(IconName::ExternalLink)
+                .tooltip(format!("Open on {}", view.forge_kind().label()))
+                .on_click(move |_, _, cx| ForgeView::open_url(&url, cx)),
+        ),
     )
+}
+
+/// The state changes that fit the pull request now, in an overflow menu.
+pub fn state_actions(detail: &PullRequestDetail) -> Vec<PrAction> {
+    match detail.pr.state {
+        PrState::Draft => vec![PrAction::MarkReady, PrAction::UpdateBranch, PrAction::Close],
+        PrState::Open => vec![PrAction::MarkDraft, PrAction::UpdateBranch, PrAction::Close],
+        PrState::Closed => vec![PrAction::Reopen, PrAction::DeleteBranch],
+        PrState::Merged => vec![PrAction::DeleteBranch],
+    }
+}
+
+fn render_more(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<ForgeView>) -> impl IntoElement {
+    let actions = state_actions(detail);
+    let behind = detail.mergeable == Mergeability::Behind;
+    let (handle, busy) = (cx.weak_entity(), view.busy.is_some());
+    Button::new("forge-pr-more").ghost().small().icon(IconName::Ellipsis).tooltip("More actions").disabled(busy).dropdown_menu(move |mut menu, _, _| {
+        menu = menu.min_w(px(220.));
+        for action in &actions {
+            let (action, handle) = (*action, handle.clone());
+            if matches!(action, PrAction::Close | PrAction::DeleteBranch) && !menu.is_empty() {
+                menu = menu.separator();
+            }
+            let item = PopupMenuItem::new(action.label())
+                .icon(match action {
+                    PrAction::MarkReady => Icon::new(IconName::Eye),
+                    PrAction::MarkDraft => Icon::new(IconName::EyeOff),
+                    PrAction::UpdateBranch => Icon::new(IconName::RefreshCw),
+                    PrAction::Close => Icon::new(IconName::CircleX),
+                    PrAction::Reopen => Icon::new(Lucide::RotateCcw),
+                    PrAction::DeleteBranch => Icon::new(Lucide::Trash),
+                })
+                // Updating helps only when the base moved on.
+                .disabled(action == PrAction::UpdateBranch && !behind)
+                .on_click(move |_, window, cx| {
+                    let _ = handle.update(cx, |this, cx| this.update_pr(action, window, cx));
+                });
+            menu = menu.item(item);
+        }
+        menu
+    })
 }
 
 /// One line on whether it can merge now, and why not.
@@ -251,8 +338,8 @@ fn section(title: impl Into<SharedString>, trailing: Option<String>, cx: &App) -
         .when_some(trailing, |el, t| el.child(div().text_xs().text_color(theme.muted_foreground).child(t)))
 }
 
-fn render_checks(detail: &PullRequestDetail, cx: &App) -> Div {
-    let theme = cx.theme();
+fn render_checks(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<ForgeView>) -> Div {
+    let theme = cx.theme().clone();
     let s = detail.pr.checks;
     let mut parts = Vec::new();
     if s.failed > 0 {
@@ -276,31 +363,103 @@ fn render_checks(detail: &PullRequestDetail, cx: &App) -> Div {
             _ => String::new(),
         };
         let url = c.url.clone();
-        h_flex()
+        // A job Orbit can read opens its log in place; others open on the host.
+        let readable = !c.job.is_empty();
+        let log = view.logs.get(&check_key(c));
+        let open = log.is_some();
+        let check = c.clone();
+        let row = h_flex()
             .id(("forge-check", i))
             .h_8()
             .px_2()
             .gap_2()
             .rounded(theme.radius)
             .cursor_default()
-            .when(!url.is_empty(), |el| {
+            .when(open, |el| el.bg(theme.muted))
+            .when(readable, |el| {
+                el.hover(|s| s.bg(theme.list_hover)).on_click(cx.listener(move |this, _, _, cx| this.toggle_log(&check, cx)))
+            })
+            .when(!readable && !url.is_empty(), |el| {
+                let url = url.clone();
                 el.hover(|s| s.bg(theme.list_hover)).on_click(move |_, _, cx| ForgeView::open_url(&url, cx))
             })
+            .child(
+                h_flex().w_3().flex_none().justify_center().when(readable, |el| {
+                    el.child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall().text_color(theme.muted_foreground))
+                }),
+            )
             .child(glyph::check(("forge-check-glyph", i), c.state, cx))
             .child(div().flex_1().min_w_0().truncate().text_sm().child(c.name.clone()))
             .child(div().max_w(rems(14.)).truncate().text_xs().text_color(theme.muted_foreground).child(c.group.clone()))
             .child(div().w(rems(4.5)).flex_none().text_right().text_xs().text_color(theme.muted_foreground).child(duration))
-            .child(
-                h_flex()
-                    .w_4()
-                    .flex_none()
-                    .justify_center()
-                    .when(!c.url.is_empty(), |el| el.child(Icon::new(IconName::ExternalLink).xsmall().text_color(theme.muted_foreground))),
+            .child(h_flex().w_6().flex_none().justify_center().when(!url.is_empty(), |el| {
+                el.child(
+                    Button::new(("forge-check-open", i))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ExternalLink)
+                        .tooltip("Open on the host")
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            ForgeView::open_url(&url, cx)
+                        }),
+                )
+            }));
+        let body = log.map(|slot| {
+            let content: AnyElement = match (&slot.value, &slot.error) {
+                (Some(text), _) if text.trim().is_empty() => {
+                    div().text_xs().text_color(theme.muted_foreground).child("The log is empty.").into_any_element()
+                }
+                (Some(text), _) => div()
+                    .id(("forge-check-log-text", i))
+                    .max_h(rems(22.))
+                    .overflow_y_scroll()
+                    .child(
+                        TextView::markdown(
+                            SharedString::from(format!("forge-check-log-{i}")),
+                            format!("```text\n{}\n```", text.trim_end().replace("```", "ˋˋˋ")),
+                        )
+                        .selectable(true),
+                    )
+                    .into_any_element(),
+                (None, Some(error)) => div().text_xs().text_color(theme.danger).whitespace_normal().child(error.clone()).into_any_element(),
+                (None, None) => h_flex().gap_2().text_xs().text_color(theme.muted_foreground).child(Spinner::new().xsmall()).child("Reading the log…").into_any_element(),
+            };
+            div().pl_7().pr_2().pb_2().child(content)
+        });
+        v_flex().child(row).children(body)
+    });
+    let failing = s.failed > 0;
+    let rerun = (!detail.checks.is_empty() && detail.pr.state.is_open()).then(|| {
+        let busy = view.busy;
+        let handle = cx.weak_entity();
+        DropdownButton::new("forge-rerun-menu")
+            .button(
+                Button::new("forge-rerun")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::RotateCw)
+                    .label(if failing { "Rerun failed" } else { "Rerun" })
+                    .loading(matches!(busy, Some("rerun" | "rerun-all")))
+                    .on_click(cx.listener(move |this, _, window, cx| this.rerun_checks(failing, window, cx))),
             )
+            .ghost()
+            .xsmall()
+            .disabled(busy.is_some())
+            .menu_accessibility_label("Rerun options")
+            .dropdown_menu(move |menu, _, _| {
+                let (failed, all) = (handle.clone(), handle.clone());
+                menu.item(PopupMenuItem::new("Rerun failed checks").disabled(!failing).on_click(move |_, window, cx| {
+                    let _ = failed.update(cx, |this, cx| this.rerun_checks(true, window, cx));
+                }))
+                .item(PopupMenuItem::new("Rerun every check").on_click(move |_, window, cx| {
+                    let _ = all.update(cx, |this, cx| this.rerun_checks(false, window, cx));
+                }))
+            })
     });
     v_flex()
         .gap_1()
-        .child(section("Checks", (!parts.is_empty()).then(|| parts.join(" · ")), cx))
+        .child(section("Checks", (!parts.is_empty()).then(|| parts.join(" · ")), cx).child(div().flex_1()).children(rerun))
         .when(detail.checks.is_empty(), |el| {
             el.child(div().py_2().text_sm().text_color(theme.muted_foreground).child("No checks ran on this commit."))
         })
@@ -377,4 +536,24 @@ fn render_conversation(detail: &PullRequestDetail, cx: &App) -> Div {
                 })
                 .children(items),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use orbit_proto::*;
+
+    use super::state_actions;
+
+    #[test]
+    fn the_overflow_offers_what_fits_the_state() {
+        let mut d = PullRequestDetail::default();
+        d.pr.state = PrState::Draft;
+        assert_eq!(state_actions(&d), [PrAction::MarkReady, PrAction::UpdateBranch, PrAction::Close]);
+        d.pr.state = PrState::Open;
+        assert_eq!(state_actions(&d)[0], PrAction::MarkDraft);
+        d.pr.state = PrState::Closed;
+        assert_eq!(state_actions(&d), [PrAction::Reopen, PrAction::DeleteBranch]);
+        d.pr.state = PrState::Merged;
+        assert_eq!(state_actions(&d), [PrAction::DeleteBranch]);
+    }
 }

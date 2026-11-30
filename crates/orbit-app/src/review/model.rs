@@ -277,6 +277,56 @@ pub fn is_test_file(path: &str) -> bool {
         || stem.ends_with("test") && (name.ends_with(".java") || name.ends_with(".kt") || name.ends_with(".cs"))
 }
 
+/// Changed lines past which a file starts collapsed, so one huge file
+/// doesn't bury the rest of the change.
+pub const LARGE_FILE_LINES: u32 = 1_500;
+
+/// Why a file starts collapsed (it opens on a click): a lock file, a
+/// generated file, or a very large diff. `None` for files to read.
+pub fn starts_collapsed(path: &str, changed_lines: u32) -> Option<&'static str> {
+    let lower = path.to_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    const LOCKS: &[&str] = &[
+        "cargo.lock",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "bun.lockb",
+        "bun.lock",
+        "poetry.lock",
+        "uv.lock",
+        "pipfile.lock",
+        "composer.lock",
+        "gemfile.lock",
+        "go.sum",
+        "flake.lock",
+        "mix.lock",
+        "pubspec.lock",
+        "podfile.lock",
+        "packages.lock.json",
+    ];
+    if LOCKS.contains(&name) {
+        return Some("Lock file");
+    }
+    let generated = name.contains(".min.")
+        || name.ends_with(".map")
+        || name.ends_with(".snap")
+        || name.ends_with(".pb.go")
+        || name.contains(".generated.")
+        || name.ends_with("_pb2.py")
+        || lower.split('/').any(|dir| dir == "__snapshots__" || dir == "__generated__");
+    if generated {
+        return Some("Generated");
+    }
+    (changed_lines > LARGE_FILE_LINES).then_some("Large diff")
+}
+
+/// "3 test files hidden".
+pub fn hidden_tests_label(n: usize) -> String {
+    if n == 1 { "1 test file hidden".into() } else { format!("{n} test files hidden") }
+}
+
 /// A short status letter for a file: A, D, M or R.
 pub fn kind_letter(kind: FileDiffKind) -> &'static str {
     match kind {
@@ -353,6 +403,18 @@ pub fn comments_message(comments: &[Comment]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_generated_and_large_files_start_collapsed() {
+        assert_eq!(starts_collapsed("Cargo.lock", 12), Some("Lock file"));
+        assert_eq!(starts_collapsed("web/package-lock.json", 3), Some("Lock file"));
+        assert_eq!(starts_collapsed("dist/app.min.js", 3), Some("Generated"));
+        assert_eq!(starts_collapsed("src/__snapshots__/a.test.ts.snap", 3), Some("Generated"));
+        assert_eq!(starts_collapsed("src/big.rs", LARGE_FILE_LINES + 1), Some("Large diff"));
+        assert_eq!(starts_collapsed("src/lib.rs", 40), None);
+        assert_eq!(hidden_tests_label(1), "1 test file hidden");
+        assert_eq!(hidden_tests_label(4), "4 test files hidden");
+    }
 
     const PATCH: &str = "diff --git a/src/b.rs b/src/b.rs
 --- a/src/b.rs

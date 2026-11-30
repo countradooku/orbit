@@ -65,6 +65,7 @@ and `orbit agent-context` for a short guide written for agents.
 | `generate title\|commit\|pr\|custom <input>` | One-shot text from an agent | |
 | `terminal run [--thread T \| --cwd D] [--detach] <command…>`, `terminal read <id>`, `terminal list` | Run commands in engine terminals | |
 | `pr list\|show\|merge\|checkout\|fix-checks` | Pull requests on GitHub or GitLab | `list_pull_requests`, `get_pull_request` |
+| `pr links\|link\|unlink\|watch` | A thread's linked pull requests and issues; watching one wakes the agent when it needs it | `list_thread_links`, `link_pull_request`, `unlink_pull_request`, `watch_pull_request` |
 | `issue list\|show\|start` | Issues on GitHub, GitLab, Linear or Jira; start a thread from one | `list_issues`, `get_issue` |
 | `ship [thread]` | Where a thread's work stands (uncommitted → merged) | `ship_status` |
 | `automation list\|show\|create\|run\|pause\|resume\|delete\|history` | Scheduled and event-triggered agent runs (see `orbit help automation create`) | `list_automations`, `get_automation`, `create_automation`, `run_automation`, `pause_automation`, `resume_automation`, `delete_automation`, `automation_history` |

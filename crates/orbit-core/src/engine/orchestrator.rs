@@ -471,6 +471,7 @@ impl Orchestrator {
     /// thread waits for a usage limit to reset), and snooze and quota timers
     /// are re-armed. Call once after startup.
     pub fn recover(&mut self) {
+        self.ensure_watch_loop();
         let threads: Vec<Thread> = self.store.threads().cloned().collect();
         for thread in threads {
             let id = thread.id;
@@ -716,6 +717,7 @@ impl Orchestrator {
             Command::Workspace(command) => self.workspace_command(command),
             Command::Plugin(command) => self.plugin_command(*command),
             Command::Maintenance(command) => self.maintenance_command(command),
+            Command::Git(command) => self.git_action(command),
             Command::Host(HostCommand::ListDir { path }) => Outcome::Deferred(Box::pin(async move {
                 tokio::task::spawn_blocking(move || super::host::list_host_dir(&path))
                     .await
@@ -874,6 +876,10 @@ impl Orchestrator {
                 Outcome::Ready(result) => result,
                 Outcome::Deferred(future) => futures_block_on(future),
             },
+            Command::Git(command) => match self.git_action(command) {
+                Outcome::Ready(result) => result,
+                Outcome::Deferred(future) => futures_block_on(future),
+            },
         }
     }
 
@@ -929,6 +935,12 @@ impl Orchestrator {
             updated_ms: now,
             // Messages queue until the worktree is ready.
             status: if worktree { ThreadStatus::Starting } else { ThreadStatus::Idle },
+            // A thread in the project folder remembers the branch it began
+            // on, so a switch behind its back can be pointed out.
+            workspace: Workspace {
+                branch: project_record.as_ref().filter(|_| !worktree).and_then(|p| super::git_actions::head_branch(Path::new(&p.path))),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let id = thread.id;
@@ -1679,7 +1691,14 @@ impl Orchestrator {
                     }
                 }
                 item.status = if is_error { ItemStatus::Failed } else { ItemStatus::Done };
+                let call = match &item.body {
+                    ItemBody::Tool(call) if !is_error => Some(call.clone()),
+                    _ => None,
+                };
                 self.put_item(thread_id, item);
+                if let Some(call) = call {
+                    self.link_from_tool(thread_id, &call);
+                }
                 if let Some(runtime) = self.runtimes.get_mut(&thread_id) {
                     runtime.background.remove(&call_id);
                 }

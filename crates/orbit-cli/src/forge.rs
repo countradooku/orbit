@@ -117,6 +117,59 @@ async fn tracker_for(conn: &Conn, args: &Map<String, Value>, project: Option<Pro
     Ok(TrackerKind::GitHub)
 }
 
+/// The thread a link command is about: `--thread`, else this one inside
+/// an Orbit thread, else the latest.
+fn link_thread(ctx: &Ctx, conn: &Conn, args: &Map<String, Value>) -> Result<ThreadId, CliError> {
+    let selector = s(args, "thread").unwrap_or(if ctx.env.thread.is_some() { "self" } else { "latest" });
+    select::thread(&conn.state(), &ctx.env, selector)
+}
+
+async fn links(conn: &Conn, command: ForgeCommand) -> Result<Vec<LinkState>, CliError> {
+    match forge(conn, command).await? {
+        Reply::Forge(ForgeReply::Links(states)) => Ok(states),
+        _ => Err(unexpected()),
+    }
+}
+
+/// The link a target names: its address, or its number (`42`, `#42`,
+/// `!42`) as the key or the end of the address.
+pub(crate) fn find_link<'a>(states: &'a [LinkState], target: &str) -> Option<&'a LinkState> {
+    let target = target.trim();
+    let number = target.trim_start_matches(['#', '!']);
+    states.iter().find(|s| {
+        s.link.url == target
+            || (!number.is_empty()
+                && number.chars().all(|c| c.is_ascii_digit())
+                && (s.link.key.trim_start_matches(['#', '!']) == number || s.link.url.trim_end_matches('/').ends_with(&format!("/{number}"))))
+    })
+}
+
+fn links_outcome(states: &[LinkState]) -> Outcome {
+    let mut human = String::new();
+    for state in states {
+        let what = match (&state.pr, state.link.kind) {
+            (Some(pr), _) => word(pr.state),
+            (None, LinkKind::Issue) => "issue".to_owned(),
+            (None, LinkKind::PullRequest) => "pull request".to_owned(),
+        };
+        let watched = if state.watched { ", watched" } else { "" };
+        let _ = writeln!(human, "{:<6} {}  [{what}{watched}]  {}", state.link.key, state.link.title, state.link.url);
+    }
+    if states.is_empty() {
+        human.push_str("Nothing linked.");
+    }
+    let value = json!({"links": states.iter().map(|s| json!({
+        "kind": word(s.link.kind),
+        "key": s.link.key,
+        "title": s.link.title,
+        "url": s.link.url,
+        "manual": s.link.manual,
+        "watched": s.watched,
+        "pull_request": s.pr.as_ref().map(pr_json),
+    })).collect::<Vec<_>>()});
+    Outcome::ok(value, human.trim_end().to_owned())
+}
+
 fn unexpected() -> CliError {
     CliError::engine("Unexpected reply.")
 }
@@ -257,6 +310,47 @@ pub async fn run(ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Value
             };
             Ok(started(conn, id, "Sent the failing checks to"))
         }
+        ["pr", "links"] => {
+            let thread = link_thread(ctx, conn, args)?;
+            let states = links(conn, ForgeCommand::Links { thread, refresh: false }).await?;
+            Ok(links_outcome(&states))
+        }
+        ["pr", "link"] => {
+            let thread = link_thread(ctx, conn, args)?;
+            let target = s(args, "target").unwrap_or_default().to_owned();
+            let states = links(conn, ForgeCommand::Link { thread, target: target.clone() }).await?;
+            let linked = find_link(&states, &target).map(|l| l.link.key.clone()).unwrap_or(target);
+            let mut outcome = links_outcome(&states);
+            outcome.human = Some(format!("Linked {linked}.\n{}", outcome.human.unwrap_or_default()));
+            Ok(outcome)
+        }
+        ["pr", "unlink"] => {
+            let thread = link_thread(ctx, conn, args)?;
+            let target = s(args, "target").unwrap_or_default().to_owned();
+            let current = links(conn, ForgeCommand::Links { thread, refresh: false }).await?;
+            let url = find_link(&current, &target).map(|l| l.link.url.clone()).ok_or_else(|| CliError::not_found(format!("{target} isn’t linked to this thread.")))?;
+            let states = links(conn, ForgeCommand::Unlink { thread, url }).await?;
+            let mut outcome = links_outcome(&states);
+            outcome.human = Some(format!("Unlinked {target}.\n{}", outcome.human.unwrap_or_default()));
+            Ok(outcome)
+        }
+        ["pr", "watch"] => {
+            let thread = link_thread(ctx, conn, args)?;
+            let target = s(args, "target").unwrap_or_default().to_owned();
+            let watch = !flag(args, "off");
+            // Watching needs the link; linking an already linked one is a no-op.
+            let current = if watch {
+                links(conn, ForgeCommand::Link { thread, target: target.clone() }).await?
+            } else {
+                links(conn, ForgeCommand::Links { thread, refresh: false }).await?
+            };
+            let link = find_link(&current, &target).ok_or_else(|| CliError::not_found(format!("{target} isn’t linked to this thread.")))?;
+            let (url, key) = (link.link.url.clone(), link.link.key.clone());
+            let states = links(conn, ForgeCommand::Watch { thread, url, watch }).await?;
+            let mut outcome = links_outcome(&states);
+            outcome.human = Some(format!("{} {key}.\n{}", if watch { "Watching" } else { "Stopped watching" }, outcome.human.unwrap_or_default()));
+            Ok(outcome)
+        }
         ["issue", "list"] => {
             let project = project(ctx, conn, args).ok();
             let tracker = tracker_for(conn, args, project).await?;
@@ -337,6 +431,22 @@ pub async fn run(ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Value
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_link_is_found_by_number_or_address() {
+        use orbit_proto::{LinkState, ThreadLink};
+        let link = |key: &str, url: &str| LinkState {
+            link: ThreadLink { key: key.into(), url: url.into(), ..Default::default() },
+            ..Default::default()
+        };
+        let states = vec![link("#12", "https://github.com/acme/app/pull/12"), link("!7", "https://gitlab.com/acme/app/-/merge_requests/7")];
+        assert_eq!(super::find_link(&states, "12").map(|s| s.link.key.as_str()), Some("#12"));
+        assert_eq!(super::find_link(&states, "#12").map(|s| s.link.key.as_str()), Some("#12"));
+        assert_eq!(super::find_link(&states, "!7").map(|s| s.link.key.as_str()), Some("!7"));
+        assert_eq!(super::find_link(&states, "https://github.com/acme/app/pull/12").map(|s| s.link.key.as_str()), Some("#12"));
+        assert!(super::find_link(&states, "1").is_none());
+        assert!(super::find_link(&states, "").is_none());
+    }
+
     #[test]
     fn debug_names_become_snake_case_words() {
         assert_eq!(super::word(orbit_proto::ReviewDecision::ChangesRequested), "changes_requested");

@@ -37,6 +37,8 @@ pub struct Branch {
     pub upstream: Option<String>,
     /// The working tree it is checked out in, if any (here or another worktree).
     pub worktree: Option<String>,
+    /// The last commit's time, Unix ms (0 when unknown).
+    pub updated_ms: u64,
 }
 
 impl Git {
@@ -126,7 +128,7 @@ impl Git {
     /// Local and remote-tracking branches in one `for-each-ref`.
     pub async fn branches(&self, repo: &Path) -> Result<Vec<Branch>> {
         let info = self.repo(repo).await?;
-        let format = "--format=%(refname)%00%(objectname)%00%(HEAD)%00%(upstream:short)%00%(worktreepath)%00";
+        let format = "--format=%(refname)%00%(objectname)%00%(HEAD)%00%(upstream:short)%00%(worktreepath)%00%(committerdate:unix)%00";
         let out = self.git(&info.root, ["for-each-ref", format, "refs/heads", "refs/remotes"]).await?;
         let mut fields = out.split(|&b| b == 0).map(|f| String::from_utf8_lossy(f).trim().to_owned());
         let mut branches = Vec::new();
@@ -138,6 +140,7 @@ impl Git {
             let head = fields.next().unwrap_or_default();
             let upstream = fields.next().unwrap_or_default();
             let worktree = fields.next().unwrap_or_default();
+            let updated_ms = fields.next().and_then(|t| t.parse::<u64>().ok()).unwrap_or(0) * 1000;
             let (name, remote) = if let Some(n) = refname.strip_prefix("refs/heads/") {
                 (n.to_owned(), false)
             } else if let Some(n) = refname.strip_prefix("refs/remotes/") {
@@ -155,6 +158,7 @@ impl Git {
                 commit,
                 upstream: (!upstream.is_empty()).then_some(upstream),
                 worktree: (!worktree.is_empty()).then_some(worktree),
+                updated_ms,
             });
         }
         Ok(branches)

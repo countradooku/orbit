@@ -24,6 +24,7 @@ pub mod http;
 mod jira;
 mod json;
 mod linear;
+pub mod links;
 pub mod prompt;
 pub mod remote;
 mod time;
@@ -148,6 +149,34 @@ pub trait ForgeHost: Send + Sync {
     /// The ref that holds a pull request's head commit (fetchable from the
     /// base repository, forks included).
     fn pr_ref(&self, number: u64) -> String;
+    /// The pull request's whole diff, as a git patch.
+    fn diff(&self, number: u64) -> BoxFuture<'_, String>;
+    /// Submits a review with its line comments.
+    fn submit_review(&self, number: u64, review: ReviewSubmission) -> BoxFuture<'_, ()>;
+    /// The end of a check's whole log, cleaned for reading.
+    fn job_log(&self, check: &Check) -> BoxFuture<'_, String>;
+    /// Runs `checks` again: their whole runs, or only what failed.
+    fn rerun(&self, checks: Vec<Check>, failed_only: bool) -> BoxFuture<'_, ()>;
+    /// Changes the pull request's state. `head` is its source branch.
+    fn update(&self, number: u64, action: PrAction, head: String) -> BoxFuture<'_, ()>;
+}
+
+/// A review to submit.
+#[derive(Clone, Debug, Default)]
+pub struct ReviewSubmission {
+    pub event: ReviewEvent,
+    pub body: String,
+    pub comments: Vec<ReviewDraft>,
+    /// The head commit the comments were written against.
+    pub head_sha: String,
+}
+
+/// Bytes of a check log kept for reading.
+pub(crate) const LOG_TAIL: usize = 48 * 1024;
+
+/// The last [`LOG_TAIL`] bytes of a log, from a line start.
+pub(crate) fn log_tail(log: &str) -> String {
+    orbit_proto::output_tail(log, LOG_TAIL).to_owned()
 }
 
 /// Somewhere issues live.
@@ -460,6 +489,20 @@ impl Forge {
         Ok(Fresh { value: *detail, fetched_ms: fresh.fetched_ms, stale: fresh.stale })
     }
 
+    /// A pull request read from the host now, whatever is cached (the
+    /// pull request watch, which spaces its reads itself). Rate limits
+    /// still apply.
+    pub async fn pull_request_fresh(&self, config: &ForgeConfig, git: &Git, path: &Path, number: u64) -> Result<PullRequestDetail, ForgeError> {
+        let at = self.locate(git, path).await?;
+        self.state.lock().unwrap().cache.remove(&Key::Pr(at.root.clone(), number));
+        let fresh = self.pull_request(config, git, path, number, true).await?;
+        match fresh.stale {
+            // Served from before because the host refused: not news.
+            Some(why) => Err(ForgeError::Offline(why)),
+            None => Ok(fresh.value),
+        }
+    }
+
     /// The pull request for a branch, for the ship state.
     pub async fn branch_pull_request(
         &self,
@@ -555,7 +598,79 @@ impl Forge {
         Ok(self.host(config, at)?.pr_ref(number))
     }
 
+    /// A pull request's diff. Not cached: the Code tab asks once per open.
+    pub async fn pull_request_diff(&self, config: &ForgeConfig, git: &Git, path: &Path, number: u64) -> Result<String, ForgeError> {
+        let at = self.locate(git, path).await?;
+        self.host(config, &at)?.diff(number).await
+    }
+
+    /// A check's log: the failing part of a failed check, else its end.
+    pub async fn check_log(&self, config: &ForgeConfig, git: &Git, path: &Path, check: &Check) -> Result<String, ForgeError> {
+        let at = self.locate(git, path).await?;
+        let host = self.host(config, &at)?;
+        if check.job.is_empty() {
+            return Err(ForgeError::NotConfigured(format!("{} doesn’t keep its log on {}; open it to read it.", check.name, at.repo.kind.label())));
+        }
+        let failing = if check.state == CheckState::Failed { host.failed_log(check).await.unwrap_or_default() } else { String::new() };
+        let log = if failing.trim().is_empty() { host.job_log(check).await? } else { failing };
+        Ok(log_tail(&log))
+    }
+
     // ── Writes ───────────────────────────────────────────────────────────
+
+    pub async fn submit_review(
+        &self,
+        config: &ForgeConfig,
+        git: &Git,
+        path: &Path,
+        number: u64,
+        review: ReviewSubmission,
+    ) -> Result<(), ForgeError> {
+        let at = self.locate(git, path).await?;
+        let result = self.host(config, &at)?.submit_review(number, review).await;
+        self.invalidate(&at.root);
+        result
+    }
+
+    /// Reruns the pull request's failed checks (or their whole runs).
+    pub async fn rerun_checks(&self, config: &ForgeConfig, git: &Git, path: &Path, number: u64, failed_only: bool) -> Result<(), ForgeError> {
+        let at = self.locate(git, path).await?;
+        let host = self.host(config, &at)?;
+        let detail = host.pull_request(number).await?;
+        let checks: Vec<Check> = detail
+            .checks
+            .into_iter()
+            .filter(|c| !c.job.is_empty() && (!failed_only || matches!(c.state, CheckState::Failed | CheckState::Cancelled)))
+            .collect();
+        if checks.is_empty() {
+            return Err(ForgeError::NotConfigured(if failed_only {
+                "No failed checks that Orbit can run again; rerun them where they ran.".into()
+            } else {
+                "None of these checks are runs Orbit can start again.".into()
+            }));
+        }
+        let result = host.rerun(checks, failed_only).await;
+        self.invalidate(&at.root);
+        result
+    }
+
+    pub async fn update(&self, config: &ForgeConfig, git: &Git, path: &Path, number: u64, action: PrAction) -> Result<(), ForgeError> {
+        let at = self.locate(git, path).await?;
+        let host = self.host(config, &at)?;
+        let head = match action {
+            PrAction::DeleteBranch => {
+                let pr = host.pull_request(number).await?.pr;
+                if pr.cross_repo {
+                    return Err(ForgeError::NotConfigured("The branch is in a fork; delete it there.".into()));
+                }
+                pr.head
+            }
+            _ => String::new(),
+        };
+        let result = host.update(number, action, head).await;
+        self.invalidate(&at.root);
+        result
+    }
 
     pub async fn merge(&self, config: &ForgeConfig, git: &Git, path: &Path, request: MergeRequest) -> Result<(), ForgeError> {
         let at = self.locate(git, path).await?;

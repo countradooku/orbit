@@ -29,7 +29,7 @@ fn notify_error(window: &mut Window, title: &str, message: String, cx: &mut App)
 /// Has the engine write text for `task` from `input` (the change), then
 /// hands it to `apply`. `busy` is set while it writes.
 #[allow(clippy::too_many_arguments)]
-fn generate(
+pub(super) fn generate(
     app: &Entity<AppState>,
     thread: ThreadId,
     task: TextTask,
@@ -61,7 +61,7 @@ fn generate(
 }
 
 /// A labelled field header with a "Generate" button.
-fn field_header(label: &'static str, id: &'static str, busy: bool, muted: Hsla, on_click: impl Fn(&mut Window, &mut App) + 'static) -> impl IntoElement {
+pub(super) fn field_header(label: &'static str, id: &'static str, busy: bool, muted: Hsla, on_click: impl Fn(&mut Window, &mut App) + 'static) -> impl IntoElement {
     h_flex()
         .justify_between()
         .child(div().text_xs().text_color(muted).child(label))
@@ -77,83 +77,16 @@ fn field_header(label: &'static str, id: &'static str, busy: bool, muted: Hsla, 
         )
 }
 
-/// Commit everything in the thread's workspace, optionally pushing. The
-/// message is written from `context` (the change) while the dialog opens,
-/// unless the user starts typing first.
+/// The commit dialog for the thread's workspace (see [`super::commit`]).
 pub fn commit(app: Entity<AppState>, thread: ThreadId, context: String, after: super::AfterGit, window: &mut Window, cx: &mut App) {
-    let initial = thread_title(&app, thread, cx);
-    let message = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10).default_value(initial.clone()));
-    crate::voice::register_field(crate::voice::Field::textarea(&message), cx);
-    let push = Rc::new(Cell::new(true));
-    let busy = Rc::new(Cell::new(false));
-    let write = {
-        let (app, message, busy, context) = (app.clone(), message.clone(), busy.clone(), context.clone());
-        Rc::new(move |force: bool, window: &mut Window, cx: &mut App| {
-            let (message, initial) = (message.clone(), initial.clone());
-            generate(&app, thread, TextTask::CommitMessage, context.clone(), busy.clone(), window, cx, move |text, window, cx| {
-                if force || message.read(cx).value().trim() == initial.trim() {
-                    message.update(cx, |m, cx| m.set_value(text, window, cx));
-                }
-            });
-        })
-    };
-    write(false, window, cx);
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let (message, app, push, after) = (message.clone(), app.clone(), push.clone(), after.clone());
-        let push_box = push.clone();
-        let write = write.clone();
-        let header = field_header("Message", "generate-commit", busy.get(), cx.theme().muted_foreground, move |window, cx| {
-            write(true, window, cx)
-        });
-        dialog
-            .title("Commit changes")
-            .w(px(520.))
-            .child(
-                v_flex()
-                    .gap_3()
-                    .child(v_flex().gap_1().child(header).child(Textarea::new(&message)))
-                    .child(
-                        Checkbox::new("push")
-                            .label("Push after committing")
-                            .checked(push_box.get())
-                            .on_click(move |checked: &bool, _, _| push_box.set(*checked)),
-                    ),
-            )
-            .footer(
-                h_flex()
-                    .gap_2()
-                    .justify_end()
-                    .child(DialogClose::new().child(Button::new("cancel").outline().label("Cancel")))
-                    .child(DialogAction::new().child(Button::new("commit").primary().label("Commit"))),
-            )
-            .on_ok(move |_, window, cx| {
-                let text = message.read(cx).value().trim().to_owned();
-                if text.is_empty() {
-                    return false;
-                }
-                let task = app.update(cx, |app, cx| app.call(Command::Commit { thread, message: text, push: push.get() }, cx));
-                let after = after.clone();
-                window
-                    .spawn(cx, async move |cx| {
-                        let result = task.await;
-                        let _ = cx.update(|window, cx| {
-                            match result {
-                                Ok(_) => window.push_notification("Committed", cx),
-                                Err(message) => notify_error(window, "Couldn’t commit", message, cx),
-                            }
-                            after(window, cx);
-                        });
-                    })
-                    .detach();
-                true
-            })
-    });
+    super::commit::open(app, thread, context, after, window, cx);
 }
 
 /// Pushes the thread's branch (setting its upstream the first time) and
 /// says where it went.
 pub fn push(app: Entity<AppState>, thread: ThreadId, after: super::AfterGit, window: &mut Window, cx: &mut App) {
     let task = app.update(cx, |app, cx| app.call(Command::Push { thread }, cx));
+    crate::forge::activity::track(&app, thread, cx);
     window
         .spawn(cx, async move |cx| {
             let result = task.await;
@@ -227,6 +160,7 @@ pub fn create_pr(
                     return false;
                 }
                 let task = app.update(cx, |app, cx| app.call(Command::CreatePullRequest { thread, title, body }, cx));
+                crate::forge::activity::track(&app, thread, cx);
                 let after = after.clone();
                 window
                     .spawn(cx, async move |cx| {

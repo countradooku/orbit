@@ -364,3 +364,167 @@ fn push_sets_the_upstream_on_the_first_push_then_follows_it() {
     git(&w.work, &["checkout", "-q", "--detach"]);
     assert!(w.engine.call(Command::Push { thread }).recv().unwrap().is_err());
 }
+
+fn links(w: &World, command: ForgeCommand) -> Vec<LinkState> {
+    match w.forge(command) {
+        Ok(Reply::Forge(ForgeReply::Links(states))) => states,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn local_thread(w: &World) -> ThreadId {
+    let Reply::Thread(thread) =
+        call(&w.engine, Command::CreateThread { project: Some(w.project), config: ThreadConfig::default(), worktree: false })
+    else {
+        panic!()
+    };
+    thread
+}
+
+/// The branch's pull request: `pr list --head feature` answers #7.
+const BRANCH_RULES: &str = r#"{"rules":[
+  {"args":["auth","status"],"stdout":"github.com\n  ✓ Logged in to github.com account octo (keyring)\n"},
+  {"args":["pr","view","7"],"stdout_file":"pr_view_7.json"},
+  {"args":["pr","view","8"],"stdout_file":"pr_view_8.json"},
+  {"args":["pr","list","--head","feature"],"stdout_file":"pr_list_head.json"},
+  {"args":["pr","list","--head","reused"],"stdout_file":"pr_list_reused.json"},
+  {"args":["repo","view"],"stdout":"{\"squashMergeAllowed\":true}"},
+  {"args":["pr","ready","7","--undo"],"stdout":""},
+  {"args":["pr","ready","7"],"stdout":""},
+  {"args":["pr","close","7"],"stdout":""},
+  {"args":["api","PUT"],"stdout":"{}"},
+  {"args":["api","POST"],"stdout":"{}"},
+  {"args":["run","rerun","1"],"stdout":""},
+  {"args":["pr","diff","7"],"stdout":"diff --git a/search.rs b/search.rs\nnew file mode 100644\n--- /dev/null\n+++ b/search.rs\n@@ -0,0 +1 @@\n+fn search() {}\n"},
+  {"args":["run","view","--job","22","--log-failed"],"stdout_file":"log_22.txt"}
+]}"#;
+
+#[test]
+fn links_follow_the_branch_and_can_be_made_and_removed_by_hand() {
+    let mut w = World::new(BRANCH_RULES);
+    std::fs::write(w.bin.join("pr_list_head.json"), format!("[{}]", PR_VIEW)).unwrap();
+    std::fs::write(w.bin.join("pr_view_8.json"), PR_VIEW.replace("\"number\":7", "\"number\":8").replace("pull/7", "pull/8").replace("Make search fast", "Docs")).unwrap();
+    git(&w.work, &["checkout", "-q", "-b", "feature"]);
+    let thread = local_thread(&w);
+
+    // The branch's pull request is found and linked, with its state.
+    let states = links(&w, ForgeCommand::Links { thread, refresh: false });
+    assert_eq!(states.len(), 1, "{states:?}");
+    assert_eq!(states[0].link.url, "https://github.com/acme/widgets/pull/7");
+    assert_eq!((states[0].link.key.as_str(), states[0].link.title.as_str()), ("#7", "Make search fast"));
+    assert!(!states[0].link.manual && !states[0].watched);
+    assert_eq!(states[0].pr.as_ref().map(|p| p.state), Some(PrState::Open));
+    w.wait("the link on the thread", |w| w.threads.get(&thread).is_some_and(|t| t.links.len() == 1));
+
+    // By hand: a number on the project's host, and another repository's address.
+    let states = links(&w, ForgeCommand::Link { thread, target: "#8".into() });
+    let docs = states.iter().find(|s| s.link.key == "#8").expect("#8 linked");
+    assert!(docs.link.manual);
+    assert_eq!(docs.link.title, "Docs");
+    let states = links(&w, ForgeCommand::Link { thread, target: "https://github.com/other/repo/pull/3".into() });
+    assert!(states.iter().any(|s| s.link.url == "https://github.com/other/repo/pull/3" && s.pr.is_none()));
+    assert!(w.forge(ForgeCommand::Link { thread, target: "fix it".into() }).unwrap_err().contains("pull request number"));
+
+    // The checkout moves to a branch with another pull request: it replaces
+    // the one found before; the hand-made ones stay (T3 Code #4970).
+    let newer = PR_VIEW.replace("\"number\":7", "\"number\":9").replace("pull/7", "pull/9");
+    std::fs::write(w.bin.join("pr_list_reused.json"), format!("[{newer}]")).unwrap();
+    git(&w.work, &["checkout", "-q", "-b", "reused"]);
+    let states = links(&w, ForgeCommand::Links { thread, refresh: false });
+    let urls: Vec<&str> = states.iter().map(|s| s.link.url.as_str()).collect();
+    assert!(urls.contains(&"https://github.com/acme/widgets/pull/9"), "{urls:?}");
+    assert!(!urls.contains(&"https://github.com/acme/widgets/pull/7"), "{urls:?}");
+    assert!(urls.contains(&"https://github.com/acme/widgets/pull/8"), "{urls:?}");
+
+    let states = links(&w, ForgeCommand::Unlink { thread, url: "https://github.com/acme/widgets/pull/8".into() });
+    assert!(!states.iter().any(|s| s.link.key == "#8"));
+}
+
+#[test]
+fn a_watched_pull_request_wakes_the_agent_when_it_needs_it() {
+    // SAFETY: read once when the watch loop starts; only these tests watch.
+    unsafe { std::env::set_var("ORBIT_PR_WATCH_MS", "150") };
+    let mut w = World::new(BRANCH_RULES);
+    std::fs::write(w.bin.join("pr_list_head.json"), "[]").unwrap();
+    let thread = local_thread(&w);
+    links(&w, ForgeCommand::Link { thread, target: "7".into() });
+    let url = "https://github.com/acme/widgets/pull/7".to_owned();
+    let states = links(&w, ForgeCommand::Watch { thread, url: url.clone(), watch: true });
+    assert!(states[0].watched);
+    assert!(w.forge(ForgeCommand::Watch { thread, url: "https://github.com/acme/widgets/pull/99".into(), watch: true }).is_err());
+
+    // Nothing changes at first: the first read is the baseline.
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(w.prompts.lock().unwrap().is_empty());
+
+    // A reviewer comments and the branch conflicts.
+    let changed = PR_VIEW
+        .replace(r#""mergeable":"MERGEABLE""#, r#""mergeable":"CONFLICTING""#)
+        .replace(
+            r#"{"author":{"login":"carol"},"body":"Ship it","createdAt":"2026-11-21T09:30:00Z"}]"#,
+            r#"{"author":{"login":"carol"},"body":"Ship it","createdAt":"2026-11-21T09:30:00Z"},{"author":{"login":"erin"},"body":"Please rename `search`.","createdAt":"2026-11-22T09:30:00Z"}]"#,
+        );
+    assert_ne!(changed, PR_VIEW);
+    std::fs::write(w.bin.join("pr_view_7.json"), changed).unwrap();
+    w.wait("the agent to hear about it", |w| !w.prompts.lock().unwrap().is_empty());
+    let (to, text) = w.prompts.lock().unwrap()[0].clone();
+    assert_eq!(to, thread);
+    assert!(text.contains("**erin** commented") && text.contains("Please rename"), "{text}");
+    assert!(text.contains("no longer merges cleanly into main"), "{text}");
+
+    // Unwatching survives a restart: the list is in the data folder.
+    let states = links(&w, ForgeCommand::Watch { thread, url, watch: false });
+    assert!(!states[0].watched);
+}
+
+#[test]
+fn pull_request_state_checks_reviews_and_local_checkout() {
+    let w = World::new(BRANCH_RULES);
+    let p = w.project;
+    let Ok(Reply::Diff(patch)) = w.forge(ForgeCommand::PullRequestDiff { project: p, number: 7 }) else { panic!() };
+    assert!(patch.contains("+fn search() {}"));
+
+    for (action, words) in [
+        (PrAction::MarkDraft, vec!["ready", "7", "--undo"]),
+        (PrAction::MarkReady, vec!["ready", "7"]),
+        (PrAction::Close, vec!["close", "7"]),
+        (PrAction::UpdateBranch, vec!["PUT", "repos/acme/widgets/pulls/7/update-branch"]),
+    ] {
+        assert_eq!(w.forge(ForgeCommand::Update { project: p, number: 7, action }), Ok(Reply::Done), "{action:?}");
+        assert!(w.count(&words) > 0, "{action:?}: {:?}", w.calls());
+    }
+
+    assert_eq!(w.forge(ForgeCommand::RerunChecks { project: p, number: 7, failed_only: true }), Ok(Reply::Done));
+    let rerun = w.calls().into_iter().find(|c| c.contains(&"rerun".to_owned())).unwrap();
+    assert!(rerun.contains(&"--failed".to_owned()) && rerun.contains(&"1".to_owned()), "{rerun:?}");
+
+    let check = Check { name: "test".into(), state: CheckState::Failed, job: "22".into(), ..Default::default() };
+    let Ok(Reply::Text(log)) = w.forge(ForgeCommand::CheckLog { project: p, check }) else { panic!() };
+    assert!(log.contains("panicked: assertion failed"), "{log}");
+
+    let review = ForgeCommand::SubmitReview {
+        project: p,
+        number: 7,
+        event: ReviewEvent::RequestChanges,
+        body: "Almost".into(),
+        comments: vec![ReviewDraft { path: "search.rs".into(), line: 1, body: "Name it find".into(), ..Default::default() }],
+        head_sha: "HEADSHA".into(),
+    };
+    assert_eq!(w.forge(review), Ok(Reply::Done));
+    assert!(w.count(&["POST", "repos/acme/widgets/pulls/7/reviews"]) == 1, "{:?}", w.calls());
+    let sent = std::fs::read_to_string(w.bin.join("fake-forge.stdin")).unwrap();
+    assert!(sent.contains(r#""event":"REQUEST_CHANGES""#) && sent.contains(r#""commit_id":"HEADSHA""#), "{sent}");
+    assert!(sent.contains(r#""path":"search.rs""#) && sent.contains("Name it find"), "{sent}");
+    let empty = ForgeCommand::SubmitReview { project: p, number: 7, event: ReviewEvent::Comment, body: " ".into(), comments: vec![], head_sha: String::new() };
+    assert!(w.forge(empty).is_err());
+
+    // Check out in the project folder: refused with uncommitted changes, then done.
+    std::fs::write(w.work.join("dirty.txt"), "x\n").unwrap();
+    let here = ForgeCommand::CheckoutHere { project: p, number: 7, config: ThreadConfig::default() };
+    assert!(w.forge(here.clone()).unwrap_err().contains("uncommitted"));
+    std::fs::remove_file(w.work.join("dirty.txt")).unwrap();
+    let Ok(Reply::Thread(thread)) = w.forge(here.clone()) else { panic!() };
+    assert_eq!(git(&w.work, &["branch", "--show-current"]), "feature");
+    assert!(w.work.join("search.rs").exists());
+    assert_eq!(w.forge(here), Ok(Reply::Thread(thread)), "the thread on the branch is reused");
+}

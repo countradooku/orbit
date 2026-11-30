@@ -19,6 +19,7 @@ pub mod bots;
 pub mod codec;
 pub mod diff;
 pub mod forge;
+pub mod git;
 pub mod guard;
 pub mod host;
 pub mod ids;
@@ -43,6 +44,7 @@ pub use diff::{
 };
 pub use bots::*;
 pub use forge::*;
+pub use git::*;
 pub use guard::*;
 pub use host::*;
 pub use ids::*;

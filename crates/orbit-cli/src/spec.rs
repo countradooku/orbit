@@ -158,6 +158,7 @@ const PROJECT: Arg = arg("project", Kind::Project, "The project; default: the on
 const PR: Arg = pos("number", Kind::Str, "The pull request number (`42`, `#42`).");
 const REFRESH: Arg = arg("refresh", Kind::Flag, "Fetch fresh data instead of a seconds-old result.");
 const TRACKER: Arg = arg("tracker", Kind::Choice(TRACKERS), "The tracker; default: the project's host.");
+const LINK_THREAD: Arg = arg("thread", Kind::Thread, "The thread; default: this one inside an Orbit thread, else the latest.").short('t');
 const KEY: Arg = pos("key", Kind::Str, "The issue (`42`, `ENG-123`, `PROJ-7`).");
 
 pub const AUTOMATION_EVENTS: &[&str] =
@@ -558,6 +559,33 @@ pub static SPECS: &[Spec] = &[
             &["pr", "fix-checks"],
             "Have an agent fix a pull request's failing checks",
             &[PR, PROJECT, arg("thread", Kind::Thread, "Send them to this thread.").short('t')],
+        )
+    },
+    Spec {
+        details: "The thread's pull requests and issues with their state: the one for its branch, ones it opened, and ones linked by hand.",
+        tool: read("list_thread_links", "List a thread's linked pull requests and issues"),
+        examples: &["orbit pr links", "orbit pr links -t latest --json"],
+        ..spec(&["pr", "links"], "List a thread's linked pull requests and issues", &[LINK_THREAD])
+    },
+    Spec {
+        details: "Links a pull request (its number on the project's host, or its address) or an issue address to a thread, so it shows on the thread and can be watched.",
+        tool: write("link_pull_request", "Link a pull request to a thread"),
+        examples: &["orbit pr link 42", "orbit pr link https://github.com/acme/app/pull/42 -t self"],
+        ..spec(&["pr", "link"], "Link a pull request to a thread", &[pos("target", Kind::Str, "The pull request (`42`, `#42`) or its address."), LINK_THREAD])
+    },
+    Spec {
+        details: "Removes a link made by hand (the pull request for the thread's branch follows the branch).",
+        tool: write("unlink_pull_request", "Unlink a pull request from a thread"),
+        ..spec(&["pr", "unlink"], "Unlink a pull request from a thread", &[pos("target", Kind::Str, "The linked pull request (`42`, `#42`) or its address."), LINK_THREAD])
+    },
+    Spec {
+        details: "Watches a pull request for a thread (linking it first): the thread's agent gets a message when its checks fail, a review asks for changes, someone comments or it stops merging cleanly. --off stops.",
+        tool: write("watch_pull_request", "Watch a pull request for a thread"),
+        examples: &["orbit pr watch 42", "orbit pr watch 42 --off"],
+        ..spec(
+            &["pr", "watch"],
+            "Wake a thread when its pull request needs it",
+            &[pos("target", Kind::Str, "The pull request (`42`, `#42`) or its address."), LINK_THREAD, arg("off", Kind::Flag, "Stop watching.")],
         )
     },
     Spec {

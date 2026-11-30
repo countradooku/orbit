@@ -406,6 +406,9 @@ pub enum Command {
     /// `worktree` it is removed, uncommitted changes and all, unless another
     /// thread works in it; without, it stays.
     DeleteThreadWith { id: ThreadId, worktree: bool },
+    /// Branches, commit, pull, sync, publish and init on a thread's
+    /// checkout; see [`crate::GitCommand`].
+    Git(crate::git::GitCommand),
 }
 
 /// Storage upkeep on request (Settings › Maintenance).
@@ -571,6 +574,7 @@ pub enum Reply {
     Plugin(Box<PluginReply>),
     Maintenance(MaintenanceReport),
     WorktreeCleanup(Box<WorktreeCleanupReport>),
+    Git(crate::git::GitReply),
 }
 
 /// A local merge of a thread's branch, previewed or done.
