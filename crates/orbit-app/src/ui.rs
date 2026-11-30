@@ -806,7 +806,7 @@ mod motion_tests {
 
     /// Lists every animation that does not go through [`super::animate`],
     /// which draws a still frame when motion is reduced. Route a new one
-    /// through it (or `spinner_icon`) instead of calling `with_animation`.
+    /// through it (or [`super::SpinningIcon`]) instead of calling `with_animation`.
     #[test]
     fn every_animation_goes_through_animate() {
         let mut files = Vec::new();

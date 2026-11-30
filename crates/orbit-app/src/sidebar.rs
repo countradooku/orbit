@@ -528,7 +528,7 @@ impl Sidebar {
             self.focus.focus(window, cx);
             return;
         };
-        self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
+        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
         self.row_handle(self.entries[ix].key(), cx).focus(window, cx);
         cx.notify();
     }

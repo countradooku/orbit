@@ -192,6 +192,15 @@ impl Workspace {
         // file are shown once the window is up.
         let report = keymap::reload(cx);
         cx.defer_in(window, move |this, window, cx| this.show_keymap_report(&report, false, window, cx));
+        // A window that opens with nothing focused (the home page) still
+        // takes the workspace's keys, F6 among them.
+        let focus = cx.focus_handle();
+        let initial = focus.clone();
+        window.defer(cx, move |window, cx| {
+            if window.focused(cx).is_none() {
+                initial.focus(window, cx);
+            }
+        });
         Self {
             app,
             route: Route::Home,
@@ -214,7 +223,7 @@ impl Workspace {
             tile_recency: Vec::new(),
             maximized: false,
             tile_focus: HashMap::new(),
-            focus: cx.focus_handle(),
+            focus,
             debug_route: if cfg!(debug_assertions) { std::env::var("ORBIT_DEBUG_ROUTE").ok() } else { None },
             tracker: notify::Tracker::default(),
             burst: Vec::new(),

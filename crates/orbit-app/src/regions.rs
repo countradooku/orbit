@@ -73,8 +73,15 @@ pub fn step(len: usize, current: Option<usize>, forward: bool) -> Option<usize> 
 /// the control it last had there, else into the region's default.
 pub fn cycle(targets: &[Target], forward: bool, memory: &mut Memory, window: &mut Window, cx: &mut App) {
     let current = targets.iter().position(|t| t.container.contains_focused(window, cx));
+    // The container itself is not remembered: coming back enters the region
+    // the usual way (on the home page the container is the whole page, and
+    // the way in is its composer).
     if let (Some(ix), Some(focused)) = (current, window.focused(cx)) {
-        memory.0.insert(targets[ix].region, focused.downgrade());
+        if focused == targets[ix].container {
+            memory.0.remove(&targets[ix].region);
+        } else {
+            memory.0.insert(targets[ix].region, focused.downgrade());
+        }
     }
     let Some(next) = step(targets.len(), current, forward) else { return };
     let target = &targets[next];
@@ -108,5 +115,78 @@ mod tests {
         assert_eq!(step(3, None, false), Some(2));
         assert_eq!(step(0, None, true), None);
         assert_eq!(step(1, Some(0), true), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod cycle_tests {
+    use gpui_kit::{
+        AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
+        TestAppContext, Window, WindowOptions, div,
+    };
+    use gpui_kit::test::TestWindowExt as _;
+
+    use super::{Memory, Region, Target, cycle};
+
+    /// Two regions, each a container around one control.
+    struct Host {
+        a: FocusHandle,
+        a_control: FocusHandle,
+        b: FocusHandle,
+        b_control: FocusHandle,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let region = |container: &FocusHandle, control: &FocusHandle| {
+                div().track_focus(container).size_4().child(div().track_focus(control).size_2())
+            };
+            div().size_full().child(region(&self.a, &self.a_control)).child(region(&self.b, &self.b_control))
+        }
+    }
+
+    fn targets(host: &Host) -> Vec<Target> {
+        let enter = |region, container: &FocusHandle, control: &FocusHandle| {
+            let control = control.clone();
+            Target::new(region, container.clone(), move |window, cx| control.focus(window, cx))
+        };
+        vec![enter(Region::Sidebar, &host.a, &host.a_control), enter(Region::Composer, &host.b, &host.b_control)]
+    }
+
+    #[gpui_kit::test]
+    fn a_region_left_from_its_container_is_entered_afresh(cx: &mut TestAppContext) {
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |_, cx| {
+                cx.new(|cx| Host {
+                    a: cx.focus_handle(),
+                    a_control: cx.focus_handle(),
+                    b: cx.focus_handle(),
+                    b_control: cx.focus_handle(),
+                })
+            })
+            .unwrap()
+        });
+        let mut memory = Memory::default();
+        let press = |cx: &mut TestAppContext, memory: &mut Memory| {
+            let targets = window.update(cx, |host, _, _| targets(host)).unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                cycle(&targets, true, memory, window, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let focused = |cx: &mut TestAppContext, pick: fn(&Host) -> &FocusHandle| {
+            window.update(cx, |host, window, _| pick(host).is_focused(window)).unwrap()
+        };
+
+        // Focus sits on region A's container (the home page's whole page).
+        window.update(cx, |host, window, cx| host.a.focus(window, cx)).unwrap();
+        press(cx, &mut memory);
+        assert!(focused(cx, |h| &h.b_control), "B is entered on its control");
+        press(cx, &mut memory);
+        assert!(focused(cx, |h| &h.a_control), "A is entered afresh, not back on its container");
+        press(cx, &mut memory);
+        assert!(focused(cx, |h| &h.b_control), "B is entered where it was left");
     }
 }
