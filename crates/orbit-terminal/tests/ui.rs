@@ -4,11 +4,14 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui_kit::test::TestWindowExt;
+use gpui_kit::test::{TestEventExt, TestWindowExt};
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, Focusable as _, TestAppContext, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, KeyBinding, Modifiers, MouseButton, Pixels,
+    TestAppContext, WindowBounds, WindowOptions, point, px, size,
 };
-use orbit_terminal::{ScrollToTop, SelectAll, TerminalEvent, TerminalView};
+use orbit_terminal::{ScrollPageUp, ScrollToTop, SelectAll, TerminalEvent, TerminalView};
+
+gpui_kit::actions!(test_app, [Stolen]);
 
 type Events = Rc<RefCell<Vec<TerminalEvent>>>;
 
@@ -189,4 +192,155 @@ fn paste_is_bracketed_when_the_shell_asks(cx: &mut TestAppContext) {
         view.paste_text("a\nb", cx);
     });
     assert_eq!(inputs(&events), vec![b"a\rb".to_vec(), b"\x1b[200~a\nb\x1b[201~".to_vec()]);
+}
+
+#[gpui_kit::test]
+fn every_shell_key_reaches_the_shell_even_when_the_app_binds_it_everywhere(cx: &mut TestAppContext) {
+    let (handle, _view, events) = open_with(cx, |view| view.alt_is_meta(true));
+    // An app binds all of them without a context, after the terminal's own
+    // bindings (as Orbit's `mod-n`, `mod-k`, `mod-b`… are off macOS), then
+    // gives the terminal its keys back.
+    let stolen = Rc::new(RefCell::new(Vec::<String>::new()));
+    cx.update(|cx| {
+        let keys = orbit_terminal::shell_keys();
+        cx.bind_keys(keys.iter().map(|key| KeyBinding::new(key, Stolen, None)));
+        orbit_terminal::bind_shell_keys(cx);
+        let stolen = stolen.clone();
+        cx.on_action(move |_: &Stolen, _| stolen.borrow_mut().push("stolen".into()));
+    });
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    inputs(&events);
+    let mut silent = Vec::new();
+    for key in orbit_terminal::shell_keys() {
+        cx.update_window(handle, |_, window, cx| window.press(key, cx)).unwrap();
+        let sent = inputs(&events);
+        if sent.len() != 1 || sent[0].is_empty() {
+            silent.push(format!("{key}: {sent:?}"));
+        }
+    }
+    assert!(stolen.borrow().is_empty(), "an app binding took {} keys", stolen.borrow().len());
+    assert!(silent.is_empty(), "keys that sent nothing (or more than one write): {silent:#?}");
+}
+
+/// Ctrl+click (Cmd+click on macOS) at a window-local position.
+fn link_click(cx: &mut TestAppContext, handle: AnyWindowHandle, x: Pixels, y: Pixels) {
+    let modifiers = if cfg!(target_os = "macos") {
+        Modifiers { platform: true, ..Default::default() }
+    } else {
+        Modifiers { control: true, ..Default::default() }
+    };
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.change_modifiers(modifiers, cx);
+        window.pointer_move(point(x, y), None, cx);
+        window.pointer_down(point(x, y), MouseButton::Left, cx);
+        window.pointer_up(point(x, y), MouseButton::Left, cx);
+        window.change_modifiers(Modifiers::default(), cx);
+    })
+    .unwrap();
+}
+
+fn opened(events: &Events) -> Vec<TerminalEvent> {
+    events.borrow().iter().filter(|e| matches!(e, TerminalEvent::OpenPath { .. })).cloned().collect()
+}
+
+#[gpui_kit::test]
+fn ctrl_click_on_a_path_asks_to_open_it_at_its_position(cx: &mut TestAppContext) {
+    let (handle, view, events) = open(cx);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    view.update(cx, |view, cx| view.feed(b"src/main.rs:12:5: error\r\n", cx));
+    // A plain click selects; it opens nothing.
+    cx.update_window(handle, |_, window, cx| {
+        window.pointer_down(point(px(14.), px(10.)), MouseButton::Left, cx);
+        window.pointer_up(point(px(14.), px(10.)), MouseButton::Left, cx);
+    })
+    .unwrap();
+    assert!(opened(&events).is_empty());
+    link_click(cx, handle, px(14.), px(10.));
+    assert_eq!(
+        opened(&events),
+        vec![TerminalEvent::OpenPath { path: "src/main.rs".into(), line: Some(12), column: Some(5) }]
+    );
+}
+
+#[gpui_kit::test]
+fn a_path_wrapped_over_two_rows_is_one_link(cx: &mut TestAppContext) {
+    let (handle, view, events) = open(cx);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    let (cols, rows) = cx.update(|cx| view.read(cx).grid_size());
+    // The path starts near the end of the first row and wraps onto the next.
+    let lead = " ".repeat(cols as usize - 6);
+    let line = format!("{lead}crates/orbit/src/lib.rs:7");
+    view.update(cx, |view, cx| view.feed(line.as_bytes(), cx));
+    // A click on the second row's part (the grid starts 4px in).
+    let row = (px(480.) - px(8.)) / rows as f32;
+    link_click(cx, handle, px(14.), px(4.) + row * 1.5);
+    assert_eq!(
+        opened(&events),
+        vec![TerminalEvent::OpenPath { path: "crates/orbit/src/lib.rs".into(), line: Some(7), column: None }]
+    );
+}
+
+#[gpui_kit::test]
+fn finds_in_the_scrollback_and_steps_through_matches(cx: &mut TestAppContext) {
+    let (handle, view, events) = open(cx);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    let output: String = (0..300).map(|i| if i % 100 == 7 { format!("Needle {i}\r\n") } else { format!("line {i}\r\n") }).collect();
+    view.update(cx, |view, cx| view.feed(output.as_bytes(), cx));
+    // Smart case: lower case matches any case; the latest match is shown.
+    view.update(cx, |view, cx| view.find("needle", cx));
+    let status = cx.update(|cx| view.read(cx).find_status()).unwrap();
+    assert_eq!((status.current, status.total), (Some(2), 3));
+    // The first match is far up in the scrollback: stepping wraps to it and scrolls there.
+    view.update(cx, |view, cx| view.find_step(true, cx));
+    let (status, offset) = cx.update(|cx| (view.read(cx).find_status().unwrap(), view.read(cx).display_offset()));
+    assert_eq!(status.current, Some(0));
+    assert!(offset > 0, "the view scrolled back to the match");
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    assert!(cx.update(|cx| view.read(cx).visible_text().contains("Needle 7")));
+    view.update(cx, |view, cx| view.find_step(false, cx));
+    assert_eq!(cx.update(|cx| view.read(cx).find_status()).unwrap().current, Some(2));
+    // A capital letter matches case exactly.
+    view.update(cx, |view, cx| view.find("Line 1", cx));
+    assert_eq!(cx.update(|cx| view.read(cx).find_status()).unwrap().total, 0);
+    // New output is counted again.
+    view.update(cx, |view, cx| {
+        view.find("needle", cx);
+        view.feed(b"one more needle\r\n", cx);
+    });
+    cx.executor().advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| view.read(cx).find_status()).unwrap().total, 4);
+    view.update(cx, |view, cx| view.clear_find(cx));
+    assert_eq!(cx.update(|cx| view.read(cx).find_status()), None);
+    assert!(events.borrow().contains(&TerminalEvent::FindChanged));
+}
+
+#[gpui_kit::test]
+fn says_when_it_stops_and_starts_following_the_output(cx: &mut TestAppContext) {
+    let (handle, view, events) = open(cx);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    let output: String = (0..200).map(|i| format!("line {i}\r\n")).collect();
+    view.update(cx, |view, cx| view.feed(output.as_bytes(), cx));
+    let following = |events: &Events| -> Vec<bool> {
+        events
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                TerminalEvent::Following(f) => Some(*f),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(following(&events).is_empty());
+    cx.update_window(handle, |_, window, cx| window.dispatch_action(Box::new(ScrollPageUp), cx)).unwrap();
+    cx.run_until_parked();
+    assert!(!cx.update(|cx| view.read(cx).is_following()));
+    // More output keeps the view where the reader is.
+    view.update(cx, |view, cx| view.feed(b"more\r\n", cx));
+    assert!(!cx.update(|cx| view.read(cx).is_following()));
+    // "Jump to latest".
+    view.update(cx, |view, cx| view.scroll_to_bottom(cx));
+    assert!(cx.update(|cx| view.read(cx).is_following()));
+    assert_eq!(following(&events), vec![false, true]);
 }

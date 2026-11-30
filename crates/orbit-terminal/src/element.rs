@@ -402,6 +402,7 @@ impl<'a> GridLayout<'a> {
         let cursor = content.cursor;
         let selection = content.selection;
         let link = view.hovered_link();
+        let matches = view.visible_matches();
 
         let cursor_row = cursor.point.line.0 + offset;
         let cursor_on_screen = cursor.shape != CursorShape::Hidden && cursor_row >= 0;
@@ -455,6 +456,14 @@ impl<'a> GridLayout<'a> {
                 fg = bg.unwrap_or(self.palette.background);
                 bg = Some(new_bg);
             }
+            let found = matches
+                .iter()
+                .find(|(line, cols, _)| *line == indexed.point.line && cols.contains(&col))
+                .map(|(_, _, current)| *current);
+            if let Some(current) = found {
+                let color = if current { self.palette.search_current } else { self.palette.search };
+                bg = Some(bg.unwrap_or(self.palette.background).blend(color));
+            }
             fg = self.readable(fg, bg.unwrap_or(self.palette.background));
             if cell.flags.contains(Flags::DIM) {
                 fg = self.palette.dim(fg);
@@ -466,7 +475,7 @@ impl<'a> GridLayout<'a> {
                 fg = bg.unwrap_or(self.palette.background);
                 bg = Some(self.palette.cursor);
             }
-            let linked = link.is_some_and(|l| l.line == indexed.point.line && l.cols.contains(&col));
+            let linked = link.is_some_and(|l| l.contains(indexed.point.line, col));
             if linked {
                 fg = self.palette.link;
             }

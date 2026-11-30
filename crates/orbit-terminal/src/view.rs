@@ -8,7 +8,10 @@ use std::time::Instant;
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
+use alacritty_terminal::index::Direction;
 use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Processor};
 #[cfg(not(feature = "fast"))]
@@ -24,6 +27,12 @@ use crate::{
     Clear, Copy, DEFAULT_SCROLLBACK, KEY_CONTEXT, Paste, ScrollLineDown, ScrollLineUp, ScrollPageDown, ScrollPageUp,
     ScrollToBottom, ScrollToTop, SelectAll, links,
 };
+use crate::links::LinkTarget;
+
+/// Matches counted at most (the count reads "1000+" past it).
+pub const MAX_FIND_MATCHES: usize = 1000;
+/// A wrapped line is followed this many rows up and down for links.
+const MAX_WRAPPED_ROWS: i32 = 16;
 
 /// What a [`TerminalView`] asks of its owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +45,31 @@ pub enum TerminalEvent {
     TitleChanged(Option<String>),
     /// The program rang the bell.
     Bell,
+    /// The user opened a file path printed in the terminal (Ctrl+click, or
+    /// Cmd+click on macOS), with the 1-based position written after it.
+    /// Relative paths are as printed; resolve them against the shell's folder.
+    OpenPath { path: String, line: Option<u32>, column: Option<u32> },
+    /// The view stopped (`false`) or started again (`true`) following the
+    /// live screen: the user scrolled back, or back to the bottom.
+    Following(bool),
+    /// Find matches were counted again (the query or the output changed).
+    FindChanged,
+}
+
+/// What a find in the scrollback found: the current match (0-based) and
+/// how many there are (at most [`MAX_FIND_MATCHES`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FindStatus {
+    pub current: Option<usize>,
+    pub total: usize,
+}
+
+struct Search {
+    regex: RegexSearch,
+    matches: Vec<Match>,
+    current: Option<usize>,
+    /// Output arrived since the matches were counted.
+    stale: bool,
 }
 
 /// Collects the emulator's requests while bytes are parsed; drained after.
@@ -71,12 +105,18 @@ impl Dimensions for GridSize {
     }
 }
 
-/// A link under the pointer while the link modifier is held.
+/// A link under the pointer while the link modifier is held. A link on a
+/// wrapped line covers parts of several rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HoveredLink {
-    pub line: Line,
-    pub cols: Range<usize>,
-    pub uri: String,
+    pub rows: Vec<(Line, Range<usize>)>,
+    pub target: LinkTarget,
+}
+
+impl HoveredLink {
+    pub fn contains(&self, line: Line, col: usize) -> bool {
+        self.rows.iter().any(|(l, cols)| *l == line && cols.contains(&col))
+    }
 }
 
 /// A terminal emulator view. It owns the screen, scrollback, selection and
@@ -106,12 +146,16 @@ pub struct TerminalView {
     hovered_link: Option<HoveredLink>,
     ime_marked: Option<String>,
     title: Option<String>,
+    search: Option<Search>,
+    /// Shows the live screen (not scrolled back).
+    following: bool,
     focused: bool,
     cursor_visible: bool,
     blink_epoch: usize,
     last_activity: Instant,
     _blink_task: Task<()>,
     _sync_task: Option<Task<()>>,
+    _find_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -144,12 +188,15 @@ impl TerminalView {
             hovered_link: None,
             ime_marked: None,
             title: None,
+            search: None,
+            following: true,
             focused: false,
             cursor_visible: true,
             blink_epoch: 0,
             last_activity: Instant::now(),
             _blink_task: Task::ready(()),
             _sync_task: None,
+            _find_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -186,6 +233,8 @@ impl TerminalView {
         self.processor.advance(&mut self.term, bytes);
         self.schedule_sync_timeout(cx);
         self.drain_term_events(cx);
+        self.schedule_find_refresh(cx);
+        self.sync_following(cx);
         cx.notify();
     }
 
@@ -211,6 +260,159 @@ impl TerminalView {
     /// Lines scrolled back from the live screen (0 when following output).
     pub fn display_offset(&self) -> usize {
         self.term.grid().display_offset()
+    }
+
+    /// Shows the live screen (not scrolled back into the scrollback).
+    pub fn is_following(&self) -> bool {
+        self.following
+    }
+
+    /// Back to the live screen ("Jump to latest").
+    pub fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.scroll_to(Scroll::Bottom, cx);
+    }
+
+    // Find in the scrollback.
+
+    /// Finds `query` (plain text; smart case: a capital letter matches case
+    /// exactly) in the scrollback and on screen, and shows the latest
+    /// match. A blank query clears the find.
+    pub fn find(&mut self, query: &str, cx: &mut Context<Self>) {
+        if query.is_empty() {
+            self.clear_find(cx);
+            return;
+        }
+        let Ok(regex) = RegexSearch::new(&escape_regex(query)) else {
+            self.clear_find(cx);
+            return;
+        };
+        self.search = Some(Search { regex, matches: Vec::new(), current: None, stale: true });
+        self.refresh_find();
+        if let Some(search) = &mut self.search {
+            search.current = search.matches.len().checked_sub(1);
+        }
+        self.reveal_current(cx);
+        cx.emit(TerminalEvent::FindChanged);
+        cx.notify();
+    }
+
+    /// Moves to the next (`forward`, toward the live screen) or previous
+    /// match, wrapping around.
+    pub fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.refresh_find();
+        let Some(search) = &mut self.search else { return };
+        let total = search.matches.len();
+        if total == 0 {
+            return;
+        }
+        search.current = Some(match (search.current, forward) {
+            (None, true) => 0,
+            (None, false) => total - 1,
+            (Some(ix), true) => (ix + 1) % total,
+            (Some(ix), false) => (ix + total - 1) % total,
+        });
+        self.reveal_current(cx);
+        cx.emit(TerminalEvent::FindChanged);
+        cx.notify();
+    }
+
+    pub fn clear_find(&mut self, cx: &mut Context<Self>) {
+        if self.search.take().is_some() {
+            self._find_task = None;
+            cx.emit(TerminalEvent::FindChanged);
+            cx.notify();
+        }
+    }
+
+    /// Where the find stands; `None` without a query.
+    pub fn find_status(&self) -> Option<FindStatus> {
+        self.search.as_ref().map(|s| FindStatus { current: s.current, total: s.matches.len() })
+    }
+
+    /// Counts the matches again if output arrived since.
+    fn refresh_find(&mut self) {
+        let Some(search) = &mut self.search else { return };
+        if !search.stale {
+            return;
+        }
+        search.stale = false;
+        let grid = self.term.grid();
+        let start = GridPoint::new(grid.topmost_line(), Column(0));
+        let end = GridPoint::new(grid.bottommost_line(), grid.last_column());
+        search.matches =
+            RegexIter::new(start, end, Direction::Right, &self.term, &mut search.regex).take(MAX_FIND_MATCHES).collect();
+        let total = search.matches.len();
+        search.current = match search.current {
+            _ if total == 0 => None,
+            Some(ix) => Some(ix.min(total - 1)),
+            None => None,
+        };
+    }
+
+    /// New output: count again soon (once per burst, not per batch).
+    fn schedule_find_refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = &mut self.search else { return };
+        search.stale = true;
+        if self._find_task.is_some() {
+            return;
+        }
+        self._find_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+            let _ = this.update(cx, |this, cx| {
+                this._find_task = None;
+                this.refresh_find();
+                cx.emit(TerminalEvent::FindChanged);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Scrolls so the current match is on screen, a third from the top.
+    fn reveal_current(&mut self, cx: &mut Context<Self>) {
+        let Some(line) = self.search.as_ref().and_then(|s| s.matches.get(s.current?)).map(|m| m.start().line) else {
+            return;
+        };
+        let rows = self.size.rows as i32;
+        let offset = self.term.grid().display_offset() as i32;
+        let row = line.0 + offset;
+        if (0..rows).contains(&row) {
+            return;
+        }
+        let history = self.term.grid().history_size() as i32;
+        let target = (rows / 3 - line.0).clamp(0, history);
+        self.scroll_to(Scroll::Delta(target - offset), cx);
+    }
+
+    /// The visible parts of the find's matches, per row: the line, the
+    /// columns, and whether it is the current match.
+    pub(crate) fn visible_matches(&self) -> Vec<(Line, Range<usize>, bool)> {
+        let Some(search) = &self.search else { return Vec::new() };
+        let offset = self.term.grid().display_offset() as i32;
+        let (top, bottom) = (-offset, self.size.rows as i32 - 1 - offset);
+        let last = self.size.cols;
+        let mut out = Vec::new();
+        for (ix, m) in search.matches.iter().enumerate() {
+            let (start, end) = (*m.start(), *m.end());
+            if end.line.0 < top || start.line.0 > bottom {
+                continue;
+            }
+            let current = search.current == Some(ix);
+            for line in start.line.0.max(top)..=end.line.0.min(bottom) {
+                let from = if line == start.line.0 { start.column.0 } else { 0 };
+                let to = if line == end.line.0 { end.column.0 + 1 } else { last };
+                out.push((Line(line), from..to.min(last), current));
+            }
+        }
+        out
+    }
+
+    /// Emits [`TerminalEvent::Following`] when it changed.
+    fn sync_following(&mut self, cx: &mut Context<Self>) {
+        let following = self.term.grid().display_offset() == 0;
+        if following != self.following {
+            self.following = following;
+            cx.emit(TerminalEvent::Following(following));
+        }
     }
 
     /// The text on screen, one line per row, without trailing blanks.
@@ -284,6 +486,7 @@ impl TerminalView {
         }
         self.term.selection = None;
         self.restart_blink(cx);
+        self.sync_following(cx);
         cx.emit(TerminalEvent::Input(bytes));
         cx.notify();
     }
@@ -468,6 +671,13 @@ impl TerminalView {
         self.term.selection = None;
         self.term.scroll_display(Scroll::Bottom);
         self.term.grid_mut().clear_history();
+        self.sync_following(cx);
+        if let Some(search) = &mut self.search {
+            search.stale = true;
+            search.current = None;
+            self.refresh_find();
+            cx.emit(TerminalEvent::FindChanged);
+        }
         cx.emit(TerminalEvent::Input(b"\x0c".to_vec()));
         cx.notify();
     }
@@ -486,6 +696,7 @@ impl TerminalView {
         let before = self.term.grid().display_offset();
         self.term.scroll_display(scroll);
         if self.term.grid().display_offset() != before {
+            self.sync_following(cx);
             cx.notify();
         }
     }
@@ -509,7 +720,10 @@ impl TerminalView {
         if event.modifiers.secondary(cx)
             && let Some(link) = self.link_at(col, row)
         {
-            cx.open_url(&link.uri);
+            match link.target {
+                LinkTarget::Url(url) => cx.open_url(&url),
+                LinkTarget::Path { path, line, column } => cx.emit(TerminalEvent::OpenPath { path, line, column }),
+            }
             return;
         }
         let point = self.grid_point(col, row);
@@ -547,6 +761,7 @@ impl TerminalView {
             } else if event.position.y > bottom {
                 self.term.scroll_display(Scroll::Delta(-1));
             }
+            self.sync_following(cx);
             let point = self.grid_point(col, row);
             if let Some(selection) = &mut self.term.selection {
                 selection.update(point, side);
@@ -619,7 +834,8 @@ impl TerminalView {
         GridPoint::new(Line(row as i32 - offset), Column(col.min(self.size.cols.saturating_sub(1))))
     }
 
-    /// The OSC 8 hyperlink or plain-text URL at a viewport cell.
+    /// The OSC 8 hyperlink, URL or file path at a viewport cell. URLs and
+    /// paths are read across wrapped rows.
     fn link_at(&self, col: usize, row: usize) -> Option<HoveredLink> {
         let point = self.grid_point(col, row);
         let grid = self.term.grid();
@@ -637,12 +853,64 @@ impl TerminalView {
             while end < cols && same(end) {
                 end += 1;
             }
-            return Some(HoveredLink { line: point.line, cols: start..end, uri: hyperlink.uri().to_owned() });
+            let target = LinkTarget::Url(hyperlink.uri().to_owned());
+            return Some(HoveredLink { rows: vec![(point.line, start..end)], target });
         }
-        let chars: Vec<char> = (0..cols).map(|c| grid[GridPoint::new(point.line, Column(c))].c).collect();
-        let (range, uri) = links::url_at(&chars, point.column.0)?;
-        Some(HoveredLink { line: point.line, cols: range, uri })
+        let (first, chars) = self.logical_line(point.line);
+        let at = (point.line.0 - first.0) as usize * cols + point.column.0;
+        let (range, target) = links::link_at(&chars, at)?;
+        // Back from the joined line to the rows it spans.
+        let rows = (range.start / cols..=(range.end - 1) / cols)
+            .map(|r| {
+                let row_start = r * cols;
+                let from = range.start.max(row_start) - row_start;
+                let to = range.end.min(row_start + cols) - row_start;
+                (Line(first.0 + r as i32), from..to)
+            })
+            .collect();
+        Some(HoveredLink { rows, target })
     }
+
+    /// The whole line `line` belongs to, joined across the rows the
+    /// terminal wrapped it over: its first row and one char per column.
+    fn logical_line(&self, line: Line) -> (Line, Vec<char>) {
+        let grid = self.term.grid();
+        let cols = self.size.cols;
+        let wraps = |l: i32| grid[Line(l)][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+        let (top, bottom) = (grid.topmost_line().0, grid.bottommost_line().0);
+        let mut first = line.0;
+        while first > top && line.0 - first < MAX_WRAPPED_ROWS && wraps(first - 1) {
+            first -= 1;
+        }
+        let mut last = line.0;
+        while last < bottom && last - line.0 < MAX_WRAPPED_ROWS && wraps(last) {
+            last += 1;
+        }
+        let mut chars = Vec::with_capacity((last - first + 1) as usize * cols);
+        for l in first..=last {
+            for c in 0..cols {
+                let cell = &grid[Line(l)][Column(c)];
+                chars.push(if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    links::WIDE_SPACER
+                } else {
+                    cell.c
+                });
+            }
+        }
+        (Line(first), chars)
+    }
+}
+
+/// `text` as a regex that matches it literally.
+fn escape_regex(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if matches!(c, '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&' | '-' | '~') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}

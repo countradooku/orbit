@@ -44,7 +44,8 @@ impl Standalone {
                     let _ = terminals.resize(id, TermSize::new(*cols, *rows));
                 }
                 TerminalEvent::TitleChanged(title) => window.set_window_title(title.as_deref().unwrap_or("Orbit")),
-                TerminalEvent::Bell => {}
+                TerminalEvent::Bell | TerminalEvent::Following(_) | TerminalEvent::FindChanged => {}
+                TerminalEvent::OpenPath { .. } => {}
             })
         };
 
