@@ -21,6 +21,7 @@ pub(crate) mod browser;
 pub(crate) mod edits;
 mod find;
 mod focus;
+mod header;
 mod inspector;
 mod minimap;
 pub(crate) mod panels;
@@ -36,13 +37,11 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::text::{RangeHighlight, TextViewState};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_net::state::ItemChange;
 use orbit_proto::*;
@@ -56,7 +55,7 @@ use minimap::{Mark, Minimap};
 use questions::Questions;
 use terminal::TerminalPanel;
 use crate::actions::ToggleBrowser;
-use crate::forge::{ShipAction, ShipPill};
+use crate::forge::ShipAction;
 use crate::{format, ui};
 
 pub use rows::Row;
@@ -173,6 +172,8 @@ pub struct ThreadView {
     debug_steps: Option<String>,
     /// Debug builds: the question panel shows demo questions; keep it.
     debug_questions: bool,
+    /// The header's rename field and width (`header.rs`).
+    header: header::HeaderState,
     busy: bool,
     _ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -263,6 +264,7 @@ impl ThreadView {
             dismissed: None,
             debug_steps: if cfg!(debug_assertions) { std::env::var("ORBIT_DEBUG_THREAD").ok() } else { None },
             debug_questions: false,
+            header: Default::default(),
             busy: false,
             _ticker: None,
             _subscriptions: subscriptions,
@@ -1226,136 +1228,6 @@ impl ThreadView {
         h_flex().flex_none().w_full().justify_end().px_4().pt_2().pb_1().child(bar).into_any_element()
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let browser_button = self.render_browser_button(cx);
-        let team_button = self.render_team_button(cx);
-        let state = self.app.read(cx).state();
-        let Some(thread) = state.threads.get(&self.id) else { return h_flex() };
-        let project = thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p));
-        let usage = state.usage(self.id);
-        let model = ui::model_label(&thread.config, &state.providers);
-        let id = self.id;
-        let view = cx.entity().downgrade();
-        h_flex()
-            .h_11()
-            .flex_none()
-            .px_4()
-            .gap_3()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(ui::StatusGlyph::new(("thread-status", id.0), thread, state))
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(display_title(thread).to_owned()))
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .when_some(project, |el, p| el.child(p.name.clone()))
-                            .child("·")
-                            .child(crate::forge::branches::control(
-                                &self.app,
-                                id,
-                                crate::project::GitBadge::new(("thread-git", id.0), state.git.get(&WorkspaceRoot::Thread(id)))
-                                    .fallback_branch(thread.workspace.branch.clone())
-                                    .compact(),
-                                cx,
-                            ))
-                            .child("·")
-                            .child(model),
-                    ),
-            )
-            .when_some(self.ship.clone(), |el, state| {
-                let view = view.clone();
-                el.child(ShipPill::new(("ship-pill", id.0), state).git(id).loading(self.ship_busy).on_action(move |action, window, cx| {
-                    let _ = view.update(cx, |this, cx| this.ship_action(action, window, cx));
-                }))
-            })
-            .child(ui::ContextMeter::new(("header-meter", id.0), usage))
-            .when(!format::cost(usage.cost_micros).is_empty(), |el| {
-                el.child(div().text_xs().text_color(theme.muted_foreground).child(format::cost(usage.cost_micros)))
-            })
-            .child(
-                Button::new("find")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Search)
-                    .tooltip_with_action("Find in thread", &FindInThread, Some("Thread"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
-            )
-            .children(crate::forge::links::button(&self.app, id, cx))
-            .children(crate::project::runs::header_control(&self.app, id, cx))
-            .child(
-                Button::new("toggle-files")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(Lucide::FolderTree))
-                    .selected(self.panels.files.read(cx).is_open())
-                    .tooltip_with_action("Files", &crate::files::ToggleFiles, Some("Thread"))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_files(&crate::files::ToggleFiles, window, cx))),
-            )
-            .child(browser_button)
-            .children(team_button)
-            .child(
-                Button::new("review")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(Lucide::FileDiff))
-                    .label("Review")
-                    .tooltip_with_action("Review changes", &crate::actions::ToggleReview, Some("Workspace"))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ThreadViewEvent::Review))),
-            )
-            .child({
-                let (app, menu_thread) = (self.app.clone(), thread.clone());
-                let path = project.map(|p| p.path.clone());
-                Button::new("thread-menu").ghost().small().icon(IconName::Ellipsis).dropdown_menu(move |menu, _, cx| {
-                    let view = view.clone();
-                    crate::thread_menu::build(menu, &app, &menu_thread, path.clone(), cx).separator().item(
-                        PopupMenuItem::new("Copy thread as Markdown").on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |this, cx| this.copy_markdown(window, cx));
-                        }),
-                    )
-                })
-            })
-    }
-
-    /// The header's browser control: "Open preview localhost:3000" once the
-    /// agent or the terminal printed an address and the panel is closed;
-    /// otherwise a toggle.
-    fn render_browser_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        match self.urls.latest().filter(|_| !self.browser_open).cloned() {
-            Some(url) => {
-                let host = orbit_browser::host_label(&url);
-                // Wayland embeds no page: the address opens in the browser.
-                let embeds = orbit_browser::embeds_pages(cx);
-                Button::new("open-preview")
-                    .ghost()
-                    .small()
-                    .icon(if embeds { IconName::Globe } else { IconName::ExternalLink })
-                    .label(if embeds { format!("Open preview {host}") } else { format!("Open {host}") })
-                    .tooltip(if embeds { format!("Show {url} beside the conversation") } else { format!("Open {url} in your browser") })
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_preview(url.clone(), window, cx)))
-                    .into_any_element()
-            }
-            None => Button::new("toggle-browser")
-                .ghost()
-                .small()
-                .icon(IconName::Globe)
-                .selected(self.browser_open)
-                .tooltip_with_action(
-                    if self.browser_open { "Close the preview browser" } else { "Preview browser" },
-                    &ToggleBrowser,
-                    Some("Thread"),
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_browser(window, cx)))
-                .into_any_element(),
-        }
-    }
-
     /// The crew strip above the composer while this thread leads a team.
     fn crew_strip(&mut self, cx: &mut Context<Self>) -> Option<Entity<crate::teams::CrewStrip>> {
         if self.crew.is_none() && crate::teams::team_led_by(self.app.read(cx).state(), self.id).is_some() {
@@ -1363,39 +1235,6 @@ impl ThreadView {
             self.crew = Some(cx.new(|cx| crate::teams::CrewStrip::new(app, workspace, id, cx)));
         }
         self.crew.clone()
-    }
-
-    /// For a team's architect or worker: the notes board and the team page.
-    fn render_team_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let state = self.app.read(cx).state();
-        let id = self.id;
-        let team = state.teams.values().find(|t| t.architect == id || t.worker_of(id).is_some())?;
-        let (team_id, notes) = (team.id, team.notes.len());
-        let (app, workspace) = (self.app.clone(), self.workspace.clone());
-        let tooltip = if team.architect == id { "Your team" } else { "This worker’s team" };
-        Some(
-            Button::new("team")
-                .ghost()
-                .small()
-                .icon(Icon::new(Lucide::Layers))
-                .label("Team")
-                .tooltip(tooltip)
-                .dropdown_menu(move |menu, _, _| {
-                    let (app, workspace) = (app.clone(), workspace.clone());
-                    let notes_label = if notes == 0 { "Notes board".to_string() } else { format!("Notes board ({notes})") };
-                    menu.item(PopupMenuItem::new(notes_label).on_click(move |_, window, cx| {
-                        let app = app.clone();
-                        let board = cx.new(|cx| crate::teams::NotesBoard::new(app, team_id, window, cx));
-                        window.open_sheet_at(gpui_kit::component::Placement::Right, cx, move |sheet, _, _| {
-                            sheet.size(rems(30.)).resizable(true).title("Team notes").child(board.clone())
-                        });
-                    }))
-                    .item(PopupMenuItem::new("Open team page").on_click(move |_, window, cx| {
-                        crate::teams::open_team(&workspace, team_id, window, cx);
-                    }))
-                })
-                .into_any_element(),
-        )
     }
 
     fn render_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

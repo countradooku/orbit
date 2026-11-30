@@ -3,6 +3,7 @@
 //! hover states that a capture tool can't reach:
 //!
 //! `ORBIT_DEBUG_INPUT="wait:2000;click:478,428;wait:600;move:560,490;key:escape;type:hello"`
+//! (`dblclick:x,y` and `rclick:x,y` double-click and right-click)
 //!
 //! Positions are window pixels; each step waits 250 ms after it.
 
@@ -56,6 +57,21 @@ fn play(kind: &str, value: &str, window: &mut Window, cx: &mut App) {
                     cx,
                 );
                 window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 }), cx);
+            }
+        }
+        // A double click (two presses, the second counted 2) and a right click.
+        "dblclick" | "rclick" => {
+            if let Some(position) = point() {
+                let modifiers = Modifiers::default();
+                window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+                let (button, counts) = if kind == "rclick" { (MouseButton::Right, 1) } else { (MouseButton::Left, 2) };
+                for click_count in 1..=counts {
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count, first_mouse: false }),
+                        cx,
+                    );
+                    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }), cx);
+                }
             }
         }
         "key" => {
