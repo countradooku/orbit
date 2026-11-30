@@ -418,6 +418,9 @@ fn the_providers_own_choices_reach_the_card_and_a_choice_reaches_the_agent() {
     assert_eq!(labels, ["Yes", "Always allow npm test", "No"]);
     let decision = Decision::Choose { id: "forever".into() };
     assert_eq!(decision.kind(&request), ChoiceKind::AllowAlways);
+    let unknown = Command::Resolve { thread: id, request: request.id, decision: Decision::Choose { id: "made-up".into() } };
+    assert!(h.engine.call(unknown).recv().unwrap().is_err(), "a choice the agent didn't offer is refused");
+    assert_eq!(h.thread(id).pending.len(), 1, "and the request still waits");
     h.call(Command::Resolve { thread: id, request: request.id, decision: decision.clone() });
     h.wait("turn to finish", |h| h.thread(id).status == ThreadStatus::Idle && h.thread(id).turns == 1);
     assert_eq!(h.texts(1).last().unwrap(), "agent: decision: Choose { id: \"forever\" }");

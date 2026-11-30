@@ -1427,6 +1427,13 @@ impl Orchestrator {
             .thread(thread)
             .and_then(|t| t.pending.iter().find(|p| p.request.id == request).cloned())
             .ok_or("That request was already answered.")?;
+        // A provider reads a choice it doesn't know as its own default (Claude
+        // Code allows), so only the request's own choices are passed on.
+        if let Decision::Choose { id } = &decision
+            && pending.request.choice(id).is_none()
+        {
+            return Err("That answer isn’t one the agent offered.".into());
+        }
         let provider_ref = pending.request.provider_ref.clone();
         let delivered = self
             .runtimes
