@@ -1738,11 +1738,11 @@ impl Orchestrator {
                     t.plan = Some(id);
                 }
             }
-            AgentEvent::Request { provider_ref, kind } => {
+            AgentEvent::Request { provider_ref, kind, choices } => {
                 let turn = self.active_turn_number(thread_id).unwrap_or_else(|| {
                     self.store.thread(thread_id).map(|t| t.turns).unwrap_or(0)
                 });
-                let request = AgentRequest { id: RequestId::new(), provider_ref: provider_ref.clone(), kind, resolution: None, choices: Vec::new() };
+                let request = AgentRequest { id: RequestId::new(), provider_ref: provider_ref.clone(), kind, resolution: None, choices };
                 let item = Item { id: ItemId::new(), turn, status: ItemStatus::Streaming, body: ItemBody::Request(request.clone()) };
                 let pending = PendingRequest { item: item.id, request: request.clone(), created_ms: now_ms() };
                 if let Some(t) = self.runtimes.get_mut(&thread_id).and_then(|r| r.turn.as_mut()) {

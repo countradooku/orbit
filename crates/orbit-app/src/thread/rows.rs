@@ -1380,7 +1380,9 @@ fn render_request(
             Decision::Allow => (IconName::Check, "Allowed"),
             Decision::AllowForSession => (IconName::Check, "Allowed for this session"),
             Decision::Deny { .. } => (IconName::Close, "Denied"),
-            Decision::Answer { .. } => (IconName::Check, "Answered"),
+            Decision::Answer { .. } | Decision::Choose { .. } => (IconName::Check, "Answered"),
+            Decision::AllowAlways => (IconName::Check, "Always allowed"),
+            Decision::Cancel => (IconName::Close, "Denied and stopped"),
         };
         return h_flex()
             .mt_1()

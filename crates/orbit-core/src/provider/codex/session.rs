@@ -139,7 +139,8 @@ struct Pending {
 }
 
 enum PendingKind {
-    Command,
+    /// `amendment`: the command prefix Codex offers to allow from now on.
+    Command { amendment: Option<Vec<String>> },
     FileChange,
     Permissions { requested: String },
     Elicitation { url: bool },
@@ -520,7 +521,7 @@ impl Session {
         {
             let provider_ref = self.new_ref();
             self.requests.insert(provider_ref.clone(), Pending { raw_id: String::new(), kind: PendingKind::Plan });
-            self.emit(AgentEvent::Request { provider_ref, kind: RequestKind::Plan { plan } });
+            self.emit(AgentEvent::Request { provider_ref, kind: RequestKind::Plan { plan }, choices: Vec::new() });
         }
         self.start_next(conn);
     }
@@ -554,15 +555,30 @@ impl Session {
             Decision::Deny { feedback } | Decision::Answer { text: feedback } => feedback.trim().to_owned(),
             _ => String::new(),
         };
+        // A choice of Codex's own carries its decision as its id.
+        let decision = match decision {
+            Decision::Choose { id } => match id.as_str() {
+                "accept" => Decision::Allow,
+                "acceptForSession" => Decision::AllowForSession,
+                "amend" => Decision::AllowAlways,
+                "cancel" => Decision::Cancel,
+                _ => Decision::Deny { feedback: String::new() },
+            },
+            d => d,
+        };
+        let allows = matches!(decision, Decision::Allow | Decision::AllowForSession | Decision::AllowAlways);
         match pending.kind {
-            PendingKind::Command | PendingKind::FileChange => {
-                let decision = match decision {
-                    Decision::Allow => "accept",
-                    Decision::AllowForSession => "acceptForSession",
-                    Decision::Deny { .. } | Decision::Answer { .. } => "decline",
-                };
-                conn.respond(&pending.raw_id, &format!("{{\"decision\":\"{decision}\"}}"));
-                if decision == "decline" && !feedback.is_empty() {
+            PendingKind::Command { amendment } => {
+                let answer = approval_answer(&decision, amendment.as_deref());
+                conn.respond(&pending.raw_id, &format!("{{\"decision\":{answer}}}"));
+                if answer == "\"decline\"" && !feedback.is_empty() {
+                    self.prompt(conn, Prompt { uuid: None, text: feedback, attachments: Vec::new() }, true);
+                }
+            }
+            PendingKind::FileChange => {
+                let answer = approval_answer(&decision, None);
+                conn.respond(&pending.raw_id, &format!("{{\"decision\":{answer}}}"));
+                if answer == "\"decline\"" && !feedback.is_empty() {
                     // Codex's decline carries no reason; tell the model why.
                     self.prompt(conn, Prompt { uuid: None, text: feedback, attachments: Vec::new() }, true);
                 }
@@ -570,15 +586,18 @@ impl Session {
             PendingKind::Permissions { requested } => {
                 let result = match decision {
                     Decision::Allow => format!("{{\"permissions\":{requested},\"scope\":\"turn\"}}"),
-                    Decision::AllowForSession => format!("{{\"permissions\":{requested},\"scope\":\"session\"}}"),
+                    Decision::AllowForSession | Decision::AllowAlways => {
+                        format!("{{\"permissions\":{requested},\"scope\":\"session\"}}")
+                    }
                     _ => "{\"permissions\":{},\"scope\":\"turn\"}".to_owned(),
                 };
                 conn.respond(&pending.raw_id, &result);
             }
             PendingKind::Elicitation { url } => {
                 let result = match decision {
-                    Decision::Allow | Decision::AllowForSession if url => "{\"action\":\"accept\"}",
-                    Decision::Allow | Decision::AllowForSession => "{\"action\":\"accept\",\"content\":{}}",
+                    _ if allows && url => "{\"action\":\"accept\"}",
+                    _ if allows => "{\"action\":\"accept\",\"content\":{}}",
+                    Decision::Cancel => "{\"action\":\"cancel\"}",
                     // A declined URL is remembered as a site denial; cancel
                     // leaves no trace.
                     _ if url => "{\"action\":\"cancel\"}",
@@ -604,7 +623,7 @@ impl Session {
                 }
             }
             PendingKind::Plan => match decision {
-                Decision::Allow | Decision::AllowForSession => {
+                _ if allows => {
                     self.mode_override = Some(Mode::Build);
                     self.prompt(conn, Prompt { uuid: None, text: "Implement the plan.".into(), attachments: Vec::new() }, false);
                 }
@@ -618,8 +637,9 @@ impl Session {
 
     fn ask(&mut self, raw_id: &str, kind: PendingKind, request: RequestKind) {
         let provider_ref = self.new_ref();
+        let choices = approval_choices(&kind);
         self.requests.insert(provider_ref.clone(), Pending { raw_id: raw_id.to_owned(), kind });
-        self.emit(AgentEvent::Request { provider_ref, kind: request });
+        self.emit(AgentEvent::Request { provider_ref, kind: request, choices });
     }
 
     fn on_server_request(&mut self, conn: &mut Connection, method: &str, raw_id: &str, params: &str) {
@@ -644,7 +664,8 @@ impl Session {
                     _ => String::new(),
                 };
                 let cwd = p.cwd.unwrap_or_else(|| self.spec.cwd.display().to_string());
-                self.ask(raw_id, PendingKind::Command, RequestKind::Command { command, cwd, reason });
+                let amendment = p.proposed_execpolicy_amendment.filter(|a| !a.is_empty());
+                self.ask(raw_id, PendingKind::Command { amendment }, RequestKind::Command { command, cwd, reason });
             }
             "item/fileChange/requestApproval" => {
                 let Ok(p) = sonic_rs::from_str::<FileApprovalParams>(params) else {
@@ -675,13 +696,10 @@ impl Session {
                 let group = self.next_ref;
                 self.groups.insert(group, QuestionGroup { raw_id: raw_id.to_owned(), remaining: questions.len(), answers: Vec::new() });
                 for q in questions {
-                    let question = if q.header.is_empty() || q.question.starts_with(&q.header) {
-                        q.question
-                    } else {
-                        format!("{}: {}", q.header, q.question)
-                    };
                     let options = q.options.unwrap_or_default().into_iter().map(|o| QuestionOption::new(o.label, o.description)).collect();
-                    self.ask(raw_id, PendingKind::Question { group, question_id: q.id }, RequestKind::Question { header: String::new(), question, options, multi_select: false });
+                    let header = q.header.trim().to_owned();
+                    let kind = RequestKind::Question { header, question: q.question, options, multi_select: false };
+                    self.ask(raw_id, PendingKind::Question { group, question_id: q.id }, kind);
                 }
             }
             "mcpServer/elicitation/request" => {
@@ -1325,4 +1343,69 @@ fn user_input(prompt: &Prompt) -> Vec<Input<'_>> {
     let mut input = vec![Input::Text { text }];
     input.extend(images);
     input
+}
+
+/// Codex's answer to a command or file approval: `accept`,
+/// `acceptForSession`, the execpolicy amendment (always allow the offered
+/// prefix), `decline` (the turn goes on) or `cancel` (the turn stops).
+fn approval_answer(decision: &Decision, amendment: Option<&[String]>) -> String {
+    match (decision, amendment) {
+        (Decision::Allow, _) => "\"accept\"".to_owned(),
+        (Decision::AllowAlways, Some(prefix)) => {
+            let prefix = sonic_rs::to_string(prefix).unwrap_or_else(|_| "[]".into());
+            format!("{{\"acceptWithExecpolicyAmendment\":{{\"execpolicy_amendment\":{prefix}}}}}")
+        }
+        (Decision::AllowForSession | Decision::AllowAlways, _) => "\"acceptForSession\"".to_owned(),
+        (Decision::Cancel, _) => "\"cancel\"".to_owned(),
+        _ => "\"decline\"".to_owned(),
+    }
+}
+
+/// The answers Codex offers for a request, in its order; none for the
+/// requests it answers with a form (questions, permissions, elicitations).
+fn approval_choices(kind: &PendingKind) -> Vec<RequestChoice> {
+    let amendment = match kind {
+        PendingKind::Command { amendment } => amendment.as_deref(),
+        PendingKind::FileChange => None,
+        _ => return Vec::new(),
+    };
+    let mut choices = vec![
+        RequestChoice::new("accept", "Allow", ChoiceKind::Allow),
+        RequestChoice::new("acceptForSession", "Allow for this session", ChoiceKind::AllowForSession),
+    ];
+    if let Some(prefix) = amendment {
+        choices.push(RequestChoice::new("amend", format!("Always allow `{}`", prefix.join(" ")), ChoiceKind::AllowAlways));
+    }
+    choices.push(RequestChoice::new("decline", "Deny", ChoiceKind::Deny));
+    choices.push(RequestChoice::new("cancel", "Deny and stop", ChoiceKind::Cancel));
+    choices
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn decisions_map_to_codex_answers() {
+        let prefix = vec!["npm".to_owned(), "test".to_owned()];
+        assert_eq!(approval_answer(&Decision::Allow, None), "\"accept\"");
+        assert_eq!(approval_answer(&Decision::AllowForSession, None), "\"acceptForSession\"");
+        assert_eq!(approval_answer(&Decision::AllowAlways, None), "\"acceptForSession\"", "nothing to keep: the session");
+        assert_eq!(
+            approval_answer(&Decision::AllowAlways, Some(&prefix)),
+            "{\"acceptWithExecpolicyAmendment\":{\"execpolicy_amendment\":[\"npm\",\"test\"]}}"
+        );
+        assert_eq!(approval_answer(&Decision::Deny { feedback: String::new() }, None), "\"decline\"");
+        assert_eq!(approval_answer(&Decision::Cancel, None), "\"cancel\"");
+    }
+
+    #[test]
+    fn commands_offer_always_only_with_a_prefix() {
+        let ids = |kind: &PendingKind| approval_choices(kind).into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(&PendingKind::FileChange), ["accept", "acceptForSession", "decline", "cancel"]);
+        let amended = PendingKind::Command { amendment: Some(vec!["npm".into(), "test".into()]) };
+        assert_eq!(ids(&amended), ["accept", "acceptForSession", "amend", "decline", "cancel"]);
+        assert_eq!(approval_choices(&amended)[2].label, "Always allow `npm test`");
+        assert!(approval_choices(&PendingKind::Plan).is_empty());
+    }
 }

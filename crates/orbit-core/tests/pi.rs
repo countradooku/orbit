@@ -117,7 +117,7 @@ async fn extension_questions_become_requests() {
     let (session, rx) = fake.start(ProviderKind::Pi, fake.spec(pi_config()));
     session.send(SessionInput::Prompt { uuid: "u1".into(), text: "clean".into(), attachments: vec![], steer: false });
     let events = until(&rx, |e| matches!(e, AgentEvent::Request { .. })).await;
-    let AgentEvent::Request { provider_ref, kind } = events.last().unwrap().clone() else { panic!() };
+    let AgentEvent::Request { provider_ref, kind, .. } = events.last().unwrap().clone() else { panic!() };
     assert_eq!(kind, RequestKind::Tool { name: "Allow bash?".into(), input: "rm -rf build".into() });
     session.send(SessionInput::Resolve { provider_ref, decision: Decision::Allow });
     until(&rx, finished).await;
@@ -142,7 +142,7 @@ fn ask_config(access: Access) -> ThreadConfig {
 /// The session's first request: Orbit's consent card.
 async fn consent_request(rx: &Events) -> (Vec<AgentEvent>, String, RequestKind) {
     let events = until(rx, |e| matches!(e, AgentEvent::Request { .. })).await;
-    let AgentEvent::Request { provider_ref, kind } = events.last().unwrap().clone() else { panic!() };
+    let AgentEvent::Request { provider_ref, kind, .. } = events.last().unwrap().clone() else { panic!() };
     (events, provider_ref, kind)
 }
 

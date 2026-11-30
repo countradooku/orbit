@@ -234,7 +234,7 @@ fn an_exit_outside_a_turn_settles_requests_left_behind() {
         assert_eq!(r.status(id), ThreadStatus::Idle);
         // A request outside any turn (a background wake-up), then a crash.
         let kind = RequestKind::Question { header: String::new(), question: "Continue?".into(), options: vec![], multi_select: false };
-        r.agent_tx.send((id, AgentEvent::Request { provider_ref: "q1".into(), kind })).unwrap();
+        r.agent_tx.send((id, AgentEvent::Request { provider_ref: "q1".into(), kind, choices: Vec::new() })).unwrap();
         r.pump().await;
         assert_eq!(r.status(id), ThreadStatus::Waiting);
         r.agent_tx.send((id, AgentEvent::Exited { error: None })).unwrap();

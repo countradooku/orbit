@@ -482,6 +482,11 @@ impl Session {
 
     fn resolve(&mut self, provider_ref: &str, decision: Decision) {
         let Some(permission) = self.permissions.remove(provider_ref) else { return };
+        // Orbit's own "Deny and stop" among the agent's options.
+        let decision = match decision {
+            Decision::Choose { id } if id == "\u{1f}cancel" => Decision::Cancel,
+            d => d,
+        };
         let option = map::pick_option(&permission.options, &decision);
         if decision == Decision::AllowForSession && !permission.options.iter().any(|(_, k)| k == "allow_always") {
             // No session-scoped option: keep the grant here instead of
@@ -489,6 +494,11 @@ impl Session {
             self.grants.insert(permission.grant_key.clone());
         }
         self.answer(&permission.raw_id, option.as_deref());
+        if decision == Decision::Cancel {
+            // Cancelled stops nothing by itself: stop the turn too.
+            self.cancel();
+            return;
+        }
         if let Decision::Deny { feedback } = decision
             && !feedback.trim().is_empty()
         {
@@ -623,6 +633,10 @@ impl Session {
         let options: Vec<(String, String)> = map::array(params, "options")
             .filter_map(|o| Some((str_of(o, "optionId")?, str_of(o, "kind").unwrap_or_default())))
             .collect();
+        let names: Vec<String> = map::array(params, "options")
+            .filter(|o| str_of(o, "optionId").is_some())
+            .map(|o| str_of(o, "name").unwrap_or_default())
+            .collect();
         let grant_key = format!("{}\u{1f}{}", tool.kind, tool.request_kind(&self.cwd()).summary());
         let cancelling = self.turn.as_ref().is_some_and(|t| t.cancel_deadline.is_some());
         if cancelling {
@@ -652,8 +666,9 @@ impl Session {
         }
         let provider_ref = format!("acp-{}", raw_id.trim_matches('"'));
         let kind = tool.request_kind(&self.cwd());
+        let choices = map::choices(&options, &names);
         self.permissions.insert(provider_ref.clone(), Permission { raw_id: raw_id.to_owned(), options, grant_key });
-        self.emit(AgentEvent::Request { provider_ref, kind });
+        self.emit(AgentEvent::Request { provider_ref, kind, choices });
     }
 
     fn on_update(&mut self, params: &Value) {

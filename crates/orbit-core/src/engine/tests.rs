@@ -48,6 +48,7 @@ fn fake_launcher() -> Launcher {
                                         cwd: ".".into(),
                                         reason: String::new(),
                                     },
+                                    choices: Vec::new(),
                                 });
                                 // Wait for the answer.
                                 while let Ok(msg) = rx.recv().await {
@@ -58,6 +59,67 @@ fn fake_launcher() -> Launcher {
                                     }
                                 }
                                 finish(&emit);
+                            }
+                            // An approval with the provider's own answers.
+                            "ask-choices" => {
+                                emit(AgentEvent::Request {
+                                    provider_ref: "req-c".into(),
+                                    kind: RequestKind::Command { command: "npm test".into(), cwd: ".".into(), reason: String::new() },
+                                    choices: vec![
+                                        RequestChoice::new("once", "Yes", ChoiceKind::Allow),
+                                        RequestChoice::new("forever", "Always allow npm test", ChoiceKind::AllowAlways),
+                                        RequestChoice::new("no", "No", ChoiceKind::Deny),
+                                    ],
+                                });
+                                while let Ok(msg) = rx.recv().await {
+                                    if let SessionInput::Resolve { decision, .. } = msg {
+                                        let text = format!("decision: {decision:?}");
+                                        emit(AgentEvent::BlockDone { block: block.clone(), kind: BlockKind::Text, text });
+                                        break;
+                                    }
+                                }
+                                finish(&emit);
+                            }
+                            // A subagent asks while it runs (`subagent-ask`), or
+                            // after its turn ended and it went on in the
+                            // background (`background-ask`).
+                            t @ ("subagent-ask" | "background-ask") => {
+                                let call = ToolCall {
+                                    call_id: format!("task-{turn}"),
+                                    kind: ToolKind::Task,
+                                    name: "Task".into(),
+                                    title: "Run the tests".into(),
+                                    input: String::new(),
+                                    output: String::new(),
+                                    output_blob: None,
+                                    exit_code: None,
+                                    files: Vec::new(),
+                                };
+                                emit(AgentEvent::ToolStarted(call));
+                                if t == "background-ask" {
+                                    emit(AgentEvent::ToolBackgrounded { call_id: format!("task-{turn}") });
+                                    finish(&emit);
+                                }
+                                emit(AgentEvent::Request {
+                                    provider_ref: format!("sub-{turn}"),
+                                    kind: RequestKind::Command { command: "cargo test".into(), cwd: ".".into(), reason: "From the subagent".into() },
+                                    choices: Vec::new(),
+                                });
+                                while let Ok(msg) = rx.recv().await {
+                                    if let SessionInput::Resolve { decision, .. } = msg {
+                                        emit(AgentEvent::ToolFinished {
+                                            call_id: format!("task-{turn}"),
+                                            output: format!("subagent got {decision:?}"),
+                                            is_error: false,
+                                            exit_code: None,
+                                            files: Vec::new(),
+                                        });
+                                        break;
+                                    }
+                                }
+                                if t == "subagent-ask" {
+                                    finish(&emit);
+                                }
                             }
                             "write" => {
                                 std::fs::write(spec.cwd.join("written-by-agent.txt"), "hello
@@ -333,6 +395,65 @@ fn approvals_reach_the_inbox_and_the_answer_reaches_the_agent() {
         _ => None,
     });
     assert_eq!(request.unwrap().resolution, Some(Decision::Allow));
+}
+
+#[test]
+fn the_providers_own_choices_reach_the_card_and_a_choice_reaches_the_agent() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "ask-choices");
+    h.wait("request", |h| h.thread(id).status == ThreadStatus::Waiting);
+    let request = h.thread(id).pending[0].request.clone();
+    let labels: Vec<&str> = request.choices.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(labels, ["Yes", "Always allow npm test", "No"]);
+    let decision = Decision::Choose { id: "forever".into() };
+    assert_eq!(decision.kind(&request), ChoiceKind::AllowAlways);
+    h.call(Command::Resolve { thread: id, request: request.id, decision: decision.clone() });
+    h.wait("turn to finish", |h| h.thread(id).status == ThreadStatus::Idle && h.thread(id).turns == 1);
+    assert_eq!(h.texts(1).last().unwrap(), "agent: decision: Choose { id: \"forever\" }");
+    let settled = h.items.values().find_map(|i| match &i.body {
+        ItemBody::Request(r) => Some(r.clone()),
+        _ => None,
+    });
+    assert_eq!(settled.unwrap().resolution, Some(decision), "the card records the choice, with the choices kept");
+}
+
+#[test]
+fn a_guarded_request_turns_a_lasting_choice_into_the_providers_allow_once() {
+    let mut h = Harness::new();
+    let guard = GuardSettings { enabled: true, rules: vec![GuardRule::new("npm test", "Runs the tests")] };
+    h.call(Command::Guard(Some(guard)));
+    let id = h.new_thread();
+    h.send(id, "ask-choices");
+    h.wait("request", |h| h.thread(id).status == ThreadStatus::Waiting);
+    let request = h.thread(id).pending[0].request.id;
+    h.call(Command::Resolve { thread: id, request, decision: Decision::Choose { id: "forever".into() } });
+    h.wait("turn to finish", |h| h.thread(id).status == ThreadStatus::Idle && h.thread(id).turns == 1);
+    assert_eq!(h.texts(1).last().unwrap(), "agent: decision: Choose { id: \"once\" }");
+}
+
+/// Row 559: a subagent's approval is the parent thread's: it waits on it,
+/// lists it, and the answer goes back through the parent's session; the
+/// same holds for a subagent that went on in the background after its turn
+/// ended.
+#[test]
+fn a_subagents_approval_reaches_the_parent_thread() {
+    for prompt in ["subagent-ask", "background-ask"] {
+        let mut h = Harness::new();
+        let id = h.new_thread();
+        h.send(id, prompt);
+        h.wait("the subagent's request", |h| !h.thread(id).pending.is_empty());
+        let thread = h.thread(id);
+        assert_eq!(thread.status, ThreadStatus::Waiting, "{prompt}: the parent waits on its subagent's approval");
+        assert!(matches!(&thread.pending[0].request.kind, RequestKind::Command { reason, .. } if reason == "From the subagent"));
+        let task_running = h.items.values().any(|i| matches!(&i.body, ItemBody::Tool(c) if c.kind == ToolKind::Task) && i.status == ItemStatus::Streaming);
+        assert!(task_running, "{prompt}: the subagent card still runs");
+        h.call(Command::Resolve { thread: id, request: thread.pending[0].request.id, decision: Decision::Allow });
+        h.wait("the subagent to finish", |h| {
+            h.items.values().any(|i| matches!(&i.body, ItemBody::Tool(c) if c.kind == ToolKind::Task && c.output == "subagent got Allow"))
+        });
+        h.wait("the parent to settle", |h| h.thread(id).pending.is_empty() && h.thread(id).status == ThreadStatus::Idle);
+    }
 }
 
 #[test]

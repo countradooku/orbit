@@ -84,7 +84,7 @@ async fn permissions_are_answered_over_http() {
     let (session, rx) = fake.start(ProviderKind::OpenCode, fake.spec(ThreadConfig { provider: ProviderKind::OpenCode, ..Default::default() }));
     session.send(SessionInput::Prompt { uuid: "u1".into(), text: "test".into(), attachments: vec![], steer: false });
     let events = until(&rx, |e| matches!(e, AgentEvent::Request { .. })).await;
-    let AgentEvent::Request { provider_ref, kind } = events.last().unwrap().clone() else { panic!() };
+    let AgentEvent::Request { provider_ref, kind, .. } = events.last().unwrap().clone() else { panic!() };
     assert!(matches!(kind, RequestKind::Command { ref command, .. } if command == "npm test"), "{kind:?}");
     session.send(SessionInput::Resolve { provider_ref, decision: Decision::AllowForSession });
     until(&rx, finished).await;

@@ -324,7 +324,9 @@ pub enum AgentEvent {
     /// The agent's todo list or plan steps.
     Plan(Vec<PlanStep>),
     /// The agent needs the user. Answer with [`SessionInput::Resolve`].
-    Request { provider_ref: String, kind: RequestKind },
+    /// `choices` are the answers the provider offers of its own (empty when
+    /// it offers none); see [`AgentRequest::choices`].
+    Request { provider_ref: String, kind: RequestKind, choices: Vec<RequestChoice> },
     /// The runtime withdrew a request (it was cancelled or timed out).
     RequestWithdrawn { provider_ref: String },
     /// Running usage of the current turn (context fill updates as it streams).

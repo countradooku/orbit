@@ -398,6 +398,9 @@ struct Questions<'a> {
 struct QuestionIn<'a> {
     #[serde(borrow, default)]
     question: Cow<'a, str>,
+    /// A short label for the question ("Auth method").
+    #[serde(borrow, default)]
+    header: Cow<'a, str>,
     #[serde(borrow, default)]
     options: Vec<OptionIn<'a>>,
     #[serde(default)]
@@ -410,6 +413,12 @@ struct OptionIn<'a> {
     label: Cow<'a, str>,
     #[serde(borrow, default)]
     description: Cow<'a, str>,
+    /// What choosing it looks like (newer Claude Code: `preview`, or
+    /// `markdown` in some builds).
+    #[serde(borrow, default)]
+    preview: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    markdown: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
@@ -421,6 +430,15 @@ struct Suggestion<'a> {
     rules: Vec<Rule<'a>>,
     #[serde(borrow, default)]
     behavior: Option<Cow<'a, str>>,
+    /// `session`, `localSettings`, `projectSettings` or `userSettings`.
+    #[serde(borrow, default)]
+    destination: Option<Cow<'a, str>>,
+    /// For `setMode`.
+    #[serde(borrow, default)]
+    mode: Option<Cow<'a, str>>,
+    /// For `addDirectories`.
+    #[serde(borrow, default)]
+    directories: Vec<Cow<'a, str>>,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -478,6 +496,7 @@ struct Pending {
 }
 
 struct Question {
+    header: String,
     text: String,
     options: Vec<QuestionOption>,
     multi: bool,
@@ -1254,8 +1273,17 @@ impl Parser {
                 .questions
                 .iter()
                 .map(|q| Question {
+                    header: q.header.trim().to_owned(),
                     text: q.question.to_string(),
-                    options: q.options.iter().map(|o| QuestionOption::new(o.label.trim(), o.description.trim())).collect(),
+                    options: q
+                        .options
+                        .iter()
+                        .map(|o| QuestionOption {
+                            label: o.label.trim().to_owned(),
+                            description: o.description.trim().to_owned(),
+                            preview: o.preview.as_deref().or(o.markdown.as_deref()).unwrap_or_default().trim_end().to_owned(),
+                        })
+                        .collect(),
                     multi: q.multi_select,
                     answer: None,
                 })
@@ -1263,7 +1291,8 @@ impl Parser {
             for (i, q) in pending.questions.iter().enumerate() {
                 out.events.push(AgentEvent::Request {
                     provider_ref: format!("{id}#{i}"),
-                    kind: RequestKind::Question { header: String::new(), question: q.text.clone(), options: q.options.clone(), multi_select: q.multi },
+                    kind: RequestKind::Question { header: q.header.clone(), question: q.text.clone(), options: q.options.clone(), multi_select: q.multi },
+                    choices: Vec::new(),
                 });
             }
         } else {
@@ -1273,7 +1302,8 @@ impl Parser {
                 let reason = req.description.as_deref().or(req.decision_reason.as_deref());
                 tools::request_kind(&tool, &pending.input, reason, &self.cwd)
             };
-            out.events.push(AgentEvent::Request { provider_ref: id.to_owned(), kind });
+            let choices = if tool == "ExitPlanMode" { Vec::new() } else { permission_choices(&pending) };
+            out.events.push(AgentEvent::Request { provider_ref: id.to_owned(), kind, choices });
         }
         self.requests.insert(id.to_owned(), pending);
     }
@@ -1302,7 +1332,7 @@ impl Parser {
             return;
         }
         let tool_use_id = hook.tool_use_id.as_deref().or(req.tool_use_id.as_deref()).map(str::to_owned);
-        out.events.push(AgentEvent::Request { provider_ref: id.to_owned(), kind });
+        out.events.push(AgentEvent::Request { provider_ref: id.to_owned(), kind, choices: Vec::new() });
         self.requests.insert(
             id.to_owned(),
             Pending { hook: true, tool, input, tool_use_id, suggestions: None, questions: Vec::new() },
@@ -1321,14 +1351,18 @@ impl Parser {
         if let Some(i) = index.filter(|_| !pending.questions.is_empty()) {
             let Some(q) = pending.questions.get_mut(i) else { return false };
             match decision {
-                Decision::Deny { feedback } => {
+                Decision::Deny { .. } | Decision::Cancel => {
+                    let feedback = match decision {
+                        Decision::Deny { feedback } => feedback.as_str(),
+                        _ => "",
+                    };
                     let p = self.requests.remove(id).unwrap();
                     let msg = if feedback.trim().is_empty() {
                         "The user declined to answer.".to_owned()
                     } else {
                         format!("The user declined to answer and said: {feedback}")
                     };
-                    out.replies.push(deny_reply(id, &msg, tool_use_id.as_deref(), false));
+                    out.replies.push(deny_reply(id, &msg, tool_use_id.as_deref(), *decision == Decision::Cancel));
                     for (j, q) in p.questions.iter().enumerate() {
                         if j != i && q.answer.is_none() {
                             out.events.push(AgentEvent::RequestWithdrawn { provider_ref: format!("{id}#{j}") });
@@ -1343,7 +1377,7 @@ impl Parser {
                         Answer::One(text.clone())
                     });
                 }
-                Decision::Allow | Decision::AllowForSession => {
+                Decision::Allow | Decision::AllowForSession | Decision::AllowAlways | Decision::Choose { .. } => {
                     let first = q.options.first().map(|o| o.label.clone()).unwrap_or_default();
                     q.answer = Some(if q.multi { Answer::Many(vec![first]) } else { Answer::One(first) });
                 }
@@ -1358,8 +1392,12 @@ impl Parser {
 
         let p = self.requests.remove(id).unwrap();
         if p.hook {
+            let allows = match decision {
+                Decision::Choose { id } => !matches!(id.as_str(), "deny" | "cancel"),
+                d => matches!(d, Decision::Allow | Decision::AllowForSession | Decision::AllowAlways),
+            };
             let (verdict, reason) = match decision {
-                Decision::Allow | Decision::AllowForSession => ("allow", "Approved in Orbit.".to_owned()),
+                _ if allows => ("allow", "Approved in Orbit.".to_owned()),
                 Decision::Deny { feedback } | Decision::Answer { text: feedback } if !feedback.trim().is_empty() => {
                     ("deny", format!("The user declined this tool call and said: {feedback}"))
                 }
@@ -1368,7 +1406,8 @@ impl Parser {
             out.replies.push(hook_reply(id, verdict, &reason));
             return true;
         }
-        let approve_plan = p.tool == "ExitPlanMode" && matches!(decision, Decision::Allow | Decision::AllowForSession);
+        let approve_plan = p.tool == "ExitPlanMode"
+            && matches!(decision, Decision::Allow | Decision::AllowForSession | Decision::AllowAlways);
         if approve_plan {
             // Leave plan mode for the thread's access level in the same
             // message, as Claude Code's own plan approval does.
@@ -1380,11 +1419,33 @@ impl Parser {
             out.plan_approved = true;
             return true;
         }
+        // A choice of the provider's own: its suggestion, applied as given.
+        let decision = match decision {
+            Decision::Choose { id: choice } => match choice.as_str() {
+                "allow" => &Decision::Allow,
+                "deny" => &Decision::Deny { feedback: String::new() },
+                "cancel" => &Decision::Cancel,
+                _ => {
+                    let perms = choice.strip_prefix('s').and_then(|n| n.parse::<usize>().ok()).and_then(|n| one_suggestion(&p, n));
+                    out.replies.push(allow_reply(id, &p.input, tool_use_id.as_deref(), perms.as_deref()));
+                    return true;
+                }
+            },
+            d => d,
+        };
         match decision {
-            Decision::Allow => out.replies.push(allow_reply(id, &p.input, tool_use_id.as_deref(), None)),
+            Decision::Allow | Decision::Choose { .. } => out.replies.push(allow_reply(id, &p.input, tool_use_id.as_deref(), None)),
             Decision::AllowForSession => {
-                let perms = session_rules(&p, &self.cwd);
+                let perms = session_rules(&p, &self.cwd, "session");
                 out.replies.push(allow_reply(id, &p.input, tool_use_id.as_deref(), perms.as_deref()));
+            }
+            Decision::AllowAlways => {
+                let perms = session_rules(&p, &self.cwd, "localSettings");
+                out.replies.push(allow_reply(id, &p.input, tool_use_id.as_deref(), perms.as_deref()));
+            }
+            Decision::Cancel => {
+                let msg = "The user declined this tool call and stopped the turn.";
+                out.replies.push(deny_reply(id, msg, tool_use_id.as_deref(), true));
             }
             Decision::Deny { feedback } | Decision::Answer { text: feedback } => {
                 let msg = match (p.tool.as_str(), feedback.trim().is_empty()) {
@@ -1548,7 +1609,7 @@ fn with_answers(input: &str, questions: &[Question]) -> String {
 /// rule Orbit scopes itself. Never a bare `{toolName}` rule for a built-in
 /// tool, never `setMode` (that would silently change the access level) and
 /// never a settings-file destination.
-fn session_rules(p: &Pending, cwd: &std::path::Path) -> Option<String> {
+fn session_rules(p: &Pending, cwd: &std::path::Path, destination: &str) -> Option<String> {
     let scoped_ok = |r: &Rule| r.rule_content.as_deref().is_some_and(|c| !c.is_empty()) || (r.tool_name.starts_with("mcp__") && r.tool_name == p.tool);
     let mut rules: Vec<Rule> = Vec::new();
     let suggestions: Vec<Suggestion> =
@@ -1572,7 +1633,60 @@ fn session_rules(p: &Pending, cwd: &std::path::Path) -> Option<String> {
         }
     }
     let rules = sonic_rs::to_string(&rules).ok()?;
-    Some(format!(r#"[{{"type":"addRules","rules":{rules},"behavior":"allow","destination":"session"}}]"#))
+    Some(format!(r#"[{{"type":"addRules","rules":{rules},"behavior":"allow","destination":"{destination}"}}]"#))
+}
+
+/// Claude Code's permission suggestions as choices beside Allow, Deny and
+/// Deny and stop: "Always allow `npm test:*`", "Allow all edits this
+/// session"… Empty when it suggests nothing.
+fn permission_choices(p: &Pending) -> Vec<RequestChoice> {
+    let suggestions: Vec<Suggestion> = p.suggestions.as_deref().and_then(|s| sonic_rs::from_str(s).ok()).unwrap_or_default();
+    let mut choices = Vec::new();
+    for (i, s) in suggestions.iter().enumerate() {
+        let lasting = s.destination.as_deref().is_some_and(|d| d != "session" && d != "cliArg");
+        let scope = match s.destination.as_deref() {
+            Some("userSettings") => " everywhere",
+            Some("projectSettings" | "localSettings") => " in this project",
+            _ => " this session",
+        };
+        let label = match s.ty.as_ref() {
+            "addRules" if s.behavior.as_deref().is_none_or(|b| b == "allow") && !s.rules.is_empty() => {
+                let rules: Vec<String> = s
+                    .rules
+                    .iter()
+                    .map(|r| match r.rule_content.as_deref() {
+                        Some(c) if !c.is_empty() => format!("{}({c})", r.tool_name),
+                        _ => r.tool_name.to_string(),
+                    })
+                    .collect();
+                let verb = if lasting { "Always allow" } else { "Allow" };
+                format!("{verb} {}{}", rules.join(", "), if lasting { scope } else { " for this session" })
+            }
+            "setMode" => match s.mode.as_deref() {
+                Some("acceptEdits") => format!("Allow all edits{scope}"),
+                Some("bypassPermissions") => format!("Allow everything{scope}"),
+                _ => continue,
+            },
+            "addDirectories" if !s.directories.is_empty() => format!("Allow access to {}{scope}", s.directories.join(", ")),
+            _ => continue,
+        };
+        let kind = if lasting { ChoiceKind::AllowAlways } else { ChoiceKind::AllowForSession };
+        choices.push(RequestChoice::new(format!("s{i}"), label, kind));
+    }
+    if choices.is_empty() {
+        return choices;
+    }
+    let mut all = vec![RequestChoice::new("allow", "Allow", ChoiceKind::Allow)];
+    all.extend(choices);
+    all.push(RequestChoice::new("deny", "Deny", ChoiceKind::Deny));
+    all.push(RequestChoice::new("cancel", "Deny and stop", ChoiceKind::Cancel));
+    all
+}
+
+/// The `n`th permission suggestion, as `updatedPermissions`.
+fn one_suggestion(p: &Pending, n: usize) -> Option<String> {
+    let raw: Vec<LazyValue> = sonic_rs::from_str(p.suggestions.as_deref()?).ok()?;
+    raw.get(n).map(|s| format!("[{}]", s.as_raw_str()))
 }
 
 /// A permission-rule path for one file: relative to the session directory
@@ -1592,8 +1706,8 @@ mod tests {
     #[test]
     fn answers_are_appended_to_the_input() {
         let qs = vec![
-            Question { text: "Pick".into(), options: vec![], multi: true, answer: Some(Answer::Many(vec!["Red, warm".into(), "Blue".into()])) },
-            Question { text: "Size".into(), options: vec![], multi: false, answer: Some(Answer::One("L".into())) },
+            Question { header: String::new(), text: "Pick".into(), options: vec![], multi: true, answer: Some(Answer::Many(vec!["Red, warm".into(), "Blue".into()])) },
+            Question { header: String::new(), text: "Size".into(), options: vec![], multi: false, answer: Some(Answer::One("L".into())) },
         ];
         let out = with_answers(r#"{"questions":[]}"#, &qs);
         assert_eq!(out, r#"{"questions":[],"answers":{"Pick":["Red, warm","Blue"],"Size":"L"}}"#);
@@ -1626,7 +1740,7 @@ mod tests {
         let mut out = Output::default();
         parser.feed(hook("h2", "git push --force").as_bytes(), &mut out);
         assert!(out.replies.is_empty());
-        assert!(matches!(&out.events[..], [AgentEvent::Request { provider_ref, kind: RequestKind::Command { command, .. } }]
+        assert!(matches!(&out.events[..], [AgentEvent::Request { provider_ref, kind: RequestKind::Command { command, .. }, .. }]
             if provider_ref == "h2" && command == "git push --force"));
         let mut out = Output::default();
         assert!(parser.resolve("h2", &Decision::AllowForSession, &mut out));

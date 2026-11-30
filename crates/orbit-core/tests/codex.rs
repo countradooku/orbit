@@ -398,7 +398,7 @@ async fn command_approval_round_trip_and_streamed_output() {
     let events = until(&rx, |e| matches!(e, AgentEvent::Request { .. })).await;
     let started = events.iter().find_map(|e| if let AgentEvent::ToolStarted(c) = e { Some(c.clone()) } else { None }).unwrap();
     assert_eq!((started.call_id.as_str(), started.kind, started.title.as_str()), ("cmd_1", ToolKind::Command, "cargo test -p core"));
-    let Some(AgentEvent::Request { provider_ref, kind }) = events.last().cloned() else { unreachable!() };
+    let Some(AgentEvent::Request { provider_ref, kind, .. }) = events.last().cloned() else { unreachable!() };
     assert_eq!(
         kind,
         RequestKind::Command { command: "cargo test -p core".into(), cwd: "/w".into(), reason: "Needs to build outside the sandbox".into() }
@@ -442,7 +442,7 @@ async fn file_change_approval_previews_the_diff_and_denial_feedback_steers() {
     let started = events.iter().find_map(|e| if let AgentEvent::ToolStarted(c) = e { Some(c.clone()) } else { None }).unwrap();
     assert_eq!(started.kind, ToolKind::Edit);
     assert_eq!(started.files, vec![FileChange { path: "src/lib.rs".into(), kind: ChangeKind::Modified, additions: 2, deletions: 1 }]);
-    let Some(AgentEvent::Request { provider_ref, kind: RequestKind::FileChange { path, diff } }) = events.last().cloned() else {
+    let Some(AgentEvent::Request { provider_ref, kind: RequestKind::FileChange { path, diff }, .. }) = events.last().cloned() else {
         panic!("{:?}", events.last())
     };
     assert_eq!(path, "src/lib.rs");
@@ -688,7 +688,7 @@ async fn plan_mode_turn_offers_the_plan_and_approval_implements_it() {
     handle.send(prompt("u1", "Plan the fix", false));
     let events = until(&rx, |e| matches!(e, AgentEvent::Request { .. })).await;
     assert!(events.contains(&AgentEvent::Delta { block: "plan_1".into(), kind: BlockKind::Text, text: "1. Do it".into() }));
-    let Some(AgentEvent::Request { provider_ref, kind }) = events.last().cloned() else { unreachable!() };
+    let Some(AgentEvent::Request { provider_ref, kind, .. }) = events.last().cloned() else { unreachable!() };
     assert_eq!(kind, RequestKind::Plan { plan: "1. Do it".into() });
     handle.send(SessionInput::Resolve { provider_ref, decision: Decision::Allow });
     let (events, outcome, _) = turn_finished(&rx).await;
@@ -718,15 +718,15 @@ async fn questions_are_answered_together_and_resolved_requests_are_withdrawn() {
     let mut questions = Vec::new();
     while questions.len() < 2 {
         let events = until(&rx, |e| matches!(e, AgentEvent::Request { .. })).await;
-        let Some(AgentEvent::Request { provider_ref, kind }) = events.last().cloned() else { unreachable!() };
+        let Some(AgentEvent::Request { provider_ref, kind, .. }) = events.last().cloned() else { unreachable!() };
         questions.push((provider_ref, kind));
     }
-    assert_eq!(questions[0].1, RequestKind::Question { header: String::new(), question: "Database: Which database?".into(), options: vec![QuestionOption::new("Postgres", "Shared, survives restarts"), "SQLite".into()], multi_select: false });
+    assert_eq!(questions[0].1, RequestKind::Question { header: "Database".into(), question: "Which database?".into(), options: vec![QuestionOption::new("Postgres", "Shared, survives restarts"), "SQLite".into()], multi_select: false });
     assert_eq!(questions[1].1, RequestKind::Question { header: String::new(), question: "Project name?".into(), options: vec![], multi_select: false });
     handle.send(SessionInput::Resolve { provider_ref: questions[1].0.clone(), decision: Decision::Answer { text: "orbit".into() } });
     handle.send(SessionInput::Resolve { provider_ref: questions[0].0.clone(), decision: Decision::Answer { text: "SQLite".into() } });
     let events = until(&rx, |e| matches!(e, AgentEvent::RequestWithdrawn { .. })).await;
-    let elicitation = events.iter().find_map(|e| if let AgentEvent::Request { provider_ref, kind: RequestKind::Tool { name, .. } } = e { Some((provider_ref.clone(), name.clone())) } else { None }).unwrap();
+    let elicitation = events.iter().find_map(|e| if let AgentEvent::Request { provider_ref, kind: RequestKind::Tool { name, .. }, .. } = e { Some((provider_ref.clone(), name.clone())) } else { None }).unwrap();
     assert_eq!(elicitation.1, "github");
     assert_eq!(events.last(), Some(&AgentEvent::RequestWithdrawn { provider_ref: elicitation.0 }));
     turn_finished(&rx).await;

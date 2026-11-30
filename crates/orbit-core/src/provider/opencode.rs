@@ -436,16 +436,30 @@ impl Session {
                     let _ = self.post(&format!("/question/{id}/reply"), &body).await;
                     return;
                 }
-                let reply = match decision {
+                let reply = match &decision {
                     Decision::Allow | Decision::Answer { .. } => "once",
-                    Decision::AllowForSession => "always",
-                    Decision::Deny { .. } => "reject",
+                    Decision::AllowForSession | Decision::AllowAlways => "always",
+                    Decision::Deny { .. } | Decision::Cancel => "reject",
+                    Decision::Choose { id } => match id.as_str() {
+                        "always" => "always",
+                        "reject" => "reject",
+                        _ => "once",
+                    },
                 };
                 let replied = self.post(&format!("/permission/{id}/reply"), &json!({"reply": reply})).await;
                 if !replied.is_ok_and(|r| r.ok()) {
                     // Older servers answer per session.
                     let path = format!("/session/{}/permissions/{id}", self.session_id);
                     let _ = self.post(&path, &json!({"response": reply})).await;
+                }
+                if decision == Decision::Cancel
+                    && let Some(turn) = self.turn.as_mut()
+                    && turn.abort_deadline.is_none()
+                {
+                    // Deny and stop: the turn ends as if Stop was pressed.
+                    turn.abort_deadline = Some(Instant::now() + ABORT_TIMEOUT);
+                    let path = format!("/session/{}/abort", self.session_id);
+                    let _ = self.post(&path, &json!({})).await;
                 }
             }
             SessionInput::Configure(config) => {
@@ -761,20 +775,23 @@ impl Session {
         };
         let provider_ref = format!("oc-{id}");
         self.asks.insert(provider_ref.clone(), (id, false));
-        self.emit(AgentEvent::Request { provider_ref, kind });
+        self.emit(AgentEvent::Request { provider_ref, kind, choices: Vec::new() });
     }
 
     fn on_question(&mut self, props: &Value) {
         let Some(id) = str_of(props, "id") else { return };
         let Some(first) = array(props, "questions").next() else { return };
-        let question = [str_of(first, "header"), str_of(first, "question")].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+        let header = str_of(first, "header").unwrap_or_default().trim().to_owned();
+        let question = str_of(first, "question").unwrap_or_default();
+        // A header alone is the whole question.
+        let (header, question) = if question.trim().is_empty() { (String::new(), header) } else { (header, question) };
         let options = array(first, "options")
             .filter_map(|o| Some(QuestionOption::new(str_of(o, "label")?, str_of(o, "description").unwrap_or_default())))
             .collect();
         let multi_select = first.get("multiple").and_then(|m| m.as_bool()).unwrap_or(false);
         let provider_ref = format!("oc-{id}");
         self.asks.insert(provider_ref.clone(), (id, true));
-        self.emit(AgentEvent::Request { provider_ref, kind: RequestKind::Question { header: String::new(), question, options, multi_select } });
+        self.emit(AgentEvent::Request { provider_ref, kind: RequestKind::Question { header, question, options, multi_select }, choices: Vec::new() });
     }
 }
 

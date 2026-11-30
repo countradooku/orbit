@@ -194,6 +194,9 @@ pub fn decision(d: &Decision) -> Value {
         Decision::AllowForSession => json!({"decision": "allow_for_session"}),
         Decision::Deny { feedback } => json!({"decision": "deny", "feedback": feedback}),
         Decision::Answer { text } => json!({"decision": "answer", "text": text}),
+        Decision::AllowAlways => json!({"decision": "allow_always"}),
+        Decision::Cancel => json!({"decision": "cancel"}),
+        Decision::Choose { id } => json!({"decision": "choose", "id": id}),
     }
 }
 

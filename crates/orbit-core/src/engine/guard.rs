@@ -60,9 +60,18 @@ impl Orchestrator {
     /// `Command::Resolve` from the app: a guarded request is approved once,
     /// never for the session.
     pub(crate) fn resolve_guarded(&mut self, thread: ThreadId, request: RequestId, decision: Decision) -> CommandResult {
-        let decision = match decision {
-            Decision::AllowForSession if self.guard_hit(thread, request).is_some() => Decision::Allow,
-            other => other,
+        let lasting = |d: &Decision, r: &AgentRequest| matches!(d.kind(r), ChoiceKind::AllowForSession | ChoiceKind::AllowAlways);
+        let pending = self.store.thread(thread).and_then(|t| t.pending.iter().find(|p| p.request.id == request)).map(|p| p.request.clone());
+        let decision = match (decision, pending) {
+            // Lasting approvals (for the session, always, or a provider's
+            // choice that amounts to one) shrink to this one call.
+            (d, Some(r)) if lasting(&d, &r) && self.guard_hit(thread, request).is_some() => {
+                match r.choices.iter().find(|c| c.kind == ChoiceKind::Allow) {
+                    Some(once) => Decision::Choose { id: once.id.clone() },
+                    None => Decision::Allow,
+                }
+            }
+            (d, _) => d,
         };
         self.resolve(thread, request, decision)
     }
