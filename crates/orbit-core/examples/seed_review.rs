@@ -197,7 +197,9 @@ fn main() {
         store.commit(Event::SettingsChanged(Box::new(settings))).unwrap();
     }
     if let Some(fake) = &forge {
-        let bin = seed_forge(&work, &repo, fake);
+        // The pull request's diff: the thread's two turns.
+        let out = Command::new("git").args(["diff", base.as_str(), turn2.as_str()]).current_dir(&wt_a).output().unwrap();
+        let bin = seed_forge(&work, &repo, fake, &out.stdout);
         let mut settings = store.settings().clone();
         settings.advanced.gh_binary = bin.join(if cfg!(windows) { "gh.exe" } else { "gh" }).display().to_string();
         store.commit(Event::SettingsChanged(Box::new(settings))).unwrap();
@@ -248,7 +250,7 @@ fn main() {
 }
 
 /// A fake `gh` next to its answers, and the repository's remote on GitHub.
-fn seed_forge(work: &Path, repo: &Path, fake: &Path) -> PathBuf {
+fn seed_forge(work: &Path, repo: &Path, fake: &Path, diff: &[u8]) -> PathBuf {
     sh(repo, &["remote", "add", "origin", "https://github.com/acme/app.git"]);
     let bin = work.join("forge-bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -278,8 +280,7 @@ fn seed_forge(work: &Path, repo: &Path, fake: &Path) -> PathBuf {
 Fixes #4.","headRefOid":"4f9c2d1e8b7a6f5e4d3c2b1a0f9e8d7c6b5a4f3e","mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","autoMergeRequest":null,"changedFiles":5,"reviews":[{"author":{"login":"dana"},"state":"CHANGES_REQUESTED","body":"Streaming looks right. Can `count` avoid the extra `Parser`?","submittedAt":"2026-11-30T10:00:00Z"}],"comments":[{"author":{"login":"lee"},"body":"Nice memory win on the 400 MB fixture.","createdAt":"2026-11-30T11:00:00Z"}]}"#;
     // The description's line breaks, escaped for JSON.
     std::fs::write(bin.join("pr_view_12.json"), detail.replace('\n', "\\n")).unwrap();
-    let out = Command::new("git").args(["diff", "main", "orbit/stream"]).current_dir(repo).output().unwrap();
-    std::fs::write(bin.join("pr_diff_12.patch"), &out.stdout).unwrap();
+    std::fs::write(bin.join("pr_diff_12.patch"), diff).unwrap();
     std::fs::write(
         bin.join("log_77.txt"),
         "test\tRun tests\t2026-11-30T09:03:00.0000000Z running 3 tests\ntest\tRun tests\t2026-11-30T09:03:01.0000000Z test counts_tokens_lazily ... FAILED\ntest\tRun tests\t2026-11-30T09:03:01.5000000Z thread 'counts_tokens_lazily' panicked at tests/parse.rs:9:5:\ntest\tRun tests\t2026-11-30T09:03:01.6000000Z assertion `left == right` failed\ntest\tRun tests\t2026-11-30T09:03:01.7000000Z   left: 2\ntest\tRun tests\t2026-11-30T09:03:01.8000000Z  right: 3\ntest\tRun tests\t2026-11-30T09:03:02.0000000Z ##[error]Process completed with exit code 101.\n",

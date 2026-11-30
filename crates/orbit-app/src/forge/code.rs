@@ -1,0 +1,401 @@
+//! A pull request's Code tab: its whole diff, a "Viewed" mark per file,
+//! line comments drafted in place, and a review (comment, approve or
+//! request changes) that sends them, pinned to the commit it was read at.
+//!
+//! One view per pull request and head commit, made when the tab first
+//! opens. Viewed marks last for the session: a new commit on the pull
+//! request starts a fresh set, as on the host.
+
+use std::collections::{HashMap, HashSet};
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::diff::{Diff, DiffAnnotation, DiffFile, DiffHoverHighlight, DiffInlineUnit, DiffLineRange, DiffLinePosition, DiffSide, DiffState};
+use gpui_kit::component::dialog::{DialogAction, DialogClose};
+use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::radio::{Radio, RadioGroup};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use orbit_proto::*;
+
+use crate::app_state::AppState;
+use crate::assets::Lucide;
+use crate::ui;
+
+/// Files marked viewed, by pull request address and head commit, for the
+/// session.
+#[derive(Default)]
+struct Viewed(HashMap<(String, String), HashSet<SharedString>>);
+
+impl Global for Viewed {}
+
+/// A line comment being drafted.
+struct Draft {
+    id: u64,
+    range: DiffLineRange,
+    input: Entity<TextareaState>,
+}
+
+pub struct PrCode {
+    app: Entity<AppState>,
+    project: ProjectId,
+    pub(super) number: u64,
+    pub(super) head_sha: String,
+    url: String,
+    diff: Entity<DiffState>,
+    /// The files, as parsed, in order: `None` while loading.
+    files: Option<Result<Vec<(SharedString, usize, usize)>, String>>,
+    viewed: HashSet<SharedString>,
+    drafts: Vec<Draft>,
+    next_id: u64,
+    submitting: bool,
+}
+
+impl PrCode {
+    pub fn new(app: Entity<AppState>, project: ProjectId, detail: &PullRequestDetail, cx: &mut Context<Self>) -> Self {
+        let diff = cx.new(|cx| DiffState::new(Vec::new(), cx).with_inline_unit(Some(DiffInlineUnit::Word)));
+        let key = (detail.pr.url.clone(), detail.head_sha.clone());
+        let viewed = cx.try_global::<Viewed>().and_then(|v| v.0.get(&key)).cloned().unwrap_or_default();
+        let mut this = Self {
+            app,
+            project,
+            number: detail.pr.number,
+            head_sha: detail.head_sha.clone(),
+            url: detail.pr.url.clone(),
+            diff,
+            files: None,
+            viewed,
+            drafts: Vec::new(),
+            next_id: 0,
+            submitting: false,
+        };
+        this.load(cx);
+        this
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        let command = Command::Forge(ForgeCommand::PullRequestDiff { project: self.project, number: self.number });
+        let task = self.app.update(cx, |app, cx| app.call(command, cx));
+        cx.spawn(async move |this, cx| {
+            let result = match task.await {
+                Ok(Reply::Diff(patch)) => DiffFile::parse(&patch).map_err(|e| format!("The diff couldn’t be read: {e}")),
+                Ok(_) => Err("Unexpected reply.".to_owned()),
+                Err(e) => Err(e),
+            };
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(files) => {
+                        this.files = Some(Ok(files.iter().map(|f| (f.path().clone(), f.additions(), f.deletions())).collect()));
+                        let viewed: Vec<SharedString> = this.viewed.iter().cloned().collect();
+                        this.diff.update(cx, |d, cx| {
+                            d.set_files(files, cx);
+                            for path in &viewed {
+                                d.set_file_collapsed(path, true, cx);
+                            }
+                        });
+                    }
+                    Err(message) => this.files = Some(Err(message)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_viewed(&mut self, path: SharedString, viewed: bool, cx: &mut Context<Self>) {
+        if viewed {
+            self.viewed.insert(path.clone());
+        } else {
+            self.viewed.remove(&path);
+        }
+        // A viewed file folds away, as on the host.
+        self.diff.update(cx, |d, cx| d.set_file_collapsed(&path, viewed, cx));
+        let key = (self.url.clone(), self.head_sha.clone());
+        cx.default_global::<Viewed>().0.insert(key, self.viewed.clone());
+        cx.notify();
+    }
+
+    fn add_draft(&mut self, range: DiffLineRange, window: &mut Window, cx: &mut Context<Self>) {
+        self.next_id += 1;
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 10).placeholder("Leave a comment"));
+        crate::voice::register_field(crate::voice::Field::textarea(&input), cx);
+        input.update(cx, |i, cx| i.focus(window, cx));
+        self.drafts.push(Draft { id: self.next_id, range, input });
+        cx.notify();
+    }
+
+    fn discard_draft(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.drafts.retain(|d| d.id != id);
+        cx.notify();
+    }
+
+    /// The written line comments, as the host takes them.
+    fn comments(&self, cx: &App) -> Vec<ReviewDraft> {
+        self.drafts
+            .iter()
+            .filter_map(|d| {
+                let body = d.input.read(cx).value().trim().to_owned();
+                (!body.is_empty()).then(|| review_draft(&d.range, body))
+            })
+            .collect()
+    }
+
+    /// Asks for the verdict and a summary, then submits.
+    fn open_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let summary = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10).placeholder("Leave a summary (optional)"));
+        crate::voice::register_field(crate::voice::Field::textarea(&summary), cx);
+        let event = std::rc::Rc::new(std::cell::Cell::new(ReviewEvent::Comment));
+        let count = self.comments(cx).len();
+        let view = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (summary, event, view) = (summary.clone(), event.clone(), view.clone());
+            let choice = event.clone();
+            let events = [ReviewEvent::Comment, ReviewEvent::Approve, ReviewEvent::RequestChanges];
+            let selected = events.iter().position(|e| *e == event.get());
+            dialog
+                .title("Submit review")
+                .w(px(480.))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(Textarea::new(&summary))
+                        .child(
+                            RadioGroup::vertical("review-event")
+                                .selected_index(selected)
+                                .on_click(move |ix: &usize, window, _| {
+                                    choice.set(events[*ix]);
+                                    window.refresh();
+                                })
+                                .children(events.iter().map(|e| Radio::new(SharedString::from(format!("review-{e:?}"))).label(e.label()))),
+                        )
+                        .when(count > 0, |el| {
+                            el.child(div().text_xs().child(if count == 1 {
+                                "Sends 1 line comment with the review.".to_owned()
+                            } else {
+                                format!("Sends {count} line comments with the review.")
+                            }))
+                        }),
+                )
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(DialogClose::new().child(Button::new("cancel-review").outline().label("Cancel")))
+                        .child(DialogAction::new().child(Button::new("submit-review").primary().label("Submit review"))),
+                )
+                .on_ok(move |_, window, cx| {
+                    let body = summary.read(cx).value().trim().to_owned();
+                    let event = event.get();
+                    view.update(cx, |this, cx| this.submit(event, body, window, cx)).unwrap_or(true)
+                })
+        });
+    }
+
+    /// Sends the review; `false` keeps the dialog open (nothing to send).
+    fn submit(&mut self, event: ReviewEvent, body: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let comments = self.comments(cx);
+        if body.is_empty() && comments.is_empty() && event != ReviewEvent::Approve {
+            window.push_notification(Notification::warning("Write a summary or a line comment first."), cx);
+            return false;
+        }
+        self.submitting = true;
+        let command = ForgeCommand::SubmitReview {
+            project: self.project,
+            number: self.number,
+            event,
+            body,
+            comments,
+            head_sha: self.head_sha.clone(),
+        };
+        let task = self.app.update(cx, |app, cx| app.call(Command::Forge(command), cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.submitting = false;
+                match result {
+                    Ok(_) => {
+                        this.drafts.clear();
+                        window.push_notification(Notification::success(match event {
+                            ReviewEvent::Approve => "Approved",
+                            ReviewEvent::RequestChanges => "Changes requested",
+                            ReviewEvent::Comment => "Review sent",
+                        }), cx);
+                    }
+                    Err(message) => window.push_notification(Notification::error(message).title("Couldn’t submit the review"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+        true
+    }
+}
+
+/// A drafted range as the host's line comment: on the side of its last
+/// line, spanning from its first line when both are on that side.
+pub fn review_draft(range: &DiffLineRange, body: String) -> ReviewDraft {
+    let side = range.end_side();
+    let start = (range.side() == side && range.start() < range.end()).then_some(range.start() as u32);
+    ReviewDraft {
+        path: range.path().to_string(),
+        line: range.end() as u32,
+        start_line: start,
+        old_side: side == DiffSide::Original,
+        body,
+    }
+}
+
+impl Render for PrCode {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let files = match &self.files {
+            None => return v_flex().flex_1().items_center().justify_center().child(Spinner::new()).into_any_element(),
+            Some(Err(message)) => {
+                return ui::empty_state(Icon::new(IconName::CircleAlert), "Couldn’t load the changes", message.clone(), None, cx).into_any_element();
+            }
+            Some(Ok(files)) if files.is_empty() => {
+                return ui::empty_state(Icon::new(Lucide::FileDiff), "No changes", "This pull request changes no files.", None, cx).into_any_element();
+            }
+            Some(Ok(files)) => files.clone(),
+        };
+        let viewed = files.iter().filter(|(p, _, _)| self.viewed.contains(p)).count();
+        let written = self.comments(cx).len();
+        let view = cx.weak_entity();
+
+        let annotations: Vec<DiffAnnotation> = self
+            .drafts
+            .iter()
+            .map(|d| {
+                let position = DiffLinePosition::new(d.range.path().clone(), d.range.end_side(), d.range.end());
+                DiffAnnotation::line(ElementId::from(("pr-draft", d.id)), position)
+            })
+            .collect();
+        let drafts: HashMap<u64, (String, Entity<TextareaState>)> =
+            self.drafts.iter().map(|d| (d.id, (location(&d.range), d.input.clone()))).collect();
+        let viewed_set = self.viewed.clone();
+
+        let diff = Diff::new(&self.diff)
+            .size_full()
+            .hover_highlight(DiffHoverHighlight::Both)
+            .annotations(annotations)
+            .render_annotation({
+                let view = view.clone();
+                move |annotation, _, cx| {
+                    let ElementId::NamedInteger(_, id) = annotation.id() else { return div().into_any_element() };
+                    let Some((location, input)) = drafts.get(id) else { return div().into_any_element() };
+                    let (id, view) = (*id, view.clone());
+                    let theme = cx.theme();
+                    v_flex()
+                        .mx_2()
+                        .my_1()
+                        .p_2()
+                        .gap_1p5()
+                        .max_w(rems(44.))
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .font_family(theme.font_family.clone())
+                        .text_sm()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(Icon::new(Lucide::MessageSquare).xsmall())
+                                .child(format!("Pending comment on {location}")),
+                        )
+                        .child(Textarea::new(input))
+                        .child(h_flex().justify_end().child(Button::new(("pr-draft-discard", id)).xsmall().ghost().label("Discard").on_click(
+                            move |_, _, cx| {
+                                let _ = view.update(cx, |this, cx| this.discard_draft(id, cx));
+                            },
+                        )))
+                        .into_any_element()
+                }
+            })
+            .on_add_annotation({
+                let view = view.clone();
+                move |range, window, cx| {
+                    let range = range.clone();
+                    let _ = view.update(cx, |this, cx| this.add_draft(range, window, cx));
+                }
+            })
+            .render_header_suffix({
+                let view = view.clone();
+                move |file, _, _| {
+                    let path = file.path().clone();
+                    let checked = viewed_set.contains(&path);
+                    let view = view.clone();
+                    Checkbox::new(SharedString::from(format!("pr-viewed-{path}")))
+                        .label("Viewed")
+                        .checked(checked)
+                        .on_click(move |checked: &bool, _, cx| {
+                            let (path, checked) = (path.clone(), *checked);
+                            let _ = view.update(cx, |this, cx| this.set_viewed(path, checked, cx));
+                        })
+                        .into_any_element()
+                }
+            });
+
+        let (additions, deletions) = files.iter().fold((0, 0), |(a, d), (_, x, y)| (a + x, d + y));
+        let bar = h_flex()
+            .flex_none()
+            .px_1()
+            .pb_2()
+            .gap_2()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(format!("{} file{}", files.len(), if files.len() == 1 { "" } else { "s" }))
+            .child(div().text_color(theme.success).child(format!("+{additions}")))
+            .child(div().text_color(theme.danger).child(format!("−{deletions}")))
+            .child("·")
+            .child(format!("{viewed} of {} viewed", files.len()))
+            .child(div().flex_1())
+            .when(self.drafts.is_empty(), |el| el.child("Click + beside a line to comment"))
+            .child(
+                Button::new("pr-submit-review")
+                    .small()
+                    .primary()
+                    .icon(Lucide::MessageSquare)
+                    .label(if written > 0 { format!("Submit review ({written})") } else { "Submit review…".to_owned() })
+                    .loading(self.submitting)
+                    .disabled(self.submitting || self.head_sha.is_empty())
+                    .on_click(cx.listener(|this, _, window, cx| this.open_submit(window, cx))),
+            );
+        v_flex().size_full().min_h_0().child(bar).child(div().flex_1().min_h_0().child(diff)).into_any_element()
+    }
+}
+
+/// "src/lib.rs:12" or "src/lib.rs:12–14".
+fn location(range: &DiffLineRange) -> String {
+    if range.start() == range.end() {
+        format!("{}:{}", range.path(), range.end())
+    } else {
+        format!("{}:{}–{}", range.path(), range.start(), range.end())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::component::diff::{DiffLineRange, DiffSide};
+
+    use super::review_draft;
+
+    #[test]
+    fn a_drafted_range_becomes_a_host_line_comment() {
+        let one = review_draft(&DiffLineRange::new("src/a.rs", DiffSide::Modified, 12, 12), "nit".into());
+        assert_eq!((one.line, one.start_line, one.old_side), (12, None, false));
+        let span = review_draft(&DiffLineRange::new("src/a.rs", DiffSide::Modified, 10, 14), "why?".into());
+        assert_eq!((span.line, span.start_line), (14, Some(10)));
+        let removed = review_draft(&DiffLineRange::new("src/a.rs", DiffSide::Original, 3, 3), "keep this".into());
+        assert!(removed.old_side);
+        // A range that starts on the other side comments on its last line.
+        let mixed = review_draft(&DiffLineRange::new("src/a.rs", DiffSide::Original, 3, 5).with_end_side(DiffSide::Modified), "x".into());
+        assert_eq!((mixed.line, mixed.start_line, mixed.old_side), (5, None, false));
+    }
+}
