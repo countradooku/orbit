@@ -265,6 +265,9 @@ pub enum SubmitKey {
     Enter,
     /// Enter inserts a new line, Ctrl+Enter (Cmd+Enter on macOS) sends.
     ModEnter,
+    /// Enter sends a one-line message; once the message has several lines,
+    /// Enter inserts a new line and Ctrl+Enter (Cmd+Enter) sends.
+    ModEnterMultiline,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]

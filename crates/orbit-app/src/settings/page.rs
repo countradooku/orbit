@@ -229,6 +229,7 @@ fn composer(cx: &App) -> SettingPage {
                 choice(
                     vec![
                         (SubmitKey::Enter, "Enter".into()),
+                        (SubmitKey::ModEnterMultiline, format!("{m}+Enter for several lines").into()),
                         (SubmitKey::ModEnter, format!("{m}+Enter").into()),
                     ],
                     |s| s.composer.submit,
@@ -237,9 +238,11 @@ fn composer(cx: &App) -> SettingPage {
                 ),
             )
             .description(format!(
-                "With Enter, Shift+Enter starts a new line. With {m}+Enter, Enter starts a new line."
+                "With Enter, Shift+Enter starts a new line. With {m}+Enter for several lines, Enter sends a one-line \
+                 message; once it has several lines, Enter starts another and {m}+Enter sends. With {m}+Enter, Enter \
+                 always starts a new line."
             ))
-            .keywords(["submit", "enter", "newline", "keyboard"]),
+            .keywords(["submit", "enter", "newline", "keyboard", "multiline", "shift enter"]),
             SettingItem::new(
                 "While an agent works",
                 choice(
@@ -646,7 +649,7 @@ fn keyboard() -> SettingPage {
                 SettingItem::new(
                     "New line",
                     SettingField::render(|_, _, cx| match get(cx).composer.submit {
-                        SubmitKey::Enter => key_chip("shift-enter"),
+                        SubmitKey::Enter | SubmitKey::ModEnterMultiline => key_chip("shift-enter"),
                         SubmitKey::ModEnter => key_chip("enter"),
                     }),
                 ),
@@ -974,9 +977,11 @@ fn key_chip(keys: &'static str) -> AnyElement {
 /// The composer's send key, or its alternate.
 fn composer_key(alternate: bool) -> SettingField<SharedString> {
     SettingField::render(move |_, _, cx| match (get(cx).composer.submit, alternate) {
-        (SubmitKey::Enter, false) => key_chip("enter"),
+        (SubmitKey::Enter | SubmitKey::ModEnterMultiline, false) => key_chip("enter"),
         (SubmitKey::Enter, true) | (SubmitKey::ModEnter, false) => key_chip(platform("cmd-enter", "ctrl-enter")),
-        (SubmitKey::ModEnter, true) => key_chip(platform("cmd-shift-enter", "ctrl-shift-enter")),
+        (SubmitKey::ModEnter | SubmitKey::ModEnterMultiline, true) => {
+            key_chip(platform("cmd-shift-enter", "ctrl-shift-enter"))
+        }
     })
 }
 

@@ -211,6 +211,9 @@ pub fn send_keys(cx: &App) -> (String, String) {
     match get(cx).composer.submit {
         SubmitKey::Enter => ("Enter".into(), format!("{}+Enter", mod_key())),
         SubmitKey::ModEnter => (format!("{}+Enter", mod_key()), format!("{}+Shift+Enter", mod_key())),
+        // Enter while the message is one line; the composer names the key
+        // for what is written.
+        SubmitKey::ModEnterMultiline => ("Enter".into(), format!("{}+Shift+Enter", mod_key())),
     }
 }
 
