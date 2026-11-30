@@ -304,7 +304,8 @@ pub fn page_groups(page: Page, query: &str, ctx: &Ctx, cx: &App) -> Vec<(SharedS
                 .into_iter()
                 .filter_map(|d| d.find(query).map(|found| d.row(Some(&found))))
                 .collect();
-            vec![(project.name.clone().into(), rows)]
+            // The header already names the project.
+            vec![("Actions".into(), rows)]
         }
     }
 }
