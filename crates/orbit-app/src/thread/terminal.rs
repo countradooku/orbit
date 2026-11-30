@@ -165,6 +165,9 @@ pub(crate) struct TerminalPane {
     source: Source,
     term: Option<TermId>,
     opening: bool,
+    /// Attaching again after the connection came back: if the host lost
+    /// the terminal (it restarted), a fresh shell takes its place.
+    reconnecting: bool,
     /// Closed while its terminal was being opened: close that one too.
     closed: bool,
     pending: Vec<u8>,
@@ -202,6 +205,7 @@ impl TerminalPane {
             source,
             term: None,
             opening: false,
+            reconnecting: false,
             closed: false,
             pending: Vec::new(),
             size: (0, 0),
@@ -343,6 +347,7 @@ impl TerminalPane {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.opening = false;
+                let reconnecting = std::mem::take(&mut this.reconnecting);
                 match result {
                     Ok(Reply::Host(HostReply::Terminal { session, scrollback })) => {
                         let term = session.term;
@@ -365,6 +370,12 @@ impl TerminalPane {
                         }
                     }
                     Ok(_) => {}
+                    // The host restarted without it: a fresh shell, as
+                    // before the connection was lost.
+                    Err(_) if reconnecting && !this.closed && matches!(this.source, Source::Existing { .. }) => {
+                        this.source = Source::New;
+                        this.open(cx);
+                    }
                     // It was closed while no screen showed it.
                     Err(_) if matches!(this.source, Source::Existing { .. }) => cx.emit(PaneEvent::Gone),
                     Err(message) => this.error = Some(message),
@@ -396,6 +407,7 @@ impl TerminalPane {
             self.source = Source::Existing { term, wake: !self.sleeping };
         }
         self.opening = false;
+        self.reconnecting = true;
         self.new_screen(window, cx);
         self.open(cx);
         cx.notify();
