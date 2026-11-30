@@ -539,6 +539,13 @@ impl Composer {
         for entry in item.entries() {
             match entry {
                 ClipboardEntry::Image(image) => {
+                    handled = true;
+                    if self.attachments.len() + self.attaching() >= MAX_ATTACHMENTS {
+                        self.attach_error =
+                            Some(format!("A message can carry up to {MAX_ATTACHMENTS} attachments.").into());
+                        cx.notify();
+                        continue;
+                    }
                     let (ext, mime) = match image.format {
                         ImageFormat::Png => ("png", "image/png"),
                         ImageFormat::Jpeg => ("jpg", "image/jpeg"),
@@ -551,7 +558,6 @@ impl Composer {
                     let retry = Retry::Bytes { mime: mime.into(), data: Arc::new(image.bytes.clone()), thumbnail: None };
                     let pending = self.begin_pending(name.clone(), retry, Stage::Preparing);
                     self.prepare_and_store(pending, name, mime.into(), image.bytes.clone(), cx);
-                    handled = true;
                 }
                 ClipboardEntry::ExternalPaths(paths) => {
                     self.attach_paths(paths.paths().to_vec(), cx);
