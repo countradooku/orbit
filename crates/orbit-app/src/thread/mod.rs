@@ -25,6 +25,7 @@ mod minimap;
 pub(crate) mod panels;
 mod questions;
 pub(crate) mod rows;
+mod setup;
 pub(crate) mod terminal;
 mod transcript;
 
@@ -787,7 +788,6 @@ impl ThreadView {
                 self.stop(window, cx);
                 return;
             }
-            ComposerEvent::WorktreeChosen(_) => return,
             ComposerEvent::ConfigChanged(config) => Command::UpdateThread {
                 id: self.id,
                 patch: ThreadPatch { config: Some(config.clone()), ..Default::default() },

@@ -5,11 +5,17 @@
 //!   ports, environment, import from the repository, archive and remove.
 //! * [`runs`] runs a project's targets in a thread's workspace: the header's
 //!   Run control, the palette's rows and the terminal dock's tabs.
+//! * [`picker`] is where a new thread works (checkout, new worktree from a
+//!   base, a previous worktree), under Home's composer.
+//! * [`worktrees`] says what deleting a thread does to its worktree, and
+//!   previews and runs the worktree cleanup policies.
 //! * [`GitBadge`] is a checkout's branch, ahead/behind, changes and
 //!   conflicts, as the sidebar and the thread header show them.
 
+pub mod picker;
 pub mod runs;
 pub mod settings;
+pub mod worktrees;
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
@@ -25,6 +31,7 @@ pub use runs::{RunDock, RunDockEvent};
 /// Binds the projects' keys.
 pub fn init(cx: &mut App) {
     runs::init(cx);
+    worktrees::init(cx);
 }
 
 /// A checkout's git status in one line: branch, commits ahead and behind,

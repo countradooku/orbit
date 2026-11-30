@@ -21,6 +21,7 @@ mod assets;
 mod automations;
 mod bots;
 mod composer;
+mod debug_input;
 mod files;
 #[cfg(debug_assertions)]
 mod demo;

@@ -300,6 +300,16 @@ impl RunDock {
         stop(&self.app, self.thread, name.to_owned(), window, cx);
     }
 
+    /// Shows a run's tab, opening the dock (the setup card's Show output).
+    pub fn reveal(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.tabs.iter().any(|t| t.name == name) {
+            self.active = Active::Run(name.to_owned());
+            self.hidden = false;
+            self.sync_chrome(cx);
+            cx.notify();
+        }
+    }
+
     /// The header key: run the first target, or stop it while it runs.
     pub fn toggle_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let first = self.app.read(cx).state().targets_of(self.thread).into_iter().next().map(|(t, r)| (t.name, r.is_some_and(|r| r.status.is_running())));

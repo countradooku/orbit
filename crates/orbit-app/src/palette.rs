@@ -363,6 +363,7 @@ fn build(workspace: &WeakEntity<Workspace>, query: &str, commands: &[CommandDef]
         let Route::Thread(thread) = ws.route() else { return Vec::new() };
         crate::project::runs::palette_commands(state, *thread)
             .into_iter()
+            .chain(crate::project::picker::palette_commands(state, *thread))
             .filter(|(label, _, _)| score(query, label).is_some())
             .map(|(label, icon, action)| {
                 let label: SharedString = label.into();
