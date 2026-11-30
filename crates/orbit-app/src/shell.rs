@@ -835,7 +835,7 @@ impl Workspace {
         }
     }
 
-    fn current_thread_view(&self) -> Option<&Entity<ThreadView>> {
+    pub(crate) fn current_thread_view(&self) -> Option<&Entity<ThreadView>> {
         match self.route {
             Route::Thread(id) => self.view(id),
             _ => None,
@@ -1059,6 +1059,10 @@ impl Workspace {
         palette::open(cx.entity(), "#", window, cx);
     }
 
+    fn search_contents(&mut self, _: &SearchContents, window: &mut Window, cx: &mut Context<Self>) {
+        palette::open(cx.entity(), "%", window, cx);
+    }
+
     fn show_shortcuts(&mut self, _: &ShowShortcuts, window: &mut Window, cx: &mut Context<Self>) {
         shortcuts::open(window, cx);
     }
@@ -1175,6 +1179,29 @@ impl Workspace {
 
     /// F6 and Shift+F6: the next or previous region on screen.
     fn cycle_region(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.region_targets(cx);
+        crate::regions::cycle(&targets, forward, &mut self.region_memory, window, cx);
+    }
+
+    /// Moves focus into `region` (the palette's focus commands), showing the
+    /// sidebar first when it is hidden. A region not on screen is ignored.
+    pub(crate) fn focus_region(&mut self, region: crate::regions::Region, window: &mut Window, cx: &mut Context<Self>) {
+        if region == crate::regions::Region::Sidebar && !self.sidebar_open {
+            self.toggle_sidebar(&ToggleSidebar, window, cx);
+        }
+        if let Some(target) = self.region_targets(cx).into_iter().find(|t| t.region == region) {
+            let enter = target.enter.clone();
+            window.defer(cx, move |window, cx| enter(window, cx));
+        }
+    }
+
+    /// The pull requests and issues page.
+    pub(crate) fn forge(&self) -> &Entity<ForgeView> {
+        &self.forge
+    }
+
+    /// The regions on screen, in F6 order.
+    fn region_targets(&self, cx: &App) -> Vec<crate::regions::Target> {
         use crate::regions::{Region, Target};
         let mut targets = Vec::new();
         if self.sidebar_open && self.route != Route::Settings {
@@ -1195,7 +1222,7 @@ impl Workspace {
             (Route::Usage, _) => targets.push(Target::container(Region::Main, self.usage.focus_handle(cx))),
             _ => {}
         }
-        crate::regions::cycle(&targets, forward, &mut self.region_memory, window, cx);
+        targets
     }
 
     fn patch_current(&mut self, patch: impl FnOnce(&Thread) -> ThreadPatch, window: &mut Window, cx: &mut Context<Self>) {
@@ -1576,6 +1603,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::run_command))
             .on_action(cx.listener(Self::search_messages))
+            .on_action(cx.listener(Self::search_contents))
             .on_action(cx.listener(Self::show_shortcuts))
             .on_action(cx.listener(Self::reload_keybindings))
             .on_action(cx.listener(Self::open_keybindings))
