@@ -1,0 +1,353 @@
+//! The thread's header: its status, its title, where it works (project ·
+//! branch · model) and its controls.
+//!
+//! * The title is the thread menu's button: a click opens the menu (a
+//!   chevron shows on hover and focus), a double-click renames the thread in
+//!   place (Enter or leaving the field saves, Escape cancels), and a
+//!   right-click on the title area opens the same menu.
+//! * Below [`COMPACT_BELOW`] of header width (a narrow window, tiles, a
+//!   panel beside the thread) the controls drop their labels and keep their
+//!   icons and tooltips. The width is measured as the header lays out.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use orbit_proto::*;
+
+use super::{FindInThread, ThreadView, ThreadViewEvent, display_title};
+use crate::actions::ToggleBrowser;
+use crate::assets::Lucide;
+use crate::forge::ShipPill;
+use crate::{format, ui};
+
+/// Below this width the header's controls show icons only.
+pub(super) const COMPACT_BELOW: Pixels = px(720.);
+
+/// What the header keeps between renders.
+#[derive(Default)]
+pub(super) struct HeaderState {
+    /// The title field while renaming in place.
+    rename: Option<Rename>,
+    /// Whether the header was narrower than [`COMPACT_BELOW`] when it last
+    /// laid out.
+    compact: Rc<Cell<bool>>,
+}
+
+struct Rename {
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+/// Whether a header this wide shows icons only.
+pub(super) fn is_compact(width: Pixels) -> bool {
+    width < COMPACT_BELOW
+}
+
+impl ThreadView {
+    /// Turns the title into a field holding it, selected.
+    pub(super) fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self.thread(cx).map(|t| t.title.clone()) else { return };
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        let subscription = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => this.finish_rename(true, window, cx),
+            _ => {}
+        });
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        self.header.rename = Some(Rename { input, _subscription: subscription });
+        cx.notify();
+    }
+
+    /// Ends renaming: saves a changed, non-empty title, or puts the old one
+    /// back.
+    fn finish_rename(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rename) = self.header.rename.take() else { return };
+        let title = rename.input.read(cx).value().trim().to_owned();
+        let unchanged = self.thread(cx).is_some_and(|t| t.title == title);
+        if save && !title.is_empty() && !unchanged {
+            let id = self.id;
+            let patch = ThreadPatch { title: Some(title), ..Default::default() };
+            self.app.update(cx, |app, cx| app.run(Command::UpdateThread { id, patch }, window, cx));
+        }
+        if rename.input.read(cx).focus_handle(cx).is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let compact = self.header.compact.get();
+        let browser_button = self.render_browser_button(compact, cx);
+        let team_button = self.render_team_button(compact, cx);
+        let title = self.render_title(cx);
+        let state = self.app.read(cx).state();
+        let Some(thread) = state.threads.get(&self.id) else { return div().into_any_element() };
+        let project = thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p));
+        let usage = state.usage(self.id);
+        let model = ui::model_label(&thread.config, &state.providers);
+        let id = self.id;
+        let view = cx.entity().downgrade();
+        let measured = self.header.compact.clone();
+        let measuring = cx.entity().downgrade();
+        let path = project.map(|p| p.path.clone());
+        let (menu_thread, menu_path, menu_app) = (thread.clone(), path.clone(), self.app.clone());
+        let title_menu = cx.entity().downgrade();
+        h_flex()
+            .id("thread-header")
+            .relative()
+            .h_11()
+            .flex_none()
+            .px_4()
+            .gap_3()
+            .border_b_1()
+            .border_color(theme.border)
+            // Measures the header: crossing the threshold redraws it with or
+            // without labels.
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let compact = is_compact(bounds.size.width);
+                        if measured.get() != compact {
+                            measured.set(compact);
+                            let view = measuring.clone();
+                            window.defer(cx, move |_, cx| {
+                                let _ = view.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(ui::StatusGlyph::new(("thread-status", id.0), thread, state))
+            .child(
+                v_flex()
+                    .id("thread-title-area")
+                    .min_w_0()
+                    .flex_1()
+                    .child(title)
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .when_some(project, |el, p| el.child(p.name.clone()))
+                            .child("·")
+                            .child(crate::forge::branches::control(
+                                &self.app,
+                                id,
+                                crate::project::GitBadge::new(("thread-git", id.0), state.git.get(&WorkspaceRoot::Thread(id)))
+                                    .fallback_branch(thread.workspace.branch.clone())
+                                    .compact(),
+                                cx,
+                            ))
+                            .when(!compact, |el| el.child("·").child(model)),
+                    )
+                    // Right-click on the title area: the thread menu.
+                    .context_menu(move |menu, _, cx| thread_menu(&title_menu, &menu_app, menu, &menu_thread, menu_path.clone(), cx)),
+            )
+            .when_some(self.ship.clone(), |el, state| {
+                let view = view.clone();
+                el.child(ShipPill::new(("ship-pill", id.0), state).git(id).loading(self.ship_busy).on_action(move |action, window, cx| {
+                    let _ = view.update(cx, |this, cx| this.ship_action(action, window, cx));
+                }))
+            })
+            .child(ui::ContextMeter::new(("header-meter", id.0), usage))
+            .when(!compact && !format::cost(usage.cost_micros).is_empty(), |el| {
+                el.child(div().text_xs().text_color(theme.muted_foreground).child(format::cost(usage.cost_micros)))
+            })
+            .child(
+                Button::new("find")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Search)
+                    .tooltip_with_action("Find in thread", &FindInThread, Some("Thread"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
+            )
+            .children(crate::forge::links::button(&self.app, id, cx))
+            .children(crate::project::runs::header_control(&self.app, id, compact, cx))
+            .child(
+                Button::new("toggle-files")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(Lucide::FolderTree))
+                    .selected(self.panels.files.read(cx).is_open())
+                    .tooltip_with_action("Files", &crate::files::ToggleFiles, Some("Thread"))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_files(&crate::files::ToggleFiles, window, cx))),
+            )
+            .child(browser_button)
+            .children(team_button)
+            .child(
+                Button::new("review")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(Lucide::FileDiff))
+                    .when(!compact, |b| b.label("Review"))
+                    .tooltip_with_action("Review changes", &crate::actions::ToggleReview, Some("Workspace"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ThreadViewEvent::Review))),
+            )
+            .into_any_element()
+    }
+
+    /// The title: the thread menu's button, or the field renaming it.
+    fn render_title(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(rename) = &self.header.rename {
+            return div()
+                .id("thread-title-rename")
+                .w_full()
+                .max_w(rems(32.))
+                .on_action(cx.listener(|this, _: &Escape, window, cx| this.finish_rename(false, window, cx)))
+                .child(Input::new(&rename.input).xsmall())
+                .into_any_element();
+        }
+        let theme = cx.theme().clone();
+        let state = self.app.read(cx).state();
+        let Some(thread) = state.threads.get(&self.id) else { return div().into_any_element() };
+        let title = display_title(thread).to_owned();
+        let path = thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p)).map(|p| p.path.clone());
+        let (menu_thread, menu_view, menu_app) = (thread.clone(), cx.entity().downgrade(), self.app.clone());
+        h_flex()
+            .id("thread-title-wrap")
+            .min_w_0()
+            .max_w_full()
+            // The second click of a double-click renames; the menu the first
+            // one opened goes with the button.
+            // (In the capture phase: the button under it takes the press.)
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Left && event.click_count == 2 {
+                    this.start_rename(window, cx);
+                }
+            }))
+            .child(
+                Button::new("thread-title")
+                    .ghost()
+                    .xsmall()
+                    .group("thread-title")
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .justify_start()
+                    .gap_1()
+                    .ml(px(-4.))
+                    .accessibility_label(format!("Thread actions for {title}"))
+                    .child(div().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(
+                        div()
+                            .flex_none()
+                            .invisible()
+                            .group_hover("thread-title", |s| s.visible())
+                            .child(Icon::new(IconName::ChevronDown).xsmall().text_color(theme.muted_foreground)),
+                    )
+                    .dropdown_menu(move |menu, _, cx| thread_menu(&menu_view, &menu_app, menu, &menu_thread, path.clone(), cx)),
+            )
+            .into_any_element()
+    }
+
+    /// The header's browser control: "Open preview localhost:3000" once the
+    /// agent or the terminal printed an address and the panel is closed;
+    /// otherwise a toggle.
+    fn render_browser_button(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        match self.urls.latest().filter(|_| !self.browser_open).cloned() {
+            Some(url) => {
+                let host = orbit_browser::host_label(&url);
+                // Wayland embeds no page: the address opens in the browser.
+                let embeds = orbit_browser::embeds_pages(cx);
+                Button::new("open-preview")
+                    .ghost()
+                    .small()
+                    .icon(if embeds { IconName::Globe } else { IconName::ExternalLink })
+                    .when(!compact, |b| b.label(if embeds { format!("Open preview {host}") } else { format!("Open {host}") }))
+                    .tooltip(if embeds { format!("Show {url} beside the conversation") } else { format!("Open {url} in your browser") })
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_preview(url.clone(), window, cx)))
+                    .into_any_element()
+            }
+            None => Button::new("toggle-browser")
+                .ghost()
+                .small()
+                .icon(IconName::Globe)
+                .selected(self.browser_open)
+                .tooltip_with_action(
+                    if self.browser_open { "Close the preview browser" } else { "Preview browser" },
+                    &ToggleBrowser,
+                    Some("Thread"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_browser(window, cx)))
+                .into_any_element(),
+        }
+    }
+
+    /// For a team's architect or worker: the notes board and the team page.
+    fn render_team_button(&self, compact: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = self.app.read(cx).state();
+        let id = self.id;
+        let team = state.teams.values().find(|t| t.architect == id || t.worker_of(id).is_some())?;
+        let (team_id, notes) = (team.id, team.notes.len());
+        let (app, workspace) = (self.app.clone(), self.workspace.clone());
+        let tooltip = if team.architect == id { "Your team" } else { "This worker’s team" };
+        Some(
+            Button::new("team")
+                .ghost()
+                .small()
+                .icon(Icon::new(Lucide::Layers))
+                .when(!compact, |b| b.label("Team"))
+                .tooltip(tooltip)
+                .dropdown_menu(move |menu, _, _| {
+                    let (app, workspace) = (app.clone(), workspace.clone());
+                    let notes_label = if notes == 0 { "Notes board".to_string() } else { format!("Notes board ({notes})") };
+                    menu.item(PopupMenuItem::new(notes_label).on_click(move |_, window, cx| {
+                        let app = app.clone();
+                        let board = cx.new(|cx| crate::teams::NotesBoard::new(app, team_id, window, cx));
+                        window.open_sheet_at(gpui_kit::component::Placement::Right, cx, move |sheet, _, _| {
+                            sheet.size(rems(30.)).resizable(true).title("Team notes").child(board.clone())
+                        });
+                    }))
+                    .item(PopupMenuItem::new("Open team page").on_click(move |_, window, cx| {
+                        crate::teams::open_team(&workspace, team_id, window, cx);
+                    }))
+                })
+                .into_any_element(),
+        )
+    }
+}
+
+/// The thread menu, as the sidebar shows it, and what only the header
+/// offers.
+fn thread_menu(
+    view: &WeakEntity<ThreadView>,
+    app: &Entity<crate::app_state::AppState>,
+    menu: PopupMenu,
+    thread: &Thread,
+    project_path: Option<String>,
+    cx: &App,
+) -> PopupMenu {
+    let view = view.clone();
+    crate::thread_menu::build(menu, app, thread, project_path, cx).separator().item(
+        PopupMenuItem::new("Copy thread as Markdown").on_click(move |_, window, cx| {
+            let _ = view.update(cx, |this, cx| this.copy_markdown(window, cx));
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::px;
+
+    use super::{COMPACT_BELOW, is_compact};
+
+    #[test]
+    fn the_header_drops_labels_below_its_threshold() {
+        assert!(is_compact(px(560.)));
+        assert!(is_compact(COMPACT_BELOW - px(1.)));
+        assert!(!is_compact(COMPACT_BELOW));
+        assert!(!is_compact(px(1200.)));
+    }
+}

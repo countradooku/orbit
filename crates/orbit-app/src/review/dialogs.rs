@@ -23,7 +23,7 @@ fn thread_title(app: &Entity<AppState>, thread: ThreadId, cx: &App) -> String {
 }
 
 fn notify_error(window: &mut Window, title: &str, message: String, cx: &mut App) {
-    window.push_notification(Notification::error(message).title(title.to_owned()), cx);
+    window.push_notification(crate::notify::error(message).title(title.to_owned()), cx);
 }
 
 /// Has the engine write text for `task` from `input` (the change), then

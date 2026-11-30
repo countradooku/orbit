@@ -71,6 +71,8 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Linux updates and orbitd builds for other computers arrive as tarballs.
 tar = "0.4"
+# The pairing link's QR code (Settings › Hosts › Share); no image backend.
+qrcode = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
@@ -84,6 +86,11 @@ orbit-voice = { workspace = true, features = ["test-support"] }
 raw-window-handle = "0.6"
 # Reading the microphone privacy setting (`voice::mic`).
 windows-sys = { version = "0.61", features = ["Win32_System_Registry"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The dock or taskbar badge (`badge`): the LauncherEntry D-Bus signal. The
+# zbus that GPUI's portal support (ashpd) already links.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Whisper on the GPU; Metal needs nothing beyond Xcode's command-line tools.

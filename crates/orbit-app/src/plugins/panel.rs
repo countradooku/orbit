@@ -72,7 +72,7 @@ impl PanelView {
                         }
                     }
                     Ok(_) => {}
-                    Err(message) => window.push_notification(Notification::error(message), cx),
+                    Err(message) => window.push_notification(crate::notify::error(message), cx),
                 });
             })
             .detach();

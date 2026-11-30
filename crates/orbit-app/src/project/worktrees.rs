@@ -314,8 +314,8 @@ fn clean_now(app: &Entity<AppState>, window: &mut Window, cx: &mut App) {
                         crate::format::bytes(report.bytes),
                     ))
                     .title("Worktrees cleaned up"),
-                    Ok(_) => Notification::error("The engine answered something unexpected."),
-                    Err(message) => Notification::error(message).title("Couldn’t clean up worktrees"),
+                    Ok(_) => crate::notify::error("The engine answered something unexpected."),
+                    Err(message) => crate::notify::error(message).title("Couldn’t clean up worktrees"),
                 };
                 window.push_notification(note, cx);
                 refresh_preview(cx);

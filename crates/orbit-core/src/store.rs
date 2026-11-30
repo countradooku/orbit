@@ -373,6 +373,9 @@ pub struct Store {
     automations: crate::automations::records::Records,
     /// Projects' configurations (`engine/workspaces.rs`).
     project_configs: HashMap<ProjectId, ProjectConfig>,
+    /// Threads whose turn was running when the last process ended: the
+    /// restart cut it off (see [`Store::take_cut_off`]).
+    cut_off: Vec<ThreadId>,
 }
 
 impl Store {
@@ -413,6 +416,7 @@ impl Store {
             open: HashMap::new(),
             automations: Default::default(),
             project_configs: HashMap::new(),
+            cut_off: Vec::new(),
         };
         for env in records {
             store.seq = store.seq.max(env.seq);
@@ -420,6 +424,9 @@ impl Store {
         }
         // Threads that were busy when the process died are not busy now.
         for thread in store.threads.values_mut() {
+            if thread.status == ThreadStatus::Running {
+                store.cut_off.push(thread.id);
+            }
             if thread.status.is_busy() {
                 thread.status = ThreadStatus::Idle;
             }
@@ -439,6 +446,14 @@ impl Store {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The threads whose running turn the last process's end cut off, once
+    /// (the engine continues them after a restart, `Orchestrator::recover`).
+    pub fn take_cut_off(&mut self) -> Vec<ThreadId> {
+        let mut threads = std::mem::take(&mut self.cut_off);
+        threads.sort();
+        threads
     }
 
     pub fn seq(&self) -> u64 {

@@ -5,7 +5,6 @@
 //! thread's.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 use orbit_proto::*;
@@ -120,7 +119,7 @@ fn switch(app: &Entity<AppState>, thread: ThreadId, branch: String, window: &mut
         .spawn(cx, async move |cx| {
             if let Err(message) = task.await {
                 let _ = cx.update(|window, cx| {
-                    window.push_notification(Notification::error(message).title("Couldn’t switch the branch"), cx)
+                    window.push_notification(crate::notify::error(message).title("Couldn’t switch the branch"), cx)
                 });
             }
         })

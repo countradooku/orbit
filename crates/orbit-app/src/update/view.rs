@@ -148,7 +148,7 @@ pub fn announce_outcome(outcome: install::Outcome, window: &mut Window, cx: &mut
             cx,
         ),
         install::Outcome::Failed { to, reason } => window.push_notification(
-            Notification::error(reason).title(format!("Orbit {to} wasn’t installed")).autohide(false),
+            crate::notify::error(reason).title(format!("Orbit {to} wasn’t installed")).autohide(false),
             cx,
         ),
     }
@@ -161,13 +161,13 @@ pub fn announce_notice(notice: &super::UpdateNotice, window: &mut Window, cx: &m
         UpToDate { channel } => {
             Notification::success(format!("Orbit {VERSION} is the newest {} release.", channel.label())).title("Up to date")
         }
-        CheckFailed(message) => Notification::error(message.clone()).title("Couldn’t check for updates"),
+        CheckFailed(message) => crate::notify::error(message.clone()).title("Couldn’t check for updates"),
         Downloading(version) => Notification::info(format!(
             "Orbit {version} is downloading in the background. Restart to update appears in the title bar when it’s ready."
         ))
         .title("Update found"),
         DownloadFailed { version, message } => {
-            Notification::error(message.clone()).title(format!("Orbit {version} wasn’t downloaded"))
+            crate::notify::error(message.clone()).title(format!("Orbit {version} wasn’t downloaded"))
         }
     };
     window.push_notification(note, cx);

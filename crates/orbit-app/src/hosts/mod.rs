@@ -63,6 +63,8 @@ pub struct HostFrame {
 impl HostFrame {
     pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let workspace = cx.new(|cx| Workspace::new(app.clone(), window, cx));
+        // The window opens where it was left (`display`).
+        cx.observe_window_bounds(window, |_, window, cx| crate::display::remember(window, cx)).detach();
         Self { app, workspace: Some(workspace), pending_launch: None }
     }
 
@@ -139,7 +141,7 @@ impl HostFrame {
                 this.deliver_pending_launch(window, cx);
                 if let Err(message) = switched {
                     use gpui_kit::component::WindowExt as _;
-                    window.push_notification(gpui_kit::component::notification::Notification::error(message), cx);
+                    window.push_notification(crate::notify::error(message), cx);
                 }
                 cx.notify();
             });
@@ -154,7 +156,7 @@ impl Render for HostFrame {
             Some(workspace) => workspace.clone().into_any_element(),
             // For the frame between closing one host's views and showing
             // the next: the window keeps its chrome.
-            None => v_flex().size_full().bg(cx.theme().background).child(TitleBar::new()).into_any_element(),
+            None => v_flex().size_full().bg(cx.theme().background).child(TitleBar::new().on_close_window(|_, window, cx| crate::shell::close_window(window, cx))).into_any_element(),
         };
         div()
             .size_full()

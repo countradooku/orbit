@@ -151,6 +151,8 @@ impl Workspace {
                     // Limits are read while a window is in front.
                     crate::usage::front(&this.app, cx);
                 }
+                let waiting = if window.is_window_active() { 0 } else { InboxView::waiting(this.app.read(cx).state()) };
+                crate::badge::show(waiting);
                 if window.is_window_active()
                     && let Some(report) = keymap::reload_if_changed(cx)
                 {
@@ -388,6 +390,21 @@ impl Workspace {
             }
             "shortcuts" => window.defer(cx, shortcuts::open),
             "settings" => self.navigate(Route::Settings, window, cx),
+            // An error toast with details, and the quit confirmation.
+            "error-toast" => {
+                if let Some(id) = recent.first() {
+                    self.navigate(Route::Thread(*id), window, cx);
+                }
+                let message = "git push was rejected: the remote has commits this branch doesn’t.\n\
+                    To github.com:acme/storefront-web.git\n ! [rejected]        topic -> topic (fetch first)\n\
+                    error: failed to push some refs to 'github.com:acme/storefront-web.git'\n\
+                    hint: Updates were rejected because the remote contains work that you do not have locally.";
+                window.push_notification(crate::notify::error(message).title("Couldn’t push"), cx);
+            }
+            "quit" => window.defer(cx, |window, cx| {
+                allow_quit_reset(cx);
+                ask_quit(window, cx, 2);
+            }),
             "usage" | "usage-spend" => self.navigate(Route::Usage, window, cx),
             // A thread waiting for its usage limit: the banner and its offer.
             "limited" => {
@@ -480,6 +497,8 @@ impl Workspace {
         let state = self.app.read(cx).state();
         let notes = self.tracker.observe(state.threads.values(), &prefs, |id| active && visible.contains(&id));
         let waiting = InboxView::waiting(state);
+        // The dock or taskbar shows the count while the window is behind.
+        crate::badge::show(if active { 0 } else { waiting });
         if waiting != self.title_count {
             self.title_count = waiting;
             window.set_window_title(&match waiting {
@@ -512,7 +531,7 @@ impl Workspace {
         let Some(summary) = notify::summarize(&notes) else { return };
         let note = match summary.kind {
             NoteKind::NeedsYou => Notification::warning(summary.body.clone()),
-            NoteKind::Failed => Notification::error(summary.body.clone()),
+            NoteKind::Failed => crate::notify::error(summary.body.clone()),
             NoteKind::Finished => Notification::success(summary.body.clone()),
         }
         .title(summary.title.clone());
@@ -778,7 +797,7 @@ impl Workspace {
                     }
                 }
                 Ok(_) => {}
-                Err(message) => window.push_notification(Notification::error(message), cx),
+                Err(message) => window.push_notification(crate::notify::error(message), cx),
             });
         })
         .detach();
@@ -827,7 +846,7 @@ impl Workspace {
                             _ => {}
                         },
                         Ok(_) => {}
-                        Err(message) => window.push_notification(Notification::error(message), cx),
+                        Err(message) => window.push_notification(crate::notify::error(message), cx),
                     });
                 })
                 .detach();
@@ -983,10 +1002,11 @@ impl Workspace {
                     let id = text.parse::<ThreadId>().ok().filter(|id| self.app.read(cx).state().threads.contains_key(id));
                     match id {
                         Some(id) => self.navigate(Route::Thread(id), window, cx),
-                        None => window.push_notification(Notification::error(format!("There is no thread “{text}”.")), cx),
+                        None => window.push_notification(crate::notify::error(format!("There is no thread “{text}”.")), cx),
                     }
                 }
                 Intent::Folder(path) => self.add_project_path(path.display().to_string(), window, cx),
+                Intent::Pair { url, code } => crate::hosts::add::open_pairing(url, code, window, cx),
             }
         }
     }
@@ -1073,7 +1093,7 @@ impl Workspace {
         match keymap::ensure_file(&path) {
             Ok(()) => cx.open_with_system(&path),
             Err(err) => window.push_notification(
-                Notification::error(format!("Couldn’t create {}: {err}", path.display())).title("Key bindings"),
+                crate::notify::error(format!("Couldn’t create {}: {err}", path.display())).title("Key bindings"),
                 cx,
             ),
         }
@@ -1147,7 +1167,7 @@ impl Workspace {
                 }
                 Ok(_) => {}
                 Err(message) => {
-                    window.push_notification(Notification::error(message).title("Couldn’t add the project"), cx)
+                    window.push_notification(crate::notify::error(message).title("Couldn’t add the project"), cx)
                 }
             });
         })
@@ -1279,8 +1299,28 @@ impl Workspace {
         }
     }
 
-    fn quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
-        cx.quit();
+    fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        quit(window, cx);
+    }
+
+    /// Opens the thread's folder (its worktree, or its project) in the
+    /// preferred editor.
+    fn open_in_editor(&mut self, _: &OpenInEditor, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.app.read(cx).state();
+        let folder = self.current_thread(cx).and_then(|thread| {
+            thread
+                .workspace
+                .worktree
+                .clone()
+                .or_else(|| thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p)).map(|p| p.path.clone()))
+        });
+        match folder {
+            Some(folder) => crate::files::editor::open_folder(std::path::Path::new(&folder), cx),
+            None => window.push_notification(
+                Notification::info("Open a thread in a project to open its folder in your editor.").id::<BurstNote>(),
+                cx,
+            ),
+        }
     }
 
     // ── Rendering ────────────────────────────────────────────────────────
@@ -1293,7 +1333,9 @@ impl Workspace {
         let needs_you = InboxView::waiting(state);
         let working = state.threads.values().filter(|t| !t.archived && Attention::of(t) == Attention::Working).count();
         let rings = crate::usage::rings::title_bar(&self.app, cx);
-        TitleBar::new().child(
+        // Where Orbit draws the window controls (client-side decorations, as
+        // on Wayland) its close button quits through the same question.
+        TitleBar::new().on_close_window(|_, window, cx| close_window(window, cx)).child(
             h_flex()
                 .w_full()
                 .pr_2()
@@ -1609,6 +1651,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FocusTileUp, window, cx| this.focus_tile_toward(Direction::Up, window, cx)))
             .on_action(cx.listener(|this, _: &FocusTileDown, window, cx| this.focus_tile_toward(Direction::Down, window, cx)))
             .on_action(cx.listener(Self::quit))
+            .on_action(cx.listener(Self::open_in_editor))
             .on_action(cx.listener(Self::run_plugin_command))
             .on_action(cx.listener(Self::open_plugin_panel))
             .on_action(cx.listener(Self::insert_snippet))
@@ -1632,4 +1675,94 @@ impl Render for Workspace {
             .child(body)
             .children(crate::voice::floating_pill(cx))
     }
+}
+
+// ── Quitting ─────────────────────────────────────────────────────────────
+
+/// A quit the user confirmed (or a restart): the next one goes through.
+#[derive(Default)]
+struct QuitAllowed(bool);
+
+impl Global for QuitAllowed {}
+
+/// Lets the next quit through without asking.
+pub fn allow_quit(cx: &mut App) {
+    cx.set_global(QuitAllowed(true));
+}
+
+/// How many agents quitting would stop: those running in this window's own
+/// engine, or in a background host set to stop with the window. Agents on
+/// another computer, or in a host that keeps them running, carry on.
+fn agents_quitting_stops(cx: &App) -> usize {
+    let Some(app) = cx.try_global::<settings::SettingsModel>().map(|m| m.app().clone()) else { return 0 };
+    let app = app.read(cx);
+    if !app.active_entry().is_local() {
+        return 0;
+    }
+    let stops = app.runs_in_process() || crate::host::policy(cx) == KeepRunning::Never;
+    if !stops {
+        return 0;
+    }
+    app.state().threads.values().filter(|t| t.status.is_busy()).count()
+}
+
+/// Whether quitting now would ask first (Settings › General ›
+/// Confirmations).
+pub fn quit_needs_asking(cx: &App) -> bool {
+    prefs::get(cx).confirm_quit
+        && !cx.try_global::<QuitAllowed>().is_some_and(|q| q.0)
+        && agents_quitting_stops(cx) > 0
+}
+
+/// Quits, asking first while agents would stop.
+pub fn quit(window: &mut Window, cx: &mut App) {
+    if !quit_needs_asking(cx) {
+        cx.quit();
+        return;
+    }
+    let working = agents_quitting_stops(cx);
+    ask_quit(window, cx, working);
+}
+
+/// The close button of the title bar Orbit draws (client-side
+/// decorations, as on Wayland). gpui-kit's default removes the window
+/// without asking the platform, which skips `on_window_should_close`:
+/// closing quits, so it asks first the same way.
+pub fn close_window(window: &mut Window, cx: &mut App) {
+    if quit_needs_asking(cx) {
+        quit(window, cx);
+    } else {
+        window.remove_window();
+    }
+}
+
+/// Debug builds: a screen shows the confirmation whatever runs.
+fn allow_quit_reset(cx: &mut App) {
+    cx.set_global(QuitAllowed(false));
+}
+
+/// The confirmation, for `working` agents that would stop.
+fn ask_quit(window: &mut Window, cx: &mut App, working: usize) {
+    let title = match working {
+        1 => "Quit while an agent works?".to_owned(),
+        n => format!("Quit while {n} agents work?"),
+    };
+    let resumes = settings::get(cx).sessions.resume_after_restart;
+    let description = match (working == 1, resumes) {
+        (true, true) => "Its turn stops, and continues the next time Orbit starts.",
+        (false, true) => "Their turns stop, and continue the next time Orbit starts.",
+        (true, false) => "Its turn stops. Send it a message to continue after Orbit starts again.",
+        (false, false) => "Their turns stop. Send them a message to continue after Orbit starts again.",
+    };
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        alert.title(title.clone()).description(description).footer(
+            gpui_kit::component::dialog::DialogFooter::new()
+                .child(Button::new("quit-cancel").outline().label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                .child(Button::new("quit-confirm").danger().label("Quit").on_click(|_, window, cx| {
+                    window.close_dialog(cx);
+                    allow_quit(cx);
+                    cx.quit();
+                })),
+        )
+    });
 }

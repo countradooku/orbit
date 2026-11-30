@@ -154,6 +154,8 @@ pub struct Orchestrator {
     pub(crate) plugins: super::plugins::PluginRuntime,
     /// Idle sessions and checkpoint pruning (`engine/maintenance.rs`).
     pub(crate) maintenance: super::maintenance::MaintenanceState,
+    /// The sleep inhibitor held while agents work (`engine/awake.rs`).
+    pub(crate) awake: super::awake::AwakeState,
     /// Whether provider instances are probed when settings or plugins change
     /// them or a client asks. Always, except in this crate's unit tests
     /// unless they ask: a probe runs the machine's real agent CLI, and its
@@ -237,6 +239,7 @@ impl Orchestrator {
             host: Default::default(),
             plugins,
             maintenance: Default::default(),
+            awake: Default::default(),
             probes,
         };
         orchestrator.plugins_start();
@@ -466,12 +469,15 @@ impl Orchestrator {
         self.emit(Event::TerminalExited { term, code });
     }
 
-    /// Reconciles state a crash or quit left behind: requests the agent can
+    /// Reconciles state a crash or quit left behind: turns it cut off are
+    /// continued (`engine/resume.rs`), requests the agent can
     /// no longer receive are closed, queued messages are sent (unless the
     /// thread waits for a usage limit to reset), and snooze and quota timers
     /// are re-armed. Call once after startup.
     pub fn recover(&mut self) {
         self.ensure_watch_loop();
+        // Before the queues below, so a continued turn runs first.
+        self.resume_cut_off();
         let threads: Vec<Thread> = self.store.threads().cloned().collect();
         for thread in threads {
             let id = thread.id;
@@ -613,6 +619,7 @@ impl Orchestrator {
         self.host_tick();
         self.plugins_tick();
         self.maintenance_tick(Instant::now());
+        self.awake_tick(Instant::now());
         if self.last_persist.elapsed() >= STREAM_PERSIST && !self.dirty.is_empty() {
             for (thread, id) in std::mem::take(&mut self.dirty) {
                 if let Some(item) = self.item(thread, id) {

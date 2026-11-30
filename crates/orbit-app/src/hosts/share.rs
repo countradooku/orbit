@@ -4,6 +4,10 @@
 //!
 //! The host keeps the state; this page shows its [`ShareStatus`], read on
 //! demand and every second while a code or a request is waiting.
+//!
+//! While a code is shown, so are a pairing link (`orbit://pair?host=…&code=…`)
+//! and its QR code: pasted into Add host on the other device (or opened there
+//! with Orbit installed), the link fills in the address and the code.
 
 use std::time::Duration;
 
@@ -31,8 +35,30 @@ fn status(cx: &App) -> Option<Result<ShareStatus, String>> {
     cx.try_global::<Model>().and_then(|m| m.status.clone())
 }
 
+/// Debug builds: `ORBIT_DEBUG_SHARE=1` shows a shared computer with a code
+/// waiting, without listening on the network (for screenshots).
+fn demo() -> Option<ShareStatus> {
+    if !cfg!(debug_assertions) || std::env::var_os("ORBIT_DEBUG_SHARE").is_none() {
+        return None;
+    }
+    Some(ShareStatus {
+        enabled: true,
+        listen: "100.101.102.103:7840".into(),
+        addresses: vec![
+            ShareAddress { ip: "100.101.102.103".into(), label: "Tailscale".into(), encrypted: true },
+            ShareAddress { ip: "192.168.1.24".into(), label: "Local network".into(), encrypted: false },
+        ],
+        code: Some(PairingCode { code: "KTQW-8M3D".into(), expires_ms: now_ms() + 9 * 60_000 }),
+        ..Default::default()
+    })
+}
+
 /// Sends `command` to the shown host and keeps its answer.
 fn send(command: ShareCommand, cx: &mut App) {
+    if let Some(status) = demo() {
+        cx.default_global::<Model>().status = Some(Ok(status));
+        return;
+    }
     let Some(app) = super::app_entity(cx) else { return };
     if !app.read(cx).active_entry().is_local() {
         return;
@@ -207,11 +233,40 @@ fn pairing(disabled: bool, cx: &mut App) -> AnyElement {
         .child(match &status.code {
             Some(code) => {
                 let left = code.expires_ms.saturating_sub(now).div_ceil(60_000);
-                h_flex()
+                let link = pair_host(&status).map(|host| pair_link(&host, &code.code));
+                v_flex()
                     .gap_3()
-                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).font_family(theme.mono_font_family.clone()).child(code.code.clone()))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(format!("works for {left} min, for one device")))
-                    .child(Button::new("share-new-code").ghost().small().label("New code").on_click(|_, _, cx| send(ShareCommand::NewCode, cx)))
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).font_family(theme.mono_font_family.clone()).child(code.code.clone()))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(format!("works for {left} min, for one device")))
+                            .child(Button::new("share-new-code").ghost().small().label("New code").on_click(|_, _, cx| send(ShareCommand::NewCode, cx))),
+                    )
+                    .when_some(link, |el, link| {
+                        el.child(
+                            h_flex()
+                                .gap_4()
+                                .items_start()
+                                .child(qr_code(&link))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Pairing link"))
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .child(div().min_w_0().truncate().text_xs().font_family(theme.mono_font_family.clone()).child(link.clone()))
+                                                .child(Clipboard::new("share-pair-link").value(link)),
+                                        )
+                                        .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                            "Scan it or copy it to the other device, and paste it into Add host there: it fills in this address and the code.",
+                                        )),
+                                ),
+                        )
+                    })
                     .into_any_element()
             }
             None => Button::new("share-show-code")
@@ -296,4 +351,103 @@ fn devices(disabled: bool, cx: &mut App) -> AnyElement {
                 )
         }))
         .into_any_element()
+}
+
+// ── The pairing link ─────────────────────────────────────────────────────
+
+/// The address a paired device should use: the one listened on, or (on
+/// every network) the first address, Tailscale's first.
+fn pair_host(status: &ShareStatus) -> Option<String> {
+    let listen: std::net::SocketAddr = status.listen.trim().parse().ok()?;
+    let ip = if listen.ip().is_unspecified() {
+        // Every network (0.0.0.0 or [::]): the first address, Tailscale's first.
+        let mut addresses: Vec<_> = status.addresses.iter().collect();
+        addresses.sort_by_key(|a| !a.encrypted);
+        addresses.first()?.ip.parse().ok()?
+    } else {
+        listen.ip()
+    };
+    // SocketAddr brackets an IPv6 address.
+    Some(format!("ws://{}/", std::net::SocketAddr::new(ip, listen.port())))
+}
+
+/// `orbit://pair?host=<address>&code=<code>`.
+pub fn pair_link(host: &str, code: &str) -> String {
+    orbit_browser::Url::parse_with_params("orbit://pair", &[("host", host), ("code", code)])
+        .map(|url| url.to_string())
+        .unwrap_or_default()
+}
+
+/// The address and code a pairing link carries.
+pub fn parse_pair_link(text: &str) -> Option<(String, String)> {
+    let url = orbit_browser::Url::parse(text.trim()).ok()?;
+    if url.scheme() != "orbit" || url.host_str() != Some("pair") {
+        return None;
+    }
+    let value = |key: &str| url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned()).filter(|v| !v.is_empty());
+    Some((value("host")?, value("code")?))
+}
+
+/// The link as a QR code: dark modules on white with a quiet zone, whatever
+/// the theme, as scanners expect (the one place this page uses fixed
+/// colors).
+fn qr_code(link: &str) -> AnyElement {
+    let Ok(code) = qrcode::QrCode::new(link.as_bytes()) else { return div().into_any_element() };
+    let width = code.width();
+    let dark: Vec<bool> = code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect();
+    const QUIET: usize = 3;
+    let module = px(3.);
+    let side = module * (width + 2 * QUIET) as f32;
+    div()
+        .flex_none()
+        .size(side)
+        .bg(gpui_kit::white())
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    for (ix, _) in dark.iter().enumerate().filter(|(_, d)| **d) {
+                        let (x, y) = ((ix % width + QUIET) as f32, (ix / width + QUIET) as f32);
+                        let origin = bounds.origin + point(module * x, module * y);
+                        window.paint_quad(fill(Bounds { origin, size: size(module, module) }, gpui_kit::black()));
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use orbit_proto::{ShareAddress, ShareStatus};
+
+    use super::{pair_host, pair_link, parse_pair_link};
+
+    #[test]
+    fn the_link_names_an_address_another_device_can_reach() {
+        let address = |ip: &str, encrypted| ShareAddress { ip: ip.into(), label: String::new(), encrypted };
+        let status = |listen: &str| ShareStatus {
+            listen: listen.into(),
+            addresses: vec![address("192.168.1.24", false), address("100.101.102.103", true)],
+            ..Default::default()
+        };
+        assert_eq!(pair_host(&status("192.168.1.24:7840")).as_deref(), Some("ws://192.168.1.24:7840/"));
+        // Every network: Tailscale's address first.
+        assert_eq!(pair_host(&status("0.0.0.0:7840")).as_deref(), Some("ws://100.101.102.103:7840/"));
+        assert_eq!(pair_host(&status("[::]:7840")).as_deref(), Some("ws://100.101.102.103:7840/"));
+        assert_eq!(pair_host(&status("[fd7a:115c::1]:7840")).as_deref(), Some("ws://[fd7a:115c::1]:7840/"));
+        assert_eq!(pair_host(&status("nonsense")), None);
+    }
+
+    #[test]
+    fn pairing_links_carry_the_address_and_the_code() {
+        let link = pair_link("ws://100.101.102.103:7840/", "ABCD-EFGH");
+        assert!(link.starts_with("orbit://pair?host="), "{link}");
+        assert_eq!(parse_pair_link(&link), Some(("ws://100.101.102.103:7840/".into(), "ABCD-EFGH".into())));
+        assert_eq!(parse_pair_link(&format!("  {link}\n")).map(|(_, code)| code), Some("ABCD-EFGH".into()));
+        assert_eq!(parse_pair_link("ws://100.101.102.103:7840/"), None);
+        assert_eq!(parse_pair_link("orbit://thread/thr_1"), None);
+        assert_eq!(parse_pair_link("orbit://pair?host=ws://h:1/"), None);
+    }
 }

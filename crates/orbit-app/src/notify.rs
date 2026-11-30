@@ -13,9 +13,21 @@
 //!   background: a system notification, the taskbar or dock asks for
 //!   attention, and (if the user allows it) one short system sound.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::clipboard::Clipboard;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    div, rems,
+};
 use orbit_proto::*;
 
 use crate::thread::display_title;
@@ -176,9 +188,117 @@ pub fn summarize(notes: &[Note]) -> Option<Summary> {
     Some(Summary { kind: first.kind, title, body: body.join(", "), open: None, threads })
 }
 
+// ── Error toasts ─────────────────────────────────────────────────────────
+
+/// A summary longer than this keeps only its first sentence in view.
+const SUMMARY_MAX: usize = 180;
+
+/// An error toast: what went wrong in a line or two, the rest of the
+/// message (a command's output, a stack of causes) behind "Details", and
+/// Copy for the whole message, to paste into an issue or a chat with the
+/// agent. Use it in place of `Notification::error`; `.title()` and
+/// `.action()` chain as before.
+pub fn error(message: impl Into<SharedString>) -> Notification {
+    let full: SharedString = message.into();
+    let (summary, details) = split_details(&full);
+    let open = Rc::new(Cell::new(false));
+    let id = NEXT_ERROR.fetch_add(1, Ordering::Relaxed);
+    Notification::error(summary).content(move |_, _, cx| {
+        let theme = cx.theme().clone();
+        let expanded = open.get();
+        let toggle = open.clone();
+        v_flex()
+            .gap_1()
+            .pt_1()
+            .when_some(details.clone().filter(|_| expanded), |el, details| {
+                el.child(
+                    div()
+                        .id(("error-details", id))
+                        .max_h(rems(10.))
+                        .overflow_y_scroll()
+                        .p_2()
+                        .rounded(theme.radius)
+                        .bg(theme.muted)
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .children(details.lines().map(|line| div().child(line.to_owned()))),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_1()
+                    .when(details.is_some(), |el| {
+                        el.child(
+                            Button::new(("error-details-toggle", id))
+                                .ghost()
+                                .xsmall()
+                                .icon(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
+                                .label(if expanded { "Hide details" } else { "Details" })
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    toggle.set(!toggle.get());
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        Clipboard::new(("error-copy", id))
+                            .label("Copy")
+                            .accessibility_label("Copy the error")
+                            .value(full.clone()),
+                    ),
+            )
+            .into_any_element()
+    })
+}
+
+static NEXT_ERROR: AtomicU64 = AtomicU64::new(0);
+
+/// Splits an error message into what the toast shows and what "Details"
+/// shows: the first line of a multi-line message, or the first sentence of
+/// a long one (the whole text then goes under Details).
+pub fn split_details(message: &str) -> (SharedString, Option<SharedString>) {
+    let message = message.trim();
+    if let Some((first, rest)) = message.split_once('\n') {
+        let rest = rest.trim();
+        let first = first.trim();
+        if !first.is_empty() && !rest.is_empty() {
+            return (first.to_owned().into(), Some(rest.to_owned().into()));
+        }
+    }
+    if message.chars().count() <= SUMMARY_MAX {
+        return (message.to_owned().into(), None);
+    }
+    let sentence = message.find(". ").map(|end| &message[..=end]).filter(|s| s.chars().count() <= SUMMARY_MAX);
+    let summary = match sentence {
+        Some(sentence) => sentence.to_owned(),
+        None => {
+            let cut: String = message.chars().take(SUMMARY_MAX).collect();
+            let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head).trim_end();
+            format!("{cut}…")
+        }
+    };
+    (summary.into(), Some(message.to_owned().into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_errors_keep_a_line_in_view_and_the_rest_under_details() {
+        assert_eq!(split_details("Couldn’t push."), ("Couldn’t push.".into(), None));
+        let (summary, details) = split_details("git push failed\nremote: rejected\nhint: pull first\n");
+        assert_eq!(summary, "git push failed");
+        assert_eq!(details.as_deref(), Some("remote: rejected\nhint: pull first"));
+        let long = format!("The agent stopped. {}", "x ".repeat(200));
+        let (summary, details) = split_details(&long);
+        assert_eq!(summary, "The agent stopped.");
+        assert_eq!(details.as_deref(), Some(long.trim()));
+        let words = "word ".repeat(100);
+        let (summary, details) = split_details(&words);
+        assert!(summary.ends_with('…') && summary.chars().count() <= SUMMARY_MAX + 1, "{summary}");
+        assert!(details.is_some());
+    }
 
     fn thread(title: &str) -> Thread {
         Thread { id: ThreadId::new(), title: title.into(), ..Default::default() }

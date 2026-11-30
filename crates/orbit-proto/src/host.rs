@@ -252,6 +252,9 @@ pub struct HostActivity {
     pub windows: u32,
     /// A restart waits for the work to finish.
     pub restart_pending: bool,
+    /// The engine keeps the computer from sleeping while agents work
+    /// (`SessionSettings::keep_awake`).
+    pub keeping_awake: bool,
 }
 
 /// How soon a scheduled automation must be for the host to stay up for it.

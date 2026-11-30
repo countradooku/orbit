@@ -28,7 +28,13 @@
 //! | --- | --- | --- |
 //! | Windows | WebView2 (Edge) | A WebView2 *composition controller* renders into a DirectComposition visual that GPUI Fast stacks under its overlays. GPUI forwards mouse and wheel input to it; the keyboard reaches it directly. |
 //! | macOS | WKWebView | `gpui-webview` (Wry) registers the view in the window's composition tree. |
-//! | Linux | WebKitGTK | `gpui-webview` builds the view in a composition surface, an X11 child window under GPUI's overlay window. The app must run on X11 or XWayland: WebKitGTK cannot render into a Wayland surface. |
+//! | Linux | WebKitGTK | `gpui-webview` builds the view in a composition surface, an X11 child window under GPUI's overlay window. Only on X11 (XWayland under a Wayland session): WebKitGTK cannot embed into a Wayland surface. |
+//!
+//! An app that runs natively on Wayland gets no embedded page: [`embeds_pages`]
+//! says so, and a [`BrowserView`] shows why instead of failing, with "Open in
+//! browser" and, when its owner [offers it](BrowserView::offer_x11_switch),
+//! "Switch to X11 and restart" ([`BrowserEvent::SwitchToX11`]). The owner
+//! should open links in the system browser there too.
 //!
 //! Why not one crate for all three: `gpui-webview` (GPUI Kit's Wry
 //! integration) embeds WebView2 as a child window, which covers every GPUI
@@ -60,6 +66,12 @@ pub use url::Url;
 pub use view::{BrowserEvent, BrowserView};
 
 use gpui_kit::{App, KeyBinding, actions};
+
+/// Whether a page can be embedded in this app's windows: everywhere but a
+/// native Wayland window on Linux (WebKitGTK embeds only into X11 windows).
+pub fn embeds_pages(cx: &App) -> bool {
+    !(cfg!(target_os = "linux") && cx.compositor_name() == "Wayland")
+}
 
 /// The key context of a [`BrowserView`]. Its bindings apply while GPUI has
 /// the keyboard (the toolbar, the address field); the page takes keys first

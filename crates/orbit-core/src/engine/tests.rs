@@ -12,6 +12,7 @@ mod automations;
 mod git_actions;
 mod host;
 mod maintenance;
+mod restart;
 mod review;
 mod status;
 mod teams;

@@ -5,7 +5,8 @@
 //!   version of Orbit must restart before this one can connect.
 //! * The preference "Keep agents running after closing Orbit", kept in
 //!   `<data>/host.json` where the host reads it.
-//! * [`relaunch`]: restart the window (an update) without stopping the host.
+//! * [`relaunch`]: restart the window (an update, a change of display
+//!   server) without stopping the host.
 //!
 //! The host has no tray or menu-bar icon: GPUI has no status-item API and
 //! the host is deliberately headless (no GPUI, a few MB). Work that went on
@@ -123,7 +124,7 @@ pub fn init(data_dir: &Path, cx: &mut App) {
     cx.set_global(Policy { data_dir: data_dir.to_owned(), current });
 }
 
-fn policy(cx: &App) -> KeepRunning {
+pub(crate) fn policy(cx: &App) -> KeepRunning {
     cx.try_global::<Policy>().map(|p| p.current).unwrap_or_default()
 }
 
@@ -216,9 +217,25 @@ const RELAUNCH_HOLD_MS: u64 = 60_000;
 /// automations keep running; the new window re-attaches to them.
 #[allow(dead_code)] // The updater's entry point (installs land separately).
 pub fn relaunch(app: &Entity<AppState>, exe: &Path, cx: &mut App) -> std::io::Result<()> {
+    relaunch_with(app, exe, |_| {}, cx)
+}
+
+/// [`relaunch`], with `edit` adjusting the new process's command first (its
+/// environment, say).
+pub fn relaunch_with(
+    app: &Entity<AppState>,
+    exe: &Path,
+    edit: impl FnOnce(&mut std::process::Command),
+    cx: &mut App,
+) -> std::io::Result<()> {
     app.read(cx).send_all(Command::Host(HostCommand::Hold { ms: RELAUNCH_HOLD_MS }));
-    std::process::Command::new(exe).arg("--wait-pid").arg(std::process::id().to_string()).spawn()?;
+    let mut command = std::process::Command::new(exe);
+    command.arg("--wait-pid").arg(std::process::id().to_string());
+    edit(&mut command);
+    command.spawn()?;
     app.update(cx, |app, _| app.detach());
+    // Quitting asks first while agents work; a restart already did.
+    crate::shell::allow_quit(cx);
     cx.quit();
     Ok(())
 }

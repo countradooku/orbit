@@ -193,6 +193,7 @@ impl Orchestrator {
             next_automation_ms: self.store.automations().iter().filter_map(|a| a.next_run_ms()).min(),
             protocol: PROTOCOL_VERSION,
             started_ms: self.host.started_ms,
+            keeping_awake: self.keeping_awake(),
             ..Default::default()
         }
     }

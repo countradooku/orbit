@@ -543,7 +543,7 @@ impl ReviewView {
                     Ok(Reply::Diff(patch)) => DiffFile::parse(&patch).ok().and_then(|files| files.into_iter().next()),
                     Ok(_) => None,
                     Err(message) => {
-                        window.push_notification(Notification::error(message).title("Couldn’t read the whole file"), cx);
+                        window.push_notification(crate::notify::error(message).title("Couldn’t read the whole file"), cx);
                         return;
                     }
                 };
@@ -743,7 +743,7 @@ impl ReviewView {
                         window.push_notification(note, cx);
                     }
                     Err(message) => {
-                        window.push_notification(Notification::error(message).title("Couldn’t revert"), cx);
+                        window.push_notification(crate::notify::error(message).title("Couldn’t revert"), cx);
                     }
                 }
                 this.load(cx);
@@ -868,7 +868,7 @@ impl ReviewView {
                     let message = if busy { format!("{what} queued for the agent") } else { format!("Sent {what} to the agent") };
                     window.push_notification(Notification::success(message), cx);
                 }
-                Err(message) => window.push_notification(Notification::error(message).title("Couldn’t send the comments"), cx),
+                Err(message) => window.push_notification(crate::notify::error(message).title("Couldn’t send the comments"), cx),
             });
         })
         .detach();
@@ -1050,7 +1050,7 @@ fn undo_revert(
             let result = task.await;
             let _ = cx.update(|window, cx| {
                 if let Err(message) = result {
-                    window.push_notification(Notification::error(message).title("Couldn’t undo the revert"), cx);
+                    window.push_notification(crate::notify::error(message).title("Couldn’t undo the revert"), cx);
                 }
                 let _ = view.update(cx, |view, cx| {
                     if let Some(hunk) = hunk {
@@ -2106,7 +2106,7 @@ fn with_patch(
                 Ok(_) => String::new(),
                 Err(message) => {
                     let _ = cx.update(|window, cx| {
-                        window.push_notification(Notification::error(message).title("Couldn’t read the changes"), cx)
+                        window.push_notification(crate::notify::error(message).title("Couldn’t read the changes"), cx)
                     });
                     return;
                 }

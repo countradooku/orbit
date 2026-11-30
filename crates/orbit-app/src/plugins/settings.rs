@@ -132,7 +132,7 @@ pub fn open(app: &Entity<AppState>, plugin: &PluginInfo, window: &mut Window, cx
                     cx.spawn(async move |cx| {
                         if let Err(message) = task.await {
                             let _ = handle.update(cx, |_, window, cx| {
-                                window.push_notification(gpui_kit::component::notification::Notification::error(message), cx)
+                                window.push_notification(crate::notify::error(message), cx)
                             });
                         }
                     })

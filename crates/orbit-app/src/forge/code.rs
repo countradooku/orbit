@@ -234,7 +234,7 @@ impl PrCode {
                             ReviewEvent::Comment => "Review sent",
                         }), cx);
                     }
-                    Err(message) => window.push_notification(Notification::error(message).title("Couldn’t submit the review"), cx),
+                    Err(message) => window.push_notification(crate::notify::error(message).title("Couldn’t submit the review"), cx),
                 }
                 cx.notify();
             });

@@ -56,8 +56,7 @@ impl NotesBoard {
                     Ok(_) => this.input.update(cx, |input, cx| input.set_value("", window, cx)),
                     Err(message) => {
                         use gpui_kit::component::WindowExt as _;
-                        use gpui_kit::component::notification::Notification;
-                        window.push_notification(Notification::error(message), cx);
+                        window.push_notification(crate::notify::error(message), cx);
                     }
                 }
                 cx.notify();

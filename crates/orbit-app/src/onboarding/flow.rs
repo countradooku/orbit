@@ -487,7 +487,7 @@ impl OnboardingView {
                     Ok(_) => this.finish(window, cx),
                     Err(message) => {
                         window.push_notification(
-                            gpui_kit::component::notification::Notification::error(message).title("Couldn’t start the task"),
+                            crate::notify::error(message).title("Couldn’t start the task"),
                             cx,
                         );
                         cx.notify();

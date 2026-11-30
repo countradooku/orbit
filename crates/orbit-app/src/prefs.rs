@@ -34,6 +34,30 @@ pub struct ShellPrefs {
     pub voice: crate::voice::VoicePrefs,
     /// Keys the user gave project run targets (the script editor).
     pub target_keys: Vec<TargetKey>,
+    /// Linux: the display server the next launch connects to
+    /// (`crate::display`); `ORBIT_DISPLAY` overrides it for one run.
+    pub display_server: crate::display::DisplayServer,
+    /// Where the window was, to open there next time (`crate::display`).
+    pub window: Option<WindowPlace>,
+    /// Ask before quitting while agents work.
+    pub confirm_quit: bool,
+}
+
+/// The window's last size, position and state. The position is not used
+/// where the platform places windows itself (Wayland).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowPlace {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+    #[serde(default)]
+    pub fullscreen: bool,
+    /// Whether `x` and `y` are a place the window really was: a window only
+    /// ever seen on Wayland, which reports no position, has none.
+    #[serde(default)]
+    pub positioned: bool,
 }
 
 /// A run target's own key: `keys` as GPUI writes them (`ctrl-shift-d`).
@@ -54,6 +78,9 @@ impl Default for ShellPrefs {
             editor_command: String::new(),
             voice: crate::voice::VoicePrefs::default(),
             target_keys: Vec::new(),
+            display_server: Default::default(),
+            window: None,
+            confirm_quit: true,
         }
     }
 }
@@ -100,16 +127,37 @@ pub fn update(cx: &mut App, edit: impl FnOnce(&mut ShellPrefs)) {
     cx.refresh_windows();
 }
 
+/// Reads the preferences before the application exists (the display
+/// server is chosen before it starts).
+pub fn read_from(data_dir: &Path) -> ShellPrefs {
+    read(&data_dir.join(FILE_NAME))
+}
+
 fn read(path: &Path) -> ShellPrefs {
     std::fs::read_to_string(path).ok().and_then(|text| sonic_rs::from_str(&text).ok()).unwrap_or_default()
 }
 
+/// Writes the preferences now, on this thread, for when the process is
+/// about to end (a quit, a restart that reads them at once) and a
+/// background save could be cut off.
+pub fn save_now(cx: &App) {
+    let Some(prefs) = cx.try_global::<Prefs>() else { return };
+    // Its own temporary file: a background save may be writing the other.
+    if let Err(err) = write_via(&prefs.path, &prefs.current, "now.tmp") {
+        log::warn!("couldn’t save {}: {err}", prefs.path.display());
+    }
+}
+
 fn write(path: &Path, prefs: &ShellPrefs) -> std::io::Result<()> {
+    write_via(path, prefs, "tmp")
+}
+
+fn write_via(path: &Path, prefs: &ShellPrefs, tmp_extension: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let text = sonic_rs::to_string_pretty(prefs).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(tmp_extension);
     std::fs::write(&tmp, text)?;
     std::fs::rename(tmp, path)
 }
@@ -128,6 +176,9 @@ mod tests {
             group_by_project: true,
             toggled_sections: vec!["Settled".into()],
             editor: "zed".into(),
+            display_server: crate::display::DisplayServer::X11,
+            window: Some(super::WindowPlace { x: 10., y: 20., width: 900., height: 700., maximized: true, fullscreen: false, positioned: true }),
+            confirm_quit: false,
             ..ShellPrefs::default()
         };
         write(&path, &prefs).unwrap();

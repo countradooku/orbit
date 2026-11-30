@@ -271,6 +271,9 @@ pub enum Intent {
     Thread(String),
     /// Add (or select) a project folder: `orbit <folder>`.
     Folder(PathBuf),
+    /// Pair with a shared computer: `orbit://pair?host=…&code=…` (the link
+    /// Settings › Hosts › Share shows).
+    Pair { url: String, code: String },
 }
 
 /// Reads a launch's arguments. Unknown flags are ignored.
@@ -278,7 +281,9 @@ pub fn intents(launch: &Launch) -> Vec<Intent> {
     let mut out = Vec::new();
     let mut args = launch.args.iter();
     while let Some(arg) = args.next() {
-        if let Some(rest) = arg.strip_prefix("orbit://thread/") {
+        if let Some((url, code)) = crate::hosts::share::parse_pair_link(arg) {
+            out.push(Intent::Pair { url, code });
+        } else if let Some(rest) = arg.strip_prefix("orbit://thread/") {
             out.push(Intent::Thread(rest.trim_end_matches('/').to_owned()));
         } else if arg == "--thread" {
             if let Some(id) = args.next() {
@@ -330,5 +335,8 @@ mod tests {
             cwd: dir.path().display().to_string(),
         };
         assert_eq!(intents(&launch), vec![Intent::Folder(dir.path().join("repo")), Intent::Thread("thr_9".into())]);
+        let link = crate::hosts::share::pair_link("ws://10.0.0.2:7840/", "ABCD-EFGH");
+        let launch = Launch { args: vec![link], cwd: String::new() };
+        assert_eq!(intents(&launch), vec![Intent::Pair { url: "ws://10.0.0.2:7840/".into(), code: "ABCD-EFGH".into() }]);
     }
 }

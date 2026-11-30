@@ -407,7 +407,7 @@ fn report(error: &SpeechError, window: &mut Window, cx: &mut App) {
         }
         SpeechError::Unsupported => Notification::warning("Dictation isn’t available in this build."),
         SpeechError::Input(e) => Notification::warning(format!("The microphone stopped: {e}")),
-        SpeechError::Recognizer(e) => Notification::error(format!("{e}")),
+        SpeechError::Recognizer(e) => crate::notify::error(format!("{e}")),
     };
     window.push_notification(notification, cx);
 }

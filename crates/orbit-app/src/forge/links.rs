@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -121,7 +120,7 @@ impl LinksPanel {
                 match (result, failed) {
                     (Ok(states), _) => this.states = Some(Ok(states)),
                     // A failed change keeps the list; a failed read shows why.
-                    (Err(message), Some(title)) => window.push_notification(Notification::error(message).title(title), cx),
+                    (Err(message), Some(title)) => window.push_notification(crate::notify::error(message).title(title), cx),
                     (Err(message), None) => this.states = Some(Err(message)),
                 }
                 cx.notify();

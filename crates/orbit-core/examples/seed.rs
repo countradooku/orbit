@@ -36,6 +36,11 @@ fn main() {
     let project_dir = args.next().unwrap_or_else(|| std::env::current_dir().unwrap().display().to_string());
     let mut store = Store::open(&dir).expect("open store");
     let now = now_ms();
+    // A fixture never starts real agents: its running thread stays as seeded
+    // instead of being continued at every launch (`engine/resume.rs`).
+    let mut settings = store.settings().clone();
+    settings.sessions.resume_after_restart = false;
+    store.commit(Event::SettingsChanged(Box::new(settings))).unwrap();
 
     let project = Project {
         id: ProjectId::new(),

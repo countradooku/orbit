@@ -45,7 +45,7 @@ pub struct StopTarget {
 gpui_kit::actions!(
     project,
     [
-        /// Runs the project's first target, or stops it while it runs.
+        /// Runs the target run last (else the first), or stops it while it runs.
         RunDefaultTarget,
     ]
 );
@@ -105,18 +105,31 @@ pub fn stop(app: &Entity<AppState>, thread: ThreadId, target: String, window: &m
 /// The thread header's Run control: the first target's Run (or Stop while
 /// it runs), and every target in its menu, with Add and Edit; for a
 /// project with no targets yet, "Add run target…".
-pub fn header_control(app: &Entity<AppState>, thread: ThreadId, cx: &App) -> Option<AnyElement> {
+/// The target the header's Run button and its key act on: the one run
+/// last in this thread, else the first.
+pub fn primary_target<T>(targets: &[(ProjectTarget, Option<T>)], started_ms: impl Fn(&T) -> u64) -> Option<usize> {
+    if targets.is_empty() {
+        return None;
+    }
+    let last = targets.iter().enumerate().filter_map(|(ix, (_, run))| run.as_ref().map(|r| (ix, started_ms(r)))).max_by_key(|(_, at)| *at);
+    Some(last.map_or(0, |(ix, _)| ix))
+}
+
+/// The header's run control: the primary target's Run (or Stop) and a menu
+/// of every target. `compact` (a narrow header) shows icons only.
+pub fn header_control(app: &Entity<AppState>, thread: ThreadId, compact: bool, cx: &App) -> Option<AnyElement> {
     let state = app.read(cx).state();
     let project = state.threads.get(&thread).and_then(|t| t.project)?;
     let targets = state.targets_of(thread);
-    let Some((first, first_run)) = targets.first().map(|(t, r)| (t.clone(), r.cloned())) else {
+    let primary = primary_target(&targets, |r| r.started_ms);
+    let Some((first, first_run)) = primary.and_then(|ix| targets.get(ix)).map(|(t, r)| (t.clone(), r.cloned())) else {
         let app = app.clone();
         return Some(
             Button::new(("run-target-add", thread.0))
                 .ghost()
                 .small()
                 .icon(IconName::Plus)
-                .label("Add run target…")
+                .when(!compact, |b| b.label("Add run target…"))
                 .tooltip("A command you run while working here: a dev server, the tests, the linter")
                 .on_click(move |_, window, cx| super::scripts::open_editor(&app, project, None, window, cx))
                 .into_any_element(),
@@ -132,7 +145,7 @@ pub fn header_control(app: &Entity<AppState>, thread: ThreadId, cx: &App) -> Opt
         .ghost()
         .small()
         .icon(if first_running { Icon::new(IconName::Square) } else { Icon::new(IconName::Play) })
-        .label(label)
+        .when(!compact, |b| b.label(label))
         .tooltip_with_action(
             if first_running { format!("Stop {}", first.name) } else { format!("Run {}", first.name) },
             &RunDefaultTarget,
@@ -354,9 +367,13 @@ impl RunDock {
         }
     }
 
-    /// The header key: run the first target, or stop it while it runs.
+    /// The header key: run the primary target (the one run last), or stop
+    /// it while it runs.
     pub fn toggle_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let first = self.app.read(cx).state().targets_of(self.thread).into_iter().next().map(|(t, r)| (t.name, r.is_some_and(|r| r.status.is_running())));
+        let targets = self.app.read(cx).state().targets_of(self.thread);
+        let first = primary_target(&targets, |r| r.started_ms)
+            .and_then(|ix| targets.into_iter().nth(ix))
+            .map(|(t, r)| (t.name, r.is_some_and(|r| r.status.is_running())));
         match first {
             Some((name, true)) => self.stop(&name, window, cx),
             Some((name, false)) => self.run(&name, window, cx),
@@ -665,8 +682,20 @@ impl Render for RunDock {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_cursor_report, status_label};
-    use orbit_proto::{TargetRun, TargetStatus, ThreadId};
+    use super::{is_cursor_report, primary_target, status_label};
+    use orbit_proto::{ProjectTarget, TargetKind, TargetRun, TargetStatus, ThreadId};
+
+    #[test]
+    fn the_primary_target_is_the_one_run_last() {
+        let target = |name: &str| ProjectTarget { name: name.into(), command: String::new(), kind: TargetKind::default(), url: String::new() };
+        let none: Vec<(ProjectTarget, Option<u64>)> = Vec::new();
+        assert_eq!(primary_target(&none, |at| *at), None);
+        // Nothing run yet: the first.
+        assert_eq!(primary_target(&[(target("Dev"), None), (target("Test"), None)], |at| *at), Some(0));
+        // Test ran after Dev.
+        assert_eq!(primary_target(&[(target("Dev"), Some(10)), (target("Test"), Some(20)), (target("Lint"), None)], |at| *at), Some(1));
+        assert_eq!(primary_target(&[(target("Dev"), Some(30)), (target("Test"), Some(20))], |at| *at), Some(0));
+    }
 
     #[test]
     fn cursor_reports_are_recognized() {

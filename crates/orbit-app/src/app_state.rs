@@ -758,8 +758,7 @@ impl AppState {
             if let Err(message) = task.await {
                 let _ = window_handle.update(cx, |_, window, cx| {
                     use gpui_kit::component::WindowExt as _;
-                    use gpui_kit::component::notification::Notification;
-                    window.push_notification(Notification::error(message), cx);
+                    window.push_notification(crate::notify::error(message), cx);
                 });
             }
         })

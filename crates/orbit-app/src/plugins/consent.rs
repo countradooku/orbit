@@ -30,7 +30,7 @@ fn call(app: &Entity<AppState>, command: PluginCommand, cx: &mut App) -> Task<Re
 }
 
 fn notify_error(window_handle: AnyWindowHandle, message: String, cx: &mut AsyncApp) {
-    let _ = window_handle.update(cx, |_, window, cx| window.push_notification(Notification::error(message), cx));
+    let _ = window_handle.update(cx, |_, window, cx| window.push_notification(crate::notify::error(message), cx));
 }
 
 /// Install from a folder here: packed and sent (works for any host).
