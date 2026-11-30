@@ -285,12 +285,15 @@ pub fn restart(window: &mut Window, cx: &mut App) {
         relaunch(&app, window, cx);
         return;
     }
-    let description = format!(
-        "{working} agent{} running in this window stop{}; Orbit continues {} after it starts again.",
-        if working == 1 { " is" } else { "s are" },
-        if working == 1 { "s" } else { "" },
-        if working == 1 { "its turn" } else { "their turns" },
-    );
+    // What happens to their turns follows Settings › General › Continue
+    // turns cut off by a restart.
+    let resumes = crate::settings::get(cx).sessions.resume_after_restart;
+    let description = match (working == 1, resumes) {
+        (true, true) => "The agent working in this window stops, and continues its turn when Orbit starts again.".to_owned(),
+        (true, false) => "The agent working in this window stops. Send it a message to continue after Orbit starts again.".to_owned(),
+        (false, true) => format!("The {working} agents working in this window stop, and continue their turns when Orbit starts again."),
+        (false, false) => format!("The {working} agents working in this window stop. Send them a message to continue after Orbit starts again."),
+    };
     window.open_alert_dialog(cx, move |alert, _, _| {
         let app = app.clone();
         alert.title("Restart Orbit now?").description(description.clone()).footer(
