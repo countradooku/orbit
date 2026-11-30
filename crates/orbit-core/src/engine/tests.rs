@@ -602,7 +602,9 @@ fn a_worktree_thread_queues_until_its_worktree_is_ready() {
     assert!(!repo.path().join("written-by-agent.txt").exists(), "the main checkout is untouched");
     assert!(h.thread(id).workspace.branch.as_deref().is_some_and(|b| b.starts_with("orbit/")));
 
-    h.call(Command::DeleteThread { id });
+    // The agent's file is uncommitted: only the delete dialog's explicit
+    // choice takes it (the policy alone would keep the worktree).
+    h.call(Command::DeleteThreadWith { id, worktree: true });
     let deadline = Instant::now() + Duration::from_secs(20);
     while std::path::Path::new(&worktree).exists() {
         assert!(Instant::now() < deadline, "worktree was not removed");

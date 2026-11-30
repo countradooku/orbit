@@ -458,7 +458,7 @@ fn workspace(app: &Entity<AppState>, cx: &App) -> SettingPage {
                     "With its thread",
                     switch(|s| s.maintenance.worktrees.with_thread, |s, v| s.maintenance.worktrees.with_thread = v, true),
                 )
-                .description("Archiving or deleting a thread removes its worktree, unless another thread works in it. Archiving never takes uncommitted changes; the delete dialog says what deleting takes.")
+                .description("Archiving or deleting a thread removes its worktree, unless another thread works in it or it has uncommitted changes. The delete dialog can remove one with changes too.")
                 .keywords(["archive", "delete", "cleanup", "disk"]),
                 SettingItem::new(
                     "When settled",

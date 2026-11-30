@@ -251,8 +251,10 @@ pub enum Command {
         worktree: bool,
     },
     UpdateThread { id: ThreadId, patch: ThreadPatch },
-    /// Deletes the thread, its timeline, blobs only it references,
-    /// checkpoints and worktree.
+    /// Deletes the thread, its timeline, blobs only it references and
+    /// checkpoints. Its worktree goes too when
+    /// `Settings::maintenance.worktrees.with_thread` says so, unless another
+    /// thread works in it or it has uncommitted changes.
     DeleteThread { id: ThreadId },
     /// New thread with the timeline up to and including `at`.
     ForkThread { id: ThreadId, at: ItemId },
@@ -402,8 +404,7 @@ pub enum Command {
     CreateThreadAt { project: ProjectId, config: ThreadConfig, place: ThreadPlace },
     /// [`Command::DeleteThread`] with the worktree's fate chosen: with
     /// `worktree` it is removed, uncommitted changes and all, unless another
-    /// thread works in it; without, it stays. `DeleteThread` itself follows
-    /// `Settings::maintenance.worktrees.with_thread`.
+    /// thread works in it; without, it stays.
     DeleteThreadWith { id: ThreadId, worktree: bool },
 }
 

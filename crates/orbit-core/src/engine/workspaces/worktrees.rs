@@ -17,7 +17,8 @@
 //!   never removed while it has uncommitted changes, while a thread in it
 //!   runs, or while another thread the policies keep works in it. Deleting a
 //!   thread removes its worktree (`with_thread`), unless another thread
-//!   works in it.
+//!   works in it or it has uncommitted changes; only the delete dialog's
+//!   explicit choice (`DeleteThreadWith`) takes those.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -356,30 +357,39 @@ impl Orchestrator {
 
     // ── Letting go ───────────────────────────────────────────────────────
 
-    /// A thread is being deleted: what happens to its worktree.
+    /// A thread is being deleted: what happens to its worktree. Only the
+    /// user's explicit choice ([`WorktreeFate::Remove`], the delete dialog's
+    /// checkbox) takes uncommitted changes; the policy, like every policy,
+    /// leaves a worktree that has them.
     pub(crate) fn dispose_worktree(&mut self, thread: &Thread, fate: WorktreeFate) {
         let Some(path) = thread.workspace.worktree.clone() else { return };
-        let remove = match fate {
-            WorktreeFate::Policy => self.store.settings().maintenance.worktrees.with_thread,
-            WorktreeFate::Remove => true,
-            WorktreeFate::Keep => false,
+        let (remove, force) = match fate {
+            WorktreeFate::Policy => (self.store.settings().maintenance.worktrees.with_thread, false),
+            WorktreeFate::Remove => (true, true),
+            WorktreeFate::Keep => (false, false),
         };
         let shared = self.store.threads().any(|t| t.id != thread.id && t.workspace.worktree.as_deref() == Some(path.as_str()));
         if remove && !shared {
-            self.remove_worktree_now(PathBuf::from(path), thread.id, true);
+            self.remove_worktree_now(PathBuf::from(path), thread.id, force);
         }
     }
 
     /// Removes a worktree in the background: teardown, `git worktree
     /// remove`, its branch if merged. `force` takes uncommitted changes with
-    /// it. Threads that send meanwhile wait and get it back.
+    /// it; without, a worktree that has some stays (its teardown doesn't
+    /// run). Threads that send meanwhile wait and get it back.
     fn remove_worktree_now(&mut self, path: PathBuf, thread: ThreadId, force: bool) {
         let job = self.job(path, thread);
         self.workspaces.worktrees.busy.entry(job.path.clone()).or_default();
         let (git, tx) = (self.git.clone(), self.internal_tx.clone());
         tokio::spawn(async move {
             let path = job.path.clone();
-            remove(&git, job, force).await;
+            let changed = !force && path.is_dir() && git.status(&path).await.map_or(true, |s| !s.files.is_empty());
+            if changed {
+                log::info!("keeping worktree {}: it has uncommitted changes", path.display());
+            } else {
+                remove(&git, job, force).await;
+            }
             let _ = tx.send(Internal::Run(Box::new(move |this: &mut Orchestrator| this.worktree_removed(&path))));
         });
     }

@@ -270,6 +270,31 @@ fn archiving_lets_a_clean_worktree_go_with_its_thread() {
     assert!(dirty_tree.exists(), "archiving never takes uncommitted changes");
 }
 
+#[test]
+fn deleting_by_the_policy_spares_uncommitted_changes_and_the_dialog_can_take_them() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    let mut h = Harness::new();
+    policies(&mut h, WorktreeCleanup { with_thread: true, ..off() });
+    let project = add_project(&h, repo.path());
+    let threads: Vec<ThreadId> = (0..3).map(|_| create_at(&h, project, ThreadPlace::NewWorktree { base: None })).collect();
+    let trees: Vec<PathBuf> = threads.iter().map(|id| ready_worktree(&mut h, *id)).collect();
+    for tree in &trees[1..] {
+        std::fs::write(tree.join("notes.txt"), "uncommitted\n").unwrap();
+    }
+
+    // `DeleteThread` (bulk delete, no confirmation): the policy, which never
+    // takes uncommitted changes.
+    h.call(Command::DeleteThread { id: threads[0] });
+    h.call(Command::DeleteThread { id: threads[1] });
+    wait_gone(&trees[0]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(trees[1].join("notes.txt").exists(), "a policy delete keeps uncommitted changes");
+    // The delete dialog's checkbox, ticked: the user chose to lose them.
+    h.call(Command::DeleteThreadWith { id: threads[2], worktree: true });
+    wait_gone(&trees[2]);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_tested_command_runs_once_in_the_project_folder_with_its_environment() {
