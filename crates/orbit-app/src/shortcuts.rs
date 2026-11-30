@@ -102,6 +102,9 @@ fn groups() -> Vec<(&'static str, Vec<Row>)> {
             "View",
             vec![
                 row("Keyboard shortcuts", ShowShortcuts),
+                row("Next area: sidebar, timeline, composer, panels", FocusNextRegion),
+                row("Previous area", FocusPreviousRegion),
+                row("Open or expand the focused row", ActivateRow),
                 row("Zoom in", ZoomIn),
                 row("Zoom out", ZoomOut),
                 row("Actual size", ResetZoom),

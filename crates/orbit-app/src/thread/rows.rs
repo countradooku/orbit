@@ -329,6 +329,14 @@ fn time_label(id: impl Into<ElementId>, ms: u64, now: u64, theme: &gpui_kit::com
         .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
 }
 
+/// Enter and Space on a focused row: what its click does.
+fn toggle(weak: &WeakEntity<ThreadView>, key: ItemId) -> impl Fn(&mut Window, &mut App) + 'static {
+    let weak = weak.clone();
+    move |_, cx| {
+        let _ = weak.update(cx, |this, cx| this.toggle_expanded(key, cx));
+    }
+}
+
 fn chevron(open: bool) -> Icon {
     Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall()
 }
@@ -378,10 +386,13 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, _: &mut Window, cx: &mut
             let streaming = item.status == ItemStatus::Streaming;
             let open = this.expanded.contains(id);
             let key = *id;
-            let header = h_flex()
-                .id(("reasoning", id.0))
+            let header = crate::ui::focusable_row(h_flex().id(("reasoning", id.0)), toggle(&weak, key), &theme)
                 .gap_1p5()
                 .py_1()
+                .px_1()
+                // The text stays on the column's edge; the ring and hover reach past it.
+                .mx_neg_1()
+                .rounded(theme.radius)
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .cursor_default()
@@ -437,10 +448,13 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, _: &mut Window, cx: &mut
                 calls.len(),
                 if calls.len() == 1 { "" } else { "s" }
             );
-            let header = h_flex()
-                .id(("work", key.0))
+            let header = crate::ui::focusable_row(h_flex().id(("work", key.0)), toggle(&weak, key), &theme)
                 .gap_1p5()
                 .py_1()
+                .px_1()
+                // The text stays on the column's edge; the ring and hover reach past it.
+                .mx_neg_1()
+                .rounded(theme.radius)
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .cursor_default()
@@ -940,8 +954,7 @@ fn render_tool(this: &ThreadView, weak: &WeakEntity<ThreadView>, item: &Item, th
     let inspect = weak.clone();
     v_flex()
         .child(
-            h_flex()
-                .id(("tool", key.0))
+            crate::ui::focusable_row(h_flex().id(("tool", key.0)), toggle(weak, key), theme)
                 .group("tool-row")
                 .gap_2()
                 .py_0p5()
@@ -1091,8 +1104,13 @@ fn render_task(weak: &WeakEntity<ThreadView>, item: &Item, theme: &gpui_kit::com
         call.output.lines().map(str::trim).filter(|l| !l.is_empty()).take(3).map(str::to_owned).collect()
     };
     let weak = weak.clone();
-    v_flex()
-        .id(("task", key.0))
+    let open = {
+        let weak = weak.clone();
+        move |window: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| this.inspect(key, false, window, cx));
+        }
+    };
+    crate::ui::focusable_row(v_flex().id(("task", key.0)), open, theme)
         .mt_2()
         .p_3()
         .gap_1p5()
@@ -1181,11 +1199,20 @@ fn render_fold(
     let key = fold.key;
     let open = fold.open;
     let weak = weak.clone();
-    h_flex()
-        .id(("fold", key.0))
+    let fold_toggle = {
+        let weak = weak.clone();
+        move |_: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| this.toggle_fold(key, cx));
+        }
+    };
+    crate::ui::focusable_row(h_flex().id(("fold", key.0)), fold_toggle, theme)
         .mt_2()
         .gap_1p5()
         .py_1()
+        .px_1()
+        // The text stays on the column's edge; the ring and hover reach past it.
+        .mx_neg_1()
+        .rounded(theme.radius)
         .text_sm()
         .text_color(theme.muted_foreground)
         .cursor_default()

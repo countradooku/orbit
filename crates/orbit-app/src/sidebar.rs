@@ -18,6 +18,10 @@
 //! * Hovering a row a moment peeks into it: the latest reply, the pending
 //!   question with its answers, and a field to reply without opening it.
 //!
+//! * Rows, section and project headers are tab stops with the shared focus
+//!   ring; Enter or Space opens a thread or toggles a group. F6 enters the
+//!   sidebar on the open thread's row (see `crate::regions`).
+//!
 //! Rows are virtualized (a uniform list), so a thousand threads cost what is
 //! visible. A thread row is a small card of three lines on one leading
 //! spine: the project and age, the title with the status glyph in a fixed
@@ -265,6 +269,10 @@ pub struct Sidebar {
     /// The thread whose peek is open, with its timeline held.
     peeking: Option<ThreadId>,
     reply: Entity<InputState>,
+    /// The sidebar as an F6 region.
+    focus: FocusHandle,
+    /// Each row's focus handle, kept across frames so F6 can land on a row.
+    row_focus: HashMap<RowKey, FocusHandle>,
     _subscriptions: Vec<Subscription>,
     _clock: Task<()>,
 }
@@ -329,6 +337,8 @@ impl Sidebar {
             selection: Selection::default(),
             peeking: None,
             reply,
+            focus: cx.focus_handle(),
+            row_focus: HashMap::new(),
             _subscriptions: vec![sub, search_sub, reply_sub],
             _clock: clock,
         };
@@ -453,6 +463,7 @@ impl Sidebar {
             }
         }
         self.track_moves(&entries, &arrived, first_build, now);
+        self.row_focus.retain(|key, _| self.places.contains_key(key));
         self.entries = entries;
     }
 
@@ -492,6 +503,40 @@ impl Sidebar {
             let generation = self.moves.get(&key).map_or(0, |m| m.generation + 1);
             self.moves.insert(key, Move { generation, from, arrived, at: now });
         }
+    }
+
+    /// The sidebar as an F6 region: entered on the open thread's row, else
+    /// the first thread.
+    pub fn region(sidebar: &Entity<Self>, cx: &App) -> crate::regions::Target {
+        let container = sidebar.read(cx).focus.clone();
+        let sidebar = sidebar.downgrade();
+        crate::regions::Target::new(crate::regions::Region::Sidebar, container, move |window, cx| {
+            let _ = sidebar.update(cx, |this, cx| this.focus_row(window, cx));
+        })
+    }
+
+    fn focus_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.current(cx);
+        let open = |e: &Entry| matches!((e, &current), (Entry::Thread { id, .. }, Some(Route::Thread(c))) if id == c);
+        let ix = self
+            .entries
+            .iter()
+            .position(open)
+            .or_else(|| self.entries.iter().position(|e| matches!(e, Entry::Thread { .. })))
+            .or_else(|| (!self.entries.is_empty()).then_some(0));
+        let Some(ix) = ix else {
+            self.focus.focus(window, cx);
+            return;
+        };
+        self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
+        self.row_handle(self.entries[ix].key(), cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// The focus handle of the row `key`: a tab stop, kept while the row is
+    /// on the list.
+    fn row_handle(&mut self, key: RowKey, cx: &mut App) -> FocusHandle {
+        self.row_focus.entry(key).or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true)).clone()
     }
 
     fn save_layout(&self, cx: &mut App) {
@@ -870,6 +915,12 @@ impl Sidebar {
     }
 
     fn render_entries(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        // Rows keep their focus handles across frames (F6 lands on them).
+        for ix in range.clone() {
+            if let Some(key) = self.entries.get(ix).map(Entry::key) {
+                self.row_handle(key, cx);
+            }
+        }
         let theme = cx.theme().clone();
         let state = self.app.read(cx).state();
         let current = self.current(cx);
@@ -881,27 +932,38 @@ impl Sidebar {
             let card = matches!(entry, Entry::Thread { .. });
             let key = entry.key();
             let el: AnyElement = match entry {
-                Entry::Section { section, count, open } => h_flex()
-                    .id(("section", section as usize))
-                    .h_8()
-                    .px_2()
-                    .gap_1p5()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if section == Section::NeedsYou { theme.warning } else { theme.muted_foreground })
-                    .cursor_default()
-                    .hover(|s| s.text_color(theme.sidebar_foreground))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_section(section, cx)))
-                    .child(div().flex_1().child(section.label()))
-                    .child(count.to_string())
-                    .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall())
-                    .into_any_element(),
+                Entry::Section { section, count, open } => {
+                    let this = cx.weak_entity();
+                    let toggle = move |_: &mut Window, cx: &mut App| {
+                        let _ = this.update(cx, |this, cx| this.toggle_section(section, cx));
+                    };
+                    let handle = self.row_focus[&key].clone();
+                    ui::focusable_row(h_flex().id(("section", section as usize)).track_focus(&handle), toggle, &theme)
+                        .rounded(theme.radius)
+                        .h_8()
+                        .px_2()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if section == Section::NeedsYou { theme.warning } else { theme.muted_foreground })
+                        .cursor_default()
+                        .hover(|s| s.text_color(theme.sidebar_foreground))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_section(section, cx)))
+                        .child(div().flex_1().child(section.label()))
+                        .child(count.to_string())
+                        .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall())
+                        .into_any_element()
+                }
                 Entry::Project { id, name, count, open } => {
                     let new_in = id;
                     let seed = id.map(|p| p.0).unwrap_or_default();
                     let menu_project = id.and_then(|p| state.projects.iter().find(|x| x.id == p)).cloned();
-                    let row = h_flex()
-                        .id(("project", seed))
+                    let this = cx.weak_entity();
+                    let toggle = move |_: &mut Window, cx: &mut App| {
+                        let _ = this.update(cx, |this, cx| this.toggle_project(id, cx));
+                    };
+                    let handle = self.row_focus[&key].clone();
+                    let row = ui::focusable_row(h_flex().id(("project", seed)).track_focus(&handle), toggle, &theme)
                         .h_8()
                         .px_2()
                         .gap_2()
@@ -971,8 +1033,17 @@ impl Sidebar {
                     let menu_thread = thread.clone();
                     let age = format::relative_time(thread.updated_ms, now);
                     // A hair shorter than its slot: the gap that separates cards.
-                    let base = h_flex()
-                        .id(("thread-row", id.0))
+                    let open_row = {
+                        let this = cx.weak_entity();
+                        move |window: &mut Window, cx: &mut App| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.selection = Selection::default();
+                                this.navigate(Route::Thread(id), window, cx);
+                            });
+                        }
+                    };
+                    let handle = self.row_focus[&key].clone();
+                    let base = ui::focusable_row(h_flex().id(("thread-row", id.0)).track_focus(&handle), open_row, &theme)
                         .h(rems(entry.height() - CARD_GAP))
                         .px_2p5()
                         .gap_2p5()
@@ -1197,6 +1268,7 @@ impl Render for Sidebar {
         v_flex()
             .size_full()
             .key_context("Sidebar")
+            .track_focus(&self.focus)
             .bg(theme.sidebar)
             .text_color(theme.sidebar_foreground)
             // Search, with the two commands that start things beside it.

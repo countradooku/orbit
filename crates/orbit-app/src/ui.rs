@@ -9,6 +9,8 @@
 //!   draws a still frame when motion is reduced (Settings › Motion, or the
 //!   system's setting under "Match system"). A test fails on any
 //!   `with_animation` outside it.
+//! * **Keyboard focus**: rows and cards that act on Enter and Space use
+//!   [`focusable_row`]; any other focusable region draws [`focus_ring`].
 //! * **Floating surfaces**: [`floating`] for surfaces Orbit draws itself,
 //!   [`open_dialog`] for dialogs, both from the theme's
 //!   [`crate::theme::radius_float`] and [`crate::theme::elevation`].
@@ -261,6 +263,38 @@ impl RenderOnce for SpinningIcon {
         let spin = Animation::new(self.period).repeat();
         animate(self.icon, self.id, spin, 0., |icon, t| icon.transform(Transformation::rotate(percentage(t))), cx)
     }
+}
+
+// ── Keyboard focus ───────────────────────────────────────────────────────
+
+/// How far inside its edge a focused row, card or region draws its ring.
+const FOCUS_RING_WIDTH: Pixels = px(2.);
+
+/// The keyboard focus ring for Orbit's own rows, cards and regions: a 2px
+/// band of the theme's ring color just inside the edge, following its
+/// corners. Drawn inside, so a list that clips its rows never cuts it, and
+/// only for keyboard focus (a click does not leave a ring behind).
+/// `el` must be focusable (`track_focus`, or `tab_index` on an element with
+/// an id).
+pub fn focus_ring<E: InteractiveElement>(el: E, theme: &gpui_kit::component::Theme) -> E {
+    let ring = theme.ring;
+    el.focus_visible(move |style| style.shadow(vec![BoxShadow::new(px(0.), px(0.), ring).spread_radius(FOCUS_RING_WIDTH).inset()]))
+}
+
+/// The key context of a [`focusable_row`]; Enter and Space run
+/// [`crate::actions::ActivateRow`] in it.
+pub const ROW_CONTEXT: &str = "FocusRow";
+
+/// Makes a row or card reachable with Tab and F6: a tab stop with the
+/// shared [`focus_ring`], where Enter and Space do what a click does
+/// (`activate`: open, expand or toggle).
+pub fn focusable_row(
+    el: Stateful<Div>,
+    activate: impl Fn(&mut Window, &mut App) + 'static,
+    theme: &gpui_kit::component::Theme,
+) -> Stateful<Div> {
+    focus_ring(el.tab_index(0).key_context(ROW_CONTEXT), theme)
+        .on_action(move |_: &crate::actions::ActivateRow, window, cx| activate(window, cx))
 }
 
 // ── Floating surfaces ────────────────────────────────────────────────────
@@ -794,5 +828,82 @@ mod motion_tests {
             }
         }
         assert!(ungated.is_empty(), "animations that ignore reduced motion (use ui::animate):\n{}", ungated.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use gpui_kit::base::{ReduceMotionPreference, set_reduce_motion_preference};
+    use gpui_kit::component::{Icon, IconName};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        Animation, AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+        Styled as _, TestAppContext, Window, WindowHandle, WindowOptions, div,
+    };
+
+    /// A row that logs activations, beside a spinner and an entrance.
+    struct Host {
+        row: FocusHandle,
+        log: Rc<RefCell<usize>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let log = self.log.clone();
+            let theme = gpui_kit::component::ActiveTheme::theme(&**cx).clone();
+            div()
+                .size_full()
+                .child(super::focusable_row(div().id("row").track_focus(&self.row).size_4(), move |_, _| *log.borrow_mut() += 1, &theme))
+                .child(super::SpinningIcon::new("spin", Icon::new(IconName::LoaderCircle), Duration::from_millis(900)))
+                .child(super::animate(div().size_4(), "enter", Animation::new(Duration::from_millis(200)), 1., |el, t| el.opacity(t), cx))
+        }
+    }
+
+    fn open(cx: &mut TestAppContext, motion: ReduceMotionPreference) -> (WindowHandle<Host>, FocusHandle, Rc<RefCell<usize>>) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::keymap::install(dir.path(), cx);
+            set_reduce_motion_preference(motion, cx);
+        });
+        let log = Rc::new(RefCell::new(0));
+        let window = cx.update(|cx| {
+            let log = log.clone();
+            cx.open_window(WindowOptions::default(), move |_, cx| cx.new(|cx| Host { row: cx.focus_handle(), log })).unwrap()
+        });
+        let row = window.update(cx, |host, _, _| host.row.clone()).unwrap();
+        cx.run_until_parked();
+        (window, row, log)
+    }
+
+    #[gpui_kit::test]
+    fn enter_and_space_activate_a_focused_row(cx: &mut TestAppContext) {
+        let (window, row, log) = open(cx, ReduceMotionPreference::Reduce);
+        cx.update_window(window.into(), |_, window, cx| {
+            row.focus(window, cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+            window.press("space", cx);
+        })
+        .unwrap();
+        assert_eq!(*log.borrow(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn reduced_motion_draws_still_frames(cx: &mut TestAppContext) {
+        let (window, _, _) = open(cx, ReduceMotionPreference::Reduce);
+        let frames = window.update(cx, |_, window, cx| window.simulate_next_frame(cx)).unwrap();
+        assert_eq!(frames, 0, "nothing asks for another frame");
+    }
+
+    #[gpui_kit::test]
+    fn allowed_motion_animates(cx: &mut TestAppContext) {
+        let (window, _, _) = open(cx, ReduceMotionPreference::Allow);
+        let frames = window.update(cx, |_, window, cx| window.simulate_next_frame(cx)).unwrap();
+        assert!(frames > 0, "the spinner and the entrance ask for frames");
     }
 }

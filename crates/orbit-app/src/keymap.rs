@@ -38,7 +38,7 @@ const KNOWN_CONTEXTS: &[&str] = &[
     "Workspace", "Thread", "Composer", "SettingsPage", "Terminal", "Deck", "Sidebar", "Tiles", "Palette",
     "Input", "List", "Diff", "Dialog", "Popover", "PopupMenu", "Command", "Root", "TextView", "Select",
     "Combobox", "Tree", "Sheet", "NumberInput", "TimeField", "ColorPicker", "Questionnaire", "SettingsHost",
-    "GridLayout", "Carousel", "AppMenuBar",
+    "GridLayout", "Carousel", "AppMenuBar", "FocusRow",
 ];
 
 /// Marks the bindings plugins add (`crate::plugins`): after Orbit's

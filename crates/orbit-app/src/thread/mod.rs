@@ -20,6 +20,7 @@ mod banners;
 pub(crate) mod browser;
 pub(crate) mod edits;
 mod find;
+mod focus;
 mod inspector;
 mod minimap;
 pub(crate) mod panels;
@@ -135,6 +136,8 @@ pub struct ThreadView {
     find: Option<Find>,
     questions: Option<Questions>,
     focus: FocusHandle,
+    /// The timeline's and the composer's F6 regions (`focus.rs`).
+    regions: focus::RegionFocus,
     loaded: bool,
     /// Settings that change rows (heights, clock times); rows are
     /// re-measured when they do.
@@ -239,6 +242,7 @@ impl ThreadView {
             find: None,
             questions: None,
             focus: cx.focus_handle(),
+            regions: focus::RegionFocus::new(cx),
             loaded: false,
             layout: Self::layout_key(cx),
             terminal: None,
@@ -950,6 +954,15 @@ impl ThreadView {
                     self.folds.extend(self.folded.values().copied());
                     self.rebuild(false, cx);
                 }
+                // Every work log open, as if each were clicked.
+                _ if step == "open-work" => {
+                    let logs = self.rows.iter().filter_map(|row| match row {
+                        rows::Row::Work { items, .. } => items.first().copied(),
+                        _ => None,
+                    });
+                    self.expanded.extend(logs.collect::<Vec<_>>());
+                    self.rebuild(false, cx);
+                }
                 _ if step == "inspect" => {
                     if let Some(item) = items.iter().find(|i| matches!(&i.body, ItemBody::Tool(c) if c.output.len() > 200)) {
                         self.inspect(item.id, false, window, cx);
@@ -1484,16 +1497,21 @@ impl Render for ThreadView {
             } else if !self.loaded {
                 div().flex_1().into_any_element()
             } else {
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .children(find_bar)
-                    .child(timeline)
-                    .child(self.minimap.clone())
-                    .into_any_element()
+                ui::focus_ring(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .rounded(theme.radius_lg)
+                        .track_focus(&self.regions.timeline),
+                    &theme,
+                )
+                .children(find_bar)
+                .child(timeline)
+                .child(self.minimap.clone())
+                .into_any_element()
             })
             .child(
                 v_flex()
@@ -1504,6 +1522,7 @@ impl Render for ThreadView {
                     .items_center()
                     .child(panels::drop_target(
                         v_flex()
+                            .track_focus(&self.regions.composer)
                             .w_full()
                             .max_w(column)
                             .children(self.crew_strip(cx))

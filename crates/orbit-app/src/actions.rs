@@ -72,6 +72,13 @@ gpui_kit::actions!(
         DeckSnooze,
         DeckSettle,
         DeckOpen,
+        /// Moves focus to the next region: the sidebar, the timeline, the
+        /// composer, then each open side panel (F6).
+        FocusNextRegion,
+        /// Moves focus to the previous region (Shift+F6).
+        FocusPreviousRegion,
+        /// Opens, expands or toggles the focused row or card (Enter, Space).
+        ActivateRow,
     ]
 );
 
@@ -103,6 +110,8 @@ pub const IN_WORKSPACE: Option<&str> = Some("Workspace");
 const OUTSIDE_TEXT: Option<&str> = Some("Workspace && !Input && !Terminal");
 const IN_DECK: Option<&str> = Some("Deck && !Input");
 const IN_TILES: Option<&str> = Some("Tiles");
+/// A focused row or card ([`crate::ui::focusable_row`]).
+const ON_ROW: Option<&str> = Some(crate::ui::ROW_CONTEXT);
 
 /// One default binding: keystrokes (with `mod`), command and context.
 pub struct DefaultBinding {
@@ -152,6 +161,11 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("mod-alt-p", PinThread, IN_WORKSPACE),
         bind("mod-shift-\\", OpenBeside, IN_WORKSPACE),
         bind("escape", ClearSelection, OUTSIDE_TEXT),
+        // Regions and focused rows.
+        bind("f6", FocusNextRegion, None),
+        bind("shift-f6", FocusPreviousRegion, None),
+        bind("enter", ActivateRow, ON_ROW),
+        bind("space", ActivateRow, ON_ROW),
         // Tiles.
         bind("mod-w", CloseTile, IN_TILES),
         bind("mod-alt-enter", MaximizeTile, IN_TILES),
