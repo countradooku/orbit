@@ -6,10 +6,12 @@
 //! `<work dir>/app` is a project on `main`. Thread "Stream the parser"
 //! works in its own worktree with two turns (each with real checkpoints)
 //! plus uncommitted edits made after them; thread "Tidy the lexer" works in
-//! another worktree and touches one of the same files, so the two overlap.
+//! another worktree and touches one of the same files, so the two overlap;
+//! its checkout was switched to another branch behind its back.
 //! With `--big` the first thread's second turn changes 800 files and about
 //! 50,000 lines, for measuring large reviews. Thread "Cover the lexer"
-//! only changes tests, for the hide-tests setting.
+//! only changes tests, for the hide-tests setting; "Document the parser"
+//! works in the project folder on `main`, the default branch.
 //!
 //! With `--forge <fake gh>` (the `orbit-fake-forge` test binary) the
 //! repository's remote is `github.com/acme/app` and `gh` answers from
@@ -151,6 +153,7 @@ fn main() {
 
     // Thread B touches the lexer too.
     write(&wt_b, "src/lexer.rs", &LEXER.replace("    pos: usize,\n", "    pos: usize,\n    line: u32,\n").replace("Self { text, pos: 0 }", "Self { text, pos: 0, line: 1 }"));
+    sh(&wt_b, &["switch", "-q", "-c", "orbit/lexer-spike"]);
 
     let changes = |from: &str, to: &str| -> Vec<FileChange> {
         let d = runtime
@@ -183,6 +186,11 @@ fn main() {
     store.commit(Event::ThreadUpserted(Box::new(thread(a, "Stream the parser", &wt_a, "orbit/stream", 2)))).unwrap();
     store.commit(Event::ThreadUpserted(Box::new(thread(b, "Tidy the lexer", &wt_b, "orbit/lexer", 0)))).unwrap();
     store.commit(Event::ThreadUpserted(Box::new(thread(c, "Cover the lexer", &wt_c, "orbit/tests", 0)))).unwrap();
+    // Thread D works in the project folder itself, on main.
+    write(&repo, "README.md", "# app\n\nA tiny parser.\n\n## Usage\n\n`Parser::new(text).parse()`\n");
+    let mut local = thread(ThreadId::new(), "Document the parser", &repo, "main", 0);
+    local.workspace.worktree = None;
+    store.commit(Event::ThreadUpserted(Box::new(local))).unwrap();
     if hide_tests {
         let mut settings = store.settings().clone();
         settings.review.hide_tests = true;

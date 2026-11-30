@@ -12,14 +12,14 @@
 //! to the window asks for a refresh, which the engine turns into a request
 //! only when its data is more than a few seconds old.
 
+pub mod activity;
+pub mod branches;
 mod detail;
 mod glyph;
 pub mod integrations;
 mod issues;
+pub mod links;
 mod list;
-// Mounted by the thread header (see its module docs); until then only its
-// tests use it.
-#[allow(dead_code)]
 pub mod ship_pill;
 
 use std::time::Duration;
@@ -40,8 +40,21 @@ use crate::assets::Lucide;
 use crate::shell::{Route, Workspace};
 use crate::ui;
 
-#[allow(unused_imports)]
 pub use ship_pill::{ShipAction, ShipPill};
+
+/// Debug builds: `ORBIT_DEBUG_THREAD=git:<what>` opens a git surface of
+/// the thread for screenshots: `commit`, `branches` or `links`.
+pub fn debug_git(app: &Entity<AppState>, thread: ThreadId, what: &str, window: &mut Window, cx: &mut App) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    match what {
+        "commit" => crate::review::commit_changes(app.clone(), thread, std::rc::Rc::new(|_, _| {}), window, cx),
+        "branches" => branches::open(app, thread, window, cx),
+        "links" => links::open(app, thread, window, cx),
+        _ => {}
+    }
+}
 
 gpui_kit::actions!(orbit_forge, [GoPullRequests, RefreshForge, SelectNextItem, SelectPreviousItem]);
 

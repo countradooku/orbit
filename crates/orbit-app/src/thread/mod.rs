@@ -417,7 +417,7 @@ impl ThreadView {
                 crate::review::push(app, thread, after, window, cx);
             }
             ShipAction::CreatePullRequest => crate::review::create_pull_request(app, thread, after, window, cx),
-            ShipAction::FixChecks | ShipAction::Merge | ShipAction::View => {}
+            _ => {}
         }
     }
 
@@ -982,6 +982,7 @@ impl ThreadView {
                     }
                 }
                 _ if step == "review" => crate::review::open(self.app.clone(), self.id, window, cx),
+                Some(("git", what)) => crate::forge::debug_git(&self.app, self.id, what, window, cx),
                 _ if step == "terminal" => self.toggle_terminal(window, cx),
                 _ if step == "settings" => window.dispatch_action(Box::new(crate::actions::OpenSettings), cx),
                 // Edit and resend the first message (the dialog only).
@@ -1289,18 +1290,21 @@ impl ThreadView {
                             .text_color(theme.muted_foreground)
                             .when_some(project, |el, p| el.child(p.name.clone()))
                             .child("·")
-                            .child(
+                            .child(crate::forge::branches::control(
+                                &self.app,
+                                id,
                                 crate::project::GitBadge::new(("thread-git", id.0), state.git.get(&WorkspaceRoot::Thread(id)))
                                     .fallback_branch(thread.workspace.branch.clone())
                                     .compact(),
-                            )
+                                cx,
+                            ))
                             .child("·")
                             .child(model),
                     ),
             )
             .when_some(self.ship.clone(), |el, state| {
                 let view = view.clone();
-                el.child(ShipPill::new(("ship-pill", id.0), state).loading(self.ship_busy).on_action(move |action, window, cx| {
+                el.child(ShipPill::new(("ship-pill", id.0), state).git(id).loading(self.ship_busy).on_action(move |action, window, cx| {
                     let _ = view.update(cx, |this, cx| this.ship_action(action, window, cx));
                 }))
             })
@@ -1316,6 +1320,7 @@ impl ThreadView {
                     .tooltip_with_action("Find in thread", &FindInThread, Some("Thread"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
             )
+            .children(crate::forge::links::button(&self.app, id, cx))
             .children(crate::project::runs::header_control(&self.app, id, cx))
             .child(
                 Button::new("toggle-files")
@@ -1509,6 +1514,7 @@ impl Render for ThreadView {
                             .children(self.crew_strip(cx))
                             .children(self.questions.as_ref().map(|q| q.render(cx)))
                             .children(self.render_banner(cx))
+                            .children(crate::review::branch_banner(&self.app, self.id, cx))
                             .child(crate::composer::QueuePanel::new(self.id, &self.composer))
                             .child(self.composer.clone()),
                         cx,

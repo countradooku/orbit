@@ -263,6 +263,19 @@ pub fn open_file(file: &Path, line: Option<u32>, cx: &mut App) {
     report(result, cx);
 }
 
+/// Opens `file` at `line` in the installed editor `id` ("Open with"), or
+/// with the system's default app for [`SYSTEM`].
+pub fn open_file_in(id: &str, file: &Path, line: Option<u32>, cx: &mut App) {
+    let editor = installed(cx).iter().find(|e| e.id == id).cloned();
+    match editor {
+        Some(editor) if id != SYSTEM => {
+            let args = goto_args(editor.goto, file, line);
+            report(spawn(&editor.path, &args, None), cx);
+        }
+        _ => cx.open_with_system(file),
+    }
+}
+
 /// Opens a folder (a worktree, a project) in the preferred editor.
 pub fn open_folder(folder: &Path, cx: &mut App) {
     if let Some(host) = remote_host(cx) {
