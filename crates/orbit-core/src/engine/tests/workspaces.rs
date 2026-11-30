@@ -212,3 +212,43 @@ fn run_targets_start_report_their_exit_and_stop() {
     assert!(workspace(&h, WorkspaceCommand::Stop { thread, target: "Server".into() }).unwrap_err().contains("not running"));
     assert!(workspace(&h, WorkspaceCommand::Run { thread, target: "Nope".into(), cols: 0, rows: 0 }).unwrap_err().contains("no target"));
 }
+
+#[test]
+fn content_search_finds_lines_and_skips_ignored_and_binary_files() {
+    let h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, bytes: &[u8]| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    write("src/lexer.rs", b"fn next_token() {}\n// Token stream\nlet tokens = 1;\n");
+    write("README.md", b"# Tokens\n\nNothing here.\n");
+    write("target/debug/out.rs", b"next_token");
+    write("image.bin", b"next_token\0\0\0");
+    write(".gitignore", b"target/\n");
+    let project = add_project(&h, dir.path());
+    let search = |query: &str, limit: u32| match h.call(Command::Workspace(WorkspaceCommand::SearchContents {
+        root: WorkspaceRoot::Project(project),
+        query: query.into(),
+        limit,
+    })) {
+        Reply::Workspace(WorkspaceReply::Contents(found)) => *found,
+        other => panic!("{other:?}"),
+    };
+    let found = search("token", 50);
+    let lines: Vec<(&str, u32)> = found.matches.iter().map(|m| (m.path.as_str(), m.line)).collect();
+    assert_eq!(lines, vec![("README.md", 1), ("src/lexer.rs", 1), ("src/lexer.rs", 2), ("src/lexer.rs", 3)]);
+    let first = &found.matches[1];
+    let (start, end) = first.ranges[0];
+    assert_eq!(&first.text[start as usize..end as usize], "token");
+    assert!(!found.truncated);
+    // A capital letter makes the search exact.
+    let exact = search("Token", 50);
+    assert_eq!(exact.matches.iter().map(|m| m.line).collect::<Vec<_>>(), vec![1, 2]);
+    // The limit cuts the list and says so.
+    let cut = search("token", 2);
+    assert_eq!(cut.matches.len(), 2);
+    assert!(cut.truncated);
+    assert!(search("   ", 10).matches.is_empty());
+}

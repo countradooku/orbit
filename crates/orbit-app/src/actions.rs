@@ -48,6 +48,8 @@ gpui_kit::actions!(
         RunCommand,
         /// The palette in message-search mode (`#`).
         SearchMessages,
+        /// The palette searching the text of the project's files (`%`).
+        SearchContents,
         // The current thread.
         RenameThread,
         SettleThread,
@@ -134,7 +136,8 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("mod-shift-p", OpenPalette, None),
         bind("mod-k", OpenPalette, None),
         bind("mod-i", GoInbox, None),
-        bind("mod-shift-f", GoFleet, None),
+        bind("mod-alt-f", GoFleet, None),
+        bind("mod-shift-f", SearchContents, None),
         bind("mod-shift-u", GoAutomations, None),
         bind("mod-b", ToggleSidebar, None),
         bind("mod-r", ToggleReview, IN_WORKSPACE),

@@ -38,6 +38,7 @@ fn groups() -> Vec<(&'static str, Vec<Row>)> {
             "Go to",
             vec![
                 row("Search threads and commands", OpenPalette),
+                row("Search project contents", SearchContents),
                 row("New thread", NewThread),
                 row("Inbox", GoInbox),
                 row("Next thread that needs you", NextAttention),

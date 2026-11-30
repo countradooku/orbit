@@ -23,6 +23,7 @@
 //! * **Test** in the script editor runs a command once, bounded (see
 //!   [`try_command`]).
 
+pub(crate) mod contents;
 pub(crate) mod fs;
 mod history;
 mod import;
@@ -134,6 +135,9 @@ impl Orchestrator {
                 }))
             }
             WorkspaceCommand::TryCommand { project, command } => self.try_command(project, command),
+            WorkspaceCommand::SearchContents { root, query, limit } => self.blocking(root, move |dir| {
+                contents::search(&dir, &query, limit).map(|found| WorkspaceReply::Contents(Box::new(found)))
+            }),
         }
     }
 

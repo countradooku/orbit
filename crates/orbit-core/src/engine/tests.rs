@@ -823,6 +823,49 @@ fn clear_starts_a_fresh_session_in_the_same_thread() {
 }
 
 #[test]
+fn restarting_the_agent_keeps_the_conversation_and_resumes_it() {
+    let specs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_with(dir.path().to_owned(), scripted_launcher(|p| format!("echo: {p}"), specs.clone()));
+    let id = h.new_thread();
+    h.send(id, "hello");
+    h.wait("turn", |h| h.thread(id).turns == 1 && h.thread(id).status == ThreadStatus::Idle);
+    let session = h.thread(id).session.clone();
+    assert!(session.is_some());
+    h.call(Command::RestartSession { thread: id });
+    h.wait("the restart notice", |h| {
+        h.items.values().any(|i| matches!(&i.body, ItemBody::Notice { text, .. } if text.starts_with("Restarted the agent")))
+    });
+    assert_eq!(h.thread(id).session, session, "the session id is kept");
+    assert_eq!(specs.lock().unwrap().iter().filter(|s| s.thread == id).count(), 1, "nothing starts until the next message");
+    h.send(id, "after");
+    h.wait("the next turn", |h| h.thread(id).turns == 2 && h.thread(id).status == ThreadStatus::Idle);
+    let specs = specs.lock().unwrap();
+    let ours: Vec<&SessionSpec> = specs.iter().filter(|s| s.thread == id).collect();
+    assert_eq!(ours.len(), 2, "a new process");
+    assert_eq!(ours[1].resume, session, "which resumes the same conversation");
+}
+
+#[test]
+fn restarting_during_a_turn_stops_it_first() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "stuck");
+    h.wait("turn to start", |h| h.thread(id).status == ThreadStatus::Running);
+    // Let the agent's first events land, as Force stop's test does.
+    std::thread::sleep(Duration::from_millis(50));
+    h.call(Command::RestartSession { thread: id });
+    h.wait("stopped", |h| h.thread(id).status == ThreadStatus::Idle && !h.turn_ends(1).is_empty());
+    assert!(h.turn_ends(1)[0].interrupted);
+    h.send(id, "after");
+    h.wait("next turn", |h| h.thread(id).turns == 2 && h.thread(id).status == ThreadStatus::Idle);
+    // Archived threads have nothing to restart.
+    h.call(Command::UpdateThread { id, patch: ThreadPatch { archived: Some(true), ..Default::default() } });
+    let refused = h.engine.call(Command::RestartSession { thread: id }).recv().unwrap();
+    assert!(refused.unwrap_err().contains("archived"));
+}
+
+#[test]
 fn a_second_account_runs_with_its_own_config_dir_and_hands_off() {
     let specs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let dir = tempfile::tempdir().unwrap();

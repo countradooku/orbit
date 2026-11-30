@@ -41,6 +41,9 @@ pub struct ShellPrefs {
     pub window: Option<WindowPlace>,
     /// Ask before quitting while agents work.
     pub confirm_quit: bool,
+    /// What the command palette picked lately and for which queries, to
+    /// rank by (`crate::palette`).
+    pub palette: crate::palette::PaletteMemory,
 }
 
 /// The window's last size, position and state. The position is not used
@@ -81,6 +84,7 @@ impl Default for ShellPrefs {
             display_server: Default::default(),
             window: None,
             confirm_quit: true,
+            palette: crate::palette::PaletteMemory::default(),
         }
     }
 }

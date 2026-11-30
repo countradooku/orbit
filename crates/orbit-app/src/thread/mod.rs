@@ -23,6 +23,7 @@ mod find;
 mod focus;
 mod header;
 mod inspector;
+mod jump;
 mod minimap;
 pub(crate) mod panels;
 mod questions;
@@ -174,6 +175,8 @@ pub struct ThreadView {
     debug_questions: bool,
     /// The header's rename field and width (`header.rs`).
     header: header::HeaderState,
+    /// A palette hit to show once the timeline loads (`jump.rs`).
+    pending_jump: Option<(ItemId, String)>,
     busy: bool,
     _ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -265,6 +268,7 @@ impl ThreadView {
             debug_steps: if cfg!(debug_assertions) { std::env::var("ORBIT_DEBUG_THREAD").ok() } else { None },
             debug_questions: false,
             header: Default::default(),
+            pending_jump: None,
             busy: false,
             _ticker: None,
             _subscriptions: subscriptions,
@@ -1264,6 +1268,7 @@ impl Render for ThreadView {
             let view = cx.entity();
             window.defer(cx, move |window, cx| view.update(cx, |this, cx| this.run_debug_steps(&steps, window, cx)));
         }
+        self.run_pending_jump(window, cx);
         let theme = cx.theme().clone();
         let view = cx.weak_entity();
         let rows = self.rows.clone();

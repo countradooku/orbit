@@ -244,6 +244,29 @@ impl Orchestrator {
         Ok(Reply::Done)
     }
 
+    /// Ends the thread's agent process and keeps its session id, so the next
+    /// message starts the agent again on the same conversation (picking up
+    /// changed skills, plugins and MCP servers). A running turn ends as
+    /// stopped, like Force stop.
+    pub(crate) fn restart_session(&mut self, thread: ThreadId) -> CommandResult {
+        let t = self.store.thread(thread).ok_or("That thread no longer exists.")?;
+        if t.archived {
+            return Err("This thread is archived. Unarchive it to continue.".into());
+        }
+        let running = self.runtimes.get(&thread).is_some_and(|r| r.turn.is_some());
+        if running {
+            self.force_stop(thread)?;
+        } else if let Some(session) = self.runtimes.get_mut(&thread).and_then(|r| r.session.take()) {
+            session.send(SessionInput::Shutdown);
+        }
+        self.notice(
+            thread,
+            NoticeLevel::Info,
+            "Restarted the agent. Your next message starts it again, and it keeps this conversation.".into(),
+        );
+        Ok(Reply::Done)
+    }
+
     /// `/clear` and its aliases, typed alone, start a fresh session instead
     /// of reaching the agent. Returns the command's result when it was one.
     pub(crate) fn intercept_clear(&mut self, thread: ThreadId, text: &str, attachments: &[Attachment]) -> Option<CommandResult> {
