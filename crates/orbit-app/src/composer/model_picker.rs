@@ -171,7 +171,7 @@ impl Composer {
         let rows = rows(&providers, &favourites, &query, &self.model_picker.rail);
         let current = rows.iter().position(|(p, m)| is_current(&self.config, p, m)).unwrap_or(0);
         self.model_picker.selected = current;
-        self.model_picker.scroll.scroll_to_item(current);
+        self.model_picker.scroll.scroll_to_item(row_child_index(current));
     }
 
     /// Picks the highlighted model of the rows shown.
