@@ -96,6 +96,22 @@ fn chosen_files_commit_on_a_new_branch_and_push_with_progress() {
 }
 
 #[test]
+fn a_failed_commit_on_a_new_branch_leaves_the_checkout_as_it_was() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = repo_with_remote(tmp.path());
+    std::fs::write(work.join("new.txt"), "new\n").unwrap();
+    let h = Harness::new();
+    let (_, thread) = project_thread(&h, &work);
+    // README.md hasn't changed, so there is nothing of it to commit.
+    let commit =
+        GitCommand::Commit { thread, message: "Nothing".into(), paths: vec!["README.md".into()], branch: Some("orbit/empty".into()), push: false };
+    assert!(git_call(&h, commit).is_err());
+    assert_eq!(git(&work, &["branch", "--show-current"]), "main", "back on the branch it was on");
+    assert_eq!(git(&work, &["branch", "--list", "orbit/empty"]), "", "the empty branch is gone");
+    assert_eq!(git(&work, &["status", "--porcelain"]), "?? new.txt", "the changes stay");
+}
+
+#[test]
 fn branches_switch_create_and_track_remote_ones() {
     let tmp = tempfile::tempdir().unwrap();
     let work = repo_with_remote(tmp.path());

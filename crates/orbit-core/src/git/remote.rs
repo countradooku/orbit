@@ -109,10 +109,26 @@ impl Git {
         if message.trim().is_empty() {
             return Err(GitError::Invalid("commit message is empty".into()));
         }
-        if let Some(branch) = branch {
-            self.check_branch_name(root, branch).await?;
-            self.git(root, ["switch", "-q", "-c", branch]).await?;
+        let Some(branch) = branch else { return self.commit_chosen(repo, root, message, paths).await };
+        self.check_branch_name(root, branch).await?;
+        // Where to go back to if the commit fails: the branch, or the commit
+        // of a detached HEAD.
+        let before = match self.current_branch(repo).await? {
+            Some(name) => vec!["switch".to_owned(), "-q".into(), name],
+            None => vec!["switch".to_owned(), "-q".into(), "--detach".into(), first_line(&self.git(root, ["rev-parse", "HEAD"]).await?)],
+        };
+        self.git(root, ["switch", "-q", "-c", branch]).await?;
+        let result = self.commit_chosen(repo, root, message, paths).await;
+        if result.is_err() {
+            // The new branch has nothing on it yet: leave the checkout as it was.
+            let _ = self.git(root, &before).await;
+            let _ = self.git(root, ["branch", "-q", "-D", branch]).await;
         }
+        result
+    }
+
+    /// Commits `paths` (every change when empty) on the current branch.
+    async fn commit_chosen(&self, repo: &Path, root: &Path, message: &str, paths: &[String]) -> Result<CommitResult> {
         if paths.is_empty() {
             return self.commit(repo, message, false).await;
         }
