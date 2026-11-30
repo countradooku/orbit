@@ -1,8 +1,9 @@
 //! Worktrees as the user lets them go:
 //!
 //! * **Deleting a thread** says what happens to its worktree: removed with
-//!   it (a checkbox, on by Settings › Workspace & Git), kept because another
-//!   thread works in it, and how many uncommitted changes go with it.
+//!   it (a checkbox, on by Settings › Workspace & Git unless it has
+//!   uncommitted changes), kept because another thread works in it, and how
+//!   many uncommitted changes go with it.
 //! * **Settings › Workspace & Git** previews what the cleanup policies would
 //!   remove now ("Would remove 3 worktrees, 1.2 GB"), and cleans up on
 //!   request. The preview is read again when the policies change and when
@@ -76,7 +77,7 @@ struct DeleteWorktree {
 }
 
 fn open_delete(app: Entity<AppState>, id: ThreadId, title: String, worktree: Option<DeleteWorktree>, window: &mut Window, cx: &mut App) {
-    let remove = Rc::new(Cell::new(crate::settings::get(cx).maintenance.worktrees.with_thread));
+    let remove = Rc::new(Cell::new(remove_by_default(crate::settings::get(cx).maintenance.worktrees.with_thread, worktree.as_ref())));
     window.open_alert_dialog(cx, move |alert, _, cx| {
         let (app, remove, worktree) = (app.clone(), remove.clone(), worktree.clone());
         let theme = cx.theme().clone();
@@ -122,6 +123,13 @@ fn open_delete(app: Entity<AppState>, id: ThreadId, title: String, worktree: Opt
                 true
             })
     });
+}
+
+/// Whether the dialog's checkbox starts ticked: as the "With its thread"
+/// policy would do it, which never takes uncommitted changes. Losing them
+/// takes a tick of the user's own.
+fn remove_by_default(with_thread: bool, worktree: Option<&DeleteWorktree>) -> bool {
+    with_thread && worktree.is_some_and(|w| w.changed == 0)
 }
 
 /// The line under the checkbox: what removing (or keeping) means.
@@ -320,7 +328,7 @@ fn clean_now(app: &Entity<AppState>, window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's `test` attribute would shadow the built-in one.
-    use super::{preview_line, worktree_consequence};
+    use super::{DeleteWorktree, preview_line, remove_by_default, worktree_consequence};
     use orbit_proto::{CleanupCandidate, CleanupReason, WorktreeCleanupReport};
 
     #[test]
@@ -338,5 +346,13 @@ mod tests {
         assert_eq!(preview_line(&WorktreeCleanupReport::default()), "Nothing to remove now.");
         assert_eq!(worktree_consequence(true, 3), "3 uncommitted changes in it are lost.");
         assert_eq!(worktree_consequence(false, 3), "The worktree and its branch stay on disk.");
+    }
+
+    #[test]
+    fn the_dialog_never_offers_to_lose_uncommitted_changes_by_default() {
+        let worktree = |changed| DeleteWorktree { branch: None, sharing: None, changed };
+        assert!(remove_by_default(true, Some(&worktree(0))));
+        assert!(!remove_by_default(true, Some(&worktree(2))), "losing changes takes the user's own tick");
+        assert!(!remove_by_default(false, Some(&worktree(0))));
     }
 }
