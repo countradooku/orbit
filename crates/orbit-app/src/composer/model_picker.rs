@@ -357,7 +357,7 @@ fn render_option(option: &OptionDescriptor, config: &ThreadConfig, this: &WeakEn
                         .py_1()
                         .rounded(theme.radius)
                         .text_center()
-                        .text_xs()
+                        .text_sm()
                         .cursor_default()
                         .when(selected, |el| el.bg(theme.background).shadow_xs().font_weight(FontWeight::MEDIUM))
                         .when(!selected, |el| {

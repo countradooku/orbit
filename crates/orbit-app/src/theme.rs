@@ -42,6 +42,9 @@ pub const ORBIT_LIGHT: &str = "Orbit Light";
 pub const ORBIT_DARK: &str = "Orbit Dark";
 
 /// The base font at 100 % zoom; the whole interface is derived from it.
+/// At 14 the rem's `text_sm` is 12.25px (row text) and `text_xs` 10.5px
+/// (metadata). Debug builds take `ORBIT_DEBUG_BASE_FONT` instead, to compare
+/// sizes in screenshots.
 const BASE_FONT: f32 = 14.;
 const RADIUS: f32 = 8.;
 const RADIUS_LG: f32 = 12.;
@@ -125,7 +128,7 @@ pub fn apply(settings: &AppearanceSettings, window: Option<&mut Window>, cx: &mu
     Theme::update(cx, |theme| {
         let config = if theme.mode.is_dark() { theme.dark_theme.clone() } else { theme.light_theme.clone() };
         // Zoom is one setting: the rem follows the base font.
-        theme.font_size = px((BASE_FONT * scale).round());
+        theme.font_size = px((base_font() * scale).round());
         theme.mono_font_size = px((code * scale).round());
         if config.radius.is_none() {
             theme.radius = px(RADIUS);
@@ -134,4 +137,10 @@ pub fn apply(settings: &AppearanceSettings, window: Option<&mut Window>, cx: &mu
             theme.radius_lg = px(RADIUS_LG);
         }
     });
+}
+
+/// [`BASE_FONT`], or in debug builds `ORBIT_DEBUG_BASE_FONT` when it is set.
+fn base_font() -> f32 {
+    let debug = if cfg!(debug_assertions) { std::env::var("ORBIT_DEBUG_BASE_FONT").ok() } else { None };
+    debug.and_then(|v| v.parse::<f32>().ok()).filter(|v| (10.0..=24.0).contains(v)).unwrap_or(BASE_FONT)
 }

@@ -907,7 +907,7 @@ impl Sidebar {
                         .px_2()
                         .gap_2()
                         .rounded(theme.radius)
-                        .text_xs()
+                        .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.sidebar_foreground)
                         .cursor_default()
