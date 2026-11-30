@@ -312,9 +312,17 @@ fn actions(this: &ThreadView, weak: &WeakEntity<ThreadView>, request: &AgentRequ
     if let Some(feedback) = this.feedback.as_ref().filter(|f| f.request == id) {
         let (send, cancel) = (weak.clone(), weak.clone());
         let input = feedback.input.clone();
+        let escape = weak.clone();
         return h_flex()
             .gap_2()
             .pt_1()
+            // Esc closes the field, as it closes the message editor.
+            .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    let _ = escape.update(cx, |this, cx| this.close_feedback(window, cx));
+                }
+            })
             .child(div().flex_1().min_w_0().child(Input::new(&feedback.input).small()))
             .child(Button::new(("feedback-cancel", id.0)).ghost().small().label("Cancel").on_click(move |_, window, cx| {
                 let _ = cancel.update(cx, |this, cx| this.close_feedback(window, cx));
