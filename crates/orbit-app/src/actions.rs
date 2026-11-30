@@ -143,8 +143,11 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("mod-r", ToggleReview, IN_WORKSPACE),
         bind("mod-,", OpenSettings, None),
         // `mod-o` opens the thread in the editor, as in T3 Code and most
-        // editors' "open"; adding a project has no default key.
+        // editors' "open"; `mod-shift-o` adds a project (inside the preview
+        // browser the same chord opens the page in the system browser: the
+        // deeper context wins there).
         bind("mod-o", OpenInEditor, IN_WORKSPACE),
+        bind("mod-shift-o", AddProject, IN_WORKSPACE),
         bind("mod-.", StopTurn, IN_WORKSPACE),
         bind("ctrl-tab", NextThread, None),
         bind("ctrl-shift-tab", PreviousThread, None),
