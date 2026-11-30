@@ -314,6 +314,13 @@ pub enum AgentEvent {
     /// Streamed tool output (long-running commands).
     ToolOutput { call_id: String, text: String },
     ToolFinished { call_id: String, output: String, is_error: bool, exit_code: Option<i32>, files: Vec<FileChange> },
+    /// The call returned at once but its work goes on in the background (a
+    /// background subagent). It stays running past the end of its turn
+    /// until [`Self::ToolFinished`] or [`Self::ToolStopped`] arrives for it,
+    /// or the session exits.
+    ToolBackgrounded { call_id: String },
+    /// A background call was stopped before it finished.
+    ToolStopped { call_id: String },
     /// The agent's todo list or plan steps.
     Plan(Vec<PlanStep>),
     /// The agent needs the user. Answer with [`SessionInput::Resolve`].

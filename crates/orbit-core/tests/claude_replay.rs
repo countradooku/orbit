@@ -129,6 +129,8 @@ fn sig(e: &AgentEvent) -> String {
                 files.iter().map(|f| format!("{:?}+{}-{}", f.kind, f.additions, f.deletions)).collect();
             format!("ToolFinished {call_id} error={is_error} exit={exit_code:?} files={files:?}")
         }
+        AgentEvent::ToolBackgrounded { call_id } => format!("ToolBackgrounded {call_id}"),
+        AgentEvent::ToolStopped { call_id } => format!("ToolStopped {call_id}"),
         AgentEvent::Plan(steps) => {
             let s: Vec<String> = steps.iter().map(|s| format!("{:?}:{}", s.state, s.text)).collect();
             format!("Plan {s:?}")
@@ -449,6 +451,31 @@ fn approving_a_plan_is_reported_to_the_session() {
     assert_eq!(perm["type"].as_str(), Some("setMode"));
     assert_eq!(perm["mode"].as_str(), Some("acceptEdits"), "the thread's access level");
     assert_eq!(perm["destination"].as_str(), Some("session"));
+}
+
+#[test]
+fn background_subagents_run_until_their_notification() {
+    let r = replay("background_subagent.jsonl", "/repo");
+    let s = filtered(&r);
+    let pos = |needle: &str| s.iter().position(|e| e == needle).unwrap_or_else(|| panic!("no {needle:?} in {s:#?}"));
+    // The launch result keeps both calls running, and its text (ids meant
+    // for the model) is never shown.
+    let first = pos("ToolBackgrounded toolu_bg");
+    let second = pos("ToolBackgrounded toolu_bg2");
+    let turn_end = s.iter().position(|e| e.starts_with("TurnFinished")).expect("the turn ends");
+    assert!(first < turn_end && second < turn_end, "{s:#?}");
+    assert!(!s.iter().any(|e| e.starts_with("ToolFinished toolu_bg2")), "a stopped agent never reads as done");
+    // Steps after the turn still reach the card, then the notification ends it.
+    assert!(pos("ToolOutput toolu_bg \"Grep: todo\\n\"") > turn_end);
+    assert!(pos("ToolFinished toolu_bg error=false exit=None files=[]") > turn_end);
+    assert!(pos("ToolStopped toolu_bg2") > turn_end);
+    let summary = r.events.iter().find_map(|e| match e {
+        AgentEvent::ToolFinished { call_id, output, .. } if call_id == "toolu_bg" => Some(output.as_str()),
+        _ => None,
+    });
+    assert_eq!(summary, Some("Found 3 gaps."));
+    // Notifications for calls Orbit didn't keep open (background shells) are ignored.
+    assert!(!s.iter().any(|e| e.contains("toolu_shell")), "{s:#?}");
 }
 
 #[test]

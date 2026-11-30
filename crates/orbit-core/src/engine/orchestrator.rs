@@ -111,6 +111,9 @@ pub(crate) struct Runtime {
     pub(crate) last_active: Option<Instant>,
     /// Context from the previous provider, sent with the next prompt.
     pub(crate) handoff: Option<String>,
+    /// Tool calls still working in the background after their turn ended
+    /// (background subagents), by call id.
+    pub(crate) background: HashMap<String, ItemId>,
 }
 
 pub struct Orchestrator {
@@ -506,7 +509,7 @@ impl Orchestrator {
                 }
             }
             if !self.open.contains(&id) && self.runtimes.get(&id).is_none_or(|r| r.turn.is_none()) {
-                self.store.unload_timeline(id);
+                self.unload_timeline(id);
             }
         }
         self.rearm_quota_resets();
@@ -684,7 +687,7 @@ impl Orchestrator {
                 self.usage_after_checkpoint(thread);
                 self.start_next_queued(thread);
                 if !self.open.contains(&thread) && self.runtimes.get(&thread).is_none_or(|r| r.turn.is_none()) {
-                    self.store.unload_timeline(thread);
+                    self.unload_timeline(thread);
                 }
             }
             Internal::WorktreeReady { thread, result, setup_log } => {
@@ -802,7 +805,7 @@ impl Orchestrator {
                 let busy = self.runtimes.get(&id).is_some_and(|r| r.turn.is_some());
                 if !busy {
                     self.flush_thread(id);
-                    self.store.unload_timeline(id);
+                    self.unload_timeline(id);
                 }
                 Ok(Reply::Done)
             }
@@ -1594,7 +1597,7 @@ impl Orchestrator {
         }
         if !self.open.contains(&thread_id) && self.runtimes.get(&thread_id).is_none_or(|r| r.turn.is_none()) {
             self.flush_thread(thread_id);
-            self.store.unload_timeline(thread_id);
+            self.unload_timeline(thread_id);
         }
     }
 
@@ -1735,10 +1738,31 @@ impl Orchestrator {
                 }
                 item.status = if is_error { ItemStatus::Failed } else { ItemStatus::Done };
                 self.put_item(thread_id, item);
+                if let Some(runtime) = self.runtimes.get_mut(&thread_id) {
+                    runtime.background.remove(&call_id);
+                }
                 if let Some(turn) = self.runtimes.get_mut(&thread_id).and_then(|r| r.turn.as_mut()) {
                     for file in files {
                         merge_file_change(&mut turn.files, file);
                     }
+                }
+            }
+            AgentEvent::ToolBackgrounded { call_id } => {
+                // Move the call out of its turn, so the turn's end doesn't
+                // settle it, while it stays findable for its result.
+                let Some(runtime) = self.runtimes.get_mut(&thread_id) else { return };
+                let Some(id) = runtime.turn.as_mut().and_then(|t| t.tools.remove(&call_id)) else { return };
+                runtime.background.insert(call_id, id);
+            }
+            AgentEvent::ToolStopped { call_id } => {
+                let Some(id) = self.runtimes.get_mut(&thread_id).and_then(|r| r.background.remove(&call_id)) else {
+                    return;
+                };
+                if let Some(mut item) = self.item(thread_id, id)
+                    && item.status == ItemStatus::Streaming
+                {
+                    item.status = ItemStatus::Cancelled;
+                    self.put_item(thread_id, item);
                 }
             }
             AgentEvent::Plan(steps) => {
@@ -1818,8 +1842,21 @@ impl Orchestrator {
             }
             AgentEvent::TitleChanged(title) => self.update_thread(thread_id, |t| t.title = title),
             AgentEvent::Exited { error } => {
-                if let Some(runtime) = self.runtimes.get_mut(&thread_id) {
-                    runtime.session = None;
+                let background: Vec<ItemId> = match self.runtimes.get_mut(&thread_id) {
+                    Some(runtime) => {
+                        runtime.session = None;
+                        runtime.background.drain().map(|(_, id)| id).collect()
+                    }
+                    None => Vec::new(),
+                };
+                // Background work dies with its session.
+                for id in background {
+                    if let Some(mut item) = self.item(thread_id, id)
+                        && item.status == ItemStatus::Streaming
+                    {
+                        item.status = ItemStatus::Cancelled;
+                        self.put_item(thread_id, item);
+                    }
                 }
                 let busy = self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some());
                 if busy {
@@ -1833,12 +1870,27 @@ impl Orchestrator {
         }
     }
 
+    /// Releases a thread's timeline unless work still streams into it: a
+    /// reload settles streaming items of idle threads as cancelled, which
+    /// would wrongly stop background subagents.
+    pub(crate) fn unload_timeline(&mut self, thread: ThreadId) {
+        if self.runtimes.get(&thread).is_some_and(|r| !r.background.is_empty()) {
+            return;
+        }
+        self.store.unload_timeline(thread);
+    }
+
     pub(crate) fn active_turn_number(&self, thread: ThreadId) -> Option<u32> {
         self.runtimes.get(&thread)?.turn.as_ref().map(|t| t.number)
     }
 
     pub(crate) fn tool_item(&self, thread: ThreadId, call_id: &str) -> Option<ItemId> {
-        self.runtimes.get(&thread)?.turn.as_ref()?.tools.get(call_id).copied()
+        let runtime = self.runtimes.get(&thread)?;
+        runtime
+            .turn
+            .as_ref()
+            .and_then(|t| t.tools.get(call_id).copied())
+            .or_else(|| runtime.background.get(call_id).copied())
     }
 
     /// The timeline item for a streamed block, created on first use.

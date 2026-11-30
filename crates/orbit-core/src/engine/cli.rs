@@ -158,7 +158,7 @@ impl Orchestrator {
         self.emit(Event::TimelineMark { thread: id, mark });
         let busy = self.runtimes.get(&id).is_some_and(|r| r.turn.is_some());
         if !was_loaded && !busy && !self.open.contains(&id) {
-            self.store.unload_timeline(id);
+            self.unload_timeline(id);
         }
         Ok(Reply::Timeline { items, mark })
     }

@@ -50,7 +50,9 @@ impl Orchestrator {
                     None => watch.open_tools.push((call.call_id.clone(), title)),
                 }
             }
-            AgentEvent::ToolFinished { call_id, .. } => watch.open_tools.retain(|(id, _)| id != call_id),
+            AgentEvent::ToolFinished { call_id, .. } | AgentEvent::ToolBackgrounded { call_id } => {
+                watch.open_tools.retain(|(id, _)| id != call_id)
+            }
             _ => {}
         }
         if watch.signal(now, ms) {

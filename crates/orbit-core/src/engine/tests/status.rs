@@ -9,7 +9,7 @@ use orbit_proto::*;
 
 use super::fake_launcher;
 use crate::engine::{EventRx, Internal, Orchestrator};
-use crate::provider::{AgentEvent, BlockKind};
+use crate::provider::{AgentEvent, BlockKind, TurnOutcome};
 use crate::status::hook::HookMessage;
 use crate::status::term::{HookCall, TermWatch};
 use crate::status::{ClockWatch, silence_threshold};
@@ -242,6 +242,64 @@ fn an_exit_outside_a_turn_settles_requests_left_behind() {
         let thread = r.o.store.thread(id).unwrap();
         assert_eq!(thread.status, ThreadStatus::Idle, "not waiting on an agent that is gone");
         assert!(thread.pending.is_empty());
+    });
+}
+
+fn task(call_id: &str) -> ToolCall {
+    ToolCall {
+        call_id: call_id.into(),
+        kind: ToolKind::Task,
+        name: "Agent".into(),
+        title: "Map the gaps".into(),
+        input: String::new(),
+        output: String::new(),
+        output_blob: None,
+        exit_code: None,
+        files: vec![],
+    }
+}
+
+#[test]
+fn a_background_subagent_keeps_running_after_its_turn_until_it_reports() {
+    run(async || {
+        let mut r = Rig::new();
+        let id = r.thread();
+        r.send(id, "hang").await;
+        for call_id in ["bg1", "bg2"] {
+            r.agent_tx.send((id, AgentEvent::ToolStarted(task(call_id)))).unwrap();
+            r.agent_tx.send((id, AgentEvent::ToolBackgrounded { call_id: call_id.into() })).unwrap();
+        }
+        r.agent_tx
+            .send((id, AgentEvent::TurnFinished { outcome: TurnOutcome::Completed, usage: Usage::default(), duration_ms: 1 }))
+            .unwrap();
+        r.pump().await;
+        let bg1 = r.o.tool_item(id, "bg1").expect("still tracked after its turn");
+        let bg2 = r.o.tool_item(id, "bg2").unwrap();
+        assert_eq!(r.o.item(id, bg1).unwrap().status, ItemStatus::Streaming, "not done when only launched");
+        // Its steps still arrive, then the notification finishes it with the summary.
+        r.agent_tx.send((id, AgentEvent::ToolOutput { call_id: "bg1".into(), text: "Grep: todo\n".into() })).unwrap();
+        r.agent_tx
+            .send((
+                id,
+                AgentEvent::ToolFinished {
+                    call_id: "bg1".into(),
+                    output: "Found 3 gaps.".into(),
+                    is_error: false,
+                    exit_code: None,
+                    files: vec![],
+                },
+            ))
+            .unwrap();
+        r.pump().await;
+        let done = r.o.item(id, bg1).unwrap();
+        assert_eq!(done.status, ItemStatus::Done);
+        let ItemBody::Tool(call) = &done.body else { panic!() };
+        assert_eq!(call.output, "Found 3 gaps.");
+        assert!(r.o.tool_item(id, "bg1").is_none(), "forgotten once finished");
+        // The other one dies with its session: stopped, never done.
+        r.agent_tx.send((id, AgentEvent::Exited { error: None })).unwrap();
+        r.pump().await;
+        assert_eq!(r.o.item(id, bg2).unwrap().status, ItemStatus::Cancelled);
     });
 }
 

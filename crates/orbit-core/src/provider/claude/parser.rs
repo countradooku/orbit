@@ -108,6 +108,13 @@ struct Frame<'a> {
     max_retries: Option<u32>,
     #[serde(borrow, default)]
     compact_metadata: Option<CompactMeta<'a>>,
+    // task_started / task_notification (background subagents)
+    #[serde(borrow, default)]
+    tool_use_id: Option<Cow<'a, str>>,
+    #[serde(default)]
+    is_backgrounded: Option<bool>,
+    #[serde(borrow, default)]
+    summary: Option<Cow<'a, str>>,
     // command_lifecycle
     #[serde(borrow, default)]
     command_uuid: Option<Cow<'a, str>>,
@@ -500,6 +507,9 @@ pub struct Parser {
     message: Option<Message>,
     /// Tool names by call id, to finish calls and read their results.
     tools: HashMap<String, String>,
+    /// Subagent calls Claude Code runs in the background: their tool
+    /// result only says they started, and `task_notification` ends them.
+    background: HashSet<String>,
     requests: HashMap<String, Pending>,
     started_prompts: HashSet<String>,
     last_assistant: Option<String>,
@@ -529,6 +539,7 @@ impl Parser {
             turn: None,
             message: None,
             tools: HashMap::new(),
+            background: HashSet::new(),
             requests: HashMap::new(),
             started_prompts: HashSet::new(),
             last_assistant: None,
@@ -836,6 +847,16 @@ impl Parser {
             let Some(call_id) = r.tool_use_id.as_deref() else { continue };
             let name = self.tools.remove(call_id).unwrap_or_default();
             let output = r.content.as_ref().map(content_text).unwrap_or_default();
+            // A background subagent's result only says it was launched (with
+            // ids meant for the model): keep the call running, without that text.
+            if !r.is_error
+                && tools::kind_of(&name) == ToolKind::Task
+                && (self.background.contains(call_id) || output.starts_with("Async agent launched"))
+            {
+                self.background.insert(call_id.to_owned());
+                out.events.push(AgentEvent::ToolBackgrounded { call_id: call_id.to_owned() });
+                continue;
+            }
             let files = match (&f.tool_use_result, results.len()) {
                 (Some(res), 1) => tools::result_changes(&name, res.as_raw_str()).unwrap_or_default(),
                 _ => Vec::new(),
@@ -912,6 +933,30 @@ impl Parser {
                     catalog.info.slash_commands = next;
                     catalog::remember(catalog);
                     out.events.push(AgentEvent::Catalog(catalog.info.clone()));
+                }
+            }
+            "task_started" => {
+                if f.is_backgrounded == Some(true)
+                    && let Some(id) = f.tool_use_id.as_deref()
+                {
+                    self.background.insert(id.to_owned());
+                }
+            }
+            "task_notification" => {
+                let Some(id) = f.tool_use_id.as_deref() else { return };
+                if !self.background.remove(id) {
+                    return; // not a call Orbit kept open (a background shell, or already ended)
+                }
+                let call_id = id.to_owned();
+                match f.status.as_deref() {
+                    Some("stopped") => out.events.push(AgentEvent::ToolStopped { call_id }),
+                    status => out.events.push(AgentEvent::ToolFinished {
+                        call_id,
+                        output: f.summary.as_deref().unwrap_or_default().to_owned(),
+                        is_error: status == Some("failed"),
+                        exit_code: None,
+                        files: Vec::new(),
+                    }),
                 }
             }
             "session_title_changed" => {
