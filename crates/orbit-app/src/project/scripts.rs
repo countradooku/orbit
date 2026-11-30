@@ -508,7 +508,9 @@ fn action_words(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // Not `super::*`: GPUI's `test` attribute would shadow the built-in one.
+    use super::{action_words, is_function_key, name_problem, records};
+    use gpui_kit::{Keystroke, OperatingSystem};
 
     #[test]
     fn names_are_checked_against_the_setup_run_and_the_other_targets() {

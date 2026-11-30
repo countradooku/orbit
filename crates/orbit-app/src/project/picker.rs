@@ -400,7 +400,10 @@ pub fn place_from(thread: &Thread, same_worktree: bool) -> (Place, Option<String
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // Not `super::*`: GPUI's `test` attribute would shadow the built-in one.
+    use super::{Place, new_thread_commands, place_from, previous_worktrees, sort_branches, worktree_detail, worktree_label};
+    use gpui_kit::SharedString;
+    use orbit_proto::{ProjectId, Thread, Workspace, WorktreeEntry};
 
     fn entry(path: &str, active_ms: u64, exists: bool, changed: Option<u32>) -> WorktreeEntry {
         WorktreeEntry { path: path.into(), active_ms, exists, changed, branch: Some(format!("orbit/{path}")), ..Default::default() }

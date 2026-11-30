@@ -193,7 +193,7 @@ mod tests {
             codex: Some(home.path().join(".codex").join("sessions")),
             pi: Some(home.path().join(".pi").join("agent").join("sessions")),
         };
-        let found = find_repos(&dirs, &[gamma.clone()], SystemTime::now());
+        let found = find_repos(&dirs, std::slice::from_ref(&gamma), SystemTime::now());
         let mut names: Vec<(&str, u32, &[ProviderKind])> = found.iter().map(|r| (r.name.as_str(), r.sessions, r.agents.as_slice())).collect();
         names.sort_by_key(|(n, _, _)| *n);
         assert_eq!(names, vec![("alpha", 2, &[ProviderKind::Claude][..]), ("beta", 1, &[ProviderKind::Codex][..])]);

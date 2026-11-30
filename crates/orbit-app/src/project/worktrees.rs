@@ -317,7 +317,9 @@ fn clean_now(app: &Entity<AppState>, window: &mut Window, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // Not `super::*`: GPUI's `test` attribute would shadow the built-in one.
+    use super::{preview_line, worktree_consequence};
+    use orbit_proto::{CleanupCandidate, CleanupReason, WorktreeCleanupReport};
 
     #[test]
     fn the_preview_and_the_dialog_say_what_goes() {

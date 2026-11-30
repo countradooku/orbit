@@ -150,7 +150,10 @@ pub(crate) fn card(view: &Entity<ThreadView>, cx: &mut App) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // Not `super::*`: GPUI's `test` attribute would shadow the built-in one.
+    use super::{Phase, phase};
+    use orbit_net::state::ClientState;
+    use orbit_proto::{ProjectId, SETUP_TARGET, TargetRun, TargetStatus, Thread, ThreadId, ThreadStatus};
 
     #[test]
     fn the_card_follows_what_the_thread_waits_for() {
