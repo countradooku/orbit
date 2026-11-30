@@ -111,6 +111,9 @@ pub(crate) struct Runtime {
     /// Tool calls still working in the background after their turn ended
     /// (background subagents), by call id.
     pub(crate) background: HashMap<String, ItemId>,
+    /// The queue waits for [`Command::ResumeQueue`]: the user stopped the
+    /// turn ahead of it, or the host restarted with messages queued.
+    pub(crate) queue_held: bool,
 }
 
 pub struct Orchestrator {
@@ -504,9 +507,18 @@ impl Orchestrator {
                 // A thread waiting out a usage limit keeps its queue until
                 // the reset (re-armed below), which retries the limited turn
                 // and then sends the queue; sending now would only hit the
-                // limit again.
-                if !matches!(thread.status, ThreadStatus::RateLimited { .. }) {
-                    self.start_next_queued(id);
+                // limit again. Any other queue waits for the user to resume
+                // it: it was written for a turn the restart cut short.
+                if count > 0 && !matches!(thread.status, ThreadStatus::RateLimited { .. }) {
+                    if let Some(runtime) = self.runtimes.get_mut(&id) {
+                        runtime.queue_held = true;
+                    }
+                    let held = match count {
+                        1 => "Orbit restarted with a message queued. It waits until you resume the queue.".to_owned(),
+                        n => format!("Orbit restarted with {n} messages queued. They wait until you resume the queue."),
+                    };
+                    self.notice(id, NoticeLevel::Info, held);
+                    self.publish_live(id);
                 }
             }
             if !self.open.contains(&id) && self.runtimes.get(&id).is_none_or(|r| r.turn.is_none()) {
@@ -788,8 +800,15 @@ impl Orchestrator {
             Command::Send { thread, text, attachments, steer } => self.send(thread, text, attachments, steer),
             Command::EditQueued { thread, item, text } => self.edit_queued(thread, item, text),
             Command::EditAndResend { thread, item, text } => self.edit_and_resend(thread, item, text),
-            Command::Interrupt { thread } => self.interrupt(thread),
-            Command::ForceStop { thread } => self.force_stop(thread),
+            Command::Interrupt { thread } => {
+                self.hold_queue(thread);
+                self.interrupt(thread)
+            }
+            Command::ForceStop { thread } => {
+                self.hold_queue(thread);
+                self.force_stop(thread)
+            }
+            Command::ResumeQueue { thread } => self.resume_queue(thread),
             Command::Retry { thread } => self.retry(thread),
             Command::ReadBlob { hash } => futures_block_on(self.read_blob(hash)),
             Command::Resolve { thread, request, decision } => self.resolve_guarded(thread, request, decision),
@@ -1317,7 +1336,9 @@ impl Orchestrator {
         let limited = matches!(self.store.thread(thread_id).map(|t| &t.status), Some(ThreadStatus::RateLimited { .. }));
         // A worktree being made (or set up) holds the queue until it's ready.
         let starting = self.store.thread(thread_id).is_some_and(|t| t.status == ThreadStatus::Starting);
-        if limited || starting || self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some()) {
+        // A Stop or a restart holds it until the user resumes it.
+        let held = self.runtimes.get(&thread_id).is_some_and(|r| r.queue_held);
+        if limited || starting || held || self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some()) {
             return;
         }
         let Some(next) = self.runtimes.get_mut(&thread_id).and_then(|r| r.queue.pop_front()) else { return };
@@ -1328,6 +1349,8 @@ impl Orchestrator {
     }
 
     pub(crate) fn edit_queued(&mut self, thread: ThreadId, item_id: ItemId, text: String) -> CommandResult {
+        // A held queue waits on an idle thread whose timeline may be unloaded.
+        self.store.load_timeline(thread).map_err(|e| e.to_string())?;
         let item = self.item(thread, item_id).ok_or("That message no longer exists.")?;
         if item.status != ItemStatus::Queued {
             return Err("That message was already sent.".into());
@@ -1338,10 +1361,12 @@ impl Orchestrator {
             }
             self.update_thread(thread, |t| t.queued = t.queued.saturating_sub(1));
             self.emit(Event::ItemRemoved { thread, item: item_id });
+            self.release_empty_hold(thread);
         } else if let ItemBody::User(mut message) = item.body {
             message.text = text;
             self.put_item(thread, Item { body: ItemBody::User(message), ..item });
         }
+        self.release_idle_timeline(thread);
         Ok(Reply::Done)
     }
 

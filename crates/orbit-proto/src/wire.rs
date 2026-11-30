@@ -409,6 +409,9 @@ pub enum Command {
     /// Branches, commit, pull, sync, publish and init on a thread's
     /// checkout; see [`crate::GitCommand`].
     Git(crate::git::GitCommand),
+    /// Sends the queued messages a Stop or a restart held, oldest first.
+    /// Replies `Done`; a thread with nothing held is left as it is.
+    ResumeQueue { thread: ThreadId },
 }
 
 /// Storage upkeep on request (Settings › Maintenance).
@@ -665,6 +668,7 @@ mod tests {
                     last_signal_ms: 2,
                     detail: "Bash".into(),
                 }],
+                queue_held: true,
             }),
         };
         assert!(!live.is_durable());
