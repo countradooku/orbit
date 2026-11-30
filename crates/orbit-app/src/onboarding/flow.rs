@@ -508,7 +508,7 @@ impl OnboardingView {
         v_flex()
             .items_center()
             .gap_6()
-            .child(
+            .child(crate::ui::animate(
                 div()
                     .size_16()
                     .rounded(theme.radius_lg)
@@ -516,13 +516,13 @@ impl OnboardingView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(Icon::new(Lucide::Orbit).size_8().text_color(theme.primary))
-                    .with_animation(
-                        "onboarding-orbit",
-                        Animation::new(Duration::from_millis(520)).with_easing(ease_out_quint()),
-                        |el, t| el.opacity(t).mt(rems(-0.75 * (1.0 - t))),
-                    ),
-            )
+                    .child(Icon::new(Lucide::Orbit).size_8().text_color(theme.primary)),
+                "onboarding-orbit",
+                Animation::new(Duration::from_millis(520)).with_easing(ease_out_quint()),
+                1.,
+                |el, t| el.opacity(t).mt(rems(-0.75 * (1.0 - t))),
+                cx,
+            ))
             .child(
                 v_flex()
                     .items_center()
@@ -1057,10 +1057,13 @@ impl Render for OnboardingView {
                                 .max_w(rems(36.))
                                 .gap_8()
                                 .when(self.step != Step::Welcome, |el| el.child(self.render_stepper(cx)))
-                                .child(div().w_full().child(body).with_animation(
+                                .child(crate::ui::animate(
+                                    div().w_full().child(body),
                                     ElementId::NamedInteger("onboarding-step".into(), generation),
                                     Animation::new(STEP_ENTER).with_easing(ease_out_quint()),
+                                    1.,
                                     |el, t| el.opacity(t).mt(rems(0.75 * (1.0 - t))),
+                                    cx,
                                 )),
                         ),
                 ),

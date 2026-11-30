@@ -900,13 +900,8 @@ fn tool_icon(kind: ToolKind) -> Icon {
 }
 
 fn spinner(id: impl Into<ElementId>, theme: &gpui_kit::component::Theme) -> AnyElement {
-    Icon::new(IconName::LoaderCircle)
-        .xsmall()
-        .text_color(theme.muted_foreground)
-        .with_animation(id, Animation::new(Duration::from_millis(900)).repeat(), |icon, t| {
-            icon.transform(Transformation::rotate(percentage(t)))
-        })
-        .into_any_element()
+    let icon = Icon::new(IconName::LoaderCircle).xsmall().text_color(theme.muted_foreground);
+    crate::ui::SpinningIcon::new(id, icon, Duration::from_millis(900)).into_any_element()
 }
 
 /// The end of a tool's output, for the inline peek, and whether earlier

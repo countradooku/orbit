@@ -1109,13 +1109,17 @@ impl Sidebar {
             };
             let slot = div().px_2().when(card, |el| el.py(rems(CARD_GAP / 2.))).child(el);
             out.push(match self.moves.get(&key).copied().filter(|m| m.at.elapsed() < MOVE_DURATION) {
+                // With motion reduced, `animate` draws the row where it is.
                 Some(mv) => {
                     let id = ElementId::NamedInteger("moved".into(), row_key_hash(key) ^ ((mv.generation as u64) << 56));
-                    slot.relative()
-                        .with_animation(id, Animation::new(MOVE_DURATION).with_easing(ease_out_quint()), move |el, t| {
-                            el.top(rems(mv.from * (1.0 - t))).when(mv.arrived, |el| el.opacity(t))
-                        })
-                        .into_any_element()
+                    ui::animate(
+                        slot.relative(),
+                        id,
+                        Animation::new(MOVE_DURATION).with_easing(ease_out_quint()),
+                        1.,
+                        move |el, t| el.top(rems(mv.from * (1.0 - t))).when(mv.arrived, |el| el.opacity(t)),
+                        cx,
+                    )
                 }
                 None => slot.into_any_element(),
             });

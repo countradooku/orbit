@@ -5,6 +5,10 @@
 //!
 //! It also holds the few rules every surface follows the same way:
 //!
+//! * **Motion**: every animation Orbit draws goes through [`animate`], which
+//!   draws a still frame when motion is reduced (Settings › Motion, or the
+//!   system's setting under "Match system"). A test fails on any
+//!   `with_animation` outside it.
 //! * **Floating surfaces**: [`floating`] for surfaces Orbit draws itself,
 //!   [`open_dialog`] for dialogs, both from the theme's
 //!   [`crate::theme::radius_float`] and [`crate::theme::elevation`].
@@ -206,6 +210,59 @@ impl From<Attention> for Glyph {
     }
 }
 
+// ── Motion ───────────────────────────────────────────────────────────────
+
+/// Whether Orbit's own animations may run: false when the user reduces
+/// motion in Settings › Motion, or the system does and the setting follows
+/// it ([`gpui_kit::base::set_reduce_motion_preference`] keeps the flag).
+pub fn motion(cx: &App) -> bool {
+    !cx.reduce_motion()
+}
+
+/// `element` animated by `animator` over `animation`, or, with motion
+/// reduced, drawn once at `rest`: the value whose frame says the same thing
+/// standing still (1.0 for an entrance, 0.0 for a spinner at rest).
+///
+/// Every Orbit animation goes through here, so none can forget reduced
+/// motion; `tests::every_animation_goes_through_animate` keeps it so.
+pub fn animate<E: IntoElement + 'static>(
+    element: E,
+    id: impl Into<ElementId>,
+    animation: Animation,
+    rest: f32,
+    animator: impl Fn(E, f32) -> E + 'static,
+    cx: &App,
+) -> AnyElement {
+    if motion(cx) {
+        element.with_animation(id, animation, animator).into_any_element()
+    } else {
+        animator(element, rest).into_any_element()
+    }
+}
+
+/// An icon turning once per `period`, for work in progress (a
+/// `LoaderCircle`, sized and colored by the caller). With motion reduced it
+/// stands still. Built without a context, so any helper can return one.
+#[derive(IntoElement)]
+pub struct SpinningIcon {
+    id: ElementId,
+    icon: Icon,
+    period: Duration,
+}
+
+impl SpinningIcon {
+    pub fn new(id: impl Into<ElementId>, icon: Icon, period: Duration) -> Self {
+        Self { id: id.into(), icon, period }
+    }
+}
+
+impl RenderOnce for SpinningIcon {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let spin = Animation::new(self.period).repeat();
+        animate(self.icon, self.id, spin, 0., |icon, t| icon.transform(Transformation::rotate(percentage(t))), cx)
+    }
+}
+
 // ── Floating surfaces ────────────────────────────────────────────────────
 
 /// The corners and elevation of a surface Orbit draws itself that floats
@@ -289,21 +346,21 @@ fn glyph_tooltip(look: &Look, thread: &Thread) -> SharedString {
 }
 
 /// The glyph's shape, at rest.
-fn glyph_shape(glyph: Glyph, id: &ElementId, window: &Window, theme: &gpui_kit::component::Theme) -> AnyElement {
+fn glyph_shape(glyph: Glyph, id: &ElementId, window: &Window, cx: &App) -> AnyElement {
+    let theme = cx.theme();
     let color = glyph.color(theme);
     match glyph {
         Glyph::Working => {
             // All arcs turn in phase, and slowly when the window is in the
-            // background, so many working rows never read as noise.
+            // background, so many working rows never read as noise. With
+            // motion reduced the open arc stands still (Quiet is the faded
+            // one).
             let mut spin = Animation::new(SPIN).repeat_synced();
             if !window.is_window_active() {
                 spin = spin.with_max_fps(10.);
             }
-            Icon::new(IconName::LoaderCircle)
-                .size_3p5()
-                .text_color(color)
-                .with_animation(id.clone(), spin, |icon, t| icon.transform(Transformation::rotate(percentage(t))))
-                .into_any_element()
+            let arc = Icon::new(IconName::LoaderCircle).size_3p5().text_color(color);
+            animate(arc, id.clone(), spin, 0., |icon, t| icon.transform(Transformation::rotate(percentage(t))), cx)
         }
         // Still and faded: work that has gone silent, not work in motion.
         Glyph::Quiet => Icon::new(IconName::LoaderCircle).size_3p5().text_color(color.opacity(0.6)).into_any_element(),
@@ -341,12 +398,12 @@ impl RenderOnce for StatusGlyph {
             }
             (memory.generation, memory.changed_at)
         });
-        let theme = cx.theme();
-        let shape = glyph_shape(glyph, &self.id, window, theme);
+        let shape = glyph_shape(glyph, &self.id, window, cx);
         // A guess is drawn faded, so it never reads like a report.
         let shape = if self.guess { div().flex().opacity(0.5).child(shape).into_any_element() } else { shape };
-        let fresh = changed_at.filter(|at| at.elapsed() < GLYPH_PULSE);
-        let color = glyph.color(theme);
+        // With motion reduced a change simply shows: no fade, no ring.
+        let fresh = changed_at.filter(|at| at.elapsed() < GLYPH_PULSE && motion(cx));
+        let color = glyph.color(cx.theme());
 
         let slot = h_flex().id(self.id.clone()).relative().size_4().flex_none().justify_center();
         let slot = match fresh {
@@ -355,34 +412,29 @@ impl RenderOnce for StatusGlyph {
                 let key = |part: &'static str| {
                     ElementId::NamedChild(Arc::new(self.id.clone()), SharedString::from(format!("{part}-{generation}")))
                 };
-                let entering = div()
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .size_4()
-                    .child(shape)
-                    .with_animation(key("enter"), Animation::new(GLYPH_ENTER).with_easing(ease_out_quint()), |el, t| {
-                        el.opacity(t)
-                    });
-                slot.when(glyph.is_call(), |slot| {
-                    slot.child(
-                        div()
-                            .absolute()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(color)
-                            .with_animation(
-                                key("pulse"),
-                                Animation::new(GLYPH_PULSE).with_easing(ease_out_quint()),
-                                |ring, t| {
-                                    let size = 0.75 + 0.75 * t;
-                                    let inset = (1.0 - size) / 2.0;
-                                    ring.size(rems(size)).top(rems(inset)).left(rems(inset)).opacity(0.7 * (1.0 - t))
-                                },
-                            ),
+                let entering = animate(
+                    div().flex().justify_center().items_center().size_4().child(shape),
+                    key("enter"),
+                    Animation::new(GLYPH_ENTER).with_easing(ease_out_quint()),
+                    1.,
+                    |el, t| el.opacity(t),
+                    cx,
+                );
+                let ring = glyph.is_call().then(|| {
+                    animate(
+                        div().absolute().rounded_full().border_1().border_color(color),
+                        key("pulse"),
+                        Animation::new(GLYPH_PULSE).with_easing(ease_out_quint()),
+                        1.,
+                        |ring, t| {
+                            let size = 0.75 + 0.75 * t;
+                            let inset = (1.0 - size) / 2.0;
+                            ring.size(rems(size)).top(rems(inset)).left(rems(inset)).opacity(0.7 * (1.0 - t))
+                        },
+                        cx,
                     )
-                })
-                .child(entering)
+                });
+                slot.children(ring).child(entering)
             }
             None => slot.child(shape),
         };
@@ -695,5 +747,52 @@ mod look_tests {
         assert_eq!(look.glyph, Glyph::Unverified);
         assert_eq!(look.lines, vec!["No signal from the host".to_owned()]);
         assert_eq!(Look::from_evidence(&running(), None, true, 0).glyph, Glyph::Working);
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use std::path::Path;
+
+    /// Frame loops that are not animations the user sees, with why.
+    const FRAME_LOOPS: &[(&str, &str)] = &[("review/mod.rs", "the frame-time meter behind ORBIT_REVIEW_PERF, not a visible animation")];
+
+    fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+                let name = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+                out.push((name, std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+
+    /// Lists every animation that does not go through [`super::animate`],
+    /// which draws a still frame when motion is reduced. Route a new one
+    /// through it (or `spinner_icon`) instead of calling `with_animation`.
+    #[test]
+    fn every_animation_goes_through_animate() {
+        let mut files = Vec::new();
+        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        assert!(files.len() > 50, "the source walk found too little");
+        let mut ungated = Vec::new();
+        for (name, text) in &files {
+            // This test names the patterns it looks for.
+            let text = if name == "ui.rs" { text.split("mod motion_tests").next().unwrap_or_default() } else { text.as_str() };
+            for (ix, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or_default();
+                let animates = ["with_animation(", "with_animations(", "with_spring(", "AnimationElement"].iter().any(|p| code.contains(p));
+                let loops = code.contains("request_animation_frame(") && !FRAME_LOOPS.iter().any(|(file, _)| file == name);
+                // The one call inside `animate` itself.
+                let gate = name == "ui.rs" && code.trim_start().starts_with("element.with_animation(id, animation, animator)");
+                if (animates || loops) && !gate {
+                    ungated.push(format!("{name}:{}: {}", ix + 1, line.trim()));
+                }
+            }
+        }
+        assert!(ungated.is_empty(), "animations that ignore reduced motion (use ui::animate):\n{}", ungated.join("\n"));
     }
 }
