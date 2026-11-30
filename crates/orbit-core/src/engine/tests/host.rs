@@ -213,13 +213,16 @@ fn sessions(h: &Harness) -> Vec<TermSession> {
     }
 }
 
-/// Waits for `term`'s exit to be reported.
-fn exit_of(h: &mut Harness, term: TermId, within: Duration) {
+/// Waits for the exits of all `terms` to be reported, in any order.
+fn exits_of(h: &mut Harness, terms: &[TermId], within: Duration) {
+    let mut waiting = terms.to_vec();
     let deadline = Instant::now() + within;
-    loop {
-        assert!(Instant::now() < deadline, "no exit for {term:?}");
+    while !waiting.is_empty() {
+        assert!(Instant::now() < deadline, "no exit for {waiting:?}");
         match h.events.try_recv() {
-            Ok(Envelope { event: Event::TerminalExited { term: t, .. }, .. }) if t == term => return,
+            Ok(Envelope { event: Event::TerminalExited { term, .. }, .. }) if waiting.contains(&term) => {
+                waiting.retain(|t| *t != term)
+            }
             Ok(env) => h.apply(env.event),
             Err(_) => std::thread::sleep(Duration::from_millis(5)),
         }
@@ -264,7 +267,7 @@ fn a_thread_has_several_terminals_and_each_reattaches_by_id() {
 
     // A closed terminal can't be re-attached.
     h.call(Command::CloseTerminal { term: right.term });
-    exit_of(&mut h, right.term, Duration::from_secs(10));
+    exits_of(&mut h, &[right.term], Duration::from_secs(10));
     let closed = h.engine.call(Command::Host(HostCommand::ReattachTerminal { term: right.term, cols: 80, rows: 24, wake: true }));
     assert!(closed.recv().unwrap().is_err());
     assert_eq!(sessions(&h).iter().map(|s| s.term).collect::<Vec<_>>(), vec![left.term]);
@@ -304,8 +307,7 @@ fn deleting_a_thread_closes_its_terminals_awake_or_asleep() {
     }
 
     h.call(Command::DeleteThread { id: thread });
-    exit_of(&mut h, asleep, Duration::from_secs(10));
-    exit_of(&mut h, awake, Duration::from_secs(10));
+    exits_of(&mut h, &[asleep, awake], Duration::from_secs(10));
     // Another thread's terminal keeps running.
     assert_eq!(sessions(&h).iter().map(|s| s.term).collect::<Vec<_>>(), vec![kept]);
     h.call(Command::CloseTerminal { term: kept });
