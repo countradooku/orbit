@@ -48,7 +48,7 @@ impl ThreadView {
             // The shell when there is one, else the dock itself.
             let (dock, terminal) = (this.panels.dock_focus.clone(), this.terminal.clone());
             out.push(Target::new(Region::Dock, dock.clone(), move |window, cx| match &terminal {
-                Some(terminal) => super::TerminalPanel::focus(terminal, window, cx),
+                Some(terminal) => terminal.update(cx, |terminal, cx| terminal.focus(window, cx)),
                 None => dock.focus(window, cx),
             }));
         }

@@ -586,6 +586,8 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
                 .into_any_element()
         }
         Row::Fold(fold) => render_fold(&weak, fold, timeline, &theme, window, cx).into_any_element(),
+        // A worktree still being made or set up: its card instead.
+        Row::Working if super::setup::shows(this, cx) => super::setup::card(view, cx),
         Row::Working => {
             let waiting = thread.is_some_and(|t| t.status == ThreadStatus::Waiting);
             let since = this.turn_started.unwrap_or_else(std::time::Instant::now);

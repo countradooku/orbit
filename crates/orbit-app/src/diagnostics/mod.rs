@@ -52,6 +52,7 @@ pub fn init(report: Option<crash::CrashReport>, cx: &mut App) {
 
 /// Once the window is up: offer last run's crash report.
 pub fn on_window_open(window: &mut Window, cx: &mut App) {
+    crate::debug_input::schedule(window, cx);
     let report = cx.try_global::<PendingCrash>().and_then(|p| p.0.clone());
     if let Some(report) = report {
         cx.set_global(PendingCrash(None));

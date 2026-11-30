@@ -26,6 +26,7 @@ mod minimap;
 pub(crate) mod panels;
 mod questions;
 pub(crate) mod rows;
+mod setup;
 pub(crate) mod terminal;
 mod transcript;
 
@@ -729,7 +730,6 @@ impl ThreadView {
                 self.stop(window, cx);
                 return;
             }
-            ComposerEvent::WorktreeChosen(_) => return,
             ComposerEvent::ConfigChanged(config) => Command::UpdateThread {
                 id: self.id,
                 patch: ThreadPatch { config: Some(config.clone()), ..Default::default() },
@@ -1492,6 +1492,7 @@ impl Render for ThreadView {
             .on_action(cx.listener(Self::toggle_files))
             .on_action(cx.listener(Self::quick_open))
             .on_action(cx.listener(Self::run_target))
+            .on_action(cx.listener(Self::run_project_target))
             .on_action(cx.listener(Self::stop_target))
             .on_action(cx.listener(Self::run_default_target))
             .on_action(cx.listener(Self::project_settings))

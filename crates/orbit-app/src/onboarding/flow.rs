@@ -18,6 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
 
+use super::import::{ImportEvent, RepoImport};
 use super::sample::{self, ProjectKind};
 use super::{OnboardingBack, OnboardingContinue};
 use crate::app_state::AppState;
@@ -69,6 +70,11 @@ pub struct OnboardingView {
     adding: bool,
     project: Option<ProjectId>,
     project_error: Option<String>,
+    /// Repositories from the agents' history, read when the project step
+    /// first shows.
+    import: Option<Entity<RepoImport>>,
+    /// Projects added with `project` from that list.
+    also_added: usize,
     prompt: Entity<TextareaState>,
     /// The project the prompt was chosen for, so a new project gets a new one
     /// unless the user edited it.
@@ -127,6 +133,8 @@ impl OnboardingView {
             adding: false,
             project,
             project_error: None,
+            import: None,
+            also_added: 0,
             prompt,
             prompt_for: None,
             prompt_edited: false,
@@ -139,6 +147,9 @@ impl OnboardingView {
             view._subscriptions.push(cx.observe(&models, |_, _, cx| cx.notify()));
         }
         view.pick_default_agent(cx);
+        if view.step == Step::Project {
+            view.start_import(cx);
+        }
         if view.step == Step::FirstTask {
             view.prepare_prompt(window, cx);
         }
@@ -153,6 +164,9 @@ impl OnboardingView {
         }
         self.step = step;
         self.generation += 1;
+        if step == Step::Project {
+            self.start_import(cx);
+        }
         match step {
             Step::Project if self.project.is_none() => {
                 let url = self.clone_url.clone();
@@ -245,6 +259,23 @@ impl OnboardingView {
         self.app.read(cx).state().projects.iter().find(|p| p.id == id).cloned()
     }
 
+    /// Reads the agents' history once, for the project step's list.
+    fn start_import(&mut self, cx: &mut Context<Self>) {
+        if self.import.is_some() || self.project.is_some() {
+            return;
+        }
+        let import = cx.new(|cx| RepoImport::new(self.app.clone(), cx));
+        self._subscriptions.push(cx.subscribe(&import, |this, _, event: &ImportEvent, cx| match event {
+            ImportEvent::Added(ids) => {
+                this.project = ids.first().copied();
+                this.also_added = ids.len().saturating_sub(1);
+                this.clone = Clone::Idle;
+                cx.notify();
+            }
+        }));
+        self.import = Some(import);
+    }
+
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -272,6 +303,7 @@ impl OnboardingView {
                 match result {
                     Ok(Reply::Project(id)) => {
                         this.project = Some(id);
+                        this.also_added = 0;
                         this.clone = Clone::Idle;
                         this.focus.focus(window, cx);
                     }
@@ -761,7 +793,14 @@ impl OnboardingView {
                                 .flex_1()
                                 .min_w_0()
                                 .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(project.name.clone()))
-                                .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(project.path.clone())),
+                                .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(project.path.clone()))
+                                .when(self.also_added > 0, |el| {
+                                    let more = match self.also_added {
+                                        1 => "and 1 more project, in the sidebar".to_owned(),
+                                        n => format!("and {n} more projects, in the sidebar"),
+                                    };
+                                    el.child(div().text_xs().text_color(theme.muted_foreground).child(more))
+                                }),
                         )
                         .child(
                             Button::new("onboarding-other-project")
@@ -785,6 +824,7 @@ impl OnboardingView {
         v_flex()
             .gap_5()
             .child(heading)
+            .children(self.import.clone())
             .child(
                 v_flex()
                     .gap_3()

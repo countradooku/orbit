@@ -172,6 +172,35 @@ pub struct RemoveWorktree {
     pub env: Vec<(String, String)>,
 }
 
+/// What a worktree holds beyond its base branch, for the cleanup policies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorktreeState {
+    /// The branch checked out in it now.
+    pub branch: Option<String>,
+    /// Files with uncommitted changes, untracked ones included.
+    pub changed: u32,
+    /// Commits on its branch the base doesn't have; `None` when there is no
+    /// base or it doesn't resolve.
+    pub ahead: Option<u32>,
+    /// The branch moved since it was created (it was committed to, reset or
+    /// fast-forwarded), by its reflog.
+    pub moved: bool,
+}
+
+impl WorktreeState {
+    /// Committed to, and every commit is in the base. Squash merges, whose
+    /// commits never reach the base, don't count.
+    pub fn merged(&self) -> bool {
+        self.changed == 0 && self.ahead == Some(0) && self.moved
+    }
+
+    /// Nothing of its own: no uncommitted change and no commit beyond the
+    /// base since it was made.
+    pub fn unchanged(&self) -> bool {
+        self.changed == 0 && self.ahead == Some(0) && !self.moved
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemovedWorktree {
     pub teardown: Option<ScriptResult>,
@@ -361,6 +390,27 @@ impl Git {
             self.save_registry(&records)?;
         }
         Ok(RemovedWorktree { teardown, deleted_branch, branch_error })
+    }
+
+    /// A worktree's changes and commits against `base`, for deciding
+    /// whether it can go.
+    pub async fn worktree_state(&self, path: &Path, base: Option<&str>) -> Result<WorktreeState> {
+        let status = self.status(path).await?;
+        let ahead = match base {
+            Some(base) => self.ahead_behind(path, base).await?.map(|(ahead, _)| ahead),
+            None => None,
+        };
+        let moved = match &status.branch {
+            Some(branch) => {
+                let refname = format!("refs/heads/{branch}");
+                let out = self.git_output(path, ["reflog", "show", "--format=%H", refname.as_str(), "--"], Opts::default()).await?;
+                // One entry: only the creation. No reflog at all: unknown, so
+                // the branch is taken as unmoved (never "merged").
+                out.ok() && out.stdout_text().lines().filter(|l| !l.trim().is_empty()).count() > 1
+            }
+            None => false,
+        };
+        Ok(WorktreeState { branch: status.branch, changed: status.files.len() as u32, ahead, moved })
     }
 
     /// Every worktree Orbit created and has not removed.

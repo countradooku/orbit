@@ -60,8 +60,6 @@ pub enum ComposerEvent {
     Submit { text: String, attachments: Vec<Attachment>, steer: bool },
     Stop,
     ConfigChanged(ThreadConfig),
-    /// Home only: run the new thread in its own worktree or not.
-    WorktreeChosen(bool),
 }
 
 gpui_kit::actions!(
@@ -138,9 +136,9 @@ pub struct Composer {
     /// Where the agent works ("orbit", "Current checkout"), shown under the box.
     context: Option<String>,
     branch: Option<String>,
-    /// Home only: whether the next thread gets its own worktree. `None`
+    /// Home only: where the next thread works (`project::picker`). `None`
     /// hides the choice (an existing thread's workspace is fixed).
-    worktree_choice: Option<bool>,
+    workspace_picker: Option<AnyView>,
     /// Home only: the project `@` mentions search.
     project: Option<ProjectId>,
     /// Derived from the text once per edit.
@@ -266,7 +264,7 @@ impl Composer {
             usage: None,
             context: None,
             branch: None,
-            worktree_choice: None,
+            workspace_picker: None,
             project: None,
             chars: 0,
             has_text: false,
@@ -319,9 +317,9 @@ impl Composer {
         }
     }
 
-    pub fn set_worktree_choice(&mut self, choice: Option<bool>, cx: &mut Context<Self>) {
-        if self.worktree_choice != choice {
-            self.worktree_choice = choice;
+    pub fn set_workspace_picker(&mut self, picker: Option<AnyView>, cx: &mut Context<Self>) {
+        if self.workspace_picker.as_ref().map(AnyView::entity_id) != picker.as_ref().map(AnyView::entity_id) {
+            self.workspace_picker = picker;
             cx.notify();
         }
     }
@@ -1079,34 +1077,8 @@ impl Composer {
             .gap_1()
             .text_xs()
             .text_color(theme.muted_foreground)
-            .map(|el| match (self.worktree_choice, self.context.clone()) {
-                (Some(worktree), _) => {
-                    let this = this.clone();
-                    el.child(
-                        Button::new("workspace-choice")
-                            .ghost()
-                            .xsmall()
-                            .icon(if worktree { Icon::new(Lucide::GitFork) } else { Icon::new(IconName::Folder) })
-                            .label(if worktree { "New worktree" } else { "Current checkout" })
-                            .dropdown_menu(move |menu, _, _| {
-                                let (a, b) = (this.clone(), this.clone());
-                                menu.item(
-                                    PopupMenuItem::new("Current checkout — work in the project folder")
-                                        .checked(!worktree)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = a.update(cx, |_, cx| cx.emit(ComposerEvent::WorktreeChosen(false)));
-                                        }),
-                                )
-                                .item(
-                                    PopupMenuItem::new("New worktree — an isolated branch and folder")
-                                        .checked(worktree)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = b.update(cx, |_, cx| cx.emit(ComposerEvent::WorktreeChosen(true)));
-                                        }),
-                                )
-                            }),
-                    )
-                }
+            .map(|el| match (self.workspace_picker.clone(), self.context.clone()) {
+                (Some(picker), _) => el.child(picker),
                 (None, Some(label)) => {
                     el.child(h_flex().gap_1().px_1p5().child(Icon::new(IconName::Folder).xsmall()).child(label))
                 }

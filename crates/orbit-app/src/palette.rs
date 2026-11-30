@@ -154,6 +154,12 @@ struct Search {
 }
 
 pub fn open(workspace: Entity<Workspace>, initial: &'static str, window: &mut Window, cx: &mut App) {
+    // Opened from the workspace's own action handlers, while it is being
+    // updated: read it once that update is over.
+    window.defer(cx, move |window, cx| open_now(workspace, initial, window, cx));
+}
+
+fn open_now(workspace: Entity<Workspace>, initial: &'static str, window: &mut Window, cx: &mut App) {
     let state = cx.new(|cx| CommandState::new(window, cx));
     crate::voice::register_field(crate::voice::Field::command(&state), cx);
     let app = workspace.read(cx).app().clone();
@@ -363,6 +369,7 @@ fn build(workspace: &WeakEntity<Workspace>, query: &str, commands: &[CommandDef]
         let Route::Thread(thread) = ws.route() else { return Vec::new() };
         crate::project::runs::palette_commands(state, *thread)
             .into_iter()
+            .chain(crate::project::picker::palette_commands(state, *thread))
             .filter(|(label, _, _)| score(query, label).is_some())
             .map(|(label, icon, action)| {
                 let label: SharedString = label.into();

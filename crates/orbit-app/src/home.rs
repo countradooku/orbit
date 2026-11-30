@@ -12,6 +12,7 @@ use crate::actions::*;
 use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::composer::{Composer, ComposerEvent};
+use crate::project::picker::{NewThreadFrom, Place, PickerEvent, WorkspacePicker};
 use crate::shell::{Route, Workspace};
 use crate::thread::display_title;
 use crate::ui::{Attention, StatusGlyph};
@@ -25,10 +26,10 @@ pub struct HomeView {
     picked: Option<Option<ProjectId>>,
     config_touched: bool,
     sending: bool,
-    /// Start the next thread on a new worktree. Follows Settings ›
-    /// Workspace until the user picks in the composer.
-    worktree: bool,
-    worktree_touched: bool,
+    /// Where the next thread works: the checkout, a new worktree or a
+    /// previous one. Follows the project and Settings › Workspace until the
+    /// user picks under the composer.
+    picker: Entity<WorkspacePicker>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -36,7 +37,11 @@ impl HomeView {
     pub fn new(app: Entity<AppState>, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let defaults = new_thread_config(&app, cx);
         let composer = cx.new(|cx| Composer::new(app.clone(), defaults, window, cx));
+        let picker = cx.new(|cx| WorkspacePicker::new(app.clone(), window, cx));
         let subs = vec![
+            cx.subscribe_in(&picker, window, |this, _, event: &PickerEvent, window, cx| match event {
+                PickerEvent::Changed => this.sync_context(window, cx),
+            }),
             cx.subscribe_in(&composer, window, |this, _, event: &ComposerEvent, window, cx| match event {
                 ComposerEvent::Submit { text, attachments, .. } => this.start(text.clone(), attachments.clone(), window, cx),
                 ComposerEvent::ConfigChanged(config) => {
@@ -44,25 +49,20 @@ impl HomeView {
                     let config = config.clone();
                     this.app.update(cx, |app, _| app.send(Command::SetDefaults { config }));
                 }
-                ComposerEvent::WorktreeChosen(worktree) => {
-                    this.worktree = *worktree;
-                    this.worktree_touched = true;
-                    this.sync_context(cx);
-                }
                 ComposerEvent::Stop => {}
             }),
-            cx.observe(&app, |this, app, cx| {
+            cx.observe_in(&app, window, |this, app, window, cx| {
                 // Adopt the last used settings until the user changes them here.
                 if !this.config_touched {
                     let project = this.project(cx);
                     let defaults = project_config(&app, project, cx);
                     this.composer.update(cx, |c, cx| c.set_config(defaults, cx));
                 }
-                this.sync_context(cx);
+                this.sync_context(window, cx);
                 cx.notify();
             }),
-            cx.observe_global::<crate::settings::SettingsModel>(|this, cx| {
-                this.sync_context(cx);
+            cx.observe_global_in::<crate::settings::SettingsModel>(window, |this, window, cx| {
+                this.sync_context(window, cx);
                 cx.notify();
             }),
         ];
@@ -73,42 +73,51 @@ impl HomeView {
             picked: None,
             config_touched: false,
             sending: false,
-            worktree: crate::settings::get(cx).workspace.worktree_by_default,
-            worktree_touched: false,
+            picker,
             _subscriptions: subs,
         };
-        home.sync_context(cx);
+        home.sync_context(window, cx);
         home
     }
 
-    pub fn select_project(&mut self, project: Option<ProjectId>, cx: &mut Context<Self>) {
+    pub fn select_project(&mut self, project: Option<ProjectId>, window: &mut Window, cx: &mut Context<Self>) {
         self.picked = Some(project);
         // A project's own agent, unless the user picked one here.
         if !self.config_touched {
             let config = project_config(&self.app, project, cx);
             self.composer.update(cx, |c, cx| c.set_config(config, cx));
         }
-        self.sync_context(cx);
+        self.sync_context(window, cx);
         cx.notify();
     }
 
-    fn sync_context(&mut self, cx: &mut Context<Self>) {
+    /// Sets the next thread up from `thread` ([`NewThreadFrom`]): in its
+    /// worktree, or in a new one branching from its branch.
+    pub fn start_from(&mut self, action: &NewThreadFrom, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.app.read(cx).state().threads.get(&ThreadId(action.thread)).cloned() else { return };
+        self.select_project(thread.project, window, cx);
+        let (place, base) = crate::project::picker::place_from(&thread, action.same_worktree);
+        self.picker.update(cx, |picker, cx| picker.choose(place, base, window, cx));
+    }
+
+    fn sync_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let project = self.project(cx);
-        if !self.worktree_touched {
-            let own = project.and_then(|p| self.app.read(cx).state().project_configs.get(&p).and_then(|c| c.worktree_by_default));
-            self.worktree = own.unwrap_or(crate::settings::get(cx).workspace.worktree_by_default);
-        }
+        let own = project.and_then(|p| self.app.read(cx).state().project_configs.get(&p).and_then(|c| c.worktree_by_default));
+        let default_worktree = own.unwrap_or(crate::settings::get(cx).workspace.worktree_by_default);
         let state = self.app.read(cx).state();
         let project = project.and_then(|id| state.projects.iter().find(|p| p.id == id));
         let context = Some(project.map(|_| "Current checkout".to_owned()).unwrap_or_else(|| "Scratch folder".into()));
-        let branch = project.and_then(|p| p.base_branch.clone());
+        let project_id = project.map(|p| p.id);
+        let base_branch = project.and_then(|p| p.base_branch.clone());
+        self.picker.update(cx, |picker, cx| picker.set_project(project_id, default_worktree, window, cx));
+        // The picker names a worktree's branch itself.
+        let branch = base_branch.filter(|_| !self.picker.read(cx).shows_branch());
         // Worktrees need a project; the choice only shows when one is picked.
-        let choice = project.map(|_| self.worktree);
-        let mentions = project.map(|p| p.id);
+        let picker = project_id.map(|_| AnyView::from(self.picker.clone()));
         self.composer.update(cx, |c, cx| {
             c.set_context(context, branch, cx);
-            c.set_worktree_choice(choice, cx);
-            c.set_project(mentions, cx);
+            c.set_workspace_picker(picker, cx);
+            c.set_project(project_id, cx);
         });
     }
 
@@ -174,8 +183,11 @@ impl HomeView {
             return;
         }
         self.sending = true;
-        let worktree = self.worktree && project.is_some();
-        let create = app.update(cx, |app, cx| app.call(Command::CreateThread { project, config, worktree }, cx));
+        let command = match project {
+            Some(project) => Command::CreateThreadAt { project, config, place: self.picker.read(cx).thread_place() },
+            None => Command::CreateThread { project: None, config, worktree: false },
+        };
+        let create = app.update(cx, |app, cx| app.call(command, cx));
         cx.spawn_in(window, async move |this, cx| {
             let result = create.await;
             let thread = match result {
@@ -196,6 +208,12 @@ impl HomeView {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.sending = false;
+                // A previous worktree was for this thread; the next follows
+                // the defaults again.
+                if matches!(this.picker.read(cx).place(), Place::Existing { .. }) {
+                    this.picker.update(cx, |picker, cx| picker.reset(cx));
+                    this.sync_context(window, cx);
+                }
                 this.app.update(cx, |app, cx| {
                     app.run(Command::Send { thread, text, attachments, steer: false }, window, cx)
                 });
@@ -252,15 +270,15 @@ impl Render for HomeView {
                 for (id, name) in &projects {
                     let (this, id) = (this.clone(), *id);
                     menu = menu.item(PopupMenuItem::new(name.clone()).checked(project_id == Some(id)).on_click(
-                        move |_, _, cx| {
-                            let _ = this.update(cx, |this, cx| this.select_project(Some(id), cx));
+                        move |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| this.select_project(Some(id), window, cx));
                         },
                     ));
                 }
                 let none = this.clone();
                 menu.item(PopupMenuItem::new("No project (scratch folder)").checked(project_id.is_none()).on_click(
-                    move |_, _, cx| {
-                        let _ = none.update(cx, |this, cx| this.select_project(None, cx));
+                    move |_, window, cx| {
+                        let _ = none.update(cx, |this, cx| this.select_project(None, window, cx));
                     },
                 ))
                 .separator()

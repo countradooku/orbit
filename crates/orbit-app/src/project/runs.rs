@@ -102,16 +102,28 @@ pub fn stop(app: &Entity<AppState>, thread: ThreadId, target: String, window: &m
     app.update(cx, |app, cx| app.run(command, window, cx));
 }
 
-/// The thread header's Run control, when the thread's project has targets:
-/// the first target's Run (or Stop while it runs), and every target in its
-/// menu.
+/// The thread header's Run control: the first target's Run (or Stop while
+/// it runs), and every target in its menu, with Add and Edit; for a
+/// project with no targets yet, "Add run target…".
 pub fn header_control(app: &Entity<AppState>, thread: ThreadId, cx: &App) -> Option<AnyElement> {
     let state = app.read(cx).state();
+    let project = state.threads.get(&thread).and_then(|t| t.project)?;
     let targets = state.targets_of(thread);
-    let (first, first_run) = targets.first().map(|(t, r)| (t.clone(), r.cloned()))?;
+    let Some((first, first_run)) = targets.first().map(|(t, r)| (t.clone(), r.cloned())) else {
+        let app = app.clone();
+        return Some(
+            Button::new(("run-target-add", thread.0))
+                .ghost()
+                .small()
+                .icon(IconName::Plus)
+                .label("Add run target…")
+                .tooltip("A command you run while working here: a dev server, the tests, the linter")
+                .on_click(move |_, window, cx| super::scripts::open_editor(&app, project, None, window, cx))
+                .into_any_element(),
+        );
+    };
     let running = targets.iter().filter(|(_, r)| r.is_some_and(|r| r.status.is_running())).count();
     let first_running = first_run.as_ref().is_some_and(|r| r.status.is_running());
-    let project = state.threads.get(&thread).and_then(|t| t.project);
     let menu_targets: Vec<(ProjectTarget, Option<TargetRun>)> = targets.iter().map(|(t, r)| (t.clone(), r.cloned())).collect();
     let (run_app, menu_app) = (app.clone(), app.clone());
     let name = first.name.clone();
@@ -139,7 +151,7 @@ pub fn header_control(app: &Entity<AppState>, thread: ThreadId, cx: &App) -> Opt
             .small()
             .button(button)
             .menu_accessibility_label("Run targets")
-            .dropdown_menu(move |menu, _, cx| target_menu(menu, &menu_app, thread, project, &menu_targets, cx))
+            .dropdown_menu(move |menu, window, cx| target_menu(menu, &menu_app, thread, project, &menu_targets, window, cx))
             .into_any_element(),
     )
 }
@@ -148,22 +160,29 @@ fn target_menu(
     mut menu: PopupMenu,
     app: &Entity<AppState>,
     thread: ThreadId,
-    project: Option<ProjectId>,
+    project: ProjectId,
     targets: &[(ProjectTarget, Option<TargetRun>)],
-    _: &App,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     for (target, last) in targets {
         let running = last.as_ref().is_some_and(|r| r.status.is_running());
         let state = last.as_ref().map(status_label).unwrap_or_else(|| "Not run yet".into());
         let label = format!("{} · {state}", target.name);
         let (app, name) = (app.clone(), target.name.clone());
-        menu = menu.item(PopupMenuItem::new(label).icon(kind_icon(target.kind)).on_click(move |_, window, cx| {
-            if running {
-                stop(&app, thread, name.clone(), window, cx);
-            } else {
-                run(&app, thread, name.clone(), window, cx);
-            }
-        }));
+        menu = menu.item(
+            PopupMenuItem::new(label)
+                .icon(kind_icon(target.kind))
+                // Shows the target's own key, if it has one.
+                .action(Box::new(super::scripts::RunProjectTarget { project: project.0, name: target.name.clone() }))
+                .on_click(move |_, window, cx| {
+                    if running {
+                        stop(&app, thread, name.clone(), window, cx);
+                    } else {
+                        run(&app, thread, name.clone(), window, cx);
+                    }
+                }),
+        );
     }
     let running: Vec<String> = targets.iter().filter(|(_, r)| r.as_ref().is_some_and(|r| r.status.is_running())).map(|(t, _)| t.name.clone()).collect();
     if !running.is_empty() {
@@ -175,10 +194,24 @@ fn target_menu(
             }));
         }
     }
-    menu = menu.separator();
-    menu.item(PopupMenuItem::new("Edit targets…").icon(IconName::Settings2).on_click(move |_, window, cx| {
-        crate::project::settings::open(project, window, cx);
-    }))
+    let (add_app, edit_app) = (app.clone(), app.clone());
+    let editable: Vec<ProjectTarget> = targets.iter().map(|(t, _)| t.clone()).collect();
+    menu.separator()
+        .item(PopupMenuItem::new("Add run target…").icon(IconName::Plus).on_click(move |_, window, cx| {
+            super::scripts::open_editor(&add_app, project, None, window, cx);
+        }))
+        .submenu_with_icon(Some(Icon::new(Lucide::Pencil)), "Edit", window, cx, move |mut menu, _, _| {
+            for target in &editable {
+                let (app, target) = (edit_app.clone(), target.clone());
+                menu = menu.item(PopupMenuItem::new(format!("{}…", target.name)).icon(kind_icon(target.kind)).on_click(move |_, window, cx| {
+                    super::scripts::open_editor(&app, project, Some(target.clone()), window, cx);
+                }));
+            }
+            menu
+        })
+        .item(PopupMenuItem::new("Project settings…").icon(IconName::Settings2).on_click(move |_, window, cx| {
+            crate::project::settings::open(Some(project), window, cx);
+        }))
 }
 
 /// Palette rows for the current thread: `Run Dev`, `Stop Dev`…
@@ -209,6 +242,8 @@ pub enum RunDockEvent {
     /// The user opened a file path a target printed (Ctrl+click); `cwd` is
     /// the folder it runs in (empty: the thread's).
     OpenPath { path: String, line: Option<u32>, column: Option<u32>, cwd: String },
+    /// The dock opened by itself, on a run that started.
+    Opened,
 }
 
 /// Which tab the dock shows.
@@ -262,6 +297,11 @@ impl RunDock {
         };
         // Targets already running show when the dock opens.
         dock.sync(false, window, cx);
+        // A worktree's setup the thread waits for shows at once.
+        let setup_running = dock.run_of(SETUP_TARGET, cx).is_some_and(|r| r.status.is_running());
+        if setup_running {
+            dock.reveal(SETUP_TARGET, cx);
+        }
         dock
     }
 
@@ -301,6 +341,17 @@ impl RunDock {
 
     pub fn stop(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         stop(&self.app, self.thread, name.to_owned(), window, cx);
+    }
+
+    /// Shows a run's tab, opening the dock (the setup card's Show output).
+    pub fn reveal(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.tabs.iter().any(|t| t.name == name) {
+            self.active = Active::Run(name.to_owned());
+            self.hidden = false;
+            self.sync_chrome(cx);
+            cx.emit(RunDockEvent::Opened);
+            cx.notify();
+        }
     }
 
     /// The header key: run the first target, or stop it while it runs.
@@ -353,6 +404,7 @@ impl RunDock {
         if let Some(name) = opened {
             self.active = Active::Run(name);
             self.hidden = false;
+            cx.emit(RunDockEvent::Opened);
         }
         self.sync_chrome(cx);
         cx.notify();

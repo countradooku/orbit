@@ -3,17 +3,16 @@
 //! the same words.
 
 use chrono::{Datelike, Duration as Days, Local, NaiveTime, TimeZone, Weekday};
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::{WindowExt as _, h_flex};
+use gpui_kit::component::h_flex;
 use gpui_kit::*;
 use orbit_proto::*;
 
 use crate::app_state::AppState;
 use crate::assets::Lucide;
-use crate::thread::display_title;
 
 fn patch(app: &Entity<AppState>, id: ThreadId, patch: ThreadPatch, window: &mut Window, cx: &mut App) {
     app.update(cx, |app, cx| app.run(Command::UpdateThread { id, patch }, window, cx));
@@ -84,27 +83,9 @@ pub fn rename(app: Entity<AppState>, thread: &Thread, window: &mut Window, cx: &
 }
 
 /// Deletes a thread, asking first unless Settings › General turned the
-/// confirmation off.
+/// confirmation off; the dialog says what happens to its worktree.
 pub fn confirm_delete(app: Entity<AppState>, thread: &Thread, window: &mut Window, cx: &mut App) {
-    let id = thread.id;
-    if !crate::settings::get(cx).general.confirm_delete {
-        app.update(cx, |app, cx| app.run(Command::DeleteThread { id }, window, cx));
-        return;
-    }
-    let title = display_title(thread).to_owned();
-    window.open_alert_dialog(cx, move |alert, _, _| {
-        let app = app.clone();
-        alert
-            .title(format!("Delete “{title}”?"))
-            .description("Its messages, attachments and checkpoints are removed from this computer. Files in your project are not touched.")
-            .confirm()
-            .ok_text("Delete")
-            .ok_variant(ButtonVariant::Danger)
-            .on_ok(move |_, window, cx| {
-                app.update(cx, |app, cx| app.run(Command::DeleteThread { id }, window, cx));
-                true
-            })
-    });
+    crate::project::worktrees::confirm_delete(app, thread, window, cx);
 }
 
 /// A menu item's command.
@@ -127,6 +108,13 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
                 }),
         )
         .separator();
+    // "New thread in this worktree", "New thread on {branch}".
+    for (label, same_worktree) in crate::project::picker::new_thread_commands(thread) {
+        let action = crate::project::picker::NewThreadFrom { thread: id.0, same_worktree };
+        menu = menu.item(PopupMenuItem::new(label).icon(Lucide::MessageSquarePlus).on_click(move |_, window, cx| {
+            window.dispatch_action(Box::new(action.clone()), cx)
+        }));
+    }
     let a = app.clone();
     menu = menu.item(item(
         "Rename…",

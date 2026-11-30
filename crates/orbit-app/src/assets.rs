@@ -22,7 +22,7 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     // Automations.
     CalendarClock, Package, Sunrise, CircleMinus,
     // Workspaces: files, run targets.
-    FolderTree, FileCode, FileImage, FileSpreadsheet, Braces, ListCollapse, AtSign, FlaskConical,
+    FolderTree, FileCode, FileImage, FileSpreadsheet, Braces, ListCollapse, AtSign, FlaskConical, FolderClock,
     // Usage: the page, failover, export.
     ChartColumn, ArrowLeftRight, Download,
     // First run, updates and diagnostics.

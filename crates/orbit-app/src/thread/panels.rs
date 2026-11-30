@@ -11,6 +11,7 @@ use super::ThreadView;
 use crate::composer::{Composer, ContextChip};
 use crate::files::{DraggedPath, FilesDock, FilesEvent, QuickOpen, ToggleFiles};
 use crate::project::runs::{RunDefaultTarget, RunTarget, StopTarget};
+use crate::project::scripts::RunProjectTarget;
 use crate::project::{RunDock, RunDockEvent};
 
 gpui_kit::actions!(
@@ -44,6 +45,8 @@ impl Panels {
             cx.subscribe_in(&self.dock, window, |this, _, event: &RunDockEvent, window, cx| match event {
                 RunDockEvent::Urls(urls) => this.offer_urls(urls.clone(), cx),
                 RunDockEvent::Preview(url) => this.open_preview(url.clone(), window, cx),
+                // The dock opened by itself (a run started): lay it out.
+                RunDockEvent::Opened => cx.notify(),
                 RunDockEvent::CloseShell => this.hide_terminal(window, cx),
                 RunDockEvent::OpenPath { path, line, column, cwd } => {
                     this.open_printed_path(path, *line, *column, cwd, window, cx)
@@ -98,6 +101,16 @@ impl ThreadView {
 
     pub(super) fn run_target(&mut self, action: &RunTarget, window: &mut Window, cx: &mut Context<Self>) {
         self.panels.dock.update(cx, |d, cx| d.run(&action.name, window, cx));
+    }
+
+    /// A target's own key: runs it here if this thread is in its project,
+    /// else the key goes on to another project's binding.
+    pub(super) fn run_project_target(&mut self, action: &RunProjectTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if self.thread(cx).and_then(|t| t.project) != Some(ProjectId(action.project)) {
+            cx.propagate();
+            return;
+        }
+        self.run_target(&RunTarget { name: action.name.clone() }, window, cx);
     }
 
     pub(super) fn stop_target(&mut self, action: &StopTarget, window: &mut Window, cx: &mut Context<Self>) {

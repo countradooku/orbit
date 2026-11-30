@@ -407,6 +407,23 @@ impl Workspace {
                 let this = cx.entity();
                 window.defer(cx, move |window, cx| palette::open(this, "", window, cx));
             }
+            // A thread in a new worktree of the first project, with a
+            // message waiting: the setup card and the setup tab.
+            "new-worktree" => {
+                let Some(project) = state.projects.first().map(|p| p.id) else { return };
+                let config = state.defaults.clone();
+                let place = ThreadPlace::NewWorktree { base: None };
+                let task = self.app.update(cx, |app, cx| app.call(Command::CreateThreadAt { project, config, place }, cx));
+                cx.spawn_in(window, async move |this, cx| {
+                    let Ok(Reply::Thread(id)) = task.await else { return };
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let text = "Add a health check endpoint".to_owned();
+                        this.app.update(cx, |app, cx| app.run(Command::Send { thread: id, text, attachments: Vec::new(), steer: false }, window, cx));
+                        this.navigate(Route::Thread(id), window, cx);
+                    });
+                })
+                .detach();
+            }
             _ => {}
         }
         // Debug builds: keys to press once the screen is up, a moment
@@ -619,6 +636,7 @@ impl Workspace {
         if route == Route::Settings && self.route != Route::Settings {
             self.before_settings = self.route.clone();
             settings::measure_storage(cx);
+            crate::project::worktrees::refresh_preview(cx);
             self.settings_focus.focus(window, cx);
         } else if route != Route::Settings && self.route == Route::Settings {
             self.focus.focus(window, cx);
@@ -981,7 +999,12 @@ impl Workspace {
 
     fn new_thread_in(&mut self, action: &NewThreadIn, window: &mut Window, cx: &mut Context<Self>) {
         let project = ProjectId(action.project);
-        self.home.update(cx, |home, cx| home.select_project(Some(project), cx));
+        self.home.update(cx, |home, cx| home.select_project(Some(project), window, cx));
+        self.navigate(Route::Home, window, cx);
+    }
+
+    fn new_thread_from(&mut self, action: &crate::project::picker::NewThreadFrom, window: &mut Window, cx: &mut Context<Self>) {
+        self.home.update(cx, |home, cx| home.start_from(action, window, cx));
         self.navigate(Route::Home, window, cx);
     }
 
@@ -1113,13 +1136,13 @@ impl Workspace {
 
     /// Adds a folder as a project (or finds it, if it is one) and starts a
     /// thread there.
-    fn add_project_path(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn add_project_path(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.app.update(cx, |app, cx| app.call(Command::AddProject { path }, cx));
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(Reply::Project(id)) => {
-                    this.home.update(cx, |home, cx| home.select_project(Some(id), cx));
+                    this.home.update(cx, |home, cx| home.select_project(Some(id), window, cx));
                     this.navigate(Route::Home, window, cx);
                 }
                 Ok(_) => {}
@@ -1540,6 +1563,7 @@ impl Render for Workspace {
             .text_color(theme.foreground)
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::new_thread_in))
+            .on_action(cx.listener(Self::new_thread_from))
             .on_action(cx.listener(Self::go_inbox))
             .on_action(cx.listener(Self::go_fleet))
             .on_action(cx.listener(Self::go_pull_requests))

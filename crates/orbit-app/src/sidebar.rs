@@ -1271,6 +1271,11 @@ impl Render for Sidebar {
             .track_focus(&self.focus)
             .bg(theme.sidebar)
             .text_color(theme.sidebar_foreground)
+            // A folder dropped here becomes a project.
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                crate::project::add_dropped_folders(&this.app, &this.workspace, paths.paths(), window, cx)
+            }))
             // Search, with the two commands that start things beside it.
             .child(
                 h_flex()

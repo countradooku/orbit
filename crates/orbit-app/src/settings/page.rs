@@ -61,7 +61,7 @@ pub fn render(app: Entity<AppState>, _: &mut Window, cx: &mut App) -> impl IntoE
         composer(cx),
         crate::voice::settings::page(cx),
         agents(&app, cx),
-        workspace(cx),
+        workspace(&app, cx),
         crate::project::settings::page(&app, cx),
         integrations(),
         bots(&app, cx),
@@ -423,7 +423,7 @@ fn bots(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
     crate::bots::page::page(app, cx)
 }
 
-fn workspace(cx: &App) -> SettingPage {
+fn workspace(app: &Entity<AppState>, cx: &App) -> SettingPage {
     let default_root = super::data_dir(cx).join("worktrees").display().to_string();
     SettingPage::new("Workspace & Git").icon(Icon::new(Lucide::GitBranch)).groups([
         SettingGroup::new().title("Worktrees").items([
@@ -448,6 +448,49 @@ fn workspace(cx: &App) -> SettingPage {
             ))
             .keywords(["location", "path", "disk"]),
         ]),
+        SettingGroup::new()
+            .title("Worktree cleanup")
+            .description(
+                "When Orbit removes a thread’s worktree by itself. Its branch stays if it has commits the base branch doesn’t, and the thread makes the folder again on its next message.",
+            )
+            .items([
+                SettingItem::new(
+                    "With its thread",
+                    switch(|s| s.maintenance.worktrees.with_thread, |s, v| s.maintenance.worktrees.with_thread = v, true),
+                )
+                .description("Archiving or deleting a thread removes its worktree, unless another thread works in it or it has uncommitted changes. The delete dialog can remove one with changes too.")
+                .keywords(["archive", "delete", "cleanup", "disk"]),
+                SettingItem::new(
+                    "When settled",
+                    switch(|s| s.maintenance.worktrees.after_settle, |s, v| s.maintenance.worktrees.after_settle = v, false),
+                )
+                .description("Settling a thread removes its worktree.")
+                .keywords(["settle", "cleanup", "disk"]),
+                SettingItem::new(
+                    "Settled with no changes",
+                    switch(|s| s.maintenance.worktrees.unchanged_settled, |s, v| s.maintenance.worktrees.unchanged_settled = v, true),
+                )
+                .description("Settled threads whose worktree holds no commits and no uncommitted changes of its own.")
+                .keywords(["settle", "unchanged", "cleanup", "disk"]),
+                SettingItem::new(
+                    "After the branch is merged",
+                    switch(|s| s.maintenance.worktrees.after_merge, |s, v| s.maintenance.worktrees.after_merge = v, true),
+                )
+                .description("Once every commit on the thread’s branch is in the base branch. Squash merges aren’t recognized. Never while the thread is open.")
+                .keywords(["merge", "pull request", "cleanup", "disk"]),
+                SettingItem::new(
+                    "After days without activity",
+                    SettingField::number_input(
+                        NumberFieldOptions { min: 0., max: 365., step: 1. },
+                        |cx| f64::from(get(cx).maintenance.worktrees.inactive_days),
+                        |v, cx| update(cx, |s| s.maintenance.worktrees.inactive_days = v.clamp(0., 365.).round() as u16),
+                    )
+                    .default_value(0.),
+                )
+                .description("Days since a thread last did anything before its worktree goes. 0 never removes one for inactivity.")
+                .keywords(["inactive", "stale", "age", "cleanup", "disk"]),
+                crate::project::worktrees::preview_item(app.clone()),
+            ]),
         SettingGroup::new().title("Review").items([
             SettingItem::new("Side-by-side diffs", switch(|s| s.review.split, |s, v| s.review.split = v, false))
                 .description("Show old and new text in two columns instead of one.")

@@ -5,11 +5,20 @@
 //!   ports, environment, import from the repository, archive and remove.
 //! * [`runs`] runs a project's targets in a thread's workspace: the header's
 //!   Run control, the palette's rows and the terminal dock's tabs.
+//! * [`scripts`] is the run target editor (with Test and a key of its
+//!   own) and binds the targets' keys.
+//! * [`picker`] is where a new thread works (checkout, new worktree from a
+//!   base, a previous worktree), under Home's composer.
+//! * [`worktrees`] says what deleting a thread does to its worktree, and
+//!   previews and runs the worktree cleanup policies.
 //! * [`GitBadge`] is a checkout's branch, ahead/behind, changes and
 //!   conflicts, as the sidebar and the thread header show them.
 
+pub mod picker;
 pub mod runs;
+pub mod scripts;
 pub mod settings;
+pub mod worktrees;
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
@@ -25,6 +34,34 @@ pub use runs::{RunDock, RunDockEvent};
 /// Binds the projects' keys.
 pub fn init(cx: &mut App) {
     runs::init(cx);
+    scripts::init(cx);
+    worktrees::init(cx);
+}
+
+/// Folders dropped on the sidebar become projects (each opens Home on it);
+/// files are left alone.
+pub fn add_dropped_folders(
+    app: &Entity<crate::app_state::AppState>,
+    workspace: &WeakEntity<crate::shell::Workspace>,
+    paths: &[std::path::PathBuf],
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::notification::Notification;
+    if !app.read(cx).active_entry().is_local() {
+        let message = "Projects on another computer are added from its own folders: use Add project….";
+        window.push_notification(Notification::info(message).title("Folders from this computer can’t be added there"), cx);
+        return;
+    }
+    let folders: Vec<String> = paths.iter().filter(|p| p.is_dir()).map(|p| p.display().to_string()).collect();
+    if folders.is_empty() {
+        window.push_notification(Notification::info("Drop a folder to add it as a project."), cx);
+        return;
+    }
+    for folder in folders {
+        let _ = workspace.update(cx, |workspace, cx| workspace.add_project_path(folder, window, cx));
+    }
 }
 
 /// A checkout's git status in one line: branch, commits ahead and behind,

@@ -251,8 +251,10 @@ pub enum Command {
         worktree: bool,
     },
     UpdateThread { id: ThreadId, patch: ThreadPatch },
-    /// Deletes the thread, its timeline, blobs only it references,
-    /// checkpoints and worktree.
+    /// Deletes the thread, its timeline, blobs only it references and
+    /// checkpoints. Its worktree goes too when
+    /// `Settings::maintenance.worktrees.with_thread` says so, unless another
+    /// thread works in it or it has uncommitted changes.
     DeleteThread { id: ThreadId },
     /// New thread with the timeline up to and including `at`.
     ForkThread { id: ThreadId, at: ItemId },
@@ -395,6 +397,15 @@ pub enum Command {
     /// Storage upkeep the engine also does on its own schedule; see
     /// [`MaintenanceCommand`]. Replies [`Reply::Maintenance`].
     Maintenance(MaintenanceCommand),
+
+    /// [`Command::CreateThread`] in a chosen place: the checkout, a new
+    /// worktree from a chosen base, or a worktree another thread works in.
+    /// Returns [`Reply::Thread`].
+    CreateThreadAt { project: ProjectId, config: ThreadConfig, place: ThreadPlace },
+    /// [`Command::DeleteThread`] with the worktree's fate chosen: with
+    /// `worktree` it is removed, uncommitted changes and all, unless another
+    /// thread works in it; without, it stays.
+    DeleteThreadWith { id: ThreadId, worktree: bool },
 }
 
 /// Storage upkeep on request (Settings › Maintenance).
@@ -406,6 +417,66 @@ pub enum MaintenanceCommand {
     /// checkpoints, and checkpoints of deleted threads go. With `all`, the
     /// age is ignored and every idle thread is pruned.
     PruneCheckpoints { all: bool },
+    /// Removes the worktrees the cleanup policies
+    /// (`Settings::maintenance.worktrees`) let go now; with `dry_run`,
+    /// only says which. Never one with uncommitted changes, one a running
+    /// thread works in, or one shared with a thread the policies keep; a
+    /// worktree kept when its thread was deleted is left alone. Replies
+    /// [`Reply::WorktreeCleanup`].
+    CleanWorktrees { dry_run: bool },
+}
+
+/// What [`MaintenanceCommand::CleanWorktrees`] found or did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct WorktreeCleanupReport {
+    /// The worktrees that go (or went), with why.
+    pub worktrees: Vec<CleanupCandidate>,
+    /// Bytes they take (took) on disk.
+    pub bytes: u64,
+    /// How many were removed; 0 on a dry run.
+    pub removed: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct CleanupCandidate {
+    pub path: String,
+    pub project: Option<ProjectId>,
+    pub branch: Option<String>,
+    pub threads: Vec<ThreadId>,
+    pub reason: CleanupReason,
+    pub bytes: u64,
+}
+
+/// Which policy lets a worktree go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum CleanupReason {
+    /// No activity for this many days.
+    Inactive { days: u16 },
+    /// Its threads are settled.
+    Settled,
+    /// Its branch was merged into the base branch.
+    Merged,
+    /// Its threads are settled and it holds no work of its own.
+    Unchanged,
+    /// Its threads are archived.
+    Archived,
+}
+
+impl CleanupReason {
+    /// Why, in a few words, for a list of worktrees.
+    pub fn label(self) -> String {
+        match self {
+            CleanupReason::Inactive { days: 1 } => "No activity for a day".into(),
+            CleanupReason::Inactive { days } => format!("No activity for {days} days"),
+            CleanupReason::Settled => "Settled".into(),
+            CleanupReason::Merged => "Branch merged".into(),
+            CleanupReason::Unchanged => "Settled, no changes".into(),
+            CleanupReason::Archived => "Archived".into(),
+        }
+    }
 }
 
 /// What a [`MaintenanceCommand`] did.
@@ -499,6 +570,7 @@ pub enum Reply {
     Host(HostReply),
     Plugin(Box<PluginReply>),
     Maintenance(MaintenanceReport),
+    WorktreeCleanup(Box<WorktreeCleanupReport>),
 }
 
 /// A local merge of a thread's branch, previewed or done.
