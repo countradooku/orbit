@@ -100,6 +100,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-shift-k", Clear, ctx),
         KeyBinding::new("ctrl-shift-a", SelectAll, ctx),
     ]);
+    // Windows Terminal convention: Ctrl+V pastes (left out of `shell_keys`).
+    #[cfg(target_os = "windows")]
+    bindings.push(KeyBinding::new("ctrl-v", Paste, ctx));
     cx.bind_keys(bindings);
     bind_shell_keys(cx);
 }
