@@ -42,6 +42,8 @@ impl Panels {
             cx.subscribe_in(&self.dock, window, |this, _, event: &RunDockEvent, window, cx| match event {
                 RunDockEvent::Urls(urls) => this.offer_urls(urls.clone(), cx),
                 RunDockEvent::Preview(url) => this.open_preview(url.clone(), window, cx),
+                // The dock opened by itself (a run started): lay it out.
+                RunDockEvent::Opened => cx.notify(),
                 RunDockEvent::CloseShell => {
                     if this.terminal.is_some() {
                         this.toggle_terminal(window, cx);

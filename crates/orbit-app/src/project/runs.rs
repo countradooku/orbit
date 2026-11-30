@@ -206,6 +206,8 @@ pub enum RunDockEvent {
     Preview(orbit_browser::Url),
     /// The user closed the shell's tab.
     CloseShell,
+    /// The dock opened by itself, on a run that started.
+    Opened,
 }
 
 /// Which tab the dock shows.
@@ -259,6 +261,11 @@ impl RunDock {
         };
         // Targets already running show when the dock opens.
         dock.sync(false, window, cx);
+        // A worktree's setup the thread waits for shows at once.
+        let setup_running = dock.run_of(SETUP_TARGET, cx).is_some_and(|r| r.status.is_running());
+        if setup_running {
+            dock.reveal(SETUP_TARGET, cx);
+        }
         dock
     }
 
@@ -306,6 +313,7 @@ impl RunDock {
             self.active = Active::Run(name.to_owned());
             self.hidden = false;
             self.sync_chrome(cx);
+            cx.emit(RunDockEvent::Opened);
             cx.notify();
         }
     }
@@ -360,6 +368,7 @@ impl RunDock {
         if let Some(name) = opened {
             self.active = Active::Run(name);
             self.hidden = false;
+            cx.emit(RunDockEvent::Opened);
         }
         self.sync_chrome(cx);
         cx.notify();
