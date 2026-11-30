@@ -129,7 +129,7 @@ pub fn restored_bounds(
         let overlap = screen.intersect(&bounds);
         overlap.size.width >= px(120.) && overlap.size.height >= px(80.)
     });
-    let bounds = if positions && visible { bounds } else { centered(size) };
+    let bounds = if positions && place.positioned && visible { bounds } else { centered(size) };
     if place.fullscreen {
         WindowBounds::Fullscreen(bounds)
     } else if place.maximized {
@@ -159,6 +159,7 @@ fn place_of(bounds: WindowBounds) -> WindowPlace {
         height: f32::from(rect.size.height),
         maximized,
         fullscreen,
+        positioned: true,
     }
 }
 
@@ -176,8 +177,10 @@ impl Global for PendingSave {}
 pub fn remember(window: &Window, cx: &mut App) {
     let mut place = place_of(window.window_bounds());
     if on_wayland() {
-        // Wayland reports no position; keep the one X11 last saw.
-        if let Some(old) = prefs::get(cx).window {
+        // Wayland reports no position; keep the one X11 last saw, if any.
+        let old = prefs::get(cx).window;
+        place.positioned = old.is_some_and(|old| old.positioned);
+        if let Some(old) = old {
             (place.x, place.y) = (old.x, old.y);
         }
     }
@@ -331,7 +334,7 @@ mod tests {
     }
 
     fn place(x: f32, y: f32) -> WindowPlace {
-        WindowPlace { x, y, width: 1000., height: 700., maximized: false, fullscreen: false }
+        WindowPlace { x, y, width: 1000., height: 700., maximized: false, fullscreen: false, positioned: true }
     }
 
     #[test]
@@ -355,6 +358,10 @@ mod tests {
         // Wayland places windows itself: size only.
         let WindowBounds::Windowed(b) = restored_bounds(Some(place(300., 200.)), false, &screen, centered) else { panic!() };
         assert_eq!(b.origin, point(px(100.), px(50.)));
+        // Only ever seen on Wayland: no position to go back to on X11.
+        let unplaced = WindowPlace { positioned: false, ..place(0., 0.) };
+        let WindowBounds::Windowed(b) = restored_bounds(Some(unplaced), true, &screen, centered) else { panic!() };
+        assert_eq!(b.origin, point(px(100.), px(50.)));
     }
 
     #[test]
@@ -372,6 +379,6 @@ mod tests {
     #[test]
     fn places_round_trip_through_window_bounds() {
         let bounds = Bounds { origin: point(px(12.), px(34.)), size: size(px(900.), px(600.)) };
-        assert_eq!(place_of(WindowBounds::Maximized(bounds)), WindowPlace { x: 12., y: 34., width: 900., height: 600., maximized: true, fullscreen: false });
+        assert_eq!(place_of(WindowBounds::Maximized(bounds)), WindowPlace { x: 12., y: 34., width: 900., height: 600., maximized: true, fullscreen: false, positioned: true });
     }
 }

@@ -54,6 +54,10 @@ pub struct WindowPlace {
     pub maximized: bool,
     #[serde(default)]
     pub fullscreen: bool,
+    /// Whether `x` and `y` are a place the window really was: a window only
+    /// ever seen on Wayland, which reports no position, has none.
+    #[serde(default)]
+    pub positioned: bool,
 }
 
 /// A run target's own key: `keys` as GPUI writes them (`ctrl-shift-d`).
@@ -173,7 +177,7 @@ mod tests {
             toggled_sections: vec!["Settled".into()],
             editor: "zed".into(),
             display_server: crate::display::DisplayServer::X11,
-            window: Some(super::WindowPlace { x: 10., y: 20., width: 900., height: 700., maximized: true, fullscreen: false }),
+            window: Some(super::WindowPlace { x: 10., y: 20., width: 900., height: 700., maximized: true, fullscreen: false, positioned: true }),
             confirm_quit: false,
             ..ShellPrefs::default()
         };
