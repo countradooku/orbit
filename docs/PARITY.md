@@ -451,7 +451,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | "Show more" older models, Unavailable state, "Set up {provider}" | web/components/ModelPickerContent.tsx | Partial | app/composer.rs:191 | "Not installed" note only. | P2 |
 | Unavailable saved model kept with "(Unavailable)" | web/modelSelection.ts | Partial | app/ui.rs:166 | Shows the raw slug, no marker. | P2 |
 | Account switching inside one config dir | web/components/ProviderModelPicker.tsx | Missing | | | P2 |
-| Model picker keys (`mod+shift+m`, jump 1–9, previous / next provider) | sh/keybindings.ts | Partial | app/composer/model_picker.rs:552 | Ctrl+Shift+M opens it on the current model, ↑↓ move a visible highlight, Enter picks, Ctrl+Shift+↑↓ step along the agents. No 1–9 jumps. | P2 |
+| Model picker keys (`mod+shift+m`, jump 1–9, previous / next provider) | sh/keybindings.ts | Partial | app/composer/model_picker.rs:553 | Ctrl+Shift+M opens it on the current model, ↑↓ move a visible highlight, Enter picks, Ctrl+Shift+↑↓ step along the agents. No 1–9 jumps. | P2 |
 | Effort control and increase / decrease effort keys | web/components/TraitsPicker.tsx | Done | app/composer/model_picker.rs:252, app/composer/mod.rs:116 | Segmented effort control; Ctrl+Alt+] and Ctrl+Alt+[ step it up and down, Ctrl+Shift+E round; the keys show by the control. | P1 |
 | Boolean and select options (Fast, Thinking, context window) | web/components/TraitsPicker.tsx | Done | app/composer.rs:223-296 | | P1 |
 | Fast / Ultrafast speed badge | web/components/TraitsSpeed.tsx | Partial | app/composer.rs:277 | Toggle visible, no badge elsewhere. | P2 |
