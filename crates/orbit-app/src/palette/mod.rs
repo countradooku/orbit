@@ -410,8 +410,8 @@ fn start_search(session: &Rc<Session>, query: &str, window: &mut Window, cx: &mu
 }
 
 /// Where `@` and `%` look: the project picked from its submenu, else the
-/// open thread's workspace, else the project of the thread opened last (or
-/// the first project).
+/// open thread's workspace, else the home screen's project (or the first
+/// project).
 fn search_root(session: &Session, cx: &App) -> Option<Root> {
     let workspace = session.workspace.upgrade()?;
     let ws = workspace.read(cx);
@@ -428,8 +428,10 @@ fn search_root(session: &Session, cx: &App) -> Option<Root> {
         let name = project.map_or_else(|| display_title(thread).to_owned(), |p| p.name.clone());
         return Some(Root { root: WorkspaceRoot::Thread(*id), folder: None, name });
     }
-    let last = ws.history().iter().rev().filter_map(|id| state.threads.get(id)).find_map(|t| t.project);
-    last.and_then(|id| state.projects.iter().find(|p| p.id == id)).or(state.projects.first()).map(of_project)
+    // Outside a thread, the project the home screen works in (picked there,
+    // else the one used last), as the rest of the window does.
+    let current = ws.home().read(cx).project(cx);
+    current.and_then(|id| state.projects.iter().find(|p| p.id == id)).or(state.projects.first()).map(of_project)
 }
 
 /// `src/main.rs:42` → the path and the line.
