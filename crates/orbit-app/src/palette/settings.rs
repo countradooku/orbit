@@ -59,7 +59,7 @@ pub fn entries() -> Vec<Entry> {
         page("Hosts", 12, "remote ssh wsl computers"),
         page("Plugins", 13, "extensions add-ons themes"),
         page("Data & Privacy", 14, "storage folder telemetry"),
-        group("Maintenance", "Data & Privacy", 14, 2, "checkpoints prune clean storage"),
+        group("Maintenance", "Data & Privacy", 14, 1, "checkpoints prune clean storage"),
         page("Updates", 15, "version release channel"),
         page("About", 16, "version build"),
     ]
