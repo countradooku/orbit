@@ -1055,7 +1055,7 @@ mod tests {
     fn pending(kind: RequestKind, created_ms: u64) -> PendingRequest {
         PendingRequest {
             item: ItemId::new(),
-            request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None },
+            request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None, choices: Vec::new() },
             created_ms,
         }
     }
@@ -1073,7 +1073,7 @@ mod tests {
         let unread = add(&|t| t.unread = true);
         let question = add(&|t| {
             t.status = ThreadStatus::Waiting;
-            t.pending = vec![pending(RequestKind::Question { question: "Which?".into(), options: vec![], multi_select: false }, 50)];
+            t.pending = vec![pending(RequestKind::Question { header: String::new(), question: "Which?".into(), options: vec![], multi_select: false }, 50)];
         });
         let old_cmd = add(&|t| {
             t.status = ThreadStatus::Waiting;
@@ -1103,6 +1103,7 @@ mod tests {
         let mut t = Thread { status: ThreadStatus::Waiting, ..Default::default() };
         t.pending = vec![pending(
             RequestKind::Question {
+                header: String::new(),
                 question: "Which database?".into(),
                 options: vec!["Postgres".into(), "SQLite (Recommended)".into()],
                 multi_select: false,
@@ -1115,7 +1116,7 @@ mod tests {
         assert_eq!(opts[0].choice, Choice::Decide(Decision::Answer { text: "Postgres".into() }));
 
         t.pending = vec![pending(
-            RequestKind::Question { question: "Pick".into(), options: vec!["a".into(), "b".into()], multi_select: true },
+            RequestKind::Question { header: String::new(), question: "Pick".into(), options: vec!["a".into(), "b".into()], multi_select: true },
             0,
         )];
         let picked: BTreeSet<usize> = [1].into_iter().collect();

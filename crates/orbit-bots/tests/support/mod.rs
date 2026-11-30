@@ -292,6 +292,7 @@ pub fn launcher() -> Launcher {
                         reason: String::new(),
                     }),
                     "pick" => Some(RequestKind::Question {
+                        header: String::new(),
                         question: "Which colour?".into(),
                         options: vec![
                             QuestionOption::new("Red", "Warm"),

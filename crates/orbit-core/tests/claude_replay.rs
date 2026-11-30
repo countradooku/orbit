@@ -163,7 +163,7 @@ fn request_sig(kind: &RequestKind) -> String {
         RequestKind::Command { command, reason, .. } => format!("Command {command:?} ({reason})"),
         RequestKind::FileChange { path, .. } => format!("FileChange {path}"),
         RequestKind::Tool { name, .. } => format!("Tool {name}"),
-        RequestKind::Question { question, options, multi_select } => {
+        RequestKind::Question { question, options, multi_select, .. } => {
             let options: Vec<String> = options
                 .iter()
                 .map(|o| if o.description.is_empty() { o.label.clone() } else { format!("{} ({})", o.label, o.description) })

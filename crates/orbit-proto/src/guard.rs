@@ -278,7 +278,7 @@ mod tests {
         assert!(guard.check(&file).is_some());
         let tool = RequestKind::Tool { name: "Bash".into(), input: r#"{"command":"git push --force"}"#.into() };
         assert!(guard.check(&tool).is_some());
-        let question = RequestKind::Question { question: "rm -rf?".into(), options: vec![], multi_select: false };
+        let question = RequestKind::Question { header: String::new(), question: "rm -rf?".into(), options: vec![], multi_select: false };
         assert_eq!(guard.check(&question), None);
         let off = GuardSettings { enabled: false, ..GuardSettings::default() };
         assert_eq!(off.check(&cmd), None);

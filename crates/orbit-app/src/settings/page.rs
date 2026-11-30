@@ -12,10 +12,11 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::setting::{
     NumberFieldOptions, RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings as SettingsView,
 };
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
@@ -69,7 +70,7 @@ pub fn render(app: Entity<AppState>, _: &mut Window, cx: &mut App) -> impl IntoE
         keyboard(),
         crate::hosts::page::page(&app, cx),
         crate::plugins::page::page(&app, cx),
-        data(cx),
+        data(&app, cx),
         crate::update::settings_page(cx),
         about(cx),
     ]))
@@ -98,6 +99,21 @@ fn general() -> SettingPage {
                 switch(|s| s.general.confirm_delete, |s, v| s.general.confirm_delete = v, true),
             )
             .description("Deleting removes the thread’s history, checkpoints and worktree."),
+        ),
+        SettingGroup::new().title("Agent processes").item(
+            SettingItem::new(
+                "Stop idle agents after",
+                SettingField::number_input(
+                    NumberFieldOptions { min: 0., max: 24. * 60., step: 5. },
+                    |cx| f64::from(get(cx).sessions.idle_minutes),
+                    |v, cx| update(cx, |s| s.sessions.idle_minutes = v.clamp(0., 24. * 60.).round() as u16),
+                )
+                .default_value(15.),
+            )
+            .description(
+                "Minutes without activity before an agent’s process is stopped to free memory; the next message resumes its session. Agents with a running turn, a question for you or a background subagent are never stopped. 0 keeps them running.",
+            )
+            .keywords(["memory", "idle", "session", "process"]),
         ),
         crate::host::settings_group(),
     ])
@@ -603,7 +619,7 @@ fn keyboard() -> SettingPage {
     .description(format!("Shortcuts shown as this keyboard types them. {m} is the command modifier on this platform."))
 }
 
-fn data(cx: &App) -> SettingPage {
+fn data(app: &Entity<AppState>, cx: &App) -> SettingPage {
     let dir = super::data_dir(cx);
     let (host, _) = super::connected_host(cx);
     let reveal_label = if cfg!(target_os = "windows") {
@@ -646,6 +662,7 @@ fn data(cx: &App) -> SettingPage {
             .description("Threads, attachments, checkpoints and the worktrees Orbit created.")
             .keywords(["disk", "size"]),
         ]),
+        maintenance_group(app.clone()),
         SettingGroup::new().title("Privacy").items([
             SettingItem::new("Telemetry", SettingField::render(|_, _, cx| muted_value("None".to_owned(), cx)))
                 .description(
@@ -654,6 +671,73 @@ fn data(cx: &App) -> SettingPage {
                 )
                 .keywords(["analytics", "tracking", "privacy"]),
         ]),
+    ])
+}
+
+/// Checkpoint pruning (`core/engine/maintenance.rs`).
+fn maintenance_group(app: Entity<AppState>) -> SettingGroup {
+    SettingGroup::new().title("Maintenance").items([
+        SettingItem::new(
+            "Prune checkpoints after",
+            SettingField::number_input(
+                NumberFieldOptions { min: 0., max: 3650., step: 1. },
+                |cx| f64::from(get(cx).maintenance.prune_checkpoints_days),
+                |v, cx| update(cx, |s| s.maintenance.prune_checkpoints_days = v.clamp(0., 3650.).round() as u16),
+            )
+            .default_value(30.),
+        )
+        .description(
+            "Days after a thread is settled or archived before its turn checkpoints are pruned. Its first checkpoint and the newest ones stay, so the thread’s whole diff still opens; undoing older turns no longer can. 0 never prunes.",
+        )
+        .keywords(["checkpoints", "disk", "git", "refs", "cleanup"]),
+        SettingItem::new(
+            "Checkpoints to keep",
+            SettingField::number_input(
+                NumberFieldOptions { min: 0., max: 100., step: 1. },
+                |cx| f64::from(get(cx).maintenance.keep_checkpoints),
+                |v, cx| update(cx, |s| s.maintenance.keep_checkpoints = v.clamp(0., 100.).round() as u16),
+            )
+            .default_value(2.),
+        )
+        .description("Newest checkpoints a pruned thread keeps besides its first one.")
+        .keywords(["checkpoints", "undo"]),
+        SettingItem::new(
+            "Prune now",
+            SettingField::render(move |_, _, _| {
+                let app = app.clone();
+                Button::new("prune-checkpoints").outline().small().icon(IconName::Delete).label("Prune now").on_click(
+                    move |_, window, cx| {
+                        let task = app.update(cx, |app, cx| {
+                            app.call(Command::Maintenance(MaintenanceCommand::PruneCheckpoints { all: false }), cx)
+                        });
+                        window
+                            .spawn(cx, async move |cx| {
+                                let note = match task.await {
+                                    Ok(Reply::Maintenance(r)) if r.checkpoints == 0 => {
+                                        Notification::info("Nothing to prune.").title("Checkpoints")
+                                    }
+                                    Ok(Reply::Maintenance(r)) => Notification::success(format!(
+                                        "Removed {} checkpoint{} from {} thread{}.",
+                                        r.checkpoints,
+                                        if r.checkpoints == 1 { "" } else { "s" },
+                                        r.threads,
+                                        if r.threads == 1 { "" } else { "s" },
+                                    ))
+                                    .title("Checkpoints pruned"),
+                                    Ok(_) => Notification::error("The engine answered something unexpected."),
+                                    Err(message) => Notification::error(message).title("Couldn’t prune checkpoints"),
+                                };
+                                cx.update(|window, cx| window.push_notification(note, cx)).ok();
+                            })
+                            .detach();
+                    },
+                )
+            }),
+        )
+        .description(
+            "Prunes the threads due now, and removes checkpoints left behind by threads that no longer exist. Orbit also does the first part by itself every few hours.",
+        )
+        .keywords(["checkpoints", "cleanup", "disk"]),
     ])
 }
 

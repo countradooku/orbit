@@ -7,9 +7,10 @@
 //! to the current one.
 //!
 //! Schemas 1 to 4 were written in `bitcode`; schema 5 switched to `wincode`
-//! (`crate::codec`). Schema 4 is read through the current types' bitcode
-//! derives, so before a logged type changes, its schema-4 layout must be
-//! frozen here like the others (`v4`).
+//! (`crate::codec`). Schemas 4 and 5 are read through the frozen `v5`
+//! copies (bitcode and wincode derives respectively); types they don't
+//! freeze are read through the current types' derives in both formats, so
+//! before such a type changes, its old layout must be frozen here too.
 //!
 //! Rules for changing logged types (`Event`, `Thread`, `ThreadConfig`,
 //! `Project`, `Item` and everything inside them):
@@ -193,6 +194,7 @@ pub mod v1 {
                 settled_ms: t.settled_ms,
                 snoozed_until: t.snoozed_until,
                 woke: t.woke,
+                ..Default::default()
             }
         }
     }
@@ -238,6 +240,7 @@ pub mod v1 {
                 review: s.review.into(),
                 notifications: s.notifications,
                 advanced: s.advanced,
+                ..Default::default()
             }
         }
     }
@@ -405,6 +408,7 @@ pub mod v3 {
                 review: s.review.into(),
                 notifications: s.notifications,
                 advanced: s.advanced,
+                ..Default::default()
             }
         }
     }
@@ -513,7 +517,7 @@ pub mod v3 {
                 RequestKind::FileChange { path, diff } => K::FileChange { path, diff },
                 RequestKind::Tool { name, input } => K::Tool { name, input },
                 RequestKind::Question { question, options, multi_select } => {
-                    K::Question { question, options: options.into_iter().map(Into::into).collect(), multi_select }
+                    K::Question { header: String::new(), question, options: options.into_iter().map(Into::into).collect(), multi_select }
                 }
                 RequestKind::Plan { plan } => K::Plan { plan },
             }
@@ -522,7 +526,13 @@ pub mod v3 {
 
     impl From<AgentRequest> for crate::model::AgentRequest {
         fn from(r: AgentRequest) -> Self {
-            crate::model::AgentRequest { id: r.id, provider_ref: r.provider_ref, kind: r.kind.into(), resolution: r.resolution }
+            crate::model::AgentRequest {
+                id: r.id,
+                provider_ref: r.provider_ref,
+                kind: r.kind.into(),
+                resolution: r.resolution,
+                choices: Vec::new(),
+            }
         }
     }
 
@@ -578,6 +588,7 @@ pub mod v3 {
                 settled_ms: t.settled_ms,
                 snoozed_until: t.snoozed_until,
                 woke: t.woke,
+                ..Default::default()
             }
         }
     }
@@ -608,9 +619,334 @@ pub mod v3 {
     }
 }
 
-/// The current schema version of the meta log and timeline logs: 5, the
-/// first written in `wincode`.
-pub const META_VERSION: u32 = 5;
+/// Versions 4 (bitcode) and 5 (wincode), before schema 6 added the
+/// session and maintenance settings, the terminal font size, side chats
+/// and thread links, question headers and option previews, and choices
+/// offered with a request. Its `Event` stops at the last variant ever
+/// logged; the later ones are ephemeral. Timeline logs of these versions
+/// hold [`v5::Item`]s.
+pub mod v5 {
+    use super::*;
+    use crate::automation::{Automation, AutomationRun};
+    use crate::bots::BotsState;
+    use crate::guard::GuardSettings;
+    use crate::settings::{
+        AdvancedSettings, AgentSettings, ChatWidth, ClockFormat, ColorMode, ComposerSettings, GeneralSettings,
+        Motion, NotificationSettings, ReviewSettings, WorkspaceSettings,
+    };
+    use crate::status::{TerminalAgent, ThreadLive};
+    use crate::teams::TeamEvent;
+    use crate::workspace::ProjectConfig;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct AppearanceSettings {
+        pub mode: ColorMode,
+        pub light_theme: String,
+        pub dark_theme: String,
+        pub ui_scale: u16,
+        pub code_font_size: u16,
+        pub chat_width: ChatWidth,
+        pub motion: Motion,
+        pub clock: ClockFormat,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct Settings {
+        pub general: GeneralSettings,
+        pub appearance: AppearanceSettings,
+        pub composer: ComposerSettings,
+        pub agents: AgentSettings,
+        pub workspace: WorkspaceSettings,
+        pub review: ReviewSettings,
+        pub notifications: NotificationSettings,
+        pub advanced: AdvancedSettings,
+    }
+
+    impl From<Settings> for crate::settings::Settings {
+        fn from(s: Settings) -> Self {
+            let a = s.appearance;
+            crate::settings::Settings {
+                general: s.general,
+                appearance: crate::settings::AppearanceSettings {
+                    mode: a.mode,
+                    light_theme: a.light_theme,
+                    dark_theme: a.dark_theme,
+                    ui_scale: a.ui_scale,
+                    code_font_size: a.code_font_size,
+                    chat_width: a.chat_width,
+                    motion: a.motion,
+                    clock: a.clock,
+                    ..Default::default()
+                },
+                composer: s.composer,
+                agents: s.agents,
+                workspace: s.workspace,
+                review: s.review,
+                notifications: s.notifications,
+                advanced: s.advanced,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Before option previews.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct QuestionOption {
+        pub label: String,
+        pub description: String,
+    }
+
+    /// Before question headers.
+    #[derive(Clone, Debug, PartialEq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub enum RequestKind {
+        Command { command: String, cwd: String, reason: String },
+        FileChange { path: String, diff: String },
+        Tool { name: String, input: String },
+        Question { question: String, options: Vec<QuestionOption>, multi_select: bool },
+        Plan { plan: String },
+    }
+
+    /// Before provider-offered choices.
+    #[derive(Clone, Debug, PartialEq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct AgentRequest {
+        pub id: RequestId,
+        pub provider_ref: String,
+        pub kind: RequestKind,
+        pub resolution: Option<Decision>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct PendingRequest {
+        pub item: ItemId,
+        pub request: AgentRequest,
+        pub created_ms: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub enum ItemBody {
+        User(UserMessage),
+        Assistant { text: String },
+        Reasoning { text: String },
+        Tool(ToolCall),
+        Plan { steps: Vec<PlanStep> },
+        Request(AgentRequest),
+        Notice { level: NoticeLevel, text: String },
+        TurnEnd(TurnSummary),
+        Handoff(Handoff),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct Item {
+        pub id: ItemId,
+        pub turn: u32,
+        pub status: ItemStatus,
+        pub body: ItemBody,
+    }
+
+    /// Before side chats and links.
+    #[derive(Clone, Debug, PartialEq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct Thread {
+        pub id: ThreadId,
+        pub project: Option<ProjectId>,
+        pub title: String,
+        pub config: ThreadConfig,
+        pub workspace: Workspace,
+        pub status: ThreadStatus,
+        pub created_ms: u64,
+        pub updated_ms: u64,
+        pub session: Option<String>,
+        pub parent: Option<ThreadId>,
+        pub archived: bool,
+        pub pinned: bool,
+        pub unread: bool,
+        pub usage: Usage,
+        pub turns: u32,
+        pub queued: u32,
+        pub pending: Vec<PendingRequest>,
+        pub settled_ms: Option<u64>,
+        pub snoozed_until: Option<u64>,
+        pub woke: bool,
+    }
+
+    impl From<QuestionOption> for crate::model::QuestionOption {
+        fn from(o: QuestionOption) -> Self {
+            crate::model::QuestionOption::new(o.label, o.description)
+        }
+    }
+
+    impl From<RequestKind> for crate::model::RequestKind {
+        fn from(kind: RequestKind) -> Self {
+            use crate::model::RequestKind as K;
+            match kind {
+                RequestKind::Command { command, cwd, reason } => K::Command { command, cwd, reason },
+                RequestKind::FileChange { path, diff } => K::FileChange { path, diff },
+                RequestKind::Tool { name, input } => K::Tool { name, input },
+                RequestKind::Question { question, options, multi_select } => K::Question {
+                    header: String::new(),
+                    question,
+                    options: options.into_iter().map(Into::into).collect(),
+                    multi_select,
+                },
+                RequestKind::Plan { plan } => K::Plan { plan },
+            }
+        }
+    }
+
+    impl From<AgentRequest> for crate::model::AgentRequest {
+        fn from(r: AgentRequest) -> Self {
+            crate::model::AgentRequest {
+                id: r.id,
+                provider_ref: r.provider_ref,
+                kind: r.kind.into(),
+                resolution: r.resolution,
+                choices: Vec::new(),
+            }
+        }
+    }
+
+    impl From<PendingRequest> for crate::model::PendingRequest {
+        fn from(p: PendingRequest) -> Self {
+            crate::model::PendingRequest { item: p.item, request: p.request.into(), created_ms: p.created_ms }
+        }
+    }
+
+    impl From<ItemBody> for crate::model::ItemBody {
+        fn from(body: ItemBody) -> Self {
+            use crate::model::ItemBody as B;
+            match body {
+                ItemBody::User(m) => B::User(m),
+                ItemBody::Assistant { text } => B::Assistant { text },
+                ItemBody::Reasoning { text } => B::Reasoning { text },
+                ItemBody::Tool(call) => B::Tool(call),
+                ItemBody::Plan { steps } => B::Plan { steps },
+                ItemBody::Request(r) => B::Request(r.into()),
+                ItemBody::Notice { level, text } => B::Notice { level, text },
+                ItemBody::TurnEnd(summary) => B::TurnEnd(summary),
+                ItemBody::Handoff(handoff) => B::Handoff(handoff),
+            }
+        }
+    }
+
+    impl From<Item> for crate::model::Item {
+        fn from(i: Item) -> Self {
+            crate::model::Item { id: i.id, turn: i.turn, status: i.status, body: i.body.into() }
+        }
+    }
+
+    impl From<Thread> for crate::model::Thread {
+        fn from(t: Thread) -> Self {
+            crate::model::Thread {
+                id: t.id,
+                project: t.project,
+                title: t.title,
+                config: t.config,
+                workspace: t.workspace,
+                status: t.status,
+                created_ms: t.created_ms,
+                updated_ms: t.updated_ms,
+                session: t.session,
+                parent: t.parent,
+                archived: t.archived,
+                pinned: t.pinned,
+                unread: t.unread,
+                usage: t.usage,
+                turns: t.turns,
+                queued: t.queued,
+                pending: t.pending.into_iter().map(Into::into).collect(),
+                settled_ms: t.settled_ms,
+                snoozed_until: t.snoozed_until,
+                woke: t.woke,
+                side: false,
+                links: Vec::new(),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub enum Event {
+        ProjectUpserted(Box<Project>),
+        ProjectRemoved(ProjectId),
+        ThreadUpserted(Box<Thread>),
+        ThreadRemoved(ThreadId),
+        ItemUpserted { thread: ThreadId, item: Box<Item> },
+        ItemDelta { thread: ThreadId, item: ItemId, delta: Delta },
+        ItemRemoved { thread: ThreadId, item: ItemId },
+        Providers(Vec<ProviderInfo>),
+        DefaultsChanged(Box<ThreadConfig>),
+        SettingsChanged(Box<Settings>),
+        WorkspaceChanged { thread: ThreadId, files: Vec<FileChange> },
+        UsageChanged { thread: ThreadId, usage: Usage },
+        Conflicts(Vec<Conflict>),
+        TerminalOutput { term: TermId, data: Vec<u8> },
+        TimelineMark { thread: ThreadId, mark: u64 },
+        TerminalExited { term: TermId, code: Option<i32> },
+        DraftSaved { target: DraftTarget, draft: Box<Draft> },
+        ThreadLive { thread: ThreadId, live: Box<ThreadLive> },
+        TerminalAgent { term: TermId, agent: Option<Box<TerminalAgent>> },
+        AutomationUpserted(Box<Automation>),
+        AutomationRemoved(AutomationId),
+        AutomationRun(Box<AutomationRun>),
+        Bots(Box<BotsState>),
+        GuardChanged(GuardSettings),
+        Team(TeamEvent),
+        ProjectConfigChanged { project: ProjectId, config: Box<ProjectConfig> },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct Envelope {
+        pub seq: u64,
+        pub event: Event,
+    }
+
+    impl From<Event> for crate::wire::Event {
+        fn from(event: Event) -> Self {
+            use crate::wire::Event as E;
+            match event {
+                Event::ProjectUpserted(p) => E::ProjectUpserted(p),
+                Event::ProjectRemoved(id) => E::ProjectRemoved(id),
+                Event::ThreadUpserted(t) => E::ThreadUpserted(Box::new((*t).into())),
+                Event::ThreadRemoved(id) => E::ThreadRemoved(id),
+                Event::ItemUpserted { thread, item } => E::ItemUpserted { thread, item: Box::new((*item).into()) },
+                Event::ItemDelta { thread, item, delta } => E::ItemDelta { thread, item, delta },
+                Event::ItemRemoved { thread, item } => E::ItemRemoved { thread, item },
+                Event::Providers(list) => E::Providers(list),
+                Event::DefaultsChanged(c) => E::DefaultsChanged(c),
+                Event::SettingsChanged(s) => E::SettingsChanged(Box::new((*s).into())),
+                Event::WorkspaceChanged { thread, files } => E::WorkspaceChanged { thread, files },
+                Event::UsageChanged { thread, usage } => E::UsageChanged { thread, usage },
+                Event::Conflicts(c) => E::Conflicts(c),
+                Event::TerminalOutput { term, data } => E::TerminalOutput { term, data },
+                Event::TimelineMark { thread, mark } => E::TimelineMark { thread, mark },
+                Event::TerminalExited { term, code } => E::TerminalExited { term, code },
+                Event::DraftSaved { target, draft } => E::DraftSaved { target, draft },
+                Event::ThreadLive { thread, live } => E::ThreadLive { thread, live },
+                Event::TerminalAgent { term, agent } => E::TerminalAgent { term, agent },
+                Event::AutomationUpserted(a) => E::AutomationUpserted(a),
+                Event::AutomationRemoved(id) => E::AutomationRemoved(id),
+                Event::AutomationRun(r) => E::AutomationRun(r),
+                Event::Bots(b) => E::Bots(b),
+                Event::GuardChanged(g) => E::GuardChanged(g),
+                Event::Team(t) => E::Team(t),
+                Event::ProjectConfigChanged { project, config } => E::ProjectConfigChanged { project, config },
+            }
+        }
+    }
+}
+
+/// The current schema version of the meta log and timeline logs: 6, which
+/// added the session and maintenance settings.
+pub const META_VERSION: u32 = 6;
 
 /// The last schema written in `bitcode`.
 pub const LAST_BITCODE_VERSION: u32 = 4;
@@ -629,7 +965,10 @@ pub fn decode_envelope(version: u32, payload: &[u8]) -> Result<Envelope, FrameEr
         },
         2 => crate::codec::bitcode_decode::<v2::Envelope>(payload).map(|old| Envelope { seq: old.seq, event: old.event.into() }),
         3 => crate::codec::bitcode_decode::<v3::Envelope>(payload).map(|old| Envelope { seq: old.seq, event: old.event.into() }),
-        LAST_BITCODE_VERSION => crate::codec::bitcode_decode(payload),
+        LAST_BITCODE_VERSION => {
+            crate::codec::bitcode_decode::<v5::Envelope>(payload).map(|old| Envelope { seq: old.seq, event: old.event.into() })
+        }
+        5 => crate::codec::decode::<v5::Envelope>(payload).map(|old| Envelope { seq: old.seq, event: old.event.into() }),
         _ => crate::codec::decode(payload),
     }
 }
@@ -819,7 +1158,7 @@ mod tests {
         let env = decode_envelope(3, &bytes).unwrap();
         let Event::ThreadUpserted(thread) = env.event else { panic!("{env:?}") };
         assert_eq!(thread.title, "Asking");
-        let RequestKind::Question { question, options, multi_select } = &thread.pending[0].request.kind else {
+        let RequestKind::Question { question, options, multi_select, .. } = &thread.pending[0].request.kind else {
             panic!("{:?}", thread.pending)
         };
         assert_eq!(question, "Which database?");

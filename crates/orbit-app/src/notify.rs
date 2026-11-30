@@ -187,7 +187,7 @@ mod tests {
     fn request(kind: RequestKind) -> PendingRequest {
         PendingRequest {
             item: ItemId::new(),
-            request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None },
+            request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None, choices: Vec::new() },
             created_ms: 0,
         }
     }

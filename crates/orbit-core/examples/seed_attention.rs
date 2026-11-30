@@ -15,7 +15,7 @@ fn main() {
     let web = projects.get(1).map(|p| p.id).or(project);
     let request = |kind: RequestKind, minutes_ago: u64| PendingRequest {
         item: ItemId::new(),
-        request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None },
+        request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None, choices: Vec::new() },
         created_ms: now - minutes_ago * 60_000,
     };
     let mut add = |title: &str, project: Option<ProjectId>, minutes_ago: u64, pending: Vec<PendingRequest>| {
@@ -76,6 +76,7 @@ fn main() {
         11,
         vec![request(
             RequestKind::Question {
+                header: String::new(),
                 question: "Which cache should the tokenizer use for repeated inputs?".into(),
                 options: vec!["No cache".into(), "LRU with 1,024 entries (Recommended)".into(), "Unbounded hash map".into()],
                 multi_select: false,

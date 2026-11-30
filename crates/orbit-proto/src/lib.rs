@@ -77,8 +77,13 @@ pub use workspace::*;
 /// remote hosts (`HostCommand::Ping`, `ListDir` and `Share`,
 /// `HostReply::Dir` and `Share`); version 14, plugins (`Snapshot::plugins`,
 /// `Event::Plugins` and `PluginStorage`, `Command::Plugin`,
-/// `Reply::Plugin`; see [`plugin`]).
-pub const PROTOCOL_VERSION: u16 = 14;
+/// `Reply::Plugin`; see [`plugin`]); version 15, log schema 6: the
+/// session and maintenance settings (`Settings::sessions`, `maintenance`,
+/// `AppearanceSettings::terminal_font_size`), side chats and links on
+/// threads (`Thread::side`, `links`), question headers and option
+/// previews, choices offered with a request (`AgentRequest::choices`),
+/// and `Command::Maintenance` with `Reply::Maintenance`.
+pub const PROTOCOL_VERSION: u16 = 15;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";

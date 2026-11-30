@@ -54,9 +54,6 @@ pub type Launcher = Box<dyn FnMut(ProviderKind, SessionSpec, EventSender) -> Ses
 const TITLE_CHARS: usize = 72;
 /// Streaming items are persisted at most this often.
 const STREAM_PERSIST: Duration = Duration::from_secs(2);
-/// An idle agent process is stopped after this long; the thread resumes its
-/// session on the next message.
-const IDLE_RELEASE: Duration = Duration::from_secs(15 * 60);
 
 pub(crate) struct ActiveTurn {
     pub(crate) number: u32,
@@ -155,6 +152,8 @@ pub struct Orchestrator {
     pub(crate) host: super::host::HostState,
     /// Installed plugins and their hooks (`engine/plugins.rs`).
     pub(crate) plugins: super::plugins::PluginRuntime,
+    /// Idle sessions and checkpoint pruning (`engine/maintenance.rs`).
+    pub(crate) maintenance: super::maintenance::MaintenanceState,
     /// Whether provider instances are probed when settings or plugins change
     /// them or a client asks. Always, except in this crate's unit tests
     /// unless they ask: a probe runs the machine's real agent CLI, and its
@@ -237,6 +236,7 @@ impl Orchestrator {
             usage: Default::default(),
             host: Default::default(),
             plugins,
+            maintenance: Default::default(),
             probes,
         };
         orchestrator.plugins_start();
@@ -611,16 +611,7 @@ impl Orchestrator {
         self.usage_tick();
         self.host_tick();
         self.plugins_tick();
-        let now = Instant::now();
-        for runtime in self.runtimes.values_mut() {
-            let idle = runtime.turn.is_none() && !runtime.checkpointing && runtime.held_prompt.is_none();
-            if runtime.session.is_some() && idle && runtime.last_active.is_some_and(|t| now - t > IDLE_RELEASE) {
-                // The thread keeps its session id; the next message resumes it.
-                if let Some(session) = runtime.session.take() {
-                    session.send(SessionInput::Shutdown);
-                }
-            }
-        }
+        self.maintenance_tick(Instant::now());
         if self.last_persist.elapsed() >= STREAM_PERSIST && !self.dirty.is_empty() {
             for (thread, id) in std::mem::take(&mut self.dirty) {
                 if let Some(item) = self.item(thread, id) {
@@ -747,6 +738,7 @@ impl Orchestrator {
             Command::Team(command) => self.team_command(*command),
             Command::Workspace(command) => self.workspace_command(command),
             Command::Plugin(command) => self.plugin_command(*command),
+            Command::Maintenance(command) => self.maintenance_command(command),
             Command::Host(HostCommand::ListDir { path }) => Outcome::Deferred(Box::pin(async move {
                 tokio::task::spawn_blocking(move || super::host::list_host_dir(&path))
                     .await
@@ -893,6 +885,10 @@ impl Orchestrator {
             },
             Command::Host(command) => self.host_command(command),
             Command::Plugin(command) => match self.plugin_command(*command) {
+                Outcome::Ready(result) => result,
+                Outcome::Deferred(future) => futures_block_on(future),
+            },
+            Command::Maintenance(command) => match self.maintenance_command(command) {
                 Outcome::Ready(result) => result,
                 Outcome::Deferred(future) => futures_block_on(future),
             },
@@ -1781,7 +1777,7 @@ impl Orchestrator {
                 let turn = self.active_turn_number(thread_id).unwrap_or_else(|| {
                     self.store.thread(thread_id).map(|t| t.turns).unwrap_or(0)
                 });
-                let request = AgentRequest { id: RequestId::new(), provider_ref: provider_ref.clone(), kind, resolution: None };
+                let request = AgentRequest { id: RequestId::new(), provider_ref: provider_ref.clone(), kind, resolution: None, choices: Vec::new() };
                 let item = Item { id: ItemId::new(), turn, status: ItemStatus::Streaming, body: ItemBody::Request(request.clone()) };
                 let pending = PendingRequest { item: item.id, request: request.clone(), created_ms: now_ms() };
                 if let Some(t) = self.runtimes.get_mut(&thread_id).and_then(|r| r.turn.as_mut()) {

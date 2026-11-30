@@ -51,11 +51,30 @@ impl From<TimelineRecordV3> for TimelineRecord {
     }
 }
 
+/// A timeline record as schemas 4 (bitcode) and 5 (wincode) wrote it
+/// (items as [`legacy::v5::Item`]).
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+enum TimelineRecordV5 {
+    Upsert(legacy::v5::Item),
+    Remove(ItemId),
+}
+
+impl From<TimelineRecordV5> for TimelineRecord {
+    fn from(record: TimelineRecordV5) -> Self {
+        match record {
+            TimelineRecordV5::Upsert(item) => TimelineRecord::Upsert(item.into()),
+            TimelineRecordV5::Remove(id) => TimelineRecord::Remove(id),
+        }
+    }
+}
+
 /// Decodes one timeline record written at schema `version`.
 fn decode_timeline(version: u32, payload: &[u8]) -> Result<TimelineRecord, FrameError> {
     match version {
         ..=3 => bitcode_decode::<TimelineRecordV3>(payload).map(Into::into),
-        legacy::LAST_BITCODE_VERSION => bitcode_decode::<TimelineRecord>(payload),
+        legacy::LAST_BITCODE_VERSION => bitcode_decode::<TimelineRecordV5>(payload).map(Into::into),
+        5 => decode::<TimelineRecordV5>(payload).map(Into::into),
         _ => decode::<TimelineRecord>(payload),
     }
 }
@@ -1026,19 +1045,94 @@ mod tests {
         assert_eq!(store.thread(id).unwrap().config.instance_id(), "codex-work");
     }
 
-    /// Schema 4 was the last written in bitcode, through the current types.
-    /// Opening such a folder migrates the meta log and, when a thread is
-    /// opened, its timeline to wincode (schema 5); both read back after.
+    /// Settings as schemas 4 and 5 wrote them (before the session and
+    /// maintenance sections).
+    fn v5_settings(ui_scale: u16) -> legacy::v5::Settings {
+        let a = AppearanceSettings { ui_scale, ..Default::default() };
+        legacy::v5::Settings {
+            general: Default::default(),
+            appearance: legacy::v5::AppearanceSettings {
+                mode: a.mode,
+                light_theme: a.light_theme,
+                dark_theme: "Tokyo Night".into(),
+                ui_scale: a.ui_scale,
+                code_font_size: a.code_font_size,
+                chat_width: a.chat_width,
+                motion: a.motion,
+                clock: a.clock,
+            },
+            composer: Default::default(),
+            agents: Default::default(),
+            workspace: Default::default(),
+            review: Default::default(),
+            notifications: Default::default(),
+            advanced: Default::default(),
+        }
+    }
+
+    /// Schema 4 was the last written in bitcode. Opening such a folder
+    /// migrates the meta log and, when a thread is opened, its timeline to
+    /// the current schema; both read back after.
     #[test]
     fn a_version_4_bitcode_data_folder_migrates_to_wincode() {
+        migrates_from(legacy::LAST_BITCODE_VERSION, bitcode::encode, bitcode::encode);
+    }
+
+    /// Schema 5 was wincode without the session and maintenance settings,
+    /// which arrive with their defaults.
+    #[test]
+    fn a_version_5_data_folder_gains_the_session_and_maintenance_settings() {
+        migrates_from(5, orbit_proto::codec::encode, orbit_proto::codec::encode);
+    }
+
+    fn migrates_from(
+        version: u32,
+        encode_env: impl Fn(&legacy::v5::Envelope) -> Vec<u8>,
+        encode_rec: impl Fn(&TimelineRecordV5) -> Vec<u8>,
+    ) {
+        use legacy::v5::{Envelope, Event};
         let dir = tempfile::tempdir().unwrap();
         let (project, id) = (ProjectId(0x44), ThreadId(0x4444));
-        let thread = Thread { id, project: Some(project), title: "Bitcode era".into(), turns: 2, ..Default::default() };
-        let mut settings = Settings::default();
-        settings.appearance.ui_scale = 125;
+        let question = legacy::v5::RequestKind::Question {
+            question: "Which database?".into(),
+            options: vec![legacy::v5::QuestionOption { label: "Postgres".into(), description: "Relational".into() }],
+            multi_select: false,
+        };
+        let thread = legacy::v5::Thread {
+            id,
+            project: Some(project),
+            title: "Bitcode era".into(),
+            config: Default::default(),
+            workspace: Default::default(),
+            status: ThreadStatus::Waiting,
+            created_ms: 1,
+            updated_ms: 2,
+            session: None,
+            parent: None,
+            archived: false,
+            pinned: true,
+            unread: false,
+            usage: Default::default(),
+            turns: 2,
+            queued: 0,
+            pending: vec![legacy::v5::PendingRequest {
+                item: ItemId(0x98),
+                request: legacy::v5::AgentRequest {
+                    id: RequestId(5),
+                    provider_ref: "q".into(),
+                    kind: question,
+                    resolution: None,
+                },
+                created_ms: 3,
+            }],
+            settled_ms: None,
+            snoozed_until: None,
+            woke: false,
+        };
+        let settings = v5_settings(125);
         let mut meta = Vec::new();
         let mut header = META_MAGIC.to_vec();
-        header.extend_from_slice(&legacy::LAST_BITCODE_VERSION.to_le_bytes());
+        header.extend_from_slice(&version.to_le_bytes());
         write_raw_frame(&header, &mut meta);
         let project_record = Project {
             id: project,
@@ -1053,28 +1147,39 @@ mod tests {
             (2, Event::ThreadUpserted(Box::new(thread))),
             (3, Event::SettingsChanged(Box::new(settings))),
         ] {
-            write_raw_frame(&bitcode::encode(&Envelope { seq, event }), &mut meta);
+            write_raw_frame(&encode_env(&Envelope { seq, event }), &mut meta);
         }
         fs::write(dir.path().join("meta.log"), &meta).unwrap();
         fs::create_dir_all(dir.path().join("threads")).unwrap();
         let mut timeline = Vec::new();
         let mut header = TIMELINE_MAGIC.to_vec();
-        header.extend_from_slice(&legacy::LAST_BITCODE_VERSION.to_le_bytes());
+        header.extend_from_slice(&version.to_le_bytes());
         write_raw_frame(&header, &mut timeline);
-        let item = Item {
+        let old_item = legacy::v5::Item {
             id: ItemId(0x99),
             turn: 1,
             status: ItemStatus::Done,
-            body: ItemBody::Assistant { text: "Written by bitcode".into() },
+            body: legacy::v5::ItemBody::Assistant { text: "Written by bitcode".into() },
         };
-        write_raw_frame(&bitcode::encode(&TimelineRecord::Upsert(item.clone())), &mut timeline);
+        write_raw_frame(&encode_rec(&TimelineRecordV5::Upsert(old_item.clone())), &mut timeline);
+        let item: Item = old_item.into();
         let log = dir.path().join("threads").join(format!("{id}.log"));
         fs::write(&log, &timeline).unwrap();
 
         let check = |store: &mut Store| {
-            assert_eq!(store.thread(id).unwrap().title, "Bitcode era");
+            let thread = store.thread(id).unwrap();
+            assert_eq!((thread.title.as_str(), thread.pinned, thread.side), ("Bitcode era", true, false));
+            assert!(thread.links.is_empty());
+            let RequestKind::Question { header, options, .. } = &thread.pending[0].request.kind else { panic!() };
+            assert_eq!(header, "");
+            assert_eq!(options, &[QuestionOption::new("Postgres", "Relational")]);
+            assert!(thread.pending[0].request.choices.is_empty());
             assert_eq!(store.projects()[0].base_branch.as_deref(), Some("main"));
             assert_eq!(store.settings().appearance.ui_scale, 125);
+            assert_eq!(store.settings().appearance.dark_theme, "Tokyo Night");
+            assert_eq!(store.settings().appearance.terminal_font_size, 0);
+            assert_eq!(store.settings().sessions, SessionSettings::default());
+            assert_eq!(store.settings().maintenance, MaintenanceSettings::default());
             assert_eq!(store.load_timeline(id).unwrap().items(), std::slice::from_ref(&item));
         };
         check(&mut Store::open(dir.path()).unwrap());
@@ -1164,11 +1269,12 @@ mod tests {
             assert!(matches!(&items[1].body, ItemBody::Request(r) if labels(&r.kind) == expected));
             // A new item with a described option lands in the migrated log.
             let kind = RequestKind::Question {
+                header: String::new(),
                 question: "Which cache?".into(),
                 options: vec![QuestionOption::new("Redis", "In memory, shared across workers")],
                 multi_select: true,
             };
-            let request = AgentRequest { id: RequestId(0x99), provider_ref: "toolu_r".into(), kind, resolution: None };
+            let request = AgentRequest { id: RequestId(0x99), provider_ref: "toolu_r".into(), kind, resolution: None, choices: Vec::new() };
             let item = Item { id: ItemId(0x89), turn: 1, status: ItemStatus::Done, body: ItemBody::Request(request) };
             store.commit(Event::ItemUpserted { thread: id, item: Box::new(item) }).unwrap();
         }

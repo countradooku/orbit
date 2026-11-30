@@ -43,7 +43,7 @@ pub fn pending(thread: &Thread) -> Vec<Question> {
         .pending
         .iter()
         .filter_map(|p| match &p.request.kind {
-            RequestKind::Question { question, options, multi_select } => {
+            RequestKind::Question { question, options, multi_select, .. } => {
                 let mut unique: Vec<QuestionOption> = Vec::with_capacity(options.len());
                 for option in options {
                     let label = option.label.trim();
@@ -203,13 +203,14 @@ mod tests {
     fn pending_questions_drop_blank_and_repeated_options() {
         let request = |kind| PendingRequest {
             item: ItemId(1),
-            request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None },
+            request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None, choices: Vec::new() },
             created_ms: 0,
         };
         let thread = Thread {
             pending: vec![
                 request(RequestKind::Command { command: "ls".into(), cwd: String::new(), reason: String::new() }),
                 request(RequestKind::Question {
+                    header: String::new(),
                     question: "Which?".into(),
                     options: vec![
                         QuestionOption::new("A", " The first "),

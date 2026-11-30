@@ -961,7 +961,7 @@ impl ThreadView {
                     let questions: Vec<questions::Question> = items
                         .iter()
                         .filter_map(|i| match &i.body {
-                            ItemBody::Request(AgentRequest { id, kind: RequestKind::Question { question, options, multi_select }, .. }) => {
+                            ItemBody::Request(AgentRequest { id, kind: RequestKind::Question { question, options, multi_select, .. }, .. }) => {
                                 Some(questions::Question { request: *id, text: question.clone(), options: options.clone(), multi: *multi_select })
                             }
                             _ => None,

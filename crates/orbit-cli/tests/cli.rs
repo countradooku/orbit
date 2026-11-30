@@ -48,6 +48,7 @@ fn fake_launcher(seen: Seen) -> Launcher {
                 let kind = match text.as_str() {
                     "ask" => Some(RequestKind::Command { command: "cargo test".into(), cwd: ".".into(), reason: String::new() }),
                     "question" => Some(RequestKind::Question {
+                        header: String::new(),
                         question: "Which database?".into(),
                         options: vec!["SQLite".into(), "Postgres".into()],
                         multi_select: false,

@@ -236,11 +236,11 @@ mod tests {
     fn picks_the_only_fitting_request() {
         let request = |kind| PendingRequest {
             item: ItemId::new(),
-            request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None },
+            request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None, choices: Vec::new() },
             created_ms: 0,
         };
         let approval = request(RequestKind::Command { command: "ls".into(), cwd: ".".into(), reason: String::new() });
-        let question = request(RequestKind::Question { question: "Which?".into(), options: vec![], multi_select: false });
+        let question = request(RequestKind::Question { header: String::new(), question: "Which?".into(), options: vec![], multi_select: false });
         let thread = Thread { pending: vec![approval.clone(), question.clone()], ..Default::default() };
         assert_eq!(super::request(&thread, None, Answering::Approval).unwrap(), approval);
         assert_eq!(super::request(&thread, None, Answering::Question).unwrap(), question);

@@ -1263,7 +1263,7 @@ impl Parser {
             for (i, q) in pending.questions.iter().enumerate() {
                 out.events.push(AgentEvent::Request {
                     provider_ref: format!("{id}#{i}"),
-                    kind: RequestKind::Question { question: q.text.clone(), options: q.options.clone(), multi_select: q.multi },
+                    kind: RequestKind::Question { header: String::new(), question: q.text.clone(), options: q.options.clone(), multi_select: q.multi },
                 });
             }
         } else {

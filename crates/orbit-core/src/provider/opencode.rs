@@ -774,7 +774,7 @@ impl Session {
         let multi_select = first.get("multiple").and_then(|m| m.as_bool()).unwrap_or(false);
         let provider_ref = format!("oc-{id}");
         self.asks.insert(provider_ref.clone(), (id, true));
-        self.emit(AgentEvent::Request { provider_ref, kind: RequestKind::Question { question, options, multi_select } });
+        self.emit(AgentEvent::Request { provider_ref, kind: RequestKind::Question { header: String::new(), question, options, multi_select } });
     }
 }
 

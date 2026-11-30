@@ -10,6 +10,7 @@ use crate::provider::{AgentEvent, BlockKind, SessionHandle, SessionInput, Sessio
 
 mod automations;
 mod host;
+mod maintenance;
 mod review;
 mod status;
 mod teams;

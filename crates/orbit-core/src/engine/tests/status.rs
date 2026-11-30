@@ -233,7 +233,7 @@ fn an_exit_outside_a_turn_settles_requests_left_behind() {
         r.send(id, "hello").await;
         assert_eq!(r.status(id), ThreadStatus::Idle);
         // A request outside any turn (a background wake-up), then a crash.
-        let kind = RequestKind::Question { question: "Continue?".into(), options: vec![], multi_select: false };
+        let kind = RequestKind::Question { header: String::new(), question: "Continue?".into(), options: vec![], multi_select: false };
         r.agent_tx.send((id, AgentEvent::Request { provider_ref: "q1".into(), kind })).unwrap();
         r.pump().await;
         assert_eq!(r.status(id), ThreadStatus::Waiting);
@@ -398,5 +398,63 @@ fn terminals_bind_to_the_thread_working_in_their_folder() {
         };
         assert_eq!(r.o.status.terminals[&term].thread, Some(a));
         r.o.handle_command(Command::CloseTerminal { term }).unwrap();
+    });
+}
+
+fn has_session(r: &Rig, id: ThreadId) -> bool {
+    r.o.runtimes.get(&id).is_some_and(|rt| rt.session.is_some())
+}
+
+#[test]
+fn idle_sessions_are_released_unless_something_still_needs_them() {
+    run(async || {
+        let mut r = Rig::new();
+        let idle = r.thread();
+        r.send(idle, "first").await;
+        let asking = r.thread();
+        r.send(asking, "second").await;
+        let background = r.thread();
+        r.send(background, "hang").await;
+        r.agent_tx.send((background, AgentEvent::ToolStarted(task("bg")))).unwrap();
+        r.agent_tx.send((background, AgentEvent::ToolBackgrounded { call_id: "bg".into() })).unwrap();
+        r.agent_tx
+            .send((background, AgentEvent::TurnFinished { outcome: TurnOutcome::Completed, usage: Usage::default(), duration_ms: 1 }))
+            .unwrap();
+        r.pump().await;
+        // A request left open outside a turn (raised by background work).
+        let request = AgentRequest {
+            choices: Vec::new(),
+            id: RequestId(77),
+            provider_ref: "r".into(),
+            kind: RequestKind::Tool { name: "Bash".into(), input: String::new() },
+            resolution: None,
+        };
+        r.o.update_thread(asking, |t| t.pending.push(PendingRequest { item: ItemId(77), request, created_ms: 0 }));
+        for id in [idle, asking, background] {
+            assert!(has_session(&r, id), "{id} has its session after its turn");
+            assert!(r.o.runtimes[&id].turn.is_none());
+        }
+
+        let now = Instant::now();
+        r.o.release_idle_sessions(now + Duration::from_secs(14 * 60));
+        assert!(has_session(&r, idle), "not idle for long enough yet");
+        r.o.release_idle_sessions(now + Duration::from_secs(16 * 60));
+        assert!(!has_session(&r, idle), "released after 15 idle minutes");
+        assert!(r.o.store.thread(idle).unwrap().session.is_some(), "the session id stays, to resume");
+        assert!(has_session(&r, asking), "a request waits for the user");
+        assert!(has_session(&r, background), "a background subagent still works");
+
+        // 0 never releases.
+        let mut settings = r.o.store.settings().clone();
+        settings.sessions.idle_minutes = 0;
+        r.o.handle_command(Command::UpdateSettings { settings: Box::new(settings) }).unwrap();
+        r.o.update_thread(asking, |t| t.pending.clear());
+        r.o.release_idle_sessions(now + Duration::from_secs(24 * 60 * 60));
+        assert!(has_session(&r, asking));
+
+        // The next message starts a session again.
+        r.send(idle, "again").await;
+        assert!(has_session(&r, idle));
+        assert_eq!(r.o.store.thread(idle).unwrap().turns, 2);
     });
 }

@@ -392,6 +392,30 @@ pub enum Command {
     /// The background host and its terminals; see [`HostCommand`].
     Host(HostCommand),
     Plugin(Box<PluginCommand>),
+    /// Storage upkeep the engine also does on its own schedule; see
+    /// [`MaintenanceCommand`]. Replies [`Reply::Maintenance`].
+    Maintenance(MaintenanceCommand),
+}
+
+/// Storage upkeep on request (Settings › Maintenance).
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum MaintenanceCommand {
+    /// Prune checkpoints now, under the maintenance settings: threads
+    /// settled or archived long enough keep their baseline and newest
+    /// checkpoints, and checkpoints of deleted threads go. With `all`, the
+    /// age is ignored and every idle thread is pruned.
+    PruneCheckpoints { all: bool },
+}
+
+/// What a [`MaintenanceCommand`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct MaintenanceReport {
+    /// Threads whose checkpoints were pruned.
+    pub threads: u32,
+    /// Checkpoint refs deleted, deleted threads' included.
+    pub checkpoints: u32,
 }
 
 impl From<TeamCommand> for Command {
@@ -474,6 +498,7 @@ pub enum Reply {
     Usage(Box<UsageReply>),
     Host(HostReply),
     Plugin(Box<PluginReply>),
+    Maintenance(MaintenanceReport),
 }
 
 /// A local merge of a thread's branch, previewed or done.

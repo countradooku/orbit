@@ -297,11 +297,11 @@ mod tests {
     fn approvals_differ_from_questions_and_terminal_agents_count() {
         let request = |kind| PendingRequest {
             item: ItemId(1),
-            request: AgentRequest { id: RequestId(1), provider_ref: String::new(), kind, resolution: None },
+            request: AgentRequest { id: RequestId(1), provider_ref: String::new(), kind, resolution: None, choices: Vec::new() },
             created_ms: 0,
         };
         let mut thread = Thread { status: ThreadStatus::Waiting, ..Default::default() };
-        thread.pending = vec![request(RequestKind::Question { question: "?".into(), options: vec![], multi_select: false })];
+        thread.pending = vec![request(RequestKind::Question { header: String::new(), question: "?".into(), options: vec![], multi_select: false })];
         assert_eq!(LiveStatus::of(&thread, None), LiveStatus::NeedsYou);
         thread.pending = vec![request(RequestKind::Command { command: "ls".into(), cwd: ".".into(), reason: String::new() })];
         assert_eq!(LiveStatus::of(&thread, None), LiveStatus::Permission);

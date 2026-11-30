@@ -554,7 +554,7 @@ impl Hub {
         let guarded = self.guard.check(&request.kind);
         let base = format!("{}:{:x}:{:x}", "a", thread.id.0, request.id.0);
         let (text, buttons) = match &request.kind {
-            RequestKind::Question { question, options, multi_select } => {
+            RequestKind::Question { question, options, multi_select, .. } => {
                 let mut text = format!("**Question** · {title}\n{question}");
                 for (i, o) in options.iter().enumerate() {
                     text.push_str(&format!("\n{}. {}", i + 1, o.label));

@@ -18,6 +18,7 @@ mod forge;
 mod guard;
 mod host;
 mod integrations;
+mod maintenance;
 mod orchestrator;
 mod plugins;
 mod review;

@@ -619,11 +619,12 @@ impl Session {
             "setWidget" | "setStatus" | "setTitle" => return,
             "confirm" => RequestKind::Tool { name: if title.is_empty() { "Pi asks".into() } else { title.clone() }, input: body },
             "select" => RequestKind::Question {
+                header: String::new(),
                 question: text,
                 options: array(message, "options").filter_map(|o| o.as_str().map(str::to_owned).or_else(|| str_of(o, "label"))).map(QuestionOption::from).collect(),
                 multi_select: false,
             },
-            _ => RequestKind::Question { question: text, options: Vec::new(), multi_select: false },
+            _ => RequestKind::Question { header: String::new(), question: text, options: Vec::new(), multi_select: false },
         };
         let provider_ref = format!("pi-{id}");
         self.asks.insert(provider_ref.clone(), (id, method));

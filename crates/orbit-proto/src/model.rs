@@ -353,6 +353,36 @@ pub struct Thread {
     pub snoozed_until: Option<u64>,
     /// Woke from a snooze and the user has not looked yet.
     pub woke: bool,
+    /// A side chat (`/side`, `/btw`): a short conversation beside
+    /// [`Self::parent`], shown in its panel and left out of every list.
+    /// Schema 6.
+    pub side: bool,
+    /// Pull requests and issues this thread works on, found or linked by
+    /// hand. Schema 6.
+    pub links: Vec<ThreadLink>,
+}
+
+/// A pull request or issue a thread is linked to.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ThreadLink {
+    pub kind: LinkKind,
+    /// The item's web address; it identifies the link.
+    pub url: String,
+    /// How the host names it: `#123`, `!45`, `ENG-7`.
+    pub key: String,
+    pub title: String,
+    /// Linked by the user (kept until unlinked), not found from the branch
+    /// or the agent's output.
+    pub manual: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum LinkKind {
+    #[default]
+    PullRequest,
+    Issue,
 }
 
 /// An unanswered request as the inbox shows it.
@@ -557,6 +587,34 @@ pub struct AgentRequest {
     pub provider_ref: String,
     pub kind: RequestKind,
     pub resolution: Option<Decision>,
+    /// Answers the provider offers besides Orbit's own (its labels for
+    /// allow and deny, "always", or options of its own), in its order.
+    /// Empty when it offers none. Schema 6.
+    pub choices: Vec<RequestChoice>,
+}
+
+/// One answer a provider offers for a request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct RequestChoice {
+    /// The provider's id for it, sent back when it is chosen.
+    pub id: String,
+    pub label: String,
+    pub kind: ChoiceKind,
+}
+
+/// What choosing a [`RequestChoice`] amounts to, so the interface can
+/// place and color it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum ChoiceKind {
+    #[default]
+    Allow,
+    AllowForSession,
+    AllowAlways,
+    Deny,
+    Cancel,
+    Other,
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -571,7 +629,9 @@ pub enum RequestKind {
     /// A question with optional suggested answers. Answer with
     /// [`Decision::Answer`]: a suggested option's label, or free text. When
     /// `multi_select` is set, put each chosen label on its own line.
-    Question { question: String, options: Vec<QuestionOption>, multi_select: bool },
+    /// `header` is a short label for the question (empty when none);
+    /// schema 6.
+    Question { header: String, question: String, options: Vec<QuestionOption>, multi_select: bool },
     /// Leave plan mode and carry out this plan.
     Plan { plan: String },
 }
@@ -583,17 +643,20 @@ pub enum RequestKind {
 pub struct QuestionOption {
     pub label: String,
     pub description: String,
+    /// What choosing it looks like (Markdown: code, a mock-up), shown
+    /// beside the options; empty when none. Schema 6.
+    pub preview: String,
 }
 
 impl QuestionOption {
     pub fn new(label: impl Into<String>, description: impl Into<String>) -> Self {
-        Self { label: label.into(), description: description.into() }
+        Self { label: label.into(), description: description.into(), preview: String::new() }
     }
 }
 
 impl From<String> for QuestionOption {
     fn from(label: String) -> Self {
-        Self { label, description: String::new() }
+        Self { label, ..Default::default() }
     }
 }
 

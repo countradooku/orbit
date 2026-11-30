@@ -132,9 +132,11 @@ fn main() {
             (
                 ItemId::new(),
                 AgentRequest {
+                    choices: Vec::new(),
                     id: RequestId::new(),
                     provider_ref: format!("q#{i}"),
                     kind: RequestKind::Question {
+                        header: String::new(),
                         question: (*q).into(),
                         options: options.iter().map(|(label, description)| QuestionOption::new(*label, *description)).collect(),
                         multi_select: *multi,
