@@ -21,6 +21,7 @@ mod attachments;
 mod banners;
 pub(crate) mod browser;
 pub(crate) mod edits;
+mod file_links;
 mod find;
 mod focus;
 mod inspector;
@@ -29,6 +30,9 @@ mod minimap;
 pub(crate) mod panels;
 mod questions;
 pub(crate) mod rows;
+mod subagent;
+mod tail;
+mod worklog;
 mod setup;
 pub(crate) mod terminal;
 mod transcript;
@@ -142,6 +146,19 @@ pub struct ThreadView {
     editing: Option<message_edit::MessageEdit>,
     /// Attachments read from the host (thumbnails, previews), by hash.
     blobs: HashMap<String, attachments::Blob>,
+    /// Each reply's action bar and badge (see [`rows::reply_meta`]).
+    replies: HashMap<ItemId, rows::ReplyMeta>,
+    /// Turns that ended: a subagent still running in one works in the
+    /// background.
+    ended_turns: HashSet<u32>,
+    /// When rows were last opened or closed, for their chevrons.
+    toggled: HashMap<ItemId, Instant>,
+    /// Opened tool output and thinking, kept at their end while there.
+    output_scroll: std::cell::RefCell<HashMap<ItemId, ScrollHandle>>,
+    /// How far the live edge is, for the "Scroll to end" pill.
+    tail: Rc<tail::TailProbe>,
+    /// The reading position remembered from an earlier view was restored.
+    position_restored: bool,
     /// Requests whose answer is on its way: their buttons are disabled.
     sending: HashSet<RequestId>,
     /// A card's open "Deny with feedback" field.
@@ -149,6 +166,8 @@ pub struct ThreadView {
     /// Debug builds: request cards drawn as if unanswered (`pending` step),
     /// for screenshots of cards a restart closed.
     debug_pending: bool,
+    /// Debug builds: stopped subagent cards drawn as running (`revive`).
+    debug_revive: bool,
     questions: Option<Questions>,
     focus: FocusHandle,
     /// The timeline's and the composer's F6 regions (`focus.rs`).
@@ -230,6 +249,10 @@ impl ThreadView {
         }));
         subscriptions.push(cx.on_release(|this, cx| {
             let id = this.id;
+            if this.position_restored {
+                let position = this.reading_position(cx);
+                tail::remember(id, position, cx);
+            }
             this.app.update(cx, |app, _| app.release_timeline(id));
             let url = this.browser.as_ref().and_then(|b| b.read(cx).url().cloned());
             browser::remember(id, browser::Memory { url, open: this.browser_open }, cx);
@@ -257,9 +280,16 @@ impl ThreadView {
             find: None,
             editing: None,
             blobs: HashMap::new(),
+            replies: HashMap::new(),
+            ended_turns: HashSet::new(),
+            toggled: HashMap::new(),
+            output_scroll: Default::default(),
+            tail: Rc::default(),
+            position_restored: false,
             sending: HashSet::new(),
             feedback: None,
             debug_pending: false,
+            debug_revive: false,
             questions: None,
             focus: cx.focus_handle(),
             regions: focus::RegionFocus::new(cx),
@@ -494,7 +524,7 @@ impl ThreadView {
     fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismissed = None;
         self.app.update(cx, |app, cx| app.run(Command::Retry { thread: self.id }, window, cx));
-        self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        self.scroll_to_end(cx);
     }
 
     fn snooze_until(&mut self, until: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -669,7 +699,7 @@ impl ThreadView {
     fn rebuild(&mut self, full: bool, cx: &mut Context<Self>) {
         // Read the timeline in place (no copy of every item per new step);
         // collect only what needs a mutable context afterwards.
-        let (layout, item_row, marks, texts, live, urls, sent) = {
+        let (layout, item_row, marks, texts, live, urls, sent, replies, ended_turns) = {
             let state = self.app.read(cx).state();
             let Some(timeline) = state.timeline(self.id) else { return };
             let items = timeline.items();
@@ -712,8 +742,12 @@ impl ThreadView {
                 .cloned()
                 .collect();
             let urls: Vec<Url> = if full { items.iter().flat_map(browser::item_urls).collect() } else { Vec::new() };
-            (layout, item_row, marks, texts, live, urls, sent)
+            let replies = rows::reply_meta(items);
+            let ended_turns: HashSet<u32> = items.iter().filter(|i| matches!(i.body, ItemBody::TurnEnd(_))).map(|i| i.turn).collect();
+            (layout, item_row, marks, texts, live, urls, sent, replies, ended_turns)
         };
+        self.replies = replies;
+        self.ended_turns = ended_turns;
         self.read_thumbnails(&sent, cx);
         if !urls.is_empty() {
             self.offer_urls(urls, cx);
@@ -740,6 +774,15 @@ impl ThreadView {
                 let _ = scroller.splice(range, count, cx);
             }
         });
+        if reset {
+            self.tail.reset();
+        }
+        // The first time the rows are there, go back to where the reader
+        // was when this thread's view was last dropped.
+        if !self.position_restored && new_len > 0 {
+            self.position_restored = true;
+            self.restore_position(cx);
+        }
         self.minimap.update(cx, |minimap, cx| minimap.set_marks(marks, cx));
         if self.find.is_some() {
             self.search(false, cx);
@@ -774,7 +817,7 @@ impl ThreadView {
         };
         if matches!(event, ComposerEvent::Submit { .. }) {
             self.dismissed = None;
-            self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            self.scroll_to_end(cx);
         }
         self.app.update(cx, |app, cx| app.run(command, window, cx));
     }
@@ -783,6 +826,7 @@ impl ThreadView {
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
         }
+        self.note_toggle(key);
         if let Some(&row) = self.item_row.get(&key) {
             self.scroller.update(cx, |s, cx| {
                 let _ = s.remeasure_items(row..row + 1, cx);
@@ -826,6 +870,7 @@ impl ThreadView {
         if !self.folds.remove(&key) {
             self.folds.insert(key);
         }
+        self.toggled.insert(key, Instant::now());
         self.rebuild(false, cx);
     }
 
@@ -922,6 +967,28 @@ impl ThreadView {
                     self.search(true, cx);
                 }
                 _ if step == "next" => self.step_find(true, cx),
+                // Subagent cards a restart stopped, drawn as still running
+                // (in the background once their turn ended).
+                _ if step == "revive" => {
+                    self.debug_revive = true;
+                    self.scroller.update(cx, |s, cx| s.remeasure(cx));
+                }
+                // The first subagent's transcript.
+                _ if step == "subagent" => {
+                    if let Some(item) = items.iter().find(|i| matches!(&i.body, ItemBody::Tool(c) if c.kind == ToolKind::Task)) {
+                        self.open_subagent(item.id, window, cx);
+                    }
+                }
+                // The first attachment you sent, opened.
+                _ if step == "attachment" => {
+                    let first = items.iter().find_map(|i| match &i.body {
+                        ItemBody::User(m) => m.attachments.first().cloned(),
+                        _ => None,
+                    });
+                    if let Some(attachment) = first {
+                        self.open_attachment(attachment, window, cx);
+                    }
+                }
                 // Request cards as if still waiting (a restart answered them).
                 _ if step == "pending" => {
                     self.debug_pending = true;
@@ -1462,11 +1529,24 @@ impl Render for ThreadView {
         let view = cx.weak_entity();
         let rows = self.rows.clone();
         let empty = self.loaded && rows.is_empty();
+        let (probe, probe_rows) = tail::probe(self);
+        let row_probe = probe.clone();
         let timeline = MessageScroller::new("timeline", self.scroller.clone(), move |ix, window, cx| {
             let Some(view) = view.upgrade() else { return div().into_any_element() };
             let Some(row) = rows.get(ix).cloned() else { return div().into_any_element() };
-            rows::render_row(&view, &row, window, cx)
+            // Each drawn row reports where it is, for the pill.
+            let probe = row_probe.clone();
+            div()
+                .w_full()
+                .on_children_prepainted(move |bounds, _, _| {
+                    if let Some(bounds) = bounds.first() {
+                        probe.drawn(ix, *bounds);
+                    }
+                })
+                .child(rows::render_row(&view, &row, window, cx))
+                .into_any_element()
         })
+        .jump_button(false)
         .with_bottom_fade(theme.background)
         .with_list_style(StyleRefinement::default().pt_4().pb_2())
         // Rows carry their own spacing (a reply sits closer to its steps
@@ -1477,6 +1557,8 @@ impl Render for ThreadView {
 
         let column = crate::settings::chat_column(cx);
         let find_bar = self.find.as_ref().map(|find| self.render_find(find, cx));
+        let timeline_ix = usize::from(find_bar.is_some());
+        let pill = self.render_pill(cx);
         let conversation = v_flex()
             .size_full()
             .child(if empty {
@@ -1502,9 +1584,18 @@ impl Render for ThreadView {
                         .track_focus(&self.regions.timeline),
                     &theme,
                 )
+                .on_children_prepainted(move |bounds, window, _| {
+                    if let Some(viewport) = bounds.get(timeline_ix)
+                        && probe.settle(&probe_rows, *viewport)
+                    {
+                        // Drawn now; the pill comes or goes with the next frame.
+                        window.request_animation_frame();
+                    }
+                })
                 .children(find_bar)
                 .child(timeline)
                 .child(self.minimap.clone())
+                .children(pill)
                 .into_any_element()
             })
             .child(

@@ -22,7 +22,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::time::Duration;
+
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
@@ -321,7 +321,7 @@ pub(crate) fn marked(text: SharedString, hits: &[(Range<usize>, bool)], theme: &
 }
 
 /// A muted time that shows the full date on hover.
-fn time_label(id: impl Into<ElementId>, ms: u64, now: u64, theme: &gpui_kit::component::Theme) -> impl IntoElement {
+pub(super) fn time_label(id: impl Into<ElementId>, ms: u64, now: u64, theme: &gpui_kit::component::Theme) -> impl IntoElement {
     let full: SharedString = format::full_timestamp(ms).into();
     div()
         .id(id)
@@ -333,16 +333,13 @@ fn time_label(id: impl Into<ElementId>, ms: u64, now: u64, theme: &gpui_kit::com
 }
 
 /// Enter and Space on a focused row: what its click does.
-fn toggle(weak: &WeakEntity<ThreadView>, key: ItemId) -> impl Fn(&mut Window, &mut App) + 'static {
+pub(super) fn toggle(weak: &WeakEntity<ThreadView>, key: ItemId) -> impl Fn(&mut Window, &mut App) + 'static {
     let weak = weak.clone();
     move |_, cx| {
         let _ = weak.update(cx, |this, cx| this.toggle_expanded(key, cx));
     }
 }
 
-fn chevron(open: bool) -> Icon {
-    Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall()
-}
 
 pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx: &mut App) -> AnyElement {
     let this = view.read(cx);
@@ -388,107 +385,23 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
             let Some(item) = item(*id) else { return empty() };
             let Some(md) = this.markdown.get(id).cloned() else { return empty() };
             let ItemBody::Assistant { text } = &item.body else { return empty() };
-            render_assistant(&weak, item, text, md, now, &theme).into_any_element()
+            let meta = this.replies.get(id).copied().unwrap_or_default();
+            render_assistant(&weak, item, text, md, meta, now, &theme).into_any_element()
         }
         Row::Reasoning(id) => {
             let Some(item) = item(*id) else { return empty() };
-            let streaming = item.status == ItemStatus::Streaming;
-            let open = this.expanded.contains(id);
-            let key = *id;
-            let header = crate::ui::focusable_row(h_flex().id(("reasoning", id.0)), &crate::ui::row_focus(("reasoning-focus", id.0), window, cx), toggle(&weak, key), &theme)
-                .gap_1p5()
-                .py_1()
-                .px_1()
-                // The text stays on the column's edge; the ring and hover reach past it.
-                .mx_neg_1()
-                .rounded(theme.radius)
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .cursor_default()
-                .hover(|s| s.text_color(theme.foreground))
-                .on_click({
-                    let weak = weak.clone();
-                    move |_, _, cx| {
-                        let _ = weak.update(cx, |this, cx| this.toggle_expanded(key, cx));
-                    }
-                })
-                .child(Icon::new(Lucide::Brain).xsmall())
-                .child(if streaming {
-                    ShimmerText::new("Thinking…").id(("thinking", id.0)).into_any_element()
-                } else {
-                    div().child("Thought").into_any_element()
-                })
-                .child(chevron(open));
-            v_flex()
-                .pt_2()
-                .child(header)
-                .when(open, |el| match this.markdown.get(id).cloned() {
-                    Some(md) => el.child(
-                        div()
-                            .pl_4()
-                            .ml_1p5()
-                            .border_l_1()
-                            .border_color(theme.border)
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(TextView::new(&md).selectable(true)),
-                    ),
-                    None => el,
-                })
-                .into_any_element()
+            super::worklog::render_reasoning(this, &weak, item, &theme, window, cx)
         }
         Row::Work { items, nested } => {
             let calls: Vec<&Item> = items.iter().filter_map(|id| item(*id)).collect();
             if calls.is_empty() {
                 return empty();
             }
-            let live = calls.iter().any(|i| i.status == ItemStatus::Streaming);
-            let key = items[0];
-            // A live work log stays open so you can follow it; a finished one
-            // folds away unless you open it (inside an opened fold it starts
-            // open: you asked to see the work).
-            // Inside an opened fold the fold is the header: the steps show
-            // directly, without a second "Worked" line.
-            let open = live || *nested || this.expanded.contains(&key);
-            let failed = calls.iter().filter(|i| i.status == ItemStatus::Failed).count();
-            let summary = format!(
-                "{} · {} step{}",
-                if live { "Working" } else { "Worked" },
-                calls.len(),
-                if calls.len() == 1 { "" } else { "s" }
-            );
-            let header = crate::ui::focusable_row(h_flex().id(("work", key.0)), &crate::ui::row_focus(("work-focus", key.0), window, cx), toggle(&weak, key), &theme)
-                .gap_1p5()
-                .py_1()
-                .px_1()
-                // The text stays on the column's edge; the ring and hover reach past it.
-                .mx_neg_1()
-                .rounded(theme.radius)
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .cursor_default()
-                .hover(|s| s.text_color(theme.foreground))
-                .on_click({
-                    let weak = weak.clone();
-                    move |_, _, cx| {
-                        let _ = weak.update(cx, |this, cx| this.toggle_expanded(key, cx));
-                    }
-                })
-                .child(Icon::new(Lucide::Wrench).xsmall())
-                .child(summary)
-                .when(failed > 0, |el| el.child(div().text_color(theme.danger).child(format!("· {failed} failed"))))
-                .when(!live, |el| el.child(chevron(open)));
-            let mut list = v_flex().gap_0p5().pl_1();
-            if open {
-                for call in &calls {
-                    list = list.child(render_tool(this, &weak, call, &theme, window, cx));
-                }
-            }
-            v_flex().pt_2().when(!*nested, |el| el.child(header)).when(open, |el| el.child(list)).into_any_element()
+            super::worklog::render_work(this, &weak, items, *nested, &calls, &theme, window, cx)
         }
         Row::Task(id) => {
             let Some(item) = item(*id) else { return empty() };
-            render_task(&weak, item, &theme, window, cx)
+            render_task(this, &weak, item, &theme, window, cx)
         }
         Row::Plan(id) => {
             let Some(item) = item(*id) else { return empty() };
@@ -594,7 +507,7 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
                 .child(div().flex_1().min_w_0().child(marked(text.clone().into(), &hits, &theme)))
                 .into_any_element()
         }
-        Row::Fold(fold) => render_fold(&weak, fold, timeline, &theme, window, cx).into_any_element(),
+        Row::Fold(fold) => render_fold(this, &weak, fold, timeline, &theme, window, cx).into_any_element(),
         // A worktree still being made or set up: its card instead.
         Row::Working if super::setup::shows(this, cx) => super::setup::card(view, cx),
         Row::Working => {
@@ -612,8 +525,10 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
                     i.status == ItemStatus::Streaming && matches!(&i.body, ItemBody::Tool(c) if c.kind == ToolKind::Task)
                 })
                 .count();
+            let compacting = state.live.get(&this.id).is_some_and(|l| l.compacting);
             let label: SharedString = match (waiting, subagents) {
                 (true, _) => "Waiting for you".into(),
+                _ if compacting => "Compacting the conversation…".into(),
                 (false, 0) => "Working".into(),
                 (false, 1) => "Working · 1 subagent running".into(),
                 (false, n) => format!("Working · {n} subagents running").into(),
@@ -817,24 +732,103 @@ pub fn clipped(text: &str) -> bool {
     lines > CLIPPED_LINES
 }
 
+/// What a reply's row shows beyond its text: the action bar only on the
+/// turn's last reply, and a badge when the reply did not finish.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplyMeta {
+    pub last: bool,
+    pub status: ReplyStatus,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReplyStatus {
+    #[default]
+    Done,
+    Interrupted,
+    Failed,
+}
+
+impl ReplyStatus {
+    fn label(self) -> Option<&'static str> {
+        match self {
+            ReplyStatus::Done => None,
+            ReplyStatus::Interrupted => Some("interrupted"),
+            ReplyStatus::Failed => Some("failed"),
+        }
+    }
+}
+
+/// Each reply's [`ReplyMeta`]: which reply is its turn's last (per attempt
+/// of the turn), and whether it was cut short (stopped, failed).
+pub fn reply_meta(items: &[Item]) -> std::collections::HashMap<ItemId, ReplyMeta> {
+    let mut out = std::collections::HashMap::new();
+    let mut last_in_turn: std::collections::HashMap<u32, ItemId> = std::collections::HashMap::new();
+    let mut stopped: HashSet<u32> = HashSet::new();
+    for item in display_order(items) {
+        match &item.body {
+            ItemBody::Assistant { .. } => {
+                let status = match item.status {
+                    ItemStatus::Cancelled => ReplyStatus::Interrupted,
+                    ItemStatus::Failed => ReplyStatus::Failed,
+                    _ => ReplyStatus::Done,
+                };
+                out.insert(item.id, ReplyMeta { last: false, status });
+                last_in_turn.insert(item.turn, item.id);
+            }
+            ItemBody::TurnEnd(summary) if summary.interrupted => {
+                stopped.insert(item.turn);
+            }
+            _ => {}
+        }
+    }
+    for (turn, id) in last_in_turn {
+        if let Some(meta) = out.get_mut(&id) {
+            meta.last = true;
+            if stopped.contains(&turn) && meta.status == ReplyStatus::Done {
+                meta.status = ReplyStatus::Interrupted;
+            }
+        }
+    }
+    out
+}
+
+fn status_badge(label: &'static str, theme: &gpui_kit::component::Theme) -> impl IntoElement {
+    div()
+        .flex_none()
+        .px_1p5()
+        .rounded_full()
+        .border_1()
+        .border_color(theme.border)
+        .font_family(theme.mono_font_family.clone())
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(label)
+}
+
 fn render_assistant(
     weak: &WeakEntity<ThreadView>,
     item: &Item,
     text: &str,
     md: Entity<gpui_kit::component::text::TextViewState>,
+    meta: ReplyMeta,
     now: u64,
     theme: &gpui_kit::component::Theme,
 ) -> impl IntoElement {
     let id = item.id;
     let streaming = item.status == ItemStatus::Streaming;
     let text: SharedString = text.to_owned().into();
+    let (links, code) = (weak.clone(), weak.clone());
     let body = div()
         .id(("agent-body", id.0))
         .child(
             TextView::new(&md)
                 .selectable(true)
                 .stream_fade(streaming)
-                .code_block_actions(|block, _, cx| code_block_actions(block.lang(), block.code(), cx)),
+                .on_link_click(move |url, _, window, cx| {
+                    let url = url.to_string();
+                    let _ = links.update(cx, |this, cx| this.open_link(&url, window, cx));
+                })
+                .code_block_actions(move |block, _, cx| code_block_actions(&code, block.lang(), block.code(), cx)),
         )
         .context_menu({
             let (weak, text) = (weak.clone(), text.clone());
@@ -852,20 +846,23 @@ fn render_assistant(
                 }))
             }
         });
+    let badge = meta.status.label();
     v_flex()
         .pt_3()
         .gap_1()
         .group("agent-msg")
         .text_sm()
         .child(body)
-        .when(!streaming, |el| {
+        // A reply that did not finish says so even without the bar.
+        .when(!meta.last && !streaming, |el| el.when_some(badge, |el, label| el.child(h_flex().child(status_badge(label, theme)))))
+        .when(meta.last && !streaming, |el| {
             let (quote, fork) = (weak.clone(), weak.clone());
             el.child(
                 h_flex()
                     .h_6()
                     .gap_0p5()
-                    .opacity(0.)
-                    .group_hover("agent-msg", |s| s.opacity(1.))
+                    .when(badge.is_none(), |el| el.opacity(0.).group_hover("agent-msg", |s| s.opacity(1.)))
+                    .when_some(badge, |el, label| el.child(div().mr_1().child(status_badge(label, theme))))
                     .child(Clipboard::new(("copy-agent", id.0)).value(text))
                     .child(
                         Button::new(("quote", id.0))
@@ -892,38 +889,53 @@ fn render_assistant(
         })
 }
 
-/// The corner of a fenced code block: its language and a copy button.
-fn code_block_actions(lang: Option<SharedString>, code: SharedString, cx: &App) -> AnyElement {
+/// Languages whose code blocks offer "Run in terminal".
+fn is_shell(lang: &str) -> bool {
+    matches!(lang.to_ascii_lowercase().as_str(), "bash" | "sh" | "shell" | "zsh" | "fish" | "console" | "terminal" | "powershell" | "pwsh" | "ps1" | "cmd" | "bat")
+}
+
+/// A shell block as typed: prompts (`$ `, `> `) dropped, one command per
+/// line, each ending with Enter.
+pub fn shell_input(code: &str) -> String {
+    code.lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .map(|l| l.strip_prefix("$ ").or_else(|| l.strip_prefix("> ")).unwrap_or(l))
+        .map(|l| format!("{l}\r"))
+        .collect()
+}
+
+/// The corner of a fenced code block: its language, Run in terminal for
+/// shell code, and copy.
+fn code_block_actions(weak: &WeakEntity<ThreadView>, lang: Option<SharedString>, code: SharedString, cx: &App) -> AnyElement {
     use std::hash::{Hash as _, Hasher as _};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     code.hash(&mut hasher);
+    let hash = hasher.finish();
+    let shell = lang.as_ref().is_some_and(|l| is_shell(l)) && !shell_input(&code).is_empty();
+    let weak = weak.clone();
+    let run = code.clone();
     h_flex()
         .gap_1()
         .items_center()
         .when_some(lang.filter(|l| !l.is_empty()), |el, lang| {
             el.child(div().text_xs().text_color(cx.theme().muted_foreground).child(lang))
         })
-        .child(Clipboard::new(ElementId::Name(format!("code-{:x}", hasher.finish()).into())).value(code))
+        .when(shell, |el| {
+            el.child(
+                Button::new(ElementId::Name(format!("run-{hash:x}").into()))
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::Play)
+                    .tooltip("Run in terminal")
+                    .on_click(move |_, window, cx| {
+                        let input = shell_input(&run);
+                        let _ = weak.update(cx, |this, cx| this.run_in_terminal(&input, window, cx));
+                    }),
+            )
+        })
+        .child(Clipboard::new(ElementId::Name(format!("code-{hash:x}").into())).value(code))
         .into_any_element()
-}
-
-fn tool_icon(kind: ToolKind) -> Icon {
-    match kind {
-        ToolKind::Command => Icon::new(Lucide::Terminal),
-        ToolKind::Read => Icon::new(Lucide::FileSearch),
-        ToolKind::Edit => Icon::new(Lucide::FilePen),
-        ToolKind::Search => Icon::new(Lucide::SearchCode),
-        ToolKind::Web => Icon::new(IconName::Globe),
-        ToolKind::Task => Icon::new(IconName::Bot),
-        ToolKind::Mcp => Icon::new(Lucide::Plug),
-        ToolKind::Todo => Icon::new(Lucide::ListTodo),
-        ToolKind::Other => Icon::new(Lucide::Wrench),
-    }
-}
-
-fn spinner(id: impl Into<ElementId>, theme: &gpui_kit::component::Theme) -> AnyElement {
-    let icon = Icon::new(IconName::LoaderCircle).xsmall().text_color(theme.muted_foreground);
-    crate::ui::SpinningIcon::new(id, icon, Duration::from_millis(900)).into_any_element()
 }
 
 /// The end of a tool's output, for the inline peek, and whether earlier
@@ -936,174 +948,13 @@ pub fn output_peek(call: &ToolCall) -> (&str, bool) {
     (tail, cut)
 }
 
-fn render_tool(
-    this: &ThreadView,
-    weak: &WeakEntity<ThreadView>,
-    item: &Item,
-    theme: &gpui_kit::component::Theme,
-    window: &mut Window,
-    cx: &App,
-) -> impl IntoElement {
-    let ItemBody::Tool(call) = &item.body else { return v_flex() };
-    let running = item.status == ItemStatus::Streaming;
-    let failed = item.status == ItemStatus::Failed;
-    let key = item.id;
-    let open = this.expanded.contains(&key);
-    let edit = this.edit_diff(item).filter(|_| !running);
-    let mut changes: (u32, u32) = call.files.iter().fold((0, 0), |(a, d), f| (a + f.additions, d + f.deletions));
-    if changes == (0, 0)
-        && let Some(diff) = &edit
-    {
-        changes = (diff.additions(), diff.deletions());
-    }
-    let status: AnyElement = if running {
-        spinner(("tool-spin", key.0), theme)
-    } else if failed {
-        Icon::new(IconName::CircleX).xsmall().text_color(theme.danger).into_any_element()
-    } else {
-        div().size_3().into_any_element()
-    };
-    let title: SharedString = if call.title.is_empty() { call.name.clone().into() } else { call.title.clone().into() };
-    let mono = matches!(call.kind, ToolKind::Command | ToolKind::Read | ToolKind::Edit | ToolKind::Search);
-    let hits = this.hits(key, Part::Title);
-    let inspect = weak.clone();
-    v_flex()
-        .child(
-            crate::ui::focusable_row(h_flex().id(("tool", key.0)), &crate::ui::row_focus(("tool-focus", key.0), window, cx), toggle(weak, key), theme)
-                .group("tool-row")
-                .gap_2()
-                .py_0p5()
-                .px_1()
-                .rounded(theme.radius)
-                .text_sm()
-                .cursor_default()
-                .hover(|s| s.bg(theme.muted))
-                .when(open, |el| el.bg(theme.muted))
-                .on_click({
-                    let weak = weak.clone();
-                    move |_, _, cx| {
-                        let _ = weak.update(cx, |this, cx| this.toggle_expanded(key, cx));
-                    }
-                })
-                .child(tool_icon(call.kind).xsmall().text_color(theme.muted_foreground))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .when(mono, |el| el.font_family(theme.mono_font_family.clone()))
-                        .text_color(if failed { theme.danger } else { theme.foreground })
-                        .child(marked(title, &hits, theme)),
-                )
-                .when(changes != (0, 0), |el| {
-                    el.child(div().text_color(theme.success).child(format!("+{}", changes.0)))
-                        .child(div().text_color(theme.danger).child(format!("−{}", changes.1)))
-                })
-                .when_some(call.exit_code.filter(|c| *c != 0), |el, code| {
-                    el.child(div().text_color(theme.danger).child(format!("exit {code}")))
-                })
-                .child(
-                    div().opacity(0.).group_hover("tool-row", |s| s.opacity(1.)).child(
-                        Button::new(("inspect", key.0))
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::ScanSearch)
-                            .tooltip("Inspect: full input and output")
-                            // Shown on hover only, so Tab skips it: Enter
-                            // opens the row, whose Inspect button shows.
-                            .tab_stop(false)
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                let _ = inspect.update(cx, |this, cx| this.inspect(key, false, window, cx));
-                            }),
-                    ),
-                )
-                .child(status),
-        )
-        .when_some(edit, |el, diff| {
-            let open = this.diffs_open.contains(&key);
-            let toggle = weak.clone();
-            el.child(div().ml_6().mt_0p5().mb_1().child(super::edits::render(
-                ("edit-diff", key),
-                &diff,
-                open,
-                move |_, cx| {
-                    let _ = toggle.update(cx, |this, cx| this.toggle_diff(key, cx));
-                },
-                theme,
-            )))
-        })
-        .when(open, |el| el.child(render_tool_details(weak, item, call, theme)))
-}
-
-/// The inline peek under an opened step: the end of its output and what to
-/// do with it.
-fn render_tool_details(weak: &WeakEntity<ThreadView>, item: &Item, call: &ToolCall, theme: &gpui_kit::component::Theme) -> impl IntoElement {
-    let key = item.id;
-    let (tail, cut) = output_peek(call);
-    let (inspect, diff) = (weak.clone(), weak.clone());
-    let has_files = !call.files.is_empty();
-    v_flex()
-        .ml_6()
-        .mt_0p5()
-        .mb_1()
-        .gap_1()
-        .when(!tail.is_empty(), |el| {
-            el.child(
-                v_flex()
-                    .id(("tool-output", key.0))
-                    .p_2()
-                    .max_h(rems(18.))
-                    .overflow_y_scroll()
-                    .rounded(theme.radius)
-                    .bg(theme.muted)
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .when(cut, |el| el.child(div().italic().pb_1().child("Earlier output not shown")))
-                    .child(tail.to_owned()),
-            )
-        })
-        .when(tail.is_empty() && !has_files && item.status != ItemStatus::Streaming, |el| {
-            el.child(div().text_xs().text_color(theme.muted_foreground).child("No output"))
-        })
-        .child(
-            h_flex()
-                .gap_1()
-                .child(
-                    Button::new(("inspect-open", key.0))
-                        .ghost()
-                        .xsmall()
-                        .icon(Lucide::ScanSearch)
-                        .label("Inspect")
-                        .on_click(move |_, window, cx| {
-                            let _ = inspect.update(cx, |this, cx| this.inspect(key, false, window, cx));
-                        }),
-                )
-                .when(has_files, |el| {
-                    el.child(
-                        Button::new(("open-diff", key.0))
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::FileDiff)
-                            .label("Open diff")
-                            .on_click(move |_, window, cx| {
-                                let _ = diff.update(cx, |this, cx| this.inspect(key, true, window, cx));
-                            }),
-                    )
-                })
-                .when(!call.output.is_empty(), |el| {
-                    el.child(Clipboard::new(("copy-output", key.0)).value(call.output.clone()))
-                }),
-        )
-}
-
 /// Steps a running subagent has reported (one per line while it works).
 pub fn subagent_steps(call: &ToolCall) -> Vec<&str> {
     call.output.lines().filter(|l| !l.trim().is_empty()).collect()
 }
 
 fn render_task(
+    this: &ThreadView,
     weak: &WeakEntity<ThreadView>,
     item: &Item,
     theme: &gpui_kit::component::Theme,
@@ -1112,14 +963,18 @@ fn render_task(
 ) -> AnyElement {
     let ItemBody::Tool(call) = &item.body else { return div().into_any_element() };
     let key = item.id;
-    let running = item.status == ItemStatus::Streaming;
-    let failed = item.status == ItemStatus::Failed;
+    let status = if this.debug_revive && item.status == ItemStatus::Cancelled { ItemStatus::Streaming } else { item.status };
+    let running = status == ItemStatus::Streaming;
+    let failed = status == ItemStatus::Failed;
+    // Still running after its turn ended: it went on in the background.
+    let background = running && this.ended_turns.contains(&item.turn);
     let title = if call.title.is_empty() { "Subagent".to_owned() } else { call.title.clone() };
-    let (status, color) = match item.status {
-        ItemStatus::Streaming => ("Running", theme.muted_foreground),
-        ItemStatus::Failed => ("Failed", theme.danger),
-        ItemStatus::Cancelled => ("Stopped", theme.muted_foreground),
-        _ => ("Done", theme.success),
+    let (status, color) = match status {
+        ItemStatus::Streaming if background => ("Running · in background".to_owned(), theme.muted_foreground),
+        ItemStatus::Streaming => ("Running".to_owned(), theme.muted_foreground),
+        ItemStatus::Failed => ("Failed".to_owned(), theme.danger),
+        ItemStatus::Cancelled => ("Stopped".to_owned(), theme.muted_foreground),
+        _ => ("Done".to_owned(), theme.success),
     };
     let steps = subagent_steps(call);
     let detail: Vec<String> = if running {
@@ -1127,13 +982,13 @@ fn render_task(
     } else {
         call.output.lines().map(str::trim).filter(|l| !l.is_empty()).take(3).map(str::to_owned).collect()
     };
-    let weak = weak.clone();
     let open = {
         let weak = weak.clone();
         move |window: &mut Window, cx: &mut App| {
-            let _ = weak.update(cx, |this, cx| this.inspect(key, false, window, cx));
+            let _ = weak.update(cx, |this, cx| this.open_subagent(key, window, cx));
         }
     };
+    let weak = weak.clone();
     crate::ui::focusable_row(v_flex().id(("task", key.0)), &crate::ui::row_focus(("task-focus", key.0), window, cx), open, theme)
         .mt_2()
         .p_3()
@@ -1143,8 +998,9 @@ fn render_task(
         .border_color(if failed { theme.danger.opacity(0.5) } else { theme.border })
         .cursor_default()
         .hover(|s| s.bg(theme.muted.opacity(0.5)))
+        .tooltip(|window, cx| Tooltip::new("Open the subagent’s transcript").build(window, cx))
         .on_click(move |_, window, cx| {
-            let _ = weak.update(cx, |this, cx| this.inspect(key, false, window, cx));
+            let _ = weak.update(cx, |this, cx| this.open_subagent(key, window, cx));
         })
         .child(
             h_flex()
@@ -1153,8 +1009,8 @@ fn render_task(
                 .child(Icon::new(IconName::Bot).small().text_color(theme.muted_foreground))
                 .child(div().text_xs().text_color(theme.muted_foreground).child("Subagent"))
                 .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(title))
-                .when(running, |el| el.child(spinner(("task-spin", key.0), theme)))
-                .child(div().text_xs().text_color(color).child(status)),
+                .when(running, |el| el.child(super::worklog::spinner(("task-spin", key.0), theme)))
+                .child(div().flex_none().text_xs().text_color(color).child(status)),
         )
         .when(running && !steps.is_empty(), |el| {
             el.child(div().pl_6().text_xs().text_color(theme.muted_foreground).child(format!(
@@ -1178,6 +1034,7 @@ fn render_task(
 }
 
 fn render_fold(
+    this: &ThreadView,
     weak: &WeakEntity<ThreadView>,
     fold: &Fold,
     timeline: &orbit_net::state::Timeline,
@@ -1250,7 +1107,7 @@ fn render_fold(
         .child(div().min_w_0().truncate().child(lead))
         .when(!parts.is_empty(), |el| el.child(format!("· {}", parts.join(" · "))))
         .when(failed > 0, |el| el.child(div().text_color(theme.danger).child(format!("· {failed} failed"))))
-        .child(chevron(open))
+        .child(super::worklog::chevron(this, key, open, cx))
 }
 
 fn render_turn_end(
