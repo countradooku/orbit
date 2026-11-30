@@ -2,6 +2,12 @@
 //!
 //! They carry Orbit's domain language (thread status, context fill) so the
 //! sidebar, inbox, fleet and thread views show the same state the same way.
+//!
+//! It also holds the few rules every surface follows the same way:
+//!
+//! * **Floating surfaces**: [`floating`] for surfaces Orbit draws itself,
+//!   [`open_dialog`] for dialogs, both from the theme's
+//!   [`crate::theme::radius_float`] and [`crate::theme::elevation`].
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -198,6 +204,31 @@ impl From<Attention> for Glyph {
             Attention::Idle => Glyph::Idle,
         }
     }
+}
+
+// ── Floating surfaces ────────────────────────────────────────────────────
+
+/// The corners and elevation of a surface Orbit draws itself that floats
+/// over the window (the composer, its own popups, a floating bar).
+/// Background and border stay the caller's. A GPUI Kit `Popover` takes only
+/// the radius (`.rounded(theme::radius_float(cx))`): its own shadow carries
+/// its hairline edge.
+pub fn floating<E: Styled>(el: E, cx: &App) -> E {
+    el.rounded(crate::theme::radius_float(cx)).shadow(crate::theme::elevation(cx))
+}
+
+/// Opens a dialog with the floating corner radius. GPUI Kit's dialog keeps
+/// its own two-layer shadow, the strongest elevation in the window.
+pub fn open_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    build: impl Fn(gpui_kit::component::dialog::Dialog, &mut Window, &mut App) -> gpui_kit::component::dialog::Dialog + 'static,
+) {
+    use gpui_kit::component::WindowExt as _;
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let radius = crate::theme::radius_float(cx);
+        build(dialog, window, cx).rounded(radius)
+    });
 }
 
 /// One spin of the working arc.

@@ -71,7 +71,11 @@ impl ModelPicker {
         let query = self.search.read(cx).value().trim().to_owned();
         let search = self.search.clone();
         let selected = self.selected;
+        // A floating surface: the kit keeps its surface and shadow, Orbit
+        // its floating corner radius.
+        let radius = crate::theme::radius_float(cx);
         Popover::new("model-picker")
+            .rounded(radius)
             .anchor(Anchor::BottomRight)
             .open(self.open)
             .on_open_change(cx.listener(|this, open: &bool, window, cx| {

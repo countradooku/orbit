@@ -8,8 +8,12 @@
 //! [`apply`] is the one place appearance settings reach the theme: the light
 //! and dark theme choice, the color mode, interface zoom (the base font, so
 //! everything on the rem scale follows) and the code font size.
+//!
+//! It also owns the two tokens floating surfaces share, [`radius_float`] and
+//! [`elevation`]: the composer, Orbit's own popovers and its dialogs. The
+//! rest of the window stays flat.
 
-use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::*;
 use orbit_proto::{AppearanceSettings, ColorMode};
 
@@ -143,4 +147,34 @@ pub fn apply(settings: &AppearanceSettings, window: Option<&mut Window>, cx: &mu
 fn base_font() -> f32 {
     let debug = if cfg!(debug_assertions) { std::env::var("ORBIT_DEBUG_BASE_FONT").ok() } else { None };
     debug.and_then(|v| v.parse::<f32>().ok()).filter(|v| (10.0..=24.0).contains(v)).unwrap_or(BASE_FONT)
+}
+
+/// The corner radius of a surface that floats above the window: the
+/// composer, Orbit's own popovers and its dialogs. It is the theme's `xl`
+/// tier (16px at Orbit's 8px radius), so a theme that squares its corners
+/// squares these too. Rows and cards inside the window keep `radius_lg`.
+pub fn radius_float(cx: &App) -> Pixels {
+    cx.theme().radius_tokens().xl
+}
+
+/// Ink of [`elevation`]'s two layers, in light and dark themes. A dark
+/// page needs more: a black shadow barely shows on it.
+const CONTACT_INK: (f32, f32) = (0.10, 0.32);
+const AMBIENT_INK: (f32, f32) = (0.08, 0.36);
+
+/// The elevation of a floating surface, in two tones: a tight contact
+/// shadow that grounds its edge and a soft ambient one that lifts it off
+/// the page. Blur radii are the gaussian's deviation (half a CSS blur).
+/// Empty when the theme turns shadows off.
+pub fn elevation(cx: &App) -> Vec<BoxShadow> {
+    let theme = cx.theme();
+    if !theme.shadow {
+        return Vec::new();
+    }
+    let dark = theme.mode.is_dark();
+    let ink = |(light, dark_ink): (f32, f32)| hsla(0., 0., 0., if dark { dark_ink } else { light });
+    vec![
+        BoxShadow::new(px(0.), px(1.), ink(CONTACT_INK)).blur_radius(px(1.)),
+        BoxShadow::new(px(0.), px(8.), ink(AMBIENT_INK)).blur_radius(px(10.)).spread_radius(px(-4.)),
+    ]
 }

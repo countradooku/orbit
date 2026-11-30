@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -133,7 +133,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
     });
     let groups = Rc::new(groups());
     let width = window.rem_size() * 58.;
-    window.open_dialog(cx, move |dialog, _, _| {
+    crate::ui::open_dialog(window, cx, move |dialog, _, _| {
         let (search, query, groups) = (search.clone(), query.clone(), groups.clone());
         dialog.title("Keyboard shortcuts").w(width).content(move |content, _, cx| {
             let theme = cx.theme().clone();

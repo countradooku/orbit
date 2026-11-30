@@ -630,11 +630,10 @@ impl Sidebar {
             .mb_2()
             .p_1p5()
             .gap_1()
-            .rounded(theme.radius_lg)
+            .map(|el| ui::floating(el, cx))
             .border_1()
             .border_color(theme.border)
             .bg(theme.popover)
-            .shadow_md()
             .child(
                 h_flex()
                     .px_1()

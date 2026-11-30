@@ -164,7 +164,7 @@ pub fn open(workspace: Entity<Workspace>, initial: &'static str, window: &mut Wi
     let weak = workspace.downgrade();
     let width = window.rem_size() * 40.;
 
-    window.open_dialog(cx, move |dialog, _, _| {
+    crate::ui::open_dialog(window, cx, move |dialog, _, _| {
         let (state, app, targets, search, commands, first, weak) =
             (state.clone(), app.clone(), targets.clone(), search.clone(), commands.clone(), first.clone(), weak.clone());
         dialog.close_button(false).p_0().w(width).content(move |content, window, cx| {

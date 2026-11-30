@@ -941,12 +941,11 @@ impl Composer {
                 .p_1()
                 .max_h(rems(22.))
                 .overflow_y_scroll()
-                .rounded(theme.radius_lg)
+                .map(|el| crate::ui::floating(el, cx))
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.popover)
                 .text_color(theme.popover_foreground)
-                .shadow_md()
                 .child(list)
                 .when_some(empty_note, |el, note| {
                     el.child(
@@ -1381,7 +1380,8 @@ impl Render for Composer {
                 v_flex()
                     .id("composer-box")
                     .w_full()
-                    .rounded(theme.radius_lg)
+                    // It floats over the end of the timeline.
+                    .map(|el| crate::ui::floating(el, cx))
                     .border_1()
                     // A soft ring while typing, so the active box is obvious.
                     .border_color(if composer_focused { theme.ring.opacity(0.55) } else { theme.input })
@@ -1392,7 +1392,6 @@ impl Render for Composer {
                         this.drop_paths(paths.paths().to_vec(), window, cx)
                     }))
                     .bg(theme.popover)
-                    .shadow_sm()
                     .children(self.render_attachments(cx))
                     .children(crate::voice::pill_for(self.input.entity_id(), cx))
                     .child(
