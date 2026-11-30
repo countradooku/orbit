@@ -470,9 +470,10 @@ impl Orchestrator {
     }
 
     /// Reconciles state a crash or quit left behind: requests the agent can
-    /// no longer receive are closed, queued messages are sent (unless the
-    /// thread waits for a usage limit to reset), and snooze and quota timers
-    /// are re-armed. Call once after startup.
+    /// no longer receive are closed, queued messages are held until the
+    /// user resumes them (or, on a thread waiting for a usage limit, sent
+    /// after the reset), and snooze and quota timers are re-armed. Call
+    /// once after startup.
     pub fn recover(&mut self) {
         self.ensure_watch_loop();
         let threads: Vec<Thread> = self.store.threads().cloned().collect();
