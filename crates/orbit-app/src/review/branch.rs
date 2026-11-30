@@ -43,6 +43,12 @@ fn live_status<'a>(app: &'a AppState, thread: &Thread) -> Option<&'a GitSummary>
     })
 }
 
+/// The branch the thread's checkout is on now, else the one it records.
+pub fn current_branch(app: &AppState, thread: ThreadId) -> Option<String> {
+    let record = app.state().threads.get(&thread)?;
+    live_status(app, record).filter(|s| s.repo).and_then(|s| s.branch.clone()).or_else(|| record.workspace.branch.clone())
+}
+
 /// The banner for `thread`, when its branch changed.
 pub fn banner(app: &Entity<AppState>, thread: ThreadId, cx: &App) -> Option<AnyElement> {
     let state = app.read(cx);

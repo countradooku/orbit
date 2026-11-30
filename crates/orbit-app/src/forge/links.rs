@@ -4,8 +4,9 @@
 //! asks the engine for their current state, which also finds the pull
 //! request for the thread's branch. Each pull request can be watched (the
 //! agent hears about failing checks, review comments and conflicts), opened
-//! on its host, or unlinked if it was linked by hand; another one is linked
-//! by its number or address.
+//! on its host, or unlinked, unless it is the pull request of the branch
+//! the thread is on (that one follows the branch); another one is linked by
+//! its number or address.
 
 use std::collections::HashMap;
 
@@ -150,7 +151,9 @@ impl LinksPanel {
         };
         let meta = describe(state);
         let open = state.pr.as_ref().is_some_and(|p| p.state.is_open());
-        let (url, watched, manual) = (link.url.clone(), state.watched, link.manual);
+        let (url, watched) = (link.url.clone(), state.watched);
+        let branch = crate::review::branch::current_branch(self.app.read(cx), self.thread);
+        let pinned = follows_branch(state, branch.as_deref());
         let title = if link.title.is_empty() { link.url.clone() } else { link.title.clone() };
         let watch_url = url.clone();
         let menu_url = url.clone();
@@ -208,7 +211,7 @@ impl LinksPanel {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
                     }))
                     .separator()
-                    .item(PopupMenuItem::new(if manual { "Unlink" } else { "Unlink (found from the branch)" }).disabled(!manual).on_click(
+                    .item(PopupMenuItem::new(if pinned { "Unlink (follows the branch)" } else { "Unlink" }).disabled(pinned).on_click(
                         move |_, window, cx| {
                             let url = unlink_url.clone();
                             let _ = view.update(cx, |this, cx| {
@@ -219,6 +222,15 @@ impl LinksPanel {
             }))
             .into_any_element()
     }
+}
+
+/// The link is the pull request for the branch the thread is on, found
+/// rather than made by hand: unlinking it wouldn't last, as it is found
+/// again. Pull requests the agent opened for other branches can go.
+pub fn follows_branch(state: &LinkState, branch: Option<&str>) -> bool {
+    !state.link.manual
+        && state.link.kind == LinkKind::PullRequest
+        && state.pr.as_ref().is_some_and(|pr| branch.is_some_and(|b| pr.head == b))
 }
 
 /// The second line of a link: its state and checks, and how it was linked.
@@ -310,8 +322,19 @@ impl Render for LinksPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::describe;
+    use super::{describe, follows_branch};
     use orbit_proto::*;
+
+    #[test]
+    fn only_the_branch_pull_request_stays_linked() {
+        let pr = |head: &str| Some(PullRequest { head: head.into(), ..Default::default() });
+        let found = |head: &str| LinkState { link: ThreadLink::default(), pr: pr(head), watched: false };
+        assert!(follows_branch(&found("orbit/stream"), Some("orbit/stream")));
+        assert!(!follows_branch(&found("orbit/other"), Some("orbit/stream")), "the agent opened it for another branch");
+        assert!(!follows_branch(&LinkState { pr: None, ..found("x") }, Some("x")), "unknown: let it go");
+        let by_hand = LinkState { link: ThreadLink { manual: true, ..Default::default() }, ..found("orbit/stream") };
+        assert!(!follows_branch(&by_hand, Some("orbit/stream")));
+    }
 
     #[test]
     fn a_link_says_its_state_and_how_it_came() {
