@@ -152,6 +152,7 @@ pub struct ForgeView {
     pub(crate) pr_tab: PrTab,
     /// The Code tab of the selected pull request, made when it opens.
     pub(crate) code: Option<Entity<code::PrCode>>,
+    code_subscription: Option<Subscription>,
     /// Check logs shown under their rows, by [`check_key`].
     pub(crate) logs: HashMap<String, Slot<String>>,
     pub(crate) tracker: TrackerKind,
@@ -231,6 +232,7 @@ impl ForgeView {
             pr: Slot::default(),
             pr_tab,
             code: None,
+            code_subscription: None,
             logs: HashMap::new(),
             tracker: TrackerKind::GitHub,
             query,
@@ -548,7 +550,13 @@ impl ForgeView {
         });
         if !current {
             let (app, detail) = (self.app.clone(), detail.clone());
-            self.code = Some(cx.new(|cx| code::PrCode::new(app, project, &detail, cx)));
+            let code = cx.new(|cx| code::PrCode::new(app, project, &detail, cx));
+            // A submitted review shows in the conversation and the list.
+            self.code_subscription = Some(cx.subscribe(&code, |this, _, _: &code::ReviewSubmitted, cx| {
+                this.load_prs(true, cx);
+                this.load_pr(true, cx);
+            }));
+            self.code = Some(code);
         }
     }
 

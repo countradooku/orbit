@@ -58,6 +58,11 @@ pub struct PrCode {
     submitting: bool,
 }
 
+/// A review was submitted: the pull request's conversation changed.
+pub struct ReviewSubmitted;
+
+impl EventEmitter<ReviewSubmitted> for PrCode {}
+
 impl PrCode {
     pub fn new(app: Entity<AppState>, project: ProjectId, detail: &PullRequestDetail, cx: &mut Context<Self>) -> Self {
         let diff = cx.new(|cx| DiffState::new(Vec::new(), cx).with_inline_unit(Some(DiffInlineUnit::Word)));
@@ -222,6 +227,7 @@ impl PrCode {
                 match result {
                     Ok(_) => {
                         this.drafts.clear();
+                        cx.emit(ReviewSubmitted);
                         window.push_notification(Notification::success(match event {
                             ReviewEvent::Approve => "Approved",
                             ReviewEvent::RequestChanges => "Changes requested",
