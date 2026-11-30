@@ -19,9 +19,9 @@ The table is computed from the rows by `scripts/parity-summary.sh` (run it after
 
 | Status | Rows | P0 | P1 | P2 |
 |---|---:|---:|---:|---:|
-| Done | 178 | 51 | 97 | 30 |
-| Partial | 123 | 6 | 62 | 55 |
-| Missing | 309 | 0 | 41 | 268 |
+| Done | 216 | 52 | 131 | 33 |
+| Partial | 106 | 5 | 47 | 54 |
+| Missing | 288 | 0 | 22 | 266 |
 | N/A | 13 | 0 | 0 | 13 |
 | **Total** | **623** | **57** | **200** | **366** |
 <!-- summary:end -->

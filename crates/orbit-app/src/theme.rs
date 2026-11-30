@@ -46,10 +46,11 @@ pub const ORBIT_LIGHT: &str = "Orbit Light";
 pub const ORBIT_DARK: &str = "Orbit Dark";
 
 /// The base font at 100 % zoom; the whole interface is derived from it.
-/// At 14 the rem's `text_sm` is 12.25px (row text) and `text_xs` 10.5px
-/// (metadata). Debug builds take `ORBIT_DEBUG_BASE_FONT` instead, to compare
-/// sizes in screenshots.
-const BASE_FONT: f32 = 14.;
+/// At 15 the rem's `text_sm` is about 13.1px (row text) and `text_xs`
+/// 11.25px (metadata), close to T3 Code's reading sizes; 14 was denser but
+/// left body text smaller than T3's metadata. Debug builds take
+/// `ORBIT_DEBUG_BASE_FONT` instead, to compare sizes in screenshots.
+const BASE_FONT: f32 = 15.;
 const RADIUS: f32 = 8.;
 const RADIUS_LG: f32 = 12.;
 

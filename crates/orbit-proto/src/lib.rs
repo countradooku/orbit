@@ -84,8 +84,17 @@ pub use workspace::*;
 /// `AppearanceSettings::terminal_font_size`), side chats and links on
 /// threads (`Thread::side`, `links`), question headers and option
 /// previews, choices offered with a request (`AgentRequest::choices`),
-/// and `Command::Maintenance` with `Reply::Maintenance`.
-pub const PROTOCOL_VERSION: u16 = 15;
+/// and `Command::Maintenance` with `Reply::Maintenance`; version 16, git
+/// actions (`Command::Git`, `Reply::Git`; see [`git`]), threads in a chosen
+/// place and deletes with the worktree's fate (`Command::CreateThreadAt`,
+/// `DeleteThreadWith`), worktree cleanup (`MaintenanceCommand::CleanWorktrees`,
+/// `Reply::WorktreeCleanup`, `WorkspaceCommand::Worktrees`, `WorkLocally`,
+/// `FindRepos`, `TryCommand`), several terminals per thread
+/// (`HostCommand::NewTerminal`, `ReattachTerminal`), and thread links, PR
+/// reviews, check logs and the PR watch (`ForgeCommand::Links`, `Link`,
+/// `Unlink`, `Watch`, `PullRequestDiff`, `SubmitReview`, `CheckLog`,
+/// `RerunChecks`, `Update`, `CheckoutHere`).
+pub const PROTOCOL_VERSION: u16 = 16;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";
