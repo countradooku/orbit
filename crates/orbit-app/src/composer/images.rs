@@ -13,7 +13,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::process::Command;
 
-use image::{DynamicImage, ImageFormat as Codec, ImageReader};
+use image::{DynamicImage, ImageDecoder as _, ImageFormat as Codec, ImageReader};
 
 /// The longest side a photo keeps.
 pub const MAX_EDGE: u32 = 2048;
@@ -65,13 +65,17 @@ fn scale_down(mime: &str, data: &[u8]) -> Result<Option<(Vec<u8>, String)>, imag
         "image/webp" => Codec::WebP,
         _ => return Ok(None),
     };
-    let reader = ImageReader::with_format(Cursor::new(data), codec);
-    let (width, height) = reader.into_dimensions()?;
+    let mut decoder = ImageReader::with_format(Cursor::new(data), codec).into_decoder()?;
+    let (width, height) = decoder.dimensions();
     let too_large = data.len() as u64 > orbit_proto::MAX_IMAGE_BYTES;
     if width.max(height) <= MAX_EDGE && !too_large {
         return Ok(None);
     }
-    let picture = image::load_from_memory_with_format(data, codec)?;
+    // A phone stores a photo as the sensor saw it, with an EXIF tag saying
+    // which way is up. Re-encoding drops the tag, so turn the pixels first.
+    let orientation = decoder.orientation()?;
+    let mut picture = DynamicImage::from_decoder(decoder)?;
+    picture.apply_orientation(orientation);
     let picture = if width.max(height) > MAX_EDGE {
         picture.resize(MAX_EDGE, MAX_EDGE, image::imageops::FilterType::CatmullRom)
     } else {
@@ -187,6 +191,27 @@ mod tests {
         // GIFs may move: never re-encoded.
         let gif = prepare("a.gif".into(), "image/gif".into(), vec![1, 2, 3]);
         assert_eq!(gif.data, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_scaled_photo_keeps_the_way_up_its_camera_recorded() {
+        use image::ImageEncoder as _;
+        use image::codecs::jpeg::JpegEncoder;
+        // EXIF (big-endian TIFF): one entry, Orientation (0x0112) = 6, "rotate 90° clockwise".
+        let exif = [
+            b'M', b'M', 0, 42, 0, 0, 0, 8, // header, first IFD at 8
+            0, 1, // one entry
+            0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, // Orientation, SHORT, 1, 6
+            0, 0, 0, 0, // no next IFD
+        ];
+        let sensor = RgbImage::from_pixel(3000, 1000, image::Rgb([200, 120, 40]));
+        let mut photo = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut photo, 80);
+        encoder.set_exif_metadata(exif.to_vec()).unwrap();
+        encoder.write_image(sensor.as_raw(), 3000, 1000, image::ExtendedColorType::Rgb8).unwrap();
+        let scaled = prepare("IMG_0001.jpg".into(), "image/jpeg".into(), photo);
+        assert_eq!(scaled.mime, "image/jpeg");
+        assert_eq!(dimensions(&scaled.data), Some((683, MAX_EDGE)), "upright, as the phone showed it");
     }
 
     #[test]
