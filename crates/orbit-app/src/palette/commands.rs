@@ -18,6 +18,10 @@ use crate::assets::Lucide;
 use crate::shell::{Route, Workspace};
 use crate::ui;
 
+/// How a query found a command: the match, and the keyword that did when
+/// the label did not.
+pub type Found = (Match, Option<&'static str>);
+
 /// One command: its label, icon, the words that find it, what it does and
 /// the action whose keys it shows.
 pub struct Def {
@@ -39,7 +43,7 @@ impl Def {
 
     /// How well `query` finds it, and the keyword that did when the label
     /// did not.
-    pub fn find(&self, query: &str) -> Option<(Match, Option<&'static str>)> {
+    pub fn find(&self, query: &str) -> Option<Found> {
         let by_label = rank::find(query, &self.label);
         let by_word = rank::find_word(query, self.keywords).map(|(m, word)| (Match { score: m.score - 20, ranges: m.ranges }, word));
         match (by_label, by_word) {
@@ -51,7 +55,7 @@ impl Def {
     }
 
     /// Its row, with what `query` matched.
-    pub fn row(&self, found: Option<&(Match, Option<&'static str>)>) -> Row {
+    pub fn row(&self, found: Option<&Found>) -> Row {
         let label = match found {
             Some((m, None)) => Text::matched(self.label.clone(), Some(m)),
             _ => Text::plain(self.label.clone()),
@@ -285,7 +289,7 @@ fn confirm_restart(app: Entity<AppState>, thread: ThreadId, running: bool, windo
 pub fn page_groups(page: Page, query: &str, ctx: &Ctx, cx: &App) -> Vec<(SharedString, Vec<Row>)> {
     match page {
         Page::Themes => theme_groups(query, ctx, cx),
-        Page::NewThreadIn => vec![("Projects".into(), project_rows(query, ctx, |id| Target::NewThreadIn(id), "n"))],
+        Page::NewThreadIn => vec![("Projects".into(), project_rows(query, ctx, Target::NewThreadIn, "n"))],
         Page::Projects => {
             let mut rows = project_rows(query, ctx, |id| Target::Page(Page::Project(id)), "p");
             let add = action("Add project…", Lucide::FolderPlus, "folder open repository import", AddProject);

@@ -130,6 +130,9 @@ pub struct Row {
 
 type Groups = Vec<(SharedString, Vec<Row>)>;
 
+/// What a rendered row does, and its memory key.
+type RowTarget = (Target, Option<String>);
+
 /// What building rows reads.
 pub struct Ctx<'a> {
     state: &'a ClientState,
@@ -162,7 +165,7 @@ struct Session {
     /// Open submenus, innermost last.
     pages: RefCell<Vec<Page>>,
     /// What each row does, by group and row, as last rendered.
-    targets: RefCell<Vec<Vec<(Target, Option<String>)>>>,
+    targets: RefCell<Vec<Vec<RowTarget>>>,
     messages: Rc<RefCell<search::Slot<Vec<SearchHit>>>>,
     files: Rc<RefCell<search::Slot<Vec<FileMatch>>>>,
     contents: Rc<RefCell<search::Slot<ContentResults>>>,
@@ -374,7 +377,7 @@ fn start_search(session: &Rc<Session>, query: &str, window: &mut Window, cx: &mu
     match mode {
         Mode::Messages => {
             let command = long_enough.then(|| Command::Search { query: rest.to_owned(), limit: 40 });
-            search::run(&session.app, &session.messages, rest, command, search::read_hits, &session.state, window, cx);
+            search::run(search::Fields { app: &session.app, state: &session.state }, &session.messages, rest, command, search::read_hits, window, cx);
         }
         Mode::Files => {
             let (path, _) = split_line(rest);
@@ -390,13 +393,13 @@ fn start_search(session: &Rc<Session>, query: &str, window: &mut Window, cx: &mu
                 query: path.to_owned(),
                 limit: 60,
             });
-            search::run(&session.app, &session.files, path, command, search::read_files, &session.state, window, cx);
+            search::run(search::Fields { app: &session.app, state: &session.state }, &session.files, path, command, search::read_files, window, cx);
         }
         Mode::Contents => {
             let command = search_root(session, cx).filter(|_| long_enough).map(|root| {
                 Command::Workspace(WorkspaceCommand::SearchContents { root: root.root, query: rest.to_owned(), limit: 200 })
             });
-            search::run(&session.app, &session.contents, rest, command, search::read_contents, &session.state, window, cx);
+            search::run(search::Fields { app: &session.app, state: &session.state }, &session.contents, rest, command, search::read_contents, window, cx);
         }
         Mode::All | Mode::Commands => session.state.update(cx, |s, cx| s.set_loading(false, window, cx)),
     }
@@ -640,7 +643,7 @@ fn shift(ranges: &[std::ops::Range<usize>], by: usize) -> Vec<std::ops::Range<us
 fn command_rows(ctx: &Ctx, q: &str, limit: usize, cx: &App) -> Vec<Row> {
     let mut defs = commands::all(ctx);
     defs.extend(commands::plugin_commands(cx));
-    let mut found: Vec<(i32, usize, commands::Def, (Match, Option<&'static str>))> = defs
+    let mut found: Vec<(i32, usize, commands::Def, commands::Found)> = defs
         .into_iter()
         .enumerate()
         .filter_map(|(ix, d)| {

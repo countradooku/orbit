@@ -39,19 +39,26 @@ impl<T> Slot<T> {
     }
 }
 
+/// What a search talks to: the engine, and the palette whose spinner it
+/// drives.
+pub struct Fields<'a> {
+    pub app: &'a Entity<AppState>,
+    pub state: &'a Entity<CommandState>,
+}
+
 /// Sends `command` for `query` after a pause, unless a newer query comes
 /// first, and keeps the reply `read` makes of it in `slot`. An empty query
 /// clears the slot.
 pub fn run<T: 'static>(
-    app: &Entity<AppState>,
+    fields: Fields,
     slot: &Rc<RefCell<Slot<T>>>,
     query: &str,
     command: Option<Command>,
     read: fn(Reply) -> Option<T>,
-    state: &Entity<CommandState>,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let Fields { app, state } = fields;
     let generation = {
         let mut slot = slot.borrow_mut();
         if slot.pending.as_deref() == Some(query) || (slot.pending.is_none() && slot.answer.is_some() && slot.query == query) {

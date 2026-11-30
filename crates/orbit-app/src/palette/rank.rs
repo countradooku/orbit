@@ -36,7 +36,10 @@ pub fn find(query: &str, text: &str) -> Option<Match> {
     let chars: Vec<(usize, char)> = text.char_indices().map(|(at, c)| (at, c.to_lowercase().next().unwrap_or(c))).collect();
     let byte = |ix: usize| chars.get(ix).map_or(text.len(), |(at, _)| *at);
     let matches_at = |ix: usize| query.iter().enumerate().all(|(j, q)| chars.get(ix + j).is_some_and(|(_, c)| c == q));
-    let run = |ix: usize| vec![byte(ix)..byte(ix + query.len())];
+    let run = |ix: usize| {
+        let range: Range<usize> = byte(ix)..byte(ix + query.len());
+        vec![range]
+    };
     if matches_at(0) {
         return Some(Match { score: AT_START, ranges: run(0) });
     }
