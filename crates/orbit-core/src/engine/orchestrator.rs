@@ -756,8 +756,9 @@ impl Orchestrator {
                 Ok(Reply::Done)
             }
             Command::RemoveProject { id } => {
+                // Side chats go with their parents, not a second time.
                 let threads: Vec<ThreadId> =
-                    self.store.threads().filter(|t| t.project == Some(id)).map(|t| t.id).collect();
+                    self.store.threads().filter(|t| t.project == Some(id) && !t.side).map(|t| t.id).collect();
                 for thread in threads {
                     self.delete_thread(thread)?;
                 }

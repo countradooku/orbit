@@ -102,3 +102,37 @@ fn a_title_is_written_again_on_request() {
     let empty = h.new_thread();
     assert!(h.engine.call(Command::RegenerateTitle { thread: empty }).recv().unwrap().is_err(), "nothing to title yet");
 }
+
+#[test]
+fn removing_a_project_removes_each_side_chat_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut h = Harness::new();
+    let Reply::Project(project) = h.call(Command::AddProject { path: folder.path().display().to_string() }) else { panic!() };
+    let Reply::Thread(parent) =
+        h.call(Command::CreateThread { project: Some(project), config: ThreadConfig::default(), worktree: false })
+    else {
+        panic!()
+    };
+    h.send(parent, "the question");
+    h.wait("the parent's turn", |h| h.thread(parent).turns == 1 && h.thread(parent).status == ThreadStatus::Idle);
+    let Reply::Thread(side) = h.call(Command::StartSideChat { parent, text: "beside".into(), attachments: vec![] }) else {
+        panic!()
+    };
+    h.wait("the side chat", |h| h.threads.contains_key(&side));
+    h.call(Command::RemoveProject { id: project });
+    let mut removed = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for the project's removal");
+        let Ok(env) = h.events.try_recv() else {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        match env.event {
+            Event::ThreadRemoved(id) if id == side => removed += 1,
+            Event::ProjectRemoved(id) if id == project => break,
+            _ => {}
+        }
+    }
+    assert_eq!(removed, 1, "with its parent, not again on its own");
+}
