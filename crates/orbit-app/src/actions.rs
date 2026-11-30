@@ -22,6 +22,8 @@ gpui_kit::actions!(
         ToggleReview,
         OpenSettings,
         AddProject,
+        /// Opens the thread's folder in the preferred editor.
+        OpenInEditor,
         StopTurn,
         NextThread,
         PreviousThread,
@@ -137,7 +139,9 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("mod-b", ToggleSidebar, None),
         bind("mod-r", ToggleReview, IN_WORKSPACE),
         bind("mod-,", OpenSettings, None),
-        bind("mod-o", AddProject, None),
+        // `mod-o` opens the thread in the editor, as in T3 Code and most
+        // editors' "open"; adding a project has no default key.
+        bind("mod-o", OpenInEditor, IN_WORKSPACE),
         bind("mod-.", StopTurn, IN_WORKSPACE),
         bind("ctrl-tab", NextThread, None),
         bind("ctrl-shift-tab", PreviousThread, None),

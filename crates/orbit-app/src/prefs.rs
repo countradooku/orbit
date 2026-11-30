@@ -34,6 +34,26 @@ pub struct ShellPrefs {
     pub voice: crate::voice::VoicePrefs,
     /// Keys the user gave project run targets (the script editor).
     pub target_keys: Vec<TargetKey>,
+    /// Linux: the display server the next launch connects to
+    /// (`crate::display`); `ORBIT_DISPLAY` overrides it for one run.
+    pub display_server: crate::display::DisplayServer,
+    /// Where the window was, to open there next time (`crate::display`).
+    pub window: Option<WindowPlace>,
+    /// Ask before quitting while agents work.
+    pub confirm_quit: bool,
+}
+
+/// The window's last size, position and state. The position is not used
+/// where the platform places windows itself (Wayland).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowPlace {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+    #[serde(default)]
+    pub fullscreen: bool,
 }
 
 /// A run target's own key: `keys` as GPUI writes them (`ctrl-shift-d`).
@@ -54,6 +74,9 @@ impl Default for ShellPrefs {
             editor_command: String::new(),
             voice: crate::voice::VoicePrefs::default(),
             target_keys: Vec::new(),
+            display_server: Default::default(),
+            window: None,
+            confirm_quit: true,
         }
     }
 }
@@ -100,6 +123,12 @@ pub fn update(cx: &mut App, edit: impl FnOnce(&mut ShellPrefs)) {
     cx.refresh_windows();
 }
 
+/// Reads the preferences before the application exists (the display
+/// server is chosen before it starts).
+pub fn read_from(data_dir: &Path) -> ShellPrefs {
+    read(&data_dir.join(FILE_NAME))
+}
+
 fn read(path: &Path) -> ShellPrefs {
     std::fs::read_to_string(path).ok().and_then(|text| sonic_rs::from_str(&text).ok()).unwrap_or_default()
 }
@@ -128,6 +157,9 @@ mod tests {
             group_by_project: true,
             toggled_sections: vec!["Settled".into()],
             editor: "zed".into(),
+            display_server: crate::display::DisplayServer::X11,
+            window: Some(super::WindowPlace { x: 10., y: 20., width: 900., height: 700., maximized: true, fullscreen: false }),
+            confirm_quit: false,
             ..ShellPrefs::default()
         };
         write(&path, &prefs).unwrap();

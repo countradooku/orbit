@@ -55,6 +55,7 @@ fn groups() -> Vec<(&'static str, Vec<Row>)> {
                 row("Focus the composer", FocusComposer),
                 row("Stop the running turn", StopTurn),
                 row("Review changes", ToggleReview),
+                row("Open in editor", OpenInEditor),
                 row("Terminal", ToggleTerminal),
                 row("Rename", RenameThread),
                 row("Settle", SettleThread),

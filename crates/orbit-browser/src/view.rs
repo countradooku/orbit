@@ -34,6 +34,9 @@ pub enum BrowserEvent {
     UrlChanged(Option<Url>),
     /// The page started (`true`) or finished (`false`) loading.
     LoadingChanged(bool),
+    /// The user asked to restart the app on X11 so pages can be embedded
+    /// (offered with [`BrowserView::offer_x11_switch`] on Wayland).
+    SwitchToX11,
 }
 
 /// What the area below the toolbar shows.
@@ -55,6 +58,8 @@ enum Page {
     Crashed,
     /// No web view could be created.
     Unavailable(SharedString),
+    /// The window runs on Wayland, where no page can be embedded.
+    NeedsX11,
 }
 
 /// A preview browser: an address toolbar over a native web page.
@@ -89,6 +94,8 @@ pub struct BrowserView {
     engine_scheduled: bool,
     visible: bool,
     suggestions: Vec<Url>,
+    /// Whether the Wayland explanation offers "Switch to X11 and restart".
+    offer_x11: bool,
     _engine_events: Task<()>,
     probe: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -130,6 +137,7 @@ impl BrowserView {
             engine_scheduled: false,
             visible: true,
             suggestions: Vec::new(),
+            offer_x11: false,
             _engine_events: Task::ready(()),
             probe: Task::ready(()),
             _subscriptions: subscriptions,
@@ -162,11 +170,24 @@ impl BrowserView {
         self.visible
     }
 
+    /// Offers "Switch to X11 and restart" where pages can't be embedded,
+    /// which emits [`BrowserEvent::SwitchToX11`] for the owner to act on.
+    pub fn offer_x11_switch(&mut self, offer: bool, cx: &mut Context<Self>) {
+        if self.offer_x11 != offer {
+            self.offer_x11 = offer;
+            cx.notify();
+        }
+    }
+
     /// Loads `url`, probing a local server first.
     pub fn navigate(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
         self.set_url(Some(url.clone()), window, cx);
         self.set_title(None, cx);
-        if is_loopback(&url) {
+        if !crate::embeds_pages(cx) {
+            self.probe = Task::ready(());
+            self.set_loading(false, cx);
+            self.set_page(Page::NeedsX11, cx);
+        } else if is_loopback(&url) {
             self.set_page(Page::Probing, cx);
             self.set_loading(true, cx);
             self.probe_then_load(url, window, cx);
@@ -261,6 +282,14 @@ impl BrowserView {
         self.set_loading(false, cx);
     }
 
+    /// An address the user just picked can't show here (Wayland): it opens
+    /// in the system browser at once.
+    fn open_outside_if_needed(&mut self, cx: &mut Context<Self>) {
+        if !crate::embeds_pages(cx) {
+            self.open_in_system_browser(cx);
+        }
+    }
+
     /// Opens the address in the system's default browser.
     pub fn open_in_system_browser(&mut self, cx: &mut Context<Self>) {
         if let Some(url) = &self.url {
@@ -307,6 +336,7 @@ impl BrowserView {
                     address.update(cx, |address, cx| address.set_value(text, window, cx));
                     window.focus(&self.focus_handle, cx);
                     self.navigate(url, window, cx);
+                    self.open_outside_if_needed(cx);
                 }
                 Err(error) => window.push_notification(Notification::warning(error.to_string()), cx),
             }
@@ -630,12 +660,45 @@ impl BrowserView {
                 .description(message.clone())
                 .when(self.url.is_some(), |state| state.action(self.open_external_button(cx)))
                 .into_any_element(),
+            Page::NeedsX11 => self.render_needs_x11(cx).into_any_element(),
         }
     }
 
+    /// Wayland: say why there is no page, and what works instead.
+    fn render_needs_x11(&self, cx: &mut Context<Self>) -> EmptyState {
+        let description = if self.offer_x11 {
+            "On Wayland, pages can’t be embedded in the window. Open this one in your browser, or switch Orbit to X11, which restarts it."
+        } else {
+            "On Wayland, pages can’t be embedded in the window. Open this one in your browser."
+        };
+        EmptyState::new(IconName::Globe, "The preview needs X11")
+            .description(description)
+            .action(
+                Button::new("browser-open-system")
+                    .small()
+                    .primary()
+                    .icon(IconName::ExternalLink)
+                    .label("Open in browser")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_in_system_browser(cx))),
+            )
+            .when(self.offer_x11, |state| {
+                state.action(
+                    Button::new("browser-switch-x11")
+                        .small()
+                        .outline()
+                        .label("Switch to X11 and restart")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::SwitchToX11))),
+                )
+            })
+    }
+
     fn render_blank(&self, cx: &mut Context<Self>) -> EmptyState {
-        let state = EmptyState::new(IconName::Globe, "No page open")
-            .description("Enter an address or a dev server’s port, such as 3000.");
+        let description = if crate::embeds_pages(cx) {
+            "Enter an address or a dev server’s port, such as 3000."
+        } else {
+            "Enter an address or a dev server’s port, such as 3000. On Wayland, it opens in your browser."
+        };
+        let state = EmptyState::new(IconName::Globe, "No page open").description(description);
         self.suggestions.iter().fold(state, |state, url| {
             let target = url.clone();
             state.action(
@@ -644,7 +707,10 @@ impl BrowserView {
                     .small()
                     .icon(IconName::Network)
                     .label(host_label(url))
-                    .on_click(cx.listener(move |this, _, window, cx| this.navigate(target.clone(), window, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.navigate(target.clone(), window, cx);
+                        this.open_outside_if_needed(cx);
+                    })),
             )
         })
     }

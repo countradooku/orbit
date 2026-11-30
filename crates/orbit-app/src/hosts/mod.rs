@@ -63,6 +63,8 @@ pub struct HostFrame {
 impl HostFrame {
     pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let workspace = cx.new(|cx| Workspace::new(app.clone(), window, cx));
+        // The window opens where it was left (`display`).
+        cx.observe_window_bounds(window, |_, window, cx| crate::display::remember(window, cx)).detach();
         Self { app, workspace: Some(workspace), pending_launch: None }
     }
 
@@ -139,7 +141,7 @@ impl HostFrame {
                 this.deliver_pending_launch(window, cx);
                 if let Err(message) = switched {
                     use gpui_kit::component::WindowExt as _;
-                    window.push_notification(gpui_kit::component::notification::Notification::error(message), cx);
+                    window.push_notification(crate::notify::error(message), cx);
                 }
                 cx.notify();
             });

@@ -381,8 +381,14 @@ impl ThreadView {
         }
     }
 
-    /// Opens the preview on `url` (an address the agent or the terminal printed).
+    /// Opens the preview on `url` (an address the agent or the terminal
+    /// printed); in the system browser where pages can't be embedded
+    /// (Wayland).
     fn open_preview(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
+        if !orbit_browser::embeds_pages(cx) {
+            cx.open_url(url.as_str());
+            return;
+        }
         self.set_browser_open(true, window, cx);
         if let Some(browser) = &self.browser {
             browser.update(cx, |b, cx| b.navigate(url, window, cx));
@@ -392,13 +398,17 @@ impl ThreadView {
     fn set_browser_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open && self.browser.is_none() {
             let browser = cx.new(|cx| BrowserView::new(window, cx));
+            // Wayland: the panel explains, and can switch Orbit to X11.
+            browser.update(cx, |b, cx| b.offer_x11_switch(cfg!(target_os = "linux"), cx));
             if let Some(url) = browser::remembered(self.id, cx).url {
                 browser.update(cx, |b, cx| b.navigate(url, window, cx));
             }
-            self._subscriptions.push(cx.subscribe(&browser, |this, _, event: &BrowserEvent, cx| {
-                if let BrowserEvent::UrlChanged(url) = event {
+            self._subscriptions.push(cx.subscribe_in(&browser, window, |this, _, event: &BrowserEvent, window, cx| match event {
+                BrowserEvent::UrlChanged(url) => {
                     browser::remember(this.id, browser::Memory { url: url.clone(), open: this.browser_open }, cx);
                 }
+                BrowserEvent::SwitchToX11 => crate::display::switch_to_x11(window, cx),
+                _ => {}
             }));
             self.browser = Some(browser);
             self.push_suggestions(cx);
@@ -821,7 +831,7 @@ impl ThreadView {
             Err(message) => {
                 let _ = this.update_in(cx, |_, window, cx| {
                     window.push_notification(
-                        gpui_kit::component::notification::Notification::error(message).title("Couldn’t fork"),
+                        crate::notify::error(message).title("Couldn’t fork"),
                         cx,
                     )
                 });
@@ -928,8 +938,13 @@ impl ThreadView {
                 // opens it on an address.
                 _ if step == "browser" => self.toggle_browser(window, cx),
                 Some(("browser", address)) => {
+                    // The panel itself, on Wayland too (where links go to the
+                    // system browser), to look at what it says there.
                     if let Ok(url) = orbit_browser::parse_address(address) {
-                        self.open_preview(url, window, cx);
+                        self.set_browser_open(true, window, cx);
+                        if let Some(browser) = &self.browser {
+                            browser.update(cx, |b, cx| b.navigate(url, window, cx));
+                        }
                     }
                 }
                 _ if step == "review" => crate::review::open(self.app.clone(), self.id, window, cx),
@@ -1315,12 +1330,14 @@ impl ThreadView {
         match self.urls.latest().filter(|_| !self.browser_open).cloned() {
             Some(url) => {
                 let host = orbit_browser::host_label(&url);
+                // Wayland embeds no page: the address opens in the browser.
+                let embeds = orbit_browser::embeds_pages(cx);
                 Button::new("open-preview")
                     .ghost()
                     .small()
-                    .icon(IconName::Globe)
-                    .label(format!("Open preview {host}"))
-                    .tooltip(format!("Show {url} beside the conversation"))
+                    .icon(if embeds { IconName::Globe } else { IconName::ExternalLink })
+                    .label(if embeds { format!("Open preview {host}") } else { format!("Open {host}") })
+                    .tooltip(if embeds { format!("Show {url} beside the conversation") } else { format!("Open {url} in your browser") })
                     .on_click(cx.listener(move |this, _, window, cx| this.open_preview(url.clone(), window, cx)))
                     .into_any_element()
             }

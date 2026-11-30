@@ -2,7 +2,7 @@
 # Builds Orbit in release mode and packages it for the current OS:
 #
 #   Linux:  dist/orbit-<version>-<target>.tar.gz   (orbit-desktop, orbit, orbitd,
-#                                                   orbit-hook, orbit.desktop)
+#                                                   orbit-hook, dev.orbit.Orbit.desktop)
 #   macOS:  dist/orbit-<version>-<target>.zip      (Orbit.app; orbit, orbitd and
 #                                                   orbit-hook inside Contents/MacOS)
 #
@@ -173,8 +173,10 @@ PLIST
     mkdir -p "$dir"
     cp "$bin/orbit-desktop" README.md "$dir/"
     for exe in "${helpers[@]}"; do cp "$bin/$exe" "$dir/"; done
-    # StartupWMClass matches the window's app_id, so docks group the window.
-    cat > "$dir/orbit.desktop" <<EOF
+    # Named after the window's app_id, which Wayland compositors match to a
+    # desktop entry by file name (and the dock badge's application:// URI);
+    # StartupWMClass does the same on X11.
+    cat > "$dir/dev.orbit.Orbit.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Orbit

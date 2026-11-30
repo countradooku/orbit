@@ -19,6 +19,7 @@ mod actions;
 mod app_state;
 mod assets;
 mod automations;
+mod badge;
 mod bots;
 mod composer;
 mod debug_input;
@@ -26,6 +27,7 @@ mod files;
 #[cfg(debug_assertions)]
 mod demo;
 mod diagnostics;
+mod display;
 mod fleet;
 mod forge;
 mod format;
@@ -143,15 +145,16 @@ fn main() {
     let starting = std::thread::Builder::new().name("orbit-start".into()).spawn(startup).expect("spawn the startup thread");
     let quit_data_dir = data_dir.clone();
 
-    // The preview browser's WebKitGTK embeds only into X11 windows
-    // (XWayland under Wayland), so Linux runs on X11.
+    // Linux: natively on Wayland when the session has it, unless the user
+    // chose X11 for the built-in preview (`display`).
     #[cfg(target_os = "linux")]
-    let app = gpui_kit::platform::linux(WindowingModes::X11);
+    let app = display::application(&data_dir);
     #[cfg(not(target_os = "linux"))]
     let app = gpui_kit::application();
 
     app.with_assets(assets::OrbitAssets).run(move |cx| {
         gpui_kit::init(cx);
+        display::init(cx);
         orbit_browser::init(cx);
         // System notifications need an identity on Windows; harmless elsewhere.
         cx.set_app_identity("dev.orbit.Orbit", "Orbit");
@@ -165,7 +168,13 @@ fn main() {
         project::init(cx);
         // The user's bindings go last so they win over every default.
         keymap::reload(cx);
-        cx.on_action(|_: &actions::Quit, cx| cx.quit());
+        // Quit asks first while agents would stop (`shell::quit`).
+        cx.on_action(|_: &actions::Quit, cx| match cx.active_window().or_else(|| cx.windows().first().copied()) {
+            Some(window) => {
+                let _ = window.update(cx, |_, window, cx| shell::quit(window, cx));
+            }
+            None => cx.quit(),
+        });
         // Orbit is one window. Windows quits when its last window closes;
         // macOS and Linux keep the process alive with nothing to show, so
         // quit there too (and shut the engine down via `on_app_quit`).
@@ -253,8 +262,13 @@ fn main() {
         thread::terminal::bind_keys(cx);
         keymap::reload(cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(820.)), cx))),
-            window_min_size: Some(size(px(720.), px(480.))),
+            // Where it was last time (the position only where the platform
+            // lets an app place its windows).
+            window_bounds: Some(display::initial_bounds(cx)),
+            window_min_size: Some(size(px(display::MIN_SIZE.0), px(display::MIN_SIZE.1))),
+            // Wayland: Orbit's own title bar draws the window controls, so the
+            // compositor doesn't stack its title bar above it.
+            window_decorations: display::on_wayland().then_some(WindowDecorations::Client),
             app_id: Some("dev.orbit.Orbit".into()),
             ..TitleBar::window_options()
         };
@@ -265,7 +279,12 @@ fn main() {
             // Closing the window leaves its terminals running in the host
             // (on Windows the window closes before the app quits).
             let closing = app.downgrade();
-            window.on_window_should_close(cx, move |_, cx| {
+            window.on_window_should_close(cx, move |window, cx| {
+                // Closing the window quits: ask first while agents would stop.
+                if shell::quit_needs_asking(cx) {
+                    shell::quit(window, cx);
+                    return false;
+                }
                 let _ = closing.update(cx, |app, _| app.detach());
                 true
             });

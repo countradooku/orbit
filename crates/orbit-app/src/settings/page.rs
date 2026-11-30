@@ -93,14 +93,22 @@ fn general() -> SettingPage {
             .description("What an agent may do without asking in a new thread. Full access is always chosen per thread.")
             .keywords(["permission", "approval", "default"]),
         ),
-        SettingGroup::new().title("Confirmations").item(
+        SettingGroup::new().title("Confirmations").items([
             SettingItem::new(
                 "Confirm before deleting a thread",
                 switch(|s| s.general.confirm_delete, |s, v| s.general.confirm_delete = v, true),
             )
             .description("Deleting removes the thread’s history, checkpoints and worktree."),
-        ),
-        SettingGroup::new().title("Agent processes").item(
+            // This computer's choice (`ShellPrefs`), like the window it asks in.
+            SettingItem::new(
+                "Confirm before quitting while agents work",
+                SettingField::switch(|cx| crate::prefs::get(cx).confirm_quit, |v, cx| crate::prefs::update(cx, |p| p.confirm_quit = v))
+                    .default_value(true),
+            )
+            .description("Asks when quitting would stop agents that are working. Agents the background host keeps running don’t count.")
+            .keywords(["quit", "close", "exit", "ctrl+q"]),
+        ]),
+        SettingGroup::new().title("Agent processes").items([
             SettingItem::new(
                 "Stop idle agents after",
                 SettingField::number_input(
@@ -114,9 +122,22 @@ fn general() -> SettingPage {
                 "Minutes without activity before an agent’s process is stopped to free memory; the next message resumes its session. Agents with a running turn, a question for you or a background subagent are never stopped. 0 keeps them running.",
             )
             .keywords(["memory", "idle", "session", "process"]),
-        ),
+            SettingItem::new(
+                "Keep the computer awake while agents work",
+                switch(|s| s.sessions.keep_awake, |s, v| s.sessions.keep_awake = v, true),
+            )
+            .description("The computer doesn’t go to sleep while a turn runs, and for a minute after the last one ends. The screen can still turn off.")
+            .keywords(["sleep", "awake", "caffeinate", "inhibit", "power"]),
+            SettingItem::new(
+                "Continue turns cut off by a restart",
+                switch(|s| s.sessions.resume_after_restart, |s, v| s.sessions.resume_after_restart = v, true),
+            )
+            .description("When Orbit restarts or updates while an agent works, the agent is asked to continue where it stopped.")
+            .keywords(["restart", "update", "resume", "continue", "crash"]),
+        ]),
         crate::host::settings_group(),
     ])
+    .groups(crate::display::settings_groups())
 }
 
 fn appearance(cx: &App) -> SettingPage {
@@ -767,8 +788,8 @@ fn maintenance_group(app: Entity<AppState>) -> SettingGroup {
                                         if r.threads == 1 { "" } else { "s" },
                                     ))
                                     .title("Checkpoints pruned"),
-                                    Ok(_) => Notification::error("The engine answered something unexpected."),
-                                    Err(message) => Notification::error(message).title("Couldn’t prune checkpoints"),
+                                    Ok(_) => crate::notify::error("The engine answered something unexpected."),
+                                    Err(message) => crate::notify::error(message).title("Couldn’t prune checkpoints"),
                                 };
                                 cx.update(|window, cx| window.push_notification(note, cx)).ok();
                             })
