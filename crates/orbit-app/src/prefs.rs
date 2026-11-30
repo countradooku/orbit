@@ -34,6 +34,9 @@ pub struct ShellPrefs {
     pub voice: crate::voice::VoicePrefs,
     /// Keys the user gave project run targets (the script editor).
     pub target_keys: Vec<TargetKey>,
+    /// What the command palette picked lately and for which queries, to
+    /// rank by (`crate::palette`).
+    pub palette: crate::palette::PaletteMemory,
 }
 
 /// A run target's own key: `keys` as GPUI writes them (`ctrl-shift-d`).
@@ -54,6 +57,7 @@ impl Default for ShellPrefs {
             editor_command: String::new(),
             voice: crate::voice::VoicePrefs::default(),
             target_keys: Vec::new(),
+            palette: crate::palette::PaletteMemory::default(),
         }
     }
 }

@@ -48,6 +48,8 @@ pub fn render(app: Entity<AppState>, _: &mut Window, cx: &mut App) -> impl IntoE
         Some(gpui_kit::component::setting::SelectIndex { page_ix: crate::voice::settings::PAGE, group_ix: None })
     } else if crate::plugins::page::take_request(cx) {
         Some(gpui_kit::component::setting::SelectIndex { page_ix: crate::plugins::page::PAGE, group_ix: None })
+    } else if let Some(index) = crate::palette::settings::take_request(cx) {
+        Some(index)
     } else {
         target
     };

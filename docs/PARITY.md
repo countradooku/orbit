@@ -117,7 +117,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 |---|---|---|---|---|---|
 | New thread (`mod+n`) | web/components/Sidebar.logic.ts:816-852, sh/keybindings.ts:113-116 | Done | app/actions.rs:28, app/shell.rs:145, app/home.rs:82 | No picker step: one key, then type; picker is inline in the header. T3 view transitions lagged seconds (#440). | P0 |
 | Project picker when several projects are open | web/components/Sidebar.logic.ts:816 | Done | app/home.rs:135 | Defaults to the most recently used project (app/home.rs:68). | P0 |
-| New thread in the current project (`chat.newLocal`) | sh/keybindings.ts | Partial | app/sidebar.rs:281 (project row button), app/palette.rs:91 | Reachable by mouse and palette, no key. | P1 |
+| New thread in the current project (`chat.newLocal`) | sh/keybindings.ts | Partial | app/sidebar.rs:281 (project row button), app/palette/commands.rs | Reachable by mouse and palette, no key. | P1 |
 | New thread without a project (scratch) | sh/keybindings.ts (`chat.newWithoutProject`) | Done | app/home.rs:151, core/engine/orchestrator.rs:871 | | P1 |
 | New thread inherits the last used model, options, mode and access | web/components/Sidebar.logic.ts | Done | core/engine/orchestrator.rs:669, app/home.rs:45 | Fixes #6508 by design: defaults are host state. | P0 |
 | Draft promoted to a real thread without losing the view | web/routes/_chat.draft.$draftId.tsx | Partial | app/home.rs:82-117 | Text is restored on failure, attachments are not. T3's #27443 (69 comments, empty thread view) cannot happen: the thread is created before the first send. | P1 |
@@ -193,7 +193,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Archive and unarchive | `thread.archive` | Done | app/thread_menu.rs:180, app/sidebar.rs:151 | | P1 |
 | Archived threads refuse new messages (from users, agents and schedules) | doc/thread-sidebar.md | Done | core/engine/orchestrator.rs:1183, core/engine/timeline.rs:19, app/composer/mod.rs:812 | send/retry reject archived threads; schedules skip them; composer says "This thread is archived". (edit_and_resend deletes later items before the check: see 367.) | P1 |
 | Optional archive confirmation | ct/settings.ts (`confirmThreadArchive`) | Missing | | Undo toast instead of a confirm. | P2 |
-| Archived threads list (Unarchive / Delete) | web/components/settings/ArchivedThreadsPanel.tsx | Partial | app/palette.rs:38 | Archived threads are reachable only through the palette. | P2 |
+| Archived threads list (Unarchive / Delete) | web/components/settings/ArchivedThreadsPanel.tsx | Partial | app/palette/commands.rs | Archived threads are reachable only through the palette. | P2 |
 | Delete with confirmation; history really deleted | web/hooks/useThreadActions.ts:538-640 | Done | app/thread_menu.rs:86, core/engine/orchestrator.rs:729, core/store.rs:452 | Log, unreferenced blobs and checkpoint refs go; T3 V2 kept every event (#17845, 20 comments). | P1 |
 | Delete the thread's worktree too when nothing else uses it | web/hooks/useThreadActions.ts:595-609 | Done | core/engine/orchestrator.rs:1020, app/project/worktrees.rs:34 | Deleting follows the "With its thread" policy and never removes a worktree another thread works in, nor (by the policy) one with uncommitted changes; the delete dialog says what happens to the worktree (and its uncommitted files) with a checkbox to keep or remove it, unticked when removing would lose changes, and Cancel cancels everything. | P1 |
 | After delete, go to the newest active thread in the project | web/components/Sidebar.logic.ts:1336-1380 | Partial | app/shell.rs:65-72 | Goes to Home. | P2 |
@@ -244,9 +244,9 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Multiline rows option | ct/settings.ts (`boringSidebarMultilineRows`) | Missing | | | P2 |
 | Project filter (multi-select, search, persisted) | web/components/Sidebar.tsx:1032,3140-3300 | Missing | | | P1 |
 | "Filter by {project}" from a thread's menu | web/components/threadActionMenu.logic.ts | Missing | | | P2 |
-| Sidebar search over titles, branches, PRs, projects (fuzzy) | web/components/Sidebar.logic.ts:1142-1185 | Partial | app/palette.rs:85 | Palette matches titles and project names only. | P1 |
-| Message search ("In messages" group, field hint, highlighted ranges) | web/components/ThreadSearchMatch.tsx, `searchThreads` | Partial | core/engine/orchestrator.rs:1918, app/palette.rs:279 | Palette "In messages" group with title and excerpt; no highlighted ranges, and a hit opens the thread without jumping to the message. | P0 |
-| Palette ranks recent and frequent threads and remembers the last pick per query | web/components/CommandPalette.logic.ts | Partial | app/palette.rs:39 | Sorted by recency only. | P2 |
+| Sidebar search over titles, branches, PRs, projects (fuzzy) | web/components/Sidebar.logic.ts:1142-1185 | Partial | app/palette/commands.rs | Palette matches titles and project names only. | P1 |
+| Message search ("In messages" group, field hint, highlighted ranges) | web/components/ThreadSearchMatch.tsx, `searchThreads` | Done | core/engine/orchestrator.rs:1918, app/palette/mod.rs (`message_groups`), app/thread/jump.rs | Palette `#` mode: hits grouped under their thread, the matched ranges highlighted in each excerpt, the count in the footer. Opening a hit jumps to that message: the find bar opens on the query with the match inside that item current and in view. | P0 |
+| Palette ranks recent and frequent threads and remembers the last pick per query | web/components/CommandPalette.logic.ts | Done | app/palette/rank.rs (`PaletteMemory`), app/prefs.rs | Threads rank by match, attention, how lately they were opened in the window and changed, and how often and lately they were picked here (frecency kept in shell.json). The row last picked for a query comes first when it is typed again. | P2 |
 | Project content search dialog | web/components/search/ProjectContentSearchDialog.tsx | Missing | | | P1 |
 | Row status states (approval, question, guest request, setting up, working, waiting, failed, limited, ready) | web/components/Sidebar.logic.ts:919-1030 | Partial | app/ui.rs:21, app/sidebar.rs:115 | Approval, question, failed, limited, working, quiet, unverified, unread, settled, idle glyphs; "Setting up" has no state of its own (Working glyph + text), no guest-request state. | P0 |
 | A failed row returns to ready once opened | web/components/Sidebar.logic.ts | Missing | | Failed stays until the next turn (compare T3 #40483, failed after limit reset). | P1 |
@@ -704,7 +704,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| User keybindings file (`{key, command, when}`) | srv/config.ts:162, ct/keybindings.ts | Done | app/keymap.rs:1, app/actions.rs:41, app/palette.rs:88 | <data>/keybindings.json with {key, command, when}, `-` removal and null; reloads on focus; palette "Edit keybindings…". | P1 |
+| User keybindings file (`{key, command, when}`) | srv/config.ts:162, ct/keybindings.ts | Done | app/keymap.rs:1, app/actions.rs:41, app/palette/commands.rs | <data>/keybindings.json with {key, command, when}, `-` removal and null; reloads on focus; palette "Edit keybindings…". | P1 |
 | Defaults backfilled on start; file watched and applied live | srv/keybindings.ts:97-115,470-610 | Missing | | Never drop all new defaults because one rule is invalid; show config errors (T3 hides them, §1 D bugs). | P2 |
 | `mod` token (Cmd on macOS, Ctrl elsewhere), layout-aware matching | sh/keybindings.ts:26-210 | Done | app/actions.rs:6, app/actions.rs:120 | Defaults use `mod-`, mapped to cmd on macOS and ctrl elsewhere; layout matching is GPUI's. | P1 |
 | `when` clauses with context keys | sh/keybindings.ts:211-363 | Partial | app/actions.rs:34, :37, :40 | GPUI key contexts (`Workspace`). Reject unknown identifiers instead of treating them as false (T3 typo bug). | P2 |
@@ -720,28 +720,28 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Focus composer | | Done | app/actions.rs:40 | `Ctrl+L`. | P1 |
 | Back / forward (`mod+[`, `mod+]`) | sh/keybindings.ts | Missing | | | P2 |
 | Right panel and thread panel toggles, new tab, close tab | sh/keybindings.ts | Missing | | | P2 |
-| Go to file (`mod+p`) | `filePicker.toggle` | Done | app/files/mod.rs:57, app/palette.rs:79 | QuickOpen on mod+p, and "Open file…" in the palette. | P1 |
-| Search project contents (`mod+shift+f`) | `projectSearch.toggle` | Missing | app/actions.rs:32 | Ctrl+Shift+F is taken by Fleet. | P1 |
+| Go to file (`mod+p`) | `filePicker.toggle` | Done | app/files/mod.rs:57, app/palette/commands.rs | QuickOpen on mod+p, and "Open file…" in the palette. | P1 |
+| Search project contents (`mod+shift+f`) | `projectSearch.toggle` | Done | app/actions.rs (`SearchContents`), app/palette/mod.rs (`content_groups`), core/engine/workspaces/contents.rs | mod+shift+f (and `%` in the palette) searches the text of the thread’s workspace or a project: gitignore-aware, smart case, lines grouped by file with the matches highlighted; opening one shows the file at that line. Fleet moved to mod+alt+f. | P1 |
 | Usage page (`mod+u`) and its keys (c / t / l, periods) | sh/keybindings.ts | Partial | app/usage/mod.rs | `mod+u` opens it; periods are a segmented control. | P2 |
 | Theme picker, appearance cycle, theme editor keys | sh/keybindings.ts | Missing | | | P2 |
 | Composer keys (stash, steer queued, edit queued, send in background, send and new thread) | sh/keybindings.ts:94-110 | Missing | | | P2 |
 | Model picker, host, effort, access, workspace, branch, previous-worktree keys | sh/keybindings.ts | Missing | | | P2 |
 | Copy PR number, open favourite editor | sh/keybindings.ts | Missing | | | P2 |
 | Thread keys (copy reference, settle, pin, undo, jump 1–9) | sh/keybindings.ts:129-139 | Missing | | | P2 |
-| Previous / next thread (`mod+shift+[ / ]`) | sh/keybindings.ts | Done | app/actions.rs:133, app/palette.rs:84 | mod+shift+] / [ bound to NextThread / PreviousThread (Ctrl+Tab too). | P1 |
+| Previous / next thread (`mod+shift+[ / ]`) | sh/keybindings.ts | Done | app/actions.rs:133, app/palette/commands.rs | mod+shift+] / [ bound to NextThread / PreviousThread (Ctrl+Tab too). | P1 |
 
 ### Command palette
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Palette with commands, threads and projects | web/components/CommandPalette.tsx | Done | app/palette.rs:25-112 | Built once per open from the client state; T3 missed its caches on every keystroke (#42338). | P0 |
-| Modes: root, Go to file, Search contents; Esc back to root; `>` for actions only; number keys pick | web/components/CommandPalette.logic.ts:811-846 | Missing | | | P1 |
-| Groups: Recent threads, Settings items, submenus (Projects, Environments, Sources, Theme, Forwarded ports, Options) | web/components/CommandPalette.logic.ts:811-830 | Partial | app/palette.rs:82-93 | Commands, Threads, New thread in. | P1 |
-| Thread and project actions (find in thread, copy prompt link, copy reference, link PR, linked items, pin project, project settings, unarchive) | web/components/CommandPalette.tsx:1356-1880 | Missing | app/palette.rs:30-37 | Six commands today. | P1 |
-| Restart agent session (with confirm) | web/components/CommandPalette.tsx | Missing | | Restart resumes with the same session id, so context is kept (#2256). | P1 |
-| Navigation actions (PRs, issues, workflows, usage, settings, focus areas) | web/components/CommandPalette.tsx | Partial | app/palette.rs:56 | Palette has Inbox, Fleet, PRs, Automations, Usage, Settings, Hosts, Plugins, files; no Issues entry and no focus-area commands (focus sidebar / composer / terminal). | P1 |
-| Project actions (New project, Add project, Open WSL folder, connect environment) | web/components/CommandPalette.tsx | Partial | app/palette.rs:34 | Add project only. | P1 |
-| Settings search results in the palette | web/settingsSearch.ts | Missing | | | P2 |
+| Palette with commands, threads and projects | web/components/CommandPalette.tsx | Done | app/palette/mod.rs, app/palette/commands.rs | Built from the client state on each render; T3 missed its caches on every keystroke (#42338). A footer of key hints; matched letters highlighted, and a row found by a keyword, its project or its branch says so. | P0 |
+| Modes: root, Go to file, Search contents; Esc back to root; `>` for actions only; number keys pick | web/components/CommandPalette.logic.ts:811-846 | Done | app/palette/mod.rs (`Mode`) | Root, `>` commands, `#` messages, `@` go to file, `%` search contents; Escape clears back to the root, then closes. Number keys do not pick: digits are query text (T3 does not either).
+| Groups: Recent threads, Settings items, submenus (Projects, Environments, Sources, Theme, Forwarded ports, Options) | web/components/CommandPalette.logic.ts:811-830 | Done | app/palette/mod.rs (`home_groups`, `search_groups`), app/palette/commands.rs (`page_groups`) | Needs you, Recent threads, Commands, Search; when typing also Settings and Projects. Submenus Change theme, New thread in…, Projects (and each project’s actions), with a back button, Backspace and Escape. Environments, Sources, Forwarded ports and Options have no Orbit counterpart (hosts are under Add host / Hosts). | P1 |
+| Thread and project actions (find in thread, copy prompt link, copy reference, link PR, linked items, pin project, project settings, unarchive) | web/components/CommandPalette.tsx:1356-1880 | Partial | app/palette/commands.rs (`thread_commands`, `project_commands`) | Find in thread, copy reference (the linked pull request’s link, else `orbit://thread/<id>`), link a pull request, linked items, project settings, unarchive (and archive, pin, rename), project submenu. Missing: copy prompt link (Orbit has no prompt deep link) and pin project (no logged field). | P1 |
+| Restart agent session (with confirm) | web/components/CommandPalette.tsx | Done | core/engine/sessions.rs (`restart_session`), app/palette/commands.rs (`confirm_restart`) | `Command::RestartSession` ends the agent process but keeps the session id, so the next message resumes the same conversation; a running turn ends as stopped. The palette asks first.
+| Navigation actions (PRs, issues, workflows, usage, settings, focus areas) | web/components/CommandPalette.tsx | Done | app/palette/commands.rs (`all`), app/shell.rs (`focus_region`) | Inbox, Fleet, Pull requests, Issues, Automations, Usage, Settings, Hosts, Plugins, files; Focus the sidebar / composer / terminal. | P1 |
+| Project actions (New project, Add project, Open WSL folder, connect environment) | web/components/CommandPalette.tsx | Partial | app/palette/commands.rs | Add project, Projects submenu (new thread, new worktree thread, go to file, search contents, PRs, issues, settings, open in editor, show in file manager), Add host for WSL and remote environments. Missing: New project (create a folder and git init). | P1 |
+| Settings search results in the palette | web/settingsSearch.ts | Done | app/palette/settings.rs | Typing lists matching Settings pages and groups (by name or keyword, with the keyword shown); opening one opens Settings there. One function (`entries`) for the Settings rebuild to replace with its own index.
 
 ### Settings
 
@@ -853,7 +853,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Quitting stops agents and the local engine | desk/window/DesktopWindow.ts | Done | app/main.rs:58-63, core/engine/orchestrator.rs:422 | Every session gets Shutdown; Job Objects kill descendants (core/provider/process.rs:1-12). | P1 |
 | PATH for provider CLIs (login-shell environment capture) | desk/shell/DesktopShellEnvironment.ts | Done | core/provider/process.rs:17, core/provider/process.rs:360 | Unix captures PATH from `$SHELL -l -i`, plus known install folders; only PATH, not the rest of the login environment. | P1 |
 | Install CLI / add to PATH | desk/ipc/channels.ts | Missing | | | P2 |
-| Interface zoom | desk/window/DesktopApplicationMenu.ts | Done | app/actions.rs:142, app/palette.rs:93 | Zoom in / out / actual size on mod+= / - / 0 and in the palette. | P2 |
+| Interface zoom | desk/window/DesktopApplicationMenu.ts | Done | app/actions.rs:142, app/palette/commands.rs | Zoom in / out / actual size on mod+= / - / 0 and in the palette. | P2 |
 
 ### Mobile
 
@@ -927,7 +927,7 @@ Not T3 features, so they are not in the counts above, but the design commits to 
 | #41148 IndexedDB read blocks thread open | Yes | No browser storage. |
 | #25823 13k threads freeze the renderer | Partly | Rows are virtualised, but the sidebar and Fleet re-sort every thread on each shell change (app/sidebar.rs:149-152, app/fleet.rs:37-52); unmeasured at 13k. |
 | #41083 O(rows × drafts) sidebar scan | Yes | No such scan. |
-| #42338 palette cache misses per keystroke | Yes | Palette items built once per open (app/palette.rs:25-58). |
+| #42338 palette cache misses per keystroke | Yes | Palette rows are built from the in-memory client state, with no request per keystroke; the engine searches (messages, files, contents) wait for a pause in typing (app/palette/search.rs). |
 | #440, #12689 multi-second transitions and typing lag | Yes | Native GPUI; a token re-renders one row (app/thread/mod.rs:133-164). |
 | #30657, #28489 skill and slash menus lag with hundreds of skills | Not yet | No menu. |
 | #42438 diff scrolls at 28 fps | Yes | 802-file, 49,609-line review: normal wheel scrolling never drops below 60 fps (p99 13.6 ms); a 3× fling has p50 7–8 ms, p95 24 ms (docs/BENCHMARKS.md). |
