@@ -79,6 +79,22 @@ gpui_kit::actions!(
         FocusPreviousRegion,
         /// Opens, expands or toggles the focused row or card (Enter, Space).
         ActivateRow,
+        /// Undoes the latest settle, snooze, archive, unpin or discarded
+        /// draft while its notice shows.
+        UndoLast,
+        /// Back and forward through the places visited (threads, Inbox,
+        /// Fleet, Settings…).
+        GoBack,
+        GoForward,
+        /// A new thread in the open thread's project.
+        NewThreadHere,
+        /// The focused sidebar row's menu (Shift+F10, the Menu key).
+        ShowRowMenu,
+        /// Moves focus to the sidebar's next or previous row.
+        NextRow,
+        PreviousRow,
+        /// Finds text in the files of the open thread's project.
+        SearchInFiles,
     ]
 );
 
@@ -112,6 +128,9 @@ const IN_DECK: Option<&str> = Some("Deck && !Input");
 const IN_TILES: Option<&str> = Some("Tiles");
 /// A focused row or card ([`crate::ui::focusable_row`]).
 const ON_ROW: Option<&str> = Some(crate::ui::ROW_CONTEXT);
+/// A focused row of the sidebar.
+const ON_SIDEBAR_ROW: Option<&str> = Some("Sidebar > FocusRow");
+const OUTSIDE_TERMINAL: Option<&str> = Some("Workspace && !Terminal");
 
 /// One default binding: keystrokes (with `mod`), command and context.
 pub struct DefaultBinding {
@@ -161,6 +180,18 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("mod-alt-p", PinThread, IN_WORKSPACE),
         bind("mod-shift-\\", OpenBeside, IN_WORKSPACE),
         bind("escape", ClearSelection, OUTSIDE_TEXT),
+        bind("mod-z", UndoLast, OUTSIDE_TEXT),
+        bind("mod-shift-n", NewThreadHere, None),
+        bind("alt-left", GoBack, OUTSIDE_TEXT),
+        bind("alt-right", GoForward, OUTSIDE_TEXT),
+        bind("mod-[", GoBack, OUTSIDE_TERMINAL),
+        bind("mod-]", GoForward, OUTSIDE_TERMINAL),
+        bind("mod-shift-h", SearchInFiles, None),
+        // The sidebar's rows.
+        bind("shift-f10", ShowRowMenu, ON_SIDEBAR_ROW),
+        bind("menu", ShowRowMenu, ON_SIDEBAR_ROW),
+        bind("down", NextRow, ON_SIDEBAR_ROW),
+        bind("up", PreviousRow, ON_SIDEBAR_ROW),
         // Regions and focused rows.
         bind("f6", FocusNextRegion, None),
         bind("shift-f6", FocusPreviousRegion, None),

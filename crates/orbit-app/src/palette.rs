@@ -451,7 +451,7 @@ fn build(workspace: &WeakEntity<Workspace>, query: &str, commands: &[CommandDef]
             }
             // Opened last first, then the most recently active.
             let mut recent: Vec<&Thread> = history.iter().rev().filter_map(|id| state.threads.get(id)).collect();
-            let mut by_activity: Vec<&Thread> = state.threads.values().filter(|t| !t.archived).collect();
+            let mut by_activity: Vec<&Thread> = state.threads.values().filter(|t| !t.archived && !t.side).collect();
             by_activity.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
             for t in by_activity {
                 if !recent.iter().any(|r| r.id == t.id) {

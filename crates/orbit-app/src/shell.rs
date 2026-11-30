@@ -9,6 +9,7 @@
 //! user's key bindings.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -80,6 +81,8 @@ pub struct Workspace {
     app: Entity<AppState>,
     route: Route,
     history: Vec<ThreadId>,
+    /// Back and forward (`crate::nav_history`).
+    nav: crate::nav_history::NavHistory<Route>,
     sidebar: Entity<Sidebar>,
     sidebar_open: bool,
     split: Entity<ResizableState>,
@@ -207,6 +210,7 @@ impl Workspace {
             app,
             route: Route::Home,
             history: Vec::new(),
+            nav: Default::default(),
             sidebar,
             sidebar_open: true,
             split,
@@ -478,7 +482,8 @@ impl Workspace {
         let active = window.is_window_active();
         let visible = self.visible_threads();
         let state = self.app.read(cx).state();
-        let notes = self.tracker.observe(state.threads.values(), &prefs, |id| active && visible.contains(&id));
+        // Side chats answer in their thread's panel, not as notifications.
+        let notes = self.tracker.observe(state.threads.values().filter(|t| !t.side), &prefs, |id| active && visible.contains(&id));
         let waiting = InboxView::waiting(state);
         if waiting != self.title_count {
             self.title_count = waiting;
@@ -607,6 +612,7 @@ impl Workspace {
     }
 
     pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+        self.nav.visit(&self.route, &route);
         if let Route::Thread(id) = route {
             // In tiles, a thread already tiled takes focus; another one takes
             // the focused tile's place.
@@ -1001,6 +1007,25 @@ impl Workspace {
         let project = ProjectId(action.project);
         self.home.update(cx, |home, cx| home.select_project(Some(project), window, cx));
         self.navigate(Route::Home, window, cx);
+    }
+
+    /// Back (`back`) or forward through the places visited.
+    fn travel(&mut self, _: &dyn Action, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.app.read(cx).state();
+        let exists = |route: &Route| match route {
+            Route::Thread(id) => state.threads.get(id).is_some_and(|t| !t.archived),
+            _ => true,
+        };
+        let current = self.route.clone();
+        let to = if back { self.nav.back(&current, exists) } else { self.nav.forward(&current, exists) };
+        if let Some(route) = to {
+            self.navigate(route, window, cx);
+        }
+    }
+
+    /// Whether there is somewhere to go back and forward to.
+    pub fn can_travel(&self) -> (bool, bool) {
+        (self.nav.can_go_back(), self.nav.can_go_forward())
     }
 
     fn new_thread_from(&mut self, action: &crate::project::picker::NewThreadFrom, window: &mut Window, cx: &mut Context<Self>) {
@@ -1563,6 +1588,39 @@ impl Render for Workspace {
             .text_color(theme.foreground)
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::new_thread_in))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                this.sidebar.update(cx, |sidebar, cx| sidebar.modifiers_changed(event.modifiers, cx))
+            }))
+            .on_action(cx.listener(|this, action: &GoBack, window, cx| this.travel(action, true, window, cx)))
+            .on_action(cx.listener(|this, action: &GoForward, window, cx| this.travel(action, false, window, cx)))
+            .on_action(cx.listener(|this, _: &UndoLast, window, cx| {
+                if !crate::undo::undo_last(&this.app, window, cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewThreadHere, window, cx| match this.current_thread(cx).and_then(|t| t.project) {
+                Some(project) => this.new_thread_in(&NewThreadIn { project: project.0 }, window, cx),
+                None => this.navigate(Route::Home, window, cx),
+            }))
+            .on_action(cx.listener(|this, _: &SearchInFiles, window, cx| {
+                let thread = this.current_thread(cx);
+                let view = this.current_thread_view().cloned();
+                let app = this.app.clone();
+                // In the open thread's viewer; otherwise in the editor.
+                let open: crate::search_files::OpenMatch = Rc::new(move |path, line, window, cx| match &view {
+                    Some(view) => view.update(cx, |view, cx| view.open_file(path, Some(line), window, cx)),
+                    None => {
+                        let state = app.read(cx).state();
+                        let root = state.threads.values().filter(|t| !t.side).max_by_key(|t| t.updated_ms).and_then(|t| t.project);
+                        let root = root.or_else(|| state.projects.first().map(|p| p.id));
+                        if let Some(project) = root.and_then(|p| state.projects.iter().find(|x| x.id == p)) {
+                            let file = std::path::Path::new(&project.path).join(path);
+                            crate::files::editor::open_file(&file, Some(line), cx);
+                        }
+                    }
+                });
+                crate::search_files::open(this.app.clone(), thread, open, window, cx);
+            }))
             .on_action(cx.listener(Self::new_thread_from))
             .on_action(cx.listener(Self::go_inbox))
             .on_action(cx.listener(Self::go_fleet))

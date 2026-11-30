@@ -35,6 +35,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     SquareSplitHorizontal, SquareSplitVertical, PanelBottomClose, ArrowDownToLine,
     // Git and pull requests: thread links, whole-file diffs.
     Link, UnfoldVertical,
+    // Threads and the sidebar: setting up, back and forward, undo, badges, side chats.
+    Hammer, ArrowLeft, ArrowRight, Undo2, PinOff, SquareTerminal, Bot, MessagesSquare, MailOpen, TextSearch,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

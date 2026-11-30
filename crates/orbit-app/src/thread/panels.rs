@@ -150,6 +150,11 @@ impl ThreadView {
 }
 
 impl ThreadView {
+    /// Shows `path` (relative to the thread's folder) in the file viewer.
+    pub(crate) fn open_file(&mut self, path: &str, line: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        self.panels.files.update(cx, |f, cx| f.open_file(path, line, window, cx));
+    }
+
     /// Debug builds: screenshot steps for the panels (see `run_debug_steps`).
     pub(super) fn panels_debug_step(&mut self, step: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match step.split_once(':') {

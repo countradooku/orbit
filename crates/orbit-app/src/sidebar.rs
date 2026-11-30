@@ -19,8 +19,18 @@
 //!   question with its answers, and a field to reply without opening it.
 //!
 //! * Rows, section and project headers are tab stops with the shared focus
-//!   ring; Enter or Space opens a thread or toggles a group. F6 enters the
-//!   sidebar on the open thread's row (see `crate::regions`).
+//!   ring; Enter or Space opens a thread or toggles a group, Up and Down
+//!   move between rows, Shift+F10 or the Menu key opens a row's menu and F2
+//!   renames it in place (so does a double-click on the title). F6 enters
+//!   the sidebar on the open thread's row (see `crate::regions`).
+//! * New threads land on top and stay where they are: rows are ordered by
+//!   when they were made, so activity never shuffles them. They still move
+//!   between sections as what they need changes.
+//! * Hovering a row swaps its age for Settle (or Wake, or Bring back);
+//!   holding the jump modifier shows the 1–9 keycaps of `mod-1`…`mod-9`.
+//! * Search matches titles, branches, pull requests, issues and projects,
+//!   fuzzily; a filter keeps the list to chosen projects (remembered).
+//! * Settle, snooze, archive and unpin leave an undo notice (`crate::undo`).
 //!
 //! Rows are virtualized (a uniform list), so a thousand threads cost what is
 //! visible. A thread row is a small card of three lines on one leading
@@ -37,8 +47,13 @@ use chrono::TimeZone as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::component::{VirtualListScrollHandle, v_virtual_list};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -49,7 +64,7 @@ use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::shell::{Route, Workspace};
 use crate::ui::{self, Attention, Glyph, StatusGlyph};
-use crate::{format, prefs, thread::display_title, thread_menu};
+use crate::{format, prefs, thread::display_title, thread_menu, undo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Section {
@@ -81,6 +96,10 @@ impl Section {
             return Section::Snoozed;
         }
         match Attention::of(thread) {
+            // A failure is news until the thread is opened (`LiveStatus`).
+            Attention::Failed if !thread.unread => {
+                if thread.pinned { Section::Pinned } else { Section::Recent }
+            }
             Attention::Waiting | Attention::Failed | Attention::RateLimited => Section::NeedsYou,
             _ if thread.pinned => Section::Pinned,
             Attention::Working => Section::Working,
@@ -116,7 +135,8 @@ impl Entry {
 }
 
 /// What a thread needs, in a few words, and the color that carries it.
-fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &gpui_kit::component::Theme) -> (String, Hsla) {
+/// `now` is Unix ms: a working thread counts its time.
+fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &gpui_kit::component::Theme, now: u64) -> (String, Hsla) {
     let muted = theme.muted_foreground;
     if let Some(pending) = thread.pending.first() {
         let text = match &pending.request.kind {
@@ -125,10 +145,21 @@ fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &g
         };
         return (text, theme.warning);
     }
+    let live = state.live.get(&thread.id);
     match &thread.status {
-        ThreadStatus::Starting if thread.workspace.worktree.is_none() => ("Setting up the worktree…".into(), muted),
-        ThreadStatus::Running | ThreadStatus::Starting => ("Working…".into(), muted),
-        ThreadStatus::Failed { message } => (format!("Failed · {message}"), theme.danger),
+        // Its own state: messages wait until the folder is ready.
+        ThreadStatus::Starting if thread.workspace.worktree.is_none() => ("Making the worktree…".into(), muted),
+        ThreadStatus::Starting => ("Running the setup script…".into(), muted),
+        ThreadStatus::Running => {
+            let started = live.map_or(0, |l| l.turn_started_ms);
+            match started {
+                0 => ("Working…".into(), muted),
+                started => (format!("Working · {}", working_time(now.saturating_sub(started))), muted),
+            }
+        }
+        ThreadStatus::Failed { message } if thread.unread => (format!("Failed · {message}"), theme.danger),
+        // Seen: ready again, the failure still named.
+        ThreadStatus::Failed { .. } => ("Ready · the last turn failed".into(), muted),
         ThreadStatus::RateLimited { resets_ms } => (format::resets_at(*resets_ms, now_ms()), theme.warning),
         _ if thread.snoozed_until.is_some() => {
             let until = thread.snoozed_until.unwrap_or_default();
@@ -139,10 +170,44 @@ fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &g
                 .unwrap_or_default();
             (format!("Snoozed until {local}"), muted)
         }
+        _ if live.is_some_and(|l| l.background > 0) => {
+            let n = live.map_or(0, |l| l.background);
+            (format!("{n} background agent{} working", if n == 1 { "" } else { "s" }), muted)
+        }
         _ if thread.unread => ("New result".into(), theme.primary),
         // The project has a line of its own; at rest the row names the agent.
         _ => (ui::model_label(&thread.config, &state.providers), muted),
     }
+}
+
+/// A working time that ticks: "12s", "4m 05s", "1h 02m".
+fn working_time(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m {:02}s", s / 60, s % 60),
+        s => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+/// How well `query` finds a thread by its title, branch, pull requests,
+/// issues and project: every term must match one of them (fuzzily); a
+/// title match counts most. `None` when a term matches nothing.
+fn search_score(query: &str, thread: &Thread, project: Option<&str>) -> Option<i32> {
+    let links: Vec<String> = thread.links.iter().map(|l| format!("{} {}", l.key, l.title)).collect();
+    let mut fields: Vec<(&str, i32)> = vec![(display_title(thread), 3)];
+    if let Some(branch) = &thread.workspace.branch {
+        fields.push((branch, 2));
+    }
+    fields.extend(links.iter().map(|l| (l.as_str(), 2)));
+    if let Some(project) = project {
+        fields.push((project, 1));
+    }
+    let mut total = 0;
+    for term in query.split_whitespace() {
+        total += fields.iter().filter_map(|(text, weight)| orbit_core::fuzzy::score(term, text).map(|s| s * weight)).max()?;
+    }
+    Some(total)
 }
 
 /// A row's identity across rebuilds, for following it when it moves.
@@ -273,6 +338,16 @@ pub struct Sidebar {
     focus: FocusHandle,
     /// Each row's focus handle, kept across frames so F6 can land on a row.
     row_focus: HashMap<RowKey, FocusHandle>,
+    /// The jump modifier is held: rows show their `mod-1`…`mod-9` keycaps.
+    jump_held: bool,
+    /// The thread being renamed in place, with its field.
+    renaming: Option<(ThreadId, Entity<InputState>, Subscription)>,
+    /// A row's menu opened from the keyboard (Shift+F10), on its row.
+    key_menu: Option<(ThreadId, Entity<PopupMenu>, Subscription)>,
+    /// The project filter's search field.
+    filter_search: Entity<InputState>,
+    /// Ticks every second while a listed thread works (its working time).
+    _ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     _clock: Task<()>,
 }
@@ -296,6 +371,18 @@ impl Sidebar {
             }
         });
         let reply = cx.new(|cx| InputState::new(window, cx).placeholder("Reply…"));
+        let filter_search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a project"));
+        let filter_sub = cx.subscribe(&filter_search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        // The project filter (and the thread menu's "Show only this
+        // project") live in the shell preferences.
+        let prefs_sub = cx.observe_global::<prefs::Prefs>(|this, cx| {
+            this.rebuild(cx);
+            cx.notify();
+        });
         let reply_sub = cx.subscribe_in(&reply, window, |this, _, event: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 this.send_reply(window, cx);
@@ -339,7 +426,12 @@ impl Sidebar {
             reply,
             focus: cx.focus_handle(),
             row_focus: HashMap::new(),
-            _subscriptions: vec![sub, search_sub, reply_sub],
+            jump_held: false,
+            renaming: None,
+            key_menu: None,
+            filter_search,
+            _ticker: None,
+            _subscriptions: vec![sub, search_sub, reply_sub, filter_sub, prefs_sub],
             _clock: clock,
         };
         sidebar.rebuild(cx);
@@ -376,6 +468,18 @@ impl Sidebar {
         true
     }
 
+    /// The modifiers changed anywhere in the window (the shell passes them
+    /// on): the keycaps of `mod-1`…`mod-9` show while the jump modifier
+    /// alone is held.
+    pub fn modifiers_changed(&mut self, m: Modifiers, cx: &mut Context<Self>) {
+        let jump = if cfg!(target_os = "macos") { m.platform } else { m.control };
+        let held = jump && !m.shift && !m.alt && !(m.platform && m.control);
+        if held != self.jump_held {
+            self.jump_held = held;
+            cx.notify();
+        }
+    }
+
     /// Debug builds: selects the first `n` rows, for screenshots.
     #[cfg(debug_assertions)]
     pub fn debug_select(&mut self, n: usize, cx: &mut Context<Self>) {
@@ -395,8 +499,17 @@ impl Sidebar {
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let state = self.app.read(cx).state();
-        let mut threads: Vec<&Thread> = state.threads.values().filter(|t| !t.archived).collect();
-        threads.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
+        let shown = prefs::get(cx).sidebar_projects.clone();
+        // Side chats belong to their thread's panel; the filter keeps the
+        // chosen projects (0: threads without one).
+        let mut threads: Vec<&Thread> = state
+            .threads
+            .values()
+            .filter(|t| !t.archived && !t.side)
+            .filter(|t| shown.is_empty() || shown.contains(&t.project.map_or(0, |p| p.0)))
+            .collect();
+        // New threads on top; activity never reorders the list.
+        threads.sort_by_key(|t| (std::cmp::Reverse(t.created_ms), t.id));
 
         // Section changes: those rows fade in as they arrive.
         let now = Instant::now();
@@ -419,20 +532,19 @@ impl Sidebar {
         let mut entries = Vec::new();
         if !self.query.is_empty() {
             let query = &self.query;
-            let hits: Vec<&&Thread> = threads
-                .iter()
-                .filter(|t| {
-                    let project = t.project.and_then(|p| state.projects.iter().find(|x| x.id == p));
-                    t.title.to_lowercase().contains(query)
-                        || project.is_some_and(|p| p.name.to_lowercase().contains(query))
-                        || t.workspace.branch.as_ref().is_some_and(|b| b.to_lowercase().contains(query))
-                })
-                .collect();
-            entries.extend(hits.iter().map(|t| Entry::Thread { id: t.id, compact: false, project: true }));
+            let scored = threads.iter().filter_map(|t| {
+                let project = t.project.and_then(|p| state.projects.iter().find(|x| x.id == p)).map(|p| p.name.as_str());
+                search_score(query, t, project).map(|score| (score, t.id))
+            });
+            let hits = orbit_core::fuzzy::top(scored, 500);
+            entries.extend(hits.into_iter().map(|id| Entry::Thread { id, compact: false, project: true }));
         } else if self.by_project {
             // Archived projects stay out of the sidebar (Settings › Projects).
-            let mut groups: Vec<(Option<ProjectId>, String)> =
-                state.active_projects().map(|p| (Some(p.id), p.name.clone())).collect();
+            let mut groups: Vec<(Option<ProjectId>, String)> = state
+                .active_projects()
+                .filter(|p| shown.is_empty() || shown.contains(&p.id.0))
+                .map(|p| (Some(p.id), p.name.clone()))
+                .collect();
             groups.push((None, "No project".into()));
             for (project, name) in groups {
                 let in_group: Vec<&&Thread> =
@@ -444,7 +556,7 @@ impl Sidebar {
                 entries.push(Entry::Project { id: project, name, count: in_group.len(), open });
                 if open {
                     let mut in_group = in_group;
-                    in_group.sort_by_key(|t| (!t.pinned, std::cmp::Reverse(t.updated_ms)));
+                    in_group.sort_by_key(|t| (!t.pinned, std::cmp::Reverse(t.created_ms), t.id));
                     entries.extend(in_group.iter().map(|t| Entry::Thread { id: t.id, compact: false, project: false }));
                 }
             }
@@ -464,7 +576,28 @@ impl Sidebar {
         }
         self.track_moves(&entries, &arrived, first_build, now);
         self.row_focus.retain(|key, _| self.places.contains_key(key));
+        let working = threads.iter().any(|t| t.status == ThreadStatus::Running);
         self.entries = entries;
+        self.tick_while(working, cx);
+    }
+
+    /// Working times tick each second, only while something works.
+    fn tick_while(&mut self, working: bool, cx: &mut Context<Self>) {
+        if !working {
+            self._ticker = None;
+            return;
+        }
+        if self._ticker.is_some() {
+            return;
+        }
+        self._ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Compares each row's new place with its old one and starts a glide
@@ -531,6 +664,90 @@ impl Sidebar {
         self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
         self.row_handle(self.entries[ix].key(), cx).focus(window, cx);
         cx.notify();
+    }
+
+    /// The row that has keyboard focus, by its place in the list.
+    fn focused_row(&self, window: &Window) -> Option<usize> {
+        self.entries.iter().position(|e| self.row_focus.get(&e.key()).is_some_and(|h| h.is_focused(window)))
+    }
+
+    /// Up and Down: focus moves to the next or previous row.
+    fn step_row(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.focused_row(window) else { return };
+        let next = (ix as isize + by).clamp(0, self.entries.len() as isize - 1) as usize;
+        if next == ix {
+            return;
+        }
+        self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+        self.row_handle(self.entries[next].key(), cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// The thread of the focused row, if it is a thread row.
+    fn focused_thread(&self, window: &Window) -> Option<ThreadId> {
+        match self.focused_row(window).and_then(|ix| self.entries.get(ix)) {
+            Some(Entry::Thread { id, .. }) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Shift+F10 or the Menu key: the focused row's menu, under the row.
+    fn show_row_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.focused_thread(window) else { return };
+        let state = self.app.read(cx).state();
+        let Some(thread) = state.threads.get(&id).cloned() else { return };
+        let path = thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p)).map(|p| p.path.clone());
+        let app = self.app.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, _, cx| thread_menu::build(menu, &app, &thread, path.clone(), cx));
+        menu.read(cx).focus_handle(cx).focus(window, cx);
+        let row = self.row_handle(RowKey::Thread(id), cx);
+        let sub = cx.subscribe_in(&menu, window, move |this, _, _: &DismissEvent, window, cx| {
+            this.key_menu = None;
+            // Back to the row it opened on.
+            row.focus(window, cx);
+            cx.notify();
+        });
+        self.key_menu = Some((id, menu, sub));
+        cx.notify();
+    }
+
+    /// F2 or a double-click on the title: the title becomes a field.
+    fn start_rename(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self.app.read(cx).state().threads.get(&id).map(|t| t.title.clone()) else { return };
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        let sub = cx.subscribe_in(&input, window, move |this, input, event: &InputEvent, window, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                let title = input.read(cx).value().trim().to_owned();
+                if !title.is_empty() {
+                    this.app.update(cx, |app, cx| {
+                        app.run(Command::UpdateThread { id, patch: ThreadPatch { title: Some(title), ..Default::default() } }, window, cx)
+                    });
+                }
+                this.end_rename(true, window, cx);
+            }
+            InputEvent::Blur => this.end_rename(false, window, cx),
+            _ => {}
+        });
+        let focus = input.clone();
+        window.defer(cx, move |window, cx| {
+            focus.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            })
+        });
+        self.renaming = Some((id, input, sub));
+        cx.notify();
+    }
+
+    /// Ends renaming; `refocus` puts the keyboard back on the row (Enter,
+    /// Escape), not after a click elsewhere took it.
+    fn end_rename(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((id, _, _)) = self.renaming.take() {
+            if refocus && let Some(handle) = self.row_focus.get(&RowKey::Thread(id)) {
+                handle.focus(window, cx);
+            }
+            cx.notify();
+        }
     }
 
     /// The focus handle of the row `key`: a tab stop, kept while the row is
@@ -625,6 +842,22 @@ impl Sidebar {
         cx.notify();
     }
 
+    /// A bulk change that takes threads out of the list, with an undo notice.
+    fn bulk_undoable(&mut self, patch: ThreadPatch, verb: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let threads = self.selected_threads(cx);
+        undo::patch_with_undo(&self.app, &threads, patch, verb, None, window, cx);
+        self.selection = Selection::default();
+        cx.notify();
+    }
+
+    fn bulk_regenerate_titles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for thread in self.selected_threads(cx).into_iter().filter(|t| t.turns > 0) {
+            thread_menu::regenerate_title(&self.app, thread.id, window, cx);
+        }
+        self.selection = Selection::default();
+        cx.notify();
+    }
+
     fn bulk_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ids: Vec<ThreadId> = self.selection.ids.clone();
         let n = ids.len();
@@ -667,7 +900,11 @@ impl Sidebar {
     fn render_selection_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let n = self.selection.ids.len();
-        let any_unread = self.selected_threads(cx).iter().any(|t| t.unread);
+        let selected = self.selected_threads(cx);
+        let any_unread = selected.iter().any(|t| t.unread);
+        let any_read = selected.iter().any(|t| !t.unread && t.turns > 0);
+        let any_pinned = selected.iter().any(|t| t.pinned);
+        let any_titled = selected.iter().any(|t| t.turns > 0);
         let action = |id: &'static str, icon: Icon, label: &'static str| Button::new(id).ghost().xsmall().icon(icon).tooltip(label);
         v_flex()
             .flex_none()
@@ -705,7 +942,7 @@ impl Sidebar {
                             .on_click(cx.listener(|this, _, window, cx| this.open_selection_as_tiles(window, cx))),
                     )
                     .child(action("bulk-settle", Icon::new(Lucide::ListChecks), "Settle").on_click(cx.listener(|this, _, window, cx| {
-                        this.bulk_patch(ThreadPatch { settled: Some(true), ..Default::default() }, window, cx)
+                        this.bulk_undoable(ThreadPatch { settled: Some(true), ..Default::default() }, "Settled", window, cx)
                     })))
                     .child({
                         let this = cx.weak_entity();
@@ -714,11 +951,22 @@ impl Sidebar {
                                 let this = this.clone();
                                 menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                                     let _ = this.update(cx, |this, cx| {
-                                        this.bulk_patch(ThreadPatch { snooze_until: Some(Some(until)), ..Default::default() }, window, cx)
+                                        let threads = this.selected_threads(cx);
+                                        thread_menu::snooze(&this.app, &threads, until, window, cx);
+                                        this.selection = Selection::default();
+                                        cx.notify();
                                     });
                                 }));
                             }
-                            menu
+                            let this = this.clone();
+                            menu.item(PopupMenuItem::new("Custom…").on_click(move |_, window, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    let threads = this.selected_threads(cx);
+                                    thread_menu::custom_snooze(this.app.clone(), threads, window, cx);
+                                    this.selection = Selection::default();
+                                    cx.notify();
+                                });
+                            }))
                         })
                     })
                     .child(
@@ -726,8 +974,23 @@ impl Sidebar {
                             |this, _, window, cx| this.bulk_patch(ThreadPatch { unread: Some(false), ..Default::default() }, window, cx),
                         )),
                     )
+                    .child(
+                        action("bulk-unread", Icon::new(Lucide::Mail), "Mark unread").disabled(!any_read).on_click(cx.listener(
+                            |this, _, window, cx| this.bulk_patch(ThreadPatch { unread: Some(true), ..Default::default() }, window, cx),
+                        )),
+                    )
+                    .child(
+                        action("bulk-unpin", Icon::new(Lucide::PinOff), "Unpin").disabled(!any_pinned).on_click(cx.listener(
+                            |this, _, window, cx| this.bulk_undoable(ThreadPatch { pinned: Some(false), ..Default::default() }, "Unpinned", window, cx),
+                        )),
+                    )
+                    .child(
+                        action("bulk-titles", Icon::new(Lucide::Sparkles), "Regenerate titles")
+                            .disabled(!any_titled)
+                            .on_click(cx.listener(|this, _, window, cx| this.bulk_regenerate_titles(window, cx))),
+                    )
                     .child(action("bulk-archive", Icon::new(Lucide::Archive), "Archive").on_click(cx.listener(|this, _, window, cx| {
-                        this.bulk_patch(ThreadPatch { archived: Some(true), ..Default::default() }, window, cx)
+                        this.bulk_undoable(ThreadPatch { archived: Some(true), ..Default::default() }, "Archived", window, cx)
                     })))
                     .child(div().flex_1())
                     .child(
@@ -792,7 +1055,9 @@ impl Sidebar {
         let theme = cx.theme();
         let state = self.app.read(cx).state();
         let Some(thread) = state.threads.get(&id) else { return div().into_any_element() };
-        let (status, color) = status_line(thread, state, theme);
+        let (status, color) = status_line(thread, state, theme, now_ms());
+        // At rest the status line names the model already.
+        let details: Vec<_> = peek_details(thread, state).into_iter().filter(|(_, text, _)| *text != status).collect();
         let latest = state.timeline(id).and_then(|timeline| {
             timeline.items().iter().rev().find_map(|item| match &item.body {
                 ItemBody::Assistant { text } if !text.trim().is_empty() => Some(tail(text, 6, 480)),
@@ -837,6 +1102,18 @@ impl Sidebar {
                     .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(display_title(thread).to_owned())),
             )
             .child(div().text_xs().text_color(color).line_clamp(2).child(status))
+            // Where it works and what it is linked to.
+            .when(!details.is_empty(), |el| {
+                el.child(v_flex().gap_0p5().text_xs().text_color(theme.muted_foreground).children(details.into_iter().map(
+                    |(icon, text, danger)| {
+                        h_flex()
+                            .gap_1p5()
+                            .when(danger, |el| el.text_color(theme.danger))
+                            .child(Icon::new(icon).xsmall().flex_none())
+                            .child(div().min_w_0().truncate().child(text))
+                    },
+                )))
+            })
             .when_some(latest, |el, text| {
                 el.child(
                     div()
@@ -914,7 +1191,7 @@ impl Sidebar {
         }))
     }
 
-    fn render_entries(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_entries(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         // Rows keep their focus handles across frames (F6 lands on them).
         for ix in range.clone() {
             if let Some(key) = self.entries.get(ix).map(Entry::key) {
@@ -926,6 +1203,7 @@ impl Sidebar {
         let current = self.current(cx);
         let tiles: Vec<ThreadId> = self.workspace.upgrade().map(|ws| ws.read(cx).tiles().to_vec()).unwrap_or_default();
         let now = now_ms();
+        let order = if self.jump_held { self.thread_order(cx) } else { Vec::new() };
         let mut out = Vec::with_capacity(range.len());
         for ix in range {
             let Some(entry) = self.entries.get(ix).cloned() else { continue };
@@ -963,7 +1241,9 @@ impl Sidebar {
                         let _ = this.update(cx, |this, cx| this.toggle_project(id, cx));
                     };
                     let handle = self.row_focus[&key].clone();
+                    let group = SharedString::from(format!("project-row-{seed}"));
                     let row = ui::focusable_row(h_flex().id(("project", seed)), &handle, toggle, &theme)
+                        .group(group.clone())
                         .h_8()
                         .px_2()
                         .gap_2()
@@ -991,8 +1271,10 @@ impl Sidebar {
                         .child(self.activity_strip(id, cx))
                         // Open, the rows below are the count; closed, it says what is inside.
                         .when(!open && count > 0, |el| el.child(div().text_color(theme.muted_foreground).child(count.to_string())))
+                        // On hover only: the project's menu, mod-shift-n and
+                        // the palette reach it too.
                         .when_some(new_in, |el, project| {
-                            el.child(
+                            el.child(div().invisible().group_hover(group.clone(), |s| s.visible()).child(
                                 Button::new(("new-in", project.0))
                                     .ghost()
                                     .xsmall()
@@ -1001,7 +1283,7 @@ impl Sidebar {
                                     .on_click(move |_, window, cx| {
                                         window.dispatch_action(Box::new(NewThreadIn { project: project.0 }), cx)
                                     }),
-                            )
+                            ))
                         })
                         ;
                     match menu_project {
@@ -1032,7 +1314,51 @@ impl Sidebar {
                     let app = self.app.clone();
                     let menu_thread = thread.clone();
                     let age = format::relative_time(thread.updated_ms, now);
-                    // A hair shorter than its slot: the gap that separates cards.
+                    let group = SharedString::from(format!("thread-row-{}", id.0));
+                    // While the jump modifier is held, the first nine rows
+                    // show the keys that open them.
+                    let keycap = self
+                        .jump_held
+                        .then(|| order.iter().position(|t| *t == id))
+                        .flatten()
+                        .filter(|ix| *ix < 9)
+                        .and_then(|index| Kbd::binding_for_action(&JumpToThread { index }, Some("Workspace"), window));
+                    // On hover the age gives way to the one-click way out of
+                    // the list: Wake a snoozed thread, bring back a settled
+                    // one, settle the rest (also in the menu and mod-shift-s).
+                    let (quick_label, quick_icon, quick_patch, quick_verb) = if thread.snoozed_until.is_some() {
+                        ("Wake now", Icon::new(Lucide::Clock), ThreadPatch { snooze_until: Some(None), ..Default::default() }, None)
+                    } else if settled {
+                        ("Bring back", Icon::new(Lucide::Undo2), ThreadPatch { settled: Some(false), ..Default::default() }, None)
+                    } else {
+                        ("Settle", Icon::new(Lucide::ListChecks), ThreadPatch { settled: Some(true), ..Default::default() }, Some("Settled"))
+                    };
+                    let quick = {
+                        let (app, thread) = (self.app.clone(), thread.clone());
+                        Button::new(("quick", id.0)).ghost().xsmall().icon(quick_icon).tooltip(quick_label).on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            match quick_verb {
+                                Some(verb) => undo::patch_with_undo(&app, std::slice::from_ref(&thread), quick_patch.clone(), verb, None, window, cx),
+                                None => {
+                                    let patch = quick_patch.clone();
+                                    app.update(cx, |app, cx| app.run(Command::UpdateThread { id, patch }, window, cx));
+                                }
+                            }
+                        })
+                    };
+                    let trailing = {
+                        let at_rest = match keycap {
+                            Some(kbd) => kbd.into_any_element(),
+                            None => div().text_xs().text_color(theme.muted_foreground).child(age.clone()).into_any_element(),
+                        };
+                        h_flex()
+                            .flex_none()
+                            .relative()
+                            .h_5()
+                            .justify_end()
+                            .child(div().group_hover(group.clone(), |s| s.invisible()).child(at_rest))
+                            .child(div().absolute().right(rems(-0.25)).top_0().invisible().group_hover(group.clone(), |s| s.visible()).child(quick))
+                    };
                     let open_row = {
                         let this = cx.weak_entity();
                         move |window: &mut Window, cx: &mut App| {
@@ -1042,8 +1368,41 @@ impl Sidebar {
                             });
                         }
                     };
+                    // The title, or the field that renames it in place.
+                    let title_el = match self.renaming.as_ref().filter(|(r, _, _)| *r == id) {
+                        Some((_, input, _)) => div()
+                            .flex_1()
+                            .min_w_0()
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                if event.keystroke.key == "escape" {
+                                    this.end_rename(true, window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .child(Input::new(input).xsmall())
+                            .into_any_element(),
+                        None => div()
+                            .id(("title", id.0))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(!compact, |el| {
+                                let strong = attention == Attention::Unread || attention == Attention::Waiting;
+                                el.text_sm().font_weight(if strong { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                            })
+                            .when(settled && !open, |el| el.text_color(theme.muted_foreground))
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                if event.click_count() >= 2 {
+                                    this.start_rename(id, window, cx);
+                                }
+                            }))
+                            .child(title)
+                            .into_any_element(),
+                    };
                     let handle = self.row_focus[&key].clone();
                     let base = ui::focusable_row(h_flex().id(("thread-row", id.0)), &handle, open_row, &theme)
+                        .group(group.clone())
+                        .relative()
                         .h(rems(entry.height() - CARD_GAP))
                         .px_2p5()
                         .gap_2p5()
@@ -1065,17 +1424,35 @@ impl Sidebar {
                                 let _ = this.workspace.update(cx, |ws, cx| ws.open_beside(id, window, cx));
                             }),
                         )
+                        // The menu opened from the keyboard, under its row.
+                        .when_some(self.key_menu.as_ref().filter(|(m, _, _)| *m == id).map(|(_, menu, _)| menu.clone()), |el, menu| {
+                            el.child(div().absolute().left_2().top_full().child(deferred(anchored().snap_to_window().child(menu)).with_priority(1)))
+                        })
                         .context_menu(move |menu, _, cx| thread_menu::build(menu, &app, &menu_thread, project_path.clone(), cx));
                     let row = if compact {
                         base.text_sm()
                             .when(!open, |el| el.text_color(theme.muted_foreground))
                             .child(ui::Monogram::new(mark_name, mark_seed))
-                            .child(div().flex_1().min_w_0().truncate().child(title))
-                            .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(age))
+                            .child(title_el)
+                            .child(trailing)
                     } else {
-                        let (status, status_color) = status_line(thread, state, &theme);
-                        let strong = attention == Attention::Unread || attention == Attention::Waiting;
-                        let age_label = || div().flex_none().text_xs().text_color(theme.muted_foreground).child(age.clone());
+                        let (status, status_color) = status_line(thread, state, &theme, now);
+                        let live = state.live.get(&id);
+                        // Trailing marks: its pull request and issues, agents
+                        // in its terminals and in the background.
+                        let pr = thread.links.iter().find(|l| l.kind == LinkKind::PullRequest).map(|l| l.key.clone());
+                        let issues: Vec<String> = thread.links.iter().filter(|l| l.kind == LinkKind::Issue).map(|l| l.key.clone()).collect();
+                        let terminal_agents = live.map_or(0, |l| l.terminals.len());
+                        let background = live.map_or(0, |l| l.background);
+                        let mark = |icon: Lucide, text: Option<String>| {
+                            h_flex()
+                                .flex_none()
+                                .gap_0p5()
+                                .text_color(theme.muted_foreground)
+                                .child(Icon::new(icon).xsmall())
+                                .children(text)
+                        };
+                        let (top_trailing, title_trailing) = if project_line { (Some(trailing), None) } else { (None, Some(trailing)) };
                         base.child(
                             v_flex()
                                 .flex_1()
@@ -1090,23 +1467,14 @@ impl Sidebar {
                                             .text_color(theme.muted_foreground)
                                             .child(ui::Monogram::new(mark_name.clone(), mark_seed).small())
                                             .child(div().flex_1().min_w_0().truncate().child(mark_name))
-                                            .child(age_label()),
+                                            .children(top_trailing),
                                     )
                                 })
                                 // What it is, and its state in a fixed trailing slot.
                                 .child(
                                     h_flex()
                                         .gap_1p5()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_sm()
-                                                .font_weight(if strong { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                                .when(settled && !open, |el| el.text_color(theme.muted_foreground))
-                                                .child(title),
-                                        )
+                                        .child(title_el)
                                         .when(tiled, |el| {
                                             el.child(Icon::new(Lucide::LayoutGrid).xsmall().text_color(theme.muted_foreground))
                                         })
@@ -1123,7 +1491,7 @@ impl Sidebar {
                                         .when(thread.pinned, |el| {
                                             el.child(Icon::new(Lucide::Pin).xsmall().text_color(theme.muted_foreground))
                                         })
-                                        .when(!project_line, |el| el.child(age_label()))
+                                        .children(title_trailing)
                                         .child(StatusGlyph::new(("glyph", id.0), thread, state)),
                                 )
                                 // Who is working on it, and what it needs.
@@ -1148,7 +1516,14 @@ impl Sidebar {
                                                     .text_color(theme.primary)
                                                     .child("Woke"),
                                             )
-                                        }),
+                                        })
+                                        .when_some(pr, |el, key| el.child(mark(Lucide::GitPullRequest, Some(key))))
+                                        .when(!issues.is_empty(), |el| {
+                                            let text = if issues.len() == 1 { issues[0].clone() } else { issues.len().to_string() };
+                                            el.child(mark(Lucide::CircleDot, Some(text)))
+                                        })
+                                        .when(terminal_agents > 0, |el| el.child(mark(Lucide::SquareTerminal, None)))
+                                        .when(background > 0, |el| el.child(mark(Lucide::Bot, Some(background.to_string())))),
                                 ),
                         )
                     };
@@ -1199,6 +1574,55 @@ impl Sidebar {
     }
 }
 
+/// The peek's facts about a thread: its model, branch and worktree, pull
+/// requests and issues, agents in its terminals and in the background, and
+/// the last error (marked `true`).
+fn peek_details(thread: &Thread, state: &orbit_net::state::ClientState) -> Vec<(Lucide, String, bool)> {
+    let mut out = vec![(Lucide::Sparkle, ui::model_label(&thread.config, &state.providers), false)];
+    if let Some(branch) = &thread.workspace.branch {
+        let project = thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p));
+        let line = match (&thread.workspace.worktree, project) {
+            (Some(path), _) => format!("{branch} · worktree {}", short_path(path)),
+            (None, Some(_)) => format!("{branch} · project folder"),
+            (None, None) => branch.clone(),
+        };
+        out.push((Lucide::GitBranch, line, false));
+    } else if let Some(path) = &thread.workspace.worktree {
+        out.push((Lucide::FolderTree, short_path(path), false));
+    }
+    for link in &thread.links {
+        let icon = match link.kind {
+            LinkKind::PullRequest => Lucide::GitPullRequest,
+            LinkKind::Issue => Lucide::CircleDot,
+        };
+        let text = if link.title.is_empty() { link.key.clone() } else { format!("{} {}", link.key, link.title) };
+        out.push((icon, text, false));
+    }
+    if let Some(live) = state.live.get(&thread.id) {
+        out.extend(live.terminals.iter().map(|a| (Lucide::SquareTerminal, orbit_proto::agent_line(a), false)));
+        if live.background > 0 {
+            let n = live.background;
+            out.push((Lucide::Bot, format!("{n} background agent{} at work", if n == 1 { "" } else { "s" }), false));
+        }
+    }
+    if let ThreadStatus::Failed { message } = &thread.status {
+        out.push((Lucide::OctagonAlert, format!("Last error: {}", crate::inbox::clip(message, 160)), true));
+    }
+    out
+}
+
+/// A folder for a one-line hint: under the home folder as `~/…`, and only
+/// its last three parts when deeper.
+fn short_path(path: &str) -> String {
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+    let path = match home.as_deref().and_then(|h| path.strip_prefix(h)) {
+        Some(rest) => format!("~{rest}"),
+        None => path.to_owned(),
+    };
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() > 4 { format!("…/{}", parts[parts.len() - 3..].join("/")) } else { path }
+}
+
 /// The last `lines` lines of `text`, at most `max` characters.
 fn tail(text: &str, lines: usize, max: usize) -> String {
     let all: Vec<&str> = text.trim().lines().filter(|l| !l.trim().is_empty()).collect();
@@ -1206,6 +1630,77 @@ fn tail(text: &str, lines: usize, max: usize) -> String {
     match tail.char_indices().rev().nth(max) {
         Some((at, _)) => format!("…{}", &tail[at..]),
         None => tail,
+    }
+}
+
+impl Sidebar {
+    /// The project filter's list: every active project (and threads with
+    /// none), checked when shown; an empty choice shows them all.
+    fn render_project_filter(&self, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let state = self.app.read(cx).state();
+        let shown = prefs::get(cx).sidebar_projects.clone();
+        let query = self.filter_search.read(cx).value().trim().to_owned();
+        let mut options: Vec<(u64, String)> = state.active_projects().map(|p| (p.id.0, p.name.clone())).collect();
+        if state.threads.values().any(|t| t.project.is_none() && !t.side) {
+            options.push((0, "No project".into()));
+        }
+        let options: Vec<(u64, String)> = if query.is_empty() {
+            options
+        } else {
+            orbit_core::fuzzy::top(options.into_iter().filter_map(|(id, name)| orbit_core::fuzzy::score(&query, &name).map(|s| (s, (id, name)))), 100)
+        };
+        let all: Vec<u64> = state.active_projects().map(|p| p.id.0).collect();
+        v_flex()
+            .w(rems(16.))
+            .gap_1()
+            .child(Input::new(&self.filter_search).small().prefix(Icon::new(IconName::Search).xsmall().text_color(theme.muted_foreground)))
+            .child(
+                v_flex().max_h(rems(18.)).id("project-filter-list").overflow_y_scroll().py_1().gap_0p5().children(options.into_iter().map(
+                    |(id, name)| {
+                        let checked = shown.is_empty() || shown.contains(&id);
+                        let all = all.clone();
+                        Checkbox::new(("filter-project", id)).checked(checked).label(name).on_click(move |on: &bool, _, cx| {
+                            let on = *on;
+                            let all = all.clone();
+                            prefs::update(cx, move |p| {
+                                // From "all", unchecking one keeps the rest.
+                                if p.sidebar_projects.is_empty() {
+                                    p.sidebar_projects = all.iter().copied().chain(std::iter::once(0)).collect();
+                                }
+                                p.sidebar_projects.retain(|x| *x != id);
+                                if on {
+                                    p.sidebar_projects.push(id);
+                                }
+                                // Everything checked is the same as no filter.
+                                if all.iter().all(|x| p.sidebar_projects.contains(x)) && p.sidebar_projects.contains(&0) {
+                                    p.sidebar_projects.clear();
+                                }
+                                p.sidebar_projects.sort_unstable();
+                            });
+                        })
+                    },
+                )),
+            )
+            .child(
+                h_flex()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .justify_between()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if shown.is_empty() { "All projects".to_owned() } else { format!("{} shown", shown.len()) })
+                    .child(
+                        Button::new("filter-all")
+                            .ghost()
+                            .xsmall()
+                            .label("Show all")
+                            .disabled(shown.is_empty())
+                            .on_click(|_, _, cx| prefs::update(cx, |p| p.sidebar_projects.clear())),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -1265,10 +1760,39 @@ impl Render for Sidebar {
         let count = self.entries.len();
         let by_project = self.by_project;
         let selecting = !self.selection.ids.is_empty();
+        let (can_back, can_forward) = self.workspace.upgrade().map_or((false, false), |ws| ws.read(cx).can_travel());
+        let filtered = !prefs::get(cx).sidebar_projects.is_empty();
+        let filter = {
+            let this = cx.weak_entity();
+            Popover::new("project-filter")
+                .anchor(Anchor::TopLeft)
+                .rounded(crate::theme::radius_float(cx))
+                .trigger(
+                    Button::new("project-filter-button")
+                        .ghost()
+                        .xsmall()
+                        .icon(Lucide::ListFilter)
+                        .selected(filtered)
+                        .tooltip(if filtered { "Showing some projects" } else { "Show only some projects" }),
+                )
+                .content(move |_, _, cx| match this.upgrade() {
+                    Some(sidebar) => sidebar.read(cx).render_project_filter(cx),
+                    None => div().into_any_element(),
+                })
+        };
         v_flex()
             .size_full()
             .key_context("Sidebar")
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &NextRow, window, cx| this.step_row(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousRow, window, cx| this.step_row(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowRowMenu, window, cx| this.show_row_menu(window, cx)))
+            // F2 on a row renames it in place; elsewhere the shell's dialog.
+            .on_action(cx.listener(|this, _: &RenameThread, window, cx| match this.focused_thread(window) {
+                Some(id) => this.start_rename(id, window, cx),
+                None => cx.propagate(),
+            }))
+
             .bg(theme.sidebar)
             .text_color(theme.sidebar_foreground)
             // A folder dropped here becomes a project.
@@ -1276,13 +1800,32 @@ impl Render for Sidebar {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 crate::project::add_dropped_folders(&this.app, &this.workspace, paths.paths(), window, cx)
             }))
-            // Search, with the two commands that start things beside it.
+            // Back and forward, search, and the two commands that start
+            // things beside it.
             .child(
                 h_flex()
                     .px_2()
                     .pt_2()
                     .pb_1()
-                    .gap_1()
+                    .gap_0p5()
+                    .child(
+                        Button::new("go-back")
+                            .ghost()
+                            .small()
+                            .icon(Lucide::ArrowLeft)
+                            .disabled(!can_back)
+                            .tooltip_with_action("Back", &GoBack, None)
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(GoBack), cx)),
+                    )
+                    .child(
+                        Button::new("go-forward")
+                            .ghost()
+                            .small()
+                            .icon(Lucide::ArrowRight)
+                            .disabled(!can_forward)
+                            .tooltip_with_action("Forward", &GoForward, None)
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(GoForward), cx)),
+                    )
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.search)
@@ -1321,6 +1864,15 @@ impl Render for Sidebar {
                     .pt_3()
                     .pb_1()
                     .child(ui::section_label("Threads", cx).px_2().pt_0().pb_0().flex_1())
+                    .child(filter)
+                    .child(
+                        Button::new("search-in-files")
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::TextSearch)
+                            .tooltip_with_action("Search in files…", &SearchInFiles, None)
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(SearchInFiles), cx)),
+                    )
                     .child(
                         Button::new("group-toggle")
                             .ghost()
@@ -1353,6 +1905,8 @@ impl Render for Sidebar {
                     .text_color(theme.muted_foreground)
                     .child(if !self.query.is_empty() {
                         "No thread matches. Search messages too with # in the palette."
+                    } else if filtered {
+                        "No thread in the projects shown. The filter above shows the others."
                     } else if unreached {
                         "Threads on this host show once it is connected."
                     } else if has_projects {
@@ -1421,8 +1975,32 @@ impl Render for Sidebar {
 
 #[cfg(test)]
 mod tests {
-    use super::{Selection, tail};
-    use orbit_proto::ThreadId;
+    use super::{Selection, search_score, tail, working_time};
+    use orbit_proto::{LinkKind, Thread, ThreadId, ThreadLink, Workspace};
+
+    #[test]
+    fn search_finds_threads_by_title_branch_links_and_project() {
+        let thread = Thread {
+            title: "Add Playwright tests".into(),
+            workspace: Workspace { branch: Some("orbit/checkout-tests".into()), ..Default::default() },
+            links: vec![ThreadLink { kind: LinkKind::PullRequest, key: "#482".into(), title: "Checkout e2e".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let score = |q: &str| search_score(q, &thread, Some("storefront-web"));
+        assert!(score("plwrt").is_some(), "fuzzy on the title");
+        assert!(score("checkout-tests").is_some(), "the branch");
+        assert!(score("#482").is_some(), "the pull request");
+        assert!(score("storefront playwright").is_some(), "terms across fields");
+        assert!(score("billing").is_none());
+        assert!(score("playwright") > score("storefront"), "a title match counts most");
+    }
+
+    #[test]
+    fn working_time_ticks_in_seconds_then_minutes() {
+        assert_eq!(working_time(12_400), "12s");
+        assert_eq!(working_time(245_000), "4m 05s");
+        assert_eq!(working_time(3_720_000), "1h 02m");
+    }
 
     #[test]
     fn shift_click_selects_a_range_from_the_anchor() {

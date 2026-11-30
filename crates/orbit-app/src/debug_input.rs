@@ -3,6 +3,7 @@
 //! hover states that a capture tool can't reach:
 //!
 //! `ORBIT_DEBUG_INPUT="wait:2000;click:478,428;wait:600;move:560,490;key:escape;type:hello"`
+//! (also `rclick:x,y` and `mods:ctrl` / `mods:none`)
 //!
 //! Positions are window pixels; each step waits 250 ms after it.
 
@@ -57,6 +58,23 @@ fn play(kind: &str, value: &str, window: &mut Window, cx: &mut App) {
                 );
                 window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 }), cx);
             }
+        }
+        // Right button: a context menu.
+        "rclick" => {
+            if let Some(position) = point() {
+                let modifiers = Modifiers::default();
+                window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Right, position, modifiers, click_count: 1, first_mouse: false }),
+                    cx,
+                );
+                window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Right, position, modifiers, click_count: 1 }), cx);
+            }
+        }
+        // Modifiers held (`mods:ctrl`) or released (`mods:none`).
+        "mods" => {
+            let modifiers = Modifiers { control: value.contains("ctrl"), shift: value.contains("shift"), alt: value.contains("alt"), ..Default::default() };
+            window.dispatch_event(PlatformInput::ModifiersChanged(ModifiersChangedEvent { modifiers, capslock: Default::default() }), cx);
         }
         "key" => {
             if let Ok(keystroke) = Keystroke::parse_with_os(value, OperatingSystem::Linux) {

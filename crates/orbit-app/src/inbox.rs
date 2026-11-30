@@ -49,7 +49,8 @@ pub enum Lane {
 
 impl Lane {
     fn of(thread: &Thread) -> Option<Lane> {
-        if thread.archived || thread.snoozed_until.is_some() {
+        // Side chats are their thread's own (its side panel).
+        if thread.archived || thread.side || thread.snoozed_until.is_some() {
             return None;
         }
         match Attention::of(thread) {
@@ -57,7 +58,9 @@ impl Lane {
                 Some(RequestClass::Question) | None => Lane::Question,
                 Some(_) => Lane::Approval,
             }),
-            Attention::Failed => Some(Lane::Failed),
+            // A failure is news until the thread is opened.
+            Attention::Failed if thread.unread => Some(Lane::Failed),
+            Attention::Failed => None,
             Attention::RateLimited => Some(Lane::Quota),
             Attention::Unread => Some(Lane::Unread),
             Attention::Working | Attention::Idle => None,
@@ -195,8 +198,6 @@ fn options(thread: &Thread, picked: Option<&BTreeSet<usize>>) -> Vec<Opt> {
 const ENTER: Duration = Duration::from_millis(160);
 const SNOOZE: Duration = Duration::from_secs(3600);
 
-/// Marks the deck's undo toasts, one per thread.
-struct UndoNote;
 
 pub struct InboxView {
     app: Entity<AppState>,
@@ -407,35 +408,15 @@ impl InboxView {
         }
     }
 
+    /// Settles with an undo notice (`crate::undo`, also `mod-z`).
     fn settle(&mut self, thread: &Thread, window: &mut Window, cx: &mut Context<Self>) {
-        let id = thread.id;
-        self.patch(id, ThreadPatch { settled: Some(true), ..Default::default() }, window, cx);
-        let message = format!("Settled “{}”", display_title(thread));
-        self.undo_toast(id, message, ThreadPatch { settled: Some(false), ..Default::default() }, window, cx);
+        let patch = ThreadPatch { settled: Some(true), ..Default::default() };
+        crate::undo::patch_with_undo(&self.app, std::slice::from_ref(thread), patch, "Settled", None, window, cx);
     }
 
+    /// Snoozes with an undo notice.
     fn snooze(&mut self, thread: &Thread, until: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let id = thread.id;
-        self.patch(id, ThreadPatch { snooze_until: Some(Some(until)), ..Default::default() }, window, cx);
-        let message = format!("Snoozed “{}” {}", display_title(thread), until_label(until));
-        self.undo_toast(id, message, ThreadPatch { snooze_until: Some(None), ..Default::default() }, window, cx);
-    }
-
-    /// A short toast with Undo, which applies `undo` to the thread.
-    fn undo_toast(&self, id: ThreadId, message: String, undo: ThreadPatch, window: &mut Window, cx: &mut Context<Self>) {
-        let app = self.app.clone();
-        let note = Notification::new()
-            .message(message)
-            .id1::<UndoNote>(("deck-undo", id.0))
-            .action(move |_, _, cx| {
-                let (app, undo) = (app.clone(), undo.clone());
-                Button::new(("undo", id.0)).small().label("Undo").on_click(cx.listener(move |note, _, window, cx| {
-                    app.update(cx, |app, cx| app.run(Command::UpdateThread { id, patch: undo.clone() }, window, cx));
-                    note.dismiss(window, cx);
-                }))
-            })
-            .autohide(true);
-        window.push_notification(note, cx);
+        crate::thread_menu::snooze(&self.app, std::slice::from_ref(thread), until, window, cx);
     }
 
     fn start_reply(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
@@ -842,16 +823,6 @@ impl InboxView {
     }
 }
 
-/// When a snooze ends, as its toast says it: "until 14:30", "until Tue 09:00".
-fn until_label(until_ms: u64) -> String {
-    use chrono::TimeZone as _;
-    let Some(at) = chrono::Local.timestamp_millis_opt(until_ms as i64).single() else { return String::new() };
-    if at.date_naive() == chrono::Local::now().date_naive() {
-        format!("until {}", at.format("%H:%M"))
-    } else {
-        format!("until {}", at.format("%a %H:%M"))
-    }
-}
 
 /// At most `max` characters, cut at a character boundary with an ellipsis.
 pub(crate) fn clip(text: &str, max: usize) -> String {
@@ -1084,7 +1055,16 @@ mod tests {
             t.status = ThreadStatus::Waiting;
             t.pending = vec![pending(RequestKind::FileChange { path: "a.rs".into(), diff: String::new() }, 90)];
         });
-        let failed = add(&|t| t.status = ThreadStatus::Failed { message: "x".into() });
+        let failed = add(&|t| {
+            t.status = ThreadStatus::Failed { message: "x".into() };
+            t.unread = true;
+        });
+        // Opened since it failed: ready again, no card.
+        let _seen_failure = add(&|t| t.status = ThreadStatus::Failed { message: "y".into() });
+        let _side_chat = add(&|t| {
+            t.side = true;
+            t.unread = true;
+        });
         let _snoozed = add(&|t| {
             t.unread = true;
             t.snoozed_until = Some(u64::MAX);

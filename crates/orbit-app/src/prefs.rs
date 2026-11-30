@@ -34,6 +34,9 @@ pub struct ShellPrefs {
     pub voice: crate::voice::VoicePrefs,
     /// Keys the user gave project run targets (the script editor).
     pub target_keys: Vec<TargetKey>,
+    /// The projects the sidebar shows, by id (0: threads without a
+    /// project); empty shows them all.
+    pub sidebar_projects: Vec<u64>,
 }
 
 /// A run target's own key: `keys` as GPUI writes them (`ctrl-shift-d`).
@@ -54,11 +57,12 @@ impl Default for ShellPrefs {
             editor_command: String::new(),
             voice: crate::voice::VoicePrefs::default(),
             target_keys: Vec::new(),
+            sidebar_projects: Vec::new(),
         }
     }
 }
 
-struct Prefs {
+pub(crate) struct Prefs {
     path: PathBuf,
     current: ShellPrefs,
 }
