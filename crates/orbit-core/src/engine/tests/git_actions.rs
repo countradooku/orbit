@@ -207,7 +207,7 @@ fn init_turns_a_folder_into_a_repository() {
     let folder = tempfile::tempdir().unwrap();
     std::fs::write(folder.path().join("notes.txt"), "hello\n").unwrap();
     let h = Harness::new();
-    let (project, _) = project_thread(&h, folder.path());
+    let (project, thread) = project_thread(&h, folder.path());
     // Commits need an identity; the test machine may have none.
     let env = [("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")];
     for (k, v) in env {
@@ -218,6 +218,9 @@ fn init_turns_a_folder_into_a_repository() {
     assert!(folder.path().join(".git").is_dir());
     assert_eq!(git(folder.path(), &["log", "--format=%s"]), "Initial commit");
     assert_eq!(git(folder.path(), &["ls-files"]), "notes.txt");
+    // The project folder's thread shows how it went on its pill.
+    let Ok(Reply::Git(GitReply::Progress(Some(progress)))) = git_call(&h, GitCommand::Progress { thread }) else { panic!() };
+    assert_eq!((progress.step, progress.running(), progress.error.as_deref()), (GitStep::Init, false, None));
     let err = git_call(&h, GitCommand::Init { project }).unwrap_err();
     assert!(err.contains("already a git repository"), "{err}");
 }

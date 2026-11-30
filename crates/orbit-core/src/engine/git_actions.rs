@@ -143,8 +143,22 @@ impl Orchestrator {
             GitCommand::Init { project } => {
                 let path = self.store.project(project).map(|p| PathBuf::from(&p.path)).ok_or("That project no longer exists.")?;
                 let tx = self.internal_tx.clone();
+                // The project folder's threads show it on their pill.
+                let threads: Vec<ThreadId> = self
+                    .store
+                    .threads()
+                    .filter(|t| t.project == Some(project) && !t.archived && t.workspace.worktree.is_none())
+                    .map(|t| t.id)
+                    .collect();
+                for &thread in &threads {
+                    activity.start(thread, GitStep::Init);
+                }
                 Ok(deferred(async move {
-                    git.init_repo(&path).await.map_err(|e| e.to_string())?;
+                    let result = git.init_repo(&path).await.map_err(|e| e.to_string());
+                    for &thread in &threads {
+                        activity.finish(thread, &result);
+                    }
+                    result?;
                     let branch = git.current_branch(&path).await.ok().flatten();
                     let _ = crossfire::BlockingTxTrait::send(&tx, Internal::ProjectBranch { project, branch });
                     Ok(Reply::Done)
