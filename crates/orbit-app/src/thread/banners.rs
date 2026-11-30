@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
@@ -142,28 +142,12 @@ pub fn render(banner: &Banner, offer: Option<AnyElement>, cx: &mut Context<Threa
                     .on_click(cx.listener(|this, _, window, cx| this.retry(window, cx))),
             ),
     };
-    h_flex()
-        .mb_2()
-        .px_3()
-        .py_2()
-        .gap_3()
-        .items_start()
-        .rounded(theme.radius_lg)
-        .border_1()
-        .border_color(color.opacity(0.45))
-        .bg(color.opacity(0.07))
-        .child(div().pt_0p5().child(icon.small().text_color(color)))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_0p5()
-                .child(div().text_sm().font_weight(FontWeight::MEDIUM).line_clamp(2).child(title))
-                .when_some(detail, |el, detail| {
-                    el.child(div().text_xs().text_color(theme.muted_foreground).line_clamp(3).child(detail))
-                }),
-        )
-        .child(actions)
+    // Attached to the composer's top edge, like the composer's own.
+    let id = SharedString::from(format!("thread-banner-{}", banner.key()));
+    crate::composer::Banner::new(id, icon, color)
+        .title(title)
+        .when_some(detail, |b, detail| b.detail(detail))
+        .action(actions)
         .into_any_element()
 }
 

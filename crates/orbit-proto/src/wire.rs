@@ -414,6 +414,9 @@ pub enum Command {
     /// it re-reads its skills, plugins and MCP servers). A running turn
     /// ends as stopped first.
     RestartSession { thread: ThreadId },
+    /// Sends the queued messages a Stop or a restart held, oldest first.
+    /// Replies `Done`; a thread with nothing held is left as it is.
+    ResumeQueue { thread: ThreadId },
 }
 
 /// Storage upkeep on request (Settings › Maintenance).
@@ -670,6 +673,7 @@ mod tests {
                     last_signal_ms: 2,
                     detail: "Bash".into(),
                 }],
+                queue_held: true,
             }),
         };
         assert!(!live.is_durable());

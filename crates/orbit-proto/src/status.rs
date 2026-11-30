@@ -70,6 +70,9 @@ pub struct ThreadLive {
     pub last_signal_ms: u64,
     /// Agents running as TUIs in the thread's terminals.
     pub terminals: Vec<TerminalAgent>,
+    /// Queued messages wait for [`crate::Command::ResumeQueue`]: the user
+    /// stopped the turn ahead of them, or the host restarted.
+    pub queue_held: bool,
 }
 
 impl ThreadLive {

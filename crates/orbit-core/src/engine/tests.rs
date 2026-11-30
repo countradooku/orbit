@@ -187,6 +187,7 @@ struct Harness {
     threads: std::collections::HashMap<ThreadId, Thread>,
     items: std::collections::HashMap<ItemId, Item>,
     settings: Settings,
+    live: std::collections::HashMap<ThreadId, ThreadLive>,
     _dir: Option<tempfile::TempDir>,
 }
 
@@ -212,6 +213,7 @@ impl Harness {
             threads: snapshot.threads.into_iter().map(|t| (t.id, t)).collect(),
             items: Default::default(),
             settings: *snapshot.settings,
+            live: snapshot.live.into_iter().collect(),
             _dir: None,
         }
     }
@@ -260,8 +262,16 @@ impl Harness {
                 self.items.remove(&item);
             }
             Event::SettingsChanged(settings) => self.settings = *settings,
+            Event::ThreadLive { thread, live } => {
+                self.live.insert(thread, *live);
+            }
             _ => {}
         }
+    }
+
+    /// Whether the thread's queue waits for Resume.
+    fn queue_held(&self, id: ThreadId) -> bool {
+        self.live.get(&id).is_some_and(|l| l.queue_held)
     }
 
     /// The latest state of a thread; a default until its first event lands.
@@ -310,10 +320,54 @@ fn messages_sent_during_a_turn_queue_and_run_next() {
     h.wait("slow turn to start", |h| h.thread(id).status == ThreadStatus::Running);
     h.send(id, "second");
     h.wait("message to queue", |h| h.thread(id).queued == 1);
+    // Stop holds what was queued behind the stopped turn until Resume.
     h.call(Command::Interrupt { thread: id });
+    h.wait("stopped turn to end, queue held", |h| {
+        h.thread(id).status == ThreadStatus::Idle && h.thread(id).queued == 1 && h.queue_held(id)
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    while let Ok(env) = h.events.try_recv() {
+        h.apply(env.event);
+    }
+    assert_eq!(h.thread(id).turns, 1, "the held message did not start on its own");
+    h.call(Command::ResumeQueue { thread: id });
     h.wait("queued turn to finish", |h| h.thread(id).turns == 2 && h.thread(id).status == ThreadStatus::Idle);
     assert_eq!(h.thread(id).queued, 0);
+    assert!(!h.queue_held(id));
     assert_eq!(h.texts(2), vec!["user: second", "agent: echo: second"]);
+}
+
+#[test]
+fn a_held_queue_lets_new_messages_and_send_now_through() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "slow");
+    h.wait("slow turn to start", |h| h.thread(id).status == ThreadStatus::Running);
+    h.send(id, "first queued");
+    h.send(id, "second queued");
+    h.wait("two queued", |h| h.thread(id).queued == 2);
+    h.call(Command::Interrupt { thread: id });
+    h.wait("held", |h| h.thread(id).status == ThreadStatus::Idle && h.queue_held(id));
+    // A new message is the user acting now: it runs, the held two wait.
+    h.send(id, "fresh");
+    h.wait("fresh turn ran", |h| h.thread(id).turns == 2 && h.thread(id).status == ThreadStatus::Idle);
+    assert_eq!(h.thread(id).queued, 2);
+    assert!(h.queue_held(id));
+    // Send now takes one out of the hold; removing the last releases it.
+    let mut queued: Vec<ItemId> = h.items.values().filter(|i| i.status == ItemStatus::Queued).map(|i| i.id).collect();
+    queued.sort();
+    h.call(Command::SteerQueued { thread: id, item: queued[0] });
+    h.wait("sent now", |h| h.thread(id).turns == 3 && h.thread(id).status == ThreadStatus::Idle);
+    assert!(h.queue_held(id), "one message still waits");
+    h.call(Command::EditQueued { thread: id, item: queued[1], text: String::new() });
+    h.wait("hold released", |h| h.thread(id).queued == 0 && !h.queue_held(id));
+    // Nothing held: Resume is harmless, and a Stop with an empty queue holds nothing.
+    h.call(Command::ResumeQueue { thread: id });
+    h.send(id, "slow");
+    h.wait("slow again", |h| h.thread(id).status == ThreadStatus::Running);
+    h.call(Command::Interrupt { thread: id });
+    h.wait("stopped", |h| h.thread(id).status == ThreadStatus::Idle);
+    assert!(!h.queue_held(id));
 }
 
 #[test]
@@ -639,7 +693,7 @@ fn a_worktree_thread_queues_until_its_worktree_is_ready() {
 }
 
 #[test]
-fn a_restart_closes_unanswerable_requests_and_sends_queued_messages() {
+fn a_restart_closes_unanswerable_requests_and_holds_queued_messages() {
     let dir = tempfile::tempdir().unwrap();
     let id;
     {
@@ -652,7 +706,11 @@ fn a_restart_closes_unanswerable_requests_and_sends_queued_messages() {
         h.engine.shutdown();
     }
     let mut h = Harness::open(dir.path().to_owned());
-    // The request is closed (its session is gone) and the queued message runs.
+    // The request is closed (its session is gone) and the queued message
+    // waits for the user to resume it.
+    h.wait("queue held after the restart", |h| h.thread(id).pending.is_empty() && h.queue_held(id));
+    assert_eq!(h.thread(id).queued, 1);
+    h.call(Command::ResumeQueue { thread: id });
     h.wait("queued message ran", |h| {
         h.thread(id).pending.is_empty() && h.thread(id).queued == 0 && h.thread(id).status == ThreadStatus::Idle && h.thread(id).turns == 2
     });
@@ -1022,8 +1080,11 @@ fn queued_messages_reorder_and_send_ahead() {
         h.thread(id).queued == 2
             && h.items.values().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == "first" && m.steer) && i.status == ItemStatus::Done)
     });
-    // The rest run in the new order once the turn ends.
+    // The rest run in the new order once the turn is stopped and the held
+    // queue resumed.
     h.call(Command::Interrupt { thread: id });
+    h.wait("queue held", |h| h.thread(id).status == ThreadStatus::Idle && h.queue_held(id));
+    h.call(Command::ResumeQueue { thread: id });
     h.wait("queue drained", |h| h.thread(id).queued == 0 && h.thread(id).turns == 3 && h.thread(id).status == ThreadStatus::Idle);
     assert_eq!(h.texts(2), vec!["user: third", "agent: echo: third"]);
     assert_eq!(h.texts(3), vec!["user: second", "agent: echo: second"]);

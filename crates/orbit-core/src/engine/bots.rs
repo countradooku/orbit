@@ -95,6 +95,7 @@ impl Orchestrator {
             }
             ViaAction::Stop { thread, force } => {
                 let busy = self.runtimes.get(&thread).is_some_and(|r| r.turn.is_some());
+                self.hold_queue(thread);
                 let result = if force { self.force_stop(thread) } else { self.interrupt(thread) };
                 if result.is_ok() && busy {
                     self.notice(thread, NoticeLevel::Info, by(if force { "Force-stopped" } else { "Stopped" }));

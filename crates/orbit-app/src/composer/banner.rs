@@ -1,0 +1,376 @@
+//! Banners attached to the composer's top edge: one surface each, tucked
+//! under whatever sits below it (the next banner, or the composer), so a
+//! stack reads as tabs behind the box you type in. Each fades in over
+//! 150 ms when it appears (drawn still with motion reduced).
+//!
+//! The thread's own banners (a failed turn, a usage limit, Stop that did
+//! not take, a changed branch) and the composer's (the agent cannot run,
+//! usage running out) use the same [`Banner`], so they stack as one.
+//!
+//! The composer's banners:
+//! * **The agent cannot run** (not installed, signed out, broken): what is
+//!   wrong, Check again, and Settings or another agent.
+//! * **Usage is running out** on the account the composer sends with:
+//!   how much is left, when it resets, the account (hidden until asked),
+//!   Manage usage at the provider and Orbit's Usage page.
+
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::link::Link;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use orbit_proto::*;
+
+use super::Composer;
+use crate::assets::Lucide;
+
+/// How far a banner tucks under what follows it.
+const TUCK: Pixels = px(16.);
+/// How long a banner takes to fade in.
+const FADE: Duration = Duration::from_millis(150);
+
+/// One banner above the composer: an icon in the banner's color, a title,
+/// a detail line, and the actions that resolve it.
+#[derive(IntoElement)]
+pub struct Banner {
+    id: ElementId,
+    icon: Icon,
+    color: Hsla,
+    title: SharedString,
+    detail: Option<SharedString>,
+    actions: Vec<AnyElement>,
+}
+
+impl Banner {
+    /// `id` names what the banner is about; a new id fades in again.
+    pub fn new(id: impl Into<ElementId>, icon: impl Into<Icon>, color: Hsla) -> Self {
+        Self { id: id.into(), icon: icon.into(), color, title: SharedString::default(), detail: None, actions: Vec::new() }
+    }
+
+    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn action(mut self, action: impl IntoElement) -> Self {
+        self.actions.push(action.into_any_element());
+        self
+    }
+
+    pub fn actions(mut self, actions: impl IntoIterator<Item = AnyElement>) -> Self {
+        self.actions.extend(actions);
+        self
+    }
+}
+
+impl RenderOnce for Banner {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let radius = crate::theme::radius_float(cx);
+        let color = self.color;
+        let fade_id = ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "fade".into());
+        // The surface: the popover color under a tint of the banner's own,
+        // rounded on top only; its bottom runs on under the next surface.
+        let surface = div()
+            .id(self.id)
+            .mx_3()
+            .mb(-TUCK)
+            .rounded_t(radius)
+            .border_1()
+            .border_color(color.opacity(0.4))
+            .bg(theme.popover)
+            .child(
+                h_flex()
+                    .rounded_t(radius)
+                    .bg(color.opacity(0.08))
+                    .pl_3()
+                    .pr_2()
+                    .pt_2()
+                    .pb(TUCK + px(8.))
+                    .gap_2p5()
+                    .items_start()
+                    .child(div().pt_0p5().child(self.icon.small().text_color(color)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).line_clamp(2).child(self.title))
+                            .when_some(self.detail, |el, detail| {
+                                el.child(div().text_xs().text_color(theme.muted_foreground).line_clamp(3).child(detail))
+                            }),
+                    )
+                    .when(!self.actions.is_empty(), |el| el.child(h_flex().gap_1().flex_none().children(self.actions))),
+            );
+        crate::ui::animate(surface, fade_id, Animation::new(FADE).with_easing(ease_out_quint()), 1.0, |el, t| el.opacity(t), cx)
+    }
+}
+
+/// Where the provider's own usage page is, for "Manage usage".
+pub(super) fn usage_url(kind: ProviderKind) -> Option<&'static str> {
+    match kind {
+        ProviderKind::Claude => Some("https://claude.ai/settings/usage"),
+        ProviderKind::Codex => Some("https://chatgpt.com/codex/settings/usage"),
+        _ => None,
+    }
+}
+
+/// What the composer's agent banner says, if the agent cannot run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AgentTrouble {
+    /// The host lists no such agent: it was not found when the host looked.
+    Missing,
+    NotInstalled,
+    SignedOut,
+    /// Installed, but its check failed; the provider's message says why.
+    Broken(String),
+}
+
+pub(super) fn agent_trouble(provider: &ProviderInfo) -> Option<AgentTrouble> {
+    let message = provider.message.as_deref();
+    if message == Some("Checking…") {
+        return None;
+    }
+    if !provider.installed {
+        Some(AgentTrouble::NotInstalled)
+    } else if provider.signed_in == Some(false) {
+        Some(AgentTrouble::SignedOut)
+    } else {
+        message.filter(|m| !m.trim().is_empty()).map(|m| AgentTrouble::Broken(m.to_owned()))
+    }
+}
+
+/// What keeps the agent `config` names from running, with its name; `None`
+/// while the host is still looking for agents.
+pub(super) fn trouble_for(providers: &[ProviderInfo], config: &ThreadConfig) -> Option<(String, AgentTrouble)> {
+    match providers.iter().find(|p| p.serves(config)) {
+        Some(provider) => agent_trouble(provider).map(|t| (provider.display_name().to_owned(), t)),
+        None if providers.is_empty() || providers.iter().any(|p| p.message.as_deref() == Some("Checking…")) => None,
+        None => Some((config.provider.label().to_owned(), AgentTrouble::Missing)),
+    }
+}
+
+/// The share of the tightest window at which the composer says usage is
+/// running out.
+const RUNNING_OUT: f32 = 0.9;
+
+/// The usage window the banner is about: refused, or nearly used up.
+pub(super) fn usage_warning(account: &AccountQuota, now_ms: u64) -> Option<&QuotaWindowState> {
+    if account.status != QuotaStatus::Ok {
+        return None;
+    }
+    let window = account.tightest()?;
+    // A window whose reset has passed starts empty, whatever the last
+    // reading said; the next reading tells again.
+    if window.window.resets_ms != 0 && window.window.resets_ms <= now_ms {
+        return None;
+    }
+    let used = window.window.utilization.unwrap_or(0.0).clamp(0.0, 1.0);
+    (window.window.rejected || used >= RUNNING_OUT).then_some(window)
+}
+
+impl Composer {
+    /// The banners the composer itself raises, most urgent first.
+    pub(super) fn render_own_banners(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        out.extend(self.agent_banner(cx));
+        out.extend(self.usage_banner(cx));
+        out
+    }
+
+    fn agent_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme().clone();
+        let state = self.app.read(cx).state();
+        let (name, trouble) = trouble_for(&state.providers, &self.config)?;
+        let provider = state.provider_for(&self.config).cloned().unwrap_or_default();
+        let (title, detail, color) = match &trouble {
+            AgentTrouble::Missing => (
+                format!("{name} isn’t on this computer"),
+                "Orbit didn’t find it when it looked. Install it and check again, or pick another agent.".to_owned(),
+                theme.warning,
+            ),
+            AgentTrouble::NotInstalled => (
+                format!("{name} isn’t installed"),
+                provider.message.clone().unwrap_or_else(|| "Install its command-line tool, or pick another agent.".into()),
+                theme.warning,
+            ),
+            AgentTrouble::SignedOut => (
+                format!("Sign in to {name}"),
+                "Sign in with its command-line tool in a terminal, then check again.".to_owned(),
+                theme.warning,
+            ),
+            AgentTrouble::Broken(message) => (format!("{name} isn’t working"), message.clone(), theme.danger),
+        };
+        let app = self.app.clone();
+        let check = Button::new("agent-check")
+            .small()
+            .outline()
+            .icon(IconName::RefreshCw)
+            .label("Check again")
+            .on_click(move |_, window, cx| app.update(cx, |app, cx| app.run(Command::RefreshProviders, window, cx)));
+        let other = Button::new("agent-other")
+            .small()
+            .ghost()
+            .label("Pick another agent")
+            .on_click(cx.listener(|this, _, window, cx| this.open_model_picker(window, cx)));
+        let settings = Button::new("agent-settings")
+            .small()
+            .ghost()
+            .label("Settings")
+            .tooltip("Open Settings; its Agents page says where Orbit looks for it, and with what environment")
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenSettings), cx));
+        let key = format!("agent-banner-{}-{:?}", self.config.instance_id(), trouble);
+        Some(
+            Banner::new(SharedString::from(key), Icon::new(Lucide::Plug), color)
+                .title(title)
+                .detail(detail)
+                .action(other)
+                .action(settings)
+                .action(check)
+                .into_any_element(),
+        )
+    }
+
+    fn usage_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme().clone();
+        let now = now_ms();
+        let state = self.app.read(cx).state();
+        // A thread waiting out its limit has the thread's own banner.
+        if let Some(thread) = self.thread_id().and_then(|id| state.threads.get(&id))
+            && matches!(thread.status, ThreadStatus::RateLimited { .. })
+        {
+            return None;
+        }
+        let provider = state.provider_for(&self.config)?.clone();
+        let account = state.quota.account(provider.instance_id())?.clone();
+        let window = usage_warning(&account, now)?.clone();
+        let key = format!("usage-{}-{}-{}", account.instance, window.window.resets_ms, window.window.rejected);
+        if self.dismissed_banner.as_deref() == Some(key.as_str()) {
+            return None;
+        }
+        let refused = window.window.rejected && (window.window.resets_ms == 0 || window.window.resets_ms > now);
+        let title = if refused {
+            format!("{} usage limit reached", window.label)
+        } else {
+            format!("{:.0}% of the {} limit used", window.window.utilization.unwrap_or(0.0) * 100.0, window.label)
+        };
+        let resets = (window.window.resets_ms > 0)
+            .then(|| format!("resets {}", crate::format::timestamp(window.window.resets_ms, now)));
+        // The account names a person: shown on request, like T3's.
+        let who = match (&provider.account, self.account_revealed) {
+            (Some(account), true) => account.clone(),
+            (Some(_), false) => "account hidden".to_owned(),
+            (None, _) => account.name.clone(),
+        };
+        let plan = account.plan.as_ref().map(|p| format!(" · {p}")).unwrap_or_default();
+        let detail = match resets {
+            Some(resets) => format!("{who}{plan} · {resets}"),
+            None => format!("{who}{plan}"),
+        };
+        let reveal = (provider.account.is_some()).then(|| {
+            Button::new("usage-reveal")
+                .small()
+                .ghost()
+                .label(if self.account_revealed { "Hide account" } else { "Show account" })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.account_revealed = !this.account_revealed;
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
+        let manage = usage_url(provider.kind).map(|url| {
+            Link::new("usage-manage").href(url).child("Manage usage").text_sm().into_any_element()
+        });
+        let page = Button::new("usage-page")
+            .small()
+            .ghost()
+            .icon(Lucide::ChartColumn)
+            .label("Usage")
+            .tooltip_with_action("Orbit’s Usage page", &crate::usage::GoUsage, None)
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::usage::GoUsage), cx))
+            .into_any_element();
+        let dismiss = Button::new("usage-dismiss")
+            .small()
+            .ghost()
+            .icon(IconName::Close)
+            .tooltip("Dismiss until it changes")
+            .accessibility_label("Dismiss the usage banner")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.dismissed_banner = Some(key.clone());
+                cx.notify();
+            }))
+            .into_any_element();
+        Some(
+            Banner::new(
+                SharedString::from(format!("usage-banner-{}", account.instance)),
+                Icon::new(Lucide::Gauge),
+                if refused { theme.danger } else { theme.warning },
+            )
+            .title(title)
+            .detail(detail)
+            .actions(reveal)
+            .actions(manage)
+            .action(page)
+            .action(dismiss)
+            .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use orbit_proto::*;
+
+    use super::{AgentTrouble, agent_trouble, trouble_for, usage_warning};
+
+    #[test]
+    fn the_agent_banner_says_what_keeps_the_agent_from_running() {
+        let ready = ProviderInfo { installed: true, signed_in: Some(true), ..Default::default() };
+        assert_eq!(agent_trouble(&ready), None);
+        assert_eq!(agent_trouble(&ProviderInfo::default()), Some(AgentTrouble::NotInstalled));
+        let checking = ProviderInfo { message: Some("Checking…".into()), ..Default::default() };
+        assert_eq!(agent_trouble(&checking), None, "no banner while it is being checked");
+        let out = ProviderInfo { installed: true, signed_in: Some(false), ..Default::default() };
+        assert_eq!(agent_trouble(&out), Some(AgentTrouble::SignedOut));
+        let broken = ProviderInfo { installed: true, message: Some("Codex didn't answer within 10 seconds.".into()), ..Default::default() };
+        assert_eq!(agent_trouble(&broken), Some(AgentTrouble::Broken("Codex didn't answer within 10 seconds.".into())));
+    }
+
+    #[test]
+    fn an_agent_the_host_does_not_list_is_missing_once_the_host_has_looked() {
+        let pi = ThreadConfig { provider: ProviderKind::Pi, ..Default::default() };
+        assert_eq!(trouble_for(&[], &pi), None, "nothing listed yet: still looking");
+        let claude = ProviderInfo { kind: ProviderKind::Claude, installed: true, ..Default::default() };
+        assert_eq!(trouble_for(std::slice::from_ref(&claude), &pi), Some(("Pi".into(), AgentTrouble::Missing)));
+        let checking = ProviderInfo { message: Some("Checking…".into()), ..claude.clone() };
+        assert_eq!(trouble_for(&[checking], &pi), None);
+        assert_eq!(trouble_for(&[claude], &ThreadConfig::default()), None);
+    }
+
+    #[test]
+    fn the_usage_banner_shows_near_the_limit_and_at_it() {
+        let window = |utilization: f32, rejected: bool, resets_ms: u64| QuotaWindowState {
+            window: QuotaWindow { window: "five_hour".into(), utilization: Some(utilization), resets_ms, rejected },
+            label: "5-hour".into(),
+            span_ms: 0,
+            burn_per_hour: None,
+            runs_out_ms: None,
+        };
+        let account = |w: QuotaWindowState| AccountQuota { windows: vec![w], status: QuotaStatus::Ok, ..Default::default() };
+        assert!(usage_warning(&account(window(0.5, false, 0)), 10).is_none());
+        assert!(usage_warning(&account(window(0.93, false, 0)), 10).is_some());
+        assert!(usage_warning(&account(window(0.2, true, 100)), 10).is_some(), "refused until the reset");
+        assert!(usage_warning(&account(window(0.2, true, 5)), 10).is_none(), "the reset has passed");
+        assert!(usage_warning(&account(window(0.97, false, 5)), 10).is_none(), "a reading from before the reset");
+        assert!(usage_warning(&account(window(0.97, false, 100)), 10).is_some());
+        let unknown = AccountQuota { status: QuotaStatus::Unknown, ..account(window(1.0, true, 0)) };
+        assert!(usage_warning(&unknown, 10).is_none());
+    }
+}

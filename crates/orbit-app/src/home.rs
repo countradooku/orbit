@@ -43,7 +43,9 @@ impl HomeView {
                 PickerEvent::Changed => this.sync_context(window, cx),
             }),
             cx.subscribe_in(&composer, window, |this, _, event: &ComposerEvent, window, cx| match event {
-                ComposerEvent::Submit { text, attachments, .. } => this.start(text.clone(), attachments.clone(), window, cx),
+                ComposerEvent::Submit { text, attachments, background, .. } => {
+                    this.start(text.clone(), attachments.clone(), *background, window, cx)
+                }
                 ComposerEvent::ConfigChanged(config) => {
                     this.config_touched = true;
                     let config = config.clone();
@@ -154,8 +156,13 @@ impl HomeView {
             .or_else(|| state.projects.first().map(|p| p.id))
     }
 
-    fn start(&mut self, text: String, attachments: Vec<Attachment>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Starts a thread with the message. `background` (Ctrl+Enter on the
+    /// draft) stays here with a fresh draft, the same agent and workspace
+    /// choices, and says where the thread went.
+    fn start(&mut self, text: String, attachments: Vec<Attachment>, background: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.sending {
+            // The previous one is still being created: keep this message.
+            Composer::restore(&self.composer.clone(), &text, attachments, window, cx);
             return;
         }
         let project = self.project(cx);
@@ -214,10 +221,15 @@ impl HomeView {
                     this.picker.update(cx, |picker, cx| picker.reset(cx));
                     this.sync_context(window, cx);
                 }
+                let title = text.lines().next().unwrap_or_default().chars().take(60).collect::<String>();
                 this.app.update(cx, |app, cx| {
                     app.run(Command::Send { thread, text, attachments, steer: false }, window, cx)
                 });
-                let _ = this.workspace.update(cx, |ws, cx| ws.navigate(Route::Thread(thread), window, cx));
+                if background {
+                    crate::composer::started_in_background(thread, title, this.workspace.clone(), window, cx);
+                } else {
+                    let _ = this.workspace.update(cx, |ws, cx| ws.navigate(Route::Thread(thread), window, cx));
+                }
             });
         })
         .detach();

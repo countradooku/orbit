@@ -5,7 +5,7 @@
 //! thread's.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::*;
 use orbit_proto::*;
 
@@ -84,28 +84,13 @@ pub fn banner(app: &Entity<AppState>, thread: ThreadId, cx: &App) -> Option<AnyE
             .tooltip(format!("Make {actual} this thread’s branch"))
             .on_click(move |_, window, cx| switch(&app, thread, actual.clone(), window, cx))
     });
+    // Attached to the composer's top edge, like the thread's other banners.
+    let id = SharedString::from(format!("branch-banner-{}-{}", thread.0, change.actual.as_deref().unwrap_or("detached")));
     Some(
-        h_flex()
-            .id(("branch-banner", thread.0))
-            .mb_2()
-            .px_3()
-            .py_2()
-            .gap_3()
-            .items_start()
-            .rounded(theme.radius_lg)
-            .border_1()
-            .border_color(color.opacity(0.45))
-            .bg(color.opacity(0.07))
-            .child(div().pt_0p5().child(Icon::new(Lucide::GitBranch).small().text_color(color)))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).line_clamp(2).child(title))
-                    .child(div().text_xs().text_color(theme.muted_foreground).line_clamp(3).child(detail)),
-            )
-            .child(h_flex().gap_1().children(keep).child(restore))
+        crate::composer::Banner::new(id, Icon::new(Lucide::GitBranch), color)
+            .title(title)
+            .detail(detail)
+            .action(h_flex().gap_1().children(keep).child(restore))
             .into_any_element(),
     )
 }

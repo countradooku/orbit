@@ -1,5 +1,5 @@
-//! The completion list above the composer: `@` files and threads, `$`
-//! skills, `/` commands.
+//! The completion list above the composer: `@` files, the thread's pull
+//! requests and issues, and other threads; `$` skills; `/` commands.
 //!
 //! Ranking here is pure and bounded: skills and commands are a provider's
 //! list (hundreds at most) and threads are the shell's records, so filtering
@@ -13,12 +13,16 @@ use orbit_proto::*;
 pub const MAX_ROWS: usize = 8;
 /// Thread rows under the files of an `@` list.
 pub const MAX_THREAD_ROWS: usize = 3;
+/// Pull request and issue rows of an `@` list.
+pub const MAX_LINK_ROWS: usize = 3;
 
 /// One row of the list.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Suggestion {
     File(FileMatch),
     Thread { id: ThreadId, title: String, project: Option<String> },
+    /// A pull request or issue the thread works on (`Thread::links`).
+    Link(ThreadLink),
     /// A provider command or skill. `skill` rows insert `$name`.
     Command(SlashCommand),
     /// Orbit's own commands.
@@ -129,6 +133,25 @@ pub fn rank_threads<'a>(
         .collect()
 }
 
+/// The thread's pull requests and issues for `query`: by key (`#123`) or
+/// title, pull requests first, as the thread lists them.
+pub fn rank_links(query: &str, links: &[ThreadLink], limit: usize) -> Vec<Suggestion> {
+    let query = query.trim_start_matches('#');
+    let mut scored: Vec<(i32, usize, &ThreadLink)> = links
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, link)| {
+            if query.is_empty() {
+                return Some((0, ix, link));
+            }
+            let haystack = format!("{} {}", link.key.trim_start_matches('#'), link.title);
+            fuzzy::score(query, &haystack).map(|s| (s, ix, link))
+        })
+        .collect();
+    scored.sort_by_key(|(score, ix, link)| (link.kind != LinkKind::PullRequest, std::cmp::Reverse(*score), *ix));
+    scored.into_iter().take(limit).map(|(_, _, link)| Suggestion::Link(link.clone())).collect()
+}
+
 /// A file match split for display: the name, and the folder it is in.
 pub fn split_path(path: &str) -> (&str, &str) {
     let trimmed = path.trim_end_matches('/');
@@ -141,6 +164,29 @@ pub fn split_path(path: &str) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_match_by_number_or_title_with_pull_requests_first() {
+        use orbit_proto::{LinkKind, ThreadLink};
+        let link = |kind, key: &str, title: &str| ThreadLink { kind, url: format!("https://x/{key}"), key: key.into(), title: title.into(), manual: false };
+        let links = [
+            link(LinkKind::Issue, "#7", "Login loops on Safari"),
+            link(LinkKind::PullRequest, "#12", "Fix the login redirect"),
+        ];
+        let keys = |q: &str| {
+            super::rank_links(q, &links, 3)
+                .into_iter()
+                .map(|s| match s {
+                    super::Suggestion::Link(l) => l.key,
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(""), vec!["#12", "#7"], "pull requests first");
+        assert_eq!(keys("#7"), vec!["#7"]);
+        assert_eq!(keys("safari"), vec!["#7"]);
+        assert!(keys("zzz").is_empty());
+    }
 
     fn cmd(name: &str, description: &str) -> SlashCommand {
         SlashCommand { name: name.into(), description: description.into(), argument_hint: String::new() }

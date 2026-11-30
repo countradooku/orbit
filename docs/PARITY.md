@@ -126,7 +126,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Discard draft with Undo (restores text and attachments) | web/components/sidebar/SidebarThreadUndoNotice.tsx | Missing | | | P2 |
 | Draft menu: copy path / branch, project settings, discard | web/components/threadActionMenu.logic.ts:35-93 | Missing | | | P2 |
 | Home opens a draft in the most recent project | web/routes/_chat.index.tsx | Done | app/home.rs:68 | | P1 |
-| Background send (`mod+enter` on a draft starts it and opens a fresh draft) | sh/keybindings.ts (`composer.sendBackground`) | Missing | | Keeps workspace mode and base branch for the next draft. | P1 |
+| Background send (`mod+enter` on a draft starts it and opens a fresh draft) | sh/keybindings.ts (`composer.sendBackground`) | Done | app/composer/send.rs:49, app/home.rs:162 | Ctrl+Enter on Home's draft (when Enter is the send key) and Ctrl+Alt+Enter with any send key start the thread without opening it; the draft clears and keeps the agent, workspace choice and base branch; a note opens the thread. A Ctrl-click on Send does the same. | P1 |
 | Multi-model fan-out (one thread and one worktree per selected model) | web/components/chat/useMultipleModelSend.ts | Missing | | Add a side-by-side diff comparison of the results (best-of-N request). | P2 |
 | Thread and first run created atomically | ct/orchestrationV2.ts:3312-3357 | Partial | app/home.rs:90-111 | Two calls (`CreateThread`, then `Send`); a failed send leaves an empty thread. Target: `CreateThread { initial_message }`. | P1 |
 | Scratch threads get their own folder | srv/project/ManagedProjectFolders.ts:135-160 | Done | core/engine/orchestrator.rs:878 | | P1 |
@@ -379,22 +379,22 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | `#` PR mentions (newest first, number filter, debounced search) | web/components/chat/useComposerMenuItems.ts:153-200 | Missing | | | P2 |
 | `$` skill mentions with ranking | web/providerSkillSearch.ts:13-70 | Done | app/composer/trigger.rs:45, app/composer/menu.rs:76 | `$` ranked skill list; `$name` for Codex, `/name` for Claude. | P1 |
 | `/` command and skill menu | web/components/chat/useComposerMenuItems.ts:256-330 | Done | app/composer/trigger.rs:46, app/composer/menu.rs:40 | `/` menu: built-ins, provider commands and skills, plugin commands; fuzzy ranked. | P1 |
-| Context chips (terminal excerpt, review comment, preview annotation, picked element, PR, file, image, thread, citation) | web/components/composerContextPresentation.tsx | Missing | | | P1 |
+| Context chips (terminal excerpt, review comment, preview annotation, picked element, PR, file, image, thread, citation) | web/components/composerContextPresentation.tsx | Partial | app/composer/attach.rs:32, app/composer/menu.rs:138 | Terminal excerpt, review comment, file (`@`), image, thread and now pull request and issue chips (`@` lists the thread's links); each is a context attachment with a digest the agent reads. Preview annotations, picked elements and citations are missing: they need an "Add to composer" in the preview browser and the timeline. | P1 |
 | Chips cut and pasted between drafts, re-fetched on paste, dashed when unresolved | web/components/composerInlineTokenPaste.ts | Missing | | | P2 |
 | Large paste (32 KiB or more) becomes a text attachment | web/components/chat/ChatComposer.tsx:1187 | Done | app/composer/attach.rs:23, app/composer/attach.rs:358 | Paste ≥ 32 KiB becomes a text attachment; mod+shift+v pastes inline; chip can put it back inline. | P1 |
 | Paste as text (`mod+shift+v`) | web/lib/desktopPasteAsText.ts | Missing | | | P2 |
-| Image paste (GIF, HEIC, JPEG, PNG, WebP; HEIC converted, large photos resized) | web/components/chat/useComposerAttachmentIntake.ts | Missing | app/composer.rs:440 | Paste falls through to plain text only. | P1 |
+| Image paste (GIF, HEIC, JPEG, PNG, WebP; HEIC converted, large photos resized) | web/components/chat/useComposerAttachmentIntake.ts | Done | app/composer/attach.rs:537, app/composer/images.rs:1 | Pasted, dropped and picked pictures are prepared off the UI thread: HEIC becomes JPEG through the system's converter (sips, heif-convert or ImageMagick; without one it goes as a plain file with a note), photos over 2048 px are scaled down (JPEG, PNG when transparent); GIFs pass untouched. | P1 |
 | Typing anywhere redirects into the composer | web/usePasteToFocusComposer.ts | Missing | | | P2 |
 | Drag and drop files and folders from the OS | web/folderDrop.ts | Done | app/composer/mod.rs:1388, app/composer/attach.rs:228 | OS drop onto the composer: workspace paths become chips, images and outside files attach. | P1 |
 | Drag threads from the sidebar as context | web/threadContextDrop.logic.ts | Missing | | | P2 |
-| Attachment strip (thumbnails, progress, retry, remove) | web/components/ComposerAttachmentStrip.tsx | Partial | app/composer.rs:352 | Chips with remove and "Storing n…". | P1 |
+| Attachment strip (thumbnails, progress, retry, remove) | web/components/ComposerAttachmentStrip.tsx | Done | app/composer/mod.rs:1257, app/composer/attach.rs:509 | Pictures are 64 px tiles with Remove; a click shows the picture whole. Each attachment on its way says what is happening (reading, preparing the photo, storing); a failed one says why, with Retry and Remove. | P1 |
 | Uploads start immediately; Send waits for them | web/components/useComposerAttachmentIntake.ts | Done | app/composer.rs:113, :132, core/store.rs:431 | Stored once by BLAKE3 hash, never inlined as base64 (T3 #26591: images were 46% of the DB). | P1 |
 
 ### Composer: commands, sending, queue, drafts
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| `/model` opens the model picker | web/components/chat/ChatComposer.tsx:2090-2140 | Missing | | | P2 |
+| `/model` opens the model picker | web/components/chat/ChatComposer.tsx:2090-2140 | Done | app/composer/menu.rs:48 | /model opens the picker, as Ctrl+Shift+M does. | P2 |
 | `/side`, `/btw` side questions | web/components/chat/useSideChat.ts | Missing | | Visible error when unavailable (T3 leaves the trigger text silently). | P2 |
 | `/clear`: fresh provider session in the same thread, history stays visible | web/components/chat/useComposerMenuItems.ts | Done | app/composer/menu.rs:36, core/engine/sessions.rs:220 | /clear (new, reset) runs Command::NewSession; history stays, a notice is posted. | P1 |
 | Provider `/compact` | provider-core/server/snapshotProbe.ts:61 | Partial | core/provider/claude/parser.rs:864 | Typed text passes through to the provider; no menu entry, no availability check. Manual compact: Codex #11325 (158 reactions). | P1 |
@@ -402,18 +402,18 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | `/usage-limits` opens the limits panel | sh/usageLimits.ts:854 | Partial | app/usage/mod.rs | Ctrl+U and the palette open the Usage page; no slash command. | P2 |
 | ACP agents' own commands with input hints | packages/provider-acp | Missing | | | P2 |
 | Provider commands only at the start; mid-turn commands wait for the turn | composerSlashCommandSearch.ts:15-30 | Missing | | | P2 |
-| Send-key setting (Enter / Mod+Enter for multiline / Mod+Enter) | ct/settings.ts (`sendShortcut`) | Partial | app/settings/page.rs:210, app/composer/mod.rs:786 | Enter or Mod+Enter, with a composer toggle; T3's "Mod+Enter only when multiline" mode is missing. | P1 |
+| Send-key setting (Enter / Mod+Enter for multiline / Mod+Enter) | ct/settings.ts (`sendShortcut`) | Done | app/settings/page.rs:222, app/composer/send.rs:49 | Enter, Mod+Enter, or Mod+Enter for several lines (Enter sends a one-line message; once it has several lines Enter starts another): in Settings › Composer and the Send button's right-click menu. | P1 |
 | Opposite follow-up while running (`composer.sendAlternate`) | sh/keybindings.ts:94-110 | Done | app/composer.rs:108, :412 | Enter queues and Ctrl+Enter steers, and the composer says so before you press (app/composer.rs:414). | P0 |
-| Send in background / send and open a new thread (`mod+alt+enter`) | sh/keybindings.ts | Missing | | | P2 |
+| Send in background / send and open a new thread (`mod+alt+enter`) | sh/keybindings.ts | Partial | app/composer/mod.rs:969, app/composer/send.rs:302 | Ctrl+Alt+Enter (and Ctrl+Enter with Enter as the send key) on Home's draft starts the thread in the background with a fresh draft. Send and open a new thread from a thread is missing. | P2 |
 | Follow-up behaviour setting (steer or queue) | ct/settings.ts:539 | Done | app/settings/page.rs:226, app/composer/mod.rs:100 | Queue (default) or Steer; the alternate key does the other. | P1 |
-| Primary button adapts (Interrupt / Queue / Steer / Update queued / Resume) | web/components/ComposerPrimaryActions.tsx | Partial | app/composer.rs:417-429 | Stop when empty and running; otherwise Send. | P1 |
-| Queued messages stored on the host and shown at the end | web/components/QueuedRunsControl.tsx | Done | core/engine/orchestrator.rs:847, app/thread/mod.rs:312 | The run queue is in memory: after a restart the Queued items stay but never send (see bugs). | P0 |
+| Primary button adapts (Interrupt / Queue / Steer / Update queued / Resume) | web/components/ComposerPrimaryActions.tsx | Done | app/composer/send.rs:89, app/composer/send.rs:208 | The icon says what a click does: send, queue, steer, start in the background, resume a held queue, deny with feedback, save a queued edit; it changes while Ctrl is held (Ctrl-click does the other). Stop is red, says Stopping… until the turn ends, and stays beside Send while you type. | P1 |
+| Queued messages stored on the host and shown at the end | web/components/QueuedRunsControl.tsx | Done | core/engine/orchestrator.rs:517, app/composer/queue.rs:202 | Queued items live in the thread's log; after a restart they are rebuilt and held until Resume. Two show, "Show n more" opens the rest. | P0 |
 | Queued: Send now (promote to steer) | web/components/QueuedRunsControl.tsx | Done | app/composer/queue.rs:312, core/engine/queue.rs:50 | "Send now" per queued row (Command::SteerQueued). | P1 |
 | Queued: Edit in the composer (Save / Cancel) | web/queuedMessageEdit.ts | Done | app/composer/queue.rs:131, core/engine/orchestrator.rs:1376 | Click or Alt+Up edits a queued message in place with Save / Cancel (Command::EditQueued). | P1 |
 | Queued: Remove | web/components/QueuedRunsControl.tsx | Done | app/thread/mod.rs:343-350 | | P1 |
 | Queued: Move to front | web/components/QueuedRunsControl.tsx | Missing | | | P2 |
 | Steer the oldest queued (`mod+shift+enter`), edit the latest (`alt+up`) | sh/keybindings.ts | Missing | | | P2 |
-| Stop or restart holds the queue until Resume | web/useComposerResume.ts, ComposerHeldSendBanner.tsx | Partial | core/engine/orchestrator.rs:1184 | After Stop the queue continues automatically; after a restart it is lost. T3 #18805 (queued stuck after Stop). | P1 |
+| Stop or restart holds the queue until Resume | web/useComposerResume.ts, ComposerHeldSendBanner.tsx | Done | core/engine/queue.rs:98, core/engine/orchestrator.rs:517, app/composer/queue.rs:237 | Stop (app, chat bot, Force stop) and a restart hold what was queued; the queue says so with Resume, and Resume is the primary button with nothing typed (Command::ResumeQueue). A new message, Send now and Remove still work; T3 #18805 (stuck after Stop) cannot happen: the held state is visible and resumable. | P1 |
 | Prompt stash (`mod+s`, 20 entries with attachments) | web/promptStashStore.ts:11-17 | Missing | | | P2 |
 | Prompt history recall (Up / Down in an empty composer) | web/composerPromptHistory.ts | Done | app/composer/history.rs:1, app/composer/mod.rs:665 | Up/Down in an empty composer walks earlier prompts. | P1 |
 | Suggested next prompt (ghost text, Tab accepts) | web/usePromptSuggestion.ts | Missing | | | P2 |
@@ -422,9 +422,9 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Voice: local models (Parakeet, Whisper…) with VAD, or cloud / Apple Speech | srv/speech, speech/catalog.json | Done | voice/whisper.rs, voice/model.rs, voice/vad.rs, voice/catalog.rs, app/voice/models.rs | Whisper on candle, in-process and pure Rust (tiny to large-v3 turbo, q8_0); earshot VAD; pinned, verified, resumable downloads. No cloud by design. | P2 |
 | Voice options (language, translate, dictionaries, filler removal, LLM cleanup, live preview, microphone priority) | web/speech/postProcessing.ts | Partial | app/voice/settings.rs, voice/postprocess.rs, voice/prompt.rs | Language, translate, vocabulary with heard-as replacements and project terms, fillers, punctuation, live preview, microphone picker with level test, GPU, unload timer. No LLM cleanup (no cloud); one picked microphone, not a priority list. | P2 |
 | Voice in other text fields | web/useTextFieldSpeech.tsx | Done | app/voice/mod.rs | Home prompt, palette, inbox reply, review comments and dialogs, issue search, shortcut filter, settings text fields; same shortcut. | P2 |
-| Provider status banner (signed out, broken, unsupported version, Refresh) | web/components/ProviderStatusBanner.tsx | Partial | app/composer.rs:191, app/settings.rs:74 | Status appears in the model menu and Settings, not as a banner where you type. | P1 |
+| Provider status banner (signed out, broken, unsupported version, Refresh) | web/components/ProviderStatusBanner.tsx | Done | app/composer/banner.rs:185 | A banner on the composer's top edge when the agent is missing, not installed, signed out or failing its check: what is wrong, Pick another agent, Settings and Check again (Command::RefreshProviders). | P1 |
 | Server update and auto-balance banners | web/components/useSystemComposerBanners.tsx | Missing | | | P2 |
-| Usage-limit banner with account reveal and "Manage usage" | web/components/ComposerUsageLimits.tsx | Partial | app/shell.rs:270-325 | Quota shown in the title bar. | P1 |
+| Usage-limit banner with account reveal and "Manage usage" | web/components/ComposerUsageLimits.tsx | Done | app/composer/banner.rs:238 | At 90 % of the tightest window, or refused, a banner on the composer: share used, plan, reset time, the account hidden until Show account, Manage usage (the provider's page), Usage (Orbit's page) and Dismiss until it changes. A thread waiting out its limit keeps its own banner instead. | P1 |
 | Fresh-session and project-clone banners | web/components/ComposerBannerStack.tsx | Missing | | | P2 |
 
 ### Models, providers, options
@@ -447,12 +447,12 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Provider default model | ct/model.ts:144 | Done | app/ui.rs:156 | | P1 |
 | Model slug aliases | ct/model.ts | Missing | | | P2 |
 | Model picker grouped by provider | web/components/ProviderModelPicker.tsx | Done | app/composer.rs:175 | | P0 |
-| Model picker favourites, search, stars, "New" badges | web/components/ModelPickerSidebar.tsx | Missing | | | P2 |
+| Model picker favourites, search, stars, "New" badges | web/components/ModelPickerSidebar.tsx | Partial | app/composer/model_picker.rs:415 | A rail of agents plus ★ starred models (kept per computer in shell.json); search spans every agent; stars on each row; a fixed-height list. No "New" badges. | P2 |
 | "Show more" older models, Unavailable state, "Set up {provider}" | web/components/ModelPickerContent.tsx | Partial | app/composer.rs:191 | "Not installed" note only. | P2 |
 | Unavailable saved model kept with "(Unavailable)" | web/modelSelection.ts | Partial | app/ui.rs:166 | Shows the raw slug, no marker. | P2 |
 | Account switching inside one config dir | web/components/ProviderModelPicker.tsx | Missing | | | P2 |
-| Model picker keys (`mod+shift+m`, jump 1–9, previous / next provider) | sh/keybindings.ts | Missing | | | P2 |
-| Effort control and increase / decrease effort keys | web/components/TraitsPicker.tsx | Partial | app/composer.rs:244 | Dropdown, no keys. | P1 |
+| Model picker keys (`mod+shift+m`, jump 1–9, previous / next provider) | sh/keybindings.ts | Partial | app/composer/model_picker.rs:553 | Ctrl+Shift+M opens it on the current model, ↑↓ move a visible highlight, Enter picks, Ctrl+Shift+↑↓ step along the agents. No 1–9 jumps. | P2 |
+| Effort control and increase / decrease effort keys | web/components/TraitsPicker.tsx | Done | app/composer/model_picker.rs:252, app/composer/mod.rs:116 | Segmented effort control; Ctrl+Alt+] and Ctrl+Alt+[ step it up and down, Ctrl+Shift+E round; the keys show by the control; from Claude’s Default they step from the middle level. | P1 |
 | Boolean and select options (Fast, Thinking, context window) | web/components/TraitsPicker.tsx | Done | app/composer.rs:223-296 | | P1 |
 | Fast / Ultrafast speed badge | web/components/TraitsSpeed.tsx | Partial | app/composer.rs:277 | Toggle visible, no badge elsewhere. | P2 |
 | Custom models (slug, name, capabilities) | web/customModelEditor.logic.ts | Missing | | | P2 |
@@ -480,7 +480,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Approval kinds (command, file read, file change, MCP elicitation, permissions) | ct/providerPolicy.ts:49-78 | Done | proto/model.rs:422, core/provider/codex/session.rs:623-688 | | P0 |
 | Decisions (accept, accept for session, always, decline, cancel) | ct/providerPolicy.ts | Partial | proto/model.rs:438 | Allow, Allow for session, Deny with feedback; no "always" or "cancel". "For session" is scoped to the command or file, never the whole tool (T3 §3b bug 5). | P1 |
 | Provider-supplied option labels, warnings, "More" menu | web/components/ComposerPendingApprovalActions.tsx:28-40 | Partial | app/thread/rows.rs:561-577 | Fixed buttons. | P1 |
-| Deny with feedback; typing a reply while an approval is pending declines with that text | web/components/chat/ChatComposer.tsx | Partial | proto/model.rs:442, app/thread/rows.rs:567 | Feedback field exists in the protocol; UI always sends an empty one. | P1 |
+| Deny with feedback; typing a reply while an approval is pending declines with that text | web/components/chat/ChatComposer.tsx | Done | app/composer/mod.rs:995 | While an approval or plan waits, the send key declines it with what you typed as the reason (Decision::Deny { feedback }); the button and the status line say so, and Ctrl sends it as a message instead. | P1 |
 | Explanation when a Full-access thread still asks | ct/providerPolicy.ts (`fullAccessOverride`) | Missing | | | P2 |
 | "Waiting for approval"; "Interrupt or restart the run to respond" when the process is gone | web/components/TimelinePendingApprovalRow.tsx | Done | app/thread/rows.rs:578, core/engine/status.rs:63 | "Waiting for you" / "Needs approval"; a dead process closes requests with a notice saying to send a message to continue. | P1 |
 | File-edit approval shows the change | (T3 #42390 does not) | Done | app/thread/rows.rs:502 | Diff preview in the card. | P0 |

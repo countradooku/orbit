@@ -44,6 +44,15 @@ pub struct ShellPrefs {
     /// What the command palette picked lately and for which queries, to
     /// rank by (`crate::palette`).
     pub palette: crate::palette::PaletteMemory,
+    /// Models starred in the composer's model picker, in the order starred.
+    pub favourite_models: Vec<FavouriteModel>,
+}
+
+/// A starred model: a provider instance's id and the model's slug.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FavouriteModel {
+    pub instance: String,
+    pub model: String,
 }
 
 /// The window's last size, position and state. The position is not used
@@ -85,6 +94,7 @@ impl Default for ShellPrefs {
             window: None,
             confirm_quit: true,
             palette: crate::palette::PaletteMemory::default(),
+            favourite_models: Vec::new(),
         }
     }
 }
@@ -183,6 +193,7 @@ mod tests {
             display_server: crate::display::DisplayServer::X11,
             window: Some(super::WindowPlace { x: 10., y: 20., width: 900., height: 700., maximized: true, fullscreen: false, positioned: true }),
             confirm_quit: false,
+            favourite_models: vec![super::FavouriteModel { instance: "claude".into(), model: "opus".into() }],
             ..ShellPrefs::default()
         };
         write(&path, &prefs).unwrap();
