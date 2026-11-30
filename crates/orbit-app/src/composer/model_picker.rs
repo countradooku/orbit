@@ -520,15 +520,16 @@ fn render_menu(
         list = list.child(div().px_2().py_2().text_sm().text_color(theme.muted_foreground).whitespace_normal().child(note));
     }
 
-    let rail = render_rail(providers, &view.rail, this, cx);
+    // A search spans every agent: no rail entry is the one shown.
+    let rail = render_rail(providers, (query.is_empty()).then_some(&view.rail), this, cx);
     let (up, down, keys) = (this.clone(), this.clone(), this.clone());
     let mut pane = v_flex()
         .w(rems(22.))
         .min_w_0()
         .child(div().p_1().child(Input::new(&view.search).small().prefix(Icon::new(IconName::Search).xsmall())))
         .child(list);
-    if query.is_empty()
-        && let Some(model) = selected_model(config, providers)
+    // The options stay while searching, so the picker keeps its height.
+    if let Some(model) = selected_model(config, providers)
         && !model.options.is_empty()
     {
         pane = pane.child(div().my_1().h_px().bg(theme.border));
@@ -565,7 +566,7 @@ fn render_menu(
 }
 
 /// The rail: starred models, then one button per agent.
-fn render_rail(providers: &[ProviderInfo], picked: &Rail, this: &WeakEntity<Composer>, cx: &mut App) -> Div {
+fn render_rail(providers: &[ProviderInfo], picked: Option<&Rail>, this: &WeakEntity<Composer>, cx: &mut App) -> Div {
     let theme = cx.theme().clone();
     let mut rail = v_flex().gap_0p5().p_1().mr_1().border_r_1().border_color(theme.border).self_stretch();
     for entry in rails(providers) {
@@ -582,7 +583,7 @@ fn render_rail(providers: &[ProviderInfo], picked: &Rail, this: &WeakEntity<Comp
             }
         };
         let this = this.clone();
-        let selected = entry == *picked;
+        let selected = picked == Some(&entry);
         rail = rail.child(
             div().when(dim, |el| el.opacity(0.55)).child(
                 Button::new(id)
