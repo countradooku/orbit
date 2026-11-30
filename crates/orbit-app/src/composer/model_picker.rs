@@ -254,9 +254,14 @@ impl Composer {
         let Some(model) = selected_model(&self.config, &providers) else { return };
         let Some((option, choices)) = effort_option(model) else { return };
         let current = chosen(&self.config, option);
-        let at = choices.iter().position(|c| OptionSetting::Choice(c.id.clone()) == current);
-        let Some(next) = step(at, choices.len(), delta, wrap) else { return };
-        let (id, next) = (option.id.clone(), choices[next].id.clone());
+        // The cycle goes through every choice; up and down only through
+        // the levels: a "Default" choice (Claude's) names no level, so
+        // stepping from it starts at the middle one.
+        let ladder: Vec<&OptionChoice> =
+            choices.iter().filter(|c| wrap || c.id != DEFAULT_CHOICE).collect();
+        let at = ladder.iter().position(|c| OptionSetting::Choice(c.id.clone()) == current);
+        let Some(next) = step(at, ladder.len(), delta, wrap) else { return };
+        let (id, next) = (option.id.clone(), ladder[next].id.clone());
         self.update_config(|c| set_option(c, id, OptionSetting::Choice(next)), cx);
     }
 }
@@ -273,16 +278,24 @@ fn is_effort(option: &OptionDescriptor) -> bool {
     option.id.to_lowercase().contains("effort")
 }
 
-/// The index `delta` steps from `at` among `len` choices (`None`: not
-/// chosen yet, which steps from before the first). `None` when it does
-/// not move.
+/// The id of a choice that leaves the option to the agent ("Default").
+const DEFAULT_CHOICE: &str = "default";
+
+/// The index `delta` steps from `at` among `len` choices. `at` is `None`
+/// when the current choice is not among them: the cycle then starts at the
+/// first, and up or down step from the middle one. `None` when it does not
+/// move.
 fn step(at: Option<usize>, len: usize, delta: isize, wrap: bool) -> Option<usize> {
     if len == 0 {
         return None;
     }
-    let from = at.map_or(-1, |i| i as isize);
-    let to = from + delta;
-    let next = if wrap { to.rem_euclid(len as isize) } else { to.clamp(0, len as isize - 1) };
+    let len = len as isize;
+    let next = match (at, wrap) {
+        (Some(at), true) => (at as isize + delta).rem_euclid(len),
+        (None, true) => (delta - 1).rem_euclid(len),
+        (Some(at), false) => (at as isize + delta).clamp(0, len - 1),
+        (None, false) => ((len - 1) / 2 + delta).clamp(0, len - 1),
+    };
     (Some(next as usize) != at).then_some(next as usize)
 }
 
@@ -383,7 +396,7 @@ fn model_summary(config: &ThreadConfig, providers: &[ProviderInfo]) -> (String, 
     let mut extras = Vec::new();
     for option in &model.options {
         match (&option.kind, chosen(config, option)) {
-            (OptionKind::Select { choices }, OptionSetting::Choice(id)) if id != "default" => {
+            (OptionKind::Select { choices }, OptionSetting::Choice(id)) if id != DEFAULT_CHOICE => {
                 if let Some(c) = choices.iter().find(|c| c.id == id) {
                     extras.push(c.label.clone());
                 }
@@ -755,10 +768,15 @@ mod tests {
         assert_eq!(step(Some(3), 4, 1, false), None);
         assert_eq!(step(Some(0), 4, -1, false), None);
         assert_eq!(step(Some(2), 4, -1, false), Some(1));
-        // Nothing chosen yet: up takes the first.
-        assert_eq!(step(None, 4, 1, false), Some(0));
-        // The cycle goes round.
+        // From a choice off the levels (Claude's "Default"), up and down
+        // step from the middle level, never to the far end.
+        assert_eq!(step(None, 5, 1, false), Some(3));
+        assert_eq!(step(None, 5, -1, false), Some(1));
+        assert_eq!(step(None, 3, 1, false), Some(2));
+        assert_eq!(step(None, 1, -1, false), Some(0));
+        // The cycle goes round, from the first when nothing matches.
         assert_eq!(step(Some(3), 4, 1, true), Some(0));
+        assert_eq!(step(None, 4, 1, true), Some(0));
         assert_eq!(step(None, 0, 1, true), None);
     }
 }
