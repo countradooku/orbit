@@ -339,8 +339,10 @@ fn act(workspace: WeakEntity<Workspace>, target: Target, window: &mut Window, cx
         Target::Message { thread, item, query } => {
             let _ = workspace.update(cx, |ws, cx| {
                 ws.navigate(Route::Thread(thread), window, cx);
+                // After the composer takes focus (navigate defers that), so
+                // the find bar keeps it and Enter walks the matches.
                 if let Some(view) = ws.current_thread_view().cloned() {
-                    view.update(cx, |view, cx| view.jump_to_match(item, query, window, cx));
+                    window.defer(cx, move |window, cx| view.update(cx, |view, cx| view.jump_to_match(item, query, window, cx)));
                 }
             });
         }
