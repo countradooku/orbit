@@ -29,7 +29,8 @@ use crate::{
 };
 use crate::links::LinkTarget;
 
-/// Matches counted at most (the count reads "1000+" past it).
+/// Matches counted at most, the latest ones (the count reads "1000+" past
+/// it).
 pub const MAX_FIND_MATCHES: usize = 1000;
 /// A wrapped line is followed this many rows up and down for links.
 const MAX_WRAPPED_ROWS: i32 = 16;
@@ -342,10 +343,26 @@ impl TerminalView {
         }
         search.stale = false;
         let grid = self.term.grid();
-        let start = GridPoint::new(grid.topmost_line(), Column(0));
-        let end = GridPoint::new(grid.bottommost_line(), grid.last_column());
-        search.matches =
-            RegexIter::new(start, end, Direction::Right, &self.term, &mut search.regex).take(MAX_FIND_MATCHES).collect();
+        let (top, bottom) = (grid.topmost_line(), grid.bottommost_line());
+        let end = GridPoint::new(bottom, grid.last_column());
+        // The latest matches are the ones kept: search back from the live
+        // screen in growing spans until there are enough or none is left.
+        let mut span = (self.size.rows as i32).max(64);
+        search.matches = loop {
+            let from = Line((bottom.0 - span).max(top.0));
+            let start = GridPoint::new(from, Column(0));
+            let mut found = std::collections::VecDeque::with_capacity(MAX_FIND_MATCHES);
+            for m in RegexIter::new(start, end, Direction::Right, &self.term, &mut search.regex) {
+                if found.len() == MAX_FIND_MATCHES {
+                    found.pop_front();
+                }
+                found.push_back(m);
+            }
+            if found.len() == MAX_FIND_MATCHES || from == top {
+                break found.into();
+            }
+            span = span.saturating_mul(4);
+        };
         let total = search.matches.len();
         // The latest match until the user moves (a query typed before the
         // output arrived finds its matches as they come).

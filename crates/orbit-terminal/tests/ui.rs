@@ -317,6 +317,26 @@ fn finds_in_the_scrollback_and_steps_through_matches(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn past_the_match_limit_the_latest_matches_are_kept(cx: &mut TestAppContext) {
+    let (handle, view, _events) = open(cx);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    let max = orbit_terminal::MAX_FIND_MATCHES;
+    let output: String = (0..max + 500).map(|i| format!("hit {i}\r\n")).collect();
+    view.update(cx, |view, cx| view.feed(output.as_bytes(), cx));
+    view.update(cx, |view, cx| view.find("hit", cx));
+    let (status, offset) = cx.update(|cx| (view.read(cx).find_status().unwrap(), view.read(cx).display_offset()));
+    assert_eq!((status.current, status.total), (Some(max - 1), max));
+    // The current match is the latest output, already on screen.
+    assert_eq!(offset, 0);
+    // The next one wraps to the oldest kept: the 1000th from the end.
+    view.update(cx, |view, cx| view.find_step(true, cx));
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    assert_eq!(cx.update(|cx| view.read(cx).find_status()).unwrap().current, Some(0));
+    let text = cx.update(|cx| view.read(cx).visible_text());
+    assert!(text.contains("hit 500\n"), "{text}");
+}
+
+#[gpui_kit::test]
 fn says_when_it_stops_and_starts_following_the_output(cx: &mut TestAppContext) {
     let (handle, view, events) = open(cx);
     cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
