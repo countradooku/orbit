@@ -35,6 +35,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     SquareSplitHorizontal, SquareSplitVertical, PanelBottomClose, ArrowDownToLine,
     // Git and pull requests: thread links, whole-file diffs.
     Link, UnfoldVertical,
+    // Composer: what the send button does, starred models.
+    ListPlus, CornerUpRight, Play, MessageSquareX, SendToBack, Star,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

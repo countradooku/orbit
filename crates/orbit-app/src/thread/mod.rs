@@ -463,6 +463,8 @@ impl ThreadView {
             return;
         }
         self.app.update(cx, |app, cx| app.run(Command::Interrupt { thread: self.id }, window, cx));
+        // Stop says "Stopping…" until the turn ends.
+        self.composer.update(cx, |composer, cx| composer.set_stopping(true, cx));
         if self.stop_requested.is_none() {
             self.stop_requested = Some(Instant::now());
         }
@@ -720,7 +722,7 @@ impl ThreadView {
 
     fn on_composer(&mut self, event: &ComposerEvent, window: &mut Window, cx: &mut Context<Self>) {
         let command = match event {
-            ComposerEvent::Submit { text, attachments, steer } => Command::Send {
+            ComposerEvent::Submit { text, attachments, steer, .. } => Command::Send {
                 thread: self.id,
                 text: text.clone(),
                 attachments: attachments.clone(),
@@ -1471,9 +1473,10 @@ impl Render for ThreadView {
                             .max_w(column)
                             .children(self.crew_strip(cx))
                             .children(self.questions.as_ref().map(|q| q.render(cx)))
+                            .child(crate::composer::QueuePanel::new(self.id, &self.composer))
+                            // Banners sit on the composer's top edge.
                             .children(self.render_banner(cx))
                             .children(crate::review::branch_banner(&self.app, self.id, cx))
-                            .child(crate::composer::QueuePanel::new(self.id, &self.composer))
                             .child(self.composer.clone()),
                         cx,
                     )),

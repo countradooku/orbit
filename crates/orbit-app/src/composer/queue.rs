@@ -8,6 +8,9 @@
 //!   key does it for the oldest one.
 //! * **Reorder** by dragging a row or from its menu (Move to front, up,
 //!   down); the host re-issues ids so every client sees the same order.
+//! * **Two at a time.** The first two show; "Show n more" opens the rest.
+//! * **Held.** Stopping a turn (or a restart) holds the queue;
+//!   the header says so and Resume sends it.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape as InputEscape, InputEvent, Textarea, TextareaState};
@@ -94,7 +97,7 @@ impl Render for QueueDragPreview {
 }
 
 impl Composer {
-    fn queued(&self, cx: &App) -> Vec<Queued> {
+    pub(super) fn queued(&self, cx: &App) -> Vec<Queued> {
         let Some(thread) = self.thread_id() else { return Vec::new() };
         let Some(timeline) = self.app.read(cx).state().timeline(thread) else { return Vec::new() };
         timeline
@@ -180,7 +183,7 @@ impl Composer {
         }
     }
 
-    fn save_queue_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn save_queue_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(thread), Some(edit)) = (self.thread_id(), self.queue_edit.take()) else { return };
         let text = edit.input.read(cx).value().trim().to_owned();
         self.run(Command::EditQueued { thread, item: edit.item, text }, window, cx);
@@ -204,25 +207,44 @@ impl RenderOnce for QueuePanel {
             return div().into_any_element();
         }
         let editing = composer.queue_edit.as_ref().map(|e| (e.item, e.input.clone()));
+        let held = composer.app.read(cx).state().live.get(&self.thread).is_some_and(|l| l.queue_held);
+        let expanded = composer.queue_expanded;
         let theme = cx.theme().clone();
         let thread = self.thread;
         let count = queued.len();
+        // An edit past the first two keeps its row in view.
+        let editing_at = editing.as_ref().and_then(|(id, _)| queued.iter().position(|(q, _, _)| q == id));
+        let shown = shown_rows(count, expanded, editing_at);
         let mut list = v_flex().gap_1().mb_2();
+        let resume = self.composer.clone();
         list = list.child(
             h_flex()
                 .px_1()
                 .gap_1p5()
                 .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(Icon::new(Lucide::Clock).xsmall())
-                .child(match count {
-                    1 => "1 message waits for this turn to end".to_owned(),
-                    n => format!("{n} messages wait for this turn to end, in this order"),
+                .text_color(if held { theme.warning } else { theme.muted_foreground })
+                .child(Icon::new(if held { Lucide::CirclePause } else { Lucide::Clock }).xsmall())
+                .child(match (held, count) {
+                    (true, 1) => "1 message held: it waits until you resume".to_owned(),
+                    (true, n) => format!("{n} messages held: Resume sends them in this order"),
+                    (false, 1) => "1 message waits for this turn to end".to_owned(),
+                    (false, n) => format!("{n} messages wait for this turn to end, in this order"),
                 })
                 .child(div().flex_1())
-                .child("Alt+↑ edits the last"),
+                .when(!held, |el| el.child("Alt+↑ edits the last"))
+                .when(held, |el| {
+                    el.child(
+                        Button::new(("queue-resume", thread.0))
+                            .xsmall()
+                            .outline()
+                            .icon(Icon::new(Lucide::Play))
+                            .label("Resume")
+                            .tooltip("Send the held messages, oldest first")
+                            .on_click(move |_, window, cx| resume.update(cx, |c, cx| c.resume_queue(window, cx))),
+                    )
+                }),
         );
-        for (ix, (item, text, attachments)) in queued.into_iter().enumerate() {
+        for (ix, (item, text, attachments)) in queued.into_iter().enumerate().take(shown) {
             let composer = self.composer.clone();
             if let Some((_, input)) = editing.as_ref().filter(|(id, _)| *id == item) {
                 let (save, cancel, esc) = (composer.clone(), composer.clone(), composer.clone());
@@ -350,13 +372,44 @@ impl RenderOnce for QueuePanel {
                     )),
             );
         }
+        if count > shown || (expanded && count > COLLAPSED_ROWS) {
+            let toggle = self.composer.clone();
+            let label = if count > shown { format!("Show {} more", count - shown) } else { "Show fewer".to_owned() };
+            list = list.child(
+                h_flex().px_1().child(
+                    Button::new(("queue-more", thread.0))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(if count > shown { IconName::ChevronDown } else { IconName::ChevronUp }))
+                        .label(label)
+                        .on_click(move |_, _, cx| {
+                            toggle.update(cx, |c, cx| {
+                                c.queue_expanded = !c.queue_expanded;
+                                cx.notify();
+                            })
+                        }),
+                ),
+            );
+        }
         list.into_any_element()
     }
 }
 
+/// Queued messages shown before "Show more".
+const COLLAPSED_ROWS: usize = 2;
+
+/// How many of `count` queued messages show: two, all when expanded, and
+/// always the one being edited.
+fn shown_rows(count: usize, expanded: bool, editing_at: Option<usize>) -> usize {
+    if expanded {
+        return count;
+    }
+    count.min(COLLAPSED_ROWS.max(editing_at.map_or(0, |at| at + 1)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Queued, follow};
+    use super::{Queued, follow, shown_rows};
     use orbit_proto::ItemId;
 
     fn q(id: u64, text: &str) -> Queued {
@@ -382,6 +435,15 @@ mod tests {
         let known = [ItemId(1), ItemId(2), ItemId(3)];
         let after = [q(1, "x"), q(3, "again"), q(4, "again")];
         assert_eq!(follow(ItemId(2), &original, &known, &after), Some(ItemId(4)));
+    }
+
+    #[test]
+    fn the_queue_shows_two_until_asked_and_always_the_edited_one() {
+        assert_eq!(shown_rows(1, false, None), 1);
+        assert_eq!(shown_rows(5, false, None), 2);
+        assert_eq!(shown_rows(5, true, None), 5);
+        assert_eq!(shown_rows(5, false, Some(3)), 4, "the edited message stays in view");
+        assert_eq!(shown_rows(5, false, Some(0)), 2);
     }
 
     #[test]

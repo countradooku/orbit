@@ -6979,6 +6979,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "image",
  "log",
  "mimalloc",
  "minisign-verify",

@@ -71,6 +71,9 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Linux updates and orbitd builds for other computers arrive as tarballs.
 tar = "0.4"
+# Scaling large photos down before they are attached (`composer::images`);
+# the version and codecs GPUI already builds.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 [dev-dependencies]
 tempfile = "3"

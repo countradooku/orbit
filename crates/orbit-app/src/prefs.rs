@@ -34,6 +34,15 @@ pub struct ShellPrefs {
     pub voice: crate::voice::VoicePrefs,
     /// Keys the user gave project run targets (the script editor).
     pub target_keys: Vec<TargetKey>,
+    /// Models starred in the composer's model picker, in the order starred.
+    pub favourite_models: Vec<FavouriteModel>,
+}
+
+/// A starred model: a provider instance's id and the model's slug.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FavouriteModel {
+    pub instance: String,
+    pub model: String,
 }
 
 /// A run target's own key: `keys` as GPUI writes them (`ctrl-shift-d`).
@@ -54,6 +63,7 @@ impl Default for ShellPrefs {
             editor_command: String::new(),
             voice: crate::voice::VoicePrefs::default(),
             target_keys: Vec::new(),
+            favourite_models: Vec::new(),
         }
     }
 }
@@ -128,6 +138,7 @@ mod tests {
             group_by_project: true,
             toggled_sections: vec!["Settled".into()],
             editor: "zed".into(),
+            favourite_models: vec![super::FavouriteModel { instance: "claude".into(), model: "opus".into() }],
             ..ShellPrefs::default()
         };
         write(&path, &prefs).unwrap();
