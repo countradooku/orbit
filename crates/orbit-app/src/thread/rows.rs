@@ -891,23 +891,33 @@ fn render_assistant(
         })
 }
 
-/// Languages whose code blocks offer "Run in terminal".
+/// Languages whose code blocks offer "Paste in terminal".
 fn is_shell(lang: &str) -> bool {
     matches!(lang.to_ascii_lowercase().as_str(), "bash" | "sh" | "shell" | "zsh" | "fish" | "console" | "terminal" | "powershell" | "pwsh" | "ps1" | "cmd" | "bat")
 }
 
-/// A shell block as typed: prompts (`$ `, `> `) dropped, one command per
-/// line, each ending with Enter.
+/// A shell block as it is put at the terminal's prompt, for the user to read
+/// and run with Enter: prompts (`$ `, `> `) and comments dropped, one command
+/// per line, and no Enter anywhere. Several lines go as one bracketed paste
+/// (`ESC[200~ … ESC[201~`), so the shell takes them in as text instead of
+/// running each line as it arrives. Escape characters in the block are
+/// dropped, so it can't end the paste early or send a control sequence.
+/// Empty when there is no command.
 pub fn shell_input(code: &str) -> String {
-    code.lines()
+    let lines: Vec<String> = code
+        .lines()
         .map(str::trim_end)
         .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
         .map(|l| l.strip_prefix("$ ").or_else(|| l.strip_prefix("> ")).unwrap_or(l))
-        .map(|l| format!("{l}\r"))
-        .collect()
+        .map(|l| l.chars().filter(|&c| c != '\x1b').collect())
+        .collect();
+    match lines.len() {
+        0 | 1 => lines.concat(),
+        _ => format!("\x1b[200~{}\x1b[201~", lines.join("\n")),
+    }
 }
 
-/// The corner of a fenced code block: its language, Run in terminal for
+/// The corner of a fenced code block: its language, Paste in terminal for
 /// shell code, and copy.
 fn code_block_actions(weak: &WeakEntity<ThreadView>, lang: Option<SharedString>, code: SharedString, cx: &App) -> AnyElement {
     use std::hash::{Hash as _, Hasher as _};
@@ -925,14 +935,14 @@ fn code_block_actions(weak: &WeakEntity<ThreadView>, lang: Option<SharedString>,
         })
         .when(shell, |el| {
             el.child(
-                Button::new(ElementId::Name(format!("run-{hash:x}").into()))
+                Button::new(ElementId::Name(format!("paste-{hash:x}").into()))
                     .ghost()
                     .xsmall()
-                    .icon(Lucide::Play)
-                    .tooltip("Run in terminal")
+                    .icon(Lucide::SquareTerminal)
+                    .tooltip("Paste in terminal: the commands wait at the prompt for Enter")
                     .on_click(move |_, window, cx| {
                         let input = shell_input(&run);
-                        let _ = weak.update(cx, |this, cx| this.run_in_terminal(&input, window, cx));
+                        let _ = weak.update(cx, |this, cx| this.paste_in_terminal(&input, window, cx));
                     }),
             )
         })
@@ -1194,6 +1204,23 @@ fn render_turn_end(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shell_blocks_are_pasted_without_enter() {
+        use super::shell_input;
+        // One command: as typed, prompt dropped, nothing that runs it.
+        assert_eq!(shell_input("$ cargo test   \n"), "cargo test");
+        // Several: one bracketed paste, comments and blank lines dropped,
+        // lines joined with newlines (never carriage returns) and no Enter.
+        assert_eq!(
+            shell_input("# build it\n$ cargo build\n\n> cargo test -p orbit-app\nls\n"),
+            "\x1b[200~cargo build\ncargo test -p orbit-app\nls\x1b[201~"
+        );
+        assert!(!shell_input("a\nb").contains('\r'));
+        // A block can't end the paste early.
+        assert_eq!(shell_input("echo a\x1b[201~\necho b"), "\x1b[200~echo a[201~\necho b\x1b[201~");
+        assert_eq!(shell_input("# only a comment\n\n"), "");
+    }
+
     #[test]
     fn team_mail_is_read_from_its_envelope() {
         let text = "<orbit-team-mail team=\"7\" count=\"2\">

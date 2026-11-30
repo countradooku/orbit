@@ -302,7 +302,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | "(empty response)" label | web/components/chat/TimelineAssistantRows.tsx | Partial | app/thread/rows.rs:52 | Empty replies are hidden, not labelled. | P2 |
 | "Cut off by a steer" label | web/components/chat/TimelineAssistantRows.tsx | Missing | | | P2 |
 | Cite a selection into the composer (quote chip with comment, links back) | web/components/chat/AssistantSelectionToolbar.tsx | Missing | | | P2 |
-| Code blocks: language label, copy, wrap toggle | web/components/MarkdownCodeBlock.tsx | Partial | app/thread/rows.rs (`code_block_actions`) | Language label, copy and Run in terminal for shell blocks; no wrap toggle: GPUI Kit's TextView always wraps code blocks and has no horizontal-scroll mode to toggle to. | P1 |
+| Code blocks: language label, copy, wrap toggle | web/components/MarkdownCodeBlock.tsx | Partial | app/thread/rows.rs (`code_block_actions`) | Language label, copy and Paste in terminal for shell blocks (the commands are put at the thread terminal's prompt without Enter, several lines as one bracketed paste, so the user reads them and presses Enter); no wrap toggle: GPUI Kit's TextView always wraps code blocks and has no horizontal-scroll mode to toggle to. | P1 |
 | Run a code block in the terminal | web/components/MarkdownCodeBlock.tsx | Missing | | | P2 |
 | Math (KaTeX) | web/components/ChatMarkdown.tsx | Missing | | #1784. | P2 |
 | Mermaid diagrams | web/components/ChatMarkdown.tsx | Missing | | | P2 |

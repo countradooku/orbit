@@ -1359,6 +1359,16 @@ impl ThreadView {
         }
     }
 
+    /// Puts `text` (see `rows::shell_input`) at the prompt of the thread's
+    /// terminal without running it, and focuses the terminal so Enter runs
+    /// it once the user has read it.
+    pub fn paste_in_terminal(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_in_terminal(text, window, cx);
+        if let Some(panel) = self.terminal.clone() {
+            panel.update(cx, |p, cx| p.focus(window, cx));
+        }
+    }
+
     /// Shows the thread's terminals (opening one in its folder when it has
     /// none), or hides them; they keep running.
     pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
