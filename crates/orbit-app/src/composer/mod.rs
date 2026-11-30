@@ -998,6 +998,11 @@ impl Composer {
     /// reads as why, and clears the composer.
     pub(super) fn deny_with_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(thread), Some(request)) = (self.thread_id(), self.pending_approval(cx)) else { return };
+        // A completion being picked, or dictation still arriving (it
+        // declines once the transcript is in), as for a message.
+        if self.has_menu() || crate::voice::send_after_transcript(self.input.entity_id(), cx) {
+            return;
+        }
         let feedback = self.input.read(cx).value().trim().to_owned();
         if feedback.is_empty() {
             return;
