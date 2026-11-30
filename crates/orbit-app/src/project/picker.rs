@@ -332,12 +332,12 @@ fn previous_worktrees(entries: Vec<WorktreeEntry>) -> Vec<WorktreeEntry> {
     entries
 }
 
-/// Local branches first, then remote ones; each alphabetically.
+/// Local branches first, then remote ones, as the engine lists them
+/// (`refs/heads` before `refs/remotes`, each by name): a name's slash
+/// doesn't say which it is (`feature/login`, `origin/main`).
 fn sort_branches(all: Vec<String>) -> Vec<SharedString> {
-    let mut names: Vec<SharedString> = all.into_iter().map(SharedString::from).collect();
-    names.sort_by_key(|b| (b.contains('/') && !b.starts_with("orbit/"), b.to_lowercase()));
-    names.dedup();
-    names
+    let mut seen = std::collections::HashSet::new();
+    all.into_iter().filter(|b| seen.insert(b.clone())).map(SharedString::from).collect()
 }
 
 /// A worktree by its branch, else its folder's name.
@@ -419,9 +419,10 @@ mod tests {
     }
 
     #[test]
-    fn local_branches_come_before_remote_ones() {
-        let sorted = sort_branches(vec!["origin/main".into(), "main".into(), "feature".into(), "orbit/abc".into()]);
-        assert_eq!(sorted, vec![SharedString::from("feature"), "main".into(), "orbit/abc".into(), "origin/main".into()]);
+    fn local_branches_stay_before_remote_ones() {
+        // As the engine lists them: local (slashes and all), then remote.
+        let sorted = sort_branches(vec!["feature/login".into(), "main".into(), "orbit/abc".into(), "origin/main".into(), "main".into()]);
+        assert_eq!(sorted, vec![SharedString::from("feature/login"), "main".into(), "orbit/abc".into(), "origin/main".into()]);
     }
 
     #[test]
