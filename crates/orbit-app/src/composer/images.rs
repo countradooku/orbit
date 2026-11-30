@@ -6,8 +6,8 @@
 //!
 //! No HEIC decoder ships with Orbit: it converts with the system's own
 //! tool (`sips` on macOS, libheif's `heif-convert` or ImageMagick
-//! elsewhere). Without one, the photo goes as it is, and the note says
-//! what to install.
+//! elsewhere). Without one, the photo goes as a plain file (no agent
+//! reads HEIC as a picture), and the note says what to install.
 
 use std::io::Cursor;
 use std::path::Path;
@@ -17,6 +17,8 @@ use image::{DynamicImage, ImageDecoder as _, ImageFormat as Codec, ImageReader};
 
 /// The longest side a photo keeps.
 pub const MAX_EDGE: u32 = 2048;
+/// What a photo that could not be converted is sent as.
+const FILE_MIME: &str = "application/octet-stream";
 /// JPEG quality for scaled photos.
 const JPEG_QUALITY: u8 = 85;
 
@@ -40,7 +42,9 @@ pub fn prepare(name: String, mime: String, data: Vec<u8>) -> Prepared {
     let (name, mime, data, mut note) = if is_heic(&name, &mime) {
         match heic_to_jpeg(&data) {
             Ok(jpeg) => (with_extension(&name, "jpg"), "image/jpeg".to_owned(), jpeg, None),
-            Err(why) => return Prepared { name, mime, data, note: Some(why) },
+            // Codex, Pi and ACP agents pass any `image/` attachment on as a
+            // picture, which HEIC is not to them: it goes as a plain file.
+            Err(why) => return Prepared { name, mime: FILE_MIME.to_owned(), data, note: Some(why) },
         }
     } else {
         (name, mime, data, None)
@@ -143,7 +147,7 @@ fn convert_in(dir: &Path, data: &[u8]) -> Result<Vec<u8>, String> {
             return Ok(jpeg);
         }
     }
-    Err("Sent as HEIC, which some agents can’t read: install libheif (heif-convert) or ImageMagick so Orbit can convert photos to JPEG.".into())
+    Err("Sent as a file, not a picture: install libheif (heif-convert) or ImageMagick so Orbit can turn HEIC photos into JPEG.".into())
 }
 
 /// The picture's size in pixels, if it can be read.
@@ -224,5 +228,10 @@ mod tests {
         // never lost, and the composer is told what happened.
         let odd = prepare("broken.heic".into(), "image/heic".into(), b"not a photo".to_vec());
         assert!(odd.note.is_some() || odd.mime == "image/jpeg");
+        // Unconverted, it is a file: agents would pass `image/heic` on as a
+        // picture they cannot read.
+        if odd.note.is_some() {
+            assert_eq!((odd.name.as_str(), odd.mime.as_str()), ("broken.heic", "application/octet-stream"));
+        }
     }
 }
