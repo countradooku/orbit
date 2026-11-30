@@ -212,6 +212,11 @@ impl FilesDock {
         self.viewer.is_some()
     }
 
+    /// Puts keyboard focus on the tree (F6 into the files panel).
+    pub fn focus_tree(&self, window: &mut Window, cx: &mut App) {
+        self.tree.update(cx, |t, cx| t.focus(window, cx));
+    }
+
     /// Shows or hides the tree (and the viewer with it).
     pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_open(!self.open, window, cx);

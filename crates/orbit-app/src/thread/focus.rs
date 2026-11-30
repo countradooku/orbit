@@ -38,7 +38,11 @@ impl ThreadView {
             }
         }));
         if this.panels.files.read(cx).is_open() {
-            out.push(Target::container(Region::Files, this.panels.files.focus_handle(cx)));
+            // Entered on the tree, where the arrows move and the selection shows.
+            let files = this.panels.files.clone();
+            out.push(Target::new(Region::Files, files.focus_handle(cx), move |window, cx| {
+                files.update(cx, |files, cx| files.focus_tree(window, cx));
+            }));
         }
         if this.panels.dock.read(cx).visible() {
             // The shell when there is one, else the dock itself.
