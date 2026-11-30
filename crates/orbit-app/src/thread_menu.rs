@@ -75,15 +75,22 @@ pub fn snooze(app: &Entity<AppState>, threads: &[Thread], until: u64, window: &m
     undo::patch_with_undo(app, threads, patch, "Snoozed", Some(until_label(until)), window, cx);
 }
 
+/// The longest snooze a typed length gives: a year.
+const MAX_SNOOZE_SECONDS: f64 = 366.0 * 86_400.0;
+
 /// A duration as people type it: `90` (minutes), `45m`, `2h`, `1.5h`,
-/// `1h30m`, `3d`, `1w`, `2 hours`.
+/// `1h30m`, `3d`, `1w`, `2 hours`; at most a year (longer, or `inf`, would
+/// overflow the clock).
 pub fn parse_duration(text: &str) -> Option<Days> {
     let text = text.trim().to_lowercase();
     if text.is_empty() {
         return None;
     }
+    let bounded = |seconds: f64, least: f64| {
+        (seconds.is_finite() && seconds >= least && seconds <= MAX_SNOOZE_SECONDS).then(|| Days::seconds(seconds as i64))
+    };
     if let Ok(minutes) = text.parse::<f64>() {
-        return (minutes > 0.0).then(|| Days::seconds((minutes * 60.0) as i64));
+        return bounded(minutes * 60.0, f64::MIN_POSITIVE);
     }
     fn unit_seconds(unit: &str) -> Option<f64> {
         Some(match unit {
@@ -118,7 +125,7 @@ pub fn parse_duration(text: &str) -> Option<Days> {
         return None;
     }
     total += number.parse::<f64>().ok()? * unit_seconds(&unit)?;
-    (total >= 60.0).then(|| Days::seconds(total as i64))
+    bounded(total, 60.0)
 }
 
 /// "2h 30m" for a snooze's length.
@@ -181,7 +188,7 @@ impl CustomSnooze {
                 if text.trim().is_empty() {
                     return Err("Type how long, or pick a date and time.");
                 }
-                let duration = parse_duration(&text).ok_or("Write a length like 45m, 2h or 3d.")?;
+                let duration = parse_duration(&text).ok_or("Write a length like 45m, 2h or 3d, up to a year.")?;
                 Ok((now + duration).timestamp_millis() as u64)
             }
             SnoozeSource::Date => {
@@ -487,6 +494,11 @@ mod tests {
             assert!(parsed.is_none() || bad == "3", "{bad}: {parsed:?}");
         }
         assert_eq!(parse_duration("3"), Some(Duration::minutes(3)));
+        // Past a year, or not a number at all: refused, never a panic.
+        assert_eq!(parse_duration("52w"), Some(Duration::weeks(52)));
+        for huge in ["inf", "-inf", "NaN", "1e12", "99999999999999d", "53w", "1e400m"] {
+            assert_eq!(parse_duration(huge), None, "{huge}");
+        }
     }
 
     #[test]
