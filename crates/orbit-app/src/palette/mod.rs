@@ -298,7 +298,9 @@ fn pop(session: &Rc<Session>, window: &mut Window, cx: &mut App) {
 
 fn confirm_row(session: &Rc<Session>, ix: IndexPath, window: &mut Window, cx: &mut App) {
     let Some((target, key)) = session.targets.borrow().get(ix.section).and_then(|s| s.get(ix.row)).cloned() else { return };
-    let query = session.state.read(cx).query(cx).to_string();
+    // A submenu's query is not the top level's: remember the pick, not
+    // which row that query picked (it would replace the top level's).
+    let query = if session.pages.borrow().is_empty() { session.state.read(cx).query(cx).to_string() } else { String::new() };
     if let Some(key) = key {
         let now = now_ms();
         crate::prefs::update(cx, |prefs| prefs.palette.record(&query, &key, now));
