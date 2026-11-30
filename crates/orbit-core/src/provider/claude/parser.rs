@@ -1615,11 +1615,13 @@ fn with_answers(input: &str, questions: &[Question]) -> String {
     format!("{}{}\"answers\":{answers}}}", open, if has_fields { "," } else { "" })
 }
 
-/// Session-scoped allow rules for "allow for session": the CLI's own
-/// suggestions when they are scoped to this command, file or domain, else a
-/// rule Orbit scopes itself. Never a bare `{toolName}` rule for a built-in
-/// tool, never `setMode` (that would silently change the access level) and
-/// never a settings-file destination.
+/// Scoped allow rules for "allow for session" (`destination` `session`)
+/// and Orbit's own "Always allow" (`localSettings`, the project's
+/// `.claude/settings.local.json`, as Claude Code's own "don't ask again"
+/// does): the CLI's own suggestions when they are scoped to this command,
+/// file or domain, else a rule Orbit scopes itself. Never a bare
+/// `{toolName}` rule for a built-in tool and never `setMode` (that would
+/// silently change the access level).
 fn session_rules(p: &Pending, cwd: &std::path::Path, destination: &str) -> Option<String> {
     let scoped_ok = |r: &Rule| r.rule_content.as_deref().is_some_and(|c| !c.is_empty()) || (r.tool_name.starts_with("mcp__") && r.tool_name == p.tool);
     let mut rules: Vec<Rule> = Vec::new();
