@@ -187,7 +187,7 @@ pub fn perform(app: &Entity<AppState>, thread: ThreadId, state: &ShipState, acti
 
 /// Sends a git action and shows its progress on the pill; failures are
 /// on the pill too, and in a notification with the whole message.
-fn run_git(app: &Entity<AppState>, thread: ThreadId, command: GitCommand, window: &mut Window, cx: &mut App) {
+pub(super) fn run_git(app: &Entity<AppState>, thread: ThreadId, command: GitCommand, window: &mut Window, cx: &mut App) {
     let title = match &command {
         GitCommand::Pull { .. } => "Couldn’t pull",
         GitCommand::Sync { .. } => "Couldn’t sync",

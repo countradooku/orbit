@@ -45,7 +45,8 @@ use crate::ui;
 pub use ship_pill::{ShipAction, ShipPill};
 
 /// Debug builds: `ORBIT_DEBUG_THREAD=git:<what>` opens a git surface of
-/// the thread for screenshots: `commit`, `branches` or `links`.
+/// the thread for screenshots: `commit`, `branches` or `links`, or runs
+/// `pull` so the ship pill shows its progress.
 pub fn debug_git(app: &Entity<AppState>, thread: ThreadId, what: &str, window: &mut Window, cx: &mut App) {
     if !cfg!(debug_assertions) {
         return;
@@ -54,6 +55,7 @@ pub fn debug_git(app: &Entity<AppState>, thread: ThreadId, what: &str, window: &
         "commit" => crate::review::commit_changes(app.clone(), thread, std::rc::Rc::new(|_, _| {}), window, cx),
         "branches" => branches::open(app, thread, window, cx),
         "links" => links::open(app, thread, window, cx),
+        "pull" => ship_pill::run_git(app, thread, GitCommand::Pull { thread }, window, cx),
         _ => {}
     }
 }
