@@ -2,8 +2,10 @@
 //! thinks.
 //!
 //! One pill for all of it; the picker opens with the pointer, `/model` or
-//! Ctrl+Shift+M, and typing filters models across every agent (↑↓ and Enter
-//! pick). Ctrl+Shift+E steps the reasoning effort without opening anything.
+//! `OpenModelPicker` (Ctrl+Shift+M), and typing filters models across every
+//! agent (↑↓ and Enter pick). `CycleEffort` (Ctrl+Shift+E) steps the
+//! reasoning effort without opening anything; the pill's tooltip and the
+//! effort row show the keys from the live keymap.
 
 use std::rc::Rc;
 
@@ -91,7 +93,7 @@ impl ModelPicker {
                 Button::new("model-pill")
                     .ghost()
                     .small()
-                    .tooltip("Agent and model (Ctrl+Shift+M) · effort (Ctrl+Shift+E)")
+                    .tooltip_with_action("Agent, model and effort", &super::OpenModelPicker, Some("Composer"))
                     .child(
                         h_flex()
                             .gap_1p5()
@@ -389,7 +391,9 @@ fn render_option(option: &OptionDescriptor, config: &ThreadConfig, this: &WeakEn
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(option.label.clone())
-                        .when(is_effort, |el| el.child(div().flex_1()).child("Ctrl+Shift+E")),
+                        .when_some(is_effort.then(|| ui::keycaps(&super::CycleEffort, cx)).flatten(), |el, keys| {
+                            el.child(div().flex_1()).child(keys)
+                        }),
                 )
                 .child(group)
                 .into_any_element()

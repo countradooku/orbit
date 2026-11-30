@@ -1347,7 +1347,7 @@ impl ThreadView {
                     .small()
                     .icon(Icon::new(Lucide::FileDiff))
                     .label("Review")
-                    .tooltip("Review changes (Ctrl+R)")
+                    .tooltip_with_action("Review changes", &crate::actions::ToggleReview, Some("Workspace"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ThreadViewEvent::Review))),
             )
             .child({

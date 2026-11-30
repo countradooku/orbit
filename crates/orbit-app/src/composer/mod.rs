@@ -1253,7 +1253,7 @@ impl Composer {
             return Button::new("stop")
                 .icon(Icon::new(IconName::Square))
                 .rounded(ButtonRounded::Size(px(999.)))
-                .tooltip("Stop (Ctrl+.)")
+                .tooltip_with_action("Stop", &crate::actions::StopTurn, Some("Workspace"))
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::Stop)))
                 .into_any_element();
         }

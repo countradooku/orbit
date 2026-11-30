@@ -340,7 +340,7 @@ impl Render for TerminalPanel {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
-                            .tooltip("Close terminal (Ctrl+`)")
+                            .tooltip_with_action("Close terminal", &crate::actions::ToggleTerminal, None)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalPanelEvent::Close))),
                     ),
             ))

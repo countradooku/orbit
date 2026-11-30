@@ -1622,7 +1622,7 @@ impl ReviewView {
                         .icon(Lucide::Send)
                         .label(if busy { "Queue for agent" } else { "Send to agent" })
                         .disabled(saved == 0)
-                        .tooltip("Ctrl+Shift+Enter")
+                        .tooltip_with_action("Send your comments to the agent", &SendComments, Some(CONTEXT))
                         .on_click(cx.listener(|this, _, window, cx| this.send_comments(window, cx))),
                 )
                 .into_any_element(),
