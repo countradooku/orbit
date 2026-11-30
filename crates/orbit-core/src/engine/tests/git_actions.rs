@@ -179,6 +179,22 @@ fn pull_fast_forwards_and_sync_rebases_then_pushes() {
     assert_eq!(git_call(&h, GitCommand::Sync { thread }), Ok(Reply::Text("origin/main".into())));
     assert_eq!(git(&bare, &["log", "--format=%s", "-3", "main"]), "ours\ntheirs 2\ntheirs");
 
+    // Sync onto conflicting commits changes nothing, instead of stopping
+    // mid-rebase.
+    git(&other, &["pull", "-q", "--rebase"]);
+    std::fs::write(other.join("README.md"), "theirs\n").unwrap();
+    git(&other, &["commit", "-q", "-am", "their readme"]);
+    git(&other, &["push", "-q"]);
+    std::fs::write(work.join("README.md"), "ours\n").unwrap();
+    git(&work, &["commit", "-q", "-am", "our readme"]);
+    let head = git(&work, &["rev-parse", "HEAD"]);
+    let err = git_call(&h, GitCommand::Sync { thread }).unwrap_err();
+    assert!(err.contains("conflict"), "{err}");
+    assert_eq!(git(&work, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&work, &["branch", "--show-current"]), "main", "not left mid-rebase");
+    assert_eq!(git(&work, &["status", "--porcelain"]), "");
+    git(&work, &["reset", "-q", "--hard", "origin/main"]);
+
     // Publish a branch the remote doesn't have yet.
     git(&work, &["switch", "-q", "-c", "fresh"]);
     assert!(git_call(&h, GitCommand::Pull { thread }).unwrap_err().contains("publish it first"));

@@ -94,7 +94,17 @@ impl Git {
         }
         let argv: &[&str] =
             if rebase { &["pull", "--progress", "--rebase", "--autostash"] } else { &["pull", "--progress", "--ff-only"] };
-        self.run_lines(root, argv, on_line).await
+        let result = self.run_lines(root, argv, on_line).await;
+        // A rebase stopped by conflicts would leave the checkout mid-rebase:
+        // undo it (the autostash comes back too), so nothing changed.
+        if result.is_err() && rebase && (info.git_dir.join("rebase-merge").exists() || info.git_dir.join("rebase-apply").exists()) {
+            self.git(root, ["rebase", "--abort"]).await?;
+            return Err(GitError::Invalid(
+                "Your commits conflict with the remote’s, so nothing changed. Pull with a merge, or rebase and resolve the conflicts in a terminal."
+                    .into(),
+            ));
+        }
+        result
     }
 
     /// Commits `paths` (every change when empty) with `message`, on a new
