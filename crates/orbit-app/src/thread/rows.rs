@@ -1001,6 +1001,9 @@ fn render_tool(
                             .xsmall()
                             .icon(Lucide::ScanSearch)
                             .tooltip("Inspect: full input and output")
+                            // Shown on hover only, so Tab skips it: Enter
+                            // opens the row, whose Inspect button shows.
+                            .tab_stop(false)
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
                                 let _ = inspect.update(cx, |this, cx| this.inspect(key, false, window, cx));
