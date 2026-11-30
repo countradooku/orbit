@@ -142,6 +142,7 @@ fn sig(e: &AgentEvent) -> String {
             format!("Quota {window} {utilization:?} {resets_ms} rejected={rejected}")
         }
         AgentEvent::Notice { level, text } => format!("Notice {level:?} {text}"),
+        AgentEvent::Compacting(on) => format!("Compacting {on}"),
         AgentEvent::Checkpoint { provider_message } => format!("Checkpoint {provider_message}"),
         AgentEvent::TurnFinished { outcome, usage, .. } => format!(
             "TurnFinished {outcome:?} cost={} ctx={} window={} in={} out={} cr={} cw={}",

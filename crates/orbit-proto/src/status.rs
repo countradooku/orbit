@@ -70,6 +70,8 @@ pub struct ThreadLive {
     pub last_signal_ms: u64,
     /// Agents running as TUIs in the thread's terminals.
     pub terminals: Vec<TerminalAgent>,
+    /// The agent is compacting the conversation ("Compacting…").
+    pub compacting: bool,
 }
 
 impl ThreadLive {

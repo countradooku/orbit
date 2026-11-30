@@ -665,6 +665,7 @@ mod tests {
                     last_signal_ms: 2,
                     detail: "Bash".into(),
                 }],
+                compacting: true,
             }),
         };
         assert!(!live.is_durable());

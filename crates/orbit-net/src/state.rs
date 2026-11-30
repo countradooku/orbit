@@ -725,7 +725,7 @@ mod tests {
         let mut state = ClientState::default();
         let thread = Thread { id: ThreadId::new(), status: ThreadStatus::Running, ..Default::default() };
         let id = thread.id;
-        let quiet = ThreadLive { liveness: Liveness::Quiet { since_ms: 1, tool: None }, last_signal_ms: 1, terminals: vec![] };
+        let quiet = ThreadLive { liveness: Liveness::Quiet { since_ms: 1, tool: None }, last_signal_ms: 1, ..Default::default() };
         let changes = state.apply(vec![Update::Events(vec![
             Envelope { seq: 1, event: Event::ThreadUpserted(Box::new(thread.clone())) },
             Envelope { seq: 0, event: Event::ThreadLive { thread: id, live: Box::new(quiet) } },

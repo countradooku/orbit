@@ -536,6 +536,8 @@ pub struct Parser {
     /// Reset time of a rejected quota window.
     rejected_reset_ms: Option<u64>,
     pub interrupting: bool,
+    /// The CLI said it is compacting the conversation.
+    compacting: bool,
     /// Tool calls matching it are held for a person through the
     /// `PreToolUse` hook (see [`guard_hooks`]), in every permission mode.
     pub guard: GuardSettings,
@@ -565,6 +567,7 @@ impl Parser {
             total_cost: 0.0,
             rejected_reset_ms: None,
             interrupting: false,
+            compacting: false,
             guard: GuardSettings { enabled: false, rules: Vec::new() },
             tool_policy: Default::default(),
         }
@@ -917,16 +920,24 @@ impl Parser {
             "status" => {
                 match f.status.as_deref() {
                     Some("requesting") => self.ensure_turn(Self::first_prompt(f), out),
-                    Some("compacting") => out
-                        .events
-                        .push(AgentEvent::Notice { level: NoticeLevel::Info, text: "Compacting the conversation".into() }),
+                    Some("compacting") => {
+                        self.compacting = true;
+                        out.events.push(AgentEvent::Compacting(true));
+                        out.events.push(AgentEvent::Notice { level: NoticeLevel::Info, text: "Compacting the conversation".into() });
+                    }
                     _ => {}
+                }
+                if f.status.as_deref() != Some("compacting") && std::mem::take(&mut self.compacting) {
+                    out.events.push(AgentEvent::Compacting(false));
                 }
                 if let Some(mode) = &f.permission_mode {
                     self.permission_mode = Some(mode.to_string());
                 }
             }
             "compact_boundary" => {
+                if std::mem::take(&mut self.compacting) {
+                    out.events.push(AgentEvent::Compacting(false));
+                }
                 let meta = f.compact_metadata.as_ref();
                 let text = match meta.and_then(|m| m.pre_tokens) {
                     Some(pre) => format!("Conversation compacted ({} tokens before)", pre),
@@ -1776,6 +1787,20 @@ mod tests {
         let mut out = Output::default();
         parser.feed(hook("p2", "ls").as_bytes(), &mut out);
         assert!(out.replies[0].contains(r#""request_id":"p2","response":{}"#), "{}", out.replies[0]);
+    }
+
+    #[test]
+    fn compaction_is_reported_while_it_runs() {
+        let mut parser = Parser::new("/repo".into(), "s".into(), Access::Ask, None);
+        let mut out = Output::default();
+        parser.feed(br#"{"type":"system","subtype":"status","status":"compacting","session_id":"s"}"#, &mut out);
+        assert!(out.events.contains(&AgentEvent::Compacting(true)));
+        let mut out = Output::default();
+        parser.feed(br#"{"type":"system","subtype":"compact_boundary","session_id":"s","compact_metadata":{"trigger":"manual","pre_tokens":120000}}"#, &mut out);
+        assert_eq!(out.events[0], AgentEvent::Compacting(false));
+        let mut out = Output::default();
+        parser.feed(br#"{"type":"system","subtype":"status","status":null,"session_id":"s"}"#, &mut out);
+        assert!(!out.events.iter().any(|e| matches!(e, AgentEvent::Compacting(_))), "reported once");
     }
 
     #[test]
