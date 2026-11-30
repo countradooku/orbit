@@ -223,6 +223,14 @@ impl Orchestrator {
     }
 }
 
+/// The branch checked out in `folder`'s own repository, read from
+/// `.git/HEAD` without a process; `None` for a detached HEAD, a linked
+/// worktree or a folder without git.
+pub(crate) fn head_branch(folder: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(folder.join(".git").join("HEAD")).ok()?;
+    head.trim().strip_prefix("ref: refs/heads/").map(str::to_owned)
+}
+
 fn deferred(future: impl std::future::Future<Output = CommandResult> + Send + 'static) -> Outcome {
     Outcome::Deferred(Box::pin(future))
 }

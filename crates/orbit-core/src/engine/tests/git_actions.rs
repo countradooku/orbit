@@ -108,9 +108,9 @@ fn branches_switch_create_and_track_remote_ones() {
     git(&work, &["switch", "-q", "main"]);
     git(&work, &["branch", "-q", "-D", "remote-only"]);
     let mut h = Harness::new();
-    let (project, thread) = project_thread(&h, &work);
-    h.wait_for("the default branch", Duration::from_secs(5), |_| true);
-    let _ = project;
+    let (_, thread) = project_thread(&h, &work);
+    // A thread in the project folder remembers the branch it began on.
+    h.wait("the starting branch", |h| h.thread(thread).workspace.branch.as_deref() == Some("main"));
 
     let Ok(Reply::Git(GitReply::Branches(list))) = git_call(&h, GitCommand::Branches { thread }) else { panic!() };
     assert_eq!(list[0].name, "main");

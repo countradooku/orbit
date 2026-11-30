@@ -8,8 +8,15 @@
 //! plus uncommitted edits made after them; thread "Tidy the lexer" works in
 //! another worktree and touches one of the same files, so the two overlap.
 //! With `--big` the first thread's second turn changes 800 files and about
-//! 50,000 lines, for measuring large reviews. Start Orbit with
-//! `ORBIT_DATA=<data dir>`.
+//! 50,000 lines, for measuring large reviews. Thread "Cover the lexer"
+//! only changes tests, for the hide-tests setting.
+//!
+//! With `--forge <fake gh>` (the `orbit-fake-forge` test binary) the
+//! repository's remote is `github.com/acme/app` and `gh` answers from
+//! recorded pull requests: a list, #12's detail, diff and failing check
+//! log. "Stream the parser" is linked to #12 (watched) and to issue #4.
+//! `--hide-tests` turns the review's hide-tests setting on.
+//! Start Orbit with `ORBIT_DATA=<data dir>`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -84,7 +91,10 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let data = PathBuf::from(args.next().expect("usage: seed_review <data dir> <work dir> [--big]"));
     let work = PathBuf::from(args.next().expect("usage: seed_review <data dir> <work dir> [--big]"));
-    let big = args.any(|a| a == "--big");
+    let rest: Vec<String> = args.collect();
+    let big = rest.iter().any(|a| a == "--big");
+    let forge = rest.iter().position(|a| a == "--forge").and_then(|i| rest.get(i + 1)).map(PathBuf::from);
+    let hide_tests = rest.iter().any(|a| a == "--hide-tests");
     let repo = work.join("app");
     std::fs::create_dir_all(&repo).unwrap();
     sh(&repo, &["init", "-q", "-b", "main"]);
@@ -102,12 +112,17 @@ fn main() {
 
     let wt_a = work.join("wt-stream");
     let wt_b = work.join("wt-lexer");
+    let wt_c = work.join("wt-tests");
     sh(&repo, &["worktree", "add", "-q", "-b", "orbit/stream", wt_a.to_str().unwrap()]);
     sh(&repo, &["worktree", "add", "-q", "-b", "orbit/lexer", wt_b.to_str().unwrap()]);
+    sh(&repo, &["worktree", "add", "-q", "-b", "orbit/tests", wt_c.to_str().unwrap()]);
+    // Thread C changes tests only.
+    write(&wt_c, "tests/parse.rs", "#[test]\nfn parses() {\n    assert!(true);\n}\n\n#[test]\nfn parses_empty_text() {\n    assert!(app::parser::Parser::new(\"\").parse().is_empty());\n}\n");
+    write(&wt_c, "tests/lexer.rs", "use app::lexer::Lexer;\n\n#[test]\nfn splits_on_whitespace() {\n    let mut l = Lexer::new(\"a  b\");\n    assert_eq!(l.next_token(), Some(\"a\"));\n    assert_eq!(l.next_token(), Some(\"b\"));\n}\n");
 
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let git = Git::new(GitConfig::new(&data));
-    let (a, b) = (ThreadId::new(), ThreadId::new());
+    let (a, b, c) = (ThreadId::new(), ThreadId::new(), ThreadId::new());
 
     // Thread A: two turns, then edits after them.
     let tree = |n: &str| runtime.block_on(git.checkpoint(Path::new(n), a)).unwrap().tree.as_str().to_owned();
@@ -167,6 +182,37 @@ fn main() {
     };
     store.commit(Event::ThreadUpserted(Box::new(thread(a, "Stream the parser", &wt_a, "orbit/stream", 2)))).unwrap();
     store.commit(Event::ThreadUpserted(Box::new(thread(b, "Tidy the lexer", &wt_b, "orbit/lexer", 0)))).unwrap();
+    store.commit(Event::ThreadUpserted(Box::new(thread(c, "Cover the lexer", &wt_c, "orbit/tests", 0)))).unwrap();
+    if hide_tests {
+        let mut settings = store.settings().clone();
+        settings.review.hide_tests = true;
+        store.commit(Event::SettingsChanged(Box::new(settings))).unwrap();
+    }
+    if let Some(fake) = &forge {
+        let bin = seed_forge(&work, &repo, fake);
+        let mut settings = store.settings().clone();
+        settings.advanced.gh_binary = bin.join(if cfg!(windows) { "gh.exe" } else { "gh" }).display().to_string();
+        store.commit(Event::SettingsChanged(Box::new(settings))).unwrap();
+        let mut stream = thread(a, "Stream the parser", &wt_a, "orbit/stream", 2);
+        stream.links = vec![
+            ThreadLink {
+                kind: LinkKind::PullRequest,
+                url: "https://github.com/acme/app/pull/12".into(),
+                key: "#12".into(),
+                title: "Stream tokens from the parser".into(),
+                manual: false,
+            },
+            ThreadLink {
+                kind: LinkKind::Issue,
+                url: "https://github.com/acme/app/issues/4".into(),
+                key: "#4".into(),
+                title: "Parsing large files runs out of memory".into(),
+                manual: true,
+            },
+        ];
+        store.commit(Event::ThreadUpserted(Box::new(stream))).unwrap();
+        std::fs::write(data.join("pr-watch.txt"), format!("{}\thttps://github.com/acme/app/pull/12\n", a.0)).unwrap();
+    }
 
     let end = |base: &str, cp: &str, files: Vec<FileChange>| {
         ItemBody::TurnEnd(TurnSummary {
@@ -191,4 +237,56 @@ fn main() {
     }
     store.sync().unwrap();
     println!("seeded {} and {}", data.display(), work.display());
+}
+
+/// A fake `gh` next to its answers, and the repository's remote on GitHub.
+fn seed_forge(work: &Path, repo: &Path, fake: &Path) -> PathBuf {
+    sh(repo, &["remote", "add", "origin", "https://github.com/acme/app.git"]);
+    let bin = work.join("forge-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::copy(fake, bin.join(if cfg!(windows) { "gh.exe" } else { "gh" })).unwrap();
+    let pr = |n: u64, title: &str, author: &str, head: &str, draft: bool, review: &str, checks: &str, labels: &str, hours: u64| {
+        format!(
+            r#"{{"number":{n},"title":"{title}","author":{{"login":"{author}"}},"state":"OPEN","isDraft":{draft},"headRefName":"{head}","baseRefName":"main","url":"https://github.com/acme/app/pull/{n}","createdAt":"2026-11-20T10:00:00Z","updatedAt":"2026-11-30T{:02}:00:00Z","statusCheckRollup":[{checks}],"reviewDecision":"{review}","additions":{},"deletions":{},"labels":[{labels}],"isCrossRepository":false}}"#,
+            23 - hours, 40 + n * 3, n
+        )
+    };
+    let ok = r#"{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS","workflowName":"CI"}"#;
+    let bad = r#"{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"FAILURE","workflowName":"CI","detailsUrl":"https://github.com/acme/app/actions/runs/31/job/77","startedAt":"2026-11-30T09:00:00Z","completedAt":"2026-11-30T09:03:12Z"},{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"SUCCESS","workflowName":"CI","detailsUrl":"https://github.com/acme/app/actions/runs/31/job/78","startedAt":"2026-11-30T09:00:00Z","completedAt":"2026-11-30T09:00:41Z"},{"__typename":"CheckRun","name":"e2e","status":"IN_PROGRESS","conclusion":null,"workflowName":"CI","startedAt":"2026-11-30T09:00:00Z"}"#;
+    let list = [
+        pr(12, "Stream tokens from the parser", "orbit-agent", "orbit/stream", false, "CHANGES_REQUESTED", bad, r#"{"name":"perf"}"#, 1),
+        pr(11, "Report lexer positions in errors", "dana", "lexer-positions", false, "APPROVED", ok, r#"{"name":"errors"}"#, 3),
+        pr(10, "Document the grammar", "lee", "docs-grammar", true, "", "", r#"{"name":"docs"}"#, 6),
+        pr(9, "Speed up whitespace skipping", "orbit-agent", "fast-skip", false, "REVIEW_REQUIRED", ok, "", 9),
+    ];
+    std::fs::write(bin.join("pr_list.json"), format!("[{}]", list.join(","))).unwrap();
+    std::fs::write(bin.join("pr_head.json"), format!("[{}]", list[0])).unwrap();
+    let detail = list[0].trim_end_matches('}').to_owned()
+        + r#","body":"The parser now yields tokens as the lexer finds them instead of buffering the whole file.
+
+- `Parser::tokens()` streams
+- `stream::count` counts without collecting
+
+Fixes #4.","headRefOid":"4f9c2d1e8b7a6f5e4d3c2b1a0f9e8d7c6b5a4f3e","mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","autoMergeRequest":null,"changedFiles":5,"reviews":[{"author":{"login":"dana"},"state":"CHANGES_REQUESTED","body":"Streaming looks right. Can `count` avoid the extra `Parser`?","submittedAt":"2026-11-30T10:00:00Z"}],"comments":[{"author":{"login":"lee"},"body":"Nice memory win on the 400 MB fixture.","createdAt":"2026-11-30T11:00:00Z"}]}"#;
+    // The description's line breaks, escaped for JSON.
+    std::fs::write(bin.join("pr_view_12.json"), detail.replace('\n', "\\n")).unwrap();
+    let out = Command::new("git").args(["diff", "main", "orbit/stream"]).current_dir(repo).output().unwrap();
+    std::fs::write(bin.join("pr_diff_12.patch"), &out.stdout).unwrap();
+    std::fs::write(
+        bin.join("log_77.txt"),
+        "test\tRun tests\t2026-11-30T09:03:00.0000000Z running 3 tests\ntest\tRun tests\t2026-11-30T09:03:01.0000000Z test counts_tokens_lazily ... FAILED\ntest\tRun tests\t2026-11-30T09:03:01.5000000Z thread 'counts_tokens_lazily' panicked at tests/parse.rs:9:5:\ntest\tRun tests\t2026-11-30T09:03:01.6000000Z assertion `left == right` failed\ntest\tRun tests\t2026-11-30T09:03:01.7000000Z   left: 2\ntest\tRun tests\t2026-11-30T09:03:01.8000000Z  right: 3\ntest\tRun tests\t2026-11-30T09:03:02.0000000Z ##[error]Process completed with exit code 101.\n",
+    )
+    .unwrap();
+    let rules = r#"{"rules":[
+  {"args":["auth","status"],"stdout":"github.com\n  ✓ Logged in to github.com account orbit-demo (keyring)\n  - Active account: true\n"},
+  {"args":["pr","list","--head"],"stdout_file":"pr_head.json"},
+  {"args":["pr","list"],"stdout_file":"pr_list.json"},
+  {"args":["pr","view","12"],"stdout_file":"pr_view_12.json"},
+  {"args":["pr","diff","12"],"stdout_file":"pr_diff_12.patch"},
+  {"args":["repo","view"],"stdout":"{\"mergeCommitAllowed\":false,\"squashMergeAllowed\":true,\"rebaseMergeAllowed\":true}"},
+  {"args":["run","view","--job","77"],"stdout_file":"log_77.txt"},
+  {"args":["issue","list"],"stdout":"[]"}
+]}"#;
+    std::fs::write(bin.join("fake-forge.json"), rules).unwrap();
+    bin
 }

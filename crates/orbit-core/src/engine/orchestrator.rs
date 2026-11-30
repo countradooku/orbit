@@ -953,6 +953,12 @@ impl Orchestrator {
             updated_ms: now,
             // Messages queue until the worktree is ready.
             status: if worktree { ThreadStatus::Starting } else { ThreadStatus::Idle },
+            // A thread in the project folder remembers the branch it began
+            // on, so a switch behind its back can be pointed out.
+            workspace: Workspace {
+                branch: project_record.as_ref().filter(|_| !worktree).and_then(|p| super::git_actions::head_branch(Path::new(&p.path))),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let id = thread.id;
