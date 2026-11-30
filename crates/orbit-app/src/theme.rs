@@ -106,8 +106,16 @@ pub fn apply(settings: &AppearanceSettings, window: Option<&mut Window>, cx: &mu
             theme.dark_theme = dark;
         }
     });
+    // Debug builds: ORBIT_DEBUG_APPEARANCE=light|dark overrides the mode,
+    // for screenshots in both themes whatever the desktop uses.
+    let forced = if cfg!(debug_assertions) { std::env::var("ORBIT_DEBUG_APPEARANCE").ok() } else { None };
+    let mode = match forced.as_deref() {
+        Some("light") => ColorMode::Light,
+        Some("dark") => ColorMode::Dark,
+        _ => settings.mode,
+    };
     // Re-applies the config for the resulting mode, even when it is unchanged.
-    match settings.mode {
+    match mode {
         ColorMode::System => Theme::sync_system_appearance(window, cx),
         ColorMode::Light => Theme::change(ThemeMode::Light, None, cx),
         ColorMode::Dark => Theme::change(ThemeMode::Dark, None, cx),
