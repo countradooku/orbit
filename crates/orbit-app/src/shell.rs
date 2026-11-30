@@ -1777,8 +1777,8 @@ fn ask_quit(window: &mut Window, cx: &mut App, working: usize) {
     };
     let resumes = settings::get(cx).sessions.resume_after_restart;
     let description = match (working == 1, resumes) {
-        (true, true) => "Its turn stops, and continues the next time Orbit starts.",
-        (false, true) => "Their turns stop, and continue the next time Orbit starts.",
+        (true, true) => "Its turn stops, and continues if Orbit starts again within an hour.",
+        (false, true) => "Their turns stop, and continue if Orbit starts again within an hour.",
         (true, false) => "Its turn stops. Send it a message to continue after Orbit starts again.",
         (false, false) => "Their turns stop. Send them a message to continue after Orbit starts again.",
     };

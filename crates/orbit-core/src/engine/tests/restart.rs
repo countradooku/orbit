@@ -1,8 +1,10 @@
 //! What a restart does to work in progress: turns it cut off continue (or
-//! say how to), and the computer is kept awake while agents work.
+//! say why not), their queues follow, and the computer is kept awake while
+//! agents work.
 
 use super::*;
-use crate::engine::resume::CONTINUE_PROMPT;
+use crate::engine::resume::{CONTINUE_PROMPT, CONTINUE_WITHIN_MS};
+use crate::store::Store;
 
 /// The fake agent, except that a continuation runs until shut down, as a
 /// turn that a second restart cuts off would.
@@ -46,6 +48,11 @@ fn notices(items: &[Item]) -> Vec<String> {
 
 /// A thread whose turn is running when the engine stops.
 fn cut_off(dir: &std::path::Path, launcher: Launcher, settings: Option<Settings>) -> ThreadId {
+    cut_off_with_queue(dir, launcher, settings, None)
+}
+
+/// [`cut_off`], with `queued` waiting behind the running turn.
+fn cut_off_with_queue(dir: &std::path::Path, launcher: Launcher, settings: Option<Settings>, queued: Option<&str>) -> ThreadId {
     let mut h = Harness::open_with(dir.to_owned(), launcher);
     if let Some(settings) = settings {
         h.call(Command::UpdateSettings { settings: Box::new(settings) });
@@ -53,8 +60,30 @@ fn cut_off(dir: &std::path::Path, launcher: Launcher, settings: Option<Settings>
     let id = h.new_thread();
     h.send(id, "slow");
     h.wait("the turn to run", |h| h.thread(id).status == ThreadStatus::Running);
+    if let Some(text) = queued {
+        h.send(id, text);
+        h.wait("queued", |h| h.thread(id).queued == 1);
+    }
     h.engine.shutdown();
     id
+}
+
+/// Opens an engine on `dir` directly, recovering as if the time were `now`.
+/// Its agents' events go nowhere: for what recovery decides, not what runs.
+fn recover_at(dir: &std::path::Path, now: u64) -> Orchestrator {
+    let store = Store::open(dir).unwrap();
+    let (agent_tx, _agent_rx) = mpsc::unbounded_async();
+    let (internal_tx, _internal_rx) = mpsc::unbounded_async();
+    let (term_tx, _term_rx) = mpsc::bounded_blocking_async(crate::terminal::OUTPUT_CAPACITY);
+    let (exit_tx, _exit_rx) = mpsc::unbounded_async();
+    let mut o = Orchestrator::new(store, agent_tx, internal_tx, fake_launcher(), term_tx, exit_tx);
+    o.restart_clock = Some(now);
+    o.recover();
+    o
+}
+
+fn assistant_said(items: &[Item], said: &str) -> bool {
+    items.iter().any(|i| matches!(&i.body, ItemBody::Assistant { text } if text == said))
 }
 
 #[test]
@@ -71,18 +100,82 @@ fn a_turn_a_restart_cut_off_continues_with_a_notice() {
 }
 
 #[test]
-fn nothing_continues_when_the_setting_is_off() {
+fn a_continued_turn_sends_the_queue_after_it_without_a_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = cut_off_with_queue(dir.path(), fake_launcher(), None, Some("after the restart"));
+    let mut h = Harness::open(dir.path().to_owned());
+    // The continued turn, then the queued message, with nothing to resume.
+    h.wait("the continued turn and the queue", |h| {
+        h.thread(id).turns == 3 && h.thread(id).queued == 0 && h.thread(id).status == ThreadStatus::Idle
+    });
+    assert!(!h.queue_held(id));
+    let items = timeline(&h, id);
+    assert!(notices(&items).iter().any(|n| n.ends_with("Continuing it.")), "{:?}", notices(&items));
+    assert!(!notices(&items).iter().any(|n| n.contains("resume the queue")), "{:?}", notices(&items));
+    let turn_of = |said: &str| items.iter().find(|i| matches!(&i.body, ItemBody::User(m) if m.text == said)).map(|i| i.turn);
+    assert_eq!((turn_of(CONTINUE_PROMPT), turn_of("after the restart")), (Some(2), Some(3)), "the continued turn goes first");
+    assert!(assistant_said(&items, "echo: after the restart"));
+}
+
+#[test]
+fn nothing_continues_when_the_setting_is_off_and_the_queue_waits() {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = Settings::default();
     settings.sessions.resume_after_restart = false;
-    let id = cut_off(dir.path(), fake_launcher(), Some(settings));
-    let h = Harness::open(dir.path().to_owned());
+    let id = cut_off_with_queue(dir.path(), fake_launcher(), Some(settings), Some("after the restart"));
+    let mut h = Harness::open(dir.path().to_owned());
     assert!(!h.settings.sessions.resume_after_restart);
+    h.wait("queue held after the restart", |h| h.queue_held(id));
     std::thread::sleep(Duration::from_millis(300));
     let items = timeline(&h, id);
-    assert!(notices(&items).iter().any(|n| n.ends_with("Send a message to continue.")), "{:?}", notices(&items));
-    assert!(items.iter().all(|i| i.turn <= 1), "nothing was sent");
+    let said = notices(&items);
+    assert!(said.iter().any(|n| n.contains("is off in Settings") && n.ends_with("Send a message to continue.")), "{said:?}");
+    assert!(said.iter().any(|n| n.contains("resume the queue")), "{said:?}");
+    assert!(items.iter().all(|i| i.turn <= 2), "nothing was sent");
+    assert!(!items.iter().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == CONTINUE_PROMPT)));
     assert_eq!(h.thread(id).status, ThreadStatus::Idle);
+    assert_eq!(h.thread(id).queued, 1);
+    // Resume sends it.
+    h.call(Command::ResumeQueue { thread: id });
+    h.wait("queued message ran", |h| h.thread(id).queued == 0 && h.thread(id).turns == 2 && h.thread(id).status == ThreadStatus::Idle);
+    assert!(assistant_said(&timeline(&h, id), "echo: after the restart"));
+}
+
+#[test]
+fn a_turn_cut_off_over_an_hour_ago_is_not_continued_and_the_queue_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = cut_off_with_queue(dir.path(), fake_launcher(), None, Some("after the restart"));
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        // Five hours on (and a little: the turn's last activity was a moment
+        // before now).
+        let mut o = recover_at(dir.path(), now_ms() + 5 * 60 * 60 * 1000 + 1);
+        assert!(o.store.settings().sessions.resume_after_restart);
+        assert!(o.runtimes.get(&id).is_some_and(|r| r.queue_held && r.queue.len() == 1 && r.turn.is_none()));
+        let items = o.store.load_timeline(id).unwrap().items().to_vec();
+        let said = notices(&items);
+        assert!(
+            said.iter().any(|n| n.starts_with("Orbit restarted 5 hours after this turn was cut off, so it wasn’t continued.")),
+            "{said:?}"
+        );
+        assert!(said.iter().any(|n| n.contains("resume the queue")), "{said:?}");
+        assert!(!items.iter().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == CONTINUE_PROMPT)));
+        assert_eq!(o.store.thread(id).unwrap().turns, 1);
+        o.shutdown();
+    });
+}
+
+#[test]
+fn a_turn_cut_off_within_the_hour_is_continued() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = cut_off(dir.path(), fake_launcher(), None);
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        // Just inside the limit.
+        let mut o = recover_at(dir.path(), now_ms() + CONTINUE_WITHIN_MS - 60_000);
+        assert!(o.runtimes.get(&id).is_some_and(|r| r.turn.is_some() && !r.queue_held));
+        let items = o.store.load_timeline(id).unwrap().items().to_vec();
+        assert!(items.iter().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == CONTINUE_PROMPT)));
+        o.shutdown();
+    });
 }
 
 #[test]

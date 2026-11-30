@@ -134,7 +134,7 @@ fn general() -> SettingPage {
                 "Continue turns cut off by a restart",
                 switch(|s| s.sessions.resume_after_restart, |s, v| s.sessions.resume_after_restart = v, true),
             )
-            .description("When Orbit restarts or updates while an agent works, the agent is asked to continue where it stopped.")
+            .description("When Orbit restarts or updates while an agent works, the agent is asked to continue where it stopped, if Orbit is back within an hour; its queued messages follow. Otherwise, or with this off, queued messages wait until you resume them.")
             .keywords(["restart", "update", "resume", "continue", "crash"]),
         ]),
         crate::host::settings_group(),

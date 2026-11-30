@@ -534,7 +534,10 @@ pub struct SessionSettings {
     pub idle_minutes: u16,
     /// Keep the computer from sleeping while any agent works.
     pub keep_awake: bool,
-    /// Continue turns that a restart or update of Orbit cut off.
+    /// Continue turns that a restart or update of Orbit cut off, when the
+    /// turn was active within the last hour; the thread's queue then sends
+    /// after the continued turn. Off, or for an older turn, nothing is
+    /// continued and the queue waits for Resume.
     pub resume_after_restart: bool,
 }
 

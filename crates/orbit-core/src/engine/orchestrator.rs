@@ -166,6 +166,9 @@ pub struct Orchestrator {
     /// would depend on whether (and how fast) Claude Code answers where they
     /// run.
     pub(crate) probes: bool,
+    /// Stands in for the clock when [`Self::recover`] dates cut-off turns,
+    /// in tests.
+    pub(crate) restart_clock: Option<u64>,
 }
 
 pub type CommandResult = Result<Reply, String>;
@@ -244,6 +247,7 @@ impl Orchestrator {
             maintenance: Default::default(),
             awake: Default::default(),
             probes,
+            restart_clock: None,
         };
         orchestrator.plugins_start();
         orchestrator
@@ -472,16 +476,18 @@ impl Orchestrator {
         self.emit(Event::TerminalExited { term, code });
     }
 
-    /// Reconciles state a crash or quit left behind: turns it cut off are
-    /// continued when Settings › Sessions allows it (`engine/resume.rs`),
-    /// requests the agent can no longer receive are closed, queued messages
-    /// are held until the user resumes them (or, on a thread waiting for a
-    /// usage limit, sent after the reset), and snooze and quota timers are
-    /// re-armed. Call once after startup.
+    /// Reconciles state a crash or quit left behind: a turn it cut off is
+    /// continued when Settings › Sessions allows it and the turn was active
+    /// within the last hour (`engine/resume.rs`), and that thread's queue
+    /// then sends after the continued turn as usual; requests the agent can
+    /// no longer receive are closed; any other queue is held until the user
+    /// resumes it (or, on a thread waiting for a usage limit, sent after the
+    /// reset); and snooze and quota timers are re-armed. Call once after
+    /// startup.
     pub fn recover(&mut self) {
         self.ensure_watch_loop();
         // Before the queues below, so a continued turn runs first.
-        self.resume_cut_off();
+        let continued = self.resume_cut_off();
         let threads: Vec<Thread> = self.store.threads().cloned().collect();
         for thread in threads {
             let id = thread.id;
@@ -514,9 +520,12 @@ impl Orchestrator {
                 // A thread waiting out a usage limit keeps its queue until
                 // the reset (re-armed below), which retries the limited turn
                 // and then sends the queue; sending now would only hit the
-                // limit again. Any other queue waits for the user to resume
+                // limit again. A thread whose cut-off turn was continued
+                // sends its queue after that turn, as it would have without
+                // the restart. Any other queue waits for the user to resume
                 // it: it was written for a turn the restart cut short.
-                if count > 0 && !matches!(thread.status, ThreadStatus::RateLimited { .. }) {
+                let limited = matches!(thread.status, ThreadStatus::RateLimited { .. });
+                if count > 0 && !limited && !continued.contains(&id) {
                     if let Some(runtime) = self.runtimes.get_mut(&id) {
                         runtime.queue_held = true;
                     }

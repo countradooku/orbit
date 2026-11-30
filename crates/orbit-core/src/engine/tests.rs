@@ -938,6 +938,7 @@ fn a_restart_keeps_the_queue_of_a_rate_limited_thread_until_the_reset() {
     }
     assert!(matches!(h.thread(id).status, ThreadStatus::RateLimited { .. }), "{:?}", h.thread(id).status);
     assert_eq!(h.thread(id).queued, 1, "the queue waits for the reset");
+    assert!(!h.queue_held(id), "and sends after it, with nothing to resume");
     assert_eq!(h.thread(id).turns, 1);
     // When the limit lifts (here: Retry now), the limited turn runs, then the queue.
     h.call(Command::Retry { thread: id });
