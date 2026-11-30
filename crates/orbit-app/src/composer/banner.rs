@@ -167,10 +167,13 @@ pub(super) fn usage_warning(account: &AccountQuota, now_ms: u64) -> Option<&Quot
         return None;
     }
     let window = account.tightest()?;
-    let refused = window.window.rejected && (window.window.resets_ms == 0 || window.window.resets_ms > now_ms);
-    // A refusal whose reset has passed no longer counts as full.
+    // A window whose reset has passed starts empty, whatever the last
+    // reading said; the next reading tells again.
+    if window.window.resets_ms != 0 && window.window.resets_ms <= now_ms {
+        return None;
+    }
     let used = window.window.utilization.unwrap_or(0.0).clamp(0.0, 1.0);
-    (refused || used >= RUNNING_OUT).then_some(window)
+    (window.window.rejected || used >= RUNNING_OUT).then_some(window)
 }
 
 impl Composer {
@@ -365,6 +368,8 @@ mod tests {
         assert!(usage_warning(&account(window(0.93, false, 0)), 10).is_some());
         assert!(usage_warning(&account(window(0.2, true, 100)), 10).is_some(), "refused until the reset");
         assert!(usage_warning(&account(window(0.2, true, 5)), 10).is_none(), "the reset has passed");
+        assert!(usage_warning(&account(window(0.97, false, 5)), 10).is_none(), "a reading from before the reset");
+        assert!(usage_warning(&account(window(0.97, false, 100)), 10).is_some());
         let unknown = AccountQuota { status: QuotaStatus::Unknown, ..account(window(1.0, true, 0)) };
         assert!(usage_warning(&unknown, 10).is_none());
     }
