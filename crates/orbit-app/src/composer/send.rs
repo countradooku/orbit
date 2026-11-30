@@ -159,11 +159,8 @@ impl Composer {
         }
     }
 
+    /// Bound in Home's composer only (`Composer && draft`).
     pub(super) fn on_send_background(&mut self, _: &SendBackground, window: &mut Window, cx: &mut Context<Self>) {
-        if self.thread_id().is_some() {
-            cx.propagate();
-            return;
-        }
         self.submit_background(window, cx);
     }
 
@@ -354,6 +351,19 @@ mod tests {
         // Ctrl+Enter is how these send: it sends in the foreground.
         assert_eq!(on_enter(SubmitKey::ModEnter, "x", false, true, true), Some(Intent::Send));
         assert_eq!(on_enter(SubmitKey::ModEnterMultiline, "a\nb", false, true, true), Some(Intent::Send));
+    }
+
+    #[test]
+    fn the_background_key_is_bound_in_a_draft_only() {
+        use gpui_kit::{KeyBindingContextPredicate, KeyContext};
+        let keys = KeyBindingContextPredicate::parse(super::super::DRAFT_KEYS).unwrap();
+        let draft = KeyContext::parse(super::super::DRAFT_CONTEXT).unwrap();
+        let thread = KeyContext::parse("Composer").unwrap();
+        let tiles = KeyContext::parse("Tiles").unwrap();
+        assert!(keys.eval(&[draft]));
+        // A thread's composer leaves the key to what is around it (a tile's
+        // maximize).
+        assert!(!keys.eval(&[tiles, thread]));
     }
 
     #[test]

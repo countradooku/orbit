@@ -66,6 +66,11 @@ pub use queue::QueuePanel;
 pub use send::started_in_background;
 use trigger::{Trigger, TriggerKind};
 
+/// Home's composer: a draft, the one place a background send applies.
+const DRAFT_CONTEXT: &str = "Composer draft";
+/// Where keys only a draft has are bound.
+const DRAFT_KEYS: &str = "Composer && draft";
+
 /// The text field's height in rows: it starts at two and grows with the
 /// message to about fifteen, then scrolls.
 const MIN_ROWS: usize = 2;
@@ -115,7 +120,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(platform("cmd-shift-m", "ctrl-shift-m"), OpenModelPicker, Some("Composer")),
         KeyBinding::new(platform("cmd-alt-]", "ctrl-alt-]"), IncreaseEffort, Some("Composer")),
         KeyBinding::new(platform("cmd-alt-[", "ctrl-alt-["), DecreaseEffort, Some("Composer")),
-        KeyBinding::new(platform("cmd-alt-enter", "ctrl-alt-enter"), SendBackground, Some("Composer")),
+        KeyBinding::new(platform("cmd-alt-enter", "ctrl-alt-enter"), SendBackground, Some(DRAFT_KEYS)),
     ]);
 }
 
@@ -1579,7 +1584,10 @@ impl Render for Composer {
             );
         v_flex()
             .w_full()
-            .key_context("Composer")
+            // `draft`: Home's composer, the only one a background send
+            // applies to, so its key stays free elsewhere (a tile's
+            // maximize, in a thread).
+            .key_context(if self.thread_id().is_none() { DRAFT_CONTEXT } else { "Composer" })
             .capture_action(cx.listener(Self::on_move_up))
             .capture_action(cx.listener(Self::on_move_down))
             .capture_action(cx.listener(Self::on_enter_action))
