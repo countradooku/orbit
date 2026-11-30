@@ -106,14 +106,17 @@ pub fn render(banner: &Banner, offer: Option<AnyElement>, snoozed: bool, cx: &mu
                 .gap_1()
                 .flex_wrap()
                 .justify_end()
-                .child(
-                    Button::new("cancel-auto-resume")
-                        .small()
-                        .ghost()
-                        .label("Cancel auto-resume")
-                        .tooltip("Don’t resume at the reset; your queued messages wait for you")
-                        .on_click(cx.listener(|this, _, window, cx| this.cancel_auto_resume(window, cx))),
-                )
+                // Without a reset time nothing resumes by itself.
+                .when(resets > 0, |el| {
+                    el.child(
+                        Button::new("cancel-auto-resume")
+                            .small()
+                            .ghost()
+                            .label("Cancel auto-resume")
+                            .tooltip("Don’t resume at the reset; your queued messages wait for you")
+                            .on_click(cx.listener(|this, _, window, cx| this.cancel_auto_resume(window, cx))),
+                    )
+                })
                 .when(snoozed, |el| {
                     el.child(
                         Button::new("wake-now")
