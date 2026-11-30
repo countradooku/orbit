@@ -183,11 +183,11 @@ impl HomeView {
             return;
         }
         self.sending = true;
-        let command = match project {
-            Some(project) => Command::CreateThreadAt { project, config, place: self.picker.read(cx).thread_place() },
-            None => Command::CreateThread { project: None, config, worktree: false },
-        };
-        let create = app.update(cx, |app, cx| app.call(command, cx));
+        // The thread and its first message in one step: a message that
+        // can't be sent leaves no empty thread behind.
+        let place = self.picker.read(cx).thread_place();
+        let begin = ThreadBegin { project, config, place, text: text.clone(), attachments: attachments.clone() };
+        let create = app.update(cx, |app, cx| app.call(Command::BeginThread(Box::new(begin)), cx));
         cx.spawn_in(window, async move |this, cx| {
             let result = create.await;
             let thread = match result {
@@ -214,9 +214,6 @@ impl HomeView {
                     this.picker.update(cx, |picker, cx| picker.reset(cx));
                     this.sync_context(window, cx);
                 }
-                this.app.update(cx, |app, cx| {
-                    app.run(Command::Send { thread, text, attachments, steer: false }, window, cx)
-                });
                 let _ = this.workspace.update(cx, |ws, cx| ws.navigate(Route::Thread(thread), window, cx));
             });
         })
@@ -255,7 +252,7 @@ impl Render for HomeView {
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "No project".into());
         let projects: Vec<(ProjectId, String)> = state.active_projects().map(|p| (p.id, p.name.clone())).collect();
-        let mut recent: Vec<&Thread> = state.threads.values().filter(|t| !t.archived).collect();
+        let mut recent: Vec<&Thread> = state.threads.values().filter(|t| !t.archived && !t.side).collect();
         recent.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
         let recent: Vec<Thread> = recent.into_iter().take(5).cloned().collect();
         let this = cx.weak_entity();
