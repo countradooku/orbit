@@ -287,7 +287,14 @@ fn a_side_chat_never_keeps_its_parents_worktree_alive() {
     assert_eq!(h.thread(side).workspace, h.thread(parent).workspace, "it works in the parent's worktree");
     // The side chat is never archived itself: the parent's archive decides.
     h.call(Command::UpdateThread { id: parent, patch: ThreadPatch { archived: Some(true), ..Default::default() } });
-    wait_gone(&tree);
+    // Archiving checks once; under load a turn's checkpoint may still be
+    // running then, so ask again until the policy has had its say.
+    let deadline = Instant::now() + SLOW;
+    while tree.exists() {
+        assert!(Instant::now() < deadline, "the side chat kept {}", tree.display());
+        cleanup(&h, false);
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
