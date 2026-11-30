@@ -7090,6 +7090,7 @@ dependencies = [
  "hyper-util",
  "ignore",
  "jiff",
+ "libc",
  "log",
  "memchr",
  "notify 9.0.0",

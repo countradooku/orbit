@@ -111,6 +111,26 @@ fn read_timeline(bytes: &[u8]) -> (u32, FrameReader<'_>) {
     (1, FrameReader::new(bytes))
 }
 
+/// A log's header names a schema version newer than this Orbit reads.
+#[derive(Debug)]
+struct NewerVersion {
+    path: PathBuf,
+}
+
+impl NewerVersion {
+    fn is(err: &io::Error) -> bool {
+        err.get_ref().is_some_and(|inner| inner.is::<NewerVersion>())
+    }
+}
+
+impl std::fmt::Display for NewerVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} was written by a newer version of Orbit; update Orbit to open it.", self.path.display())
+    }
+}
+
+impl std::error::Error for NewerVersion {}
+
 impl Log {
     /// Opens `path`, returning the log, every valid record in it and the
     /// schema version it was written with. A torn or corrupted tail (crash
@@ -120,13 +140,20 @@ impl Log {
     /// version), the log's first frame names its schema version; a log
     /// without one is version 1, from before logs were versioned. A new
     /// file starts with `header`. `decode` reads one record of a version.
+    ///
+    /// A log whose header names a version above `newest` was written by a
+    /// newer Orbit. It is refused with [`NewerVersion`] as soon as the header
+    /// is read, before any record is decoded, so that this (older) Orbit
+    /// never mistakes records it cannot read for a torn tail and truncates
+    /// them away.
     fn open<T>(
         path: &Path,
         header: Option<Vec<u8>>,
+        newest: u32,
         mut decode: impl FnMut(u32, &[u8]) -> Result<T, FrameError>,
     ) -> io::Result<(Self, Vec<T>, u32)> {
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
+            crate::private_fs::create_dir_all(dir)?;
         }
         let mut bytes = Vec::new();
         if let Ok(mut f) = File::open(path) {
@@ -144,6 +171,9 @@ impl Log {
                 version = header_version(first);
                 reader = peek;
             }
+        }
+        if version > newest {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, NewerVersion { path: path.to_owned() }));
         }
         let mut out = Vec::new();
         loop {
@@ -166,7 +196,7 @@ impl Log {
             // An append-only handle cannot truncate on Windows; use a writer.
             OpenOptions::new().write(true).open(path)?.set_len(valid)?;
         }
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut file = crate::private_fs::options().create(true).append(true).open(path)?;
         if valid == 0
             && let Some(header) = &header
         {
@@ -211,14 +241,14 @@ impl Log {
             count += 1;
         }
         {
-            let mut f = File::create(&tmp)?;
+            let mut f = crate::private_fs::options().write(true).create(true).truncate(true).open(&tmp)?;
             f.write_all(&out)?;
             f.sync_all()?;
         }
         // Windows refuses to replace a file that is still open.
         self.file = None;
         let renamed = fs::rename(&tmp, &self.path);
-        self.file = Some(OpenOptions::new().create(true).append(true).open(&self.path)?);
+        self.file = Some(crate::private_fs::options().create(true).append(true).open(&self.path)?);
         renamed?;
         self.records = count;
         Ok(())
@@ -329,22 +359,27 @@ pub struct Store {
 impl Store {
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
-        fs::create_dir_all(dir.join("threads"))?;
-        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
+        // Owner-only from the outset: it holds every conversation.
+        crate::private_fs::create_dir_all(&dir)?;
+        crate::private_fs::create_dir_all(&dir.join("threads"))?;
+        let lock = crate::private_fs::options().create(true).truncate(false).write(true).open(dir.join("lock"))?;
         if let Err(err) = lock.try_lock() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!("another Orbit is already using {} ({err})", dir.display()),
             ));
         }
-        fs::create_dir_all(dir.join("blobs"))?;
-        let (meta, records, version) = Log::open(&dir.join("meta.log"), Some(meta_header()), legacy::decode_envelope)?;
-        if version > legacy::META_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{} was written by a newer version of Orbit; update Orbit to open it.", dir.display()),
-            ));
-        }
+        crate::private_fs::create_dir_all(&dir.join("blobs"))?;
+        let (meta, records, version) =
+            Log::open(&dir.join("meta.log"), Some(meta_header()), legacy::META_VERSION, legacy::decode_envelope).map_err(
+                |err| match NewerVersion::is(&err) {
+                    true => io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{} was written by a newer version of Orbit; update Orbit to open it.", dir.display()),
+                    ),
+                    false => err,
+                },
+            )?;
         let mut store = Self {
             _lock: FolderLock(lock),
             dir,
@@ -550,13 +585,16 @@ impl Store {
     /// Loads a thread's timeline into memory (no-op when already loaded).
     pub fn load_timeline(&mut self, id: ThreadId) -> io::Result<&Timeline> {
         if !self.open.contains_key(&id) {
-            let (mut log, records, version) = Log::open(&self.timeline_path(id), Some(timeline_header()), decode_timeline)?;
-            if version > legacy::META_VERSION {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "This thread was written by a newer version of Orbit; update Orbit to open it.",
-                ));
-            }
+            let (mut log, records, version) =
+                Log::open(&self.timeline_path(id), Some(timeline_header()), legacy::META_VERSION, decode_timeline).map_err(
+                    |err| match NewerVersion::is(&err) {
+                        true => io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "This thread was written by a newer version of Orbit; update Orbit to open it.",
+                        ),
+                        false => err,
+                    },
+                )?;
             let mut timeline = Timeline::default();
             for record in records {
                 timeline.apply(record);
@@ -686,9 +724,9 @@ impl Store {
         let hash = blake3::hash(data).to_hex().to_string();
         let path = dir.join("blobs").join(&hash[..2]).join(&hash);
         if !path.exists() {
-            fs::create_dir_all(path.parent().unwrap())?;
+            crate::private_fs::create_dir_all(path.parent().unwrap())?;
             let tmp = path.with_extension("tmp");
-            fs::write(&tmp, data)?;
+            crate::private_fs::write(&tmp, data)?;
             fs::rename(&tmp, &path)?;
         }
         Ok(Attachment { name, mime, hash, size: data.len() as u64 })
@@ -1146,8 +1184,20 @@ mod tests {
         assert_eq!(Store::scan_timeline(dir.path(), id).len(), 3);
     }
 
+    /// A newer Orbit's log: its header, then a well-formed frame whose
+    /// payload this Orbit's decoder cannot read.
+    fn newer_log(magic: &[u8]) -> Vec<u8> {
+        let mut header = magic.to_vec();
+        header.extend_from_slice(&(legacy::META_VERSION + 1).to_le_bytes());
+        let mut bytes = Vec::new();
+        write_raw_frame(&header, &mut bytes);
+        write_raw_frame(&[0xff; 24], &mut bytes);
+        bytes
+    }
+
     #[test]
     fn a_log_from_a_newer_orbit_is_refused_not_truncated() {
+        // The header alone.
         let dir = tempfile::tempdir().unwrap();
         let mut header = META_MAGIC.to_vec();
         header.extend_from_slice(&(legacy::META_VERSION + 1).to_le_bytes());
@@ -1156,6 +1206,33 @@ mod tests {
         fs::write(dir.path().join("meta.log"), &bytes).unwrap();
         assert!(Store::open(dir.path()).is_err());
         assert_eq!(fs::read(dir.path().join("meta.log")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_newer_metadata_log_with_records_is_refused_before_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = newer_log(META_MAGIC);
+        assert!(legacy::decode_envelope(legacy::META_VERSION, &[0xff; 24]).is_err(), "the payload must be unreadable here");
+        fs::write(dir.path().join("meta.log"), &bytes).unwrap();
+        let err = Store::open(dir.path()).err().expect("a newer metadata log is refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("newer version of Orbit"), "{err}");
+        assert_eq!(fs::read(dir.path().join("meta.log")).unwrap(), bytes, "the log is left byte for byte");
+    }
+
+    #[test]
+    fn a_newer_timeline_log_with_records_is_refused_before_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let id = ThreadId::new();
+        let bytes = newer_log(TIMELINE_MAGIC);
+        assert!(decode_timeline(legacy::META_VERSION, &[0xff; 24]).is_err(), "the payload must be unreadable here");
+        let path = store.timeline_path(id);
+        fs::write(&path, &bytes).unwrap();
+        let err = store.load_timeline(id).err().expect("a newer timeline log is refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("newer version of Orbit"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), bytes, "the log is left byte for byte");
     }
 
     #[test]

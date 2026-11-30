@@ -108,6 +108,12 @@ fn control_endpoint(backend: &Backend, data_dir: &std::path::Path) -> Option<orb
 fn main() {
     let data_dir: std::path::PathBuf =
         std::env::var_os("ORBIT_DATA").map(Into::into).unwrap_or_else(EngineOptions::default_data_dir);
+    // Owner-only before anything else writes there: it will hold every
+    // conversation (the log file below would otherwise create it first,
+    // with the umask's permissions).
+    if let Err(err) = orbit_core::private_fs::create_dir_all(&data_dir) {
+        eprintln!("couldn't create Orbit's data folder {}: {err}", data_dir.display());
+    }
     // The log file and the crash reporter, before anything can fail.
     diagnostics::install(&data_dir);
     // The update installer runs as this program; a just-updated Orbit that

@@ -83,7 +83,7 @@ pub fn this_launch() -> Launch {
 
 /// Becomes the data folder's Orbit, or hands `launch` to the one running.
 pub fn claim(data_dir: &Path, launch: &Launch) -> io::Result<Claim> {
-    std::fs::create_dir_all(data_dir)?;
+    orbit_core::private_fs::create_dir_all(data_dir)?;
     let lock = OpenOptions::new().create(true).truncate(false).write(true).open(data_dir.join(LOCK_FILE))?;
     if lock.try_lock().is_err() {
         forward(data_dir, launch)?;

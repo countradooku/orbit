@@ -115,7 +115,7 @@ fn load_token(data: &Path) -> std::io::Result<String> {
             return Ok(token);
         }
     }
-    std::fs::create_dir_all(data)?;
+    orbit_core::private_fs::create_dir_all(data)?;
     let token = new_token();
     write_private(&path, &token)?;
     Ok(token)
@@ -168,6 +168,11 @@ fn main() {
     if args.probe {
         println!("{}", stdio::probe_json());
         return;
+    }
+    // Owner-only before anything writes there: it holds every conversation.
+    if let Err(err) = orbit_core::private_fs::create_dir_all(&args.data) {
+        eprintln!("orbitd: couldn’t create the data folder {}: {err}", args.data.display());
+        std::process::exit(1);
     }
     if args.stdio {
         std::process::exit(stdio::run(&args.data));
