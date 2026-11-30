@@ -224,7 +224,7 @@ impl Composer {
             .small()
             .ghost()
             .label("Settings")
-            .tooltip("Settings › Agents: where Orbit looks for it, and its environment")
+            .tooltip("Open Settings; its Agents page says where Orbit looks for it, and with what environment")
             .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenSettings), cx));
         let key = format!("agent-banner-{}-{:?}", self.config.instance_id(), trouble);
         Some(
