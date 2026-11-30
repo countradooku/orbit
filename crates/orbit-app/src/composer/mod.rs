@@ -451,7 +451,9 @@ impl Composer {
         });
     }
 
-    /// Puts a message back (a failed send): its text and attachments.
+    /// Puts a message back (a failed send): its text and attachments. What
+    /// was typed since (the next draft, after a background send) stays,
+    /// below it.
     pub fn restore(composer: &Entity<Self>, text: &str, attachments: Vec<Attachment>, window: &mut Window, cx: &mut App) {
         composer.update(cx, |this, cx| {
             for a in attachments {
@@ -459,7 +461,9 @@ impl Composer {
                     this.attachments.push(a);
                 }
             }
-            this.replace_text(text, window, cx);
+            let typed = this.input.read(cx).value();
+            let text = if typed.trim().is_empty() { text.to_owned() } else { format!("{text}\n\n{typed}") };
+            this.replace_text(&text, window, cx);
         });
     }
 
