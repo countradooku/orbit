@@ -2,9 +2,10 @@
 //!
 //! Threads live in sections by what they need from you, in this order:
 //! Pinned, Needs you, Working, Recent, then the Snoozed and Settled shelves.
-//! When a thread changes section (it starts working, it asks a question, it
-//! finishes) its row arrives in the new section with a short slide and fade,
-//! so the eye can follow it; rows that did not move never animate. While the
+//! When the list changes, every row whose place changed glides from where it
+//! was to where it now is, section headers included, so the eye can follow a
+//! thread that starts working, asks a question or finishes; the row that
+//! changed section also fades in. Rows that kept their place never animate. While the
 //! pointer is over the list nothing moves at all: rows keep their places
 //! (their content stays live) and the list settles once the pointer leaves.
 //! An alternative layout groups threads by project, each project row
@@ -18,7 +19,10 @@
 //!   question with its answers, and a field to reply without opening it.
 //!
 //! Rows are virtualized (a uniform list), so a thousand threads cost what is
-//! visible. Every row has the same lanes: status, title, project, age.
+//! visible. A thread row is a small card of three lines on one leading
+//! spine: the project and age, the title with the status glyph in a fixed
+//! trailing slot, and the agent with what the thread needs. Grouped by
+//! project, the project line is the group's header instead.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -90,8 +94,9 @@ impl Section {
 enum Entry {
     Section { section: Section, count: usize, open: bool },
     Project { id: Option<ProjectId>, name: String, count: usize, open: bool },
-    /// A thread row; `compact` rows are one line (shelves).
-    Thread { id: ThreadId, compact: bool },
+    /// A thread row; `compact` rows are one line (shelves). `project` rows
+    /// carry their project's line (not under a project header).
+    Thread { id: ThreadId, compact: bool, project: bool },
 }
 
 impl Entry {
@@ -100,7 +105,8 @@ impl Entry {
         match self {
             Entry::Section { .. } | Entry::Project { .. } => 2.0,
             Entry::Thread { compact: true, .. } => 2.0,
-            Entry::Thread { compact: false, .. } => 3.25,
+            Entry::Thread { compact: false, project: true, .. } => 4.75,
+            Entry::Thread { compact: false, project: false, .. } => 3.5,
         }
     }
 }
@@ -130,27 +136,58 @@ fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &g
             (format!("Snoozed until {local}"), muted)
         }
         _ if thread.unread => ("New result".into(), theme.primary),
-        _ => {
-            let project = thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p));
-            let model = ui::model_label(&thread.config, &state.providers);
-            match project {
-                Some(p) => (format!("{} · {}", p.name, model), muted),
-                None => (model, muted),
-            }
+        // The project has a line of its own; at rest the row names the agent.
+        _ => (ui::model_label(&thread.config, &state.providers), muted),
+    }
+}
+
+/// A row's identity across rebuilds, for following it when it moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RowKey {
+    Section(Section),
+    Project(Option<ProjectId>),
+    Thread(ThreadId),
+}
+
+impl Entry {
+    fn key(&self) -> RowKey {
+        match self {
+            Entry::Section { section, .. } => RowKey::Section(*section),
+            Entry::Project { id, .. } => RowKey::Project(*id),
+            Entry::Thread { id, .. } => RowKey::Thread(*id),
         }
     }
 }
 
-/// A row that just changed section: animate its arrival.
+/// A row whose place changed: it glides from where it was.
 #[derive(Clone, Copy)]
 struct Move {
     generation: u32,
-    /// Arrived from a section above (slides down) or below (slides up).
-    from_above: bool,
+    /// Where it was relative to where it is now, in rems.
+    from: f32,
+    /// It changed section or is new to the list, so it also fades in.
+    arrived: bool,
     at: Instant,
 }
 
 const MOVE_DURATION: Duration = Duration::from_millis(220);
+/// The farthest a row travels: a jump across the whole list reads as a
+/// short glide in the right direction instead of a streak.
+const MAX_TRAVEL: f32 = 6.0;
+/// How far a row that was not on the list before (its section was closed)
+/// travels as it fades in.
+const ARRIVAL_TRAVEL: f32 = 0.75;
+
+/// A stable number for a row's animation id.
+fn row_key_hash(key: RowKey) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish() >> 8
+}
+
+/// Space between thread cards, in rems (taken from each card's slot).
+const CARD_GAP: f32 = 0.25;
 
 /// Rows chosen for a bulk action.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -217,7 +254,9 @@ pub struct Sidebar {
     search: Entity<InputState>,
     query: String,
     sections: HashMap<ThreadId, Section>,
-    moves: HashMap<ThreadId, Move>,
+    moves: HashMap<RowKey, Move>,
+    /// Each row's top at the last rebuild, in rems.
+    places: HashMap<RowKey, f32>,
     /// The pointer is over the list: rows keep their places.
     hovered: bool,
     /// A rebuild waits for the pointer to leave.
@@ -284,6 +323,7 @@ impl Sidebar {
             query: String::new(),
             sections: HashMap::new(),
             moves: HashMap::new(),
+            places: HashMap::new(),
             hovered: false,
             stale: false,
             selection: Selection::default(),
@@ -348,22 +388,22 @@ impl Sidebar {
         let mut threads: Vec<&Thread> = state.threads.values().filter(|t| !t.archived).collect();
         threads.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
 
-        // Track section changes for arrival animations.
+        // Section changes: those rows fade in as they arrive.
         let now = Instant::now();
         let first_build = self.sections.is_empty();
+        let mut arrived: HashMap<ThreadId, bool> = HashMap::new();
         for thread in &threads {
             let section = Section::of(thread);
             match self.sections.insert(thread.id, section) {
                 Some(previous) if previous != section && !first_build => {
-                    let generation = self.moves.get(&thread.id).map_or(0, |m| m.generation + 1);
-                    self.moves.insert(thread.id, Move { generation, from_above: previous < section, at: now });
+                    arrived.insert(thread.id, previous < section);
                 }
                 _ => {}
             }
         }
         let live: HashSet<ThreadId> = threads.iter().map(|t| t.id).collect();
         self.sections.retain(|id, _| live.contains(id));
-        self.moves.retain(|id, m| live.contains(id) && now.duration_since(m.at) < MOVE_DURATION * 2);
+        self.moves.retain(|_, m| now.duration_since(m.at) < MOVE_DURATION * 2);
         self.selection.retain(&live);
 
         let mut entries = Vec::new();
@@ -378,7 +418,7 @@ impl Sidebar {
                         || t.workspace.branch.as_ref().is_some_and(|b| b.to_lowercase().contains(query))
                 })
                 .collect();
-            entries.extend(hits.iter().map(|t| Entry::Thread { id: t.id, compact: false }));
+            entries.extend(hits.iter().map(|t| Entry::Thread { id: t.id, compact: false, project: true }));
         } else if self.by_project {
             // Archived projects stay out of the sidebar (Settings › Projects).
             let mut groups: Vec<(Option<ProjectId>, String)> =
@@ -395,7 +435,7 @@ impl Sidebar {
                 if open {
                     let mut in_group = in_group;
                     in_group.sort_by_key(|t| (!t.pinned, std::cmp::Reverse(t.updated_ms)));
-                    entries.extend(in_group.iter().map(|t| Entry::Thread { id: t.id, compact: false }));
+                    entries.extend(in_group.iter().map(|t| Entry::Thread { id: t.id, compact: false, project: false }));
                 }
             }
         } else {
@@ -408,11 +448,50 @@ impl Sidebar {
                 entries.push(Entry::Section { section, count: in_section.len(), open });
                 if open {
                     let compact = matches!(section, Section::Snoozed | Section::Settled);
-                    entries.extend(in_section.iter().map(|t| Entry::Thread { id: t.id, compact }));
+                    entries.extend(in_section.iter().map(|t| Entry::Thread { id: t.id, compact, project: true }));
                 }
             }
         }
+        self.track_moves(&entries, &arrived, first_build, now);
         self.entries = entries;
+    }
+
+    /// Compares each row's new place with its old one and starts a glide
+    /// for every row that moved (FLIP: it is laid out at its new place and
+    /// drawn offset back to the old one, the offset easing to zero).
+    fn track_moves(&mut self, entries: &[Entry], arrived: &HashMap<ThreadId, bool>, first_build: bool, now: Instant) {
+        let mut top = 0.0;
+        let mut places = HashMap::with_capacity(entries.len());
+        for entry in entries {
+            places.insert(entry.key(), top);
+            top += entry.height();
+        }
+        let old = std::mem::replace(&mut self.places, places);
+        if first_build {
+            return;
+        }
+        for entry in entries {
+            let key = entry.key();
+            let new = self.places[&key];
+            let changed_section = match key {
+                RowKey::Thread(id) => arrived.get(&id).copied(),
+                _ => None,
+            };
+            let (from, arrived) = match (old.get(&key), changed_section) {
+                (Some(old), changed) => ((old - new).clamp(-MAX_TRAVEL, MAX_TRAVEL), changed.is_some()),
+                // Not on the list before, from a section that was closed:
+                // arrive from the direction it came.
+                (None, Some(from_above)) => (if from_above { -ARRIVAL_TRAVEL } else { ARRIVAL_TRAVEL }, true),
+                // New to the list (a new thread or section header, a section
+                // just opened): fade in where it is.
+                (None, None) => (0.0, true),
+            };
+            if from.abs() < 0.01 && !arrived {
+                continue;
+            }
+            let generation = self.moves.get(&key).map_or(0, |m| m.generation + 1);
+            self.moves.insert(key, Move { generation, from, arrived, at: now });
+        }
     }
 
     fn save_layout(&self, cx: &mut App) {
@@ -800,6 +879,8 @@ impl Sidebar {
         let mut out = Vec::with_capacity(range.len());
         for ix in range {
             let Some(entry) = self.entries.get(ix).cloned() else { continue };
+            let card = matches!(entry, Entry::Thread { .. });
+            let key = entry.key();
             let el: AnyElement = match entry {
                 Entry::Section { section, count, open } => h_flex()
                     .id(("section", section as usize))
@@ -869,7 +950,7 @@ impl Sidebar {
                         None => row.into_any_element(),
                     }
                 }
-                Entry::Thread { id, compact } => {
+                Entry::Thread { id, compact, project: project_line } => {
                     let Some(thread) = state.threads.get(&id) else {
                         out.push(div().h(rems(entry.height())).into_any_element());
                         continue;
@@ -890,10 +971,11 @@ impl Sidebar {
                     let app = self.app.clone();
                     let menu_thread = thread.clone();
                     let age = format::relative_time(thread.updated_ms, now);
+                    // A hair shorter than its slot: the gap that separates cards.
                     let base = h_flex()
                         .id(("thread-row", id.0))
-                        .h(rems(entry.height()))
-                        .px_2()
+                        .h(rems(entry.height() - CARD_GAP))
+                        .px_2p5()
                         .gap_2p5()
                         .rounded(theme.radius_lg)
                         .border_1()
@@ -922,23 +1004,36 @@ impl Sidebar {
                             .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(age))
                     } else {
                         let (status, status_color) = status_line(thread, state, &theme);
-                        base.child(ui::Monogram::new(mark_name, mark_seed)).child(
+                        let strong = attention == Attention::Unread || attention == Attention::Waiting;
+                        let age_label = || div().flex_none().text_xs().text_color(theme.muted_foreground).child(age.clone());
+                        base.child(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .gap_0p5()
+                                .gap_1()
+                                // Where it lives, and when it last moved.
+                                .when(project_line, |el| {
+                                    el.child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(ui::Monogram::new(mark_name.clone(), mark_seed).small())
+                                            .child(div().flex_1().min_w_0().truncate().child(mark_name))
+                                            .child(age_label()),
+                                    )
+                                })
+                                // What it is, and its state in a fixed trailing slot.
                                 .child(
                                     h_flex()
-                                        .gap_2()
+                                        .gap_1p5()
                                         .child(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
                                                 .text_sm()
-                                                .when(attention == Attention::Unread || attention == Attention::Waiting, |el| {
-                                                    el.font_weight(FontWeight::SEMIBOLD)
-                                                })
+                                                .font_weight(if strong { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                                                 .when(settled && !open, |el| el.text_color(theme.muted_foreground))
                                                 .child(title),
                                         )
@@ -958,13 +1053,21 @@ impl Sidebar {
                                         .when(thread.pinned, |el| {
                                             el.child(Icon::new(Lucide::Pin).xsmall().text_color(theme.muted_foreground))
                                         })
-                                        .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(age)),
+                                        .when(!project_line, |el| el.child(age_label()))
+                                        .child(StatusGlyph::new(("glyph", id.0), thread, state)),
                                 )
+                                // Who is working on it, and what it needs.
                                 .child(
                                     h_flex()
-                                        .gap_1()
+                                        .gap_1p5()
                                         .text_xs()
-                                        .child(StatusGlyph::new(("glyph", id.0), thread, state))
+                                        .child(
+                                            h_flex()
+                                                .flex_none()
+                                                .size_4()
+                                                .justify_center()
+                                                .child(ui::provider_icon(thread.config.provider, cx).xsmall()),
+                                        )
                                         .child(div().flex_1().min_w_0().truncate().text_color(status_color).child(status))
                                         .when(thread.woke, |el| {
                                             el.child(
@@ -979,19 +1082,7 @@ impl Sidebar {
                                 ),
                         )
                     };
-                    let row = match self.moves.get(&id).copied() {
-                        Some(mv) => {
-                            let from = if mv.from_above { -1.0 } else { 1.0 };
-                            row.relative()
-                                .with_animation(
-                                    ElementId::NamedInteger("moved".into(), id.0 ^ ((mv.generation as u64) << 56)),
-                                    Animation::new(MOVE_DURATION).with_easing(ease_out_quint()),
-                                    move |el, t| el.opacity(0.35 + 0.65 * t).top(rems(0.6 * from * (1.0 - t))),
-                                )
-                                .into_any_element()
-                        }
-                        None => row.into_any_element(),
-                    };
+                    let row = row.into_any_element();
                     if compact {
                         row
                     } else {
@@ -1017,7 +1108,18 @@ impl Sidebar {
                     }
                 }
             };
-            out.push(div().px_2().child(el).into_any_element());
+            let slot = div().px_2().when(card, |el| el.py(rems(CARD_GAP / 2.))).child(el);
+            out.push(match self.moves.get(&key).copied().filter(|m| m.at.elapsed() < MOVE_DURATION) {
+                Some(mv) => {
+                    let id = ElementId::NamedInteger("moved".into(), row_key_hash(key) ^ ((mv.generation as u64) << 56));
+                    slot.relative()
+                        .with_animation(id, Animation::new(MOVE_DURATION).with_easing(ease_out_quint()), move |el, t| {
+                            el.top(rems(mv.from * (1.0 - t))).when(mv.arrived, |el| el.opacity(t))
+                        })
+                        .into_any_element()
+                }
+                None => slot.into_any_element(),
+            });
         }
         out
     }
@@ -1094,19 +1196,20 @@ impl Render for Sidebar {
             .key_context("Sidebar")
             .bg(theme.sidebar)
             .text_color(theme.sidebar_foreground)
+            // Search, with the two commands that start things beside it.
             .child(
                 h_flex()
-                    .p_2()
+                    .px_2()
+                    .pt_2()
+                    .pb_1()
                     .gap_1()
                     .child(
-                        Button::new("new-thread")
-                            .flex_1()
-                            .small()
-                            .outline()
-                            .icon(Icon::new(Lucide::SquarePen))
-                            .label("New thread")
-                            .tooltip_with_action("New thread", &NewThread, None)
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(NewThread), cx)),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.search)
+                                .small()
+                                .prefix(Icon::new(IconName::Search).xsmall().text_color(theme.muted_foreground))
+                                .cleanable(true),
+                        ),
                     )
                     .child(
                         Button::new("palette")
@@ -1115,15 +1218,15 @@ impl Render for Sidebar {
                             .icon(Lucide::Command)
                             .tooltip_with_action("Search and commands", &OpenPalette, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenPalette), cx)),
+                    )
+                    .child(
+                        Button::new("new-thread")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(Lucide::SquarePen))
+                            .tooltip_with_action("New thread", &NewThread, None)
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(NewThread), cx)),
                     ),
-            )
-            .child(
-                div().px_2().pb_1().child(
-                    Input::new(&self.search)
-                        .small()
-                        .prefix(Icon::new(IconName::Search).xsmall().text_color(theme.muted_foreground))
-                        .cleanable(true),
-                ),
             )
             .child(
                 v_flex()

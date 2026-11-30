@@ -554,11 +554,18 @@ use gpui_kit::component::Size;
 pub struct Monogram {
     name: SharedString,
     seed: u64,
+    small: bool,
 }
 
 impl Monogram {
     pub fn new(name: impl Into<SharedString>, seed: u64) -> Self {
-        Self { name: name.into(), seed }
+        Self { name: name.into(), seed, small: false }
+    }
+
+    /// The size that sits in a line of small text.
+    pub fn small(mut self) -> Self {
+        self.small = true;
+        self
     }
 }
 
@@ -579,14 +586,14 @@ impl RenderOnce for Monogram {
         let color = palette[(self.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61) as usize % palette.len()];
         h_flex()
             .flex_none()
-            .size_5()
+            .map(|el| if self.small { el.size_4() } else { el.size_5() })
             .justify_center()
-            .rounded(theme.radius * 0.75)
+            .rounded(theme.radius * if self.small { 0.5 } else { 0.75 })
             .bg(color.opacity(0.14))
             .border_1()
             .border_color(color.opacity(0.3))
             .text_color(color)
-            .text_size(rems(0.6))
+            .text_size(rems(if self.small { 0.5 } else { 0.6 }))
             .font_weight(FontWeight::BOLD)
             .child(initials(&self.name))
     }
