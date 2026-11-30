@@ -479,6 +479,21 @@ fn compacting_is_a_live_state_of_the_turn() {
 }
 
 #[test]
+fn cancelling_auto_resume_stops_waiting_and_keeps_the_queue() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "limited once");
+    h.wait("the limit", |h| matches!(h.thread(id).status, ThreadStatus::RateLimited { .. }));
+    h.send(id, "then this");
+    h.wait("the message to queue", |h| h.thread(id).queued == 1);
+    h.call(Command::CancelAutoResume { thread: id });
+    h.wait("idle", |h| h.thread(id).status == ThreadStatus::Idle);
+    assert_eq!(h.thread(id).queued, 1, "the queue waits for you");
+    let refused = h.engine.call(Command::CancelAutoResume { thread: id }).recv().unwrap();
+    assert!(refused.is_err(), "nothing to cancel any more");
+}
+
+#[test]
 fn an_agent_crash_fails_the_turn_with_its_error() {
     let mut h = Harness::new();
     let id = h.new_thread();

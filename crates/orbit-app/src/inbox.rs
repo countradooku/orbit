@@ -747,8 +747,14 @@ impl InboxView {
                     .gap_1p5()
                     .child(caption(format!("Wants to use {name}")))
                     .when(!input.trim().is_empty() && input.trim() != "{}", |el| el.child(code(clip(input, 400), 3))),
-                RequestKind::Question { question, .. } => {
-                    v_flex().child(div().text_sm().line_clamp(4).child(clip(question, 280)))
+                RequestKind::Question { header, question, options, .. } => {
+                    // The question's header, and the first option's preview.
+                    let preview = options.iter().find(|o| !o.preview.trim().is_empty());
+                    v_flex()
+                        .gap_1p5()
+                        .when(!header.is_empty(), |el| el.child(caption(header.clone())))
+                        .child(div().text_sm().line_clamp(4).child(clip(question, 280)))
+                        .when_some(preview, |el, o| el.child(muted(format!("Preview · {}", o.label))).child(code(clip(&o.preview, 400), 6)))
                 }
                 RequestKind::Plan { plan } => v_flex()
                     .gap_1p5()

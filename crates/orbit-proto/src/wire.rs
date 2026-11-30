@@ -411,6 +411,10 @@ pub enum Command {
     /// Branches, commit, pull, sync, publish and init on a thread's
     /// checkout; see [`crate::GitCommand`].
     Git(crate::git::GitCommand),
+    /// A thread waiting out a usage limit stops waiting: it is not retried
+    /// at the reset, and what it queued stays queued until sent. Refused
+    /// when the thread is not waiting for a limit.
+    CancelAutoResume { thread: ThreadId },
 }
 
 /// Storage upkeep on request (Settings › Maintenance).

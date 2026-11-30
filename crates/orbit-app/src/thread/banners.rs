@@ -3,8 +3,9 @@
 //!
 //! * Stop did not take: after a few seconds, say so and offer Force stop
 //!   (ends the agent's process; the thread resumes on the next message).
-//! * A usage limit: when it resets, that Orbit retries the turn then, and
-//!   Retry now or Snooze until then.
+//! * A usage limit: when it resets, that Orbit resumes the turn then, and
+//!   Resume now, Snooze until then (Wake now once snoozed) and Cancel
+//!   auto-resume.
 //! * A failed turn: the error, Retry and Copy.
 
 use std::time::Duration;
@@ -55,8 +56,8 @@ pub fn banner(status: &ThreadStatus, stop_waited: Option<Duration>) -> Option<Ba
 }
 
 /// `offer` holds extra actions for a usage limit: continuing on another
-/// account (`crate::usage::failover`).
-pub fn render(banner: &Banner, offer: Option<AnyElement>, cx: &mut Context<ThreadView>) -> AnyElement {
+/// account (`crate::usage::failover`). `snoozed`: the thread is snoozed.
+pub fn render(banner: &Banner, offer: Option<AnyElement>, snoozed: bool, cx: &mut Context<ThreadView>) -> AnyElement {
     let theme = cx.theme().clone();
     let (icon, color, title, detail): (Icon, Hsla, String, Option<String>) = match banner {
         Banner::Unresponsive(waited) => (
@@ -76,7 +77,7 @@ pub fn render(banner: &Banner, offer: Option<AnyElement>, cx: &mut Context<Threa
                 "The provider didn’t say when it resets. Retry when you’re ready.".into()
             } else {
                 format!(
-                    "{} ({}). Orbit retries this turn then, and sends anything you queue after it.",
+                    "{} ({}). Orbit resumes this turn then, and sends anything you queue after it.",
                     format::resets_at(*resets, now_ms()),
                     format::timestamp(*resets, now_ms())
                 )
@@ -103,22 +104,43 @@ pub fn render(banner: &Banner, offer: Option<AnyElement>, cx: &mut Context<Threa
             let resets = *resets;
             h_flex()
                 .gap_1()
-                .when(resets > now_ms(), |el| {
+                .flex_wrap()
+                .justify_end()
+                .child(
+                    Button::new("cancel-auto-resume")
+                        .small()
+                        .ghost()
+                        .label("Cancel auto-resume")
+                        .tooltip("Don’t resume at the reset; your queued messages wait for you")
+                        .on_click(cx.listener(|this, _, window, cx| this.cancel_auto_resume(window, cx))),
+                )
+                .when(snoozed, |el| {
+                    el.child(
+                        Button::new("wake-now")
+                            .small()
+                            .ghost()
+                            .label("Wake now")
+                            .tooltip("Show this thread again now; it still resumes at the reset")
+                            .on_click(cx.listener(|this, _, window, cx| this.wake(window, cx))),
+                    )
+                })
+                .when(!snoozed && resets > now_ms(), |el| {
                     el.child(
                         Button::new("snooze-reset")
                             .small()
                             .ghost()
-                            .label("Snooze until then")
-                            .tooltip("Hide this thread until the limit resets; it comes back when it runs")
+                            .label("Snooze until reset")
+                            .tooltip("Hide this thread until the limit resets; it comes back when it resumes")
                             .on_click(cx.listener(move |this, _, window, cx| this.snooze_until(resets, window, cx))),
                     )
                 })
                 .child(
-                    Button::new("retry-now")
+                    Button::new("resume-now")
                         .small()
                         .outline()
                         .icon(IconName::RefreshCw)
-                        .label("Retry now")
+                        .label("Resume now")
+                        .tooltip("Send the limited turn again now")
                         .on_click(cx.listener(|this, _, window, cx| this.retry(window, cx))),
                 )
                 .children(offer)

@@ -791,6 +791,7 @@ impl Orchestrator {
             Command::Interrupt { thread } => self.interrupt(thread),
             Command::ForceStop { thread } => self.force_stop(thread),
             Command::Retry { thread } => self.retry(thread),
+            Command::CancelAutoResume { thread } => self.cancel_auto_resume(thread),
             Command::ReadBlob { hash } => futures_block_on(self.read_blob(hash)),
             Command::Resolve { thread, request, decision } => self.resolve_guarded(thread, request, decision),
             Command::Search { query, limit } => {

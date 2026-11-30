@@ -101,6 +101,19 @@ impl Orchestrator {
         }
     }
 
+    /// Stops waiting for the usage limit: the reset no longer retries the
+    /// turn (its timer finds the thread idle) and the queue waits for you.
+    pub(crate) fn cancel_auto_resume(&mut self, thread_id: ThreadId) -> CommandResult {
+        let limited =
+            matches!(self.store.thread(thread_id).map(|t| &t.status), Some(ThreadStatus::RateLimited { .. }));
+        if !limited {
+            return Err("This thread isn’t waiting for a usage limit.".into());
+        }
+        self.update_thread(thread_id, |t| t.status = ThreadStatus::Idle);
+        self.notice(thread_id, NoticeLevel::Info, "Auto-resume cancelled. Retry the turn, or send a message, when you’re ready.".into());
+        Ok(Reply::Done)
+    }
+
     /// Reads a blob on the blocking pool. Only well-formed content hashes are
     /// accepted, so a remote client cannot name a path outside the store.
     pub(crate) fn read_blob(&self, hash: String) -> Deferred {

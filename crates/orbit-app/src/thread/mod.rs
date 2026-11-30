@@ -532,6 +532,17 @@ impl ThreadView {
         self.app.update(cx, |app, cx| app.run(Command::UpdateThread { id: self.id, patch }, window, cx));
     }
 
+    /// The thread stops waiting for its usage limit.
+    fn cancel_auto_resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.app.update(cx, |app, cx| app.run(Command::CancelAutoResume { thread: self.id }, window, cx));
+    }
+
+    /// Ends the thread's snooze now.
+    fn wake(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let patch = ThreadPatch { snooze_until: Some(None), ..Default::default() };
+        self.app.update(cx, |app, cx| app.run(Command::UpdateThread { id: self.id, patch }, window, cx));
+    }
+
     fn dismiss_banner(&mut self, cx: &mut Context<Self>) {
         let status = self.thread(cx).map(|t| t.status.clone()).unwrap_or_default();
         self.dismissed = banners::banner(&status, None).map(|b| b.key());
@@ -973,6 +984,11 @@ impl ThreadView {
                     self.debug_revive = true;
                     self.scroller.update(cx, |s, cx| s.remeasure(cx));
                 }
+                // The loading skeleton, until the next change arrives.
+                _ if step == "loading" => {
+                    self.loaded = false;
+                    cx.notify();
+                }
                 // The first subagent's transcript.
                 _ if step == "subagent" => {
                     if let Some(item) = items.iter().find(|i| matches!(&i.body, ItemBody::Tool(c) if c.kind == ToolKind::Task)) {
@@ -1031,8 +1047,14 @@ impl ThreadView {
                     let questions: Vec<questions::Question> = items
                         .iter()
                         .filter_map(|i| match &i.body {
-                            ItemBody::Request(AgentRequest { id, kind: RequestKind::Question { question, options, multi_select, .. }, .. }) => {
-                                Some(questions::Question { request: *id, text: question.clone(), options: options.clone(), multi: *multi_select })
+                            ItemBody::Request(AgentRequest { id, kind: RequestKind::Question { header, question, options, multi_select }, .. }) => {
+                                Some(questions::Question {
+                                    request: *id,
+                                    header: header.clone(),
+                                    text: question.clone(),
+                                    options: options.clone(),
+                                    multi: *multi_select,
+                                })
                             }
                             _ => None,
                         })
@@ -1505,7 +1527,43 @@ impl ThreadView {
             return None;
         }
         let offer = matches!(banner, banners::Banner::Limit(_)).then(|| crate::usage::failover::offer(&thread, &self.app, cx)).flatten();
-        Some(banners::render(&banner, offer, cx))
+        let snoozed = thread.snoozed_until.is_some_and(|until| until > now_ms());
+        Some(banners::render(&banner, offer, snoozed, cx))
+    }
+}
+
+impl ThreadView {
+    /// The empty thread's heading names where the agent will work.
+    fn empty_copy(&self, cx: &App) -> (String, &'static str) {
+        let state = self.app.read(cx).state();
+        let project = self.thread(cx).and_then(|t| t.project).and_then(|p| state.projects.iter().find(|x| x.id == p));
+        match project {
+            Some(p) => (
+                format!("What should we do in {}?", p.name),
+                "Describe the change you want. The agent works in this project and shows every step here.",
+            ),
+            None => ("What should we do?".to_owned(), "Describe what you need. The agent works in a scratch folder and shows every step here."),
+        }
+    }
+
+    /// Three bars where the thread's first lines will be, while it loads.
+    fn render_loading(&self, column: Length, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let bar = |width: f32| -> AnyElement {
+            if ui::motion(cx) {
+                gpui_kit::component::skeleton::Skeleton::new().w(relative(width)).h_4().rounded(theme.radius).into_any_element()
+            } else {
+                div().w(relative(width)).h_4().rounded(theme.radius).bg(theme.skeleton).into_any_element()
+            }
+        };
+        h_flex()
+            .flex_1()
+            .items_start()
+            .justify_center()
+            .px_4()
+            .pt_8()
+            .child(v_flex().id("timeline-loading").w_full().max_w(column).gap_3().child(bar(0.45)).child(bar(0.8)).child(bar(0.6)))
+            .into_any_element()
     }
 }
 
@@ -1562,16 +1620,10 @@ impl Render for ThreadView {
         let conversation = v_flex()
             .size_full()
             .child(if empty {
-                ui::empty_state(
-                    Icon::new(Lucide::MessageSquare),
-                    "Start the conversation",
-                    "Describe the change you want. The agent works in this project and shows every step here.",
-                    None,
-                    cx,
-                )
-                .into_any_element()
+                let (title, help) = self.empty_copy(cx);
+                ui::empty_state(Icon::new(Lucide::MessageSquare), title, help, None, cx).into_any_element()
             } else if !self.loaded {
-                div().flex_1().into_any_element()
+                self.render_loading(column, cx)
             } else {
                 ui::focus_ring(
                     div()
