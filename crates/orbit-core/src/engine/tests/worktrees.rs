@@ -269,3 +269,31 @@ fn archiving_lets_a_clean_worktree_go_with_its_thread() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(dirty_tree.exists(), "archiving never takes uncommitted changes");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_tested_command_runs_once_in_the_project_folder_with_its_environment() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    let h = Harness::new();
+    let project = add_project(&h, repo.path());
+    let config = ProjectConfig { env: vec![EnvVar { name: "GREETING".into(), value: "hello".into() }], ..Default::default() };
+    h.call(Command::Workspace(WorkspaceCommand::SetConfig { project, config: Box::new(config) }));
+
+    let tried = |command: &str| match h.call(Command::Workspace(WorkspaceCommand::TryCommand { project, command: command.into() })) {
+        Reply::Workspace(WorkspaceReply::Tried(tried)) => *tried,
+        other => panic!("{other:?}"),
+    };
+    let done = tried("ls; echo \"$GREETING on $PORT\"; exit 4");
+    assert_eq!(done.code, Some(4));
+    assert!(!done.still_running);
+    assert!(done.output.contains("README.md"), "runs in the project folder: {:?}", done.output);
+    assert!(done.output.contains("hello on "), "{:?}", done.output);
+    let port: u16 = done.output.lines().last().unwrap().rsplit(' ').next().unwrap().parse().expect("a PORT");
+    assert!(port > 0);
+
+    // Success, and an empty command is refused.
+    let ok = tried("true");
+    assert_eq!(ok.code, Some(0));
+    assert_eq!(h.engine.call(Command::Workspace(WorkspaceCommand::TryCommand { project, command: "  ".into() })).recv().unwrap(), Err("Enter a command to test.".into()));
+}

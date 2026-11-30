@@ -354,6 +354,29 @@ pub enum WorkspaceCommand {
     /// month, read from their session history (never changed), that are not
     /// projects yet. Replies [`WorkspaceReply::Repos`].
     FindRepos,
+    /// Runs `command` once in the project's folder, through the user's
+    /// shell with the project's environment and a free `PORT`: the script
+    /// editor's Test. A command still running after [`TRY_SECONDS`] (a dev
+    /// server) is stopped, and what it printed so far comes back. Replies
+    /// [`WorkspaceReply::Tried`].
+    TryCommand { project: ProjectId, command: String },
+}
+
+/// How long [`WorkspaceCommand::TryCommand`] lets a command run.
+pub const TRY_SECONDS: u64 = 8;
+
+/// What a [`WorkspaceCommand::TryCommand`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct TriedCommand {
+    /// Its exit code; `None` when it still ran (and was stopped) or a
+    /// signal ended it.
+    pub code: Option<i32>,
+    /// It still ran after [`TRY_SECONDS`] and was stopped.
+    pub still_running: bool,
+    /// The end of what it printed (both streams, escapes removed).
+    pub output: String,
+    pub ms: u64,
 }
 
 /// Where a new thread works; see [`crate::Command::CreateThreadAt`].
@@ -418,6 +441,7 @@ pub enum WorkspaceReply {
     Worktrees(Vec<WorktreeEntry>),
     /// Newest first.
     Repos(Vec<FoundRepo>),
+    Tried(Box<TriedCommand>),
 }
 
 /// Replaces `$PORT` / `${PORT}` in a target's address with the worktree's

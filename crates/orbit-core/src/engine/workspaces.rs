@@ -20,10 +20,13 @@
 //!   [`worktrees`]).
 //! * **History**: repositories other agents worked in, for the welcome
 //!   page (see [`history`]).
+//! * **Test** in the script editor runs a command once, bounded (see
+//!   [`try_command`]).
 
 pub(crate) mod fs;
 mod history;
 mod import;
+mod try_command;
 pub(crate) mod worktrees;
 
 use std::collections::HashMap;
@@ -130,7 +133,33 @@ impl Orchestrator {
                     .map_err(|e| format!("Couldn’t read the agents’ history: {e}"))
                 }))
             }
+            WorkspaceCommand::TryCommand { project, command } => self.try_command(project, command),
         }
+    }
+
+    /// Runs a command once in the project's folder for the script editor.
+    fn try_command(&self, id: ProjectId, command: String) -> Outcome {
+        let Some(project) = self.store.project(id) else { return Outcome::Ready(Err("That project no longer exists.".into())) };
+        if command.trim().is_empty() {
+            return Outcome::Ready(Err("Enter a command to test.".into()));
+        }
+        let mut env = vec![("ORBIT_ROOT_PATH".to_owned(), project.path.clone())];
+        // A server started with `--port $PORT` gets a port nothing uses.
+        if let Some(port) = std::net::TcpListener::bind(("127.0.0.1", 0)).ok().and_then(|l| l.local_addr().ok()).map(|a| a.port()) {
+            env.push(("PORT".into(), port.to_string()));
+        }
+        env.extend(self.project_config(id).env.into_iter().map(|v| (v.name, v.value)));
+        let shell = super::cli::command_shell(&command);
+        let spec = try_command::TryRun {
+            program: shell.program().to_owned(),
+            args: shell.arguments().to_vec(),
+            cwd: PathBuf::from(&project.path),
+            env,
+            limit: std::time::Duration::from_secs(TRY_SECONDS),
+        };
+        Outcome::Deferred(Box::pin(async move {
+            try_command::run(spec).await.map(|tried| Reply::Workspace(WorkspaceReply::Tried(Box::new(tried))))
+        }))
     }
 
     /// The folder a root names.
