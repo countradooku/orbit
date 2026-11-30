@@ -215,9 +215,10 @@ impl Composer {
             Button::new("stop")
                 .danger()
                 .icon(Icon::new(IconName::Square))
+                // Loading is as inert as disabled but keeps the red, so a
+                // pending stop still reads as Stop.
                 .loading(stopping)
                 .rounded(ButtonRounded::Size(px(999.)))
-                .disabled(stopping)
                 .map(|b| {
                     if stopping {
                         b.label("Stopping…")
