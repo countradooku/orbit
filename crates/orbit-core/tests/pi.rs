@@ -114,10 +114,9 @@ async fn extension_questions_become_requests() {
             {"send": {"type": "agent_end"}}
         ]}),
     );
-    let (session, rx) = fake.start(ProviderKind::Pi, fake.spec(ThreadConfig { provider: ProviderKind::Pi, ..Default::default() }));
+    let (session, rx) = fake.start(ProviderKind::Pi, fake.spec(pi_config()));
     session.send(SessionInput::Prompt { uuid: "u1".into(), text: "clean".into(), attachments: vec![], steer: false });
     let events = until(&rx, |e| matches!(e, AgentEvent::Request { .. })).await;
-    assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("without asking"))), "Pi's lack of approvals is said once");
     let AgentEvent::Request { provider_ref, kind } = events.last().unwrap().clone() else { panic!() };
     assert_eq!(kind, RequestKind::Tool { name: "Allow bash?".into(), input: "rm -rf build".into() });
     session.send(SessionInput::Resolve { provider_ref, decision: Decision::Allow });
@@ -125,6 +124,127 @@ async fn extension_questions_become_requests() {
     let answer = &fake.sent("type", "extension_ui_response")[0];
     assert_eq!(str_at(answer, &["id"]), Some("q1"));
     assert_eq!(answer.get("confirmed").and_then(|v| v.as_bool()), Some(true));
+    session.send(SessionInput::Shutdown);
+}
+
+fn consent_script() -> Value {
+    json!({"protocol": "pi", "handlers": handlers(), "steps": [
+        {"expect": "prompt", "result": {}},
+        {"send": {"type": "agent_start"}},
+        {"send": {"type": "agent_end"}}
+    ]})
+}
+
+fn ask_config(access: Access) -> ThreadConfig {
+    ThreadConfig { access, ..pi_config() }
+}
+
+/// The session's first request: Orbit's consent card.
+async fn consent_request(rx: &Events) -> (Vec<AgentEvent>, String, RequestKind) {
+    let events = until(rx, |e| matches!(e, AgentEvent::Request { .. })).await;
+    let AgentEvent::Request { provider_ref, kind } = events.last().unwrap().clone() else { panic!() };
+    (events, provider_ref, kind)
+}
+
+#[tokio::test]
+async fn ask_holds_the_prompt_until_the_user_accepts_full_access() {
+    let fake = Fake::new("pi", consent_script());
+    let (session, rx) = fake.start(ProviderKind::Pi, fake.spec(ask_config(Access::Ask)));
+    session.send(SessionInput::Prompt { uuid: "u1".into(), text: "deploy".into(), attachments: vec![], steer: false });
+    let (events, provider_ref, kind) = consent_request(&rx).await;
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnStarted { prompt: Some(u) } if u == "u1")));
+    let RequestKind::Tool { input, .. } = &kind else { panic!("{kind:?}") };
+    assert!(input.contains("Ask first") && input.contains("without asking"), "{input}");
+    // Give a prompt that skipped the consent time to arrive; none may.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(fake.sent("type", "prompt").is_empty(), "no prompt before consent: {:#?}", fake.received());
+    // A steer while waiting must not slip past the card either.
+    session.send(SessionInput::Prompt { uuid: "u2".into(), text: "and this".into(), attachments: vec![], steer: true });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(fake.sent("type", "prompt").is_empty(), "a steer waits for consent too");
+
+    session.send(SessionInput::Resolve { provider_ref, decision: Decision::AllowForSession });
+    until(&rx, finished).await;
+    let prompts = fake.sent("type", "prompt");
+    assert_eq!(str_at(&prompts[0], &["message"]), Some("deploy"));
+    session.send(SessionInput::Shutdown);
+}
+
+#[tokio::test]
+async fn denying_consent_leaves_the_prompt_unsent() {
+    let fake = Fake::new("pi", consent_script());
+    let (session, rx) = fake.start(ProviderKind::Pi, fake.spec(ask_config(Access::AutoEdit)));
+    session.send(SessionInput::Prompt { uuid: "u1".into(), text: "rm -rf".into(), attachments: vec![], steer: false });
+    let (_, provider_ref, _) = consent_request(&rx).await;
+    session.send(SessionInput::Resolve { provider_ref, decision: Decision::Deny { feedback: String::new() } });
+    let events = until(&rx, finished).await;
+    assert!(matches!(events.last(), Some(AgentEvent::TurnFinished { outcome: TurnOutcome::Interrupted, .. })));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(fake.sent("type", "prompt").is_empty(), "a denied prompt never reaches Pi: {:#?}", fake.received());
+    session.send(SessionInput::Shutdown);
+}
+
+#[tokio::test]
+async fn stopping_while_consent_is_pending_leaves_the_prompt_unsent() {
+    let fake = Fake::new("pi", consent_script());
+    let (session, rx) = fake.start(ProviderKind::Pi, fake.spec(ask_config(Access::Ask)));
+    session.send(SessionInput::Prompt { uuid: "u1".into(), text: "go".into(), attachments: vec![], steer: false });
+    let (_, provider_ref, _) = consent_request(&rx).await;
+    session.send(SessionInput::Interrupt);
+    let events = until(&rx, finished).await;
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::RequestWithdrawn { provider_ref: r } if *r == provider_ref)));
+    assert!(matches!(events.last(), Some(AgentEvent::TurnFinished { outcome: TurnOutcome::Interrupted, .. })));
+    assert!(fake.sent("type", "prompt").is_empty());
+    assert!(fake.sent("type", "abort").is_empty(), "Pi had nothing to abort");
+    session.send(SessionInput::Shutdown);
+}
+
+#[tokio::test]
+async fn allowing_once_asks_again_for_the_next_prompt() {
+    let fake = Fake::new(
+        "pi",
+        json!({"protocol": "pi", "handlers": handlers(), "steps": [
+            {"expect": "prompt", "result": {}},
+            {"send": {"type": "agent_end"}}
+        ]}),
+    );
+    let (session, rx) = fake.start(ProviderKind::Pi, fake.spec(ask_config(Access::Ask)));
+    session.send(SessionInput::Prompt { uuid: "u1".into(), text: "one".into(), attachments: vec![], steer: false });
+    let (_, provider_ref, _) = consent_request(&rx).await;
+    session.send(SessionInput::Resolve { provider_ref, decision: Decision::Allow });
+    until(&rx, finished).await;
+    session.send(SessionInput::Prompt { uuid: "u2".into(), text: "two".into(), attachments: vec![], steer: false });
+    consent_request(&rx).await;
+    assert_eq!(fake.sent("type", "prompt").len(), 1, "the second prompt waits for its own consent");
+    session.send(SessionInput::Shutdown);
+}
+
+#[tokio::test]
+async fn readonly_limits_pi_to_its_read_only_tools_without_asking() {
+    let fake = Fake::new("pi", consent_script());
+    let (session, rx) = fake.start(ProviderKind::Pi, fake.spec(ask_config(Access::Readonly)));
+    session.send(SessionInput::Prompt { uuid: "u1".into(), text: "review".into(), attachments: vec![], steer: false });
+    let events = until(&rx, finished).await;
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::Request { .. })), "enforced, so nothing to consent to");
+    let args = fake.args();
+    let at = args.iter().position(|a| a == "--tools").expect("--tools passed");
+    assert_eq!(args[at + 1], provider::pi::READONLY_TOOLS);
+    assert_eq!(fake.sent("type", "prompt").len(), 1);
+    session.send(SessionInput::Shutdown);
+}
+
+#[tokio::test]
+async fn readonly_asks_when_the_users_arguments_choose_the_tools() {
+    let fake = Fake::new("pi", consent_script());
+    let mut spec = fake.spec(ask_config(Access::Readonly));
+    spec.args = vec!["--tools".into(), "read,bash".into()];
+    let (session, rx) = fake.start(ProviderKind::Pi, spec);
+    session.send(SessionInput::Prompt { uuid: "u1".into(), text: "review".into(), attachments: vec![], steer: false });
+    let (_, _, kind) = consent_request(&rx).await;
+    let RequestKind::Tool { input, .. } = &kind else { panic!() };
+    assert!(input.contains("Readonly"), "{input}");
+    assert_eq!(fake.args().iter().filter(|a| *a == "--tools").count(), 1, "the user's choice is not overridden");
+    assert!(fake.sent("type", "prompt").is_empty());
     session.send(SessionInput::Shutdown);
 }
 

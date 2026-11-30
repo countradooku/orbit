@@ -13,9 +13,14 @@
 //! * Stop is `abort`; the turn stays open until Pi reports it ended
 //!   (`agent_end` / `agent_settled`), and Pi is killed only if it never does.
 //! * Pi has no approval protocol of its own; its extensions can ask through
-//!   `extension_ui_request`, which becomes an ordinary request card. A thread
-//!   that is not on full access is told once that Pi runs tools without
-//!   asking.
+//!   `extension_ui_request`, which becomes an ordinary request card.
+//! * Access levels are enforced where Pi can enforce them and consented to
+//!   where it cannot. A Readonly thread starts Pi with only its read-only
+//!   tools (`--tools read,grep,find,ls`). Any other level short of Full
+//!   (Ask, Auto-edit, or Readonly when the tools could not be limited) holds
+//!   the prompt behind a request card before anything reaches Pi: approving
+//!   sends it, denying cancels it unsent. "Allow for session" covers the
+//!   rest of the session, until the access level changes.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -36,6 +41,17 @@ const ABORT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pi's thinking levels, lowest first.
 const THINKING: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh"];
 pub const OPT_THINKING: &str = "thinking";
+/// Pi's built-in tools that cannot change anything.
+pub const READONLY_TOOLS: &str = "read,grep,find,ls";
+/// The `provider_ref` prefix of Orbit's own consent requests (Pi's own
+/// extension questions use Pi's ids).
+const CONSENT_REF: &str = "orbit-pi-consent-";
+
+/// Whether the user's own arguments already choose Pi's tools, in which
+/// case Orbit does not override them.
+fn args_choose_tools(args: &[String]) -> bool {
+    args.iter().any(|a| matches!(a.as_str(), "--tools" | "-t" | "--no-tools" | "-nt") || a.starts_with("--tools="))
+}
 
 pub type Inputs = crossfire::AsyncRx<crossfire::mpsc::Array<SessionInput>>;
 
@@ -155,6 +171,9 @@ pub async fn probe(binary: Option<PathBuf>, args: &[String], env: &[(String, Str
     }
 }
 
+/// A prompt waiting to go to Pi: (uuid, text, attachments).
+type Queued = (String, String, Vec<PromptAttachment>);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Call {
     State,
@@ -190,7 +209,7 @@ struct Session {
     models: Vec<ModelInfo>,
     model: Option<String>,
     thinking: Option<String>,
-    queue: VecDeque<(String, String, Vec<PromptAttachment>)>,
+    queue: VecDeque<Queued>,
     turn: Option<Turn>,
     /// Assistant messages seen this session, to keep block ids unique.
     message_seq: u64,
@@ -199,7 +218,15 @@ struct Session {
     tools: HashMap<String, ToolRun>,
     /// Pending extension questions: provider_ref → (pi id, method).
     asks: HashMap<String, (String, String)>,
-    warned: bool,
+    /// Pi was started with only its read-only tools.
+    readonly_tools: bool,
+    /// The user accepted that Pi runs tools without asking, for the rest of
+    /// the session (until the access level changes).
+    consented: bool,
+    /// A prompt held until the user answers the consent request
+    /// `provider_ref`. Nothing of it has reached Pi.
+    held: Option<(String, Queued)>,
+    consent_seq: u64,
 }
 
 pub async fn run(spec: SessionSpec, events: EventSender, inputs: Inputs) {
@@ -216,6 +243,11 @@ pub async fn run(spec: SessionSpec, events: EventSender, inputs: Inputs) {
     if let Some(file) = spec.resume.as_ref().filter(|f| Path::new(f).is_file()) {
         argv.extend(["--session".to_owned(), file.clone()]);
         resumed = true;
+    }
+    // Readonly is the one level Pi can enforce itself: limit its tools.
+    let readonly_tools = spec.config.access == Access::Readonly && !args_choose_tools(&spec.args);
+    if readonly_tools {
+        argv.extend(["--tools".to_owned(), READONLY_TOOLS.to_owned()]);
     }
     argv.extend(spec.args.iter().cloned());
     let (pipe, mut lines) = match Pipe::spawn("Pi", &binary, &argv, &spec.cwd, &spec.env, false) {
@@ -241,7 +273,10 @@ pub async fn run(spec: SessionSpec, events: EventSender, inputs: Inputs) {
         blocks: HashMap::new(),
         tools: HashMap::new(),
         asks: HashMap::new(),
-        warned: false,
+        readonly_tools,
+        consented: false,
+        held: None,
+        consent_seq: 0,
     };
     if session.spec.resume.is_some() && !resumed {
         session.emit(AgentEvent::Notice {
@@ -295,7 +330,9 @@ impl Session {
     fn on_input(&mut self, input: SessionInput) {
         match input {
             SessionInput::Prompt { uuid, text, attachments, steer } => {
-                if self.ready && self.turn.is_some() && steer {
+                // While consent is pending Pi is idle: a steer would start a
+                // turn of its own, so it waits in the queue instead.
+                if self.ready && self.turn.is_some() && steer && self.held.is_none() {
                     let mut fields = prompt_fields(&text, &attachments);
                     fields.as_object_mut().unwrap().insert("streamingBehavior", Value::from("steer"));
                     self.call("prompt", fields, Call::Steer, Some(uuid));
@@ -305,6 +342,11 @@ impl Session {
                 }
             }
             SessionInput::Interrupt => {
+                if self.held.is_some() {
+                    // Nothing reached Pi: cancel the held prompt here.
+                    self.cancel_held(TurnOutcome::Interrupted);
+                    return;
+                }
                 if let Some(turn) = self.turn.as_mut()
                     && turn.abort_deadline.is_none()
                 {
@@ -314,6 +356,10 @@ impl Session {
                 }
             }
             SessionInput::Resolve { provider_ref, decision } => {
+                if self.held.as_ref().is_some_and(|(r, _)| *r == provider_ref) {
+                    self.on_consent(decision);
+                    return;
+                }
                 let Some((id, method)) = self.asks.remove(&provider_ref) else { return };
                 let response = match (method.as_str(), decision) {
                     ("confirm", Decision::Allow | Decision::AllowForSession) => json!({"confirmed": true}),
@@ -325,6 +371,16 @@ impl Session {
                 self.ui_response(&id, response);
             }
             SessionInput::Configure(config) => {
+                if config.access != self.spec.config.access {
+                    // Consent was given for the level it was asked under.
+                    self.consented = false;
+                    if self.readonly_tools && config.access != Access::Readonly {
+                        self.emit(AgentEvent::Notice {
+                            level: NoticeLevel::Info,
+                            text: "Pi keeps its read-only tools until this session restarts.".into(),
+                        });
+                    }
+                }
                 self.spec.config = config;
                 self.apply_config();
             }
@@ -374,21 +430,81 @@ impl Session {
         }
     }
 
+    /// Whether a prompt needs the user's consent before it reaches Pi: the
+    /// thread's access level is narrower than what Pi will actually do.
+    fn needs_consent(&self) -> bool {
+        match self.spec.config.access {
+            Access::Full => false,
+            // Pi with only read-only tools is at least as narrow as any level.
+            _ if self.readonly_tools => false,
+            _ => !self.consented,
+        }
+    }
+
     fn start_next(&mut self) {
         if !self.ready || self.turn.is_some() {
             return;
         }
         let Some((uuid, text, attachments)) = self.queue.pop_front() else { return };
-        if !self.warned && self.spec.config.access != Access::Full {
-            self.warned = true;
-            self.emit(AgentEvent::Notice {
-                level: NoticeLevel::Info,
-                text: "Pi runs its tools without asking first; its extensions can still ask you questions.".into(),
-            });
-        }
-        self.call("prompt", prompt_fields(&text, &attachments), Call::Prompt, Some(uuid.clone()));
         self.turn = Some(Turn { started: Instant::now(), usage: Usage::default(), abort_deadline: None, failure: None });
-        self.emit(AgentEvent::TurnStarted { prompt: Some(uuid) });
+        self.emit(AgentEvent::TurnStarted { prompt: Some(uuid.clone()) });
+        if self.needs_consent() {
+            self.consent_seq += 1;
+            let provider_ref = format!("{CONSENT_REF}{}", self.consent_seq);
+            let level = self.spec.config.access.label();
+            let input = if self.spec.config.access == Access::Readonly {
+                format!(
+                    "This thread is set to {level}, but this Pi session can't be limited to read-only tools \
+                     (they were chosen in its arguments, or the level changed after it started). \
+                     Pi has no approval step: it runs shell commands and edits files without asking.\n\n\
+                     Approve to send this prompt with full access. Deny to cancel it; nothing is sent to Pi."
+                )
+            } else {
+                format!(
+                    "This thread is set to {level}, but Pi has no approval step: it runs shell commands and \
+                     edits files without asking. Orbit can't enforce {level} for Pi.\n\n\
+                     Approve to send this prompt with full access, or allow it for the rest of the session. \
+                     Deny to cancel it; nothing is sent to Pi."
+                )
+            };
+            self.held = Some((provider_ref.clone(), (uuid, text, attachments)));
+            self.emit(AgentEvent::Request {
+                provider_ref,
+                // Reads "Use Pi without approvals?" on the request card.
+                kind: RequestKind::Tool { name: "Pi without approvals".into(), input },
+            });
+            return;
+        }
+        self.send_prompt(uuid, text, attachments);
+    }
+
+    fn send_prompt(&mut self, uuid: String, text: String, attachments: Vec<PromptAttachment>) {
+        self.call("prompt", prompt_fields(&text, &attachments), Call::Prompt, Some(uuid));
+    }
+
+    /// The user's answer to a consent request.
+    fn on_consent(&mut self, decision: Decision) {
+        match decision {
+            Decision::Allow | Decision::AllowForSession => {
+                self.consented |= decision == Decision::AllowForSession;
+                let Some((_, (uuid, text, attachments))) = self.held.take() else { return };
+                self.send_prompt(uuid, text, attachments);
+            }
+            Decision::Deny { .. } | Decision::Answer { .. } => self.cancel_held(TurnOutcome::Interrupted),
+        }
+    }
+
+    /// Ends the turn of a held prompt without sending it.
+    fn cancel_held(&mut self, outcome: TurnOutcome) {
+        let Some((provider_ref, _)) = self.held.take() else { return };
+        self.emit(AgentEvent::RequestWithdrawn { provider_ref });
+        self.emit(AgentEvent::Notice {
+            level: NoticeLevel::Info,
+            text: "The prompt was cancelled; nothing was sent to Pi.".into(),
+        });
+        let Some(turn) = self.turn.take() else { return };
+        self.emit(AgentEvent::TurnFinished { outcome, usage: turn.usage, duration_ms: turn.started.elapsed().as_millis() as u64 });
+        self.start_next();
     }
 
     fn finish(&mut self, outcome: TurnOutcome) {
