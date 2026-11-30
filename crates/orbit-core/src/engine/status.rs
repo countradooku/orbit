@@ -411,7 +411,8 @@ impl Orchestrator {
             .filter_map(TermWatch::agent)
             .collect();
         terminals.sort_by_key(|a| a.term);
-        ThreadLive { liveness, last_signal_ms, terminals }
+        let background = self.runtimes.get(&thread).map_or(0, |r| r.background.len() as u32);
+        ThreadLive { liveness, last_signal_ms, terminals, background }
     }
 
     /// Broadcasts a thread's live status if it changed in a way worth
@@ -423,7 +424,9 @@ impl Orchestrator {
         }
         let live = self.thread_live(thread);
         let previous = self.status.published.get(&thread).cloned().unwrap_or_default();
-        let same = previous.liveness == live.liveness && previous.terminals == live.terminals;
+        let same = previous.liveness == live.liveness
+            && previous.terminals == live.terminals
+            && previous.background == live.background;
         // A turn starting or ending is worth an event; a new signal is not.
         let same_turn = (previous.last_signal_ms == 0) == (live.last_signal_ms == 0);
         if same && same_turn {
@@ -441,6 +444,7 @@ impl Orchestrator {
     pub(crate) fn live_snapshot(&self) -> Vec<(ThreadId, ThreadLive)> {
         let mut threads: Vec<ThreadId> = self.status.turns.keys().copied().collect();
         threads.extend(self.status.terminals.values().filter_map(|w| w.thread));
+        threads.extend(self.runtimes.iter().filter(|(_, r)| !r.background.is_empty()).map(|(id, _)| *id));
         threads.sort();
         threads.dedup();
         threads

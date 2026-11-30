@@ -409,6 +409,34 @@ pub enum Command {
     /// Branches, commit, pull, sync, publish and init on a thread's
     /// checkout; see [`crate::GitCommand`].
     Git(crate::git::GitCommand),
+    /// [`Command::CreateThreadAt`] and its first [`Command::Send`] in one
+    /// step, as the composer starts a thread: when the message can't be
+    /// sent, no thread is left behind. Without a project the thread works
+    /// in a scratch folder and `place` is ignored. Returns
+    /// [`Reply::Thread`].
+    BeginThread(Box<ThreadBegin>),
+    /// A side chat (`/side`, `/btw`): a hidden child thread of `parent`
+    /// that continues from its latest finished turn, in the same folder,
+    /// with the same agent, model and access level, and gets `text` as its
+    /// first message. The parent keeps working undisturbed. Returns
+    /// [`Reply::Thread`].
+    StartSideChat { parent: ThreadId, text: String, attachments: Vec<Attachment> },
+    /// Writes the thread a new title from its conversation, in the
+    /// background; it lands as a thread update unless the thread is renamed
+    /// meanwhile. Replies [`Reply::Done`] at once.
+    RegenerateTitle { thread: ThreadId },
+}
+
+/// What [`Command::BeginThread`] starts a thread with.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ThreadBegin {
+    pub project: Option<ProjectId>,
+    pub config: ThreadConfig,
+    /// Where it works in the project.
+    pub place: crate::workspace::ThreadPlace,
+    pub text: String,
+    pub attachments: Vec<Attachment>,
 }
 
 /// Storage upkeep on request (Settings › Maintenance).
@@ -665,6 +693,7 @@ mod tests {
                     last_signal_ms: 2,
                     detail: "Bash".into(),
                 }],
+                background: 2,
             }),
         };
         assert!(!live.is_durable());

@@ -27,6 +27,7 @@ mod review;
 mod queue;
 mod sessions;
 mod settings;
+mod side;
 mod status;
 mod teams;
 mod textgen;

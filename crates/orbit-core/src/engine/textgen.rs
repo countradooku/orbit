@@ -167,6 +167,34 @@ fn title_input(items: &[Item]) -> String {
     out
 }
 
+/// A thread's conversation for a title written again: its first message
+/// and its latest reply, so the title follows where the thread went.
+pub(crate) fn regenerate_input(items: &[Item]) -> String {
+    let user = items.iter().find_map(|i| match &i.body {
+        ItemBody::User(m) if !m.text.trim().is_empty() => Some(m.text.clone()),
+        _ => None,
+    });
+    let latest = items.iter().rev().find_map(|i| match &i.body {
+        ItemBody::User(m) if !m.text.trim().is_empty() => Some(m.text.clone()),
+        _ => None,
+    });
+    let reply = items.iter().rev().find_map(|i| match &i.body {
+        ItemBody::Assistant { text } if !text.trim().is_empty() => Some(text.clone()),
+        _ => None,
+    });
+    let mut out = String::new();
+    if let Some(user) = &user {
+        out.push_str(&format!("User: {}\n", cut(user.trim(), TITLE_INPUT / 3)));
+    }
+    if let Some(latest) = latest.filter(|l| Some(l) != user.as_ref()) {
+        out.push_str(&format!("User, later: {}\n", cut(latest.trim(), TITLE_INPUT / 3)));
+    }
+    if let Some(reply) = reply {
+        out.push_str(&format!("Agent: {}\n", cut(reply.trim(), TITLE_INPUT / 3)));
+    }
+    out
+}
+
 /// The prompt for a task.
 pub fn task_prompt(task: &TextTask, input: &str) -> String {
     let input = cut(input, TASK_INPUT);

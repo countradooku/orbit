@@ -880,6 +880,9 @@ impl Orchestrator {
                 Outcome::Ready(result) => result,
                 Outcome::Deferred(future) => futures_block_on(future),
             },
+            Command::BeginThread(begin) => self.begin_thread(*begin),
+            Command::StartSideChat { parent, text, attachments } => self.start_side_chat(parent, text, attachments),
+            Command::RegenerateTitle { thread } => self.regenerate_title(thread),
         }
     }
 
@@ -1030,6 +1033,11 @@ impl Orchestrator {
     }
 
     pub(crate) fn delete_thread_with(&mut self, id: ThreadId, worktree: super::workspaces::worktrees::WorktreeFate) -> CommandResult {
+        // Its side chats go with it; they share its folder, which they
+        // never decide the fate of.
+        for side in self.side_chats(id) {
+            self.delete_thread_with(side, super::workspaces::worktrees::WorktreeFate::Keep)?;
+        }
         // Its terminals go with it (they outlive its views, not the thread).
         self.host_thread_deleted(id);
         if let Some(thread) = self.store.thread(id).cloned() {
@@ -1131,6 +1139,9 @@ impl Orchestrator {
         self.plugin_prompt_gate(thread_id, &text)?;
         if thread.archived {
             return Err("This thread is archived. Unarchive it to continue.".into());
+        }
+        if let Some(result) = self.intercept_side(thread_id, &text, &attachments) {
+            return result;
         }
         if let Some(result) = self.intercept_clear(thread_id, &text, &attachments) {
             return result;
@@ -1699,8 +1710,8 @@ impl Orchestrator {
                 if let Some(call) = call {
                     self.link_from_tool(thread_id, &call);
                 }
-                if let Some(runtime) = self.runtimes.get_mut(&thread_id) {
-                    runtime.background.remove(&call_id);
+                if self.runtimes.get_mut(&thread_id).is_some_and(|r| r.background.remove(&call_id).is_some()) {
+                    self.publish_live(thread_id);
                 }
                 if let Some(turn) = self.runtimes.get_mut(&thread_id).and_then(|r| r.turn.as_mut()) {
                     for file in files {
@@ -1714,11 +1725,13 @@ impl Orchestrator {
                 let Some(runtime) = self.runtimes.get_mut(&thread_id) else { return };
                 let Some(id) = runtime.turn.as_mut().and_then(|t| t.tools.remove(&call_id)) else { return };
                 runtime.background.insert(call_id, id);
+                self.publish_live(thread_id);
             }
             AgentEvent::ToolStopped { call_id } => {
                 let Some(id) = self.runtimes.get_mut(&thread_id).and_then(|r| r.background.remove(&call_id)) else {
                     return;
                 };
+                self.publish_live(thread_id);
                 if let Some(mut item) = self.item(thread_id, id)
                     && item.status == ItemStatus::Streaming
                 {
@@ -1811,6 +1824,9 @@ impl Orchestrator {
                     None => Vec::new(),
                 };
                 // Background work dies with its session.
+                if !background.is_empty() {
+                    self.publish_live(thread_id);
+                }
                 for id in background {
                     if let Some(mut item) = self.item(thread_id, id)
                         && item.status == ItemStatus::Streaming
@@ -1878,7 +1894,8 @@ impl Orchestrator {
     /// blocking pool, so a search never stalls streaming.
     pub(crate) fn search(&mut self, query: String, limit: usize) -> Deferred {
         let needle = query.trim().to_lowercase();
-        let mut threads: Vec<(ThreadId, u64)> = self.store.threads().map(|t| (t.id, t.updated_ms)).collect();
+        // Side chats are part of their parent's view, not results of their own.
+        let mut threads: Vec<(ThreadId, u64)> = self.store.threads().filter(|t| !t.side).map(|t| (t.id, t.updated_ms)).collect();
         threads.sort_by_key(|(_, updated)| std::cmp::Reverse(*updated));
         let mut loaded: HashMap<ThreadId, Vec<(ItemId, String)>> = HashMap::new();
         for (id, _) in &threads {

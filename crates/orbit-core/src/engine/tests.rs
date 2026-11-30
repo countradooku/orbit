@@ -13,6 +13,7 @@ mod git_actions;
 mod host;
 mod maintenance;
 mod review;
+mod side;
 mod status;
 mod teams;
 mod workspaces;
@@ -259,6 +260,9 @@ impl Harness {
                 self.items.remove(&item);
             }
             Event::SettingsChanged(settings) => self.settings = *settings,
+            Event::ThreadRemoved(id) => {
+                self.threads.remove(&id);
+            }
             _ => {}
         }
     }
