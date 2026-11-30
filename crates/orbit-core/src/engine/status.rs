@@ -399,9 +399,9 @@ impl Orchestrator {
     // ── Publishing ───────────────────────────────────────────────────────
 
     pub(crate) fn thread_live(&self, thread: ThreadId) -> ThreadLive {
-        let (liveness, last_signal_ms) = match self.status.turns.get(&thread) {
-            Some(w) => (w.liveness.clone(), w.last_signal_ms),
-            None => (Liveness::Live, 0),
+        let (liveness, last_signal_ms, turn_started_ms) = match self.status.turns.get(&thread) {
+            Some(w) => (w.liveness.clone(), w.last_signal_ms, w.started_ms),
+            None => (Liveness::Live, 0, 0),
         };
         let mut terminals: Vec<TerminalAgent> = self
             .status
@@ -412,7 +412,7 @@ impl Orchestrator {
             .collect();
         terminals.sort_by_key(|a| a.term);
         let background = self.runtimes.get(&thread).map_or(0, |r| r.background.len() as u32);
-        ThreadLive { liveness, last_signal_ms, terminals, background }
+        ThreadLive { liveness, last_signal_ms, terminals, background, turn_started_ms }
     }
 
     /// Broadcasts a thread's live status if it changed in a way worth

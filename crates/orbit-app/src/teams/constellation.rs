@@ -231,7 +231,7 @@ fn star_color(glyph: Glyph, cx: &App) -> Hsla {
         Glyph::Failed => theme.danger,
         Glyph::Unread => theme.primary,
         Glyph::Working | Glyph::Quiet | Glyph::Unverified => theme.foreground,
-        Glyph::Settled | Glyph::Idle => theme.muted_foreground,
+        Glyph::SettingUp | Glyph::Settled | Glyph::Idle => theme.muted_foreground,
     }
 }
 

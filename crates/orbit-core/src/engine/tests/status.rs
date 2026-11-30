@@ -102,6 +102,7 @@ fn a_silent_turn_shows_no_output_instead_of_working() {
         r.tick_after(threshold + Duration::from_secs(1)).await;
         let live = r.live(id).expect("a live update");
         assert!(matches!(live.liveness, Liveness::Quiet { tool: None, .. }), "{live:?}");
+        assert!(live.turn_started_ms > 0 && live.turn_started_ms <= live.last_signal_ms, "the working time counts from it");
         let thread = r.o.store.thread(id).unwrap().clone();
         assert_eq!(LiveStatus::of(&thread, Some(&live)), LiveStatus::Quiet);
         // The snapshot carries it to clients that connect now.

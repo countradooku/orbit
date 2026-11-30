@@ -73,6 +73,9 @@ pub struct ThreadLive {
     /// Subagents still working in the background after their turn ended
     /// (Claude Code's background tasks), until they report back.
     pub background: u32,
+    /// When the current turn started (Unix ms); 0 when no turn runs. The
+    /// sidebar's working time counts from it.
+    pub turn_started_ms: u64,
 }
 
 impl ThreadLive {

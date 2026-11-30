@@ -694,6 +694,7 @@ mod tests {
                     detail: "Bash".into(),
                 }],
                 background: 2,
+                turn_started_ms: 7,
             }),
         };
         assert!(!live.is_durable());

@@ -48,11 +48,13 @@ pub struct TurnWatch {
     pub liveness: Liveness,
     /// Tool calls started and not finished: id → title.
     pub open_tools: Vec<(String, String)>,
+    /// When the turn started (Unix ms).
+    pub started_ms: u64,
 }
 
 impl TurnWatch {
     pub fn new(now: Instant, now_ms: u64) -> Self {
-        Self { last_signal: now, last_signal_ms: now_ms, liveness: Liveness::Live, open_tools: Vec::new() }
+        Self { last_signal: now, last_signal_ms: now_ms, liveness: Liveness::Live, open_tools: Vec::new(), started_ms: now_ms }
     }
 
     /// The agent said something. Returns whether the liveness changed.
