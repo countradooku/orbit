@@ -466,6 +466,27 @@ pub enum Command {
     /// says. Returns [`Reply::TimelinePage`], whose mark orders it against
     /// the stream like `OpenThread`'s.
     ReadEarlier { id: ThreadId, before: u32, reach: Reach },
+    /// An empty side chat of `parent` (`/side` sent with no question): its
+    /// first message, written in the side panel, continues from the
+    /// parent's latest finished turn as [`Command::StartSideChat`]'s does.
+    /// Returns [`Reply::Thread`].
+    OpenSideChat { parent: ThreadId },
+    /// The side panel closed on `thread`: a side chat nothing was said in
+    /// yet is deleted; any other is kept. Replies [`Reply::Done`].
+    CloseSideChat { thread: ThreadId },
+    /// The first line of the message that started each turn of `thread`,
+    /// read from its whole log, also turns not paged in yet (the review
+    /// sheet's turn picker). Returns [`Reply::TurnPrompts`].
+    TurnPrompts { thread: ThreadId },
+}
+
+/// The message that started a turn ([`Command::TurnPrompts`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct TurnPrompt {
+    pub turn: u32,
+    /// Its first line, trimmed.
+    pub text: String,
 }
 
 /// How far back [`Command::ReadEarlier`] reads.
@@ -675,6 +696,8 @@ pub enum Reply {
     /// Part of a thread's timeline ([`Command::OpenThreadTail`],
     /// [`Command::ReadEarlier`]).
     TimelinePage(TimelinePage),
+    /// Each turn's opening message, oldest first ([`Command::TurnPrompts`]).
+    TurnPrompts(Vec<TurnPrompt>),
 }
 
 /// A local merge of a thread's branch, previewed or done.
