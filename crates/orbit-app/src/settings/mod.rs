@@ -23,9 +23,11 @@
 //! index search and the command palette share. Pages are found by name
 //! ([`nav::PAGES`]); [`open_at`] opens Settings at a page, section or row.
 
+mod agent_editor;
 mod agents;
 mod anatomy;
 mod appearance;
+mod cards;
 mod controls;
 mod keyboard;
 pub mod kit;

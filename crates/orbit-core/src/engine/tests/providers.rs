@@ -634,3 +634,71 @@ fn a_changed_secret_reaches_the_next_session_without_reading_storage_again() {
         assert!(env(&r).iter().all(|(k, _)| k != "FIRST"));
     });
 }
+
+#[test]
+fn a_check_whose_work_is_dropped_or_run_synchronously_is_not_left_in_flight() {
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rig::new(dir.path());
+        let npm = crate::provider::updates::npm_latest_url("@anthropic-ai/claude-code");
+        r.net.answer(&npm, 200, NPM_CLAUDE);
+        r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
+
+        // A synchronous caller: the check runs in a task and its answer
+        // arrives as an event.
+        assert_eq!(r.o.handle_command(Command::Providers(ProvidersCommand::CheckUpdates { force: true })), Ok(Reply::Done));
+        r.until("the check", Duration::from_secs(5), |r| {
+            r.drain().iter().any(|e| matches!(e, Event::ProvidersState(s) if s.update("claude").is_some_and(|u| u.available())))
+        })
+        .await;
+        assert_eq!(r.net.calls(&npm), 1);
+
+        // Work dropped before it ran: the package is free to check again.
+        let Outcome::Deferred(work) = r.o.providers_command(ProvidersCommand::CheckUpdates { force: true }) else { panic!() };
+        drop(work);
+        r.pump().await;
+        r.ok(ProvidersCommand::CheckUpdates { force: true }).await;
+        assert_eq!(r.net.calls(&npm), 2, "a dropped check doesn't keep its package in flight");
+    });
+}
+
+#[test]
+fn a_switched_off_instance_leaves_the_picker_and_keeps_its_extras() {
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rig::new(dir.path());
+        let settings_with = |r: &Rig, edit: &dyn Fn(&mut Settings)| {
+            let mut s = r.o.store.settings().clone();
+            edit(&mut s);
+            Command::UpdateSettings { settings: Box::new(s) }
+        };
+        r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
+        r.probed(ProviderKind::Acp, "gemini", "/usr/bin/gemini", "0.9.0");
+        let models = vec![CustomModel { slug: "gemini-next".into(), ..Default::default() }];
+        r.ok(ProvidersCommand::SetCustomModels { instance: "gemini".into(), models }).await;
+        assert!(r.provider("gemini").installed);
+
+        // A preset switched off: gone from the list, its custom models kept.
+        let mut gemini = crate::provider::presets::all().into_iter().find(|p| p.instance.id == "gemini").unwrap().instance;
+        gemini.enabled = false;
+        let off = settings_with(&r, &|s| s.agents.instances.push(gemini.clone()));
+        r.o.handle_command(off).unwrap();
+        assert!(!r.o.providers.iter().any(|p| p.instance_id() == "gemini"));
+        assert_eq!(r.state().await.extras("gemini").unwrap().models.len(), 1);
+
+        // A built-in one too, and it stays in the settings to say so.
+        let off = settings_with(&r, &|s| {
+            s.agents.instances.push(ProviderInstance { id: "claude".into(), kind: ProviderKind::Claude, ..Default::default() })
+        });
+        r.o.handle_command(off).unwrap();
+        assert!(!r.o.providers.iter().any(|p| p.instance_id() == "claude"));
+        assert!(r.o.store.settings().agents.instances.iter().any(|i| i.id == "claude" && !i.enabled));
+        assert!(crate::provider::presets::find(&r.o.store.settings().agents.instances, "claude").is_none());
+
+        // Switched on again: listed when its probe answers.
+        let on = settings_with(&r, &|s| s.agents.instances.retain(|i| i.id != "claude"));
+        r.o.handle_command(on).unwrap();
+        r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
+        assert!(r.provider("claude").installed);
+    });
+}
