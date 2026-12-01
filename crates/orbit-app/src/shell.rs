@@ -1156,6 +1156,11 @@ impl Workspace {
 
     fn close_settings(&mut self, _: &CloseSettings, window: &mut Window, cx: &mut Context<Self>) {
         if self.route == Route::Settings {
+            // Escape while the pointer previews a theme card puts the
+            // stored theme back and stays.
+            if settings::themes::escape_preview(cx) {
+                return;
+            }
             let back = self.before_settings.clone();
             self.navigate(back, window, cx);
         } else {

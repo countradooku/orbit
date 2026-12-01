@@ -5,15 +5,22 @@
 //! The picked one has a 2px accent ring and a tinted fill; keyboard focus
 //! draws a separate neutral ring inside it.
 //!
-//! **Cards.** One per theme family ([`family`]), one orb per variant.
-//! Clicking a card uses the family for both modes (its first light and
-//! first dark variant); clicking an orb uses that variant for its own mode
-//! only, so light and dark can come from different families. The orb in
-//! use for a mode has a 2px ring and a sun or moon badge.
+//! **Cards.** One per theme file ([`family`]), one orb per variant, light
+//! ones first. Clicking a card uses the family for both modes (the variant
+//! of each mode already in use, else its first); clicking an orb uses that
+//! variant for its own mode only, so light and dark can come from
+//! different families. The orb in use for a mode has a 2px ring and a sun
+//! or moon badge.
+//!
+//! **One rule for single-mode picks** (here and in the palette): a theme
+//! for one mode becomes that mode's theme and never changes the color
+//! scheme. When the window shows the other mode, a short notice says so
+//! with a way to show it now ([`notice_if_hidden`]).
 //!
 //! **Live preview.** Hovering a card or orb, or giving it keyboard focus,
 //! shows it in every window at once ([`crate::theme::preview`]); leaving the
-//! cards or pressing Escape puts the stored theme back, and only a click
+//! cards or pressing Escape puts the stored theme back (Escape also while
+//! the pointer only rests on a card, [`escape_preview`]), and only a click
 //! saves. Moving between cards updates the preview in place.
 //!
 //! Custom themes ([`custom`]) are files of this computer's; their cards
@@ -47,7 +54,9 @@ use crate::ui;
 use family::{Family, Variant};
 use orb::Swatch;
 
-/// An orb, and the round button around it (room for the ring and badge).
+/// An orb, and the round button around it (room for the ring and badge),
+/// for a family of one or two variants; more share the same row and get
+/// smaller ([`orb_size`]).
 const ORB_REMS: f32 = 3.5;
 const ORB_SLOT_REMS: f32 = 4.25;
 /// How much a hovered orb grows.
@@ -254,7 +263,7 @@ impl Render for SchemeTiles {
 /// What the pointer or keyboard is on.
 #[derive(Clone, Debug, PartialEq)]
 enum Target {
-    /// A card, by family name.
+    /// A card, by family key.
     Card(SharedString),
     /// An orb, by theme name.
     Orb(SharedString),
@@ -334,14 +343,14 @@ impl ThemeCards {
         }
         cx.defer_in(window, |this, _, cx| {
             this.syncing = false;
-            match this.target().and_then(|t| preview_of(&t, &family::families(cx))) {
+            match this.target().and_then(|t| preview_of(&t, &family::families(cx), cx)) {
                 Some(preview) => theme::preview(preview, cx),
                 None => theme::end_preview(cx),
             }
         });
     }
 
-    /// Escape: back to the stored theme.
+    /// Escape: back to the stored theme. True when a preview was showing.
     fn restore(&mut self, cx: &mut Context<Self>) -> bool {
         let was = theme::previewing(cx);
         self.focused = None;
@@ -354,8 +363,9 @@ impl ThemeCards {
     fn card(&mut self, family: &Family, in_use: &(SharedString, SharedString), showing_dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = cx.theme().clone();
         let name = family.name.clone();
+        let key = family.key.clone();
         let active = family.holds(if showing_dark { &in_use.1 } else { &in_use.0 });
-        let hovered = self.hovered_card.as_ref() == Some(&name);
+        let hovered = self.hovered_card.as_ref() == Some(&key);
         let fill = if active {
             theme.group_box.blend(theme.primary.opacity(0.08))
         } else if hovered {
@@ -363,12 +373,9 @@ impl ThemeCards {
         } else {
             theme.group_box
         };
-        let orbs: Vec<Stateful<Div>> = family.variants.iter().map(|v| self.orb(v, in_use, fill, window, cx)).collect();
-        let what = match family.single_mode() {
-            None => "Light and dark",
-            Some(false) => "Light only",
-            Some(true) => "Dark only",
-        };
+        let (orb_rems, slot_rems, gap_rems) = orb_size(family.variants.len());
+        let orbs: Vec<Stateful<Div>> = family.variants.iter().map(|v| self.orb(v, in_use, fill, orb_rems, slot_rems, window, cx)).collect();
+        let what = family.modes_text();
         let source = match family.source {
             family::Source::Custom(_) => " · Yours",
             family::Source::Plugin => " · Plugin",
@@ -379,12 +386,12 @@ impl ThemeCards {
             Some(false) => "Use for light mode".into(),
             Some(true) => "Use for dark mode".into(),
         };
-        let handle = self.handle(Target::Card(name.clone()), window, cx);
+        let handle = self.handle(Target::Card(key.clone()), window, cx);
         let pick = family.clone();
-        let activate = move |_: &mut Window, cx: &mut App| use_family(&pick, cx);
+        let activate = move |window: &mut Window, cx: &mut App| use_family(&pick, window, cx);
         let pick = family.clone();
         let el = div()
-            .id(SharedString::from(format!("theme-card:{name}")))
+            .id(SharedString::from(format!("theme-card:{key}")))
             .flex_1()
             .flex_basis(rems(CARD_MIN_REMS))
             .min_w(rems(CARD_MIN_REMS))
@@ -394,7 +401,8 @@ impl ThemeCards {
             .border_1()
             .border_color(theme.border)
             .bg(fill)
-            .child(h_flex().w_full().justify_center().gap_2p5().px_3().pt_3().children(orbs))
+            // One height for every card's orbs, however many it has.
+            .child(h_flex().w_full().h(rems(ORB_SLOT_REMS)).justify_center().gap(rems(gap_rems)).mx_3().mt_3().children(orbs))
             .child(
                 h_flex()
                     .w_full()
@@ -413,18 +421,18 @@ impl ThemeCards {
             )
             .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .on_hover(cx.listener({
-                let name = name.clone();
+                let key = key.clone();
                 move |this, hovered: &bool, window, cx| {
                     if *hovered {
-                        this.hovered_card = Some(name.clone());
-                    } else if this.hovered_card.as_ref() == Some(&name) {
+                        this.hovered_card = Some(key.clone());
+                    } else if this.hovered_card.as_ref() == Some(&key) {
                         this.hovered_card = None;
                     }
                     this.sync(window, cx);
                     cx.notify();
                 }
             }))
-            .on_click(move |_, _, cx| use_family(&pick, cx))
+            .on_click(move |_, window, cx| use_family(&pick, window, cx))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && this.restore(cx) {
                     cx.stop_propagation();
@@ -433,18 +441,28 @@ impl ThemeCards {
         ui::focusable_row(el, &handle, activate, &theme)
     }
 
-    fn orb(&mut self, variant: &Variant, in_use: &(SharedString, SharedString), fill: Hsla, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    #[allow(clippy::too_many_arguments)]
+    fn orb(
+        &mut self,
+        variant: &Variant,
+        in_use: &(SharedString, SharedString),
+        fill: Hsla,
+        orb_rems: f32,
+        slot_rems: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let theme = cx.theme().clone();
         let name = variant.name().clone();
         let dark = variant.dark();
         let picked = if dark { in_use.1 == name } else { in_use.0 == name };
         let swatch = Swatch::of(&variant.theme);
-        let base = orb::orb(&swatch, rems(ORB_REMS), theme.background);
+        let base = orb::orb(&swatch, rems(orb_rems), theme.background);
         // A hovered orb grows a little (not the picked one: it is already
         // marked), and the one just left shrinks back.
         let grows = !picked && self.hovered_orb.as_ref() == Some(&name);
         let shrinks = self.left_orb.as_ref().filter(|(n, _)| *n == name && !picked).map(|(_, n)| *n);
-        let size = |scale: f32| rems(ORB_REMS * scale);
+        let size = move |scale: f32| rems(orb_rems * scale);
         let disc = if grows {
             let id = SharedString::from(format!("orb-grow:{name}:{}", self.hovers));
             ui::animate(base, id, Animation::new(ORB_MOTION).with_easing(ease_out_quint()), 1., move |el, t| el.size(size(1. + ORB_GROW * t)), cx)
@@ -470,11 +488,11 @@ impl ThemeCards {
                 .text_color(theme.foreground)
                 .child(Icon::new(if dark { IconName::Moon } else { IconName::Sun }).size_3())
         });
-        let tooltip: SharedString =
-            if dark { format!("{name}: use for dark mode only") } else { format!("{name}: use for light mode only") }.into();
+        // The theme's name first: it is the orb's only label.
+        let tooltip: SharedString = if dark { format!("{name} · for dark mode") } else { format!("{name} · for light mode") }.into();
         let handle = self.handle(Target::Orb(name.clone()), window, cx);
         let pick = variant.clone();
-        let activate = move |_: &mut Window, cx: &mut App| use_variant(&pick, cx);
+        let activate = move |window: &mut Window, cx: &mut App| use_variant(&pick, window, cx);
         let pick = variant.clone();
         let ring = picked.then_some(theme.ring);
         let focused_rings = rings(ring, fill, true, &theme);
@@ -482,11 +500,12 @@ impl ThemeCards {
             .id(SharedString::from(format!("theme-orb:{name}")))
             .relative()
             .flex_none()
-            .size(rems(ORB_SLOT_REMS))
+            .size(rems(slot_rems))
             .flex()
             .items_center()
             .justify_center()
             .rounded_full()
+            .aria_label(name.clone())
             .shadow(rings(ring, fill, false, &theme))
             .child(disc)
             .children(badge)
@@ -505,9 +524,9 @@ impl ThemeCards {
                     cx.notify();
                 }
             }))
-            .on_click(move |_, _, cx| {
+            .on_click(move |_, window, cx| {
                 cx.stop_propagation();
-                use_variant(&pick, cx);
+                use_variant(&pick, window, cx);
             });
         ui::focusable_row(el, &handle, activate, &theme).focus_visible(move |style| style.shadow(focused_rings.clone()))
     }
@@ -622,11 +641,11 @@ pub fn toggle_editor(window: &mut Window, cx: &mut App) {
 }
 
 /// What a card or orb looks like in the window, without saving it.
-fn preview_of(target: &Target, families: &[Family]) -> Option<Preview> {
+fn preview_of(target: &Target, families: &[Family], cx: &App) -> Option<Preview> {
     match target {
-        Target::Card(name) => {
-            let family = families.iter().find(|f| &f.name == name)?;
-            Some(family_preview(family))
+        Target::Card(key) => {
+            let family = families.iter().find(|f| &f.key == key)?;
+            Some(family_preview(family, cx))
         }
         Target::Orb(name) => {
             let variant = families.iter().flat_map(|f| f.variants.iter()).find(|v| v.name() == name)?;
@@ -635,13 +654,49 @@ fn preview_of(target: &Target, families: &[Family]) -> Option<Preview> {
     }
 }
 
-/// A family shown for both modes; one that has a single mode shows it.
-pub fn family_preview(family: &Family) -> Preview {
-    Preview {
-        light: family.light().map(|v| v.theme.clone()),
-        dark: family.dark().map(|v| v.theme.clone()),
-        dark_mode: family.single_mode(),
+/// A family shown as a click on its card would use it, for both modes; one
+/// that has a single mode shows it.
+pub fn family_preview(family: &Family, cx: &App) -> Preview {
+    let (light_in_use, dark_in_use) = in_use(cx);
+    let (light, dark) = family.pick(&light_in_use, &dark_in_use);
+    Preview { light: light.map(|v| v.theme.clone()), dark: dark.map(|v| v.theme.clone()), dark_mode: family.single_mode() }
+}
+
+/// The themes the stored settings use for light and dark mode.
+fn in_use(cx: &App) -> (SharedString, SharedString) {
+    let a = &super::get(cx).appearance;
+    (theme::resolve(&a.light_theme, false, cx), theme::resolve(&a.dark_theme, true, cx))
+}
+
+/// The size of a family's orbs, of the round buttons around them and of
+/// the gap between: two fit at full size, more get smaller and closer so a
+/// card at its narrowest keeps one row of up to five.
+fn orb_size(variants: usize) -> (f32, f32, f32) {
+    match variants {
+        0..=2 => (ORB_REMS, ORB_SLOT_REMS, 0.625),
+        3 => (3., 3.625, 0.5),
+        4 => (2.75, 3.25, 0.375),
+        _ => (2.25, 2.625, 0.25),
     }
+}
+
+/// Escape while the pointer rests on a theme card or orb, with keyboard
+/// focus elsewhere: the stored theme comes back and Settings stays open.
+/// True when there was a preview to put back.
+pub fn escape_preview(cx: &mut App) -> bool {
+    let Some(cards) = cx.try_global::<Views>().map(|v| v.cards.clone()) else { return false };
+    let hovering = {
+        let cards = cards.read(cx);
+        cards.hovered_card.is_some() || cards.hovered_orb.is_some()
+    };
+    if !hovering || !theme::previewing(cx) || editor::is_open(cx) {
+        return false;
+    }
+    cards.update(cx, |cards, cx| {
+        let restored = cards.restore(cx);
+        cx.notify();
+        restored
+    })
 }
 
 /// Saves light and dark themes by name (`None` leaves that mode alone).
@@ -658,14 +713,62 @@ pub fn store(light: Option<&str>, dark: Option<&str>, cx: &mut App) {
     });
 }
 
-/// A card's click: the family for every mode it has.
-pub fn use_family(family: &Family, cx: &mut App) {
-    store(family.light().map(|v| v.name().as_ref()), family.dark().map(|v| v.name().as_ref()), cx);
+/// A card's click (and a family picked in the palette): the family for
+/// every mode it has, keeping the variant of a mode already in use. A
+/// family with only the mode not showing says where it went.
+pub fn use_family(family: &Family, window: &mut Window, cx: &mut App) {
+    let (light_in_use, dark_in_use) = in_use(cx);
+    let (light, dark) = family.pick(&light_in_use, &dark_in_use);
+    let (light, dark) = (light.map(|v| v.name().clone()), dark.map(|v| v.name().clone()));
+    store(light.as_deref(), dark.as_deref(), cx);
+    match (light, dark) {
+        (Some(light), None) => notice_if_hidden(&light, false, window, cx),
+        (None, Some(dark)) => notice_if_hidden(&dark, true, window, cx),
+        _ => {}
+    }
 }
 
-/// An orb's click: that theme for its own mode.
-fn use_variant(variant: &Variant, cx: &mut App) {
-    if variant.dark() { store(None, Some(variant.name()), cx) } else { store(Some(variant.name()), None, cx) }
+/// An orb's click (and a theme picked in the palette): that theme for its
+/// own mode only.
+pub fn use_variant(variant: &Variant, window: &mut Window, cx: &mut App) {
+    let dark = variant.dark();
+    if dark { store(None, Some(variant.name()), cx) } else { store(Some(variant.name()), None, cx) }
+    notice_if_hidden(variant.name(), dark, window, cx);
+}
+
+/// The notice for a theme that became the theme of the mode not showing:
+/// "Catppuccin Mocha is your dark theme", with a way to show that mode now.
+/// The color scheme itself is never changed by a pick.
+struct ThemeNotice;
+
+/// What [`notice_if_hidden`] says, when it says anything: the window shows
+/// the other mode.
+fn hidden_notice(name: &str, dark: bool, showing_dark: bool) -> Option<(String, &'static str)> {
+    (dark != showing_dark).then(|| {
+        if dark { (format!("{name} is your dark theme."), "Use dark now") } else { (format!("{name} is your light theme."), "Use light now") }
+    })
+}
+
+fn notice_if_hidden(name: &str, dark: bool, window: &mut Window, cx: &mut App) {
+    let Some((message, action)) = hidden_notice(name, dark, theme::stored_dark(cx)) else {
+        // A pick that shows needs no word; an older notice is out of date.
+        window.remove_notification::<ThemeNotice>(cx);
+        return;
+    };
+    let mode = if dark { ColorMode::Dark } else { ColorMode::Light };
+    let note = Notification::new()
+        .message(message)
+        .icon(Icon::new(if dark { IconName::Moon } else { IconName::Sun }))
+        .id::<ThemeNotice>()
+        .action(move |_, _, cx| {
+            Button::new("theme-notice-show").small().label(action).on_click(cx.listener(move |note, _, window, cx| {
+                super::update(cx, |s| s.appearance.mode = mode);
+                note.dismiss(window, cx);
+            }))
+        })
+        // Short-lived: it explains, it doesn't wait for an answer.
+        .autohide(true);
+    window.push_notification(note, cx);
 }
 
 /// Every theme name in use anywhere: a new theme takes none of them.
@@ -810,7 +913,29 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size};
 
-    use super::{ThemeCards, rings};
+    use super::{ThemeCards, hidden_notice, orb_size, rings};
+
+    #[test]
+    fn a_pick_for_the_mode_not_showing_says_so_and_offers_it() {
+        assert_eq!(
+            hidden_notice("Catppuccin Mocha", true, false),
+            Some(("Catppuccin Mocha is your dark theme.".to_owned(), "Use dark now"))
+        );
+        assert_eq!(hidden_notice("Aurora Light", false, true), Some(("Aurora Light is your light theme.".to_owned(), "Use light now")));
+        assert_eq!(hidden_notice("Ayu Dark", true, true), None, "a pick that shows needs no word");
+    }
+
+    #[test]
+    fn a_card_keeps_its_orbs_in_one_row() {
+        // The narrowest card's room for orbs, in rems: 16 less its padding.
+        let room = 16. - 1.5;
+        for n in 1..=5 {
+            let (orb, slot, gap) = orb_size(n);
+            assert!(orb < slot, "room for the ring");
+            let width = slot * n as f32 + gap * (n - 1) as f32;
+            assert!(width <= room, "{n} orbs take {width}rem of {room}");
+        }
+    }
 
     #[gpui_kit::test]
     fn keyboard_focus_previews_an_orb_and_escape_puts_the_stored_theme_back(cx: &mut TestAppContext) {

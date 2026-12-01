@@ -116,8 +116,9 @@ pub enum Target {
     /// A file of the search root: in the thread's viewer, or with `folder`
     /// in the editor.
     File { path: String, line: Option<u32>, folder: Option<PathBuf> },
-    /// A theme family, by name: used for every mode it has.
-    Theme(SharedString),
+    /// A theme family, by key: used for every mode it has; or one of its
+    /// variants, by name: used for its own mode.
+    Theme { family: SharedString, variant: Option<SharedString> },
     Setting(settings::Entry),
 }
 
@@ -328,10 +329,13 @@ fn render(session: &Rc<Session>, window: &mut Window, cx: &mut App) -> AnyElemen
 fn preview_row(session: &Rc<Session>, ix: IndexPath, cx: &mut App) {
     let target = session.targets.borrow().get(ix.section).and_then(|s| s.get(ix.row)).map(|(t, _)| t.clone());
     match target {
-        Some(Target::Theme(name)) => {
-            if let Some(family) = crate::settings::themes::family::families(cx).into_iter().find(|f| f.name == name) {
-                crate::theme::preview(crate::settings::themes::family_preview(&family), cx);
-            }
+        Some(Target::Theme { family, variant }) => {
+            let Some(family) = crate::settings::themes::family::families(cx).into_iter().find(|f| f.key == family) else { return };
+            let preview = match variant.and_then(|name| family.variants.iter().find(|v| *v.name() == name)) {
+                Some(variant) => crate::theme::Preview::of(variant.theme.clone()),
+                None => crate::settings::themes::family_preview(&family, cx),
+            };
+            crate::theme::preview(preview, cx);
         }
         _ => crate::theme::end_preview(cx),
     }
@@ -410,7 +414,7 @@ fn act(workspace: WeakEntity<Workspace>, target: Target, window: &mut Window, cx
                 }
             });
         }
-        Target::Theme(name) => commands::apply_theme(&name, cx),
+        Target::Theme { family, variant } => commands::apply_theme(&family, variant.as_ref(), window, cx),
         Target::Setting(entry) => settings::open(&entry, window, cx),
         Target::Mode(_) | Target::ModeIn(..) | Target::Page(_) => {}
     }

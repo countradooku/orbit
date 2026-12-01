@@ -226,6 +226,7 @@ mod tests {
 
     fn ayu() -> Family {
         Family {
+            key: "bundled:Ayu".into(),
             name: "Ayu".into(),
             source: Source::Bundled,
             variants: vec![
