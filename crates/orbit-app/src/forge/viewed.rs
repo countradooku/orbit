@@ -141,6 +141,8 @@ pub(crate) fn fingerprints(patch: &str) -> Vec<String> {
 struct Store {
     path: Option<PathBuf>,
     marks: Marks,
+    /// Saves asked for so far, numbering each.
+    saves: u64,
 }
 
 impl Global for Store {}
@@ -149,7 +151,7 @@ impl Global for Store {}
 pub fn init(data_dir: &Path, cx: &mut App) {
     let path = data_dir.join(FILE_NAME);
     let marks = std::fs::read_to_string(&path).map(|text| Marks::parse(&text, now_ms())).unwrap_or_default();
-    cx.set_global(Store { path: Some(path), marks });
+    cx.set_global(Store { path: Some(path), marks, saves: 0 });
 }
 
 fn now_ms() -> u64 {
@@ -181,13 +183,27 @@ pub fn set(pr: &str, head: &str, path: &str, change: &str, viewed: bool, cx: &mu
     }
 }
 
+/// The newest save written so far. Saves run on the background pool, so
+/// two quick marks could otherwise write the same temporary file at once,
+/// or an older set land after a newer one.
+static WRITTEN: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
 fn save(cx: &mut App) {
-    let Some(store) = cx.try_global::<Store>() else { return };
+    if !cx.has_global::<Store>() {
+        return;
+    }
+    let store = cx.global_mut::<Store>();
     let Some(path) = store.path.clone() else { return };
-    let text = store.marks.to_json();
+    store.saves += 1;
+    let (text, save) = (store.marks.to_json(), store.saves);
     cx.background_spawn(async move {
-        if let Err(err) = write(&path, &text) {
-            log::warn!("couldn’t save {}: {err}", path.display());
+        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        if *written > save {
+            return;
+        }
+        match write(&path, &text) {
+            Ok(()) => *written = save,
+            Err(err) => log::warn!("couldn’t save {}: {err}", path.display()),
         }
     })
     .detach();
