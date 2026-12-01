@@ -84,6 +84,11 @@ pub(crate) struct Shared {
     bounds: Cell<Bounds<Pixels>>,
     /// The CSS size and device scale Chrome was last told to lay out at.
     metrics: Cell<((u32, u32), f32)>,
+    /// When Chrome was last told new metrics: frames a moment after can
+    /// still be of the old ones.
+    metrics_changed: Cell<Instant>,
+    /// Frames shown so far.
+    shown: Cell<u64>,
     /// The window's device scale, as last painted.
     window_scale: Cell<f32>,
     visible: Cell<bool>,
@@ -132,6 +137,8 @@ impl Engine {
             pending_url: RefCell::new(initial.map(Url::to_string)),
             bounds: Cell::new(Bounds::default()),
             metrics: Cell::new(((0, 0), scale)),
+            metrics_changed: Cell::new(Instant::now()),
+            shown: Cell::new(0),
             window_scale: Cell::new(scale),
             visible: Cell::new(true),
             screencasting: Cell::new(true),
@@ -265,6 +272,7 @@ async fn run(weak: std::rc::Weak<Shared>, config: LaunchConfig, cx: &mut AsyncWi
     *shared.browser_events.borrow_mut() = Some(browser_events);
     *shared.target.borrow_mut() = Some(target);
     shared.metrics.set((css_size, scale));
+    shared.metrics_changed.set(Instant::now());
     // The element may have been laid out, or moved to another screen, meanwhile.
     shared.sync_metrics();
     shared.sync_screencast();
@@ -282,7 +290,7 @@ async fn run(weak: std::rc::Weak<Shared>, config: LaunchConfig, cx: &mut AsyncWi
                     break;
                 }
                 let Some(shared) = weak.upgrade() else { break };
-                cx.update(|window, _| shared.show_frame(window))?;
+                cx.update(|window, cx| shared.show_frame(window, cx))?;
             }
             event = events.next() => {
                 let Some(event) = event else { break };
@@ -349,6 +357,7 @@ impl Shared {
                 log::debug!("preview: the window's scale is now {}; rendering at {}", wanted.1, target.browser().screen_for(wanted.1).scale);
             }
             target.set_metrics(wanted.0, wanted.1);
+            self.metrics_changed.set(Instant::now());
         }
     }
 
@@ -384,6 +393,21 @@ impl Shared {
             }
             shared.send("Page.stopScreencast", json!({}));
             shared.send("Page.startScreencast", screencast_params());
+        })
+        .detach();
+    }
+
+    /// Restarts the screencast (which sends the current frame) if no frame
+    /// is shown in a moment.
+    fn refresh_frame_unless_shown(&self, cx: &mut App) {
+        let (before, this) = (self.shown.get(), self.this.clone());
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+            let Some(shared) = this.upgrade() else { return };
+            if shared.shown.get() == before && shared.screencasting.get() {
+                shared.send("Page.stopScreencast", json!({}));
+                shared.send("Page.startScreencast", screencast_params());
+            }
         })
         .detach();
     }
@@ -461,12 +485,17 @@ impl Shared {
     }
 
     /// Shows the newest decoded frame.
-    fn show_frame(&self, window: &mut Window) {
+    fn show_frame(&self, window: &mut Window, cx: &mut App) {
         let Some(frame) = self.target.borrow().as_ref().and_then(|t| t.frames().take()) else { return };
-        if !frame.metadata.fits(frame.width, frame.height) {
+        // While the page's window moves to a screen of another scale, a
+        // frame or two come distorted: skipped, and the screencast asked
+        // for a fresh one if none follows (a still page sends no more).
+        if !frame.metadata.fits(frame.width, frame.height) && self.metrics_changed.get().elapsed() < METRICS_SETTLE {
             log::trace!("preview: skipped a {}×{} frame caught between two scales", frame.width, frame.height);
+            self.refresh_frame_unless_shown(cx);
             return;
         }
+        self.shown.set(self.shown.get() + 1);
         let shown = Instant::now();
         self.stats.borrow_mut().record(&frame, shown);
         self.texture.borrow_mut().upload(frame, window);
@@ -838,6 +867,10 @@ impl Shared {
         .detach();
     }
 }
+
+/// How long after new metrics a distorted frame is taken for one of the
+/// old metrics (and skipped) rather than what the page shows.
+const METRICS_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `Page.startScreencast` parameters: JPEG (PNG costs Chrome ~5× the
 /// encoding time), every frame.
