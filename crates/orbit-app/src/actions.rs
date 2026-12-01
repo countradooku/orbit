@@ -92,6 +92,8 @@ gpui_kit::actions!(
         GoForward,
         /// A new thread in the open thread's project.
         NewThreadHere,
+        /// A new thread without a project, in a scratch folder.
+        NewThreadWithoutProject,
         /// The focused sidebar row's menu (Shift+F10, the Menu key).
         ShowRowMenu,
         /// Moves focus to the sidebar's next or previous row.
@@ -202,6 +204,7 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("escape", ClearSelection, OUTSIDE_TEXT),
         bind("mod-z", UndoLast, OUTSIDE_TEXT),
         bind("mod-shift-n", NewThreadHere, None),
+        bind("mod-alt-n", NewThreadWithoutProject, None),
         bind("alt-left", GoBack, OUTSIDE_TEXT),
         bind("alt-right", GoForward, OUTSIDE_TEXT),
         bind("mod-[", GoBack, OUTSIDE_TERMINAL),

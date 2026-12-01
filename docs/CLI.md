@@ -174,6 +174,43 @@ one record per finished turn, backfilled once from the timelines). Cost is
 what the agents report. The failover policy, alerts and pins live in
 `<data>/usage.bin`, outside the logged settings.
 
+## Links
+
+`orbit-desktop <link>` (or a second launch with one, which hands it to the
+running window) opens these. `orbit://` is not registered with the OS yet,
+so links are opened by passing them to `orbit-desktop`.
+
+| Link | Opens |
+| --- | --- |
+| `orbit://thread/<id>` | That thread (the palette's Copy thread link) |
+| `orbit://pair?host=…&code=…` | Add host, filled in (Settings › Hosts › Share) |
+| `orbit://new?prompt=…[&project=…][&agent=…][&model=…]` | A prompt link: Home, its composer filled in |
+
+A prompt link never sends and never changes the access level: it only fills
+Home's composer for you to read and send. The palette's **Copy prompt link**
+makes one from the open composer's draft (**with project and model** adds
+the open project's name, the agent instance and the model; a project's own
+submenu adds that project). By hand, percent-encode the values:
+
+```text
+orbit://new?prompt=Fix%20the%20failing%20test
+orbit://new?project=storefront&agent=claude&model=opus&prompt=Review%20the%20checkout%20flow
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `prompt` | The draft, up to 16,000 characters. Required. |
+| `project` | A project's name (any case), folder (`~/` allowed) or folder name. Without it, Home's current project stays. |
+| `agent` | A provider instance id (`claude-work`), a runtime (`claude`, `codex`) or an agent's name. |
+| `model` | A model's id or name for that agent (else for the project's usual agent). |
+
+What the link names but this Orbit doesn't have is said in a notice. An
+unknown agent or model leaves the usual one; an unknown project leaves the
+draft without a project (a scratch folder) until you pick one, rather than
+in whichever project happened to be open. Invisible characters
+(zero-width spaces, direction marks, tag characters) are taken out of the
+prompt, with a notice; a prompt with nothing visible isn't opened.
+
 ## Design
 
 * `crates/orbit-cli/src/spec.rs` holds the command specs; `args.rs` builds the

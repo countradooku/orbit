@@ -11,7 +11,7 @@
 use bitcode::{Decode, Encode};
 
 use crate::ids::*;
-use crate::model::ThreadConfig;
+use crate::model::{Access, ThreadConfig};
 use crate::settings::EnvVar;
 
 /// The longest file [`WorkspaceCommand::ReadFile`] returns as text.
@@ -365,6 +365,59 @@ pub enum WorkspaceCommand {
     /// unless the query has a capital letter. At most `limit` matching
     /// lines. Replies [`WorkspaceReply::Contents`].
     SearchContents { root: WorkspaceRoot, query: String, limit: u32 },
+    /// Sets the access level new threads in the project start with (`None`:
+    /// Settings › Agents' default). Never [`Access::Full`]: it is lowered to
+    /// auto-edit, as the global default is. Kept by the engine beside the
+    /// logged [`ProjectConfig`], and broadcast as
+    /// [`crate::Event::ProjectAccess`].
+    SetAccess { project: ProjectId, access: Option<Access> },
+    /// Makes the folder `name` in `parent`, runs `git init` in it and adds
+    /// it as a project. Refused when the name is not a plain folder name
+    /// (see [`new_project_name_error`]) or the folder exists and is not
+    /// empty. Replies [`crate::Reply::Project`].
+    NewProject { parent: String, name: String },
+}
+
+/// Why `name` can’t be a new project’s folder, if it can’t: what
+/// [`WorkspaceCommand::NewProject`] refuses, for the dialog to say first.
+pub fn new_project_name_error(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Some("Give the project a name.");
+    }
+    if name == "." || name == ".." {
+        return Some("That name is taken by the folder itself.");
+    }
+    if name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()) {
+        return Some("A folder name can’t contain / \\ : * ? \" < > or |.");
+    }
+    if name.len() > 255 {
+        return Some("That name is too long for a folder.");
+    }
+    None
+}
+
+/// The agent, model, options, mode and access a new thread starts with:
+/// the project's own agent ([`ProjectConfig::default_config`]) else the
+/// last used, with the project's access level else `default_access`, never
+/// [`Access::Full`]. Every place that starts a thread for the user (Home,
+/// the palette, issues and pull requests, chat bots) uses it.
+pub fn new_thread_config(
+    last_used: &ThreadConfig,
+    project: Option<&ProjectConfig>,
+    project_access: Option<Access>,
+    default_access: Access,
+) -> ThreadConfig {
+    let mut config = project.and_then(|p| p.default_config.clone()).unwrap_or_else(|| last_used.clone());
+    config.access = project_access.unwrap_or(default_access).for_new_thread();
+    config
+}
+
+/// Whether a new thread starts on its own worktree: the project's choice
+/// ([`ProjectConfig::worktree_by_default`]) else `default` (Settings ›
+/// Workspace). Never without a project.
+pub fn new_thread_on_worktree(project: Option<&ProjectConfig>, has_project: bool, default: bool) -> bool {
+    has_project && project.and_then(|p| p.worktree_by_default).unwrap_or(default)
 }
 
 /// Lines of a workspace's files that contain a query
@@ -496,6 +549,44 @@ pub fn expand_port(url: &str, port: Option<u16>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::codec::{decode, encode};
+    use crate::model::{Mode, ProviderKind};
+
+    #[test]
+    fn a_new_thread_takes_the_projects_agent_and_access_but_never_full() {
+        let last = ThreadConfig { model: "last".into(), access: Access::Full, ..Default::default() };
+        // No project: the last used agent, at the default access.
+        let plain = new_thread_config(&last, None, None, Access::Ask);
+        assert_eq!((plain.model.as_str(), plain.access), ("last", Access::Ask));
+        // The project's own agent, model and mode; its access level wins.
+        let own = ThreadConfig { provider: ProviderKind::Codex, model: "own".into(), mode: Mode::Plan, access: Access::Readonly, ..Default::default() };
+        let project = ProjectConfig { default_config: Some(own), ..Default::default() };
+        let config = new_thread_config(&last, Some(&project), Some(Access::AutoEdit), Access::Ask);
+        assert_eq!((config.provider, config.model.as_str(), config.mode, config.access), (ProviderKind::Codex, "own", Mode::Plan, Access::AutoEdit));
+        // Without a level of its own the project follows the default.
+        assert_eq!(new_thread_config(&last, Some(&project), None, Access::Readonly).access, Access::Readonly);
+        // Full is lowered wherever it comes from.
+        assert_eq!(new_thread_config(&last, None, Some(Access::Full), Access::Ask).access, Access::AutoEdit);
+        assert_eq!(new_thread_config(&last, None, None, Access::Full).access, Access::AutoEdit);
+    }
+
+    #[test]
+    fn a_new_thread_starts_on_a_worktree_as_its_project_says() {
+        let always = ProjectConfig { worktree_by_default: Some(true), ..Default::default() };
+        let never = ProjectConfig { worktree_by_default: Some(false), ..Default::default() };
+        assert!(new_thread_on_worktree(Some(&always), true, false));
+        assert!(!new_thread_on_worktree(Some(&never), true, true));
+        assert!(new_thread_on_worktree(Some(&ProjectConfig::default()), true, true), "follows the setting");
+        assert!(!new_thread_on_worktree(None, false, true), "no project, no worktree");
+    }
+
+    #[test]
+    fn new_project_names_are_plain_folder_names() {
+        assert_eq!(new_project_name_error("orbit-site"), None);
+        assert_eq!(new_project_name_error("My App"), None);
+        for bad in ["", "  ", ".", "..", "a/b", "a\\b", "what?", "x:y"] {
+            assert!(new_project_name_error(bad).is_some(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn sanitizing_keeps_names_unique_and_drops_empty_targets() {

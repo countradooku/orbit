@@ -562,7 +562,9 @@ async fn new_thread(ctx: &Ctx, conn: &Conn, args: &Map<String, Value>) -> Result
             Some(sel) => Some(select::project(&state, &ctx.env, sel)?),
             None => parent.as_ref().and_then(|p| p.project).or_else(|| select::containing(&state, &ctx.env.cwd)),
         };
-        let mut config = parent.as_ref().map(|p| p.config.clone()).unwrap_or_else(|| state.defaults.clone());
+        // A helper starts like its parent; anything else like a new thread
+        // in the project (its agent and access level, never Full).
+        let mut config = parent.as_ref().map(|p| p.config.clone()).unwrap_or_else(|| state.new_thread_config(project));
         if let Some(provider) = s(args, "provider") {
             let info = state.providers.iter().find(|p| p.instance_id().eq_ignore_ascii_case(provider));
             let (kind, instance) = match (info, provider.to_lowercase().as_str()) {

@@ -5,7 +5,9 @@
 //!   and offers Save as….
 //! * Context (another thread, terminal output, a review comment, a long
 //!   paste) is a chip that says what it is, like the composer's, and opens
-//!   the same preview.
+//!   the same preview. A pull request or issue chip names it (`#12 Fix the
+//!   login redirect`) and opens it in the browser while the thread still
+//!   links it.
 //!
 //! Blobs are read from the host once per thread view and kept by hash.
 
@@ -71,6 +73,21 @@ pub(crate) fn split(attachments: &[Attachment]) -> (Vec<(&Attachment, ContextKin
 /// A context chip's name without the extension Orbit gave its file.
 fn context_name(a: &Attachment) -> String {
     a.name.strip_suffix(".md").or_else(|| a.name.strip_suffix(".txt")).unwrap_or(&a.name).replace('-', " ")
+}
+
+/// A pull request or issue chip's key (`#12`, `ENG-42`): its name's first
+/// word, as the composer named it.
+fn link_key(a: &Attachment) -> &str {
+    a.name.split_whitespace().next().unwrap_or_default()
+}
+
+/// What a context chip says: a thread's or link's name, else its kind.
+fn context_label(a: &Attachment, kind: ContextKind) -> String {
+    match kind {
+        ContextKind::Thread => context_name(a),
+        ContextKind::PullRequest | ContextKind::Issue if !a.name.trim().is_empty() => a.name.clone(),
+        _ => kind.label().to_owned(),
+    }
 }
 
 fn context_icon(kind: ContextKind) -> Icon {
@@ -344,26 +361,31 @@ pub(crate) fn render(this: &ThreadView, weak: &WeakEntity<ThreadView>, item: Ite
         );
     }
     for (a, kind) in context {
-        row = row.child(
-            chip(
-                format!("context-{}-{}", item.0, a.hash).into(),
-                context_icon(kind),
-                match kind {
-                    ContextKind::Thread => context_name(a),
-                    _ => kind.label().to_owned(),
-                },
-                None,
-                kind.tooltip().into(),
-            )
-            .on_click(open(a)),
-        );
+        let link = matches!(kind, ContextKind::PullRequest | ContextKind::Issue);
+        let tooltip: SharedString = if link { format!("{} {}", kind.label(), a.name).into() } else { kind.tooltip().into() };
+        let chip = chip(format!("context-{}-{}", item.0, a.hash).into(), context_icon(kind), context_label(a, kind), None, tooltip);
+        row = row.child(if link {
+            // The thread's link, when it still has it; else what was sent.
+            let (weak, a) = (weak.clone(), a.clone());
+            chip.on_click(move |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    let url = this.thread(cx).and_then(|t| t.links.iter().find(|l| l.key == link_key(&a)).map(|l| l.url.clone()));
+                    match url {
+                        Some(url) => cx.open_url(&url),
+                        None => this.open_attachment(a.clone(), window, cx),
+                    }
+                });
+            })
+        } else {
+            chip.on_click(open(a))
+        });
     }
     Some(row.into_any_element())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ContextKind, context_name, split, step_zoom, zoom_label};
+    use super::{ContextKind, context_label, context_name, link_key, split, step_zoom, zoom_label};
     use orbit_proto::*;
 
     fn attachment(name: &str, mime: &str) -> Attachment {
@@ -383,6 +405,19 @@ mod tests {
         assert_eq!(files.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["notes.txt"]);
         assert_eq!(context.iter().map(|(_, k)| *k).collect::<Vec<_>>(), [ContextKind::Terminal, ContextKind::Thread]);
         assert_eq!(context_name(context[1].0), "fix the login");
+    }
+
+    #[test]
+    fn pull_request_and_issue_chips_name_what_was_sent() {
+        let pr = attachment("#12 Fix the log-in redirect", "text/markdown; orbit-context=pr");
+        let (context, _, _) = split(std::slice::from_ref(&pr));
+        assert_eq!(context[0].1, ContextKind::PullRequest);
+        assert_eq!(context_label(&pr, ContextKind::PullRequest), "#12 Fix the log-in redirect", "titles keep their hyphens");
+        assert_eq!(link_key(&pr), "#12");
+        let issue = attachment("ENG-42 Crash on start", "text/markdown; orbit-context=issue");
+        assert_eq!(link_key(&issue), "ENG-42");
+        assert_eq!(context_label(&attachment("", "text/markdown; orbit-context=issue"), ContextKind::Issue), "Issue");
+        assert_eq!(context_label(&attachment("x.md", "text/markdown; orbit-context=terminal"), ContextKind::Terminal), "Terminal selection");
     }
 
     #[test]

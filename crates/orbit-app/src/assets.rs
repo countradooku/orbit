@@ -43,6 +43,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     Hammer, ArrowLeft, ArrowRight, Undo2, PinOff, Bot, MailOpen, TextSearch,
     // Appearance: theme cards and the theme editor.
     Upload, Paintbrush, Crosshair, Import,
+    // Projects: a new one from scratch, open in an editor.
+    FolderGit2, SquareCode,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

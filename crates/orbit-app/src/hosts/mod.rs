@@ -69,9 +69,11 @@ impl HostFrame {
     }
 
     /// A launch's folders and threads are this computer's: show it first.
+    /// A prompt link opens on whichever host is shown.
     pub fn handle_launch(&mut self, launch: crate::instance::Launch, window: &mut Window, cx: &mut Context<Self>) {
         let local = self.app.read(cx).active_entry().is_local();
-        if local || crate::instance::intents(&launch).is_empty() {
+        let anywhere = crate::instance::intents(&launch).iter().all(|i| matches!(i, crate::instance::Intent::NewThread(_)));
+        if local || anywhere {
             if let Some(workspace) = &self.workspace {
                 workspace.update(cx, |ws, cx| ws.handle_launch(launch, window, cx));
             }

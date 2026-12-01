@@ -30,12 +30,15 @@ pub struct HomeView {
     /// previous one. Follows the project and Settings › Workspace until the
     /// user picks under the composer.
     picker: Entity<WorkspacePicker>,
+    /// A prompt link that came before the host's first snapshot: opened
+    /// once projects and agents are known.
+    pending_link: Option<crate::instance::PromptLink>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl HomeView {
     pub fn new(app: Entity<AppState>, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let defaults = new_thread_config(&app, cx);
+        let defaults = crate::project::new_thread_config(&app, None, cx);
         let composer = cx.new(|cx| Composer::new(app.clone(), defaults, window, cx));
         let picker = cx.new(|cx| WorkspacePicker::new(app.clone(), window, cx));
         let subs = vec![
@@ -54,10 +57,14 @@ impl HomeView {
                 ComposerEvent::Stop => {}
             }),
             cx.observe_in(&app, window, |this, app, window, cx| {
+                if this.pending_link.is_some() && Self::state_arrived(&app, cx) {
+                    let link = this.pending_link.take().expect("checked");
+                    this.open_prompt_link(link, window, cx);
+                }
                 // Adopt the last used settings until the user changes them here.
                 if !this.config_touched {
                     let project = this.project(cx);
-                    let defaults = project_config(&app, project, cx);
+                    let defaults = crate::project::new_thread_config(&app, project, cx);
                     this.composer.update(cx, |c, cx| c.set_config(defaults, cx));
                 }
                 this.sync_context(window, cx);
@@ -76,6 +83,7 @@ impl HomeView {
             config_touched: false,
             sending: false,
             picker,
+            pending_link: None,
             _subscriptions: subs,
         };
         home.sync_context(window, cx);
@@ -86,11 +94,48 @@ impl HomeView {
         self.picked = Some(project);
         // A project's own agent, unless the user picked one here.
         if !self.config_touched {
-            let config = project_config(&self.app, project, cx);
+            let config = crate::project::new_thread_config(&self.app, project, cx);
             self.composer.update(cx, |c, cx| c.set_config(config, cx));
         }
         self.sync_context(window, cx);
         cx.notify();
+    }
+
+    /// Fills the composer from a prompt link: its prompt above what was
+    /// typed, and the project, agent and model it names when this Orbit has
+    /// them (what it can't match is said). Never sends; the access level is
+    /// the project's own.
+    pub fn open_prompt_link(&mut self, link: crate::instance::PromptLink, window: &mut Window, cx: &mut Context<Self>) {
+        if !Self::state_arrived(&self.app, cx) {
+            self.pending_link = Some(link);
+            return;
+        }
+        let state = self.app.read(cx).state();
+        let usual = crate::project::new_thread_config(&self.app, self.project(cx), cx);
+        let resolved = crate::project::prompt_link::resolve(&link, &state.projects, &state.providers, &usual);
+        if let Some(project) = resolved.project {
+            self.select_project(project, window, cx);
+        }
+        if let Some((provider, instance, model)) = resolved.agent {
+            let base = crate::project::new_thread_config(&self.app, self.project(cx), cx);
+            let config = ThreadConfig { provider, instance, model, options: Vec::new(), ..base };
+            self.config_touched = true;
+            self.composer.update(cx, |c, cx| c.set_config(config, cx));
+        }
+        Composer::restore(&self.composer.clone(), &link.prompt, Vec::new(), window, cx);
+        Composer::focus(&self.composer.clone(), window, cx);
+        if !resolved.notes.is_empty() {
+            use gpui_kit::component::notification::Notification;
+            window.push_notification(Notification::info(resolved.notes.join("\n")).title("Opened the prompt link"), cx);
+        }
+        cx.notify();
+    }
+
+    /// Whether the host's state is here: its projects and agents (every
+    /// snapshot lists the agents).
+    fn state_arrived(app: &Entity<AppState>, cx: &App) -> bool {
+        let app = app.read(cx);
+        app.has_snapshot() || !app.state().providers.is_empty()
     }
 
     /// Sets the next thread up from `thread` ([`NewThreadFrom`]): in its
@@ -104,8 +149,8 @@ impl HomeView {
 
     fn sync_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let project = self.project(cx);
-        let own = project.and_then(|p| self.app.read(cx).state().project_configs.get(&p).and_then(|c| c.worktree_by_default));
-        let default_worktree = own.unwrap_or(crate::settings::get(cx).workspace.worktree_by_default);
+        // A project's own choice, else Settings › Workspace's.
+        let default_worktree = crate::project::worktree_by_default(&self.app, project, cx);
         let state = self.app.read(cx).state();
         let project = project.and_then(|id| state.projects.iter().find(|p| p.id == id));
         let context = Some(project.map(|_| "Current checkout".to_owned()).unwrap_or_else(|| "Scratch folder".into()));
@@ -234,27 +279,6 @@ impl HomeView {
     }
 }
 
-/// The project's own agent for new threads (Settings › Projects), else the
-/// last used.
-fn project_config(app: &Entity<AppState>, project: Option<ProjectId>, cx: &App) -> ThreadConfig {
-    let own = project.and_then(|p| app.read(cx).state().project_configs.get(&p).and_then(|c| c.default_config.clone()));
-    match own {
-        Some(mut config) => {
-            config.access = config.access.for_new_thread();
-            config
-        }
-        None => new_thread_config(app, cx),
-    }
-}
-
-/// The last used model and options, with the access level from settings: a
-/// new thread starts at the chosen default, never at full access.
-fn new_thread_config(app: &Entity<AppState>, cx: &App) -> ThreadConfig {
-    let mut config = app.read(cx).state().defaults.clone();
-    config.access = crate::settings::get(cx).agents.default_access.for_new_thread();
-    config
-}
-
 impl Render for HomeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
@@ -264,12 +288,16 @@ impl Render for HomeView {
             .and_then(|id| state.projects.iter().find(|p| p.id == id))
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "No project".into());
-        let projects: Vec<(ProjectId, String)> = state.active_projects().map(|p| (p.id, p.name.clone())).collect();
+        let mut projects: Vec<(ProjectId, String)> = state.active_projects().map(|p| (p.id, p.name.clone())).collect();
+        // Pinned projects first.
+        let prefs = crate::prefs::get(cx);
+        projects.sort_by_key(|(id, _)| prefs.pin_rank(id.0));
         let mut recent: Vec<&Thread> = state.threads.values().filter(|t| !t.archived && !t.side).collect();
         recent.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
         let recent: Vec<Thread> = recent.into_iter().take(5).cloned().collect();
         let this = cx.weak_entity();
         let now = now_ms();
+        let app = self.app.clone();
         let picker = Button::new("home-project")
             .ghost()
             .small()
@@ -294,6 +322,10 @@ impl Render for HomeView {
                 .separator()
                 .item(PopupMenuItem::new("Add project…").icon(Lucide::FolderPlus).on_click(|_, window, cx| {
                     window.dispatch_action(Box::new(AddProject), cx)
+                }))
+                .item(PopupMenuItem::new("New project…").icon(Lucide::FolderGit2).on_click({
+                    let app = app.clone();
+                    move |_, window, cx| crate::project::new_project::open(app.clone(), window, cx)
                 }))
             });
         // Where the thread runs: shown once there is more than one host.

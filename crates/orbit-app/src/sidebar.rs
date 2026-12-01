@@ -545,6 +545,9 @@ impl Sidebar {
                 .filter(|p| shown.is_empty() || shown.contains(&p.id.0))
                 .map(|p| (Some(p.id), p.name.clone()))
                 .collect();
+            // Pinned projects first (a stable sort keeps the rest in order).
+            let prefs = prefs::get(cx);
+            groups.sort_by_key(|(id, _)| id.map_or(usize::MAX, |p| prefs.pin_rank(p.0)));
             groups.push((None, "No project".into()));
             for (project, name) in groups {
                 let in_group: Vec<&&Thread> =
@@ -1261,6 +1264,9 @@ impl Sidebar {
                             None => ui::Monogram::new(name.clone(), seed).into_any_element(),
                         })
                         .child(div().flex_1().min_w_0().truncate().child(name))
+                        .when(id.is_some_and(|p| prefs::get(cx).is_pinned(p.0)), |el| {
+                            el.child(Icon::new(Lucide::Pin).xsmall().flex_none().text_color(theme.muted_foreground))
+                        })
                         .when_some(id, |el, project| {
                             el.child(
                                 div().flex_shrink(1.).min_w_0().max_w(rems(7.)).child(

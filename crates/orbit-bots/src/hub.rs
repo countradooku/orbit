@@ -925,8 +925,10 @@ impl Hub {
 
     async fn start(&mut self, m: &Incoming, project: Option<ProjectId>, prompt: Option<String>) -> Result<(), String> {
         let options = self.store.data.options.clone();
-        let mut config = self.state.defaults.clone();
-        config.access = if options.access == Access::Full { Access::AutoEdit } else { options.access };
+        // The project's agent for new threads (Settings › Projects), at the
+        // bots' own access level: a chat never gets more than it allows.
+        let mut config = self.state.new_thread_config(project);
+        config.access = options.access.for_new_thread();
         let start = ThreadStart { project, config, worktree: options.worktree && project.is_some(), ..Default::default() };
         let Reply::Thread(thread) = self.via(m, ViaAction::Start(start)).await? else {
             return Err("Orbit didn’t start a thread.".into());

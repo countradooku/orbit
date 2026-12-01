@@ -523,6 +523,8 @@ impl Store {
             runs: Vec::new(),
             quota: Default::default(),
             plugins: Default::default(),
+            // Kept by the engine beside the log (`engine/workspaces/access.rs`).
+            project_access: Vec::new(),
         }
     }
 

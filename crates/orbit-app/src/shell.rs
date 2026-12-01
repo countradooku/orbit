@@ -1022,6 +1022,7 @@ impl Workspace {
                 }
                 Intent::Folder(path) => self.add_project_path(path.display().to_string(), window, cx),
                 Intent::Pair { url, code } => crate::hosts::add::open_pairing(url, code, window, cx),
+                Intent::NewThread(link) => crate::project::prompt_link::open(self, link, window, cx),
             }
         }
     }
@@ -1693,6 +1694,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewThreadHere, window, cx| match this.current_thread(cx).and_then(|t| t.project) {
                 Some(project) => this.new_thread_in(&NewThreadIn { project: project.0 }, window, cx),
                 None => this.navigate(Route::Home, window, cx),
+            }))
+            .on_action(cx.listener(|this, _: &NewThreadWithoutProject, window, cx| {
+                this.home.update(cx, |home, cx| home.select_project(None, window, cx));
+                this.navigate(Route::Home, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SearchInFiles, window, cx| {
                 let thread = this.current_thread(cx);

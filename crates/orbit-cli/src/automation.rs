@@ -399,7 +399,10 @@ async fn create(ctx: &Ctx, conn: &Conn, args: &Map<String, Value>) -> Result<Out
             Some(sel) => Some(select::project(&state, &ctx.env, sel)?),
             None => select::containing(&state, &ctx.env.cwd),
         };
-        let config = exec::agent_config(&state, state.defaults.clone(), args)?;
+        // The project's agent for new threads; the access level stays the
+        // last used one unless --access says otherwise.
+        let base = ThreadConfig { access: state.defaults.access, ..state.new_thread_config(project) };
+        let config = exec::agent_config(&state, base, args)?;
         let thread = s(args, "thread").map(|t| select::thread(&state, &ctx.env, t)).transpose()?;
         let after = s(args, "after").map(|a| automation(&state, a)).transpose()?;
         (project, config, thread, after)

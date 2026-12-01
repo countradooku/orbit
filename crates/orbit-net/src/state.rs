@@ -244,6 +244,9 @@ pub struct ClientState {
     pub races: HashMap<RaceId, Race>,
     /// Projects' configurations; a project without one uses the defaults.
     pub project_configs: HashMap<ProjectId, ProjectConfig>,
+    /// Projects' own access levels for new threads; a project not here
+    /// follows Settings › Agents.
+    pub project_access: HashMap<ProjectId, Access>,
     /// The latest git status of each watched checkout.
     pub git: HashMap<WorkspaceRoot, GitSummary>,
     /// Run targets by thread and name, running or ended.
@@ -349,6 +352,27 @@ impl ClientState {
         }
     }
 
+    /// What a new thread in `project` starts with: its project's agent and
+    /// access level, else the last used agent at Settings › Agents' level
+    /// (see [`orbit_proto::new_thread_config`]).
+    pub fn new_thread_config(&self, project: Option<ProjectId>) -> ThreadConfig {
+        orbit_proto::new_thread_config(
+            &self.defaults,
+            project.and_then(|p| self.project_configs.get(&p)),
+            project.and_then(|p| self.project_access.get(&p).copied()),
+            self.settings.agents.default_access,
+        )
+    }
+
+    /// Whether a new thread in `project` starts on its own worktree.
+    pub fn new_thread_on_worktree(&self, project: Option<ProjectId>) -> bool {
+        orbit_proto::new_thread_on_worktree(
+            project.and_then(|p| self.project_configs.get(&p)),
+            project.is_some(),
+            self.settings.workspace.worktree_by_default,
+        )
+    }
+
     /// Projects not archived, in sidebar order.
     pub fn active_projects(&self) -> impl Iterator<Item = &Project> {
         self.projects.iter().filter(|p| !self.project_configs.get(&p.id).is_some_and(|c| c.archived))
@@ -423,6 +447,7 @@ impl ClientState {
                     self.teams = snapshot.teams.teams.into_iter().map(|t| (t.id, t)).collect();
                     self.races = snapshot.teams.races.into_iter().map(|r| (r.id, r)).collect();
                     self.project_configs = snapshot.project_configs.into_iter().collect();
+                    self.project_access = snapshot.project_access.into_iter().collect();
                     self.git = snapshot.git.into_iter().collect();
                     self.runs = snapshot.runs.into_iter().map(|r| ((r.thread, r.target.clone()), r)).collect();
                     self.quota = *snapshot.quota;
@@ -473,11 +498,19 @@ impl ClientState {
             Event::ProjectRemoved(id) => {
                 self.projects.retain(|p| p.id != id);
                 self.project_configs.remove(&id);
+                self.project_access.remove(&id);
                 self.git.remove(&WorkspaceRoot::Project(id));
                 changes.projects = true;
             }
             Event::ProjectConfigChanged { project, config } => {
                 self.project_configs.insert(project, *config);
+                changes.project_configs = true;
+            }
+            Event::ProjectAccess { project, access } => {
+                match access {
+                    Some(level) => self.project_access.insert(project, level),
+                    None => self.project_access.remove(&project),
+                };
                 changes.project_configs = true;
             }
             Event::GitStatus { root, status } => {
@@ -783,6 +816,33 @@ mod tests {
         let changes = state.apply(events(vec![Event::SettingsChanged(Box::new(settings.clone()))]));
         assert!(changes.settings && changes.affects_shell());
         assert_eq!(state.settings.composer.submit, SubmitKey::ModEnter);
+    }
+
+    #[test]
+    fn new_threads_follow_their_projects_defaults() {
+        let mut state = ClientState::default();
+        let project = ProjectId(3);
+        let mut settings = Settings::default();
+        settings.agents.default_access = Access::Readonly;
+        settings.workspace.worktree_by_default = false;
+        let snapshot = Snapshot {
+            settings: Box::new(settings),
+            defaults: ThreadConfig { model: "last".into(), ..Default::default() },
+            project_access: vec![(project, Access::AutoEdit)],
+            ..Default::default()
+        };
+        state.apply(vec![Update::Reset(Box::new(snapshot))]);
+        assert_eq!(state.new_thread_config(None).access, Access::Readonly);
+        assert_eq!(state.new_thread_config(Some(project)).access, Access::AutoEdit);
+        let own = ThreadConfig { model: "own".into(), ..Default::default() };
+        let config = ProjectConfig { default_config: Some(own), worktree_by_default: Some(true), ..Default::default() };
+        let changes = state.apply(events(vec![Event::ProjectConfigChanged { project, config: Box::new(config) }]));
+        assert!(changes.project_configs);
+        assert_eq!(state.new_thread_config(Some(project)).model, "own");
+        assert!(state.new_thread_on_worktree(Some(project)) && !state.new_thread_on_worktree(None));
+        let changes = state.apply(events(vec![Event::ProjectAccess { project, access: None }]));
+        assert!(changes.project_configs && changes.affects_shell());
+        assert_eq!(state.new_thread_config(Some(project)).access, Access::Readonly, "back to the setting");
     }
 
     #[test]

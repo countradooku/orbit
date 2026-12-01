@@ -177,15 +177,9 @@ pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
                 .disabled(none),
         ]),
         SettingGroup::new().title("General").items([
-            SettingItem::new(
-                "Name",
-                text(app, "name", "Project name", |p, _| p.name.clone(), |p, _, v| {
-                    if !v.trim().is_empty() {
-                        p.name = v.trim().to_owned();
-                    }
-                }),
-            )
-            .disabled(none),
+            SettingItem::new("Name", name_field(app))
+                .description("Shown in the sidebar, pickers and thread headers. Reset to use the folder’s name.")
+                .disabled(none),
             SettingItem::new("Icon", text(app, "icon", "🚀 or two letters", |_, c| c.icon.clone(), |_, c, v| c.icon = v))
                 .description("Shown in the sidebar and pickers. Leave empty for the project’s initials.")
                 .disabled(none),
@@ -197,11 +191,19 @@ pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
             )
             .description("New worktrees branch from it, and ahead and behind count against it when a branch has no upstream.")
             .disabled(none || !is_repo),
-            SettingItem::new("New threads start on a worktree", worktree_field(app.clone()))
+        ]),
+        SettingGroup::new().title("New threads").items([
+            SettingItem::new("Start on a worktree", worktree_field(app.clone()))
                 .description("Each thread gets its own branch and folder, so parallel agents never edit the same files.")
+                .keywords(["worktree", "local", "workspace mode"])
                 .disabled(none || !is_repo),
-            SettingItem::new("Agent for new threads", agent_field(app.clone()))
-                .description("New threads in this project start with this agent, model and options.")
+            SettingItem::new("Agent and model", agent_field(app.clone()))
+                .description("New threads in this project start with this agent and model, from Home, the palette, issues, pull requests and chat bots.")
+                .keywords(["model", "provider", "default"])
+                .disabled(none),
+            SettingItem::new("Access", access_field(app.clone(), crate::settings::get(cx).agents.default_access))
+                .description("What an agent may do without asking in a new thread here. Full access is always chosen per thread.")
+                .keywords(["permission", "approval", "default"])
                 .disabled(none),
         ]),
         SettingGroup::new().title("Worktree scripts").items([
@@ -295,6 +297,7 @@ fn picker_field(app: Entity<AppState>) -> SettingField<SharedString> {
             .collect();
         let label = id.and_then(|id| projects.iter().find(|p| p.0 == id)).map(|p| p.1.clone()).unwrap_or_else(|| "No projects".into());
         let mark = id.and_then(|id| state.projects.iter().find(|p| p.id == id)).map(|p| super::mark(p, &state.project_config(p.id)));
+        let menu_app = app.clone();
         h_flex()
             .gap_2()
             .children(mark)
@@ -314,9 +317,14 @@ fn picker_field(app: Entity<AppState>) -> SettingField<SharedString> {
                                 window.refresh();
                             }));
                         }
-                        menu.separator().item(PopupMenuItem::new("Add project…").icon(Lucide::FolderPlus).on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(crate::actions::AddProject), cx)
-                        }))
+                        let app = menu_app.clone();
+                        menu.separator()
+                            .item(PopupMenuItem::new("Add project…").icon(Lucide::FolderPlus).on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(crate::actions::AddProject), cx)
+                            }))
+                            .item(PopupMenuItem::new("New project…").icon(Lucide::FolderGit2).on_click(move |_, window, cx| {
+                                super::new_project::open(app.clone(), window, cx)
+                            }))
                     }),
             )
             .into_any_element()
@@ -338,6 +346,10 @@ fn status_field(app: Entity<AppState>) -> SettingField<SharedString> {
 
 struct TextState {
     input: Entity<InputState>,
+    /// The value last seen from the project: when it changes from outside
+    /// the field (a reset, another window), the field follows even while
+    /// focused.
+    synced: SharedString,
     _change: Subscription,
 }
 
@@ -356,7 +368,7 @@ fn text(
         let state = window.use_keyed_state(SharedString::from(format!("project-{}-{key}", id.0)), cx, {
             let (app, set, current) = (app.clone(), set.clone(), current.clone());
             move |window, cx| {
-                let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(current));
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(current.clone()));
                 let _change = cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
                         let text = input.read(cx).value().to_string();
@@ -364,12 +376,19 @@ fn text(
                         edit(&app, id, cx, move |p, c| set(p, c, text));
                     }
                 });
-                TextState { input, _change }
+                TextState { input, synced: current, _change }
             }
         });
         let input = state.read(cx).input.clone();
-        if !input.read(cx).presentation().focus_handle().is_focused(window) && input.read(cx).value() != current {
+        // Typing changes the value too, but then the field already shows it
+        // (or more: a trailing space the saved value trims).
+        let changed_elsewhere = state.read(cx).synced != current;
+        let focused = input.read(cx).presentation().focus_handle().is_focused(window);
+        if (changed_elsewhere || !focused) && input.read(cx).value() != current {
             input.update(cx, |input, cx| input.set_value(current.clone(), window, cx));
+        }
+        if changed_elsewhere {
+            state.update(cx, |state, _| state.synced = current.clone());
         }
         Input::new(&input).with_size(options.size()).disabled(options.is_disabled()).w_full().into_any_element()
     })
@@ -476,6 +495,66 @@ fn worktree_field(app: Entity<AppState>) -> SettingField<SharedString> {
             }
         },
     )
+    .default_value("follow")
+}
+
+/// The project's name, with a reset to its folder's name.
+fn name_field(app: &Entity<AppState>) -> SettingField<SharedString> {
+    let (dirty_app, reset_app) = (app.clone(), app.clone());
+    text(app, "name", "Project name", |p, _| p.name.clone(), |p, _, v| {
+        if !v.trim().is_empty() {
+            p.name = v.trim().to_owned();
+        }
+    })
+    .on_reset(
+        move |cx| {
+            selected(&dirty_app, cx).and_then(|id| current(&dirty_app, id, cx)).is_some_and(|(p, _)| folder_name(&p) != Some(p.name.as_str()))
+        },
+        move |_, cx| {
+            if let Some(id) = selected(&reset_app, cx) {
+                edit(&reset_app, id, cx, |p, _| {
+                    if let Some(name) = folder_name(p) {
+                        p.name = name.to_owned();
+                    }
+                });
+            }
+        },
+    )
+}
+
+/// The name a project gets when it is added: its folder's.
+fn folder_name(project: &Project) -> Option<&str> {
+    std::path::Path::new(&project.path).file_name().and_then(|n| n.to_str())
+}
+
+/// The project's access level for new threads, or Settings › General's.
+/// Applied at once: it lives beside the project's record on the host.
+fn access_field(app: Entity<AppState>, global: Access) -> SettingField<SharedString> {
+    let mut items = vec![(SharedString::from("follow"), SharedString::from(format!("As in Settings › General ({})", global.label())))];
+    items.extend(Access::ALL.into_iter().filter(|a| *a != Access::Full).map(|a| (SharedString::from(access_key(a)), SharedString::from(a.label()))));
+    let read = app.clone();
+    SettingField::dropdown(
+        items,
+        move |cx| {
+            let level = selected(&read, cx).and_then(|id| read.read(cx).state().project_access.get(&id).copied());
+            SharedString::from(level.map_or("follow", access_key))
+        },
+        move |picked: SharedString, cx| {
+            let Some(project) = selected(&app, cx) else { return };
+            let access = Access::ALL.into_iter().find(|a| access_key(*a) == picked.as_ref());
+            app.read(cx).send(Command::Workspace(WorkspaceCommand::SetAccess { project, access }));
+        },
+    )
+    .default_value("follow")
+}
+
+fn access_key(access: Access) -> &'static str {
+    match access {
+        Access::Readonly => "readonly",
+        Access::Ask => "ask",
+        Access::AutoEdit => "auto-edit",
+        Access::Full => "full",
+    }
 }
 
 fn ports_field(app: Entity<AppState>) -> SettingField<f64> {
@@ -495,41 +574,87 @@ fn ports_field(app: Entity<AppState>) -> SettingField<f64> {
     .default_value(10.)
 }
 
+/// An installed agent for the model menu: its runtime, instance (empty for
+/// a built-in one), name, and its models' slugs and labels.
+type AgentModels = (ProviderKind, String, String, Vec<(String, String)>);
+
 fn agent_field(app: Entity<AppState>) -> SettingField<SharedString> {
+    let (dirty_app, reset_app) = (app.clone(), app.clone());
     SettingField::render(move |options: &RenderOptions, _, cx| {
         let Some(id) = selected(&app, cx) else { return div().into_any_element() };
-        let config = current(&app, id, cx).and_then(|(_, c)| c.default_config);
+        let own = current(&app, id, cx).and_then(|(_, c)| c.default_config);
         let state = app.read(cx).state();
-        let label = match &config {
-            Some(config) => crate::ui::model_label(config, &state.providers),
-            None => "Last used".to_owned(),
+        let label = match &own {
+            Some(config) => format!("{} · {}", provider_name(config, &state.providers), crate::ui::model_label(config, &state.providers)),
+            None => format!("Last used · {}", crate::ui::model_label(&state.defaults, &state.providers)),
         };
-        let defaults = state.defaults.clone();
-        let (use_app, clear_app) = (app.clone(), app.clone());
-        h_flex()
-            .gap_2()
-            .child(div().text_sm().child(label))
-            .child(
-                Button::new("project-agent")
-                    .outline()
-                    .small()
-                    .label("Change")
-                    .dropdown_caret(true)
-                    .disabled(options.is_disabled())
-                    .dropdown_menu(move |menu, _, _| {
-                        let (use_app, clear_app, defaults) = (use_app.clone(), clear_app.clone(), defaults.clone());
-                        menu.item(PopupMenuItem::new("Use the current model and options").on_click(move |_, _, cx| {
-                            let mut config = defaults.clone();
-                            config.access = config.access.for_new_thread();
-                            edit(&use_app, id, cx, |_, c| c.default_config = Some(config));
-                        }))
-                        .item(PopupMenuItem::new("Follow the last used").on_click(move |_, _, cx| {
-                            edit(&clear_app, id, cx, |_, c| c.default_config = None);
-                        }))
-                    }),
-            )
+        // Installed agents and their models, as the composer's picker lists them.
+        let agents: Vec<AgentModels> = state
+            .providers
+            .iter()
+            .filter(|p| p.installed && !p.models.is_empty())
+            .map(|p| {
+                let instance = if p.instance_id() == p.kind.id() { String::new() } else { p.instance.clone() };
+                let models = p.models.iter().map(|m| (m.slug.clone(), crate::ui::model_label(&ThreadConfig { provider: p.kind, instance: instance.clone(), model: m.slug.clone(), ..Default::default() }, &state.providers))).collect();
+                (p.kind, instance, p.display_name().to_owned(), models)
+            })
+            .collect();
+        let last_used = state.defaults.clone();
+        let app = app.clone();
+        Button::new("project-agent")
+            .outline()
+            .small()
+            .label(label)
+            .dropdown_caret(true)
+            .disabled(options.is_disabled())
+            .dropdown_menu(move |menu, window, cx| {
+                let follow = app.clone();
+                let mut menu = menu.item(PopupMenuItem::new("Last used").checked(own.is_none()).on_click(move |_, _, cx| {
+                    edit(&follow, id, cx, |_, c| c.default_config = None);
+                }));
+                menu = menu.separator();
+                for (kind, instance, name, models) in &agents {
+                    let (kind, instance, models, own, app) = (*kind, instance.clone(), models.clone(), own.clone(), app.clone());
+                    menu = menu.submenu(name.clone(), window, cx, move |mut sub, _, _| {
+                        for (slug, label) in &models {
+                            let picked = ThreadConfig { provider: kind, instance: instance.clone(), model: slug.clone(), ..Default::default() };
+                            let checked = own.as_ref().is_some_and(|o| o.same_instance(&picked) && o.model == *slug);
+                            let (app, own) = (app.clone(), own.clone());
+                            sub = sub.item(PopupMenuItem::new(label.clone()).checked(checked).on_click(move |_, _, cx| {
+                                // The same model keeps its options (effort) and mode.
+                                let config = match own.clone() {
+                                    Some(o) if o.same_instance(&picked) && o.model == picked.model => o,
+                                    Some(o) => ThreadConfig { mode: o.mode, ..picked.clone() },
+                                    None => picked.clone(),
+                                };
+                                edit(&app, id, cx, |_, c| c.default_config = Some(config));
+                            }));
+                        }
+                        sub
+                    });
+                }
+                let snapshot = (app.clone(), last_used.clone());
+                menu.separator().item(PopupMenuItem::new("Use the last used model and options").on_click(move |_, _, cx| {
+                    // Access is the project's own setting, not part of the agent.
+                    let config = ThreadConfig { access: Access::default(), ..snapshot.1.clone() };
+                    edit(&snapshot.0, id, cx, |_, c| c.default_config = Some(config));
+                }))
+            })
             .into_any_element()
     })
+    .on_reset(
+        move |cx| selected(&dirty_app, cx).and_then(|id| current(&dirty_app, id, cx)).is_some_and(|(_, c)| c.default_config.is_some()),
+        move |_, cx| {
+            if let Some(id) = selected(&reset_app, cx) {
+                edit(&reset_app, id, cx, |_, c| c.default_config = None);
+            }
+        },
+    )
+}
+
+/// The agent a config runs on, by its display name.
+fn provider_name(config: &ThreadConfig, providers: &[ProviderInfo]) -> String {
+    providers.iter().find(|p| p.serves(config)).map_or_else(|| config.provider.label().to_owned(), |p| p.display_name().to_owned())
 }
 
 fn import_field(app: Entity<AppState>) -> SettingField<SharedString> {

@@ -257,6 +257,7 @@ impl ForgeView {
     pub fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.project.is_none() {
             self.project = self.default_project(cx);
+            self.on_worktree = crate::project::worktree_by_default(&self.app, self.project, cx);
         }
         self.focus.focus(window, cx);
         if self.info.value.is_none() && !self.info.loading {
@@ -281,6 +282,8 @@ impl ForgeView {
     pub fn select_project(&mut self, project: ProjectId, cx: &mut Context<Self>) {
         if self.project != Some(project) {
             self.project = Some(project);
+            // Issues start threads the way the project starts them.
+            self.on_worktree = crate::project::worktree_by_default(&self.app, self.project, cx);
             self.reset(cx);
         }
     }
@@ -653,8 +656,10 @@ impl ForgeView {
         cx.notify();
     }
 
+    /// The project's agent and access level for new threads (Settings ›
+    /// Projects), else the last used agent at the default access.
     fn config(&self, cx: &App) -> ThreadConfig {
-        self.app.read(cx).state().defaults.clone()
+        crate::project::new_thread_config(&self.app, self.project, cx)
     }
 
     pub(crate) fn checkout(&mut self, window: &mut Window, cx: &mut Context<Self>) {

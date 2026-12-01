@@ -175,6 +175,7 @@ impl ThreadView {
                     .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
             )
             .children(crate::forge::links::button(&self.app, id, cx))
+            .children(crate::files::editor::thread_folder(thread, &state.projects).map(|folder| open_control(id, folder, cx)))
             .children(crate::project::runs::header_control(&self.app, id, compact, cx))
             .child(
                 Button::new("toggle-files")
@@ -317,6 +318,28 @@ impl ThreadView {
                 .into_any_element(),
         )
     }
+}
+
+/// Open in the editor: the button opens the thread's folder in the one in
+/// use (Ctrl/Cmd+O), its menu in another (kept from then on), a terminal
+/// or the file manager.
+fn open_control(id: ThreadId, folder: std::path::PathBuf, cx: &App) -> AnyElement {
+    use gpui_kit::component::button::DropdownButton;
+    let label = crate::files::editor::open_label(cx);
+    let open = folder.clone();
+    let button = Button::new(("open-in-editor", id.0))
+        .ghost()
+        .small()
+        .icon(Icon::new(Lucide::SquareCode))
+        .tooltip_with_action(label, &crate::actions::OpenInEditor, Some("Workspace"))
+        .on_click(move |_, _, cx| crate::files::editor::open_folder(&open, cx));
+    DropdownButton::new(("open-with", id.0))
+        .ghost()
+        .small()
+        .button(button)
+        .menu_accessibility_label("Open with")
+        .dropdown_menu(move |menu, _, cx| crate::files::editor::open_with_menu(menu, &folder, cx))
+        .into_any_element()
 }
 
 /// The thread menu, as the sidebar shows it, and what only the header

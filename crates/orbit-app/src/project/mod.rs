@@ -11,10 +11,15 @@
 //!   base, a previous worktree), under Home's composer.
 //! * [`worktrees`] says what deleting a thread does to its worktree, and
 //!   previews and runs the worktree cleanup policies.
+//! * [`new_project`] makes a project from scratch: a folder, git init.
+//! * [`prompt_link`] copies a draft as `orbit://new?prompt=…` and opens
+//!   such links in Home's composer.
 //! * [`GitBadge`] is a checkout's branch, ahead/behind, changes and
 //!   conflicts, as the sidebar and the thread header show them.
 
+pub mod new_project;
 pub mod picker;
+pub mod prompt_link;
 pub mod runs;
 pub mod scripts;
 pub mod settings;
@@ -62,6 +67,28 @@ pub fn add_dropped_folders(
     for folder in folders {
         let _ = workspace.update(cx, |workspace, cx| workspace.add_project_path(folder, window, cx));
     }
+}
+
+/// What a new thread in `project` starts with: the project's agent and
+/// access level, else the last used agent at Settings › Agents' level, never
+/// Full ([`orbit_proto::new_thread_config`]). Reads this window's settings,
+/// which apply before the host echoes them.
+pub fn new_thread_config(app: &Entity<crate::app_state::AppState>, project: Option<ProjectId>, cx: &App) -> ThreadConfig {
+    let state = app.read(cx).state();
+    orbit_proto::new_thread_config(
+        &state.defaults,
+        project.and_then(|p| state.project_configs.get(&p)),
+        project.and_then(|p| state.project_access.get(&p).copied()),
+        crate::settings::get(cx).agents.default_access,
+    )
+}
+
+/// Whether new threads in `project` start on their own worktree: the
+/// project's choice, else Settings › Workspace's.
+pub fn worktree_by_default(app: &Entity<crate::app_state::AppState>, project: Option<ProjectId>, cx: &App) -> bool {
+    let state = app.read(cx).state();
+    let own = project.and_then(|p| state.project_configs.get(&p));
+    orbit_proto::new_thread_on_worktree(own, true, crate::settings::get(cx).workspace.worktree_by_default)
 }
 
 /// A checkout's git status in one line: branch, commits ahead and behind,
@@ -203,17 +230,34 @@ pub fn mark(project: &Project, config: &ProjectConfig) -> AnyElement {
         .into_any_element()
 }
 
-/// A project's menu (its sidebar row): new thread, settings, open it in
-/// the user's tools, archive.
+/// Pins a project to the top of the sidebar and the pickers, or unpins it
+/// (this computer's choice).
+pub fn set_pinned(project: ProjectId, pinned: bool, cx: &mut App) {
+    crate::prefs::update(cx, |p| p.set_pinned(project.0, pinned));
+}
+
+/// "Pin project" or "Unpin project", for menus and the palette.
+pub fn pin_label(project: ProjectId, cx: &App) -> &'static str {
+    if crate::prefs::get(cx).is_pinned(project.0) { "Unpin project" } else { "Pin project" }
+}
+
+/// A project's menu (its sidebar row): new thread, settings, pin, open it
+/// in the user's tools.
 pub fn project_menu(menu: PopupMenu, project: &Project, cx: &App) -> PopupMenu {
     let (id, path) = (project.id, std::path::PathBuf::from(&project.path));
     let (editor_path, reveal_path, terminal_path) = (path.clone(), path.clone(), path);
+    let pinned = crate::prefs::get(cx).is_pinned(id.0);
     menu.item(PopupMenuItem::new("New thread").icon(Lucide::SquarePen).on_click(move |_, window, cx| {
         window.dispatch_action(Box::new(crate::sidebar::NewThreadIn { project: id.0 }), cx)
     }))
     .item(PopupMenuItem::new("Project settings…").icon(IconName::Settings2).on_click(move |_, window, cx| {
         settings::open(Some(id), window, cx)
     }))
+    .item(
+        PopupMenuItem::new(pin_label(id, cx))
+            .icon(if pinned { Lucide::PinOff } else { Lucide::Pin })
+            .on_click(move |_, _, cx| set_pinned(id, !pinned, cx)),
+    )
     .separator()
     .item(
         PopupMenuItem::new(crate::files::editor::open_label(cx))

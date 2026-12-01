@@ -23,6 +23,7 @@
 //! * **Test** in the script editor runs a command once, bounded (see
 //!   [`try_command`]).
 
+mod access;
 pub(crate) mod contents;
 pub(crate) mod fs;
 mod history;
@@ -49,9 +50,16 @@ pub(crate) struct WorkspacesState {
     runs: HashMap<(ThreadId, String), TargetRun>,
     run_terms: HashMap<TermId, (ThreadId, String)>,
     pub(crate) worktrees: worktrees::WorktreesState,
+    /// Projects' own access levels for new threads (see [`access`]).
+    access: HashMap<ProjectId, Access>,
 }
 
 impl WorkspacesState {
+    /// The state, with what the data folder keeps.
+    pub(crate) fn open(dir: &Path) -> Self {
+        Self { access: access::load(&dir.join(access::FILE)), ..Self::default() }
+    }
+
     pub(crate) fn git_snapshot(&self) -> Vec<(WorkspaceRoot, GitSummary)> {
         self.git.iter().map(|(root, summary)| (*root, summary.clone())).collect()
     }
@@ -138,6 +146,8 @@ impl Orchestrator {
             WorkspaceCommand::SearchContents { root, query, limit } => self.blocking(root, move |dir| {
                 contents::search(&dir, &query, limit).map(|found| WorkspaceReply::Contents(Box::new(found)))
             }),
+            WorkspaceCommand::SetAccess { project, access } => self.set_project_access(project, access).into(),
+            WorkspaceCommand::NewProject { parent, name } => self.new_project(parent, name),
         }
     }
 
@@ -486,6 +496,7 @@ impl Orchestrator {
     /// A project went away: forget what was known about it.
     pub(crate) fn project_removed(&mut self, id: ProjectId) {
         self.unwatch_project(id);
+        self.forget_project_access(id);
         self.workspaces.git.remove(&WorkspaceRoot::Project(id));
     }
 
