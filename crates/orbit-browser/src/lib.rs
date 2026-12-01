@@ -45,7 +45,8 @@
 //! its pipe closes). It talks only over `--remote-debugging-pipe`, so no
 //! local process can drive it, and keeps its own profile in Orbit's data
 //! folder, never the user's. Frames are JPEG screencasts at the window's
-//! device scale, so the page is sharp on HiDPI screens.
+//! device scale, so the page is sharp on HiDPI screens; each page follows
+//! its window's scale as it changes (a move to another monitor).
 //!
 //! Because the page is a DevTools target, a view can also [pick an
 //! element](BrowserView::set_capture_mode) (Chrome highlights what is under

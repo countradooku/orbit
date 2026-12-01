@@ -38,6 +38,19 @@ impl FrameMetadata {
             timestamp: number("timestamp"),
         }
     }
+
+    /// Whether a `width`×`height` frame shows the page undistorted: as many
+    /// pixels per CSS pixel across as down (to a pixel of rounding). While a
+    /// page's window moves to a screen of another scale, Chrome sends a
+    /// frame or two that don't, which would draw stretched.
+    pub(crate) fn fits(&self, width: u32, height: u32) -> bool {
+        if self.css_width <= 0. || self.css_height <= 0. {
+            return true;
+        }
+        let across = width as f32 / self.css_width;
+        let down = height as f32 / self.css_height;
+        (across - down).abs() * self.css_width.max(self.css_height) <= 2.
+    }
 }
 
 /// A decoded frame: BGRA rows, tightly packed.
@@ -195,6 +208,17 @@ mod tests {
         assert_eq!((metadata.css_width, metadata.css_height), (780., 493.5));
         assert_eq!(metadata.scroll_y, 120.);
         assert!(metadata.timestamp > 1.0e9);
+    }
+
+    #[test]
+    fn a_frame_caught_between_two_scales_does_not_fit() {
+        let page = FrameMetadata { css_width: 400., css_height: 300., ..Default::default() };
+        assert!(page.fits(800, 600) && page.fits(600, 450) && page.fits(400, 300));
+        assert!(page.fits(500, 375), "a fractional scale");
+        let odd = FrameMetadata { css_width: 780., css_height: 493.5, ..Default::default() };
+        assert!(odd.fits(975, 617), "rounded to whole pixels");
+        assert!(!page.fits(498, 600), "mid-move");
+        assert!(FrameMetadata::default().fits(10, 10), "nothing to compare with");
     }
 
     #[test]

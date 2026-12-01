@@ -14,21 +14,117 @@
 //! The browser runs with its own profile in Orbit's data folder (never the
 //! user's Chrome profile), without extensions, sync, first-run prompts or
 //! background networking, and talks only over the pipe: no debugging port.
+//!
+//! **Device scale.** Headless Chrome renders a page at the scale of the
+//! (virtual) screen its window is on; an emulated scale changes
+//! `devicePixelRatio` but not the pixels a screencast sends. So the browser
+//! starts with one screen per common scale (`--screen-info`), side by side,
+//! and each page's window is moved to the screen of its Orbit window's
+//! scale ([`Browser::screen_for`]), live, whenever that changes: no restart,
+//! no reload. A scale without a screen of its own renders on the next
+//! sharper one.
 
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 
 use super::cdp::Connection;
 
-/// A running browser: its process and the pipe to it.
+/// Scales every browser has a screen for: the steps Wayland, Windows and
+/// macOS offer. Another scale (an X11 DPI) gets a screen when Chrome
+/// starts in a window that has it.
+const SCALES: [f32; 11] = [1., 1.25, 1.5, 1.75, 2., 2.25, 2.5, 2.75, 3., 3.5, 4.];
+/// Each virtual screen's size in device pixels.
+const SCREEN_SIZE: (i32, i32) = (3840, 2400);
+/// How far apart the screens' left edges are in window coordinates (CSS
+/// pixels): more than a screen is wide, so no window can overlap two.
+const SCREEN_STRIDE: i32 = 5000;
+
+/// One of the browser's virtual screens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Screen {
+    /// Its left edge in window coordinates, which Chrome counts in CSS
+    /// pixels: where [`super::target::Target::place`] puts a window.
+    pub origin: i32,
+    pub scale: f32,
+}
+
+impl Screen {
+    /// Its left edge as `--screen-info` takes it, in device pixels.
+    pub(crate) fn left(&self) -> i32 {
+        (self.origin as f32 * self.scale).round() as i32
+    }
+}
+
+/// The screens a browser starts with: [`SCALES`], and `scale` too when it
+/// isn't one of them.
+pub(crate) fn screens(scale: f32) -> Vec<Screen> {
+    let mut scales = SCALES.to_vec();
+    if scale.is_finite() && scale > 0. && !scales.iter().any(|s| same_scale(*s, scale)) {
+        scales.push(scale);
+        scales.sort_by(f32::total_cmp);
+    }
+    scales.into_iter().enumerate().map(|(i, scale)| Screen { origin: i as i32 * SCREEN_STRIDE, scale }).collect()
+}
+
+/// `--screen-info`: the screens, the first (scale 1) the primary one.
+pub(crate) fn screen_info(screens: &[Screen]) -> String {
+    let (width, height) = SCREEN_SIZE;
+    let list: String =
+        screens.iter().map(|s| format!("{{{},0 {width}x{height} devicePixelRatio={}}}", s.left(), s.scale)).collect();
+    format!("--screen-info={list}")
+}
+
+/// The screen to render at `wanted`: one of that scale, else the next
+/// sharper one (drawn a little smaller, never blurred), else the sharpest.
+pub(crate) fn pick_screen(screens: &[Screen], wanted: f32) -> Screen {
+    let fallback = Screen { origin: 0, scale: 1. };
+    screens
+        .iter()
+        .find(|s| same_scale(s.scale, wanted))
+        .or_else(|| screens.iter().filter(|s| s.scale > wanted).min_by(|a, b| a.scale.total_cmp(&b.scale)))
+        .or_else(|| screens.iter().max_by(|a, b| a.scale.total_cmp(&b.scale)))
+        .copied()
+        .unwrap_or(fallback)
+}
+
+fn same_scale(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.005
+}
+
+/// How long a `window.open` is remembered, so the window Chrome makes for
+/// it isn't reported a second time when it turns up without an opener.
+const OPENED_FOR: Duration = Duration::from_secs(5);
+
+/// A running browser: its process, the pipe to it, and which of its pages
+/// are Orbit's.
 pub(crate) struct Browser {
     connection: Connection,
     child: Mutex<Option<Child>>,
-    /// The device scale factor Chrome renders and captures at.
-    scale: f32,
+    pages: Mutex<Pages>,
+    screens: Vec<Screen>,
+    /// Where downloads are written while they run ([`super::downloads`]).
+    staging: PathBuf,
+}
+
+/// The pages Orbit made, and what the others are owed.
+#[derive(Default)]
+struct Pages {
+    /// Previews' pages, by target id.
+    own: HashSet<String>,
+    /// Pages being made: their id isn't known yet.
+    creating: usize,
+    /// Pages no preview made (a middle-click, a link without an opener) that
+    /// a preview took to route and close.
+    claimed: HashSet<String>,
+    /// The preview page the pointer last pressed in.
+    last_pressed: Option<String>,
+    /// Addresses `Page.windowOpen` reported lately.
+    opened: VecDeque<(String, Instant)>,
 }
 
 impl Browser {
@@ -36,20 +132,117 @@ impl Browser {
         &self.connection
     }
 
-    /// The device scale factor frames come at (`--force-device-scale-factor`).
-    pub(crate) fn scale(&self) -> f32 {
-        self.scale
+    /// The virtual screen a page rendered at `scale` goes on.
+    pub(crate) fn screen_for(&self, scale: f32) -> Screen {
+        pick_screen(&self.screens, scale)
     }
 
-    /// Starts `program` headless with its profile in `profile`, rendering at
-    /// `scale` device pixels per CSS pixel. Returns at once: the browser
-    /// answers its first command once it is up.
+    pub(crate) fn staging_dir(&self) -> &Path {
+        &self.staging
+    }
+
+    /// The screen new windows open on: the first.
+    pub(crate) fn primary_screen(&self) -> Screen {
+        self.screens.first().copied().unwrap_or(Screen { origin: 0, scale: 1. })
+    }
+
+    fn pages(&self) -> std::sync::MutexGuard<'_, Pages> {
+        self.pages.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A preview's page is being made (until [`Self::adopt`] or
+    /// [`Self::creation_failed`]).
+    pub(crate) fn creating(&self) {
+        self.pages().creating += 1;
+    }
+
+    pub(crate) fn creation_failed(&self) {
+        let mut pages = self.pages();
+        pages.creating = pages.creating.saturating_sub(1);
+    }
+
+    /// The page `id` was made for a preview.
+    pub(crate) fn adopt(&self, id: &str) {
+        let mut pages = self.pages();
+        pages.creating = pages.creating.saturating_sub(1);
+        pages.own.insert(id.to_owned());
+    }
+
+    /// The preview's page `id` closed.
+    pub(crate) fn forget(&self, id: &str) {
+        let mut pages = self.pages();
+        pages.own.remove(id);
+        if pages.last_pressed.as_deref() == Some(id) {
+            pages.last_pressed = None;
+        }
+    }
+
+    pub(crate) fn is_own(&self, id: &str) -> bool {
+        self.pages().own.contains(id)
+    }
+
+    /// Whether a page that might still become a preview's is being made.
+    pub(crate) fn is_creating(&self) -> bool {
+        self.pages().creating > 0
+    }
+
+    /// The pointer pressed in the preview page `id`.
+    pub(crate) fn pressed_in(&self, id: &str) {
+        let mut pages = self.pages();
+        if pages.last_pressed.as_deref() != Some(id) {
+            pages.last_pressed = Some(id.to_owned());
+        }
+    }
+
+    /// Whether the preview page `own` takes the page `stray` no preview
+    /// made: the preview last pressed in does, or, when that one is gone or
+    /// there is none, the first that asks.
+    pub(crate) fn claim_stray(&self, stray: &str, own: &str) -> bool {
+        let mut pages = self.pages();
+        let pressed = pages.last_pressed.clone().filter(|p| pages.own.contains(p));
+        let mine = pressed.as_deref().is_none_or(|p| p == own);
+        mine && pages.claimed.insert(stray.to_owned())
+    }
+
+    /// The page `stray` was dealt with.
+    pub(crate) fn release_stray(&self, stray: &str) {
+        self.pages().claimed.remove(stray);
+    }
+
+    /// A preview's page asked for a new window at `url`.
+    pub(crate) fn note_window_open(&self, url: &str) {
+        let mut pages = self.pages();
+        let now = Instant::now();
+        pages.opened.retain(|(_, at)| now.duration_since(*at) < OPENED_FOR);
+        pages.opened.push_back((url.to_owned(), now));
+    }
+
+    /// Whether a window Chrome made was reported already as a new window
+    /// (and takes that report, so a second window to the same place is
+    /// routed again): one to `url` lately, else the oldest one still
+    /// waiting (its address may have redirected since). With `url` `None`
+    /// (a popup whose opener is known), the oldest.
+    pub(crate) fn take_window_open(&self, url: Option<&str>) -> bool {
+        let mut pages = self.pages();
+        let now = Instant::now();
+        pages.opened.retain(|(_, at)| now.duration_since(*at) < OPENED_FOR);
+        let matching = url.and_then(|url| pages.opened.iter().position(|(opened, _)| opened == url));
+        pages.opened.remove(matching.unwrap_or(0)).is_some()
+    }
+
+    /// Starts `program` headless with its profile in `profile`, with a
+    /// screen for each common scale and for `scale`. Returns at once: the
+    /// browser answers its first command once it is up.
     #[cfg(unix)]
     pub(crate) fn launch(program: &Path, profile: &Path, scale: f32) -> Result<Arc<Self>> {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::process::CommandExt as _;
 
         std::fs::create_dir_all(profile).with_context(|| format!("creating {}", profile.display()))?;
+        // What an earlier run left half downloaded goes.
+        let staging = super::downloads::staging_dir(profile);
+        let _ = std::fs::remove_dir_all(&staging);
+        std::fs::create_dir_all(&staging).with_context(|| format!("creating {}", staging.display()))?;
         // Orbit writes commands into `to_chrome`, Chrome reads them as fd 3;
         // Chrome writes to fd 4, Orbit reads `from_chrome`.
         let (chrome_reads, to_chrome) = pipe()?;
@@ -57,7 +250,8 @@ impl Browser {
         let (read_fd, write_fd) = (chrome_reads.as_raw_fd(), chrome_writes.as_raw_fd());
 
         let mut command = Command::new(program);
-        command.args(arguments(profile, scale)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let screens = screens(scale);
+        command.args(arguments(profile, &screens)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(target_os = "linux")]
         let parent = unsafe { libc::getpid() };
         // SAFETY: only async-signal-safe calls between fork and exec.
@@ -102,7 +296,7 @@ impl Browser {
             .name("orbit-chrome-pipe".into())
             .spawn(move || reading.read_from(reader))
             .context("starting the browser's reader")?;
-        Ok(Arc::new(Self { connection, child: Mutex::new(Some(child)), scale }))
+        Ok(Arc::new(Self { connection, child: Mutex::new(Some(child)), pages: Mutex::default(), screens, staging }))
     }
 
     #[cfg(not(unix))]
@@ -137,14 +331,15 @@ impl Drop for Browser {
     }
 }
 
-/// The command line: headless, piped, its own profile, nothing that phones
-/// home or asks anything.
-pub(crate) fn arguments(profile: &Path, scale: f32) -> Vec<String> {
+/// The command line: headless, piped, its own profile, a screen per scale,
+/// nothing that phones home or asks anything. No device scale of its own:
+/// each page follows its window's.
+pub(crate) fn arguments(profile: &Path, screens: &[Screen]) -> Vec<String> {
     let mut args = vec![
         "--headless=new".to_owned(),
         "--remote-debugging-pipe".to_owned(),
         format!("--user-data-dir={}", profile.display()),
-        format!("--force-device-scale-factor={scale}"),
+        screen_info(screens),
         // No tab of its own: pages are created per preview.
         "--no-startup-window".to_owned(),
         "--no-first-run".to_owned(),
@@ -198,6 +393,8 @@ fn pipe() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
 pub(crate) struct LaunchConfig {
     pub program: PathBuf,
     pub profile: PathBuf,
+    /// The scale of the window starting it, which gets a screen of its own
+    /// if no common one has it.
     pub scale: f32,
 }
 
@@ -235,12 +432,11 @@ mod tests {
 
     #[test]
     fn the_command_line_keeps_chrome_private_and_quiet() {
-        let args = arguments(Path::new("/data/chrome-preview"), 2.);
+        let args = arguments(Path::new("/data/chrome-preview"), &screens(1.));
         for flag in [
             "--headless=new",
             "--remote-debugging-pipe",
             "--user-data-dir=/data/chrome-preview",
-            "--force-device-scale-factor=2",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-extensions",
@@ -248,6 +444,62 @@ mod tests {
             assert!(args.iter().any(|a| a == flag), "{flag} is missing");
         }
         assert!(!args.iter().any(|a| a.starts_with("--remote-debugging-port")), "no debugging port");
-        assert_eq!(arguments(Path::new("/p"), 1.5).iter().find(|a| a.starts_with("--force")).unwrap(), "--force-device-scale-factor=1.5");
+        assert!(!args.iter().any(|a| a.starts_with("--force-device-scale-factor")), "each page has its window's scale");
+        assert!(args.iter().any(|a| a.starts_with("--screen-info={0,0 3840x2400 devicePixelRatio=1}{6250,0 3840x2400 devicePixelRatio=1.25}")));
+    }
+
+    #[test]
+    fn each_scale_has_a_screen_or_renders_on_the_next_sharper_one() {
+        let common = screens(2.);
+        assert_eq!(common.len(), SCALES.len(), "2 is a common scale");
+        assert_eq!(pick_screen(&common, 2.), Screen { origin: 4 * SCREEN_STRIDE, scale: 2. });
+        assert_eq!(pick_screen(&common, 1.).origin, 0);
+        // An X11 DPI between steps: the next sharper screen.
+        assert_eq!(pick_screen(&common, 1.1).scale, 1.25);
+        assert_eq!(pick_screen(&common, 6.).scale, 4., "past the sharpest, the sharpest");
+        // Started at that DPI: it gets a screen of its own, in order.
+        let own = screens(1.1);
+        assert_eq!(own.len(), SCALES.len() + 1);
+        assert_eq!(pick_screen(&own, 1.1), Screen { origin: SCREEN_STRIDE, scale: 1.1 });
+        // No two screens overlap, in either coordinate space.
+        assert!(own.windows(2).all(|w| w[0].scale < w[1].scale && w[1].origin - w[0].origin == SCREEN_STRIDE));
+        assert!(own.windows(2).all(|w| w[1].left() - w[0].left() > SCREEN_SIZE.0));
+        assert!(own.iter().all(|s| (SCREEN_SIZE.0 as f32 / s.scale) < SCREEN_STRIDE as f32));
+        assert!(screen_info(&own).contains("{5500,0 3840x2400 devicePixelRatio=1.1}"));
+    }
+
+    #[test]
+    fn a_page_no_preview_made_goes_to_the_preview_last_pressed_in() {
+        let pages = |own: &[&str], pressed: Option<&str>| Pages {
+            own: own.iter().map(|s| (*s).to_owned()).collect(),
+            last_pressed: pressed.map(str::to_owned),
+            ..Default::default()
+        };
+        let browser =
+            |p: Pages| Browser { connection: Connection::new(std::io::sink()), child: Mutex::new(None), pages: Mutex::new(p), screens: Vec::new(), staging: PathBuf::new() };
+        let b = browser(pages(&["a", "b"], Some("b")));
+        assert!(!b.claim_stray("x", "a"), "b was pressed in last");
+        assert!(b.claim_stray("x", "b"));
+        assert!(!b.claim_stray("x", "b"), "taken once");
+        // Nobody pressed, or the one pressed in closed: the first to ask.
+        let b = browser(pages(&["a", "b"], Some("gone")));
+        assert!(b.claim_stray("y", "a") && !b.claim_stray("y", "b"));
+        b.forget("a");
+        assert!(!b.is_own("a"));
+    }
+
+    #[test]
+    fn a_reported_window_open_is_not_reported_again() {
+        let b = Browser { connection: Connection::new(std::io::sink()), child: Mutex::new(None), pages: Mutex::default(), screens: Vec::new(), staging: PathBuf::new() };
+        b.note_window_open("https://example.com/");
+        b.note_window_open("https://example.com/b");
+        assert!(b.take_window_open(Some("https://example.com/b")));
+        assert!(b.take_window_open(Some("https://example.com/redirected")), "the oldest waiting one");
+        assert!(!b.take_window_open(Some("https://example.com/")), "each report once");
+        assert!(!b.take_window_open(None));
+        b.creating();
+        assert!(b.is_creating());
+        b.adopt("p1");
+        assert!(!b.is_creating() && b.is_own("p1"));
     }
 }
