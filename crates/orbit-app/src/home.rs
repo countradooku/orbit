@@ -15,7 +15,7 @@ use crate::composer::{Composer, ComposerEvent};
 use crate::project::picker::{NewThreadFrom, Place, PickerEvent, WorkspacePicker};
 use crate::shell::{Route, Workspace};
 use crate::thread::display_title;
-use crate::ui::{Attention, StatusGlyph};
+use crate::ui::StatusGlyph;
 use crate::format;
 
 pub struct HomeView {
@@ -451,7 +451,8 @@ impl Render for HomeView {
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let _ = this.workspace.update(cx, |ws, cx| ws.navigate(Route::Thread(id), window, cx));
                                         }))
-                                        .child(StatusGlyph::attention(("recent-glyph", id.0), Attention::of(thread)))
+                                        // The sidebar row's glyph: a failure already seen is no longer news.
+                                        .child(StatusGlyph::new(("recent-glyph", id.0), thread, state))
                                         .child(div().flex_1().min_w_0().truncate().child(display_title(thread).to_owned()))
                                         .when_some(project, |el, p| {
                                             el.child(div().text_xs().text_color(theme.muted_foreground).child(p))
