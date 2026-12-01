@@ -812,6 +812,7 @@ fn status_badge(label: &'static str, theme: &gpui_kit::component::Theme) -> impl
         .child(label)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_assistant(
     weak: &WeakEntity<ThreadView>,
     item: &Item,

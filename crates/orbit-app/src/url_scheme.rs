@@ -377,7 +377,7 @@ pub fn on_start(cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         task.await;
-        let _ = cx.update(|cx| crate::prefs::update(cx, |p| p.url_scheme_offered = true));
+        cx.update(|cx| crate::prefs::update(cx, |p| p.url_scheme_offered = true));
     })
     .detach();
 }
@@ -400,7 +400,7 @@ fn refresh(cx: &mut App) {
     let task = cx.background_spawn(async { status() });
     cx.spawn(async move |cx| {
         let status = task.await;
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             let model = cx.default_global::<Model>();
             model.status = Some(status);
             model.reading = false;
@@ -415,7 +415,7 @@ fn make_default(cx: &mut App) {
     cx.default_global::<Model>().reading = true;
     cx.spawn(async move |cx| {
         let status = task.await;
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             let model = cx.default_global::<Model>();
             model.status = Some(status);
             model.reading = false;
