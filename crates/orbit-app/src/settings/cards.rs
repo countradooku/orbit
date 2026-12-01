@@ -90,24 +90,30 @@ pub(super) enum Status {
     Checking,
     NotFound,
     SignedOut,
-    /// Found, but it failed its check (the reason is the probe's message).
+    /// Found, but its check said something went wrong (the probe's
+    /// message, which a healthy check leaves empty).
     Problem,
     Ready,
 }
 
 impl Status {
-    pub(super) fn of(info: Option<&ProviderInfo>, enabled: bool) -> Self {
+    /// `checking`: whether the engine is still checking agents. OpenCode
+    /// and Pi are left out of the provider list while not installed, so
+    /// once the checks are done an instance with no entry was not found.
+    pub(super) fn of(info: Option<&ProviderInfo>, enabled: bool, checking: bool) -> Self {
         if !enabled {
             return Status::Off;
         }
-        let Some(info) = info else { return Status::Checking };
+        let Some(info) = info else { return if checking { Status::Checking } else { Status::NotFound } };
         if info.message.as_deref() == Some("Checking…") {
             Status::Checking
         } else if !info.installed {
             Status::NotFound
         } else if info.signed_in == Some(false) {
             Status::SignedOut
-        } else if info.message.is_some() && info.models.is_empty() {
+        } else if info.message.is_some() {
+            // A healthy check says nothing; an ACP agent that failed its
+            // handshake still lists its default model.
             Status::Problem
         } else {
             Status::Ready
@@ -342,8 +348,10 @@ fn header(app: &Entity<AppState>, card: &AgentCard) -> SettingItem {
         let theme = cx.theme().clone();
         let id = card.instance.id.clone();
         let name = card.instance.display_name().to_owned();
-        let info = app.read(cx).state().providers.iter().find(|p| p.instance_id() == id).cloned();
-        let status = Status::of(info.as_ref(), card.instance.enabled);
+        let providers = &app.read(cx).state().providers;
+        let info = providers.iter().find(|p| p.instance_id() == id).cloned();
+        let checking = providers.is_empty() || providers.iter().any(|p| p.message.as_deref() == Some("Checking…"));
+        let status = Status::of(info.as_ref(), card.instance.enabled, checking);
         let detail = status_detail(status, info.as_ref());
         let version = info.as_ref().and_then(|i| i.version.clone());
         let update_now = card.instance.enabled.then(|| providers::update_button(&app, &id, &name, cx)).flatten();
@@ -727,14 +735,16 @@ mod tests {
 
     #[test]
     fn the_status_word_follows_the_check() {
-        assert_eq!(Status::of(Some(&info(true, Some(true), None, 2)), false), Status::Off);
-        assert_eq!(Status::of(None, true), Status::Checking);
-        assert_eq!(Status::of(Some(&info(false, None, Some("Checking…"), 0)), true), Status::Checking);
-        assert_eq!(Status::of(Some(&info(false, None, Some("Install it"), 0)), true), Status::NotFound);
-        assert_eq!(Status::of(Some(&info(true, Some(false), Some("Sign in"), 2)), true), Status::SignedOut);
-        assert_eq!(Status::of(Some(&info(true, None, Some("Didn’t answer"), 0)), true), Status::Problem);
+        assert_eq!(Status::of(Some(&info(true, Some(true), None, 2)), false, false), Status::Off);
+        assert_eq!(Status::of(None, true, true), Status::Checking);
+        assert_eq!(Status::of(None, true, false), Status::NotFound, "unlisted while not installed, once checked");
+        assert_eq!(Status::of(Some(&info(false, None, Some("Checking…"), 0)), true, false), Status::Checking);
+        assert_eq!(Status::of(Some(&info(false, None, Some("Install it"), 0)), true, false), Status::NotFound);
+        assert_eq!(Status::of(Some(&info(true, Some(false), Some("Sign in"), 2)), true, false), Status::SignedOut);
+        assert_eq!(Status::of(Some(&info(true, None, Some("Didn’t answer"), 0)), true, false), Status::Problem);
+        assert_eq!(Status::of(Some(&info(true, None, Some("The agent rejected the handshake"), 1)), true, false), Status::Problem);
         let ready = info(true, Some(true), None, 2);
-        assert_eq!(Status::of(Some(&ready), true), Status::Ready);
+        assert_eq!(Status::of(Some(&ready), true, false), Status::Ready);
         assert_eq!(status_detail(Status::Ready, Some(&ready)).as_deref(), Some("ada@example.com · 2 models"));
         assert_eq!(status_detail(Status::NotFound, None).as_deref(), Some("Not found on PATH or in the usual install locations."));
     }
