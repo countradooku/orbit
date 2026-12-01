@@ -93,8 +93,13 @@ pub use workspace::*;
 /// (`HostCommand::NewTerminal`, `ReattachTerminal`), and thread links, PR
 /// reviews, check logs and the PR watch (`ForgeCommand::Links`, `Link`,
 /// `Unlink`, `Watch`, `PullRequestDiff`, `SubmitReview`, `CheckLog`,
-/// `RerunChecks`, `Update`, `CheckoutHere`).
-pub const PROTOCOL_VERSION: u16 = 16;
+/// `RerunChecks`, `Update`, `CheckoutHere`); version 17, batch 2 of the
+/// T3 parity work: `Command::RestartSession`, `ResumeQueue`,
+/// `CancelAutoResume`, `BeginThread`, `StartSideChat`, `RegenerateTitle`,
+/// attachments on `EditAndResend`, `WorkspaceCommand::SearchContents`,
+/// `Decision::AllowAlways`, `Cancel` and `Choose`, and `ThreadLive`'s
+/// `queue_held`, `compacting`, `background` and `turn_started_ms`.
+pub const PROTOCOL_VERSION: u16 = 17;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";
