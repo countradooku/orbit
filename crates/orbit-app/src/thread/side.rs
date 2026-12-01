@@ -64,6 +64,11 @@ pub struct SidePanel {
     /// Side chats this panel has seen, so only new ones open it.
     known: HashSet<ThreadId>,
     scroll: ScrollHandle,
+    /// The side chat whose earlier turns were asked for (a thread opens
+    /// with its newest page; the panel shows all of a side chat), and the
+    /// read on its way.
+    paged: Option<ThreadId>,
+    _paging: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -91,6 +96,8 @@ impl SidePanel {
             open: false,
             known,
             scroll: ScrollHandle::new(),
+            paged: None,
+            _paging: Task::ready(()),
             _subscriptions: subscriptions,
         };
         // Debug builds: `ORBIT_DEBUG_SIDE=1` shows the latest side chat (screenshots).
@@ -100,8 +107,24 @@ impl SidePanel {
         panel
     }
 
+    /// A side chat longer than a page reads its earlier turns, once.
+    fn read_earlier(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.chat.as_ref().map(|(id, _)| *id) else { return };
+        if self.paged == Some(id) || !self.app.read(cx).state().timeline(id).is_some_and(|t| t.earlier().is_some()) {
+            return;
+        }
+        self.paged = Some(id);
+        let read = self.app.update(cx, |app, cx| app.load_earlier(id, Reach::All, cx));
+        self._paging = cx.spawn(async move |_, _| {
+            if let Err(err) = read.await {
+                log::warn!("couldn’t read a side chat’s earlier turns: {err}");
+            }
+        });
+    }
+
     /// A new side chat of this thread opens the panel on it.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.read_earlier(cx);
         let now = now_ms();
         let state = self.app.read(cx).state();
         let fresh = chats(self.parent, state)
