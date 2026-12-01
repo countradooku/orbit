@@ -753,6 +753,9 @@ impl Orchestrator {
             reading.push(REGISTRY_KEY.to_owned());
         }
         self.providers_extra.in_flight.extend(reading.iter().cloned());
+        // Released when the work ends, and also when it is dropped before
+        // it ends: otherwise these packages would never be checked again.
+        let reserved = Reserved { keys: reading, tx: Some(self.internal_tx.clone()) };
         let fetch = self.providers_extra.fetch.clone();
         let tx = self.internal_tx.clone();
         Outcome::Deferred(Box::pin(async move {
@@ -781,9 +784,7 @@ impl Orchestrator {
             }
             on_engine(&tx, move |o| {
                 let now = now_ms();
-                for key in &reading {
-                    o.providers_extra.in_flight.remove(key);
-                }
+                reserved.release(o);
                 for (package, result) in read {
                     let entry = o.providers_extra.latest.entry(package).or_default();
                     match result {
@@ -915,6 +916,37 @@ impl Orchestrator {
                 }
             });
         }
+    }
+}
+
+/// Packages (and the registry) a check reserved in
+/// [`ProvidersExtra::in_flight`]. The check releases them when it ends; if
+/// its work is dropped first (a caller that can't run it, an engine
+/// shutting down), dropping this releases them on the engine thread.
+struct Reserved {
+    keys: Vec<String>,
+    tx: Option<crossfire::MTx<crossfire::mpsc::List<super::orchestrator::Internal>>>,
+}
+
+impl Reserved {
+    fn release(mut self, o: &mut Orchestrator) {
+        self.tx = None;
+        for key in self.keys.drain(..) {
+            o.providers_extra.in_flight.remove(&key);
+        }
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        use crossfire::BlockingTxTrait as _;
+        let Some(tx) = self.tx.take() else { return };
+        let keys = std::mem::take(&mut self.keys);
+        let _ = tx.send(super::orchestrator::Internal::Run(Box::new(move |o: &mut Orchestrator| {
+            for key in keys {
+                o.providers_extra.in_flight.remove(&key);
+            }
+        })));
     }
 }
 

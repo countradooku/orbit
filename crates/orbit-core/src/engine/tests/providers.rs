@@ -634,3 +634,30 @@ fn a_changed_secret_reaches_the_next_session_without_reading_storage_again() {
         assert!(env(&r).iter().all(|(k, _)| k != "FIRST"));
     });
 }
+
+#[test]
+fn a_check_whose_work_is_dropped_or_run_synchronously_is_not_left_in_flight() {
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rig::new(dir.path());
+        let npm = crate::provider::updates::npm_latest_url("@anthropic-ai/claude-code");
+        r.net.answer(&npm, 200, NPM_CLAUDE);
+        r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
+
+        // A synchronous caller: the check runs in a task and its answer
+        // arrives as an event.
+        assert_eq!(r.o.handle_command(Command::Providers(ProvidersCommand::CheckUpdates { force: true })), Ok(Reply::Done));
+        r.until("the check", Duration::from_secs(5), |r| {
+            r.drain().iter().any(|e| matches!(e, Event::ProvidersState(s) if s.update("claude").is_some_and(|u| u.available())))
+        })
+        .await;
+        assert_eq!(r.net.calls(&npm), 1);
+
+        // Work dropped before it ran: the package is free to check again.
+        let Outcome::Deferred(work) = r.o.providers_command(ProvidersCommand::CheckUpdates { force: true }) else { panic!() };
+        drop(work);
+        r.pump().await;
+        r.ok(ProvidersCommand::CheckUpdates { force: true }).await;
+        assert_eq!(r.net.calls(&npm), 2, "a dropped check doesn't keep its package in flight");
+    });
+}

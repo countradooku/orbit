@@ -931,10 +931,23 @@ impl Orchestrator {
             Command::StartSideChat { parent, text, attachments } => self.start_side_chat(parent, text, attachments),
             Command::RegenerateTitle { thread } => self.regenerate_title(thread),
             // Its slow work finishes on the engine thread, which blocking
-            // here would hold; only `handle` runs it.
+            // here would hold: it runs in a task as `handle` would run it,
+            // and what it finds arrives as `Event::ProvidersState`. With no
+            // runtime to run it, it is dropped, which releases what it
+            // reserved (see `engine/providers.rs`).
             Command::Providers(command) => match self.providers_command(command) {
                 Outcome::Ready(result) => result,
-                Outcome::Deferred(_) => Err("This runs asynchronously.".into()),
+                Outcome::Deferred(work) => match tokio::runtime::Handle::try_current() {
+                    Ok(runtime) => {
+                        runtime.spawn(async move {
+                            if let Err(e) = work.await {
+                                log::info!("providers: {e}");
+                            }
+                        });
+                        Ok(Reply::Done)
+                    }
+                    Err(_) => Err("This runs asynchronously.".into()),
+                },
             },
         }
     }
