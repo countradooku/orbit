@@ -252,6 +252,9 @@ pub struct ClientState {
     pub quota: QuotaBoard,
     /// Installed plugins, their contributions and the catalogs.
     pub plugins: PluginsState,
+    /// Provider instances' custom models, secret names and update checks,
+    /// once read (`ProvidersCommand::State`) or broadcast.
+    pub provider_extras: Option<ProvidersState>,
     timelines: HashMap<ThreadId, Timeline>,
     /// Timelines being fetched: the reply and the stream are separate
     /// channels, so events are held until both the reply and its mark have
@@ -602,6 +605,10 @@ impl ClientState {
                 }
             }
             Event::PluginNotice { plugin, title, body } => changes.plugin_notices.push((plugin, title, body)),
+            Event::ProvidersState(state) => {
+                self.provider_extras = Some(*state);
+                changes.providers = true;
+            }
             Event::DraftSaved { target, draft } => {
                 if draft.is_empty() {
                     self.drafts.remove(&target);
