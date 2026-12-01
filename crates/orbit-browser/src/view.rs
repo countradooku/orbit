@@ -844,14 +844,28 @@ impl BrowserView {
             )
     }
 
-    /// Wayland without Chrome: say why there is no page, and what works instead.
+    /// Wayland with the system web view (no Chrome, or it was chosen): say
+    /// why there is no page, and what works instead.
     fn render_needs_x11(&self, cx: &mut Context<Self>) -> EmptyState {
-        let description = if self.offer_x11 {
-            "On Wayland, pages are shown with Google Chrome or Chromium, and none is installed (the system web view needs X11). Install one, open this page in your browser, or switch Orbit to X11, which restarts it."
-        } else {
-            "On Wayland, pages are shown with Google Chrome or Chromium, and none is installed (the system web view needs X11). Install one, or open this page in your browser."
+        let (title, description) = match (crate::chrome_browser().is_some(), self.offer_x11) {
+            (true, true) => (
+                "The preview needs X11",
+                "The preview is set to the system web view, which needs X11. Choose Automatic or Chrome in Settings, open this page in your browser, or switch Orbit to X11, which restarts it.",
+            ),
+            (true, false) => (
+                "The preview needs X11",
+                "The preview is set to the system web view, which needs X11. Choose Automatic or Chrome in Settings, or open this page in your browser.",
+            ),
+            (false, true) => (
+                "The preview needs Chrome or X11",
+                "On Wayland, pages are shown with Google Chrome or Chromium, and none is installed (the system web view needs X11). Install one, open this page in your browser, or switch Orbit to X11, which restarts it.",
+            ),
+            (false, false) => (
+                "The preview needs Chrome or X11",
+                "On Wayland, pages are shown with Google Chrome or Chromium, and none is installed (the system web view needs X11). Install one, or open this page in your browser.",
+            ),
         };
-        EmptyState::new(IconName::Globe, "The preview needs Chrome or X11")
+        EmptyState::new(IconName::Globe, title)
             .description(description)
             .action(
                 Button::new("browser-open-system")
