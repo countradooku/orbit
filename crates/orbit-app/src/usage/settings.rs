@@ -8,19 +8,21 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use crate::settings::kit::{SettingField, SettingGroup, SettingItem, SettingPage};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use orbit_core::provider::presets;
 use orbit_proto::*;
 
 use super::{settings, update_settings};
 use crate::app_state::AppState;
-use crate::assets::Lucide;
+
+/// The page's name in Settings.
+pub const PAGE_TITLE: &str = "Usage";
 
 pub fn page(app: &Entity<AppState>, _: &mut App) -> SettingPage {
     let pins_app = app.clone();
-    SettingPage::new("Usage").icon(Icon::new(Lucide::Gauge)).groups([
+    SettingPage::new(PAGE_TITLE).groups([
         SettingGroup::new().title("Limits").items([
             SettingItem::new("When an account reaches its limit", policy_field())
                 .description(

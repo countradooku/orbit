@@ -4,7 +4,7 @@
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
+use crate::settings::kit::{SettingField, SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -16,23 +16,12 @@ use super::consent;
 use crate::app_state::AppState;
 use crate::assets::Lucide;
 
-/// Where Settings › Plugins is among the pages.
-pub const PAGE: usize = 13;
-
-#[derive(Default)]
-struct Request(bool);
-
-impl Global for Request {}
+/// The page's name in Settings.
+pub const PAGE_TITLE: &str = "Plugins";
 
 /// Opens Settings on this page.
 pub fn open(window: &mut Window, cx: &mut App) {
-    cx.set_global(Request(true));
-    window.dispatch_action(Box::new(crate::actions::OpenSettings), cx);
-}
-
-/// Whether Settings should open on this page (once).
-pub fn take_request(cx: &mut App) -> bool {
-    std::mem::take(&mut cx.default_global::<Request>().0)
+    crate::settings::open_at(PAGE_TITLE, window, cx);
 }
 
 pub fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
@@ -43,7 +32,7 @@ pub fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
         "file" => "In a file on the host only you can read: it has no keychain.",
         _ => "In the system keychain when the host has one, else in a file only you can read.",
     };
-    SettingPage::new("Plugins").icon(Icon::new(Lucide::Puzzle)).resettable(false).groups([
+    SettingPage::new(PAGE_TITLE).resettable(false).groups([
         SettingGroup::new()
             .description(format!(
                 "Plugins add themes, agents, panels and guardrails. They run on {host}, and do only what you approve; \

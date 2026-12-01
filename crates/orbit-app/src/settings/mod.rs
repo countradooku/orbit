@@ -1,5 +1,5 @@
 //! Settings: the record the interface edits, how edits reach the engine, and
-//! how they take effect.
+//! how they take effect; and the Settings screen.
 //!
 //! [`SettingsModel`] is a global so every view (and the settings page's
 //! field closures, which only get `&App`) reads one copy. An edit:
@@ -17,18 +17,32 @@
 //! Which hosts to connect to is not engine state either: the client keeps
 //! its list in `hosts.json` (see `crate::hosts`). `<data folder>/connection`,
 //! the single remote host of older versions, is read once to migrate it.
+//!
+//! The screen: [`kit`] is what pages are made of, [`anatomy`] how they are
+//! drawn, [`view`] the navigation and search around them, [`search`] the
+//! index search and the command palette share. Pages are found by name
+//! ([`nav::PAGES`]); [`open_at`] opens Settings at a page, section or row.
 
-mod page;
+mod agents;
+mod anatomy;
+mod appearance;
+mod controls;
+mod keyboard;
+pub mod kit;
+mod maintenance;
+mod nav;
+mod pages;
+pub mod search;
+mod view;
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::*;
 use orbit_proto::*;
 
 use crate::app_state::AppState;
-
-pub use page::render as page;
 
 /// Pause after the last edit before it is sent to the engine.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
@@ -51,6 +65,8 @@ pub struct SettingsModel {
     /// Bytes under the data folder, once measured.
     storage: Option<u64>,
     measuring: Option<Task<()>>,
+    /// Every place in Settings, for the command palette ([`search_index`]).
+    index: Rc<Vec<search::Entry>>,
 }
 
 impl Global for SettingsModel {}
@@ -79,7 +95,11 @@ pub fn init(app: Entity<AppState>, startup: Startup, cx: &mut App) {
         host_from_env: startup.host_from_env,
         storage: None,
         measuring: None,
+        index: Rc::default(),
     });
+    // This computer's font families (prefs are read by now).
+    let appearance = get(cx).appearance.clone();
+    crate::theme::apply(&appearance, None, cx);
 }
 
 /// The current settings (defaults before the engine has answered).
@@ -152,8 +172,8 @@ pub fn receive(engine: Settings, cx: &mut App) {
 fn apply_effects(old: &Settings, new: &Settings, cx: &mut App) {
     let (a, b) = (&old.appearance, &new.appearance);
     crate::format::set_clock(b.clock);
-    let theme_changed = (a.mode, &a.light_theme, &a.dark_theme, a.ui_scale, a.code_font_size)
-        != (b.mode, &b.light_theme, &b.dark_theme, b.ui_scale, b.code_font_size);
+    let theme_changed = (a.mode, &a.light_theme, &a.dark_theme, a.ui_scale, a.code_font_size, a.terminal_font_size)
+        != (b.mode, &b.light_theme, &b.dark_theme, b.ui_scale, b.code_font_size, b.terminal_font_size);
     if theme_changed {
         crate::theme::apply(b, None, cx);
     }
@@ -167,6 +187,13 @@ fn apply_effects(old: &Settings, new: &Settings, cx: &mut App) {
             cx,
         );
     }
+}
+
+/// Re-applies the appearance now, for a change kept outside the settings
+/// record (this computer's font families).
+pub fn reapply_theme(cx: &mut App) {
+    let appearance = get(cx).appearance.clone();
+    crate::theme::apply(&appearance, None, cx);
 }
 
 /// Re-applies the appearance, for example after the system switched between
@@ -197,6 +224,98 @@ pub fn chat_column(cx: &App) -> Length {
         Some(width) => rems(width).into(),
         None => relative(1.).into(),
     }
+}
+
+// ── The screen ───────────────────────────────────────────────────────────
+
+/// The Settings screen.
+pub fn page(app: Entity<AppState>, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    view::render(&app, window, cx)
+}
+
+/// Moves the focus to the Settings search box (`/`, mod+F).
+pub fn focus_search(window: &mut Window, cx: &mut App) {
+    view::focus_search(window, cx);
+}
+
+/// One page by its name in the navigation.
+fn build_page(title: &str, app: &Entity<AppState>, cx: &mut App) -> kit::SettingPage {
+    let page = match title {
+        nav::GENERAL => pages::general(),
+        nav::APPEARANCE => appearance::page(cx),
+        nav::CHAT => pages::chat(),
+        nav::COMPOSER => pages::composer(cx),
+        crate::voice::settings::PAGE_TITLE => crate::voice::settings::page(cx),
+        nav::NOTIFICATIONS => pages::notifications(),
+        nav::KEYBOARD => keyboard::page(cx),
+        nav::AGENTS => agents::page(app, cx),
+        crate::usage::settings::PAGE_TITLE => crate::usage::settings::page(app, cx),
+        crate::project::settings::PAGE_TITLE => crate::project::settings::page(app, cx),
+        nav::WORKSPACE => pages::workspace(cx),
+        nav::DIFFS => pages::diffs(),
+        crate::hosts::page::PAGE_TITLE => crate::hosts::page::page(app, cx),
+        nav::INTEGRATIONS => pages::integrations(),
+        crate::bots::page::PAGE_TITLE => crate::bots::page::page(app, cx),
+        crate::plugins::page::PAGE_TITLE => crate::plugins::page::page(app, cx),
+        nav::MAINTENANCE => maintenance::page(app, cx),
+        nav::DATA => pages::data(cx),
+        crate::update::SETTINGS_PAGE_TITLE => crate::update::settings_page(cx),
+        nav::ABOUT => pages::about(cx),
+        other => unreachable!("no page builder for {other}"),
+    };
+    debug_assert_eq!(page.title().as_ref(), title, "a page's title is its name in the navigation");
+    page
+}
+
+/// Every page, in the navigation's order (for search: a frame draws only
+/// the page on show).
+fn build_pages(app: &Entity<AppState>, cx: &mut App) -> Vec<kit::SettingPage> {
+    nav::PAGES.iter().map(|nav| build_page(nav.title, app, cx)).collect()
+}
+
+/// Every place in Settings, as of the last [`refresh_index`].
+pub fn search_index(cx: &App) -> Rc<Vec<search::Entry>> {
+    cx.try_global::<SettingsModel>().map(|m| m.index.clone()).unwrap_or_default()
+}
+
+/// Builds every page to bring [`search_index`] up to date (the palette,
+/// when it opens).
+pub fn refresh_index(cx: &mut App) {
+    let Some(app) = cx.try_global::<SettingsModel>().map(|m| m.app.clone()) else { return };
+    let index = Rc::new(search::index(&build_pages(&app, cx)));
+    cx.global_mut::<SettingsModel>().index = index;
+}
+
+/// Where the next opening of Settings lands: a page title, or a section or
+/// row id ([`search::row_id`]).
+#[derive(Default)]
+struct Request(Option<SharedString>);
+
+impl Global for Request {}
+
+/// Opens Settings at a page, section or row; a row is scrolled to and
+/// ringed.
+pub fn open_at(target: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
+    cx.set_global(Request(Some(target.into())));
+    window.dispatch_action(Box::new(crate::actions::OpenSettings), cx);
+}
+
+fn take_request(cx: &mut App) -> Option<SharedString> {
+    cx.try_global::<Request>()?;
+    cx.global_mut::<Request>().0.take()
+}
+
+/// The page Settings showed last, to open on it again.
+struct LastPage(SharedString);
+
+impl Global for LastPage {}
+
+fn last_page(cx: &App) -> SharedString {
+    cx.try_global::<LastPage>().map(|p| p.0.clone()).unwrap_or_else(|| nav::GENERAL.into())
+}
+
+fn remember_page(page: &SharedString, cx: &mut App) {
+    cx.set_global(LastPage(page.clone()));
 }
 
 // ── Composer keys ────────────────────────────────────────────────────────

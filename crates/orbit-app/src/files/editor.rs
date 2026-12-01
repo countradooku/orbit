@@ -516,11 +516,11 @@ fn report(result: Result<(), String>, cx: &mut App) {
     }
 }
 
-/// Settings › Workspace › "Open files in": the editor files and folders
+/// Settings › Workspace & Git › "Open files in": the editor files and folders
 /// open in, and the custom command.
-pub fn settings_group() -> gpui_kit::component::setting::SettingGroup {
-    use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem};
-    let editor = SettingField::render(|options: &gpui_kit::component::setting::RenderOptions, _, cx| {
+pub fn settings_group() -> crate::settings::kit::SettingGroup {
+    use crate::settings::kit::{SettingField, SettingGroup, SettingItem};
+    let editor = SettingField::render(|options: &crate::settings::kit::RenderOptions, _, cx| {
         use gpui_kit::component::Disableable as _;
         use gpui_kit::component::Sizable as _;
         use gpui_kit::component::button::Button;

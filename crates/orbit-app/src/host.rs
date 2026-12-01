@@ -18,7 +18,7 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem};
+use crate::settings::kit::{SettingField, SettingGroup, SettingItem};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use orbit_net::host::HostStatus;

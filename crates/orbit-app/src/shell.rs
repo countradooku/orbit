@@ -1604,6 +1604,8 @@ impl Render for Workspace {
                 .on_action(|_: &gpui_kit::component::input::Escape, window, cx| {
                     window.dispatch_action(Box::new(CloseSettings), cx)
                 })
+                // `/` and mod+F: the focus is here, above the page's own elements.
+                .on_action(|_: &crate::actions::FocusSettingsSearch, window, cx| settings::focus_search(window, cx))
                 .child({
                     let page = settings::page(self.app.clone(), window, cx).into_any_element();
                     work_panel(page, true, cx)

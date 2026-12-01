@@ -7,7 +7,8 @@
 //!
 //! [`apply`] is the one place appearance settings reach the theme: the light
 //! and dark theme choice, the color mode, interface zoom (the base font, so
-//! everything on the rem scale follows) and the code font size.
+//! everything on the rem scale follows), the code and terminal font sizes,
+//! and this computer's font families (`crate::prefs::FontPrefs`).
 //!
 //! It also owns the two tokens floating surfaces share, [`radius_float`] and
 //! [`elevation`]: the composer, Orbit's own popovers and its dialogs. The
@@ -54,7 +55,18 @@ const BASE_FONT: f32 = 15.;
 const RADIUS: f32 = 8.;
 const RADIUS_LG: f32 = 12.;
 
+/// The families the theme uses when neither the user nor the theme file
+/// names one: GPUI Kit's defaults, captured before Orbit changes them.
+struct DefaultFonts {
+    ui: SharedString,
+    mono: SharedString,
+}
+
+impl Global for DefaultFonts {}
+
 pub fn install(cx: &mut App) {
+    let defaults = DefaultFonts { ui: cx.theme().font_family.clone(), mono: cx.theme().mono_font_family.clone() };
+    cx.set_global(defaults);
     let registry = ThemeRegistry::global_mut(cx);
     if let Err(err) = registry.load_themes_from_str(ORBIT_THEMES) {
         log::error!("Orbit theme failed to load: {err}");
@@ -130,6 +142,8 @@ pub fn apply(settings: &AppearanceSettings, window: Option<&mut Window>, cx: &mu
     }
     let scale = f32::from(settings.ui_scale) / 100.;
     let code = f32::from(settings.code_font_size);
+    let fonts = crate::prefs::get(cx).fonts.clone();
+    let defaults = cx.try_global::<DefaultFonts>().map(|d| (d.ui.clone(), d.mono.clone()));
     Theme::update(cx, |theme| {
         let config = if theme.mode.is_dark() { theme.dark_theme.clone() } else { theme.light_theme.clone() };
         // Zoom is one setting: the rem follows the base font.
@@ -141,7 +155,40 @@ pub fn apply(settings: &AppearanceSettings, window: Option<&mut Window>, cx: &mu
         if config.radius_lg.is_none() {
             theme.radius_lg = px(RADIUS_LG);
         }
+        // The user's family wins, then the theme file's, then GPUI Kit's.
+        // Loading a theme only sets the families it names, so the fallback
+        // is put back explicitly when the user clears theirs.
+        if let Some((ui, mono)) = &defaults {
+            theme.font_family = family(&fonts.interface, config.font_family.as_ref(), ui);
+            theme.mono_font_family = family(&fonts.code, config.mono_font_family.as_ref(), mono);
+        }
     });
+    let terminal = orbit_terminal::TerminalFont {
+        family: (!fonts.terminal.trim().is_empty()).then(|| fonts.terminal.trim().to_owned().into()),
+        size: Some(px((f32::from(settings.terminal_font()) * scale).round())),
+    };
+    if cx.try_global::<orbit_terminal::TerminalFont>() != Some(&terminal) {
+        cx.set_global(terminal);
+        cx.refresh_windows();
+    }
+}
+
+/// The family for one role: the user's choice, the theme file's, or the
+/// default.
+fn family(chosen: &str, theme: Option<&SharedString>, default: &SharedString) -> SharedString {
+    match chosen.trim() {
+        "" => theme.unwrap_or(default).clone(),
+        name => name.to_owned().into(),
+    }
+}
+
+/// Every font family installed on this computer, sorted, without GPUI's
+/// virtual names (`.SystemUIFont`), which are not choices of their own.
+pub fn installed_families(cx: &App) -> Vec<SharedString> {
+    let mut names: Vec<String> = cx.text_system().all_font_names().into_iter().filter(|n| !n.starts_with('.')).collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup();
+    names.into_iter().map(SharedString::from).collect()
 }
 
 /// [`BASE_FONT`], or in debug builds `ORBIT_DEBUG_BASE_FONT` when it is set.

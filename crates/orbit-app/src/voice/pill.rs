@@ -4,7 +4,7 @@
 //! Inside the composer it sits above the text box; for other fields it
 //! floats at the bottom of the window. [`Dictation`] renders it, so it
 //! redraws with the session and the composer around it does not. Words Whisper is sure of read in the
-//! foreground colour, the tentative tail muted. Near the five-minute cap the
+//! foreground color, the tentative tail muted. Near the five-minute cap the
 //! time turns to a warning and says when recording stops.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};

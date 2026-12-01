@@ -184,6 +184,8 @@ pub fn open(workspace: Entity<Workspace>, initial: &'static str, window: &mut Wi
 }
 
 fn open_now(workspace: Entity<Workspace>, initial: &'static str, window: &mut Window, cx: &mut App) {
+    // Settings rows come from the pages as they are now.
+    crate::settings::refresh_index(cx);
     let state = cx.new(|cx| CommandState::new(window, cx));
     crate::voice::register_field(crate::voice::Field::command(&state), cx);
     let app = workspace.read(cx).app().clone();
@@ -623,7 +625,7 @@ fn search_groups(ctx: &Ctx, q: &str, cx: &App) -> Groups {
         threads.into_iter().take(20).map(|(_, t, title, reason)| thread_row(ctx, t, title.as_ref(), reason)).collect(),
     ));
     groups.push(("Commands".into(), command_rows(ctx, q, 6, cx)));
-    groups.push(("Settings".into(), setting_rows(q)));
+    groups.push(("Settings".into(), setting_rows(q, cx)));
     let projects: Vec<Row> = ctx
         .state
         .projects
@@ -673,35 +675,29 @@ fn command_rows(ctx: &Ctx, q: &str, limit: usize, cx: &App) -> Vec<Row> {
     found.into_iter().take(limit).map(|(_, _, d, f)| d.row(if q.is_empty() { None } else { Some(&f) })).collect()
 }
 
-/// Places in Settings that match `q`.
-fn setting_rows(q: &str) -> Vec<Row> {
-    let mut found: Vec<(i32, settings::Entry, Option<Match>, Option<Text>)> = settings::entries()
-        .into_iter()
-        .filter_map(|entry| {
-            if let Some(m) = rank::find(q, entry.label) {
-                return Some((m.score, entry, Some(m), None));
-            }
-            let (m, word) = rank::find_word(q, entry.keywords)?;
-            let reason = Text::matched(word, Some(&m));
-            Some((m.score - 20, entry, None, Some(reason)))
-        })
-        .collect();
-    found.sort_by_key(|(score, ..)| std::cmp::Reverse(*score));
-    found
+/// Places in Settings that match `q`, as Settings' own search finds them.
+fn setting_rows(q: &str, cx: &App) -> Vec<Row> {
+    settings::find(q, cx)
         .into_iter()
         .take(4)
-        .map(|(_, entry, m, reason)| {
-            let label = Text::matched(entry.label, m.as_ref());
-            let place = if entry.group_ix.is_some() { format!("Settings › {}", entry.page) } else { "Settings".to_owned() };
-            let meta = match reason {
-                Some(reason) => Text { text: format!("{} · {place}", reason.text).into(), ranges: reason.ranges },
-                None => Text::plain(place),
+        .map(|entry| {
+            let title = rank::find(q, &entry.title);
+            let place = entry.place();
+            // Found by another word: say which.
+            let keywords = entry.keywords.iter().map(|k| k.as_ref()).collect::<Vec<_>>().join(" ");
+            let meta = match (&title, rank::find_word(q, &keywords)) {
+                (None, Some((m, word))) => {
+                    let reason = Text::matched(word.to_owned(), Some(&m));
+                    Text { text: format!("{} · {place}", reason.text).into(), ranges: reason.ranges }
+                }
+                _ => Text::plain(place),
             };
-            let item = CommandItem::new().label(entry.label).child(move |_, cx| {
+            let label = Text::matched(entry.title.clone(), title.as_ref());
+            let item = CommandItem::new().label(entry.title.clone()).child(move |_, cx| {
                 let lead = Icon::new(IconName::Settings).size_4().text_color(cx.theme().muted_foreground).into_any_element();
                 rows::row(lead, &label, Some(&meta), None, cx)
             });
-            let key = Some(format!("s:{}", entry.label));
+            let key = Some(format!("s:{}", entry.target));
             Row { item, target: Target::Setting(entry), key }
         })
         .collect()

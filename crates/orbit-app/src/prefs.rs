@@ -49,6 +49,21 @@ pub struct ShellPrefs {
     /// The projects the sidebar shows, by id (0: threads without a
     /// project); empty shows them all.
     pub sidebar_projects: Vec<u64>,
+    /// Font families (Settings › Appearance › Text). Kept per computer:
+    /// the fonts installed differ from one to the next.
+    pub fonts: FontPrefs,
+}
+
+/// Font families by role; an empty name means the theme's own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FontPrefs {
+    /// Interface text.
+    pub interface: String,
+    /// Code, diffs and command output.
+    pub code: String,
+    /// Terminals; empty follows the code font.
+    pub terminal: String,
 }
 
 /// A starred model: a provider instance's id and the model's slug.
@@ -99,6 +114,7 @@ impl Default for ShellPrefs {
             palette: crate::palette::PaletteMemory::default(),
             favourite_models: Vec::new(),
             sidebar_projects: Vec::new(),
+            fonts: FontPrefs::default(),
         }
     }
 }
@@ -198,6 +214,7 @@ mod tests {
             window: Some(super::WindowPlace { x: 10., y: 20., width: 900., height: 700., maximized: true, fullscreen: false, positioned: true }),
             confirm_quit: false,
             favourite_models: vec![super::FavouriteModel { instance: "claude".into(), model: "opus".into() }],
+            fonts: super::FontPrefs { interface: "Inter".into(), code: String::new(), terminal: "Iosevka".into() },
             ..ShellPrefs::default()
         };
         write(&path, &prefs).unwrap();

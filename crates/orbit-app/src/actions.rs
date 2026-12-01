@@ -99,6 +99,8 @@ gpui_kit::actions!(
         PreviousRow,
         /// Finds text in the files of the open thread's project.
         SearchInFiles,
+        /// Focuses the search box of Settings (`/`, mod+F).
+        FocusSettingsSearch,
     ]
 );
 
@@ -182,6 +184,8 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("mod--", ZoomOut, None),
         bind("mod-0", ResetZoom, None),
         bind("escape", CloseSettings, Some("SettingsPage")),
+        bind("/", FocusSettingsSearch, Some("SettingsPage && !Input")),
+        bind("mod-f", FocusSettingsSearch, Some("SettingsPage")),
         bind("mod-shift-enter", SendAlternate, Some("Composer")),
         bind("shift-/", ShowShortcuts, OUTSIDE_TEXT),
         bind("mod-/", ShowShortcuts, None),

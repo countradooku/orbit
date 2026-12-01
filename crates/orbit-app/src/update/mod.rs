@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 pub use manifest::Channel;
 use manifest::{Check, Release};
-pub use view::{register_actions, settings_page, title_bar_item};
+pub use view::{SETTINGS_PAGE_TITLE, register_actions, settings_page, title_bar_item};
 
 gpui_kit::actions!(
     orbit,

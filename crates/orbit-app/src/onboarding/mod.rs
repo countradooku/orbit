@@ -267,9 +267,9 @@ pub fn register_actions<E: InteractiveElement>(el: E) -> E {
 }
 
 /// Settings › About › Help: the guide again, diagnostics, About.
-pub fn help_settings_group() -> gpui_kit::component::setting::SettingGroup {
+pub fn help_settings_group() -> crate::settings::kit::SettingGroup {
     use gpui_kit::component::button::Button;
-    use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem};
+    use crate::settings::kit::{SettingField, SettingGroup, SettingItem};
     use gpui_kit::component::Sizable as _;
 
     fn command(id: &'static str, label: &'static str, action: fn() -> Box<dyn Action>) -> SettingField<SharedString> {

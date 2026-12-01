@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::progress::Progress as ProgressBar;
-use gpui_kit::component::setting::{RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage};
+use crate::settings::kit::{RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::speech::{SpeechState, SpeechWaveform};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -21,25 +21,12 @@ use super::models::size;
 use super::recognizer::LevelOnly;
 use super::{VoicePrefs, update_prefs};
 
-/// The page's title.
+/// The page's name in Settings.
 pub const PAGE_TITLE: &str = "Voice";
-/// Where Settings › Voice is among the pages.
-pub const PAGE: usize = 3;
-
-#[derive(Default)]
-struct Request(bool);
-
-impl Global for Request {}
 
 /// Opens Settings on this page.
 pub fn open(window: &mut Window, cx: &mut App) {
-    cx.set_global(Request(true));
-    window.dispatch_action(Box::new(crate::actions::OpenSettings), cx);
-}
-
-/// Whether Settings was asked to open here (once).
-pub fn take_request(cx: &mut App) -> bool {
-    std::mem::take(&mut cx.default_global::<Request>().0)
+    crate::settings::open_at(PAGE_TITLE, window, cx);
 }
 
 fn prefs(cx: &App) -> &VoicePrefs {
@@ -48,7 +35,7 @@ fn prefs(cx: &App) -> &VoicePrefs {
 
 pub fn page(cx: &App) -> SettingPage {
     let model = super::selected_model(cx);
-    SettingPage::new(PAGE_TITLE).icon(Icon::new(IconName::Mic)).groups([
+    SettingPage::new(PAGE_TITLE).groups([
         SettingGroup::new()
             .title("Model")
             .description("Whisper runs on this computer. A model downloads from Hugging Face only when you choose it.")

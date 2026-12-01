@@ -184,9 +184,12 @@ impl Element for TerminalElement {
         let theme = cx.theme();
         let palette = Palette::from_theme(theme);
         // The terminal zooms with the interface: its font scales with rem.
-        let font_size = theme.mono_font_size * (window.rem_size() / theme.font_size);
+        let own = cx.try_global::<crate::TerminalFont>();
+        let base_size = own.and_then(|f| f.size).unwrap_or(theme.mono_font_size);
+        let family = own.and_then(|f| f.family.clone()).unwrap_or_else(|| theme.mono_font_family.clone());
+        let font_size = base_size * (window.rem_size() / theme.font_size);
         let font = Font {
-            family: theme.mono_font_family.clone(),
+            family,
             features: FontFeatures::disable_ligatures(),
             fallbacks: None,
             weight: FontWeight::NORMAL,

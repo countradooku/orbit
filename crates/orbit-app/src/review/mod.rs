@@ -153,7 +153,7 @@ pub struct ReviewView {
     /// A file to select once the first files arrive, as a tool reported it
     /// (absolute or relative to the repository).
     reveal: Option<String>,
-    /// The colour-blind palette is in use (follows the saved setting).
+    /// The color-blind palette is in use (follows the saved setting).
     colorblind: bool,
     selected: Option<SharedString>,
     hovered: Rc<RefCell<Option<(DiffLinePosition, Instant)>>>,
@@ -1003,7 +1003,7 @@ impl ReviewView {
         self.sync_saved_prefs(cx);
     }
 
-    /// Follows Settings › Review, whether changed here or on the settings
+    /// Follows Settings › Diffs, whether changed here or on the settings
     /// page (or by another client of the host).
     fn sync_saved_prefs(&mut self, cx: &mut Context<Self>) {
         let saved = crate::settings::get(cx).review.clone();
@@ -1341,7 +1341,7 @@ impl ReviewView {
                                 cx.notify();
                                 let _ = this;
                             }))
-                            .item(item("Colour-blind palette", p.colorblind, |this, cx| this.set_colorblind(!prefs(cx).colorblind, cx)))
+                            .item(item("Color-blind palette", p.colorblind, |this, cx| this.set_colorblind(!prefs(cx).colorblind, cx)))
                             .separator()
                             .item(item("File tree", p.tree, |_, cx| {
                                 update_prefs(cx, |p| p.tree = !p.tree);

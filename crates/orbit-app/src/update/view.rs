@@ -6,7 +6,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress as ProgressBar;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
+use crate::settings::kit::{SettingField, SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -314,11 +314,14 @@ fn status_field() -> SettingField<SharedString> {
     })
 }
 
+/// The page's name in Settings.
+pub const SETTINGS_PAGE_TITLE: &str = "Updates";
+
 /// Settings › Updates.
 pub fn settings_page(cx: &App) -> SettingPage {
     let configured = with_updater(cx, Updater::is_configured).unwrap_or(false);
     let channels = Channel::ALL.into_iter().map(|c| (SharedString::from(c.id()), SharedString::from(c.label()))).collect();
-    SettingPage::new("Updates").icon(Icon::new(Lucide::CircleArrowUp)).resettable(false).groups([
+    SettingPage::new(SETTINGS_PAGE_TITLE).resettable(false).groups([
         SettingGroup::new().title("Orbit").items([
             SettingItem::new("Status", status_field()).description(status_line(cx)).keywords(["update", "upgrade", "version"]),
             SettingItem::new(

@@ -40,6 +40,18 @@ pub const KEY_CONTEXT: &str = "Terminal";
 /// Lines of scrollback kept by default.
 pub const DEFAULT_SCROLLBACK: usize = 10_000;
 
+/// The terminal's own font, when the application sets one: a family, and a
+/// size in pixels on the same footing as the theme's `mono_font_size` (zoom
+/// already applied). Unset, or for a part left `None`, terminals use the
+/// theme's monospace family and size.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TerminalFont {
+    pub family: Option<gpui_kit::SharedString>,
+    pub size: Option<gpui_kit::Pixels>,
+}
+
+impl gpui_kit::Global for TerminalFont {}
+
 actions!(
     terminal,
     [

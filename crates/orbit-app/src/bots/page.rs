@@ -11,8 +11,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::link::Link;
-use gpui_kit::component::setting::{RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use crate::settings::kit::{RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
@@ -23,6 +23,9 @@ use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::format::relative_time;
 
+/// The page's name in Settings.
+pub const PAGE_TITLE: &str = "Bots";
+
 pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
     super::ensure_loaded(cx);
     let off = unavailable(cx).is_some();
@@ -32,7 +35,7 @@ pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
                  this computer is opened to the internet."
             .to_owned(),
     };
-    SettingPage::new("Bots").icon(Icon::new(IconName::Bot)).resettable(false).description(description).groups([
+    SettingPage::new(PAGE_TITLE).resettable(false).description(description).groups([
         platform_group(Platform::Telegram, off, cx),
         platform_group(Platform::Slack, off, cx),
         platform_group(Platform::Discord, off, cx),
@@ -158,8 +161,9 @@ fn token_field(platform: Platform, app_token: bool, placeholder: &'static str) -
         let disabled = options.is_disabled();
         let save_input = input.clone();
         h_flex()
+            .w_full()
             .gap_2()
-            .child(Input::new(&input).with_size(options.size()).disabled(disabled).mask_toggle().w_64())
+            .child(Input::new(&input).with_size(options.size()).disabled(disabled).mask_toggle().flex_1().min_w(rems(10.)))
             .child(
                 Button::new(SharedString::from(format!("{key}-save")))
                     .outline()
@@ -189,6 +193,7 @@ fn token_field(platform: Platform, app_token: bool, placeholder: &'static str) -
                 )
             })
     })
+    .fill()
 }
 
 fn save_token(platform: Platform, app_token: bool, input: &Entity<InputState>, window: &mut Window, cx: &mut App) {

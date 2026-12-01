@@ -8,8 +8,8 @@ use orbit_proto::ThreadId;
 
 use super::model::Comment;
 
-/// How the review sheet shows diffs. Wrap, the colour-blind palette and
-/// hidden test files are saved settings (Settings › Workspace › Review, with
+/// How the review sheet shows diffs. Wrap, the color-blind palette and
+/// hidden test files are saved settings (Settings › Diffs, with
 /// side by side and collapsed files); the file tree's visibility is kept for
 /// the session. The next sheet starts the way the last one was left.
 #[derive(Clone, Debug, PartialEq, Eq)]
