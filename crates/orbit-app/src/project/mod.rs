@@ -215,11 +215,12 @@ impl RenderOnce for GitBadge {
 /// The project's mark: its icon (an emoji or letters) when set, else the
 /// monogram of its name.
 pub fn mark(project: &Project, config: &ProjectConfig) -> AnyElement {
-    if config.icon.trim().is_empty() {
-        return crate::ui::Monogram::new(project.name.clone(), project.id.0).into_any_element();
-    }
     let icon = config.icon.clone();
     let letters = icon.chars().all(|c| c.is_alphanumeric());
+    // An emoji the system can't draw would leave a blank square.
+    if icon.trim().is_empty() || (!letters && !crate::emoji::drawable()) {
+        return crate::ui::Monogram::new(project.name.clone(), project.id.0).into_any_element();
+    }
     h_flex()
         .flex_none()
         .size_5()

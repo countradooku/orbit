@@ -28,6 +28,7 @@ mod files;
 mod demo;
 mod diagnostics;
 mod display;
+mod emoji;
 mod fleet;
 mod forge;
 mod format;
@@ -168,6 +169,7 @@ fn main() {
         orbit_terminal::init(cx);
         theme::install(cx);
         prefs::init(&data_dir, cx);
+        emoji::init();
         // Viewed marks of pull request files, this computer's (Code tab).
         forge::viewed::init(&data_dir, cx);
         // The preview's engine is this computer's choice (Settings › General › Preview).
