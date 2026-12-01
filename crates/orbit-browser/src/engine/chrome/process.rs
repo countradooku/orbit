@@ -219,15 +219,24 @@ impl Browser {
 
     /// Whether a window Chrome made was reported already as a new window
     /// (and takes that report, so a second window to the same place is
-    /// routed again): one to `url` lately, else the oldest one still
-    /// waiting (its address may have redirected since). With `url` `None`
-    /// (a popup whose opener is known), the oldest.
+    /// routed again): one to `url` lately. With `url` `None` (a popup whose
+    /// opener is known, which Chrome reports right after its
+    /// `Page.windowOpen`), the oldest.
+    ///
+    /// A page without an opener matches only its own address: a blocked
+    /// popup is reported (`Page.windowOpen`) with no window to take the
+    /// report, and a middle-click a moment later must not be taken for it.
+    /// Such a page is known by the address it opens at, before any
+    /// redirect.
     pub(crate) fn take_window_open(&self, url: Option<&str>) -> bool {
         let mut pages = self.pages();
         let now = Instant::now();
         pages.opened.retain(|(_, at)| now.duration_since(*at) < OPENED_FOR);
-        let matching = url.and_then(|url| pages.opened.iter().position(|(opened, _)| opened == url));
-        pages.opened.remove(matching.unwrap_or(0)).is_some()
+        let at = match url {
+            Some(url) => pages.opened.iter().position(|(opened, _)| opened == url),
+            None => Some(0),
+        };
+        at.and_then(|at| pages.opened.remove(at)).is_some()
     }
 
     /// Starts `program` headless with its profile in `profile`, with a
@@ -494,7 +503,10 @@ mod tests {
         b.note_window_open("https://example.com/");
         b.note_window_open("https://example.com/b");
         assert!(b.take_window_open(Some("https://example.com/b")));
-        assert!(b.take_window_open(Some("https://example.com/redirected")), "the oldest waiting one");
+        // A popup that was blocked left its report: a middle-click elsewhere
+        // isn't it.
+        assert!(!b.take_window_open(Some("https://example.com/elsewhere")));
+        assert!(b.take_window_open(None), "a popup takes the oldest report");
         assert!(!b.take_window_open(Some("https://example.com/")), "each report once");
         assert!(!b.take_window_open(None));
         b.creating();
