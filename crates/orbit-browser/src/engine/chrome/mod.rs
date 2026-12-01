@@ -209,6 +209,9 @@ impl Engine {
         self.shared.sync_screencast();
         if !visible {
             self.shared.set_mode(CaptureMode::None);
+            // A hidden page isn't painted, so paint can't take the keyboard
+            // from it: keys held as it went get their release now.
+            self.shared.sync_focus(false);
         }
     }
 
