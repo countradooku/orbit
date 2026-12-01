@@ -259,7 +259,7 @@ impl ThreadView {
         match self.urls.latest().filter(|_| !self.browser_open).cloned() {
             Some(url) => {
                 let host = orbit_browser::host_label(&url);
-                // Wayland embeds no page: the address opens in the browser.
+                // No engine embeds a page (Wayland without Chrome): the address opens in the browser.
                 let embeds = orbit_browser::embeds_pages(cx);
                 Button::new("open-preview")
                     .ghost()

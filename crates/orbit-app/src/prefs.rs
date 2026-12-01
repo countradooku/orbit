@@ -52,6 +52,9 @@ pub struct ShellPrefs {
     /// Font families (Settings › Appearance › Text). Kept per computer:
     /// the fonts installed differ from one to the next.
     pub fonts: FontPrefs,
+    /// What renders the preview browser's pages (`crate::thread::browser`):
+    /// it depends on what is installed here.
+    pub preview_engine: crate::thread::browser::PreviewEngine,
 }
 
 /// Font families by role; an empty name means the theme's own.
@@ -115,6 +118,7 @@ impl Default for ShellPrefs {
             favourite_models: Vec::new(),
             sidebar_projects: Vec::new(),
             fonts: FontPrefs::default(),
+            preview_engine: Default::default(),
         }
     }
 }

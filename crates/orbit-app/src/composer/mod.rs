@@ -60,7 +60,7 @@ use crate::{settings, ui};
 
 pub use attach::ContextChip;
 pub use banner::Banner;
-pub use attach::{ContextKind, context_kind};
+pub use attach::{ContextKind, context_kind, context_title};
 use history::Recall;
 use menu::{Builtin, Suggestion};
 pub use queue::QueuePanel;
@@ -1306,7 +1306,10 @@ impl Composer {
                 .small()
                 .content(
                     AttachmentContent::new()
-                        .title(AttachmentTitle::new(attachment.name.clone()))
+                        .title(AttachmentTitle::new(match kind {
+                            Some(kind) => attach::context_title(&attachment.name, kind).to_owned(),
+                            None => attachment.name.clone(),
+                        }))
                         .description(AttachmentDescription::new(description)),
                 )
                 .on_remove(remove);
