@@ -1,9 +1,10 @@
 //! The window's place on screen and, on Linux, the display server it runs on.
 //!
 //! * **Display server (Linux).** Orbit runs natively on Wayland when the
-//!   session has one, and on X11 otherwise. The built-in preview browser
-//!   (WebKitGTK) embeds only into X11 windows, so Settings › General ›
-//!   Window offers X11 (XWayland under a Wayland session) instead. GPUI
+//!   session has one, and on X11 otherwise. The built-in preview shows
+//!   pages with Chrome on either; without Chrome it falls back to WebKitGTK,
+//!   which embeds only into X11 windows, so Settings › General › Window
+//!   offers X11 (XWayland under a Wayland session) instead. GPUI
 //!   cannot change display servers while a window is open, so the choice
 //!   applies at the next launch, and changing it offers to restart.
 //!   `ORBIT_DISPLAY=x11|wayland` overrides it for one run.
@@ -62,6 +63,8 @@ impl DisplayServer {
     pub fn label(self) -> &'static str {
         match self {
             Self::Wayland => "Wayland",
+            // With Chrome, the preview works on Wayland too.
+            Self::X11 if orbit_browser::chrome_browser().is_some() => "X11",
             Self::X11 => "X11 (needed for the built-in preview)",
         }
     }
@@ -233,10 +236,15 @@ pub fn settings_groups() -> Vec<SettingGroup> {
     };
     let overridden =
         std::env::var(ENV).ok().filter(|v| DisplayServer::from_key(v).is_some()).map(|v| format!(" {ENV}={v} overrides it for this run."));
+    // The preview needs X11 only without Chrome (see Settings › General › Preview).
+    let preview = match orbit_browser::chrome_browser() {
+        Some((name, _)) => format!("the built-in preview shows pages with {name} on either."),
+        None => "the built-in preview needs X11 (through XWayland) unless Chrome or Chromium is installed.".to_owned(),
+    };
     vec![SettingGroup::new().title("Window").item(
         SettingItem::new("Display server", field)
             .description(format!(
-                "Wayland runs Orbit natively; the built-in preview needs X11, which runs through XWayland. Applies the next time Orbit starts.{running}{}",
+                "Wayland runs Orbit natively; {preview} Applies the next time Orbit starts.{running}{}",
                 overridden.unwrap_or_default()
             ))
             .keywords(["wayland", "x11", "xwayland", "display", "linux", "preview"]),

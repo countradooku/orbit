@@ -1,5 +1,6 @@
 //! Attachments and context: files, images, large pastes, and context chips
-//! (another thread, a terminal selection, a review comment).
+//! (another thread, a terminal selection, a review comment, an element
+//! picked in the preview).
 //!
 //! Everything the agent should read travels as an ordinary attachment: a
 //! blob on the host, stored once by content hash, which the agent opens on
@@ -41,6 +42,11 @@ pub enum ContextChip {
     ReviewComment { path: String, line: Option<u32>, quote: String, comment: String },
     /// A pull request or issue (the thread's links, `@` in the composer).
     Link(ThreadLink),
+    /// An element picked in the preview (Chrome): how to find it, its text
+    /// and markup, and a picture of it, attached beside it as an image.
+    PageElement { url: Option<String>, selector: String, text: String, html: String, crop: Option<Arc<[u8]>> },
+    /// A screenshot of the preview or of a region of it: an image.
+    PageScreenshot { url: Option<String>, png: Arc<[u8]> },
 }
 
 /// What a context attachment is, from its mime's `orbit-context` parameter.
@@ -52,6 +58,8 @@ pub enum ContextKind {
     Paste,
     PullRequest,
     Issue,
+    /// An element picked in the preview.
+    Element,
 }
 
 impl ContextKind {
@@ -63,6 +71,7 @@ impl ContextKind {
             ContextKind::Paste => "Pasted text",
             ContextKind::PullRequest => "Pull request",
             ContextKind::Issue => "Issue",
+            ContextKind::Element => "Page element",
         }
     }
 
@@ -74,6 +83,7 @@ impl ContextKind {
             ContextKind::Paste => "A long paste, sent as a file",
             ContextKind::PullRequest => "The pull request’s address and title; the agent can read it with gh",
             ContextKind::Issue => "The issue’s address and title, for the agent to read",
+            ContextKind::Element => "An element picked in the preview: its selector and markup, for the agent to read",
         }
     }
 
@@ -85,6 +95,7 @@ impl ContextKind {
             ContextKind::Paste => "text/plain; orbit-context=paste",
             ContextKind::PullRequest => "text/markdown; orbit-context=pr",
             ContextKind::Issue => "text/markdown; orbit-context=issue",
+            ContextKind::Element => "text/markdown; orbit-context=element",
         }
     }
 }
@@ -98,6 +109,7 @@ pub fn context_kind(mime: &str) -> Option<ContextKind> {
         "paste" => ContextKind::Paste,
         "pr" => ContextKind::PullRequest,
         "issue" => ContextKind::Issue,
+        "element" => ContextKind::Element,
         _ => return None,
     })
 }
@@ -208,6 +220,52 @@ fn link_digest(link: &ThreadLink) -> String {
     format!("{what} {}: {}\n{}\n", link.key, link.title, link.url)
 }
 
+/// An element picked in the preview as the agent reads it.
+fn element_digest(url: Option<&str>, selector: &str, text: &str, html: &str, cropped: bool) -> String {
+    let page = url.map(|u| format!(" on {u}")).unwrap_or_default();
+    let mut out = format!("Element picked in the preview{page}:\n\nSelector: `{selector}`\n");
+    let text = text.trim();
+    if !text.is_empty() {
+        out.push_str(&format!("Text: {}\n", text.replace('\n', " ")));
+    }
+    let fence = if html.contains("```") { "````" } else { "```" };
+    out.push_str(&format!("\n{fence}html\n{}\n{fence}\n", html.trim_end()));
+    if cropped {
+        out.push_str("\nA picture of it is attached.\n");
+    }
+    out
+}
+
+/// The title a context chip shows for an attachment named `name`: a picked
+/// element by its selector, without the file's extension.
+pub fn context_title(name: &str, kind: ContextKind) -> &str {
+    match kind {
+        ContextKind::Element => name.strip_suffix(".md").unwrap_or(name),
+        _ => name,
+    }
+}
+
+/// What a picked element's chip is called: its selector, short.
+fn element_name(selector: &str) -> String {
+    const MAX: usize = 60;
+    let selector = selector.trim();
+    if selector.chars().count() <= MAX {
+        return selector.to_owned();
+    }
+    // The end is the element itself; keep it.
+    let tail: String = selector.chars().rev().take(MAX - 1).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("…{tail}")
+}
+
+/// A picture's file name from the page it shows: `localhost-3000`.
+fn page_stem(url: Option<&str>) -> String {
+    let host = url
+        .and_then(|u| orbit_browser::Url::parse(u).ok())
+        .map(|u| orbit_browser::host_label(&u))
+        .unwrap_or_else(|| "preview".into());
+    file_stem(&host)
+}
+
 fn file_stem(path: &str) -> String {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     name.chars().map(|c| if c.is_alphanumeric() || c == '.' || c == '-' { c } else { '-' }).collect()
@@ -243,7 +301,25 @@ impl Composer {
                 let name = format!("{} {}", link.key, link.title);
                 self.store_bytes(name, kind.mime().into(), link_digest(&link).into_bytes(), None, cx);
             }
+            ContextChip::PageElement { url, selector, text, html, crop } => {
+                let body = element_digest(url.as_deref(), &selector, &text, &html, crop.is_some());
+                let name = element_name(&selector);
+                self.store_bytes(format!("{name}.md"), ContextKind::Element.mime().into(), body.into_bytes(), None, cx);
+                if let Some(png) = crop {
+                    self.store_png(format!("{name}.png"), &png, cx);
+                }
+            }
+            ContextChip::PageScreenshot { url, png } => {
+                let name = format!("screenshot-{}.png", page_stem(url.as_deref()));
+                self.store_png(name, &png, cx);
+            }
         }
+    }
+
+    /// A PNG from the preview, attached as an image with its thumbnail.
+    fn store_png(&mut self, name: String, png: &[u8], cx: &mut Context<Self>) {
+        let thumbnail = Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec()));
+        self.store_bytes(name, "image/png".into(), png.to_vec(), Some(thumbnail), cx);
     }
 
     /// Inserts `@path` at the caret as a token.
@@ -620,8 +696,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        ContextKind, comment_digest, context_kind, file_stem, link_digest, mime_for, relative_to, size_label,
-        terminal_digest,
+        ContextKind, comment_digest, context_kind, context_title, element_digest, element_name, file_stem, link_digest, mime_for,
+        page_stem, relative_to, size_label, terminal_digest,
     };
 
     #[test]
@@ -648,9 +724,31 @@ mod tests {
             manual: false,
         };
         assert_eq!(link_digest(&pr), "Pull request #12: Fix the login redirect\nhttps://github.com/o/r/pull/12\n");
-        for kind in [ContextKind::PullRequest, ContextKind::Issue] {
+        for kind in [ContextKind::PullRequest, ContextKind::Issue, ContextKind::Element] {
             assert_eq!(context_kind(kind.mime()), Some(kind));
         }
+    }
+
+    #[test]
+    fn picked_elements_read_well_and_have_short_names() {
+        let digest = element_digest(Some("http://localhost:3000/"), "#go", " Go\nnow ", "<button id=\"go\">Go</button>", true);
+        assert_eq!(
+            digest,
+            "Element picked in the preview on http://localhost:3000/:\n\nSelector: `#go`\nText: Go now\n\n```html\n<button id=\"go\">Go</button>\n```\n\nA picture of it is attached.\n"
+        );
+        let bare = element_digest(None, "div > p", "", "<p>```</p>", false);
+        assert!(bare.starts_with("Element picked in the preview:\n"));
+        assert!(bare.contains("````html"), "a fence inside the markup gets a longer one");
+        assert!(!bare.contains("Text:") && !bare.contains("picture"));
+        assert_eq!(element_name("#go"), "#go");
+        let long = format!("main > {} > button.primary", "div".repeat(30));
+        let name = element_name(&long);
+        assert_eq!(name.chars().count(), 60);
+        assert!(name.starts_with('…') && name.ends_with("button.primary"));
+        assert_eq!(page_stem(Some("http://localhost:3000/app")), "localhost-3000");
+        assert_eq!(page_stem(None), "preview");
+        assert_eq!(context_title("#go.md", ContextKind::Element), "#go");
+        assert_eq!(context_title("terminal-selection.md", ContextKind::Terminal), "terminal-selection.md");
     }
 
     #[test]

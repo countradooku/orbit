@@ -45,6 +45,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     Upload, Paintbrush, Crosshair, Import,
     // Projects: a new one from scratch, open in an editor.
     FolderGit2, SquareCode,
+    // The preview: picking an element, a screenshot for the composer.
+    SquareDashedMousePointer, Crop,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

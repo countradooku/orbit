@@ -476,7 +476,7 @@ impl ThreadView {
 
     /// Opens the preview on `url` (an address the agent or the terminal
     /// printed); in the system browser where pages can't be embedded
-    /// (Wayland).
+    /// (Wayland without Chrome).
     fn open_preview(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
         if !orbit_browser::embeds_pages(cx) {
             cx.open_url(url.as_str());
@@ -491,7 +491,7 @@ impl ThreadView {
     fn set_browser_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open && self.browser.is_none() {
             let browser = cx.new(|cx| BrowserView::new(window, cx));
-            // Wayland: the panel explains, and can switch Orbit to X11.
+            // Wayland without Chrome: the panel explains, and can switch Orbit to X11.
             browser.update(cx, |b, cx| b.offer_x11_switch(cfg!(target_os = "linux"), cx));
             if let Some(url) = browser::remembered(self.id, cx).url {
                 browser.update(cx, |b, cx| b.navigate(url, window, cx));
@@ -501,6 +501,13 @@ impl ThreadView {
                     browser::remember(this.id, browser::Memory { url: url.clone(), open: this.browser_open }, cx);
                 }
                 BrowserEvent::SwitchToX11 => crate::display::switch_to_x11(window, cx),
+                // A picked element or a screenshot: context for the next message.
+                BrowserEvent::Captured(capture) => {
+                    let chip = browser::capture_chip(capture);
+                    let composer = this.composer.clone();
+                    composer.update(cx, |composer, cx| composer.add_context(chip, window, cx));
+                    Composer::focus(&composer, window, cx);
+                }
                 _ => {}
             }));
             self.browser = Some(browser);
@@ -1032,7 +1039,8 @@ impl ThreadView {
     /// Runs `ORBIT_DEBUG_THREAD` steps: `find:<query>`, `next`, `open-folds`,
     /// `inspect` (the first step with output), `quote` (the last reply),
     /// `top` (scroll to the top), `questions` (the question panel),
-    /// `browser` or `browser:<address>`, `review`, `terminal` (and
+    /// `browser` or `browser:<address>`, `pick:x,y`, `pick-click:x,y`
+    /// and `screenshot` (`browser::debug_pick`), `review`, `terminal` (and
     /// `terminal:<step>`, see `terminal_debug_step`), `edit`, `settings`.
     fn run_debug_steps(&mut self, steps: &str, window: &mut Window, cx: &mut Context<Self>) {
         for step in steps.split(';') {
@@ -1157,6 +1165,19 @@ impl ThreadView {
                         if let Some(browser) = &self.browser {
                             browser.update(cx, |b, cx| b.navigate(url, window, cx));
                         }
+                    }
+                }
+                // Picking an element once the page has loaded: `pick:x,y`
+                // hovers x,y (window pixels), `pick-click:x,y` picks it.
+                Some(("pick", at)) | Some(("pick-click", at)) => {
+                    let at = at.split_once(',').and_then(|(x, y)| Some(point(px(x.trim().parse().ok()?), px(y.trim().parse().ok()?))));
+                    if let (Some(at), Some(browser)) = (at, self.browser.clone()) {
+                        browser::debug_pick(browser, at, step.starts_with("pick-click"), window, cx);
+                    }
+                }
+                _ if step == "screenshot" => {
+                    if let Some(browser) = self.browser.clone() {
+                        browser::debug_screenshot(browser, window, cx);
                     }
                 }
                 _ if step == "review" => crate::review::open(self.app.clone(), self.id, window, cx),

@@ -19,59 +19,85 @@
 //!
 //! A preview that hides GPUI's menus, popovers, dialogs and tooltips behind
 //! the page is not usable, so the page must be *composited* with the window,
-//! not laid over it as a child window. GPUI Fast's window composition does
-//! that: a window presents its base content, then native surfaces, then its
-//! overlays, each on its own platform layer. This crate puts the page in such
-//! a native surface on every platform:
+//! not laid over it as a child window. There are two engines:
 //!
-//! | Platform | Web view | Embedding |
+//! | Engine | Where | Embedding |
 //! | --- | --- | --- |
-//! | Windows | WebView2 (Edge) | A WebView2 *composition controller* renders into a DirectComposition visual that GPUI Fast stacks under its overlays. GPUI forwards mouse and wheel input to it; the keyboard reaches it directly. |
-//! | macOS | WKWebView | `gpui-webview` (Wry) registers the view in the window's composition tree. |
-//! | Linux | WebKitGTK | `gpui-webview` builds the view in a composition surface, an X11 child window under GPUI's overlay window. Only on X11 (XWayland under a Wayland session): WebKitGTK cannot embed into a Wayland surface. |
+//! | Chrome | Linux (the default when installed), macOS (by choice) | The Chromium browser installed on the computer runs headless; its screencast frames are decoded off the UI thread and drawn as a GPUI texture, and GPUI's input is sent back over the DevTools Protocol. The page is an image in the window, so overlays draw over it on Wayland and X11 alike. |
+//! | WebView2 (Edge) | Windows | A WebView2 *composition controller* renders into a DirectComposition visual that GPUI Fast stacks under its overlays. GPUI forwards mouse and wheel input to it; the keyboard reaches it directly. |
+//! | WKWebView | macOS (the default) | `gpui-webview` (Wry) registers the view in the window's composition tree. |
+//! | WebKitGTK | Linux without Chrome | `gpui-webview` builds the view in a composition surface, an X11 child window under GPUI's overlay window. Only on X11 (XWayland under a Wayland session): WebKitGTK cannot embed into a Wayland surface. |
 //!
-//! An app that runs natively on Wayland gets no embedded page: [`embeds_pages`]
-//! says so, and a [`BrowserView`] shows why instead of failing, with "Open in
-//! browser" and, when its owner [offers it](BrowserView::offer_x11_switch),
-//! "Switch to X11 and restart" ([`BrowserEvent::SwitchToX11`]). The owner
-//! should open links in the system browser there too.
+//! [`configure`] sets which one new pages use ([`EnginePreference`]:
+//! Automatic, Chrome or the system web view) and where Chrome keeps its
+//! profile. Where no engine can embed (WebKitGTK on a native Wayland window
+//! without Chrome), [`embeds_pages`] says so, and a [`BrowserView`] shows why
+//! instead of failing, with "Open in browser" and, when its owner
+//! [offers it](BrowserView::offer_x11_switch), "Switch to X11 and restart"
+//! ([`BrowserEvent::SwitchToX11`]). The owner should open links in the system
+//! browser there too.
 //!
-//! Why not one crate for all three: `gpui-webview` (GPUI Kit's Wry
-//! integration) embeds WebView2 as a child window, which covers every GPUI
-//! overlay in its bounds and needs GPUI's DirectComposition turned off. GPUI
-//! Fast's own `native_webview` example shows the composition-controller path
-//! instead, which keeps DirectComposition and puts overlays above the page;
-//! that is what the Windows backend does. On macOS and Linux `gpui-webview`
-//! already uses GPUI Fast's composition, and Wry handles the engines.
+//! # Chrome
+//!
+//! One headless Chrome per Orbit process, started with the first page and
+//! stopped with the last, never outliving Orbit (its process group is killed
+//! when the last page goes, Linux kills it with Orbit, and Chrome quits when
+//! its pipe closes). It talks only over `--remote-debugging-pipe`, so no
+//! local process can drive it, and keeps its own profile in Orbit's data
+//! folder, never the user's. Frames are JPEG screencasts at the window's
+//! device scale, so the page is sharp on HiDPI screens.
+//!
+//! Because the page is a DevTools target, a view can also [pick an
+//! element](BrowserView::set_capture_mode) (Chrome highlights what is under
+//! the pointer; a click reports a selector, the element's HTML and a crop of
+//! it) or capture a region or the whole view as a PNG
+//! ([`BrowserEvent::Captured`]). The system web views offer neither, and the
+//! toolbar says so.
+//!
+//! Why not one crate for every system web view: `gpui-webview` (GPUI Kit's
+//! Wry integration) embeds WebView2 as a child window, which covers every
+//! GPUI overlay in its bounds and needs GPUI's DirectComposition turned off.
+//! GPUI Fast's own `native_webview` example shows the composition-controller
+//! path instead, which keeps DirectComposition and puts overlays above the
+//! page; that is what the Windows backend does. On macOS and Linux
+//! `gpui-webview` already uses GPUI Fast's composition, and Wry handles the
+//! engines.
 //!
 //! The `fast` feature (on by default) selects GPUI Fast. Without it, macOS
-//! and Linux still embed the page, but over GPUI's overlays, and Windows
-//! shows an explanation with "Open in system browser" instead of a page.
+//! and Linux still embed system web views, but over GPUI's overlays, Chrome
+//! frames are drawn as images instead of dynamic textures, and Windows shows
+//! an explanation with "Open in system browser" instead of a page.
 //!
 //! # Lifetime and cost
 //!
-//! No web view, and so no browser process, exists until a view is first
+//! No page, and so no browser process, exists until a view is first
 //! rendered with an address. [`BrowserView::suspend`] releases it and keeps
-//! the address; dropping the view releases it as well. WebView2 shares one
-//! browser process per Orbit process, with its data under
-//! `%LOCALAPPDATA%\Orbit\WebView2`.
+//! the address; dropping the view releases it as well. A hidden Chrome page
+//! stops its screencast. WebView2 shares one browser process per Orbit
+//! process, with its data under `%LOCALAPPDATA%\Orbit\WebView2`.
 
 mod address;
 mod engine;
 mod probe;
 mod view;
 
+mod capture;
+mod engines;
+
 pub use address::{AddressError, detect_urls, host_label, is_loopback, parse_address, port_url};
+pub use capture::{Capture, CaptureMode, PickedElement, Screenshot};
+pub use engines::{
+    ActiveEngine, EnginePreference, active_engine, chrome_browser, configure, embeds_pages, preference, set_preference,
+};
 pub use url::Url;
 pub use view::{BrowserEvent, BrowserView};
 
 use gpui_kit::{App, KeyBinding, actions};
 
-/// Whether a page can be embedded in this app's windows: everywhere but a
-/// native Wayland window on Linux (WebKitGTK embeds only into X11 windows).
-pub fn embeds_pages(cx: &App) -> bool {
-    !(cfg!(target_os = "linux") && cx.compositor_name() == "Wayland")
-}
+/// The key context of the page itself while it has the keyboard (Chrome):
+/// Orbit's bindings that would take a key a page needs (Escape, `?`) should
+/// exclude it, as they exclude text fields.
+pub const PAGE_CONTEXT: &str = "BrowserPage";
 
 /// The key context of a [`BrowserView`]. Its bindings apply while GPUI has
 /// the keyboard (the toolbar, the address field); the page takes keys first
@@ -96,6 +122,14 @@ actions!(
         OpenInSystemBrowser,
         /// Opens or closes the page's developer tools.
         ToggleDevTools,
+        /// Starts picking an element of the page for the composer.
+        PickElement,
+        /// Starts selecting a region of the page to capture.
+        CaptureRegion,
+        /// Tab inside the page: its next field, not Orbit's next control.
+        PageTab,
+        /// Shift+Tab inside the page.
+        PageTabBack,
     ]
 );
 
@@ -108,7 +142,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-right", Forward, context),
         KeyBinding::new("f5", Reload, context),
         KeyBinding::new("f12", ToggleDevTools, context),
+        KeyBinding::new("tab", PageTab, Some(PAGE_CONTEXT)),
+        KeyBinding::new("shift-tab", PageTabBack, Some(PAGE_CONTEXT)),
     ]);
+    engines::init(cx);
     // `KeyBinding::new` does not resolve `secondary-`, so spell it per OS.
     #[cfg(target_os = "macos")]
     cx.bind_keys([

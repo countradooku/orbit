@@ -86,6 +86,8 @@ fn context_label(a: &Attachment, kind: ContextKind) -> String {
     match kind {
         ContextKind::Thread => context_name(a),
         ContextKind::PullRequest | ContextKind::Issue if !a.name.trim().is_empty() => a.name.clone(),
+        // The selector, as named when it was picked.
+        ContextKind::Element => crate::composer::context_title(&a.name, kind).to_owned(),
         _ => kind.label().to_owned(),
     }
 }
@@ -98,6 +100,7 @@ fn context_icon(kind: ContextKind) -> Icon {
         ContextKind::Paste => Icon::new(Lucide::ClipboardPaste),
         ContextKind::PullRequest => Icon::new(Lucide::GitPullRequest),
         ContextKind::Issue => Icon::new(Lucide::CircleDot),
+        ContextKind::Element => Icon::new(Lucide::SquareDashedMousePointer),
     }
 }
 
@@ -399,11 +402,16 @@ mod tests {
             attachment("terminal-selection.md", "text/markdown; orbit-context=terminal"),
             attachment("notes.txt", "text/plain"),
             attachment("fix-the-login.md", "text/markdown; orbit-context=thread"),
+            attachment("#add.md", "text/markdown; orbit-context=element"),
+            attachment("#add.png", "image/png"),
         ];
         let (context, images, files) = split(&all);
-        assert_eq!(images.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["shot.png"]);
+        assert_eq!(images.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["shot.png", "#add.png"]);
         assert_eq!(files.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["notes.txt"]);
-        assert_eq!(context.iter().map(|(_, k)| *k).collect::<Vec<_>>(), [ContextKind::Terminal, ContextKind::Thread]);
+        assert_eq!(
+            context.iter().map(|(_, k)| *k).collect::<Vec<_>>(),
+            [ContextKind::Terminal, ContextKind::Thread, ContextKind::Element]
+        );
         assert_eq!(context_name(context[1].0), "fix the login");
     }
 

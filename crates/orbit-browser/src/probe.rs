@@ -44,7 +44,15 @@ mod tests {
         assert!(is_listening(&addresses(&url)));
 
         drop(listener);
-        assert!(!is_listening(&addresses(&url)));
+        // Another test may take the freed port at once: one of a few freed
+        // ports must be found closed.
+        let closed = (0..5).any(|_| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port())).unwrap();
+            drop(listener);
+            !is_listening(&addresses(&url))
+        });
+        assert!(closed);
     }
 
     #[test]

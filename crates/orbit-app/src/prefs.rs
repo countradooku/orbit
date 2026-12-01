@@ -63,6 +63,9 @@ pub struct ShellPrefs {
     /// A release build offered to open `orbit://` links already
     /// (`crate::url_scheme`): it does so once.
     pub url_scheme_offered: bool,
+    /// What renders the preview browser's pages (`crate::thread::browser`):
+    /// it depends on what is installed here.
+    pub preview_engine: crate::thread::browser::PreviewEngine,
 }
 
 impl ShellPrefs {
@@ -149,6 +152,7 @@ impl Default for ShellPrefs {
             pinned_projects: Vec::new(),
             wrap_code: true,
             url_scheme_offered: false,
+            preview_engine: Default::default(),
         }
     }
 }
