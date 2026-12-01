@@ -70,6 +70,9 @@ impl Target {
         let created =
             connection.call(None, "Target.createTarget", json!({ "url": "about:blank", "newWindow": true })).await?;
         let id = created["targetId"].as_str().context("no target id")?.to_owned();
+        // Until the page is a `Target` (which closes it when dropped), a
+        // preview that goes away meanwhile must not leave it open.
+        let unclaimed = Unclaimed { connection: connection.clone(), id: Some(id.clone()) };
         let attached =
             connection.call(None, "Target.attachToTarget", json!({ "targetId": id, "flatten": true })).await?;
         let session = attached["sessionId"].as_str().context("no session id")?.to_owned();
@@ -93,6 +96,7 @@ impl Target {
             });
         }
         let target = Self { browser, id, session, frames };
+        unclaimed.claim();
         let setup = [
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
@@ -164,6 +168,27 @@ impl Target {
             anyhow::bail!("{}", exception["exception"]["description"].as_str().unwrap_or("the script failed"));
         }
         Ok(reply["result"]["value"].clone())
+    }
+}
+
+/// A page created for a preview that isn't a [`Target`] yet: closed if
+/// dropped before it is claimed.
+struct Unclaimed {
+    connection: super::cdp::Connection,
+    id: Option<String>,
+}
+
+impl Unclaimed {
+    fn claim(mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for Unclaimed {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.connection.send(None, "Target.closeTarget", json!({ "targetId": id }));
+        }
     }
 }
 
