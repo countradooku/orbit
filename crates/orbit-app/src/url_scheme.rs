@@ -63,7 +63,10 @@ pub enum Status {
 pub type Run<'a> = &'a dyn Fn(&str, &[&str]) -> io::Result<Output>;
 
 fn run_program(program: &str, args: &[&str]) -> io::Result<Output> {
-    std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).output()
+    let mut command = std::process::Command::new(program);
+    // A release build on Windows has no console: `reg.exe` would flash one.
+    orbit_net::remote::no_window(&mut command);
+    command.args(args).stdin(std::process::Stdio::null()).output()
 }
 
 // ── Linux ────────────────────────────────────────────────────────────────
