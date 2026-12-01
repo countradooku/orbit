@@ -57,7 +57,7 @@ impl HomeView {
                 ComposerEvent::Stop => {}
             }),
             cx.observe_in(&app, window, |this, app, window, cx| {
-                if this.pending_link.is_some() && app.read(cx).has_snapshot() {
+                if this.pending_link.is_some() && Self::state_arrived(&app, cx) {
                     let link = this.pending_link.take().expect("checked");
                     this.open_prompt_link(link, window, cx);
                 }
@@ -106,7 +106,7 @@ impl HomeView {
     /// them (what it can't match is said). Never sends; the access level is
     /// the project's own.
     pub fn open_prompt_link(&mut self, link: crate::instance::PromptLink, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.app.read(cx).has_snapshot() {
+        if !Self::state_arrived(&self.app, cx) {
             self.pending_link = Some(link);
             return;
         }
@@ -129,6 +129,13 @@ impl HomeView {
             window.push_notification(Notification::info(resolved.notes.join("\n")).title("Opened the prompt link"), cx);
         }
         cx.notify();
+    }
+
+    /// Whether the host's state is here: its projects and agents (every
+    /// snapshot lists the agents).
+    fn state_arrived(app: &Entity<AppState>, cx: &App) -> bool {
+        let app = app.read(cx);
+        app.has_snapshot() || !app.state().providers.is_empty()
     }
 
     /// Sets the next thread up from `thread` ([`NewThreadFrom`]): in its
