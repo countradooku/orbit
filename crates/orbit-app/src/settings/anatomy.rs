@@ -57,7 +57,10 @@ fn resetter(item: &SettingItem) -> Run {
             let field = field.clone();
             Rc::new(move |window, cx| field.reset(window, cx))
         }
-        ItemBody::Element(_) => Rc::new(|_, _| {}),
+        ItemBody::Element(_) => match &item.drawn_reset {
+            Some((_, reset)) => reset.clone(),
+            None => Rc::new(|_, _| {}),
+        },
     }
 }
 
@@ -119,6 +122,18 @@ fn section(page: &str, gx: usize, group: &SettingGroup, frame: &Frame, window: &
         return div().into_any_element();
     }
     let open = frame.expanded.contains(&sid);
+    if group.bare {
+        // Rows that are cards themselves sit on the page, one under another.
+        let mut rows = v_flex().w_full().gap_3();
+        for (ix, item) in normal.iter().chain(advanced.iter()) {
+            let id = row_id(page, &skey, &item_key(item.title.as_ref(), *ix));
+            let options = RenderOptions::new(Axis::Vertical, item.disabled);
+            if let ItemBody::Element(render) = &item.body {
+                rows = rows.child(div().id(id.clone()).w_full().child(render(&options, window, cx)).map(|el| report_bounds(el, &id, frame)));
+            }
+        }
+        return heading(group, &sid, &theme).child(rows).map(|el| report_bounds(el, &sid, frame)).into_any_element();
+    }
     let mut card = v_flex().w_full().rounded(theme.radius_lg).border_1().border_color(theme.border).bg(theme.group_box);
     for (n, (ix, item)) in normal.iter().enumerate() {
         card = card.child(row(page, &skey, *ix, item, n == 0, frame, window, cx));
@@ -151,6 +166,11 @@ fn section(page: &str, gx: usize, group: &SettingGroup, frame: &Frame, window: &
             }
         }
     }
+    heading(group, &sid, &theme).child(card).map(|el| report_bounds(el, &sid, frame)).into_any_element()
+}
+
+/// A section's frame: its title and description, the rows to follow.
+fn heading(group: &SettingGroup, sid: &SharedString, theme: &gpui_kit::component::Theme) -> Stateful<Div> {
     v_flex()
         .id(sid.clone())
         .relative()
@@ -162,9 +182,6 @@ fn section(page: &str, gx: usize, group: &SettingGroup, frame: &Frame, window: &
         .when_some(group.description.clone(), |el, d| {
             el.child(div().max_w(rems(TEXT_REMS)).text_xs().text_color(theme.muted_foreground).child(d))
         })
-        .child(card)
-        .map(|el| report_bounds(el, &sid, frame))
-        .into_any_element()
 }
 
 /// The row's title and description.

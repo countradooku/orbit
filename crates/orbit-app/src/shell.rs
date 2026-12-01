@@ -161,6 +161,10 @@ impl Workspace {
                 {
                     this.show_keymap_report(&report, true, window, cx);
                 }
+                // ...and their own theme files.
+                if window.is_window_active() {
+                    crate::theme::reload_custom_if_changed(cx);
+                }
             }),
             // Follow deletions: never leave the user on a thread that is gone.
             cx.observe_in(&app, window, |this, app, window, cx| {
@@ -632,6 +636,11 @@ impl Workspace {
 
     pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         self.nav.visit(&self.route, &route);
+        // A theme previewed in Settings never outlives it.
+        if self.route == Route::Settings && route != Route::Settings {
+            settings::themes::forget_pointer(cx);
+            crate::theme::end_preview(cx);
+        }
         if let Route::Thread(id) = route {
             // In tiles, a thread already tiled takes focus; another one takes
             // the focused tile's place.
@@ -1098,6 +1107,18 @@ impl Workspace {
 
     fn run_command(&mut self, _: &RunCommand, window: &mut Window, cx: &mut Context<Self>) {
         palette::open(cx.entity(), ">", window, cx);
+    }
+
+    fn change_theme(&mut self, _: &ChangeTheme, window: &mut Window, cx: &mut Context<Self>) {
+        palette::open_themes(cx.entity(), window, cx);
+    }
+
+    fn cycle_appearance(&mut self, _: &CycleAppearance, window: &mut Window, cx: &mut Context<Self>) {
+        palette::cycle_appearance(window, cx);
+    }
+
+    fn toggle_theme_editor(&mut self, _: &ToggleThemeEditor, window: &mut Window, cx: &mut Context<Self>) {
+        settings::themes::toggle_editor(window, cx);
     }
 
     fn search_messages(&mut self, _: &SearchMessages, window: &mut Window, cx: &mut Context<Self>) {
@@ -1705,6 +1726,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::run_command))
             .on_action(cx.listener(Self::search_messages))
+            .on_action(cx.listener(Self::change_theme))
+            .on_action(cx.listener(Self::cycle_appearance))
+            .on_action(cx.listener(Self::toggle_theme_editor))
             .on_action(cx.listener(Self::search_contents))
             .on_action(cx.listener(Self::show_shortcuts))
             .on_action(cx.listener(Self::reload_keybindings))

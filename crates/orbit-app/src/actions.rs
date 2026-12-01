@@ -101,6 +101,12 @@ gpui_kit::actions!(
         SearchInFiles,
         /// Focuses the search box of Settings (`/`, mod+F).
         FocusSettingsSearch,
+        /// The palette's theme list, previewing the highlighted theme.
+        ChangeTheme,
+        /// The color scheme in turn: System, Light, Dark.
+        CycleAppearance,
+        /// Opens or closes the theme editor on the theme showing.
+        ToggleThemeEditor,
     ]
 );
 
@@ -201,6 +207,9 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("mod-[", GoBack, OUTSIDE_TERMINAL),
         bind("mod-]", GoForward, OUTSIDE_TERMINAL),
         bind("mod-shift-h", SearchInFiles, None),
+        bind("mod-alt-a", ChangeTheme, None),
+        bind("mod-alt-shift-a", CycleAppearance, None),
+        bind("mod-alt-shift-t", ToggleThemeEditor, None),
         // The sidebar's rows.
         bind("shift-f10", ShowRowMenu, ON_SIDEBAR_ROW),
         bind("menu", ShowRowMenu, ON_SIDEBAR_ROW),

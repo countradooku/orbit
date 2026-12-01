@@ -164,6 +164,8 @@ fn main() {
         orbit_terminal::init(cx);
         theme::install(cx);
         prefs::init(&data_dir, cx);
+        // This computer's own themes (Settings › Appearance › Theme).
+        theme::load_custom(&data_dir, cx);
         host::init(&data_dir, cx);
         keymap::install(&data_dir, cx);
         thread::init(cx);

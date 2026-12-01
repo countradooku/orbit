@@ -13,8 +13,24 @@
 //! It also owns the two tokens floating surfaces share, [`radius_float`] and
 //! [`elevation`]: the composer, Orbit's own popovers and its dialogs. The
 //! rest of the window stays flat.
+//!
+//! **Live preview.** [`preview`] shows a theme without saving it: every
+//! later [`apply`] lays it over the stored settings until [`end_preview`]
+//! puts the stored ones back. The theme cards, the palette's Change theme
+//! and the theme editor preview through it; the window re-themes in one
+//! frame, as a saved change does.
+//!
+//! **Custom themes** are this computer's own GPUI Kit theme files in
+//! `<data folder>/themes/` (one family per file), read at start and again
+//! when the window comes to the front after they changed ([`reload_custom_if_changed`]),
+//! like `keybindings.json`. A stored theme name that only exists on another
+//! computer falls back to Orbit's ([`resolve`]).
 
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, ThemeRegistry};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::SystemTime;
+
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode, ThemeRegistry, ThemeSet};
 use gpui_kit::*;
 use orbit_proto::{AppearanceSettings, ColorMode};
 
@@ -83,17 +99,30 @@ pub fn install(cx: &mut App) {
 /// then the rest by name.
 pub fn names(dark: bool, cx: &App) -> Vec<SharedString> {
     let orbit = if dark { ORBIT_DARK } else { ORBIT_LIGHT };
-    let plugin_themes = crate::plugins::themes(cx);
-    let mut names: Vec<SharedString> = ThemeRegistry::global(cx)
-        .themes()
-        .values()
-        .chain(plugin_themes.iter())
-        .filter(|t| t.mode.is_dark() == dark && t.name.as_ref() != orbit && !t.name.starts_with("Default "))
+    let mut names: Vec<SharedString> = all(cx)
+        .into_iter()
+        .filter(|t| t.mode.is_dark() == dark && t.name.as_ref() != orbit)
         .map(|t| t.name.clone())
         .collect();
     names.sort_by_key(|n| n.to_lowercase());
+    names.dedup();
     names.insert(0, orbit.into());
     names
+}
+
+/// Every theme on offer, light and dark: the bundled ones (without GPUI
+/// Kit's two defaults), plugins' and this computer's own.
+pub fn all(cx: &App) -> Vec<Rc<ThemeConfig>> {
+    let mut out: Vec<Rc<ThemeConfig>> =
+        ThemeRegistry::global(cx).themes().values().filter(|t| !t.name.starts_with("Default ")).cloned().collect();
+    out.extend(crate::plugins::themes(cx));
+    out.extend(custom(cx).iter().flat_map(|file| file.themes.iter().cloned()));
+    out
+}
+
+/// The theme whose name is `name`, from wherever it comes.
+pub fn find(name: &str, cx: &App) -> Option<Rc<ThemeConfig>> {
+    lookup(name, cx)
 }
 
 /// The theme a setting resolves to: an empty, unknown or wrong-mode name
@@ -105,19 +134,99 @@ pub fn resolve(name: &str, dark: bool, cx: &App) -> SharedString {
     }
 }
 
-/// A theme by name: a bundled one, or one a plugin adds (see
+/// A theme by name: a bundled one, one a plugin adds (see
 /// `crate::plugins`, which keeps them out of the registry so they can go
-/// away again).
-fn lookup(name: &str, cx: &App) -> Option<std::rc::Rc<gpui_kit::component::ThemeConfig>> {
-    ThemeRegistry::global(cx).themes().get(name).cloned().or_else(|| crate::plugins::theme(name, cx))
+/// away again), or one of this computer's own (kept out for the same
+/// reason).
+fn lookup(name: &str, cx: &App) -> Option<Rc<ThemeConfig>> {
+    ThemeRegistry::global(cx)
+        .themes()
+        .get(name)
+        .cloned()
+        .or_else(|| crate::plugins::theme(name, cx))
+        .or_else(|| custom(cx).iter().flat_map(|f| f.themes.iter()).find(|t| t.name.as_ref() == name).cloned())
 }
+
+// ── Live preview ─────────────────────────────────────────────────────────
+
+/// A look shown without saving it: themes for either half, and the half to
+/// show (a dark theme previewed while the window is light shows dark).
+#[derive(Clone, Default)]
+pub struct Preview {
+    pub light: Option<Rc<ThemeConfig>>,
+    pub dark: Option<Rc<ThemeConfig>>,
+    /// Show the dark half (`Some(true)`) or the light one, whatever the
+    /// stored mode says.
+    pub dark_mode: Option<bool>,
+}
+
+impl Preview {
+    /// One theme, shown in its own mode.
+    pub fn of(theme: Rc<ThemeConfig>) -> Self {
+        let dark = theme.mode.is_dark();
+        if dark { Self { dark: Some(theme), dark_mode: Some(true), ..Self::default() } } else { Self { light: Some(theme), dark_mode: Some(false), ..Self::default() } }
+    }
+
+    /// Whether this shows the same themes as `other` (by identity: an
+    /// edited draft is a new theme).
+    fn same(&self, other: &Preview) -> bool {
+        let eq = |a: &Option<Rc<ThemeConfig>>, b: &Option<Rc<ThemeConfig>>| match (a, b) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        eq(&self.light, &other.light) && eq(&self.dark, &other.dark) && self.dark_mode == other.dark_mode
+    }
+}
+
+#[derive(Default)]
+struct PreviewSlot(Option<Preview>);
+
+impl Global for PreviewSlot {}
+
+/// Shows `preview` over the stored appearance, in every window, until
+/// [`end_preview`]. Showing the same preview again does nothing.
+pub fn preview(preview: Preview, cx: &mut App) {
+    if cx.try_global::<PreviewSlot>().and_then(|s| s.0.as_ref()).is_some_and(|p| p.same(&preview)) {
+        return;
+    }
+    cx.set_global(PreviewSlot(Some(preview)));
+    crate::settings::reapply_theme(cx);
+}
+
+/// Puts the stored appearance back after a [`preview`].
+pub fn end_preview(cx: &mut App) {
+    if cx.try_global::<PreviewSlot>().is_some_and(|s| s.0.is_some()) {
+        cx.set_global(PreviewSlot(None));
+        crate::settings::reapply_theme(cx);
+    }
+}
+
+/// A preview is showing.
+pub fn previewing(cx: &App) -> bool {
+    cx.try_global::<PreviewSlot>().is_some_and(|s| s.0.is_some())
+}
+
+/// Whether the stored appearance shows dark (System asks the window),
+/// whatever a [`preview`] forces now.
+pub fn stored_dark(cx: &App) -> bool {
+    cx.try_global::<StoredDark>().map_or_else(|| cx.theme().mode.is_dark(), |s| s.0)
+}
+
+/// The mode the last [`apply`] resolved the stored settings to.
+struct StoredDark(bool);
+
+impl Global for StoredDark {}
 
 /// Applies appearance settings to the theme and refreshes every window.
 /// With `ColorMode::System`, `window` (when given) supplies the appearance.
+/// A [`preview`] showing is laid over them.
 pub fn apply(settings: &AppearanceSettings, window: Option<&mut Window>, cx: &mut App) {
     let light_name = resolve(&settings.light_theme, false, cx);
     let dark_name = resolve(&settings.dark_theme, true, cx);
-    let (light, dark) = (lookup(&light_name, cx), lookup(&dark_name, cx));
+    let shown = cx.try_global::<PreviewSlot>().and_then(|s| s.0.clone()).unwrap_or_default();
+    let light = shown.light.clone().or_else(|| lookup(&light_name, cx));
+    let dark = shown.dark.clone().or_else(|| lookup(&dark_name, cx));
     Theme::update(cx, |theme| {
         if let Some(light) = light {
             theme.light_theme = light;
@@ -129,10 +238,26 @@ pub fn apply(settings: &AppearanceSettings, window: Option<&mut Window>, cx: &mu
     // Debug builds: ORBIT_DEBUG_APPEARANCE=light|dark overrides the mode,
     // for screenshots in both themes whatever the desktop uses.
     let forced = if cfg!(debug_assertions) { std::env::var("ORBIT_DEBUG_APPEARANCE").ok() } else { None };
-    let mode = match forced.as_deref() {
+    let stored = match forced.as_deref() {
         Some("light") => ColorMode::Light,
         Some("dark") => ColorMode::Dark,
         _ => settings.mode,
+    };
+    // What the stored settings show, whatever a preview forces: the
+    // palette and the cards mark the theme in use by it.
+    let stored_is_dark = match stored {
+        ColorMode::Light => false,
+        ColorMode::Dark => true,
+        ColorMode::System => {
+            let appearance = window.as_ref().map(|w| w.appearance()).unwrap_or_else(|| cx.window_appearance());
+            matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark)
+        }
+    };
+    cx.set_global(StoredDark(stored_is_dark));
+    let mode = match shown.dark_mode {
+        Some(true) => ColorMode::Dark,
+        Some(false) => ColorMode::Light,
+        None => stored,
     };
     // Re-applies the config for the resulting mode, even when it is unchanged.
     match mode {
@@ -180,6 +305,124 @@ fn family(chosen: &str, theme: Option<&SharedString>, default: &SharedString) ->
         "" => theme.unwrap_or(default).clone(),
         name => name.to_owned().into(),
     }
+}
+
+// ── Custom themes ────────────────────────────────────────────────────────
+
+/// The folder of this computer's own themes, under the client's data folder.
+pub const THEMES_DIR: &str = "themes";
+
+/// One custom theme file: a family of one or more themes.
+#[derive(Clone, Debug)]
+pub struct CustomFile {
+    pub path: PathBuf,
+    /// The family's name (the file's `name`, else its first theme's).
+    pub name: SharedString,
+    pub themes: Vec<Rc<ThemeConfig>>,
+}
+
+#[derive(Default)]
+struct CustomThemes {
+    dir: PathBuf,
+    files: Rc<Vec<CustomFile>>,
+    /// What the folder looked like when it was read.
+    stamp: Vec<(PathBuf, Option<SystemTime>)>,
+}
+
+impl Global for CustomThemes {}
+
+/// Reads this computer's themes from `<data_dir>/themes/`. Call once at
+/// start, after [`install`].
+pub fn load_custom(data_dir: &Path, cx: &mut App) {
+    cx.set_global(CustomThemes { dir: data_dir.join(THEMES_DIR), ..CustomThemes::default() });
+    reload_custom(cx);
+}
+
+/// The folder custom themes live in.
+pub fn custom_dir(cx: &App) -> PathBuf {
+    cx.try_global::<CustomThemes>().map(|c| c.dir.clone()).unwrap_or_else(|| PathBuf::from(THEMES_DIR))
+}
+
+/// This computer's own themes, by file, in name order.
+pub fn custom(cx: &App) -> Rc<Vec<CustomFile>> {
+    cx.try_global::<CustomThemes>().map(|c| c.files.clone()).unwrap_or_default()
+}
+
+/// Reads the folder again when a file was added, changed or removed since
+/// the last read (the window came back to the front); true when it did.
+pub fn reload_custom_if_changed(cx: &mut App) -> bool {
+    let Some(state) = cx.try_global::<CustomThemes>() else { return false };
+    if folder_stamp(&state.dir) == state.stamp {
+        return false;
+    }
+    reload_custom(cx);
+    true
+}
+
+/// Reads the folder and shows what it holds now, in every window.
+pub fn reload_custom(cx: &mut App) {
+    let Some(dir) = cx.try_global::<CustomThemes>().map(|c| c.dir.clone()) else { return };
+    let stamp = folder_stamp(&dir);
+    let taken = |name: &str| ThemeRegistry::global(cx).themes().contains_key(name) || crate::plugins::theme(name, cx).is_some();
+    let files = read_custom_dir(&dir, &taken);
+    let state = cx.global_mut::<CustomThemes>();
+    state.files = Rc::new(files);
+    state.stamp = stamp;
+    // A theme in use may have changed or gone.
+    crate::settings::reapply_theme(cx);
+}
+
+/// The JSON files in `dir` and when each last changed, in name order.
+fn folder_stamp(dir: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<(PathBuf, Option<SystemTime>)> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .map(|p| {
+            let modified = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+            (p, modified)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Parses every theme file in `dir`. A file that doesn't parse, and a
+/// theme whose name another source already uses (`taken`) or an earlier
+/// file took, are left out with a warning.
+fn read_custom_dir(dir: &Path, taken: &dyn Fn(&str) -> bool) -> Vec<CustomFile> {
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (path, _) in folder_stamp(dir) {
+        let set = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| parse_set(&t)) {
+            Ok(set) => set,
+            Err(err) => {
+                log::warn!("custom theme {} doesn’t load: {err}", path.display());
+                continue;
+            }
+        };
+        let mut themes = Vec::new();
+        for theme in set.themes {
+            if theme.name.trim().is_empty() || taken(&theme.name) || !seen.insert(theme.name.clone()) {
+                log::warn!("custom theme {}: “{}” is empty or taken; skipped", path.display(), theme.name);
+                continue;
+            }
+            themes.push(Rc::new(theme));
+        }
+        if themes.is_empty() {
+            continue;
+        }
+        let name = if set.name.trim().is_empty() { themes[0].name.clone() } else { set.name.clone() };
+        files.push(CustomFile { path, name, themes });
+    }
+    files.sort_by_key(|f| f.name.to_lowercase());
+    files
+}
+
+/// A GPUI Kit theme file.
+pub fn parse_set(text: &str) -> Result<ThemeSet, String> {
+    sonic_rs::from_str::<ThemeSet>(text).map_err(|e| e.to_string())
 }
 
 /// Every font family installed on this computer, sorted, without GPUI's

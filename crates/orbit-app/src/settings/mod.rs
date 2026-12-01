@@ -34,6 +34,7 @@ mod nav;
 mod pages;
 mod providers;
 pub mod search;
+pub mod themes;
 mod view;
 
 use std::path::{Path, PathBuf};

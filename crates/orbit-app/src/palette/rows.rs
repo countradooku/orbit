@@ -84,3 +84,35 @@ pub fn code_row(lead: AnyElement, label: &Text, trail: Option<AnyElement>, cx: &
 pub fn note(text: impl Into<SharedString>, cx: &App) -> AnyElement {
     div().flex_none().text_xs().text_color(cx.theme().muted_foreground).child(text.into()).into_any_element()
 }
+
+/// A row whose mark is wider than an icon (a theme's orbs).
+pub fn wide_row(lead: AnyElement, label: &Text, meta: Option<&Text>, trail: Option<AnyElement>, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_2()
+        .child(lead)
+        .child(div().flex_shrink(1.).min_w_0().truncate().text_sm().child(label.styled(cx)))
+        .when_some(meta.filter(|m| !m.is_empty()), |el, meta| {
+            el.child(div().flex_shrink_0().max_w(rems(14.)).truncate().text_xs().text_color(theme.muted_foreground).child(meta.styled(cx)))
+        })
+        .child(div().flex_1())
+        .children(trail)
+        .into_any_element()
+}
+
+/// A short muted tag at a row's end ("Current").
+pub fn tag(text: impl Into<SharedString>, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    div()
+        .flex_none()
+        .px_1p5()
+        .rounded(theme.radius_tokens().sm)
+        .border_1()
+        .border_color(theme.border)
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(text.into())
+        .into_any_element()
+}
