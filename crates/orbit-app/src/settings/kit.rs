@@ -432,6 +432,9 @@ pub struct SettingGroup {
     pub(super) title: Option<SharedString>,
     pub(super) description: Option<SharedString>,
     pub(super) items: Vec<SettingItem>,
+    /// Rows drawn straight on the page, without the card (rows that are
+    /// cards themselves: the theme tiles and cards).
+    pub(super) bare: bool,
 }
 
 impl SettingGroup {
@@ -456,6 +459,13 @@ impl SettingGroup {
 
     pub fn items(mut self, items: impl IntoIterator<Item = SettingItem>) -> Self {
         self.items.extend(items);
+        self
+    }
+
+    /// Draws the rows on the page itself, without the card around them and
+    /// their padding: for rows that are cards of their own.
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
         self
     }
 }

@@ -1,8 +1,5 @@
-//! Settings › Appearance: the theme, text (font families and sizes, with
-//! live samples) and motion.
-//!
-//! The theme section is [`theme_section`] alone, so the theme switcher can
-//! replace it without touching the rest of the page.
+//! Settings › Appearance: the color scheme and theme ([`super::themes`]),
+//! text (font families and sizes, with live samples) and motion.
 
 use std::rc::Rc;
 
@@ -14,11 +11,9 @@ use super::controls::{self, font_picker};
 use super::kit::{FieldPlace, RenderOptions, Setter, SettingField, SettingGroup, SettingItem, SettingPage, SliderOptions};
 use super::pages::choice;
 use super::{get, nav, update};
-use crate::theme;
 
 pub(super) fn page(cx: &App) -> SettingPage {
-    SettingPage::new(nav::APPEARANCE).groups([
-        theme_section(cx),
+    SettingPage::new(nav::APPEARANCE).groups(super::themes::sections(cx)).groups([
         text_section(),
         SettingGroup::new().title("Motion").item(
             SettingItem::new(
@@ -34,43 +29,6 @@ pub(super) fn page(cx: &App) -> SettingPage {
             .keywords(["animation", "accessibility"]),
         ),
     ])
-}
-
-// ── Theme ────────────────────────────────────────────────────────────────
-
-/// The color mode and the light and dark themes.
-pub(super) fn theme_section(cx: &App) -> SettingGroup {
-    SettingGroup::new().title("Theme").items([
-        SettingItem::new(
-            "Appearance",
-            choice(
-                vec![(ColorMode::System, "Match system".into()), (ColorMode::Light, "Light".into()), (ColorMode::Dark, "Dark".into())],
-                |s| s.appearance.mode,
-                |s, v| s.appearance.mode = v,
-                ColorMode::System,
-            ),
-        )
-        .keywords(["dark mode", "light mode", "color", "theme"]),
-        SettingItem::new("Light theme", theme_field(false, cx)).description("Used while the appearance is light.").keywords(["color"]),
-        SettingItem::new("Dark theme", theme_field(true, cx)).description("Used while the appearance is dark.").keywords(["color"]),
-    ])
-}
-
-fn theme_field(dark: bool, cx: &App) -> SettingField<SharedString> {
-    let items = theme::names(dark, cx).into_iter().map(|name| (name.clone(), name)).collect();
-    let orbit = if dark { theme::ORBIT_DARK } else { theme::ORBIT_LIGHT };
-    SettingField::scrollable_dropdown(
-        items,
-        move |cx| {
-            let a = &get(cx).appearance;
-            theme::resolve(if dark { &a.dark_theme } else { &a.light_theme }, dark, cx)
-        },
-        move |picked: SharedString, cx| {
-            let name = if picked.as_ref() == orbit { String::new() } else { picked.to_string() };
-            update(cx, |s| if dark { s.appearance.dark_theme = name } else { s.appearance.light_theme = name });
-        },
-    )
-    .default_value(orbit)
 }
 
 // ── Text ─────────────────────────────────────────────────────────────────

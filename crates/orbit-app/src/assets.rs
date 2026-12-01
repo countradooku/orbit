@@ -41,6 +41,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     MessagesSquare, SquareTerminal, MessageSquareText, ClipboardPaste, Image, ImageOff, ZoomIn, ZoomOut,
     // Threads and the sidebar: setting up, back and forward, undo, badges, side chats.
     Hammer, ArrowLeft, ArrowRight, Undo2, PinOff, Bot, MailOpen, TextSearch,
+    // Appearance: theme cards and the theme editor.
+    Upload, Paintbrush, Crosshair, Import,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.
