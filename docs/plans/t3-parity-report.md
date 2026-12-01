@@ -1,8 +1,8 @@
 # T3 parity: final report
 
 The plan is [t3-parity-prompt.md](t3-parity-prompt.md). The work is on branch
-`fix/issues-and-ui-polish`: 168 commits since `4e3180e` (264 files, about
-42,600 lines added), not pushed. Each work package was built in its own
+`fix/issues-and-ui-polish`: 216 commits since `4e3180e` (301 files, about
+51,800 lines added), not pushed. Each work package was built in its own
 worktree by one agent, reviewed and fixed by a second, then merged here and
 checked as a whole.
 
@@ -11,12 +11,12 @@ checked as a whole.
 | Check | Result |
 | --- | --- |
 | P0 rows open | 0 of 57 |
-| P1 rows | 183 Done, 17 Partial (listed under "Still open"), 0 Missing |
-| PARITY summary | 623 rows: 281 Done, 77 Partial, 252 Missing (all P2), 13 N/A; recomputed by `scripts/parity-summary.sh` |
+| P1 rows | 198 Done, 2 Partial with a written reason (see "Still open"), 0 Missing |
+| PARITY summary | 623 rows: 298 Done, 66 Partial, 246 Missing (all P2), 13 N/A; recomputed by `scripts/parity-summary.sh` |
 | `cargo test --workspace` | passes. Five timing tests can fail under heavy load and pass when run alone (listed below) |
 | `cargo clippy --workspace --all-targets` | no warnings |
 | Benchmarks | within a few percent of before the work ([BENCHMARKS.md](../BENCHMARKS.md), "After the T3 parity work") |
-| Log schema / protocol | schema 6 (schemas 4 and 5 still read, through `legacy::v5`); protocol 19 |
+| Log schema / protocol | schema 6 (schemas 4 and 5 still read, through `legacy::v5`); protocol 20 |
 
 Tests that can fail under load and pass alone:
 `instance::tests::a_second_launch_reaches_the_first`,
@@ -129,6 +129,41 @@ stock view:
   - Advanced mode: every role, with a filter.
   - Imports gpui-kit and VS Code themes, and exports gpui-kit JSON.
 
+**Batch 4, the Chrome preview.** The preview has a Chrome engine. It uses
+the Chromium browser installed on the computer, runs it headless with its
+own profile in Orbit's data folder, and controls it over a private pipe,
+never a TCP port. Orbit draws its frames in the window, so the preview works
+on native Wayland as well as X11, and Orbit's menus draw over the page. One
+Chrome serves the whole app; it is tied to Orbit's lifetime, so it dies
+with Orbit, crashes included.
+
+- Measured on a test page: a scroll reaches the screen in 16–20 ms (median), and decoding a frame takes about 4 ms.
+- Mouse, keyboard, text input methods (IME), the clipboard and the page's cursor shape all work.
+- Page dialogs, file pickers and downloads work.
+- Settings › General › Preview picks Automatic, Chrome or the system web view. On Linux, Automatic means Chrome whenever one is installed.
+- **Pick element** and **Add screenshot** put the picked element (its selector, HTML and a crop) or a captured region in the composer as context. Both appear as chips in sent messages.
+
+**Batch 4, projects and threads.**
+
+- A project's default agent, model, access level and worktree choice apply wherever a thread starts: Home, the palette, issues and pull requests, automations, bots and `orbit new`. The access level is stored in `project-access.bin` on the engine side; it is never Full.
+- A project's name resets to its folder's name.
+- Ctrl+Alt+N starts a thread without a project.
+- `orbit://new?prompt=…&project=…&agent=…&model=…` prompt links fill Home's composer and never send. Copy prompt link is in the palette.
+- Pin project (kept on this computer).
+- New project creates a folder, runs git init, and opens a thread in it.
+- Open with lists the installed editors.
+- `/compact` is in the slash menu, for Claude.
+- Pull request and issue chips show in sent messages.
+
+**Batch 4, platform.**
+
+- **History paging:** a thread opens with its newest whole turns, and earlier turns load as you scroll up, with Try again on errors. Find, search jumps, Copy as Markdown and side chats load as far back as they need. A 13,000-item thread used to send 6.1 MB to the window and take 674 ms to lay out; now it sends 19 KB and takes 5 ms ([BENCHMARKS.md](../BENCHMARKS.md)).
+- **`orbit://` links:** Orbit registers itself to open them (on Linux; on Windows through the registry; on macOS through the app bundle's Info.plist). A link opened while Orbit runs goes to the running window.
+- **`orbit pair`:** prints the pairing link and a QR code. Agents can't call it.
+- **Dock badges:** the count of threads that need you now shows on the macOS dock and the Windows taskbar too.
+- **Code blocks:** a wrap toggle, with its default under Settings › Chat. Off, lines stay whole and scroll sideways.
+- **ACP:** Orbit asks agents for ACP v1 and names v2-only agents clearly.
+
 **Decision follow-ups.**
 
 - The one-hour restart rule.
@@ -138,11 +173,14 @@ stock view:
 
 ## Skipped, and why
 
-- **History paging (load earlier turns):** the whole log loads on open. That is fine for thousands of items; paging from disk is still to do.
-- **Code-block wrap toggle:** GPUI Kit's text view always wraps code and has no horizontal-scroll mode to switch to.
+- **History paging still reads the whole log on the host:** the store reads all of it (about 4 ms for 13,000 items) and sends only the page. Reading backwards from disk needs a new log frame format.
+- **Code-block wrap per block:** the toggle applies to all code blocks of one reply. Per block needs a GPUI Kit change.
 - **Pinned diff headers and loading files on demand in review:** not done in WP6.
-- **macOS and Windows dock badges:** GPUI has no badge call. Linux has one.
-- **Registering `orbit://` with the OS:** the links are parsed, not registered.
+- **macOS and Windows code:** the dock badge, link registration and link opening on those systems have never been compiled (only Linux targets are installed here). They need a CI build before a release.
+- **DevTools for Chrome pages:** Chrome's inspector can reach a headless page only over a debugging port, which any program on the computer could then use.
+- **Snap and Flatpak Chrome:** Flatpak doesn't pass the pipe, and Snap confinement hides Orbit's data folder.
+- **Screen recording:** only screenshots.
+- **`/compact` for Codex and OpenCode:** each compacts through its own server call, which needs a new provider operation.
 - **"from {child}" on a subagent's approval:** not done.
 - **Downloading binary-only ACP agents:** this needs streamed downloads, checksums and archive extraction with path checks, which is a security surface of its own. These agents say "Install … first".
 - **An `orbit` CLI command for providers:** CLI commands are also MCP tools for agents, and agents should not set their own secrets or start updaters.
@@ -153,25 +191,8 @@ stock view:
 
 ## Still open (P1 rows not Done)
 
-Some of these may be stale. For example, the "New thread variants" row says
-Ctrl+N only, while the Keyboard page lists "New thread in this project" on
-Ctrl+Shift+N. They need a final re-audit pass, then either the work or a
-written reason:
-
-- Per-project default model, workspace mode and access (Home honours them; start-from-issue and schedules don't).
-- Project name reset to default.
-- Load earlier turns.
-- Preview-crop and PR chips in sent messages, plus preview annotations, picked elements and citations as context chips.
-- Code-block wrap toggle (a GPUI Kit limit).
-- `/compact` menu entry.
-- ACP v2.
-- "Open with ▸" installed editors.
-- New thread variants.
-- Copy prompt link and pin project (pin needs a logged field).
-- New project (create a folder and run git init).
-- macOS and Windows badges.
-- A `pair` CLI.
-- `orbit://` registration.
+- **Context chips:** citations from the timeline are not chips yet. Terminal excerpts, review comments, files, images, threads, pull requests, issues, picked elements and screenshots all are.
+- **ACP v2 with v1 fallback:** v2 is still a draft spec that changes the turn flow, and no shipping agent uses it. Orbit speaks v1 and refuses v2-only agents with a clear message.
 
 ## Product decisions
 
@@ -198,7 +219,10 @@ Waiting for you:
 7. Escape or Cancel in the theme editor drops edits without asking.
 8. The page is still named "Agents", not T3's "Providers".
 9. Agent cards have a sixth status, "Not working", for an agent that is installed but fails its probe.
-10. From earlier batches:
+10. Should a release build register `orbit://` links on its first start without asking (what it does now, unless another app already handles them), or only from the Settings button?
+11. Chrome keeps the display scale it started with. If Orbit moves to a monitor with a different scale, pages stay at the old scale until every preview has been closed. Should Chrome restart instead?
+12. The workspace's dev profile builds `zune-jpeg` and `base64` optimized (opt-level 3), so debug builds decode preview frames in 4 ms instead of 43 ms. Keep it?
+13. From earlier batches:
     - Side-chat approvals in the Inbox.
     - Home's glyph for a failure you have seen.
     - Whether "viewed" marks persist.
@@ -212,7 +236,8 @@ Waiting for you:
 ## Screenshots
 
 Every settings page in light and dark is in `.dev/shots/final/` (open
-`index.html` there). The folder is not committed: it is local to this
+`index.html` there), plus the Chrome preview with the agent banner
+(`banner-x11-*` and `banner-wayland-*`). The folder is not committed: it is local to this
 machine. Per-package before and after shots are in `.dev/shots/<package>/`.
 The final captures use stand-in agent CLIs and a temporary home folder, so
 no real account appears. Some earlier per-package captures of the Agents
