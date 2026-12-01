@@ -106,8 +106,12 @@ pub use workspace::*;
 /// `Reply::Providers` and the ephemeral `Event::ProvidersState`; version 19,
 /// `Settings::sanitized` keeps a built-in agent that is switched off (as
 /// `{id, kind, enabled: false}`), which an older peer would drop and so
-/// switch back on.
-pub const PROTOCOL_VERSION: u16 = 19;
+/// switch back on; version 20, batch 4: history paging
+/// (`Command::OpenThreadTail`, `ReadEarlier`, `Reply::TimelinePage`), a
+/// project's own access level (`WorkspaceCommand::SetAccess`,
+/// `Event::ProjectAccess`, `Snapshot::project_access`) and new projects
+/// (`WorkspaceCommand::NewProject`).
+pub const PROTOCOL_VERSION: u16 = 20;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";
