@@ -779,7 +779,10 @@ impl AppState {
                 }
                 let page = match result {
                     Ok(Ok(Reply::TimelinePage(page))) => page,
-                    Ok(Ok(_)) => Err("The host answered with something else.".to_owned())?,
+                    Ok(Ok(_)) => {
+                        this.active.state.cancel_earlier(thread);
+                        return Err("The host answered with something else.".to_owned());
+                    }
                     Ok(Err(message)) => {
                         this.active.state.cancel_earlier(thread);
                         return Err(message);

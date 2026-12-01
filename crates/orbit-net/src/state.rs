@@ -352,6 +352,12 @@ impl ClientState {
         self.try_install(thread)
     }
 
+    /// A page of `thread`'s earlier turns is on its way (its reply or its
+    /// mark has not arrived yet).
+    pub fn paging_earlier(&self, thread: ThreadId) -> bool {
+        self.paging.contains_key(&thread)
+    }
+
     /// Starts holding events about `thread`'s turns not loaded yet: call
     /// before sending `ReadEarlier`.
     pub fn begin_earlier(&mut self, thread: ThreadId) {
@@ -994,6 +1000,7 @@ mod tests {
             let reply = page(vec![one.clone(), Item { body: ItemBody::Assistant { text: "two v2".into() }, ..two.clone() }], 9, 1, false);
             if reply_first {
                 assert!(!state.finish_earlier(thread, reply.clone()), "it waits for its mark");
+                assert!(state.paging_earlier(thread), "still on its way");
             }
             // "two v2" was read into the page; "two v3" came after it.
             let changes = state.apply(events(vec![
@@ -1011,6 +1018,7 @@ mod tests {
             }
             assert_eq!(texts(&state, thread), vec!["one", "two v3", "three v2"]);
             assert_eq!(state.timeline(thread).unwrap().earlier(), None, "the first turn is in");
+            assert!(!state.paging_earlier(thread));
         }
     }
 }

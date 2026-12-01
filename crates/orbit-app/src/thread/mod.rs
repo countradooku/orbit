@@ -613,6 +613,13 @@ impl ThreadView {
         match event {
             AppEvent::Timeline { thread, changes } if *thread == self.id => match changes {
                 None => {
+                    // Loaded again (a reconnect): a page that was on its way
+                    // is gone with the old timeline.
+                    if self.history == history::History::Loading
+                        && !self.app.read(cx).state().paging_earlier(self.id)
+                    {
+                        self.history = history::History::Idle;
+                    }
                     let started = Instant::now();
                     self.rebuild(true, cx);
                     self.log_layout("opened", started, cx);

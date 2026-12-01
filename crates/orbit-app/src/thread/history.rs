@@ -56,10 +56,12 @@ impl ThreadView {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    // The page may land a little later, with its mark
-                    // (`on_earlier`); it is no longer loading either way.
+                    // The reply came before its mark: the page lands with
+                    // the mark (`on_earlier`), and until then it is still
+                    // loading, so the row doesn't ask for it again.
                     Ok(()) => {
-                        if this.history == History::Loading {
+                        let landing = this.app.read(cx).state().paging_earlier(this.id);
+                        if this.history == History::Loading && !landing {
                             this.history = History::Idle;
                         }
                     }
