@@ -7,8 +7,9 @@ Inventory of every setting T3 Code exposes, from `packages/contracts/src/setting
 (`apps/desktop/src/settings/DesktopAppSettings.ts`) and the settings pages under
 `apps/web/src/components/settings/`. See `t3code.md` section D for context.
 
-Orbit's model is `crates/orbit-proto/src/settings.rs`; the page is
-`crates/orbit-app/src/settings/page.rs`.
+Orbit's model is `crates/orbit-proto/src/settings.rs`; the screen is
+`crates/orbit-app/src/settings/` (the pages, their navigation, the row
+anatomy and search).
 
 Status:
 
@@ -33,9 +34,14 @@ Orbit keeps **one record per engine**: everything, including theme, zoom and
 the submit key, lives in the engine's meta log and syncs to every client of
 that engine (a remote host shows the same appearance everywhere). The only
 per-device value is which host to connect to, which must be known before any
-engine is reachable (`<data>/connection`, see Remote). Pages: General,
-Appearance, Composer, Agents, Workspace & Git, Notifications, Keyboard,
-Remote, Data & Privacy, About. Search covers titles, descriptions and
+engine is reachable (`<data>/connection`, see Remote). Pages, by group:
+Preferences (General, Appearance, Chat, Composer, Voice, Notifications,
+Keyboard), Agents (Agents, Usage), Code (Projects, Workspace & Git, Diffs),
+Connections (Hosts, Integrations, Bots) and More (Plugins, Maintenance,
+Data & Privacy, Updates, About). Every row whose value differs from its
+default has its own reset. Search (`/` or Ctrl+F) matches word by word over
+titles, page names and keywords, opens the row and rings it; the command
+palette lists the same places. Search covers titles, descriptions and
 keywords.
 
 ## Client settings (`ClientSettingsSchema`)
@@ -44,29 +50,29 @@ keywords.
 | --- | --- | --- | --- |
 | `notificationMode` | off | Changed | Notifications page: one switch per kind (needs you, finished, failed), all on by default. Shown in the window and posted to the OS notification center (which plays its own sound), never for the thread on screen. T3's off-by-default hid the feature users asked for most (T3 #780). |
 | `inAppNotificationsEnabled` | false | Changed | The Inbox is the in-app attention queue, always on; no transient toasts to dismiss. |
-| `diffColorScheme` | red-green | Changed | Diff colors come from the theme's semantic tokens, so a colorblind-friendly palette is a theme choice. |
-| `chatWidth` | comfortable | Implemented | Appearance › Chat width: Narrow, Comfortable, Wide, Full width. Applies to threads, inbox and home; the timeline re-measures. |
+| `diffColorScheme` | red-green | Implemented | Diffs › Color-blind palette: a switch, in every theme. On, additions are blue and removals orange (the theme's info and warning tokens) in the review's lines, word changes, file tree and counts, and the signs keep their +/− shapes; the review's own menu has the same switch. Not a theme choice: it works with whichever theme is picked. |
+| `chatWidth` | comfortable | Implemented | Chat › Chat width: a slider over Narrow, Comfortable, Wide, Full width. Applies to threads, inbox and home; the timeline re-measures. |
 | `htmlPreviewWidth` | chat | N/A | No HTML preview pane. |
 | `effortDisplay` | label | N/A | The composer shows the provider's own option labels (Orbit never hardcodes efforts). |
 | `loadBalancingEnabled`, `loadBalancingWeights` | false | N/A | One client drives one engine; no pool of environments. |
 | `appearanceContrast` | 100 | Changed | Contrast is a property of the theme; 21 themes plus Orbit's pair are bundled. |
 | `panelAnimationDurationMs` | 0 | Changed | Appearance › Reduce motion (Match system / Reduce / Allow) through GPUI Kit's reduced-motion preference; durations stay the design system's. |
 | `browserDefaultViewport`, `browserDefaultZoomFactor`, `browserDefaultAppearance`, `browserRecordingFrameRate`, `browserRecordingShowKeyPresses`, `browserRecordingShowMousePresses`, `browserLinkTarget`, `browserSearchEngine`, `browserCustomSearchUrl`, `browserAutoShowFloatingPreview`, `browserProfiles`, `browserDefaultProfileId` | | N/A | No embedded browser; links open in the system browser. |
-| `confirmQuit` | hold | Deferred | Ctrl+Q quits at once (pending settings are flushed). A hold-to-quit guard is worth adding while turns run. |
+| `confirmQuit` | hold | Implemented | General › Confirm before quitting while agents work (on by default, kept on this computer): quitting asks only when it would stop a working agent. |
 | `confirmThreadArchive` | false | Changed | Archiving only hides a thread (nothing is deleted), so it never asks. |
 | `confirmTerminalClose` | true | Deferred | Terminals close without asking. |
 | `confirmThreadDelete` | true | Implemented | General › Confirm before deleting a thread. |
 | `confirmThreadUnpin` | false | Changed | Unpinning is reversible; never asks. |
-| `diffFilesCollapsed` | true | Implemented | Workspace & Git › Collapse files when a review opens (off by default: most turns are small). |
+| `diffFilesCollapsed` | true | Implemented | Diffs › Collapse files when a review opens (off by default: most turns are small). |
 | `diffIgnoreWhitespace` | true | Deferred | The engine diffs exactly what changed; a whitespace toggle needs `git diff -w` support in the git layer. |
-| `diffLayout` | stacked | Implemented | Workspace & Git › Side-by-side diffs (and the toggle in the review). |
+| `diffLayout` | stacked | Implemented | Diffs › Side-by-side diffs (and the toggle in the review). |
 | `environmentIdentificationMode` | artwork | N/A | One environment per window; the title bar and Remote page name it. |
 | `glassOpacity` | 80 | N/A | No translucent surfaces. |
-| `fontSizeInterface` | 16 | Implemented | Appearance › Interface size (75-150 %), scaling the base font so text, spacing and controls zoom together; also Ctrl+= / Ctrl+- / Ctrl+0. |
+| `fontSizeInterface` | 16 | Implemented | Appearance › Text › Interface: a size slider (75-150 %) scaling the base font so text, spacing and controls zoom together; also Ctrl+= / Ctrl+- / Ctrl+0. |
 | `fontSizePrompt` | 14 | Changed | The composer follows the interface size; one zoom axis keeps hierarchy intact. |
-| `fontSizeCode` | 13 | Implemented | Appearance › Code font size. |
-| `fontSizeTerminal` | 12 | Changed | Follows the code font size. |
-| `fontFamilyCode`, `fontFamilyComposer`, `fontFamilySans`, `fontFamilyTerminal` | "" | Changed | Fonts come from the theme (platform UI font and monospace). A theme file can set them. |
+| `fontSizeCode` | 13 | Implemented | Appearance › Text › Code: a size slider (10-20 px) with a live code and diff sample. |
+| `fontSizeTerminal` | 12 | Implemented | Appearance › Text › Terminal: follows the code size until set (`terminal_font_size`, 0 = follow), with a live sample. |
+| `fontFamilyCode`, `fontFamilyComposer`, `fontFamilySans`, `fontFamilyTerminal` | "" | Implemented | Appearance › Text: a searchable picker of the installed families for the interface, code and the terminal (empty: the theme's). Kept on this computer, since installed fonts differ between computers. The composer uses the interface font. |
 | `fontSmoothing` | true | N/A | The renderer always uses platform text rendering. |
 | `onboardingCompletedAt` | null | N/A | No onboarding flow to track. |
 | `persistComposerContextStrip` | false | N/A | The context meter is always visible (design rule: never hidden). |
@@ -100,7 +106,7 @@ keywords.
 | T3 key | Default | Status | Orbit |
 | --- | --- | --- | --- |
 | `favorites`, `providerModelPreferences` | null | Changed | See the client rows: last used becomes default. |
-| `worktreeCleanup`, `storageCleanup` (`worktreeKeepWhen`, `worktreeAfterDays`, `worktreeSettledAfterDays`, `worktreeOnMerge`, `worktreeOnDelete`, `worktreeUnchanged`, `browserArtifactsAfterDays`, `logsAfterDays`) | | Changed | Deleting a thread deletes its worktree, checkpoints and blobs; archiving keeps them. No time-based sweeper, so nothing disappears unexpectedly. Data & Privacy shows storage used. |
+| `worktreeCleanup`, `storageCleanup` (`worktreeKeepWhen`, `worktreeAfterDays`, `worktreeSettledAfterDays`, `worktreeOnMerge`, `worktreeOnDelete`, `worktreeUnchanged`, `browserArtifactsAfterDays`, `logsAfterDays`) | | Implemented | Maintenance › Worktree cleanup: with its thread, when settled, settled with no changes, after the branch is merged, after days without activity; a preview of what would go and Clean up now. Never a worktree with uncommitted changes or one a running thread uses. Maintenance › Checkpoints prunes old turn checkpoints. Logs rotate at 2 MB; there are no browser artifacts. |
 | `worktreesDirectory` | "" | Implemented | Workspace & Git › Worktree folder (empty = `<data>/worktrees`); goes into the engine's `GitConfig.worktree_root`. |
 | `fastWorktreeCheckout` | false | N/A | macOS clone-file trick; Orbit uses plain `git worktree add` on every platform. |
 | `previousWorktreesDirectories` | [] | Changed | Existing worktrees are tracked in the worktree registry by path, so moving the folder needs no history. |
@@ -165,7 +171,7 @@ keywords.
 
 | T3 feature | Status | Orbit |
 | --- | --- | --- |
-| Settings › Keybindings (view) | Implemented | Keyboard page lists every command with the key the live keymap resolves, plus the composer keys that follow the Send with setting. |
+| Settings › Keybindings (view and edit) | Implemented | Keyboard page lists every command with the keys the live keymap resolves, plus the composer keys that follow the Send with setting. A search box filters it; clicking keys records new ones (Escape keeps the old); Add binding picks a command and records keys; keys another command has in the same context say "Conflicts with …"; a row the bindings file changes has its own reset. Edits are rules added to and removed from keybindings.json as text, so comments stay, and the keymap reloads at once. |
 | Rebinding, `when` clauses, `keybindings.json` | Deferred | Read-only for now; rebinding needs a persisted keymap. |
 | Theme editor, custom CSS, VS Code theme import, Open VSX search | Changed | 23 bundled themes (Orbit Light/Dark plus GPUI Kit's collection), chosen separately for light and dark; GPUI Kit theme JSON is the extension format. |
 | Server-published environment themes | Implemented | Theme choices are engine settings, so a host's theme reaches every client. |
@@ -185,15 +191,15 @@ Orchestrator users asked for these across tools
 | Enter vs Ctrl+Enter to send (Claude #8967, 167 reactions) | Composer › Send with |
 | Default access, never Full (T3 full-access default) | General › Access for new threads |
 | OS notifications for requests, finishes, failures (T3 #780) | Notifications page; failures are a separate kind T3 lacks |
-| Font size / interface zoom (Claude #48237) | Appearance › Interface size, Code font size, Ctrl+= / Ctrl+- / Ctrl+0 |
-| Chat width (Codex #16669) | Appearance › Chat width |
+| Font size / interface zoom (Claude #48237) | Appearance › Text: interface, code and terminal sizes and families, Ctrl+= / Ctrl+- / Ctrl+0 |
+| Chat width (Codex #16669) | Chat › Chat width |
 | Themes (Claude #79305) | Appearance › Appearance, Light theme, Dark theme |
 | Reduced motion | Appearance › Reduce motion |
 | Worktree location (Claude #10599) and worktree by default | Workspace & Git › Worktree folder, Start new threads on a worktree |
 | Provider binary paths and extra env (the inherited-env 400s) | Agents › Program, Environment |
 | Telemetry: none | Data & Privacy › Telemetry: None |
 | Remote host | Remote › Host, Access token |
-| Keybinding viewer | Keyboard page |
+| Keybinding editor | Keyboard page |
 
 ## Totals
 

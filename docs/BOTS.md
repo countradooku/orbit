@@ -200,5 +200,5 @@ Tests run against loopback fakes: an HTTP server for the REST APIs and a
 sockudo-ws server for Socket Mode and the gateway (`tests/support`). They
 never contact a real platform.
 
-`ORBIT_DEBUG_ROUTE=settings ORBIT_DEBUG_SETTINGS_PAGE=6` opens a debug
+`ORBIT_DEBUG_ROUTE=settings ORBIT_DEBUG_SETTINGS_PAGE=Bots` opens a debug
 build on this page.
