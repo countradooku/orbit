@@ -1,9 +1,13 @@
 //! Settings › Agents' way into the engine's provider extras
 //! (`ProvidersCommand`), until the Providers page is rebuilt: each agent's
-//! update ("Update now" runs its updater in a terminal shown in a dialog)
-//! and the ACP registry (browse it, add an agent).
+//! update ("Update now" runs its updater in a terminal shown in a dialog),
+//! custom models and secret variables, and the ACP registry (browse it, add
+//! an agent).
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogAction, DialogClose};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::setting::{RenderOptions, SettingField};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -392,5 +396,206 @@ impl Render for RegistryView {
             )
             .when_some(problem, |col, problem| col.child(div().text_xs().text_color(theme.warning).child(problem)))
             .child(body)
+    }
+}
+
+// ── Custom models and secret variables ───────────────────────────────────
+
+/// How long typing pauses before custom models are saved.
+const MODELS_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
+
+struct ModelsFieldState {
+    input: Entity<TextareaState>,
+    /// Why the last save was refused.
+    error: Option<String>,
+    /// Typed and not saved yet: the engine's list doesn't replace it.
+    saving: bool,
+    _save: Option<Task<()>>,
+    _change: Subscription,
+}
+
+/// The model ids in `text`, one per line, keeping what `current` knows of
+/// each (its name and context window).
+fn parse_models(text: &str, current: &[CustomModel]) -> Vec<CustomModel> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|slug| current.iter().find(|m| m.slug == slug).cloned().unwrap_or_else(|| CustomModel { slug: slug.to_owned(), ..Default::default() }))
+        .collect()
+}
+
+fn format_models(models: &[CustomModel]) -> String {
+    models.iter().map(|m| m.slug.as_str()).collect::<Vec<_>>().join("\n")
+}
+
+/// `instance`'s custom models, one id per line, saved shortly after typing
+/// stops.
+pub(super) fn custom_models_field(app: Entity<AppState>, instance: &'static str) -> SettingField<SharedString> {
+    SettingField::render(move |options: &RenderOptions, window, cx| {
+        let current = state(&app, cx).and_then(|s| s.extras(instance).map(|e| e.models.clone())).unwrap_or_default();
+        let field = window.use_keyed_state(SharedString::from(format!("custom-models-{instance}")), cx, {
+            let (app, text) = (app.clone(), format_models(&current));
+            move |window, cx| {
+                let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8).placeholder("model-id").default_value(text));
+                let _change = cx.subscribe(&input, move |this: &mut ModelsFieldState, input, event: &InputEvent, cx| {
+                    if !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    let text = input.read(cx).value().to_string();
+                    let app = app.clone();
+                    this.saving = true;
+                    this._save = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(MODELS_SAVE_DELAY).await;
+                        let reply = cx.update(|cx| {
+                            let current = state(&app, cx).and_then(|s| s.extras(instance).map(|e| e.models.clone())).unwrap_or_default();
+                            let models = parse_models(&text, &current);
+                            let command = ProvidersCommand::SetCustomModels { instance: instance.to_owned(), models };
+                            app.update(cx, |app, cx| app.call(Command::Providers(command), cx))
+                        });
+                        let error = reply.await.err();
+                        let _ = this.update(cx, |this, cx| {
+                            this.error = error;
+                            this.saving = false;
+                            cx.notify();
+                        });
+                    }));
+                });
+                ModelsFieldState { input, error: None, saving: false, _save: None, _change }
+            }
+        });
+        let (input, error, saving) = {
+            let field = field.read(cx);
+            (field.input.clone(), field.error.clone(), field.saving)
+        };
+        let focused = input.read(cx).presentation().focus_handle().is_focused(window);
+        if !focused && !saving && parse_models(&input.read(cx).value(), &current) != current {
+            input.update(cx, |input, cx| input.set_value(format_models(&current), window, cx));
+        }
+        let theme = cx.theme().clone();
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(div().w_full().font_family(theme.mono_font_family.clone()).child(Textarea::new(&input).disabled(options.is_disabled())))
+            .when_some(error, |col, error| col.child(div().text_xs().text_color(theme.danger).child(error)))
+    })
+}
+
+/// The names of `instance`'s secret variables, each removable, and a way
+/// to add one. Values are never shown: they go straight to the engine.
+pub(super) fn secrets_field(app: Entity<AppState>, instance: &'static str, agent: &'static str) -> SettingField<SharedString> {
+    SettingField::render(move |_, _, cx| {
+        let theme = cx.theme().clone();
+        let names = state(&app, cx).and_then(|s| s.extras(instance).map(|e| e.secrets.clone())).unwrap_or_default();
+        let chips = names.into_iter().map(|name| {
+            let (app, remove) = (app.clone(), name.clone());
+            h_flex()
+                .gap_1()
+                .pl_2()
+                .pr_0p5()
+                .py_0p5()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .text_xs()
+                .font_family(theme.mono_font_family.clone())
+                .child(name.clone())
+                .child(
+                    Button::new(SharedString::from(format!("remove-secret-{instance}-{name}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip(format!("Remove {name}"))
+                        .on_click(move |_, window, cx| {
+                            let command = ProvidersCommand::SetSecret { instance: instance.to_owned(), name: remove.clone(), value: None };
+                            send(&app, command, window, cx);
+                        }),
+                )
+        });
+        let app = app.clone();
+        h_flex()
+            .flex_wrap()
+            .justify_end()
+            .gap_2()
+            .children(chips)
+            .child(
+                Button::new(SharedString::from(format!("add-secret-{instance}")))
+                    .outline()
+                    .small()
+                    .icon(Icon::new(Lucide::KeyRound))
+                    .label("Add secret…")
+                    .on_click(move |_, window, cx| add_secret(app.clone(), instance, agent, window, cx)),
+            )
+    })
+}
+
+/// Sends a command whose answer is only worth showing when it fails.
+fn send(app: &Entity<AppState>, command: ProvidersCommand, window: &mut Window, cx: &mut App) {
+    let task = app.update(cx, |app, cx| app.call(Command::Providers(command), cx));
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        if let Err(message) = task.await {
+            let _ = handle.update(cx, |_, window, cx| window.push_notification(crate::notify::error(message), cx));
+        }
+    })
+    .detach();
+}
+
+/// Asks for a secret's name and value.
+fn add_secret(app: Entity<AppState>, instance: &'static str, agent: &'static str, window: &mut Window, cx: &mut App) {
+    let name = cx.new(|cx| InputState::new(window, cx).placeholder("API_KEY"));
+    let value = cx.new(|cx| InputState::new(window, cx).placeholder("Value").masked(true));
+    let focus = name.clone();
+    window.defer(cx, move |window, cx| {
+        let handle = focus.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+    });
+    crate::ui::open_dialog(window, cx, move |dialog, _, cx| {
+        let (name, value, app) = (name.clone(), value.clone(), app.clone());
+        let theme = cx.theme().clone();
+        let label = |text: &'static str| div().text_sm().font_weight(FontWeight::MEDIUM).child(text);
+        dialog
+            .title(format!("Add a secret for {agent}"))
+            .w(px(440.))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(v_flex().gap_1p5().child(label("Name")).child(Input::new(&name)))
+                    .child(v_flex().gap_1p5().child(label("Value")).child(Input::new(&value).mask_toggle()))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        "The agent gets it as an environment variable when it starts. Orbit keeps the value in the system \
+                         keychain (or a file only you can read where there is none), never in its settings or logs.",
+                    )),
+            )
+            .footer(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(DialogClose::new().child(Button::new("cancel").outline().label("Cancel")))
+                    .child(DialogAction::new().child(Button::new("save-secret").primary().label("Save secret"))),
+            )
+            .on_ok(move |_, window, cx| {
+                let key = name.read(cx).value().trim().to_owned();
+                let secret = value.read(cx).value().to_string();
+                if key.is_empty() || secret.is_empty() {
+                    return false;
+                }
+                send(&app, ProvidersCommand::SetSecret { instance: instance.to_owned(), name: key, value: Some(secret) }, window, cx);
+                true
+            })
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_models, parse_models};
+    use orbit_proto::CustomModel;
+
+    #[test]
+    fn custom_models_are_one_id_per_line_and_keep_what_is_known() {
+        let known = CustomModel { slug: "next".into(), name: "Next".into(), context_window: 1_000 };
+        let models = parse_models(" next \n\n other\n", std::slice::from_ref(&known));
+        assert_eq!(models, [known.clone(), CustomModel { slug: "other".into(), ..Default::default() }]);
+        assert_eq!(format_models(&models), "next\nother");
+        assert!(parse_models("  \n", &[]).is_empty());
     }
 }

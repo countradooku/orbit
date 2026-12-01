@@ -339,9 +339,13 @@ fn provider_group(app: &Entity<AppState>, kind: ProviderKind, cx: &App) -> Setti
     };
     let key = |part: &str| SharedString::from(format!("agent-{program}-{part}"));
     let detected: SharedString = info.binary.clone().unwrap_or_else(|| program.to_owned()).into();
+    let secrets_kept = match super::providers::state(app, cx).map(|s| s.secret_storage) {
+        Some(SecretStorage::File) => "in a file only you can read (this computer has no usable keychain)",
+        _ => "in the system keychain",
+    };
     let app = app.clone();
     SettingGroup::new().title(kind.label()).items([
-        SettingItem::new("Status", provider_status(app, kind))
+        SettingItem::new("Status", provider_status(app.clone(), kind))
             .description(if facts.is_empty() { "Checking…".to_owned() } else { facts.join(" · ") }),
         SettingItem::new(
             "Program",
@@ -362,6 +366,13 @@ fn provider_group(app: &Entity<AppState>, kind: ProviderKind, cx: &App) -> Setti
                  or an API base URL. Stored in plain text in Orbit’s data folder.",
             )
             .keywords(["env", "variables", "proxy", "CLAUDE_CONFIG_DIR", "CODEX_HOME"]),
+        SettingItem::new("Secret variables", super::providers::secrets_field(app.clone(), kind.id(), kind.label()))
+            .description(format!("Variables such as API keys, kept {secrets_kept} instead of the settings."))
+            .keywords(["secret", "api key", "token", "keychain", "env"]),
+        SettingItem::new("Custom models", super::providers::custom_models_field(app, kind.id()))
+            .layout(Axis::Vertical)
+            .description("One model id per line, for models the agent accepts but doesn’t list. They appear in the model picker.")
+            .keywords(["model", "custom", "picker"]),
     ])
 }
 
