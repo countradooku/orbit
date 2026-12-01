@@ -413,7 +413,11 @@ impl Render for RegistryView {
             card()
                 .justify_center()
                 .items_center()
-                .child(div().text_sm().text_color(theme.muted_foreground).child(format!("No agents match “{query}”.")))
+                .child(div().text_sm().text_color(theme.muted_foreground).child(if query.is_empty() {
+                    "The registry lists no agents.".to_owned()
+                } else {
+                    format!("No agents match “{query}”.")
+                }))
                 .into_any_element()
         } else {
             let rows: Vec<AnyElement> = agents.iter().enumerate().map(|(ix, a)| self.row(a, ix == 0, cx).into_any_element()).collect();
