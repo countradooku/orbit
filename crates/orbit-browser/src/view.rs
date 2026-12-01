@@ -816,6 +816,9 @@ impl BrowserView {
             .child(
                 h_flex()
                     .id("browser-capture-hint")
+                    // A click on the hint or its Cancel must not reach the
+                    // page under it: that would pick or capture.
+                    .occlude()
                     .gap_2()
                     .pl_3()
                     .pr_1()
