@@ -335,12 +335,12 @@ impl Composer {
         &self.config
     }
 
-    /// Home only: the race control, to ask at send whether this prompt races.
     /// The draft's text, as typed (mentions as their `@` text).
     pub fn draft(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
     }
 
+    /// Home only: the race control, to ask at send whether this prompt races.
     pub fn race(&self) -> Option<&Entity<crate::teams::RaceControl>> {
         self.race.as_ref()
     }
