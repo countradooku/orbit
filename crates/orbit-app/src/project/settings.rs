@@ -563,6 +563,10 @@ fn ports_field(app: Entity<AppState>) -> SettingField<f64> {
     .default_value(10.)
 }
 
+/// An installed agent for the model menu: its runtime, instance (empty for
+/// a built-in one), name, and its models' slugs and labels.
+type AgentModels = (ProviderKind, String, String, Vec<(String, String)>);
+
 fn agent_field(app: Entity<AppState>) -> SettingField<SharedString> {
     let (dirty_app, reset_app) = (app.clone(), app.clone());
     SettingField::render(move |options: &RenderOptions, _, cx| {
@@ -574,7 +578,7 @@ fn agent_field(app: Entity<AppState>) -> SettingField<SharedString> {
             None => format!("Last used · {}", crate::ui::model_label(&state.defaults, &state.providers)),
         };
         // Installed agents and their models, as the composer's picker lists them.
-        let agents: Vec<(ProviderKind, String, String, Vec<(String, String)>)> = state
+        let agents: Vec<AgentModels> = state
             .providers
             .iter()
             .filter(|p| p.installed && !p.models.is_empty())

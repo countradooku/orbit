@@ -217,6 +217,15 @@ pub fn pretty_json(json: &str) -> String {
     out
 }
 
+/// `path` with the home folder written `~`.
+pub fn tilde(path: &str) -> String {
+    match std::env::home_dir().and_then(|home| std::path::Path::new(path).strip_prefix(home).ok().map(|rest| rest.display().to_string())) {
+        Some(rest) if rest.is_empty() => "~".into(),
+        Some(rest) => format!("~/{rest}"),
+        None => path.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,14 +276,5 @@ mod tests {
         assert_eq!(duration(185_000), "3m 05s");
         assert_eq!(relative_time(0, 30_000), "now");
         assert_eq!(relative_time(0, 3 * 3_600_000), "3h");
-    }
-}
-
-/// `path` with the home folder written `~`.
-pub fn tilde(path: &str) -> String {
-    match std::env::home_dir().and_then(|home| std::path::Path::new(path).strip_prefix(home).ok().map(|rest| rest.display().to_string())) {
-        Some(rest) if rest.is_empty() => "~".into(),
-        Some(rest) => format!("~/{rest}"),
-        None => path.to_owned(),
     }
 }
