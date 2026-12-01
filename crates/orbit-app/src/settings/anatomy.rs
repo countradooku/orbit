@@ -24,6 +24,9 @@ use crate::assets::Lucide;
 pub(super) const FRAME_REMS: f32 = 56.;
 /// The text column's width.
 const TEXT_REMS: f32 = 42.;
+/// The least a row's text gets beside its control; a wider control wraps
+/// under the text.
+const TEXT_MIN_REMS: f32 = 16.;
 /// Below this row width the control goes under the text.
 pub(super) const STACK_REMS: f32 = 32.;
 /// One search-hit pulse: two rings, in and out.
@@ -207,15 +210,23 @@ fn row(
             let place = FieldPlace { key: id.clone(), title: item.title.clone().unwrap_or_default(), options };
             let control = field.render(&place, window, cx);
             if horizontal {
+                // The text keeps room to read; a control too wide to sit
+                // beside it (fonts, a row of keys) wraps under it instead,
+                // still at the trailing edge.
                 h_flex()
                     .w_full()
-                    .gap_8()
-                    .child(text(item, &theme).flex_1().min_w_0())
+                    .flex_wrap()
+                    .gap_x_8()
+                    .gap_y_2()
+                    .child(text(item, &theme).flex_1().min_w(rems(TEXT_MIN_REMS)))
                     .child(
                         h_flex()
+                            .ml_auto()
                             .gap_2()
                             .justify_end()
-                            .map(|el| if field.fills() { el.flex_1().max_w(rems(24.)) } else { el.flex_none() })
+                            .map(|el| {
+                                if field.fills() { el.flex_1().min_w(rems(12.)).max_w(rems(24.)) } else { el.flex_none() }
+                            })
                             .children(reset)
                             .child(control),
                     )
