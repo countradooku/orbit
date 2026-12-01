@@ -103,6 +103,10 @@ pub(crate) struct ProvidersExtra {
     registry: Option<RegistryCopy>,
     /// Why the last registry read failed, while the copy is older.
     registry_problem: Option<String>,
+    /// Registry reads that failed in a row, and when an automatic check may
+    /// read it again (Unix ms), like [`Latest`]'s.
+    registry_failures: u32,
+    registry_retry_ms: u64,
     latest: HashMap<String, Latest>,
     /// Update terminals running, by instance.
     pub(crate) running: HashMap<TermId, String>,
@@ -128,6 +132,8 @@ impl ProvidersExtra {
             overlaid: HashMap::new(),
             registry: None,
             registry_problem: None,
+            registry_failures: 0,
+            registry_retry_ms: 0,
             latest: std::fs::read_to_string(dir.join(VERSIONS_FILE))
                 .ok()
                 .and_then(|t| sonic_rs::from_str(&t).ok())
@@ -576,8 +582,12 @@ impl Orchestrator {
                     }
                     extra.registry = Some(RegistryCopy { entries, fetched_ms: now_ms() });
                     extra.registry_problem = None;
+                    extra.registry_failures = 0;
+                    extra.registry_retry_ms = 0;
                 } else if problem.is_some() {
                     extra.registry_problem = problem.clone();
+                    extra.registry_failures = extra.registry_failures.saturating_add(1);
+                    extra.registry_retry_ms = now_ms() + updates::retry_after_ms(extra.registry_failures);
                 }
                 let added = o.registry_instances();
                 let extra = &mut o.providers_extra;
@@ -703,10 +713,11 @@ impl Orchestrator {
         let registry_due = targets.iter().any(|t| matches!(t.source, UpdateSource::Registry { .. }))
             && !self.providers_extra.in_flight.contains(REGISTRY_KEY)
             && (force
-                || self
-                    .providers_extra
-                    .registry_copy()
-                    .is_none_or(|c| now.saturating_sub(c.fetched_ms) >= updates::CHECK_EVERY_MS));
+                || (now >= self.providers_extra.registry_retry_ms
+                    && self
+                        .providers_extra
+                        .registry_copy()
+                        .is_none_or(|c| now.saturating_sub(c.fetched_ms) >= updates::CHECK_EVERY_MS)));
         if packages.is_empty() && !registry_due {
             return Outcome::Ready(reply(ProvidersReply::State(Box::new(self.providers_state()))));
         }

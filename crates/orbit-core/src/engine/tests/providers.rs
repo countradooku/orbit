@@ -584,3 +584,28 @@ fn an_agent_a_probe_finds_is_checked_at_once_and_only_once() {
         r.o.probes = false;
     });
 }
+
+#[test]
+fn a_registry_that_cant_be_read_backs_off_too() {
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rig::new(dir.path());
+        r.net.answer(registry::URL, 200, INDEX);
+        r.ok(ProvidersCommand::AddFromRegistry { agent: "codex-acp".into() }).await;
+        // Restarted offline, without the copy: the agent's check is due.
+        drop(r);
+        std::fs::remove_file(dir.path().join("acp-registry.json")).unwrap();
+        let mut r = Rig::new(dir.path());
+        r.probed(ProviderKind::Acp, "codex-acp", "/usr/bin/npx", "0.4.1");
+        r.ok(ProvidersCommand::CheckUpdates { force: false }).await;
+        assert_eq!(r.net.calls(registry::URL), 1);
+        let update = r.state().await.update("codex-acp").cloned().unwrap();
+        assert!(update.problem.as_deref().unwrap().contains("offline"), "{update:?}");
+        // Every provider answer asks for due checks: a failed read waits
+        // instead of reading the registry each time.
+        r.ok(ProvidersCommand::CheckUpdates { force: false }).await;
+        assert_eq!(r.net.calls(registry::URL), 1, "a failed registry read backs off");
+        r.ok(ProvidersCommand::CheckUpdates { force: true }).await;
+        assert_eq!(r.net.calls(registry::URL), 2, "asked for, it reads again");
+    });
+}
