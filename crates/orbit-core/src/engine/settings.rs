@@ -55,7 +55,10 @@ impl Orchestrator {
                 // A removed override of a preset goes back to the preset.
                 match crate::provider::presets::find(new_i, &id) {
                     Some(preset) => self.probe_instance(&preset),
-                    None => self.set_provider(ProviderInfo { instance: id, ..Default::default() }),
+                    None => {
+                        self.forget_instance_extras(&id);
+                        self.set_provider(ProviderInfo { instance: id, ..Default::default() })
+                    }
                 }
             }
         }

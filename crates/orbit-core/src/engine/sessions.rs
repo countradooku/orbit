@@ -37,9 +37,12 @@ impl Orchestrator {
             .unwrap_or_else(|| ProviderInstance::builtin(config.provider))
     }
 
-    /// How to start `instance` under the current settings.
+    /// How to start `instance` under the current settings, with its secret
+    /// variables (`engine/providers.rs`) last.
     pub(crate) fn launch_of(&self, instance: &ProviderInstance) -> Launch {
-        Launch::of(instance, &self.store.settings().provider(instance.kind))
+        let mut launch = Launch::of(instance, &self.store.settings().provider(instance.kind));
+        launch.env.extend(self.providers_extra.secret_env(&instance.id));
+        launch
     }
 
     /// The provider list before any probe answered: the instances that are
@@ -79,9 +82,12 @@ impl Orchestrator {
         if !self.probes {
             return;
         }
-        let launch = self.launch_of(instance);
+        // Secrets are read in the task, not on the engine thread.
+        let mut launch = Launch::of(instance, &self.store.settings().provider(instance.kind));
+        let secrets = self.providers_extra.secrets_for(&instance.id);
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {
+            launch.env.extend(secrets.read().await);
             let info = provider::probe(launch).await;
             let _ = tx.send(Internal::Probed(info));
         });
@@ -103,6 +109,7 @@ impl Orchestrator {
         info.instance = instance.id.clone();
         info.name = instance.display_name().to_owned();
         self.plugin_overlay(&mut info);
+        self.add_custom_models(&mut info);
         let slot = self.providers.iter().position(|p| p.instance_id() == info.instance_id());
         match slot {
             _ if !info.installed && !listed => {
@@ -132,6 +139,8 @@ impl Orchestrator {
             }
         }
         self.emit(Event::Providers(self.providers.clone()));
+        // Installed versions feed the update checks.
+        self.providers_state_changed();
     }
 
     /// The thread's provider entry (for catalog and quota updates from its

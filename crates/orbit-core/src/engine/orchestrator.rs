@@ -159,6 +159,9 @@ pub struct Orchestrator {
     pub(crate) maintenance: super::maintenance::MaintenanceState,
     /// The sleep inhibitor held while agents work (`engine/awake.rs`).
     pub(crate) awake: super::awake::AwakeState,
+    /// Custom models, secrets, the ACP registry and update checks
+    /// (`engine/providers.rs`).
+    pub(crate) providers_extra: super::providers::ProvidersExtra,
     /// Whether provider instances are probed when settings or plugins change
     /// them or a client asks. Always, except in this crate's unit tests
     /// unless they ask: a probe runs the machine's real agent CLI, and its
@@ -215,6 +218,7 @@ impl Orchestrator {
         let teams = crate::teams::TeamsState::load(store.dir());
         let providers = Self::initial_providers(store.settings());
         let plugins = super::plugins::PluginRuntime::open(store.dir());
+        let providers_extra = super::providers::ProvidersExtra::open(store.dir());
         let mut orchestrator = Self {
             store,
             bus: Bus::new(),
@@ -246,6 +250,7 @@ impl Orchestrator {
             plugins,
             maintenance: Default::default(),
             awake: Default::default(),
+            providers_extra,
             probes,
             restart_clock: None,
         };
@@ -473,6 +478,7 @@ impl Orchestrator {
         self.status_terminal_closed(term);
         self.cli.exited(term, code);
         self.run_exited(term, code);
+        self.providers_terminal_exited(term);
         self.emit(Event::TerminalExited { term, code });
     }
 
@@ -642,6 +648,7 @@ impl Orchestrator {
         self.plugins_tick();
         self.maintenance_tick(Instant::now());
         self.awake_tick(Instant::now());
+        self.providers_tick();
         if self.last_persist.elapsed() >= STREAM_PERSIST && !self.dirty.is_empty() {
             for (thread, id) in std::mem::take(&mut self.dirty) {
                 if let Some(item) = self.item(thread, id) {
@@ -747,6 +754,7 @@ impl Orchestrator {
             Command::Plugin(command) => self.plugin_command(*command),
             Command::Maintenance(command) => self.maintenance_command(command),
             Command::Git(command) => self.git_action(command),
+            Command::Providers(command) => self.providers_command(command),
             Command::Host(HostCommand::ListDir { path }) => Outcome::Deferred(Box::pin(async move {
                 tokio::task::spawn_blocking(move || super::host::list_host_dir(&path))
                     .await
@@ -922,6 +930,12 @@ impl Orchestrator {
             Command::BeginThread(begin) => self.begin_thread(*begin),
             Command::StartSideChat { parent, text, attachments } => self.start_side_chat(parent, text, attachments),
             Command::RegenerateTitle { thread } => self.regenerate_title(thread),
+            // Its slow work finishes on the engine thread, which blocking
+            // here would hold; only `handle` runs it.
+            Command::Providers(command) => match self.providers_command(command) {
+                Outcome::Ready(result) => result,
+                Outcome::Deferred(_) => Err("This runs asynchronously.".into()),
+            },
         }
     }
 

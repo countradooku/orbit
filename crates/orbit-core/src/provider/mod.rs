@@ -23,6 +23,8 @@ pub mod opencode;
 pub mod pi;
 pub mod presets;
 pub mod process;
+pub mod registry;
+pub mod updates;
 
 /// Everything an adapter needs to start or resume a session.
 #[derive(Clone, Debug)]

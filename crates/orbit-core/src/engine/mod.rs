@@ -24,6 +24,7 @@ mod links;
 mod maintenance;
 mod orchestrator;
 mod plugins;
+mod providers;
 mod resume;
 mod review;
 mod queue;
