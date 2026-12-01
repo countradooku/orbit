@@ -12,8 +12,10 @@
 //! Inspect on, clicking a part lists its roles in Advanced, and pointing at
 //! a role there outlines the parts it colors.
 //!
-//! Nothing is written until Save; Cancel, Escape or closing the sheet put
-//! the stored theme back.
+//! Nothing is written until Save. Cancel, Escape, the sheet's close button
+//! and the editor's own key (mod+alt+shift+t) leave it: at once when
+//! nothing changed, else after asking "Discard changes to …?"
+//! ([`request_close`]). Leaving puts the stored theme back.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -32,6 +34,7 @@ use super::family::{Family, Source};
 use super::{custom, roles};
 use crate::assets::Lucide;
 use crate::theme::{self, Preview};
+use gpui_kit::base::actions::Cancel;
 
 /// One theme of the family being edited.
 struct Draft {
@@ -103,6 +106,13 @@ pub struct ThemeEditor {
     /// The role the pointer is on in the list: its parts are outlined.
     pointed: Option<&'static str>,
     error: Option<SharedString>,
+    /// Holds keyboard focus inside the sheet, so Escape, the close button
+    /// and the editor's key reach [`ThemeEditor::request_close`] first.
+    focus: FocusHandle,
+    /// The name and themes as opened, to tell whether anything changed.
+    opened: String,
+    /// The discard question is showing.
+    asking: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -145,12 +155,16 @@ fn open(seed: Seed, window: &mut Window, cx: &mut App) {
     let editor = cx.new(|cx| ThemeEditor::new(seed, window, cx));
     cx.set_global(Open(editor.downgrade()));
     editor.update(cx, |editor, cx| editor.show(cx));
+    let focus = editor.read(cx).focus.clone();
     window.open_sheet_at(Placement::Right, cx, move |sheet, _, cx| {
-        let (save, cancel) = (editor.clone(), editor.clone());
+        let (save, cancel, escape) = (editor.clone(), editor.clone(), editor.clone());
         let can_save = editor.read(cx).error.is_none();
+        let dirty = editor.read(cx).dirty(cx);
         sheet
             .size(rems(30.))
             .resizable(true)
+            // A click beside the sheet would drop unsaved changes unasked.
+            .overlay_closable(!dirty)
             .title(h_flex().gap_2().child(Icon::new(Lucide::Paintbrush).small()).child(title))
             .child(editor.clone())
             .footer(
@@ -158,8 +172,10 @@ fn open(seed: Seed, window: &mut Window, cx: &mut App) {
                     .w_full()
                     .justify_end()
                     .gap_2()
+                    // Escape on a footer button asks too.
+                    .on_action(move |_: &Cancel, window, cx| escape.update(cx, |editor, cx| editor.request_close(window, cx)))
                     .child(Button::new("theme-editor-cancel").label("Cancel").on_click(move |_, window, cx| {
-                        cancel.update(cx, |_, cx| close(window, cx));
+                        cancel.update(cx, |editor, cx| editor.request_close(window, cx));
                     }))
                     .child(Button::new("theme-editor-save").primary().label("Save").disabled(!can_save).on_click(move |_, window, cx| {
                         save.update(cx, |editor, cx| editor.save(window, cx));
@@ -170,6 +186,17 @@ fn open(seed: Seed, window: &mut Window, cx: &mut App) {
                 theme::end_preview(cx);
             })
     });
+    // Focus inside the sheet, under the sheet's own, so the editor hears
+    // Escape before the sheet closes on it.
+    window.defer(cx, move |window, cx| focus.focus(window, cx));
+}
+
+/// Leaves the editor: at once when nothing changed, else after asking.
+pub fn request_close(window: &mut Window, cx: &mut App) {
+    match cx.try_global::<Open>().and_then(|o| o.0.upgrade()) {
+        Some(editor) => editor.update(cx, |editor, cx| editor.request_close(window, cx)),
+        None => close(window, cx),
+    }
 }
 
 /// Whether the editor is open (its sheet holds it while it is).
@@ -184,6 +211,11 @@ pub fn close(window: &mut Window, cx: &mut App) {
     }
     theme::end_preview(cx);
     window.close_sheet(cx);
+}
+
+/// The discard question's title, naming the theme as its field says now.
+fn discard_title(name: &str) -> String {
+    if name.trim().is_empty() { "Discard changes to this theme?".to_owned() } else { format!("Discard changes to “{}”?", name.trim()) }
 }
 
 /// The theme a mode stored as `stored` uses after a save: when it was one
@@ -300,10 +332,72 @@ impl ThemeEditor {
             inspected: Vec::new(),
             pointed: None,
             error: None,
+            focus: cx.focus_handle(),
+            opened: String::new(),
+            asking: false,
             _subs: subs,
         };
         editor.check(cx);
+        editor.opened = editor.snapshot(cx);
         editor
+    }
+
+    /// The name and every theme as they are now, to compare.
+    fn snapshot(&self, cx: &App) -> String {
+        let mut out = self.name.read(cx).value().trim().to_owned();
+        for draft in &self.drafts {
+            out.push('\n');
+            out.push_str(&sonic_rs::to_string(&draft.theme).unwrap_or_default());
+        }
+        out
+    }
+
+    /// Something was changed since the editor opened.
+    fn dirty(&self, cx: &App) -> bool {
+        self.snapshot(cx) != self.opened
+    }
+
+    /// Cancel, Escape, the close button or the editor's key: closes at
+    /// once when nothing changed, else asks first.
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dirty(cx) {
+            close(window, cx);
+            return;
+        }
+        if std::mem::replace(&mut self.asking, true) {
+            return;
+        }
+        let name = self.name.read(cx).value().trim().to_owned();
+        let title: SharedString = discard_title(&name).into();
+        let this = cx.weak_entity();
+        let focus = self.focus.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, focus) = (this.clone(), focus.clone());
+            alert
+                .title(title.clone())
+                .description("None of the edits are saved yet.")
+                .confirm()
+                .ok_text("Discard")
+                .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                .cancel_text("Keep editing")
+                .on_ok(|_, window, cx| {
+                    // Once the question is gone.
+                    window.defer(cx, close);
+                    true
+                })
+                // However it goes (Discard, Keep editing, Escape), the
+                // next request asks again; kept, the keys are back in the
+                // editor.
+                .on_close(move |_, window, cx| {
+                    let _ = this.update(cx, |this, _| this.asking = false);
+                    let focus = focus.clone();
+                    window.defer(cx, move |window, cx| {
+                        if is_open(cx) {
+                            focus.focus(window, cx);
+                        }
+                    });
+                })
+        });
     }
 
     /// Shows the theme being edited in every window.
@@ -700,6 +794,10 @@ impl Render for ThemeEditor {
         };
         v_flex()
             .id("theme-editor")
+            .track_focus(&self.focus)
+            // Before the sheet's own Escape, which would close it unasked.
+            .on_action(cx.listener(|this, _: &Cancel, window, cx| this.request_close(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::ToggleThemeEditor, window, cx| this.request_close(window, cx)))
             .size_full()
             .gap_4()
             .overflow_y_scrollbar()
@@ -746,7 +844,13 @@ mod tests {
     use gpui_kit::SharedString;
     use gpui_kit::component::{ThemeConfig, ThemeMode};
 
-    use super::follow;
+    use super::{discard_title, follow};
+
+    #[test]
+    fn the_discard_question_names_the_theme() {
+        assert_eq!(discard_title("Ember"), "Discard changes to “Ember”?");
+        assert_eq!(discard_title(""), "Discard changes to this theme?", "a name cleared in the field");
+    }
 
     fn theme(name: &str, dark: bool) -> ThemeConfig {
         let mut t = ThemeConfig::default();

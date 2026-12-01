@@ -626,7 +626,8 @@ fn card_actions(family: &Family) -> impl IntoElement {
 /// it when it isn't one of this computer's).
 pub fn toggle_editor(window: &mut Window, cx: &mut App) {
     if editor::is_open(cx) {
-        editor::close(window, cx);
+        // Unsaved changes are asked about first.
+        editor::request_close(window, cx);
         return;
     }
     let dark = cx.theme().mode.is_dark();
