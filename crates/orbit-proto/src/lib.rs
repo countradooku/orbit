@@ -100,8 +100,11 @@ pub use workspace::*;
 /// `CancelAutoResume`, `BeginThread`, `StartSideChat`, `RegenerateTitle`,
 /// attachments on `EditAndResend`, `WorkspaceCommand::SearchContents`,
 /// `Decision::AllowAlways`, `Cancel` and `Choose`, and `ThreadLive`'s
-/// `queue_held`, `compacting`, `background` and `turn_started_ms`.
-pub const PROTOCOL_VERSION: u16 = 17;
+/// `queue_held`, `compacting`, `background` and `turn_started_ms`; version
+/// 18, the provider engine: `Command::Providers` (the ACP registry, custom
+/// models, secret variables, update checks and Update now),
+/// `Reply::Providers` and the ephemeral `Event::ProvidersState`.
+pub const PROTOCOL_VERSION: u16 = 18;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";
