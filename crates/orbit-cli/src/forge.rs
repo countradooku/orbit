@@ -291,7 +291,8 @@ pub async fn run(ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Value
         ["pr", "checkout"] => {
             let project = project(ctx, conn, args)?;
             let number = number(args)?;
-            let config = conn.state().defaults.clone();
+            // The project's agent and access level, as the app starts it.
+            let config = conn.state().new_thread_config(Some(project));
             let Reply::Thread(id) = forge(conn, ForgeCommand::Checkout { project, number, config }).await? else {
                 return Err(unexpected());
             };
@@ -304,7 +305,7 @@ pub async fn run(ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Value
                 Some(sel) => Some(select::thread(&conn.state(), &ctx.env, sel)?),
                 None => None,
             };
-            let config = conn.state().defaults.clone();
+            let config = conn.state().new_thread_config(Some(project));
             let Reply::Thread(id) = forge(conn, ForgeCommand::FixChecks { project, number, thread, config }).await? else {
                 return Err(unexpected());
             };
@@ -383,7 +384,7 @@ pub async fn run(ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Value
             let project = project(ctx, conn, args)?;
             let tracker = tracker_for(conn, args, Some(project)).await?;
             let key = s(args, "key").unwrap_or_default().to_owned();
-            let config = conn.state().defaults.clone();
+            let config = conn.state().new_thread_config(Some(project));
             let command = ForgeCommand::StartFromIssue { project, tracker, key: key.clone(), config, worktree: !flag(args, "here") };
             let Reply::Thread(id) = forge(conn, command).await? else { return Err(unexpected()) };
             Ok(started(conn, id, &format!("Started {key} in")))
