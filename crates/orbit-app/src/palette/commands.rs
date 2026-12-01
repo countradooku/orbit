@@ -16,6 +16,7 @@ use super::{Ctx, Page, Row, Target};
 use crate::actions::*;
 use crate::app_state::AppState;
 use crate::assets::Lucide;
+use crate::project::prompt_link::LinkScope;
 use crate::shell::{Route, Workspace};
 use crate::ui;
 
@@ -122,6 +123,12 @@ pub fn all(ctx: &Ctx) -> Vec<Def> {
         action("New thread", Lucide::SquarePen, "start create", NewThread),
         submenu("New thread in…", Lucide::MessageSquarePlus, "start create project", Page::NewThreadIn),
         action("New thread without a project", Lucide::SquarePen, "start create scratch folder", NewThreadWithoutProject),
+        run("Copy prompt link", Lucide::Link, "share draft composer url orbit://new", |ws, window, cx| {
+            crate::project::prompt_link::copy_from_draft(ws, LinkScope::Prompt, window, cx)
+        }),
+        run("Copy prompt link with project and model", Lucide::Link, "share draft composer url orbit://new agent", |ws, window, cx| {
+            crate::project::prompt_link::copy_from_draft(ws, LinkScope::WithContext, window, cx)
+        }),
         action("Inbox", IconName::Inbox, "needs you deck approvals questions", GoInbox),
         action("Next thread that needs you", Lucide::BellRing, "attention waiting", NextAttention),
         action("Fleet", IconName::LayoutDashboard, "status board all threads", GoFleet),
@@ -399,6 +406,9 @@ fn project_commands(project: &Project, ctx: &Ctx, cx: &App) -> Vec<Def> {
         }),
         run("Project settings…", IconName::Settings2, "scripts targets worktree env ports orbit.toml", move |_, window, cx| {
             crate::project::settings::open(Some(id), window, cx)
+        }),
+        run("Copy prompt link for this project", Lucide::Link, "share draft composer url orbit://new", move |ws, window, cx| {
+            crate::project::prompt_link::copy_from_draft(ws, LinkScope::Project(id), window, cx)
         }),
         run(crate::project::pin_label(id, cx), if crate::prefs::get(cx).is_pinned(id.0) { Lucide::PinOff } else { Lucide::Pin }, "pin unpin top favourite favorite", move |_, _, cx| {
             let pinned = crate::prefs::get(cx).is_pinned(id.0);

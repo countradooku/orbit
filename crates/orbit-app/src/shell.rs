@@ -1022,6 +1022,7 @@ impl Workspace {
                 }
                 Intent::Folder(path) => self.add_project_path(path.display().to_string(), window, cx),
                 Intent::Pair { url, code } => crate::hosts::add::open_pairing(url, code, window, cx),
+                Intent::NewThread(link) => crate::project::prompt_link::open(self, link, window, cx),
             }
         }
     }

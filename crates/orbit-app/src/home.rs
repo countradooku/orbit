@@ -30,6 +30,9 @@ pub struct HomeView {
     /// previous one. Follows the project and Settings › Workspace until the
     /// user picks under the composer.
     picker: Entity<WorkspacePicker>,
+    /// A prompt link that came before the host's first snapshot: opened
+    /// once projects and agents are known.
+    pending_link: Option<crate::instance::PromptLink>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -54,6 +57,10 @@ impl HomeView {
                 ComposerEvent::Stop => {}
             }),
             cx.observe_in(&app, window, |this, app, window, cx| {
+                if this.pending_link.is_some() && app.read(cx).has_snapshot() {
+                    let link = this.pending_link.take().expect("checked");
+                    this.open_prompt_link(link, window, cx);
+                }
                 // Adopt the last used settings until the user changes them here.
                 if !this.config_touched {
                     let project = this.project(cx);
@@ -76,6 +83,7 @@ impl HomeView {
             config_touched: false,
             sending: false,
             picker,
+            pending_link: None,
             _subscriptions: subs,
         };
         home.sync_context(window, cx);
@@ -90,6 +98,36 @@ impl HomeView {
             self.composer.update(cx, |c, cx| c.set_config(config, cx));
         }
         self.sync_context(window, cx);
+        cx.notify();
+    }
+
+    /// Fills the composer from a prompt link: its prompt above what was
+    /// typed, and the project, agent and model it names when this Orbit has
+    /// them (what it can't match is said). Never sends; the access level is
+    /// the project's own.
+    pub fn open_prompt_link(&mut self, link: crate::instance::PromptLink, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.app.read(cx).has_snapshot() {
+            self.pending_link = Some(link);
+            return;
+        }
+        let state = self.app.read(cx).state();
+        let usual = crate::project::new_thread_config(&self.app, self.project(cx), cx);
+        let resolved = crate::project::prompt_link::resolve(&link, &state.projects, &state.providers, &usual);
+        if let Some(project) = resolved.project {
+            self.select_project(project, window, cx);
+        }
+        if let Some((provider, instance, model)) = resolved.agent {
+            let base = crate::project::new_thread_config(&self.app, self.project(cx), cx);
+            let config = ThreadConfig { provider, instance, model, options: Vec::new(), ..base };
+            self.config_touched = true;
+            self.composer.update(cx, |c, cx| c.set_config(config, cx));
+        }
+        Composer::restore(&self.composer.clone(), &link.prompt, Vec::new(), window, cx);
+        Composer::focus(&self.composer.clone(), window, cx);
+        if !resolved.notes.is_empty() {
+            use gpui_kit::component::notification::Notification;
+            window.push_notification(Notification::info(resolved.notes.join("\n")).title("Opened the prompt link"), cx);
+        }
         cx.notify();
     }
 

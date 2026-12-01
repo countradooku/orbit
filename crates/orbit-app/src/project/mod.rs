@@ -12,11 +12,14 @@
 //! * [`worktrees`] says what deleting a thread does to its worktree, and
 //!   previews and runs the worktree cleanup policies.
 //! * [`new_project`] makes a project from scratch: a folder, git init.
+//! * [`prompt_link`] copies a draft as `orbit://new?prompt=…` and opens
+//!   such links in Home's composer.
 //! * [`GitBadge`] is a checkout's branch, ahead/behind, changes and
 //!   conflicts, as the sidebar and the thread header show them.
 
 pub mod new_project;
 pub mod picker;
+pub mod prompt_link;
 pub mod runs;
 pub mod scripts;
 pub mod settings;
