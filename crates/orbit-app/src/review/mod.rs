@@ -153,7 +153,7 @@ pub struct ReviewView {
     /// A file to select once the first files arrive, as a tool reported it
     /// (absolute or relative to the repository).
     reveal: Option<String>,
-    /// The colour-blind palette is in use (follows the saved setting).
+    /// The color-blind palette is in use (follows the saved setting).
     colorblind: bool,
     selected: Option<SharedString>,
     hovered: Rc<RefCell<Option<(DiffLinePosition, Instant)>>>,
@@ -1341,7 +1341,7 @@ impl ReviewView {
                                 cx.notify();
                                 let _ = this;
                             }))
-                            .item(item("Colour-blind palette", p.colorblind, |this, cx| this.set_colorblind(!prefs(cx).colorblind, cx)))
+                            .item(item("Color-blind palette", p.colorblind, |this, cx| this.set_colorblind(!prefs(cx).colorblind, cx)))
                             .separator()
                             .item(item("File tree", p.tree, |_, cx| {
                                 update_prefs(cx, |p| p.tree = !p.tree);
