@@ -1,0 +1,757 @@
+//! The Chrome engine: the Chromium browser installed on the computer, run
+//! headless and driven over the DevTools Protocol, its frames drawn in
+//! Orbit's window.
+//!
+//! * [`process`] starts one browser per Orbit and ties it to Orbit's life;
+//!   [`cdp`] speaks the protocol over its pipe; [`discover`] finds it.
+//! * Each [`Engine`] is a page target ([`target`]) whose screencast frames
+//!   are decoded off the UI thread ([`frames`]) and drawn as a GPUI texture
+//!   by [`page`], which also turns GPUI's pointer, wheel, keyboard and input
+//!   method events into protocol input ([`keys`]).
+//! * The page is an image in the window, so GPUI's menus, popovers and
+//!   dialogs simply draw over it, on Wayland as on X11.
+//! * Because the page is a protocol target, Orbit can pick an element in it
+//!   and capture its pixels ([`capture`]).
+//!
+//! JavaScript dialogs become Orbit dialogs, file inputs open the system's
+//! file dialog, downloads go to the Downloads folder with a notice, and
+//! `window.open` and `target="_blank"` links are reported like the other
+//! engines' new-window requests. Developer tools are not offered: Chrome's
+//! inspector can only attach to a headless browser over a debugging port,
+//! which any local process could then use.
+
+pub(crate) mod capture;
+pub(crate) mod cdp;
+pub(crate) mod discover;
+mod frames;
+mod keys;
+mod page;
+pub(crate) mod process;
+pub(crate) mod target;
+
+#[cfg(test)]
+mod live_tests;
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Instant;
+
+use futures::StreamExt as _;
+use futures::channel::mpsc;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogButtonProps;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{ParentElement as _, Styled as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{Sizable as _, WindowExt as _};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, AsyncWindowContext, Bounds, CursorStyle, Entity, FocusHandle, PathPromptOptions,
+    Pixels, SharedString, Task, Window,
+};
+use serde_json::{Value, json};
+use url::Url;
+
+use self::cdp::{BrowserSubscription, Event};
+use self::process::LaunchConfig;
+use self::target::Target;
+use super::{EngineEvent, EngineEvents, NavigationError, report};
+use crate::CaptureMode;
+
+/// The Chrome page of one [`BrowserView`](crate::BrowserView).
+pub(crate) struct Engine {
+    shared: Rc<Shared>,
+    _run: Task<()>,
+}
+
+/// What the engine, its page element and its event loop share (UI thread only).
+pub(crate) struct Shared {
+    events: EngineEvents,
+    target: RefCell<Option<Target>>,
+    /// Browser-level events (titles, popups, downloads) for this page.
+    browser_events: RefCell<Option<BrowserSubscription>>,
+    /// What to load once the page exists.
+    pending_url: RefCell<Option<String>>,
+    /// The element's bounds in window pixels, as last laid out.
+    bounds: Cell<Bounds<Pixels>>,
+    /// The CSS size Chrome was last told to lay out at.
+    css_size: Cell<(u32, u32)>,
+    visible: Cell<bool>,
+    screencasting: Cell<bool>,
+    pub(crate) texture: RefCell<page::Texture>,
+    /// The cursor the page asked for.
+    cursor: Cell<CursorStyle>,
+    focus: FocusHandle,
+    /// Whether Chrome was last told the page has focus.
+    page_focused: Cell<bool>,
+    mode: Cell<CaptureMode>,
+    /// IME text being composed.
+    composing: RefCell<Option<String>>,
+    /// Where the pointer last pressed, for the input method's candidate window.
+    last_press: Cell<gpui_kit::Point<Pixels>>,
+    /// Downloads on their way: guid → file name.
+    downloads: RefCell<HashMap<String, String>>,
+    stats: RefCell<page::FrameStats>,
+    /// The platform text input's view of the page.
+    input: RefCell<Option<Entity<page::PageInput>>>,
+    /// The mouse buttons the page was told are down (DevTools bits).
+    pressed: Cell<u8>,
+    /// Keys the page got a press of, to give it their release.
+    keys_down: RefCell<std::collections::HashSet<String>>,
+    /// The region being dragged out for a capture, in window pixels.
+    region: Cell<Option<(gpui_kit::Point<Pixels>, gpui_kit::Point<Pixels>)>>,
+}
+
+impl Engine {
+    /// Starts the page: the shared browser (launched if needed), a target in
+    /// it, then [`EngineEvent::Ready`] or [`EngineEvent::Unavailable`].
+    pub(crate) fn new(
+        initial: Option<&Url>,
+        events: EngineEvents,
+        config: LaunchConfig,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let shared = Rc::new(Shared {
+            events,
+            target: RefCell::default(),
+            browser_events: RefCell::default(),
+            pending_url: RefCell::new(initial.map(Url::to_string)),
+            bounds: Cell::new(Bounds::default()),
+            css_size: Cell::new((0, 0)),
+            visible: Cell::new(true),
+            screencasting: Cell::new(true),
+            texture: RefCell::default(),
+            cursor: Cell::new(CursorStyle::Arrow),
+            focus: cx.focus_handle(),
+            page_focused: Cell::new(false),
+            mode: Cell::new(CaptureMode::None),
+            composing: RefCell::default(),
+            last_press: Cell::new(gpui_kit::Point::default()),
+            downloads: RefCell::default(),
+            stats: RefCell::default(),
+            input: RefCell::default(),
+            pressed: Cell::new(0),
+            keys_down: RefCell::default(),
+            region: Cell::new(None),
+        });
+        let input = cx.new(|_| page::PageInput::new(Rc::downgrade(&shared)));
+        *shared.input.borrow_mut() = Some(input);
+        let weak = Rc::downgrade(&shared);
+        let run = window.spawn(cx, async move |cx| {
+            if let Err(err) = run(weak.clone(), config, cx).await
+                && let Some(shared) = weak.upgrade()
+            {
+                report(&shared.events, EngineEvent::Unavailable(format!("{err:#}")));
+            }
+        });
+        Self { shared, _run: run }
+    }
+
+    pub(crate) fn navigate(&self, url: &Url, cx: &mut App) {
+        self.shared.navigate(url.to_string(), cx);
+    }
+
+    pub(crate) fn back(&self, cx: &mut App) {
+        self.shared.go(-1, cx);
+    }
+
+    pub(crate) fn forward(&self, cx: &mut App) {
+        self.shared.go(1, cx);
+    }
+
+    pub(crate) fn reload(&self, _: &mut App) {
+        self.shared.send("Page.reload", json!({}));
+    }
+
+    pub(crate) fn stop(&self, _: &mut App) {
+        self.shared.send("Page.stopLoading", json!({}));
+    }
+
+    /// Chrome's inspector needs a debugging port to reach a headless page.
+    pub(crate) fn toggle_devtools(&self, _: &mut App) -> Option<bool> {
+        None
+    }
+
+    pub(crate) fn tracks_history(&self) -> bool {
+        true
+    }
+
+    /// A hidden page stops sending frames; it keeps running.
+    pub(crate) fn set_visible(&self, visible: bool, _: &mut App) {
+        self.shared.visible.set(visible);
+        self.shared.sync_screencast();
+        if !visible {
+            self.shared.set_mode(CaptureMode::None);
+        }
+    }
+
+    pub(crate) fn focus_parent(&self) {}
+
+    pub(crate) fn page(&self) -> AnyElement {
+        page::render(self.shared.clone())
+    }
+
+    pub(crate) fn release(self, _: &mut App) {
+        // Dropping the target closes it; dropping the last page stops Chrome.
+    }
+
+    /// Starts picking an element, or selecting a region to capture.
+    pub(crate) fn set_capture_mode(&self, mode: CaptureMode, window: &mut Window, cx: &mut App) {
+        self.shared.set_mode(mode);
+        if mode != CaptureMode::None {
+            self.shared.focus.focus(window, cx);
+        }
+    }
+
+    /// Captures what the page shows now and reports it.
+    pub(crate) fn capture_view(&self, cx: &mut App) {
+        self.shared.capture_region(None, cx);
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shared.texture.borrow_mut().release();
+        self.shared.browser_events.borrow_mut().take();
+        self.shared.target.borrow_mut().take();
+    }
+}
+
+/// Launches or reuses the browser, opens the page and runs its event loop.
+async fn run(weak: std::rc::Weak<Shared>, config: LaunchConfig, cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
+    let browser = process::shared(&config)?;
+    let (events_tx, mut events) = mpsc::unbounded::<Event>();
+    let (wake_tx, mut wake) = mpsc::unbounded::<()>();
+    let css_size = weak.upgrade().map(|s| s.css_size_for_bounds()).unwrap_or((800, 600));
+    let target = Target::open(browser.clone(), css_size, events_tx.clone(), wake_tx).await.map_err(|err| {
+        anyhow::anyhow!("{} didn’t start: {err:#}", discover::display_name(&config.program))
+    })?;
+    // Titles, popups and downloads arrive as browser-level events.
+    let browser_events = browser.connection().subscribe_browser({
+        let events = events_tx.clone();
+        move |event| {
+            let _ = events.unbounded_send(event);
+        }
+    });
+    browser.connection().send(None, "Target.setDiscoverTargets", json!({ "discover": true }));
+    let downloads = dirs::download_dir();
+    browser.connection().send(
+        None,
+        "Browser.setDownloadBehavior",
+        match &downloads {
+            Some(dir) => json!({ "behavior": "allow", "downloadPath": dir, "eventsEnabled": true }),
+            None => json!({ "behavior": "deny" }),
+        },
+    );
+    target.send("Inspector.enable", json!({}));
+
+    let Some(shared) = weak.upgrade() else { return Ok(()) };
+    *shared.browser_events.borrow_mut() = Some(browser_events);
+    *shared.target.borrow_mut() = Some(target);
+    // The element may have been laid out meanwhile.
+    shared.css_size.set(css_size);
+    shared.sync_screencast();
+    report(&shared.events, EngineEvent::Ready);
+    if let Some(url) = shared.pending_url.borrow_mut().take() {
+        cx.update(|_, cx| shared.navigate(url, cx))?;
+    }
+    drop(shared);
+
+    loop {
+        futures::select_biased! {
+            woken = wake.next() => {
+                if woken.is_none() {
+                    break;
+                }
+                let Some(shared) = weak.upgrade() else { break };
+                cx.update(|window, _| shared.show_frame(window))?;
+            }
+            event = events.next() => {
+                let Some(event) = event else { break };
+                let Some(shared) = weak.upgrade() else { break };
+                let closed = event.is_closed();
+                cx.update(|window, cx| shared.handle(event, window, cx))?;
+                if closed {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Shared {
+    fn send(&self, method: &str, params: Value) {
+        if let Some(target) = self.target.borrow().as_ref() {
+            target.send(method, params);
+        }
+    }
+
+    fn notify(&self, method: &str, params: Value) {
+        if let Some(target) = self.target.borrow().as_ref() {
+            target.notify(method, params);
+        }
+    }
+
+    /// A command's reply, or an error when there is no page.
+    fn call(&self, method: &str, params: Value) -> impl Future<Output = anyhow::Result<Value>> + 'static + use<> {
+        let call = {
+            let target = self.target.borrow();
+            target.as_ref().map(|target| target.call(method, params))
+        };
+        async move {
+            match call {
+                Some(call) => call.await,
+                None => Err(anyhow::anyhow!("the page has closed")),
+            }
+        }
+    }
+
+    fn target_id(&self) -> Option<String> {
+        self.target.borrow().as_ref().map(|t| t.id().to_owned())
+    }
+
+    fn css_size_for_bounds(&self) -> (u32, u32) {
+        let size = self.bounds.get().size;
+        let (width, height) = (f32::from(size.width).round() as u32, f32::from(size.height).round() as u32);
+        if width == 0 || height == 0 { (800, 600) } else { (width, height) }
+    }
+
+    /// Lays the page out at the element's size, once it changed.
+    pub(crate) fn sync_size(&self) {
+        let size = self.css_size_for_bounds();
+        if self.css_size.replace(size) != size
+            && let Some(target) = self.target.borrow().as_ref()
+        {
+            target.send("Emulation.setDeviceMetricsOverride", target::metrics(size, target.browser().scale()));
+        }
+    }
+
+    /// Screencasts while the page is shown, and not while it is hidden.
+    fn sync_screencast(&self) {
+        let want = self.visible.get();
+        if self.screencasting.replace(want) == want && want {
+            // Started with the target; nothing to do.
+            return;
+        }
+        if want {
+            self.send("Page.startScreencast", json!({ "format": "jpeg", "quality": 90, "everyNthFrame": 1 }));
+        } else {
+            self.send("Page.stopScreencast", json!({}));
+        }
+    }
+
+    /// Tells Chrome whether the page has the keyboard, so it shows its
+    /// caret and focus rings only then.
+    pub(crate) fn sync_focus(&self, focused: bool) {
+        if self.page_focused.replace(focused) != focused {
+            self.send("Emulation.setFocusEmulationEnabled", json!({ "enabled": focused }));
+        }
+    }
+
+    fn navigate(&self, url: String, cx: &mut App) {
+        let Some(target) = self.target.borrow().as_ref().map(|t| t.call("Page.navigate", json!({ "url": url }))) else {
+            *self.pending_url.borrow_mut() = Some(url);
+            return;
+        };
+        let events = self.events.clone();
+        cx.spawn(async move |_| match target.await {
+            Ok(reply) => {
+                if let Some(error) = reply.get("errorText").and_then(Value::as_str).filter(|e| !e.is_empty()) {
+                    report(&events, EngineEvent::NavigationFinished(navigation_error(error)));
+                }
+            }
+            Err(err) => log::warn!("navigating the preview: {err:#}"),
+        })
+        .detach();
+    }
+
+    /// Moves `delta` entries through the page's history.
+    fn go(&self, delta: i64, cx: &mut App) {
+        let Some(session) = self.session_handle() else { return };
+        cx.spawn(async move |_| {
+            let Ok(history) = session.call("Page.getNavigationHistory", json!({})).await else { return };
+            let index = history["currentIndex"].as_i64().unwrap_or_default() + delta;
+            let Some(entry) = usize::try_from(index).ok().and_then(|ix| history["entries"].get(ix)) else { return };
+            session.send("Page.navigateToHistoryEntry", json!({ "entryId": entry["id"] }));
+        })
+        .detach();
+    }
+
+    /// A handle that talks to this page from a task.
+    fn session_handle(&self) -> Option<target::Handle> {
+        self.target.borrow().as_ref().map(Target::handle)
+    }
+
+    /// Reads the page's history and reports where it can go.
+    fn refresh_history(&self, cx: &mut App) {
+        let history = self.call("Page.getNavigationHistory", json!({}));
+        let events = self.events.clone();
+        cx.spawn(async move |_| {
+            let Ok(history) = history.await else { return };
+            let current = history["currentIndex"].as_i64().unwrap_or_default();
+            let count = history["entries"].as_array().map(Vec::len).unwrap_or_default() as i64;
+            report(
+                &events,
+                EngineEvent::HistoryChanged { can_go_back: current > 0, can_go_forward: current + 1 < count },
+            );
+        })
+        .detach();
+    }
+
+    /// Shows the newest decoded frame.
+    fn show_frame(&self, window: &mut Window) {
+        let Some(frame) = self.target.borrow().as_ref().and_then(|t| t.frames().take()) else { return };
+        let shown = Instant::now();
+        self.stats.borrow_mut().record(&frame, shown);
+        self.texture.borrow_mut().upload(frame, window);
+    }
+
+    fn handle(&self, event: Event, window: &mut Window, cx: &mut App) {
+        let own = self.target_id();
+        let is_main_frame = |frame: &str| own.as_deref() == Some(frame);
+        match event.method.as_str() {
+            cdp::CLOSED => {
+                self.texture.borrow_mut().release();
+                report(&self.events, EngineEvent::Crashed);
+            }
+            "Inspector.targetCrashed" => report(&self.events, EngineEvent::Crashed),
+            "Page.frameStartedLoading" if is_main_frame(event.str("frameId")) => {
+                report(&self.events, EngineEvent::NavigationStarted)
+            }
+            "Page.frameStoppedLoading" if is_main_frame(event.str("frameId")) => {
+                report(&self.events, EngineEvent::NavigationFinished(None));
+                self.refresh_history(cx);
+            }
+            "Page.frameNavigated" => {
+                let frame = &event.params["frame"];
+                if frame.get("parentId").is_none() {
+                    let url = frame["unreachableUrl"].as_str().filter(|u| !u.is_empty()).or(frame["url"].as_str());
+                    if let Some(url) = url {
+                        report(&self.events, EngineEvent::UrlChanged(url.to_owned()));
+                    }
+                    self.refresh_history(cx);
+                }
+            }
+            "Page.navigatedWithinDocument" if is_main_frame(event.str("frameId")) => {
+                report(&self.events, EngineEvent::UrlChanged(event.str("url").to_owned()));
+                self.refresh_history(cx);
+            }
+            "Target.targetInfoChanged" | "Target.targetCreated" => {
+                let info = &event.params["targetInfo"];
+                let id = info["targetId"].as_str().unwrap_or_default();
+                if own.as_deref() == Some(id) {
+                    let title = info["title"].as_str().unwrap_or_default();
+                    let url = info["url"].as_str().unwrap_or_default();
+                    // Chrome shows the address as the title of a page without one.
+                    let title = if title == url || url.ends_with(title) { "" } else { title };
+                    report(&self.events, EngineEvent::TitleChanged(title.to_owned()));
+                } else if event.method == "Target.targetCreated"
+                    && info["type"] == "page"
+                    && own.is_some()
+                    && info["openerId"].as_str() == own.as_deref()
+                {
+                    // A popup this page opened: `Page.windowOpen` reported where to.
+                    if let Some(target) = self.target.borrow().as_ref() {
+                        target.browser().connection().send(None, "Target.closeTarget", json!({ "targetId": id }));
+                    }
+                }
+            }
+            "Page.windowOpen" => report(&self.events, EngineEvent::NewWindowRequested(event.str("url").to_owned())),
+            "Runtime.bindingCalled" if event.str("name") == target::CURSOR_BINDING => {
+                let cursor = css_cursor(event.str("payload"));
+                if self.cursor.replace(cursor) != cursor {
+                    report(&self.events, EngineEvent::CursorChanged(Some(cursor)));
+                }
+            }
+            "Page.javascriptDialogOpening" => self.open_dialog(&event.params, window, cx),
+            "Page.fileChooserOpened" => self.choose_files(&event.params, cx),
+            "Browser.downloadWillBegin" if is_main_frame(event.str("frameId")) => {
+                self.downloads.borrow_mut().insert(event.str("guid").to_owned(), event.str("suggestedFilename").to_owned());
+            }
+            "Browser.downloadProgress" => self.download_progress(&event.params, window, cx),
+            "Overlay.inspectNodeRequested" => {
+                let node = event.params["backendNodeId"].clone();
+                self.set_mode(CaptureMode::None);
+                self.capture_element(node, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// JavaScript's `alert`, `confirm` and `prompt` as Orbit dialogs.
+    fn open_dialog(&self, params: &Value, window: &mut Window, cx: &mut App) {
+        let kind = params["type"].as_str().unwrap_or("alert").to_owned();
+        let Some(session) = self.session_handle() else { return };
+        if kind == "beforeunload" {
+            // Leaving is what the user asked for.
+            session.send("Page.handleJavaScriptDialog", json!({ "accept": true }));
+            return;
+        }
+        let message: SharedString = params["message"].as_str().unwrap_or_default().to_owned().into();
+        let origin: SharedString = params["url"]
+            .as_str()
+            .and_then(|u| Url::parse(u).ok())
+            .map(|u| crate::host_label(&u))
+            .unwrap_or_else(|| "The page".into())
+            .into();
+        let prompt = (kind == "prompt").then(|| {
+            let default = params["defaultPrompt"].as_str().unwrap_or_default().to_owned();
+            cx.new(|cx| InputState::new(window, cx).default_value(default))
+        });
+        let answered = Rc::new(Cell::new(false));
+        let answer = {
+            let answered = answered.clone();
+            let session = session.clone();
+            let prompt = prompt.clone();
+            move |accept: bool, cx: &App| {
+                if answered.replace(true) {
+                    return;
+                }
+                let mut reply = json!({ "accept": accept });
+                if let Some(prompt) = &prompt {
+                    reply["promptText"] = Value::String(prompt.read(cx).value().to_string());
+                }
+                session.send("Page.handleJavaScriptDialog", reply);
+            }
+        };
+        let answer = Rc::new(answer);
+        let confirm = kind != "alert";
+        let title = format!("{origin} says");
+        if let Some(prompt) = prompt {
+            // A prompt needs a field: a plain dialog with its own buttons.
+            let focus = prompt.clone();
+            window.open_dialog(cx, move |dialog, _, cx| {
+                let theme = gpui_kit::component::ActiveTheme::theme(cx);
+                let ok = answer.clone();
+                let cancel = answer.clone();
+                let close = answer.clone();
+                let ok_button = answer.clone();
+                let cancel_button = answer.clone();
+                dialog
+                    .title(title.clone())
+                    .w(gpui_kit::px(420.))
+                    .button_props(
+                        DialogButtonProps::default()
+                            .on_ok(move |_, _, cx| {
+                                ok(true, cx);
+                                true
+                            })
+                            .on_cancel(move |_, _, cx| {
+                                cancel(false, cx);
+                                true
+                            }),
+                    )
+                    .on_close(move |_, _, cx| close(false, cx))
+                    .child(
+                        v_flex()
+                            .gap_3()
+                            .when(!message.is_empty(), |body| {
+                                body.child(
+                                    gpui_kit::div()
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground)
+                                        .child(message.clone()),
+                                )
+                            })
+                            .child(Input::new(&prompt).small()),
+                    )
+                    .footer(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap_2()
+                            .child(Button::new("page-prompt-cancel").small().outline().label("Cancel").on_click(
+                                move |_, window, cx| {
+                                    cancel_button(false, cx);
+                                    window.close_dialog(cx);
+                                },
+                            ))
+                            .child(Button::new("page-prompt-ok").small().primary().label("OK").on_click(
+                                move |_, window, cx| {
+                                    ok_button(true, cx);
+                                    window.close_dialog(cx);
+                                },
+                            )),
+                    )
+            });
+            focus.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let ok = answer.clone();
+            let cancel = answer.clone();
+            let close = answer.clone();
+            let mut dialog = dialog
+                .title(title.clone())
+                .description(message.clone())
+                .on_ok(move |_, _, cx| {
+                    ok(true, cx);
+                    true
+                })
+                .on_cancel(move |_, _, cx| {
+                    cancel(false, cx);
+                    true
+                })
+                .on_close(move |_, _, cx| close(false, cx));
+            if confirm {
+                dialog = dialog.confirm();
+            }
+            dialog
+        });
+    }
+
+    /// A file input was clicked: the system's file dialog picks the files.
+    fn choose_files(&self, params: &Value, cx: &mut App) {
+        let Some(session) = self.session_handle() else { return };
+        let node = params["backendNodeId"].clone();
+        let multiple = params["mode"] == "selectMultiple";
+        let picked =
+            cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple, prompt: None });
+        cx.spawn(async move |_| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let files: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            session.send("DOM.setFileInputFiles", json!({ "files": files, "backendNodeId": node }));
+        })
+        .detach();
+    }
+
+    fn download_progress(&self, params: &Value, window: &mut Window, cx: &mut App) {
+        let guid = params["guid"].as_str().unwrap_or_default();
+        match params["state"].as_str() {
+            Some("completed") => {
+                let Some(name) = self.downloads.borrow_mut().remove(guid) else { return };
+                let Some(dir) = dirs::download_dir() else { return };
+                let path: PathBuf = dir.join(&name);
+                let note = Notification::info(format!("Saved “{name}” to your Downloads folder."))
+                    .title("Downloaded from the preview")
+                    .action(move |_, _, _| {
+                        let path = path.clone();
+                        Button::new("preview-download-show")
+                            .small()
+                            .label("Show in folder")
+                            .on_click(move |_, _, cx| cx.reveal_path(&path))
+                    });
+                window.push_notification(note, cx);
+            }
+            Some("canceled") => {
+                self.downloads.borrow_mut().remove(guid);
+            }
+            _ => {}
+        }
+    }
+
+    fn set_mode(&self, mode: CaptureMode) {
+        let before = self.mode.replace(mode);
+        if before == mode {
+            return;
+        }
+        if before == CaptureMode::Element {
+            self.send("Overlay.setInspectMode", json!({ "mode": "none", "highlightConfig": {} }));
+            self.send("Overlay.hideHighlight", json!({}));
+        }
+        if mode == CaptureMode::Element {
+            self.send("DOM.enable", json!({}));
+            self.send("Overlay.enable", json!({}));
+            self.send(
+                "Overlay.setInspectMode",
+                json!({ "mode": "searchForNode", "highlightConfig": capture::HIGHLIGHT.clone() }),
+            );
+        }
+        report(&self.events, EngineEvent::CaptureModeChanged(mode));
+    }
+
+    /// The element the user clicked while picking, with a crop of it.
+    fn capture_element(&self, node: Value, cx: &mut App) {
+        let Some(session) = self.session_handle() else { return };
+        let events = self.events.clone();
+        cx.spawn(async move |_| match capture::element(&session, node).await {
+            Ok(element) => report(&events, EngineEvent::Captured(crate::Capture::Element(element))),
+            Err(err) => log::warn!("picking an element: {err:#}"),
+        })
+        .detach();
+    }
+
+    /// The page, or a region of it in CSS pixels from its top left corner.
+    pub(crate) fn capture_region(&self, region: Option<Bounds<f32>>, cx: &mut App) {
+        self.set_mode(CaptureMode::None);
+        let Some(session) = self.session_handle() else { return };
+        let events = self.events.clone();
+        cx.spawn(async move |_| match capture::screenshot(&session, region).await {
+            Ok(shot) => report(&events, EngineEvent::Captured(crate::Capture::Screenshot(shot))),
+            Err(err) => log::warn!("capturing the preview: {err:#}"),
+        })
+        .detach();
+    }
+}
+
+/// Chrome's navigation error text (`net::ERR_…`) as the view explains it.
+pub(crate) fn navigation_error(text: &str) -> Option<NavigationError> {
+    let code = text.trim().trim_start_matches("net::");
+    Some(match code {
+        "ERR_ABORTED" => return None,
+        "ERR_CONNECTION_REFUSED" | "ERR_ADDRESS_UNREACHABLE" | "ERR_CONNECTION_FAILED" => NavigationError::CannotConnect,
+        "ERR_NAME_NOT_RESOLVED" | "ERR_NAME_RESOLUTION_FAILED" => NavigationError::HostNotFound,
+        "ERR_TIMED_OUT" | "ERR_CONNECTION_TIMED_OUT" => NavigationError::TimedOut,
+        "ERR_CONNECTION_RESET" | "ERR_CONNECTION_CLOSED" | "ERR_EMPTY_RESPONSE" | "ERR_INTERNET_DISCONNECTED" => {
+            NavigationError::ConnectionLost
+        }
+        code if code.starts_with("ERR_CERT_") || code.starts_with("ERR_SSL_") => NavigationError::Certificate,
+        _ => NavigationError::Other,
+    })
+}
+
+/// The GPUI cursor for a CSS `cursor` value.
+pub(crate) fn css_cursor(css: &str) -> CursorStyle {
+    // A list (`url(x.cur), pointer`) falls back to its last keyword.
+    let keyword = css.rsplit(',').next().unwrap_or(css).trim();
+    match keyword {
+        "pointer" => CursorStyle::PointingHand,
+        "text" => CursorStyle::IBeam,
+        "vertical-text" => CursorStyle::IBeamCursorForVerticalLayout,
+        "crosshair" | "cell" => CursorStyle::Crosshair,
+        "grab" | "move" | "all-scroll" => CursorStyle::OpenHand,
+        "grabbing" => CursorStyle::ClosedHand,
+        "not-allowed" | "no-drop" => CursorStyle::OperationNotAllowed,
+        "col-resize" => CursorStyle::ResizeColumn,
+        "row-resize" => CursorStyle::ResizeRow,
+        "ew-resize" => CursorStyle::ResizeLeftRight,
+        "e-resize" => CursorStyle::ResizeRight,
+        "w-resize" => CursorStyle::ResizeLeft,
+        "ns-resize" => CursorStyle::ResizeUpDown,
+        "n-resize" => CursorStyle::ResizeUp,
+        "s-resize" => CursorStyle::ResizeDown,
+        "nwse-resize" | "nw-resize" | "se-resize" => CursorStyle::ResizeUpLeftDownRight,
+        "nesw-resize" | "ne-resize" | "sw-resize" => CursorStyle::ResizeUpRightDownLeft,
+        "copy" => CursorStyle::DragCopy,
+        "alias" => CursorStyle::DragLink,
+        _ => CursorStyle::Arrow,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_errors_map_to_what_the_view_explains() {
+        assert_eq!(navigation_error("net::ERR_CONNECTION_REFUSED"), Some(NavigationError::CannotConnect));
+        assert_eq!(navigation_error("net::ERR_NAME_NOT_RESOLVED"), Some(NavigationError::HostNotFound));
+        assert_eq!(navigation_error("net::ERR_CERT_AUTHORITY_INVALID"), Some(NavigationError::Certificate));
+        assert_eq!(navigation_error("net::ERR_ABORTED"), None, "a navigation replaced by another");
+        assert_eq!(navigation_error("net::ERR_BLOCKED_BY_CLIENT"), Some(NavigationError::Other));
+    }
+
+    #[test]
+    fn css_cursors_map_to_gpui_cursors() {
+        assert_eq!(css_cursor("pointer"), CursorStyle::PointingHand);
+        assert_eq!(css_cursor("text"), CursorStyle::IBeam);
+        assert_eq!(css_cursor("url(hand.cur), pointer"), CursorStyle::PointingHand);
+        assert_eq!(css_cursor("default"), CursorStyle::Arrow);
+        assert_eq!(css_cursor("zoom-in"), CursorStyle::Arrow);
+    }
+}

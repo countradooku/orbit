@@ -1,0 +1,202 @@
+//! Which engine new pages use: the choice, what is installed, and the
+//! display server.
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use gpui_kit::{App, Global};
+
+use crate::engine::{EngineChoice, LaunchSettings};
+
+/// The user's choice of engine (a per-computer setting).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EnginePreference {
+    /// Chrome on Linux when it is installed, else the system web view.
+    #[default]
+    Automatic,
+    /// The installed Chromium browser.
+    Chrome,
+    /// WebView2, WKWebView or WebKitGTK.
+    SystemWebView,
+}
+
+impl EnginePreference {
+    pub const ALL: [Self; 3] = [Self::Automatic, Self::Chrome, Self::SystemWebView];
+
+    /// Whether this computer can use the choice at all: Chrome runs on Linux
+    /// and macOS (Windows' system web view is Chromium already).
+    pub fn is_offered(self) -> bool {
+        !(self == Self::Chrome && cfg!(windows))
+    }
+}
+
+/// What new pages run on, or why there is none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActiveEngine {
+    /// The installed Chromium browser, by name ("Google Chrome").
+    Chrome { name: &'static str, path: PathBuf },
+    /// The platform's web view.
+    SystemWebView,
+    /// Chrome was chosen but none is installed.
+    ChromeMissing,
+    /// The system web view was chosen (or is all there is) on a native
+    /// Wayland window, where WebKitGTK can't embed.
+    NeedsX11,
+}
+
+impl ActiveEngine {
+    /// Whether a page can be shown in the window.
+    pub fn embeds(&self) -> bool {
+        matches!(self, Self::Chrome { .. } | Self::SystemWebView)
+    }
+
+    /// Whether this is Chrome.
+    pub fn is_chrome(&self) -> bool {
+        matches!(self, Self::Chrome { .. })
+    }
+}
+
+#[derive(Default)]
+struct Config {
+    preference: EnginePreference,
+    profile: Option<PathBuf>,
+}
+
+impl Global for Config {}
+
+/// Sets the engine new pages use and the folder Chrome keeps its preview
+/// profile in (cookies, storage, cache: never the user's own profile). Pages
+/// already open keep their engine until they are reloaded or reopened.
+pub fn configure(preference: EnginePreference, profile: PathBuf, cx: &mut App) {
+    cx.set_global(Config { preference, profile: Some(profile) });
+}
+
+/// The Chromium browser installed here, by name and path, if any. Looked up
+/// once per run (`ORBIT_CHROME` names one explicitly).
+pub fn chrome_browser() -> Option<(&'static str, &'static Path)> {
+    installed_chrome().map(|path| (chrome_name(path), path))
+}
+
+fn installed_chrome() -> Option<&'static Path> {
+    static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FOUND.get_or_init(find_chrome).as_deref()
+}
+
+#[cfg(unix)]
+fn find_chrome() -> Option<PathBuf> {
+    crate::engine::chrome::discover::find(&crate::engine::chrome::discover::Search::from_env())
+}
+
+#[cfg(not(unix))]
+fn find_chrome() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(unix)]
+fn chrome_name(path: &Path) -> &'static str {
+    crate::engine::chrome::discover::display_name(path)
+}
+
+#[cfg(not(unix))]
+fn chrome_name(_: &Path) -> &'static str {
+    "Chrome"
+}
+
+/// What new pages run on in this window, with the configured preference.
+pub fn active_engine(cx: &App) -> ActiveEngine {
+    let preference = cx.try_global::<Config>().map(|c| c.preference).unwrap_or_default();
+    let wayland = cfg!(target_os = "linux") && cx.compositor_name() == "Wayland";
+    resolve(preference, installed_chrome(), wayland, Platform::current())
+}
+
+/// Whether a page can be embedded in this app's windows.
+pub fn embeds_pages(cx: &App) -> bool {
+    active_engine(cx).embeds()
+}
+
+/// How a new view should create its page.
+pub(crate) fn engine_choice(cx: &App) -> Result<EngineChoice, ActiveEngine> {
+    match active_engine(cx) {
+        ActiveEngine::Chrome { path, .. } => {
+            let profile = cx
+                .try_global::<Config>()
+                .and_then(|c| c.profile.clone())
+                .unwrap_or_else(|| std::env::temp_dir().join("orbit-chrome-preview"));
+            Ok(EngineChoice::Chrome(LaunchSettings { program: path, profile }))
+        }
+        ActiveEngine::SystemWebView => Ok(EngineChoice::System),
+        other => Err(other),
+    }
+}
+
+/// Stops Chrome as Orbit quits.
+pub(crate) fn init(cx: &mut App) {
+    #[cfg(unix)]
+    cx.on_app_quit(|_| async { crate::engine::chrome::process::shutdown() }).detach();
+    let _ = cx;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Platform {
+    Linux,
+    MacOs,
+    Windows,
+}
+
+impl Platform {
+    fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+fn resolve(preference: EnginePreference, chrome: Option<&Path>, wayland: bool, platform: Platform) -> ActiveEngine {
+    let chrome_engine = || chrome.map(|path| ActiveEngine::Chrome { name: chrome_name(path), path: path.to_owned() });
+    let system = || if platform == Platform::Linux && wayland { ActiveEngine::NeedsX11 } else { ActiveEngine::SystemWebView };
+    match (platform, preference) {
+        (Platform::Windows, _) => ActiveEngine::SystemWebView,
+        (_, EnginePreference::Chrome) => chrome_engine().unwrap_or(ActiveEngine::ChromeMissing),
+        (_, EnginePreference::SystemWebView) => system(),
+        (Platform::Linux, EnginePreference::Automatic) => chrome_engine().unwrap_or_else(system),
+        (_, EnginePreference::Automatic) => system(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chrome() -> Option<&'static Path> {
+        Some(Path::new("/usr/bin/google-chrome"))
+    }
+
+    #[test]
+    fn linux_prefers_chrome_on_wayland_and_x11() {
+        for wayland in [true, false] {
+            assert!(resolve(EnginePreference::Automatic, chrome(), wayland, Platform::Linux).is_chrome());
+        }
+        // Without Chrome, WebKitGTK on X11 and nothing on Wayland.
+        assert_eq!(resolve(EnginePreference::Automatic, None, false, Platform::Linux), ActiveEngine::SystemWebView);
+        assert_eq!(resolve(EnginePreference::Automatic, None, true, Platform::Linux), ActiveEngine::NeedsX11);
+    }
+
+    #[test]
+    fn the_choice_is_followed_and_says_what_is_missing() {
+        assert_eq!(resolve(EnginePreference::SystemWebView, chrome(), true, Platform::Linux), ActiveEngine::NeedsX11);
+        assert_eq!(resolve(EnginePreference::SystemWebView, chrome(), false, Platform::Linux), ActiveEngine::SystemWebView);
+        assert_eq!(resolve(EnginePreference::Chrome, None, false, Platform::Linux), ActiveEngine::ChromeMissing);
+        assert!(resolve(EnginePreference::Chrome, chrome(), false, Platform::MacOs).is_chrome());
+    }
+
+    #[test]
+    fn macos_and_windows_keep_their_web_views_by_default() {
+        assert_eq!(resolve(EnginePreference::Automatic, chrome(), false, Platform::MacOs), ActiveEngine::SystemWebView);
+        assert_eq!(resolve(EnginePreference::Automatic, chrome(), false, Platform::Windows), ActiveEngine::SystemWebView);
+        assert_eq!(resolve(EnginePreference::Chrome, chrome(), false, Platform::Windows), ActiveEngine::SystemWebView);
+    }
+}

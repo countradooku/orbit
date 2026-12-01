@@ -7048,16 +7048,23 @@ name = "orbit-browser"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "dirs 6.0.0",
  "env_logger",
  "futures",
  "gpui-kit",
  "gpui-webview",
+ "image",
  "lb-wry",
+ "libc",
  "log",
+ "memchr",
  "raw-window-handle",
+ "serde_json",
  "url",
  "webview2-com 0.39.1",
  "windows 0.62.2",
+ "zune-jpeg 0.5.15",
 ]
 
 [[package]]
