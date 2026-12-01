@@ -15,7 +15,7 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariant};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::setting::SettingItem;
+use crate::settings::kit::SettingItem;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;

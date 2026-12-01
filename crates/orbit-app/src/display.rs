@@ -24,7 +24,7 @@ use gpui_kit::component::{Sizable as _, WindowExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem};
+use crate::settings::kit::{SettingField, SettingGroup, SettingItem};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 

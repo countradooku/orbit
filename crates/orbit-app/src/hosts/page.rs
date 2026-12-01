@@ -4,7 +4,7 @@
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
+use crate::settings::kit::{SettingField, SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -14,28 +14,17 @@ use super::{dot, kind_icon, status_line};
 use crate::app_state::AppState;
 use crate::assets::Lucide;
 
-/// Where Settings › Hosts is among the pages.
-pub const PAGE: usize = 12;
-
-#[derive(Default)]
-struct Request(bool);
-
-impl Global for Request {}
+/// The page's name in Settings.
+pub const PAGE_TITLE: &str = "Hosts";
 
 /// Opens Settings on this page.
 pub fn open(window: &mut Window, cx: &mut App) {
-    cx.set_global(Request(true));
-    window.dispatch_action(Box::new(crate::actions::OpenSettings), cx);
-}
-
-/// Whether Settings should open on this page (once).
-pub fn take_request(cx: &mut App) -> bool {
-    std::mem::take(&mut cx.default_global::<Request>().0)
+    crate::settings::open_at(PAGE_TITLE, window, cx);
 }
 
 pub fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
     let list_app = app.clone();
-    SettingPage::new("Hosts").icon(Icon::new(Lucide::Server)).resettable(false).groups([
+    SettingPage::new(PAGE_TITLE).resettable(false).groups([
         SettingGroup::new()
             .description(
                 "Computers this window shows threads from: this one, others over SSH, WSL distros, and computers \

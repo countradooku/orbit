@@ -18,6 +18,11 @@
 //! the other rules still apply. The defaults always stay. The file is read
 //! at start and again whenever the window comes back to the front after the
 //! file changed, so editing it in another app takes effect on return.
+//!
+//! Settings › Keyboard edits the same file ([`rebind`], [`add_binding`],
+//! [`reset_command`]): rules are added and removed as text, so the user's
+//! comments and the order of the other rules stay as they were, and the
+//! keymap reloads at once.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -86,6 +91,10 @@ pub struct Report {
 struct KeymapState {
     path: PathBuf,
     modified: Option<SystemTime>,
+    /// What the last read found wrong with the file.
+    report: Report,
+    /// The commands its rules are about, as of the last read.
+    commands: Vec<String>,
 }
 
 impl Global for KeymapState {}
@@ -103,7 +112,7 @@ pub fn install(data_dir: &Path, cx: &mut App) {
         })
         .collect();
     cx.bind_keys(defaults);
-    cx.set_global(KeymapState { path: data_dir.join(FILE_NAME), modified: None });
+    cx.set_global(KeymapState { path: data_dir.join(FILE_NAME), modified: None, report: Report::default(), commands: Vec::new() });
 }
 
 /// The user's keybindings file.
@@ -124,7 +133,9 @@ pub fn reload(cx: &mut App) -> Report {
     let Some(state) = cx.try_global::<KeymapState>() else { return Report::default() };
     let path = state.path.clone();
     let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    let (bindings, report) = match std::fs::read_to_string(&path) {
+    let text = std::fs::read_to_string(&path);
+    let commands = text.as_ref().map(|t| parse(t).0.iter().filter_map(rule_command).map(str::to_owned).collect()).unwrap_or_default();
+    let (bindings, report) = match text {
         Ok(text) => load(&text, cx),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Report::default()),
         Err(err) => (Vec::new(), Report { applied: 0, problems: vec![format!("Couldn’t read the file: {err}")] }),
@@ -140,7 +151,14 @@ pub fn reload(cx: &mut App) -> Report {
     cx.refresh_windows();
     let state = cx.global_mut::<KeymapState>();
     state.modified = modified;
+    state.report = report.clone();
+    state.commands = commands;
     report
+}
+
+/// What the last read of the file found.
+pub fn last_report(cx: &App) -> Report {
+    cx.try_global::<KeymapState>().map(|s| s.report.clone()).unwrap_or_default()
 }
 
 /// Creates the file with a short guide if it does not exist yet.
@@ -178,6 +196,364 @@ pub fn keystrokes_for(action: &dyn Action, cx: &App) -> Option<Vec<Keystroke>> {
             .map(|k| Keystroke { modifiers: *k.modifiers(), key: k.key().into(), key_char: None })
             .collect(),
     )
+}
+
+// ── Bindings in effect ───────────────────────────────────────────────────
+
+/// A binding in effect now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveBinding {
+    /// The command's name, `orbit::NewThread`.
+    pub action: SharedString,
+    /// As GPUI writes them (`ctrl-shift-k`; strokes of a chord separated by
+    /// spaces).
+    pub keys: String,
+    pub strokes: Vec<Keystroke>,
+    /// The context it applies in, as a `when` clause.
+    pub when: Option<String>,
+    /// It comes from the user's file.
+    pub user: bool,
+}
+
+/// Every binding in effect, in the order they were added: none that a later
+/// rule removed or silenced, and none of Orbit's internal markers.
+pub fn live_bindings(cx: &App) -> Vec<LiveBinding> {
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let mut out = Vec::new();
+    for binding in keymap.bindings() {
+        let action = binding.action();
+        let name = action.name();
+        if name == NoAction.name() || action.as_any().is::<Unbind>() {
+            continue;
+        }
+        // Still in effect: no later `-command` or null took it out.
+        if !keymap.bindings_for_action(action).any(|b| std::ptr::eq(b, binding)) {
+            continue;
+        }
+        let strokes: Vec<Keystroke> = binding
+            .keystrokes()
+            .iter()
+            .map(|k| Keystroke { modifiers: *k.modifiers(), key: k.key().into(), key_char: None })
+            .collect();
+        let keys = strokes.iter().map(keys_text).collect::<Vec<_>>().join(" ");
+        out.push(LiveBinding {
+            action: name.into(),
+            keys,
+            strokes,
+            when: binding.predicate().map(|p| p.to_string()),
+            user: binding.meta() == Some(USER_META),
+        });
+    }
+    out
+}
+
+/// A keystroke as GPUI parses it: the platform modifier first, then
+/// ctrl, alt, shift, fn and the key.
+pub fn keys_text(stroke: &Keystroke) -> String {
+    let m = &stroke.modifiers;
+    let mut parts: Vec<&str> = Vec::new();
+    let platform = if cfg!(target_os = "macos") { "cmd" } else { "super" };
+    if cfg!(target_os = "macos") && m.platform {
+        parts.push(platform);
+    }
+    if m.control {
+        parts.push("ctrl");
+    }
+    if m.alt {
+        parts.push("alt");
+    }
+    if m.shift {
+        parts.push("shift");
+    }
+    if !cfg!(target_os = "macos") && m.platform {
+        parts.push(platform);
+    }
+    if m.function {
+        parts.push("fn");
+    }
+    parts.push(&stroke.key);
+    parts.join("-")
+}
+
+/// Keys as the file writes them: the platform's command modifier as `mod`,
+/// so the rule works on another platform too.
+pub fn file_keys(keys: &str) -> String {
+    let platform = if cfg!(target_os = "macos") { "cmd-" } else { "ctrl-" };
+    keys.split_whitespace()
+        .map(|stroke| match stroke.strip_prefix(platform) {
+            Some(rest) if !rest.is_empty() => format!("mod-{rest}"),
+            _ => stroke.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Keys in one spelling (`shift-mod-k` and `ctrl-shift-k` alike), to
+/// compare rules written by hand with bindings.
+fn normal_keys(keys: &str) -> String {
+    expand_mod(keys).split_whitespace().map(normal_stroke).collect::<Vec<_>>().join(" ")
+}
+
+/// One keystroke, modifiers in [`keys_text`]'s order.
+fn normal_stroke(stroke: &str) -> String {
+    let (mods, key) = match stroke.strip_suffix("--") {
+        Some(mods) => (mods, "-"),
+        None if stroke == "-" => ("", "-"),
+        None => stroke.rsplit_once('-').unwrap_or(("", stroke)),
+    };
+    let mut modifiers = Modifiers::default();
+    for part in mods.split('-').filter(|p| !p.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => modifiers.control = true,
+            "alt" | "option" => modifiers.alt = true,
+            "shift" => modifiers.shift = true,
+            "fn" => modifiers.function = true,
+            "cmd" | "super" | "win" | "platform" => modifiers.platform = true,
+            "secondary" if cfg!(target_os = "macos") => modifiers.platform = true,
+            "secondary" => modifiers.control = true,
+            _ => return stroke.to_owned(),
+        }
+    }
+    keys_text(&Keystroke { modifiers, key: key.to_owned(), key_char: None })
+}
+
+/// A `when` clause as GPUI writes it back.
+fn normal_when(when: Option<&str>) -> Option<String> {
+    when.map(|w| KeyBindingContextPredicate::parse(w).map(|p| p.to_string()).unwrap_or_else(|_| w.to_owned()))
+}
+
+/// Two bindings of different commands on the same keys in the same
+/// context: whichever was added last runs, the other never does.
+/// Returns, per binding, the commands it clashes with.
+pub fn conflicts(bindings: &[LiveBinding]) -> Vec<Vec<SharedString>> {
+    bindings
+        .iter()
+        .map(|a| {
+            let mut with: Vec<SharedString> = bindings
+                .iter()
+                .filter(|b| b.action != a.action && b.keys == a.keys && b.when == a.when)
+                .map(|b| b.action.clone())
+                .collect();
+            with.dedup();
+            with
+        })
+        .collect()
+}
+
+// ── Editing the file ─────────────────────────────────────────────────────
+
+/// Gives `command` new keys. `old` is the binding replaced: one of the
+/// user's own rules is rewritten; a default is removed with a `-command`
+/// rule and the new keys added, in the same context.
+pub fn rebind(command: &str, old: &LiveBinding, keys: &str, cx: &mut App) -> Result<Report, String> {
+    let (command, keys) = (command.to_owned(), file_keys(keys));
+    let old_keys = file_keys(&old.keys);
+    let (user, when) = (old.user, old.when.clone());
+    edit(cx, move |text| {
+        let mut text = text.to_owned();
+        if user {
+            let (old, when) = (normal_keys(&old_keys), normal_when(when.as_deref()));
+            text = remove_rules(&text, |rule| {
+                rule.target == Target::Bind(command.clone())
+                    && normal_keys(&rule.keys) == old
+                    && normal_when(rule.when.as_deref()) == when
+            })?;
+        }
+        let mut rules = Vec::new();
+        if !user {
+            rules.push(Rule { keys: old_keys.clone(), target: Target::Unbind(command.clone()), when: None });
+        }
+        rules.push(Rule { keys: keys.clone(), target: Target::Bind(command.clone()), when: when.clone() });
+        append_rules(&text, &rules)
+    })
+}
+
+/// Binds `command` to `keys` as well, everywhere.
+pub fn add_binding(command: &str, keys: &str, cx: &mut App) -> Result<Report, String> {
+    let rule = Rule { keys: file_keys(keys), target: Target::Bind(command.to_owned()), when: None };
+    edit(cx, move |text| append_rules(text, std::slice::from_ref(&rule)))
+}
+
+/// Takes out every rule of the user's about `command`: its defaults come
+/// back.
+pub fn reset_command(command: &str, cx: &mut App) -> Result<Report, String> {
+    let command = command.to_owned();
+    edit(cx, move |text| remove_rules(text, |rule| rule_command(rule) == Some(command.as_str())))
+}
+
+/// The commands the user's file has rules about (binding or removing), as
+/// of its last read.
+pub fn commands_in_file(cx: &App) -> Vec<String> {
+    cx.try_global::<KeymapState>().map(|s| s.commands.clone()).unwrap_or_default()
+}
+
+fn rule_command(rule: &Rule) -> Option<&str> {
+    match &rule.target {
+        Target::Bind(name) | Target::Unbind(name) => Some(name),
+        Target::Silence => None,
+    }
+}
+
+/// Rewrites the file through `change` (from the guide when there is none
+/// yet), atomically, then reloads the keymap.
+fn edit(cx: &mut App, change: impl FnOnce(&str) -> Result<String, String>) -> Result<Report, String> {
+    let path = path(cx);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => text,
+        Ok(_) => TEMPLATE.to_owned(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => TEMPLATE.to_owned(),
+        Err(err) => return Err(format!("Couldn’t read {}: {err}", path.display())),
+    };
+    let next = change(&text)?;
+    let write = || -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, next)?;
+        std::fs::rename(tmp, &path)
+    };
+    write().map_err(|err| format!("Couldn’t save {}: {err}", path.display()))?;
+    Ok(reload(cx))
+}
+
+/// Where each rule object of the top-level array is, and where the array
+/// closes; `None` when the text is not an array.
+fn rule_spans(text: &str) -> Option<(Vec<std::ops::Range<usize>>, usize)> {
+    let mut spans = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    let (mut in_string, mut escaped) = (false, false);
+    let bytes = text.as_bytes();
+    let mut ix = 0;
+    while ix < bytes.len() {
+        let b = bytes[ix];
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            ix += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'/' if bytes.get(ix + 1) == Some(&b'/') => {
+                ix = text[ix..].find('\n').map_or(bytes.len(), |n| ix + n);
+                continue;
+            }
+            b'/' if bytes.get(ix + 1) == Some(&b'*') => {
+                ix = text[ix + 2..].find("*/").map_or(bytes.len(), |n| ix + 2 + n + 2);
+                continue;
+            }
+            b'[' | b'{' => {
+                if depth == 1 && b == b'{' {
+                    start = ix;
+                }
+                if depth == 0 && b != b'[' {
+                    return None;
+                }
+                depth += 1;
+            }
+            b']' | b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 1 && b == b'}' {
+                    spans.push(start..ix + 1);
+                }
+                if depth == 0 {
+                    return (b == b']').then_some((spans, ix));
+                }
+            }
+            _ => {}
+        }
+        ix += 1;
+    }
+    None
+}
+
+/// The rule written in `object` (one element of the array).
+fn rule_at(object: &str) -> Option<Rule> {
+    let (rules, problems) = parse(&format!("[{object}]"));
+    if !problems.is_empty() {
+        return None;
+    }
+    rules.into_iter().next()
+}
+
+/// Takes the rules `matches` picks out of the text, with their commas and,
+/// when they had them to themselves, their lines.
+pub(crate) fn remove_rules(text: &str, matches: impl Fn(&Rule) -> bool) -> Result<String, String> {
+    let (spans, _) = rule_spans(text).ok_or_else(|| BROKEN.to_owned())?;
+    let mut out = text.to_owned();
+    for span in spans.into_iter().rev() {
+        if !rule_at(&text[span.clone()]).is_some_and(|rule| matches(&rule)) {
+            continue;
+        }
+        let (mut start, mut end) = (span.start, span.end);
+        let rest = &text[end..];
+        let gap = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        if rest[gap..].starts_with(',') {
+            end += gap + 1;
+        }
+        let line_start = text[..start].rfind('\n').map_or(0, |n| n + 1);
+        let after = &text[end..];
+        let line_end = after.find('\n').map_or(after.len(), |n| n + 1);
+        if text[line_start..start].trim().is_empty() && after[..line_end].trim().is_empty() {
+            start = line_start;
+            end += line_end;
+        }
+        out.replace_range(start..end, "");
+    }
+    Ok(out)
+}
+
+/// Adds rules at the end of the array, each on its own line.
+pub(crate) fn append_rules(text: &str, rules: &[Rule]) -> Result<String, String> {
+    let (spans, close) = rule_spans(text).ok_or_else(|| BROKEN.to_owned())?;
+    let mut out = String::with_capacity(text.len() + 80 * rules.len());
+    let mut from = 0;
+    // The last rule needs a comma before the new ones follow it.
+    if let Some(last) = spans.last() {
+        let between = strip_jsonc(&text[last.end..close]);
+        if !between.trim_start().starts_with(',') {
+            out.push_str(&text[..last.end]);
+            out.push(',');
+            from = last.end;
+        }
+    }
+    let line_start = text[..close].rfind('\n').map_or(0, |n| n + 1);
+    let at = if text[line_start..close].trim().is_empty() { line_start } else { close };
+    out.push_str(&text[from..at]);
+    if at == close {
+        out.push('\n');
+    }
+    for rule in rules {
+        out.push_str("  ");
+        out.push_str(&rule_json(rule));
+        out.push_str(",\n");
+    }
+    out.push_str(&text[at..]);
+    Ok(out)
+}
+
+const BROKEN: &str = "The bindings file isn’t a list of rules right now. Fix it in Edit…, or move it away to start a new one.";
+
+fn rule_json(rule: &Rule) -> String {
+    let quote = |s: &str| sonic_rs::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
+    let command = match &rule.target {
+        Target::Bind(name) => quote(name),
+        Target::Unbind(name) => quote(&format!("-{name}")),
+        Target::Silence => "null".to_owned(),
+    };
+    let mut json = format!("{{ \"key\": {}, \"command\": {command}", quote(&rule.keys));
+    if let Some(when) = &rule.when {
+        json.push_str(&format!(", \"when\": {}", quote(when)));
+    }
+    json.push_str(" }");
+    json
 }
 
 // ── Parsing ──────────────────────────────────────────────────────────────
@@ -403,7 +779,99 @@ fn remove_trailing_commas(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Rule, Target, check_when, parse, strip_jsonc};
+    use super::{LiveBinding, Rule, TEMPLATE, Target, append_rules, check_when, conflicts, file_keys, parse, remove_rules, strip_jsonc};
+
+    fn bind(keys: &str, command: &str) -> Rule {
+        Rule { keys: keys.into(), target: Target::Bind(command.into()), when: None }
+    }
+
+    #[test]
+    fn rules_are_added_after_the_others_and_comments_stay() {
+        let text = "// mine\n[\n  // the palette\n  { \"key\": \"mod-k\", \"command\": \"OpenPalette\" } // inline\n]\n";
+        let added = append_rules(text, &[bind("mod-j", "orbit::GoInbox")]).unwrap();
+        assert!(added.contains("// the palette") && added.contains("// inline") && added.starts_with("// mine"));
+        let (rules, problems) = parse(&added);
+        assert!(problems.is_empty(), "{added}");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[1], bind("mod-j", "orbit::GoInbox"));
+        // Into the guide the file starts as.
+        let fresh = append_rules(TEMPLATE, &[bind("a", "orbit::NewThread")]).unwrap();
+        assert_eq!(parse(&fresh).0, [bind("a", "orbit::NewThread")]);
+        // An array on one line.
+        assert_eq!(parse(&append_rules("[]", &[bind("b", "orbit::NewThread")]).unwrap()).0.len(), 1);
+    }
+
+    #[test]
+    fn rules_are_removed_with_their_line() {
+        let text = "[\n  { \"key\": \"a\", \"command\": \"NewThread\" },\n  // keep me\n  { \"key\": \"b\", \"command\": \"-orbit::GoInbox\" },\n  { \"key\": \"c\", \"command\": \"GoFleet\" }\n]\n";
+        let out = remove_rules(text, |r| r.keys == "b").unwrap();
+        assert!(out.contains("// keep me") && !out.contains("\"b\""), "{out}");
+        assert_eq!(parse(&out).0.len(), 2);
+        // The last one, without a comma after it.
+        let out = remove_rules(text, |r| r.keys == "c").unwrap();
+        assert_eq!(parse(&out).0.iter().map(|r| r.keys.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(parse(&out).1.is_empty(), "{out}");
+        // A file that is not an array is left alone.
+        assert!(remove_rules("{ nope", |_| true).is_err());
+        assert!(append_rules("{}", &[]).is_err());
+    }
+
+    #[test]
+    fn keys_written_any_way_compare_equal() {
+        use super::normal_keys;
+        assert_eq!(normal_keys("shift-ctrl-k"), normal_keys("ctrl-shift-k"));
+        assert_eq!(normal_keys("mod-k mod-s"), normal_keys(&crate::actions::expand_mod("mod-k mod-s")));
+        assert_eq!(normal_keys("ctrl--"), "ctrl--");
+        assert_eq!(normal_keys("escape"), "escape");
+    }
+
+    #[test]
+    fn the_command_modifier_is_written_as_mod() {
+        let platform = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        assert_eq!(file_keys(&format!("{platform}-shift-k")), "mod-shift-k");
+        assert_eq!(file_keys(&format!("{platform}-k {platform}-s")), "mod-k mod-s");
+        assert_eq!(file_keys("alt-left"), "alt-left");
+        assert_eq!(file_keys(&format!("{platform}--")), "mod--");
+    }
+
+    #[test]
+    fn the_same_keys_in_the_same_context_clash() {
+        let live = |action: &str, keys: &str, when: Option<&str>| LiveBinding {
+            action: action.to_owned().into(),
+            keys: keys.into(),
+            strokes: Vec::new(),
+            when: when.map(str::to_owned),
+            user: false,
+        };
+        let bindings = [
+            live("a", "ctrl-k", None),
+            live("b", "ctrl-k", None),
+            live("c", "ctrl-k", Some("Deck")),
+            live("a", "ctrl-j", None),
+        ];
+        let found = conflicts(&bindings);
+        assert_eq!(found[0], ["b"]);
+        assert_eq!(found[1], ["a"]);
+        assert!(found[2].is_empty(), "another context is not a clash");
+        assert!(found[3].is_empty());
+    }
+
+    #[test]
+    fn orbits_defaults_never_clash() {
+        let defaults: Vec<LiveBinding> = crate::actions::defaults()
+            .into_iter()
+            .map(|b| LiveBinding {
+                action: b.action.name().into(),
+                keys: crate::actions::expand_mod(b.keys),
+                strokes: Vec::new(),
+                when: b.context.map(str::to_owned),
+                user: false,
+            })
+            .collect();
+        for (binding, with) in defaults.iter().zip(conflicts(&defaults)) {
+            assert!(with.is_empty(), "{} on {} clashes with {with:?}", binding.action, binding.keys);
+        }
+    }
 
     #[test]
     fn comments_and_trailing_commas_are_accepted() {
@@ -540,6 +1008,40 @@ mod ui_tests {
         })
         .unwrap();
         assert_eq!(*log.borrow(), vec!["next", "pick 2", "shortcuts"]);
+    }
+
+    #[gpui_kit::test]
+    fn settings_rebinds_a_default_and_its_reset_brings_it_back(cx: &mut TestAppContext) {
+        let (handle, log, deck, _, _) = open(cx, "[]");
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| cx.global_mut::<super::KeymapState>().path = dir.path().join(super::FILE_NAME));
+        let press = |keys: &'static [&'static str], cx: &mut TestAppContext| {
+            log.borrow_mut().clear();
+            cx.update_window(handle, |_, window, cx| {
+                deck.focus(window, cx);
+                window.render_frame(cx);
+                for key in keys {
+                    window.press(key, cx);
+                }
+            })
+            .unwrap();
+            log.borrow().len()
+        };
+        cx.update(|cx| {
+            let old = super::live_bindings(cx).into_iter().find(|b| b.action == "orbit::DeckNext" && b.keys == "j").unwrap();
+            assert_eq!(old.when.as_deref(), Some("Deck && !Input"));
+            let report = super::rebind("orbit::DeckNext", &old, "x", cx).unwrap();
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            assert_eq!(super::commands_in_file(cx), ["orbit::DeckNext", "orbit::DeckNext"]);
+        });
+        assert_eq!(press(&["j"], cx), 0, "the old keys no longer run it");
+        assert_eq!(press(&["x", "down"], cx), 2, "the new keys do, in the same context, and the other default stays");
+        cx.update(|cx| {
+            super::reset_command("orbit::DeckNext", cx).unwrap();
+            assert!(super::commands_in_file(cx).is_empty());
+        });
+        assert_eq!(press(&["j"], cx), 1);
+        assert_eq!(press(&["x"], cx), 0);
     }
 
     #[gpui_kit::test]

@@ -822,7 +822,10 @@ mod motion_tests {
     use std::path::Path;
 
     /// Frame loops that are not animations the user sees, with why.
-    const FRAME_LOOPS: &[(&str, &str)] = &[("review/mod.rs", "the frame-time meter behind ORBIT_REVIEW_PERF, not a visible animation")];
+    const FRAME_LOOPS: &[(&str, &str)] = &[
+        ("review/mod.rs", "the frame-time meter behind ORBIT_REVIEW_PERF, not a visible animation"),
+        ("settings/view.rs", "a jump waiting a few frames for its row's layout, then scrolling once; its ring goes through animate"),
+    ];
 
     fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {

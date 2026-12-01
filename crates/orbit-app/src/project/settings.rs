@@ -16,7 +16,7 @@ use gpui_kit::component::dialog::{DialogAction, DialogClose};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::setting::{NumberFieldOptions, RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage};
+use crate::settings::kit::{NumberFieldOptions, RenderOptions, SettingField, SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -28,7 +28,7 @@ use crate::assets::Lucide;
 /// Pause after the last edit before it is saved.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 
-/// The page's index among the settings pages (see `settings::page`).
+/// The page's name in Settings.
 pub const PAGE_TITLE: &str = "Projects";
 
 struct Draft {
@@ -43,8 +43,6 @@ struct Model {
     selected: Option<ProjectId>,
     drafts: HashMap<ProjectId, Draft>,
     save: Option<Task<()>>,
-    /// Opened from somewhere else: Settings opens on this page.
-    requested: bool,
 }
 
 impl Global for Model {}
@@ -55,13 +53,7 @@ pub fn open(project: Option<ProjectId>, window: &mut Window, cx: &mut App) {
     if project.is_some() {
         model.selected = project;
     }
-    model.requested = true;
-    window.dispatch_action(Box::new(crate::actions::OpenSettings), cx);
-}
-
-/// Whether Settings was asked to open on this page (consumed).
-pub fn take_request(cx: &mut App) -> bool {
-    std::mem::take(&mut cx.default_global::<Model>().requested)
+    crate::settings::open_at(PAGE_TITLE, window, cx);
 }
 
 fn selected(app: &Entity<AppState>, cx: &App) -> Option<ProjectId> {
@@ -173,7 +165,7 @@ pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
     };
     let is_repo = id.is_none_or(|id| app.read(cx).state().git.get(&WorkspaceRoot::Project(id)).is_none_or(|g| g.repo));
     let a = app.clone();
-    SettingPage::new(PAGE_TITLE).icon(Icon::new(IconName::Folder)).resettable(false).groups([
+    SettingPage::new(PAGE_TITLE).resettable(false).groups([
         SettingGroup::new().title("Project").items([
             SettingItem::new("Project", picker_field(app.clone())).description(description).disabled(none),
             SettingItem::new("Status", status_field(app.clone()))
@@ -359,7 +351,7 @@ fn text(
 ) -> SettingField<SharedString> {
     let (app, value, set) = (app.clone(), Rc::new(value), Rc::new(set));
     SettingField::render(move |options: &RenderOptions, window, cx| {
-        let Some(id) = selected(&app, cx) else { return Input::new(&dummy_input(window, cx)).disabled(true).w_80().into_any_element() };
+        let Some(id) = selected(&app, cx) else { return Input::new(&dummy_input(window, cx)).disabled(true).w_full().into_any_element() };
         let current: SharedString = current(&app, id, cx).map(|(p, c)| value(&p, &c)).unwrap_or_default().into();
         let state = window.use_keyed_state(SharedString::from(format!("project-{}-{key}", id.0)), cx, {
             let (app, set, current) = (app.clone(), set.clone(), current.clone());
@@ -379,8 +371,9 @@ fn text(
         if !input.read(cx).presentation().focus_handle().is_focused(window) && input.read(cx).value() != current {
             input.update(cx, |input, cx| input.set_value(current.clone(), window, cx));
         }
-        Input::new(&input).with_size(options.size()).disabled(options.is_disabled()).w_80().into_any_element()
+        Input::new(&input).with_size(options.size()).disabled(options.is_disabled()).w_full().into_any_element()
     })
+    .fill()
 }
 
 fn dummy_input(window: &mut Window, cx: &mut App) -> Entity<InputState> {
