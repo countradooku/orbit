@@ -309,6 +309,65 @@ pub fn open_folder(folder: &Path, cx: &mut App) {
     report(result, cx);
 }
 
+/// Opens `folder` in the installed editor `id` and keeps it as the one
+/// files and folders open in from now on ("Open with" in the thread header
+/// and the palette).
+pub fn open_folder_with(id: &str, folder: &Path, cx: &mut App) {
+    let id = id.to_owned();
+    crate::prefs::update(cx, |p| p.editor = id);
+    open_folder(folder, cx);
+}
+
+/// The folder a thread works in: its worktree, else its project's.
+pub fn thread_folder(thread: &orbit_proto::Thread, projects: &[orbit_proto::Project]) -> Option<PathBuf> {
+    thread
+        .workspace
+        .worktree
+        .clone()
+        .or_else(|| thread.project.and_then(|p| projects.iter().find(|x| x.id == p)).map(|p| p.path.clone()))
+        .map(PathBuf::from)
+}
+
+/// The installed editor folders open in now, by id: `None` when that is the
+/// system's default app or a custom command.
+pub fn preferred_id(cx: &App) -> Option<&'static str> {
+    preferred(cx).map(|e| e.id).filter(|_| {
+        let choice = &crate::prefs::get(cx).editor;
+        choice != SYSTEM && choice != CUSTOM
+    })
+}
+
+/// "Open with": each installed editor (the one in use checked; picking one
+/// opens `folder` in it and keeps it), then a terminal and the file manager.
+pub fn open_with_menu(
+    mut menu: gpui_kit::component::menu::PopupMenu,
+    folder: &Path,
+    cx: &App,
+) -> gpui_kit::component::menu::PopupMenu {
+    use gpui_kit::component::IconName;
+    use gpui_kit::component::menu::PopupMenuItem;
+    let in_use = preferred_id(cx);
+    let editors = installed(cx);
+    menu = menu.label("Open with");
+    for editor in editors {
+        let (id, folder) = (editor.id, folder.to_path_buf());
+        menu = menu.item(PopupMenuItem::new(editor.label).checked(in_use == Some(id)).on_click(move |_, _, cx| {
+            open_folder_with(id, &folder, cx)
+        }));
+    }
+    if editors.is_empty() {
+        menu = menu.label("No editor found on this computer");
+    }
+    let (terminal, reveal_at) = (folder.to_path_buf(), folder.to_path_buf());
+    menu.separator()
+        .item(PopupMenuItem::new("Terminal").icon(crate::assets::Lucide::SquareTerminal).on_click(move |_, _, cx| open_terminal(&terminal, cx)))
+        .item(PopupMenuItem::new(format!("Show in {}", file_manager())).icon(IconName::FolderOpen).on_click(move |_, _, cx| reveal(&reveal_at, cx)))
+        .separator()
+        .item(PopupMenuItem::new("Choose the editor…").icon(IconName::Settings2).on_click(|_, window, cx| {
+            crate::settings::open_at("Workspace & Git/Open files in", window, cx)
+        }))
+}
+
 /// Opens a terminal window of the system in `folder`: on another
 /// computer, an SSH session (or `wsl.exe`) there.
 pub fn open_terminal(folder: &Path, cx: &mut App) {

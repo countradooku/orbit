@@ -707,6 +707,7 @@ fn shift(ranges: &[std::ops::Range<usize>], by: usize) -> Vec<std::ops::Range<us
 /// Commands that match `q`, best first (all, in order, for an empty one).
 fn command_rows(ctx: &Ctx, q: &str, limit: usize, cx: &App) -> Vec<Row> {
     let mut defs = commands::all(ctx);
+    defs.extend(commands::editor_commands(ctx, cx));
     defs.extend(commands::plugin_commands(cx));
     let mut found: Vec<(i32, usize, commands::Def, commands::Found)> = defs
         .into_iter()

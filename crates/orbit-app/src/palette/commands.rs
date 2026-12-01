@@ -255,6 +255,28 @@ fn target_commands(ctx: &Ctx, thread: ThreadId) -> Vec<Def> {
         .collect()
 }
 
+/// "Open in Cursor", "Open in Zed"…: the installed editors other than the
+/// one in use (that one is Open in editor), for the open thread's folder.
+/// Picking one keeps it for next time.
+pub fn editor_commands(ctx: &Ctx, cx: &App) -> Vec<Def> {
+    let Some(folder) = ctx.thread.and_then(|t| crate::files::editor::thread_folder(t, &ctx.state.projects)) else { return Vec::new() };
+    editor_defs(&folder, cx)
+}
+
+fn editor_defs(folder: &std::path::Path, cx: &App) -> Vec<Def> {
+    let in_use = crate::files::editor::preferred_id(cx);
+    crate::files::editor::installed(cx)
+        .iter()
+        .filter(|e| Some(e.id) != in_use)
+        .map(|e| {
+            let (id, folder) = (e.id, folder.to_path_buf());
+            run(format!("Open in {}", e.label), Lucide::SquareCode, "editor open with ide folder", move |_, _, cx| {
+                crate::files::editor::open_folder_with(id, &folder, cx)
+            })
+        })
+        .collect()
+}
+
 /// What plugins add: their commands, panels and snippets.
 pub fn plugin_commands(cx: &App) -> Vec<Def> {
     crate::plugins::palette_commands(cx)
@@ -370,7 +392,8 @@ fn project_commands(project: &Project, ctx: &Ctx, cx: &App) -> Vec<Def> {
     let reveal = path.clone();
     let open = path.clone();
     let app = ctx.app.clone();
-    vec![
+    let other_editors = editor_defs(&path, cx);
+    let mut out = vec![
         def("New thread", Lucide::SquarePen, "start create", Target::NewThreadIn(id)),
         run("New thread in a new worktree", Lucide::GitBranch, "start create branch worktree", move |_, window, cx| {
             let place = ThreadPlace::NewWorktree { base: None };
@@ -420,7 +443,9 @@ fn project_commands(project: &Project, ctx: &Ctx, cx: &App) -> Vec<Def> {
         run(format!("Show in {}", crate::files::editor::file_manager()), IconName::FolderOpen, "reveal finder explorer folder", move |_, _, cx| {
             crate::files::editor::reveal(&reveal, cx)
         }),
-    ]
+    ];
+    out.extend(other_editors);
+    out
 }
 
 /// The theme families, each with an orb per variant: the one in use first,
