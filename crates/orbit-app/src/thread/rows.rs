@@ -1004,7 +1004,7 @@ fn code_block_actions(
                 .ghost()
                 .xsmall()
                 .icon(Lucide::TextWrap)
-                .selected(!wrap)
+                .selected(wrap)
                 .tooltip(match wrap {
                     true => "Don’t wrap long lines: scroll sideways (this reply’s code)",
                     false => "Wrap long lines (this reply’s code)",
