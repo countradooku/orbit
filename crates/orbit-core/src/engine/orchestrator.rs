@@ -219,6 +219,7 @@ impl Orchestrator {
         let providers = Self::initial_providers(store.settings());
         let plugins = super::plugins::PluginRuntime::open(store.dir());
         let providers_extra = super::providers::ProvidersExtra::open(store.dir());
+        let workspaces = super::workspaces::WorkspacesState::open(store.dir());
         let mut orchestrator = Self {
             store,
             bus: Bus::new(),
@@ -244,7 +245,7 @@ impl Orchestrator {
             guard: Default::default(),
             bots: Default::default(),
             teams,
-            workspaces: Default::default(),
+            workspaces,
             usage: Default::default(),
             host: Default::default(),
             plugins,
@@ -568,6 +569,7 @@ impl Orchestrator {
             runs: self.workspaces.runs_snapshot(),
             quota: Box::new(self.usage_board()),
             plugins: Box::new(self.plugins.host.state()),
+            project_access: self.project_access_snapshot(),
             ..self.store.snapshot(self.providers.clone())
         }
     }

@@ -78,6 +78,10 @@ pub struct Snapshot {
     /// Installed plugins, their contributions and the catalogs (see
     /// [`crate::plugin`]). Boxed like `settings`.
     pub plugins: Box<PluginsState>,
+    /// Projects' own access levels for new threads (see
+    /// [`crate::WorkspaceCommand::SetAccess`]); a project not listed
+    /// follows Settings › Agents.
+    pub project_access: Vec<(ProjectId, Access)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -170,6 +174,10 @@ pub enum Event {
     /// changed (see [`crate::provider`]). Ephemeral; read the current state
     /// with [`ProvidersCommand::State`].
     ProvidersState(Box<crate::provider::ProvidersState>),
+    /// A project's access level for new threads was set (`None`: it
+    /// follows Settings › Agents). Ephemeral; the levels are in the
+    /// snapshot.
+    ProjectAccess { project: ProjectId, access: Option<Access> },
 }
 
 impl Event {
@@ -197,6 +205,7 @@ impl Event {
                 | Event::PluginStorage { .. }
                 | Event::PluginNotice { .. }
                 | Event::ProvidersState(_)
+                | Event::ProjectAccess { .. }
         )
     }
 }
