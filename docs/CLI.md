@@ -204,8 +204,10 @@ orbit://new?project=storefront&agent=claude&model=opus&prompt=Review%20the%20che
 | `agent` | A provider instance id (`claude-work`), a runtime (`claude`, `codex`) or an agent's name. |
 | `model` | A model's id or name for that agent (else for the project's usual agent). |
 
-What the link names but this Orbit doesn't have (a project, an agent, a
-model) is said in a notice, and the usual choice stays. Invisible characters
+What the link names but this Orbit doesn't have is said in a notice. An
+unknown agent or model leaves the usual one; an unknown project leaves the
+draft without a project (a scratch folder) until you pick one, rather than
+in whichever project happened to be open. Invisible characters
 (zero-width spaces, direction marks, tag characters) are taken out of the
 prompt, with a notice; a prompt with nothing visible isn't opened.
 
