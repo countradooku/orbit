@@ -1108,6 +1108,18 @@ impl Workspace {
         palette::open(cx.entity(), ">", window, cx);
     }
 
+    fn change_theme(&mut self, _: &ChangeTheme, window: &mut Window, cx: &mut Context<Self>) {
+        palette::open_themes(cx.entity(), window, cx);
+    }
+
+    fn cycle_appearance(&mut self, _: &CycleAppearance, window: &mut Window, cx: &mut Context<Self>) {
+        palette::cycle_appearance(window, cx);
+    }
+
+    fn toggle_theme_editor(&mut self, _: &ToggleThemeEditor, window: &mut Window, cx: &mut Context<Self>) {
+        settings::themes::toggle_editor(window, cx);
+    }
+
     fn search_messages(&mut self, _: &SearchMessages, window: &mut Window, cx: &mut Context<Self>) {
         palette::open(cx.entity(), "#", window, cx);
     }
@@ -1713,6 +1725,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::run_command))
             .on_action(cx.listener(Self::search_messages))
+            .on_action(cx.listener(Self::change_theme))
+            .on_action(cx.listener(Self::cycle_appearance))
+            .on_action(cx.listener(Self::toggle_theme_editor))
             .on_action(cx.listener(Self::search_contents))
             .on_action(cx.listener(Self::show_shortcuts))
             .on_action(cx.listener(Self::reload_keybindings))

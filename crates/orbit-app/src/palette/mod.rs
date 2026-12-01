@@ -116,7 +116,8 @@ pub enum Target {
     /// A file of the search root: in the thread's viewer, or with `folder`
     /// in the editor.
     File { path: String, line: Option<u32>, folder: Option<PathBuf> },
-    Theme { name: SharedString, dark: bool },
+    /// A theme family, by name: used for every mode it has.
+    Theme(SharedString),
     Setting(settings::Entry),
 }
 
@@ -180,10 +181,37 @@ struct Session {
 pub fn open(workspace: Entity<Workspace>, initial: &'static str, window: &mut Window, cx: &mut App) {
     // Opened from the workspace's own action handlers, while it is being
     // updated: read it once that update is over.
-    window.defer(cx, move |window, cx| open_now(workspace, initial, window, cx));
+    window.defer(cx, move |window, cx| open_now(workspace, initial, None, window, cx));
 }
 
-fn open_now(workspace: Entity<Workspace>, initial: &'static str, window: &mut Window, cx: &mut App) {
+/// Opens the palette on its theme list (Change theme, mod+alt+a).
+pub fn open_themes(workspace: Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| open_now(workspace, "", Some(Page::Themes), window, cx));
+}
+
+/// Cycle appearance (mod+alt+shift+a): System, then Light, then Dark, with
+/// a short notice of where it landed.
+pub fn cycle_appearance(window: &mut Window, cx: &mut App) {
+    let next = next_mode(crate::settings::get(cx).appearance.mode);
+    crate::settings::update(cx, |s| s.appearance.mode = next);
+    let text = match next {
+        ColorMode::System => "Appearance: match the system",
+        ColorMode::Light => "Appearance: light",
+        ColorMode::Dark => "Appearance: dark",
+    };
+    window.push_notification(gpui_kit::component::notification::Notification::info(text).autohide(true), cx);
+}
+
+/// The mode after `mode` in the cycle.
+fn next_mode(mode: ColorMode) -> ColorMode {
+    match mode {
+        ColorMode::System => ColorMode::Light,
+        ColorMode::Light => ColorMode::Dark,
+        ColorMode::Dark => ColorMode::System,
+    }
+}
+
+fn open_now(workspace: Entity<Workspace>, initial: &'static str, page: Option<Page>, window: &mut Window, cx: &mut App) {
     // Settings rows come from the pages as they are now.
     crate::settings::refresh_index(cx);
     let state = cx.new(|cx| CommandState::new(window, cx));
@@ -193,7 +221,7 @@ fn open_now(workspace: Entity<Workspace>, initial: &'static str, window: &mut Wi
         workspace: workspace.downgrade(),
         app,
         state,
-        pages: RefCell::default(),
+        pages: RefCell::new(page.into_iter().collect()),
         targets: RefCell::default(),
         messages: Rc::default(),
         files: Rc::default(),
@@ -211,6 +239,8 @@ fn open_now(workspace: Entity<Workspace>, initial: &'static str, window: &mut Wi
             .p_0()
             .w(width)
             .on_cancel(move |_, _, _| !cancel.stay_open.replace(false))
+            // A theme previewed from the list goes away with the palette.
+            .on_close(|_, _, cx| crate::theme::end_preview(cx))
             .content(move |el, window, cx| el.child(render(&content, window, cx)))
     });
 }
@@ -254,8 +284,8 @@ fn render(session: &Rc<Session>, window: &mut Window, cx: &mut App) -> AnyElemen
                 .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(cx.theme().foreground).child(title.clone()))
         });
     }
-    let (empty, on_query, cancel, confirm, footer, keys) =
-        (session.clone(), session.clone(), session.clone(), session.clone(), session.clone(), session.clone());
+    let (empty, on_query, cancel, confirm, footer, keys, select) =
+        (session.clone(), session.clone(), session.clone(), session.clone(), session.clone(), session.clone(), session.clone());
     let palette = palette
         .empty(move |state, _, cx| {
             let text = empty_text(&empty, &state.query(cx), cx);
@@ -275,6 +305,7 @@ fn render(session: &Rc<Session>, window: &mut Window, cx: &mut App) -> AnyElemen
             }
         })
         .on_confirm(move |ix, window, cx| confirm_row(&confirm, ix, window, cx))
+        .on_select(move |ix, _, cx| preview_row(&select, ix, cx))
         .footer(move |state, _, cx| render_footer(&footer, state, cx));
     div()
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
@@ -291,8 +322,23 @@ fn render(session: &Rc<Session>, window: &mut Window, cx: &mut App) -> AnyElemen
         .into_any_element()
 }
 
+/// The highlighted row changed: a theme shows itself in every window
+/// until the highlight moves on, the list closes or one is picked.
+fn preview_row(session: &Rc<Session>, ix: IndexPath, cx: &mut App) {
+    let target = session.targets.borrow().get(ix.section).and_then(|s| s.get(ix.row)).map(|(t, _)| t.clone());
+    match target {
+        Some(Target::Theme(name)) => {
+            if let Some(family) = crate::settings::themes::family::families(cx).into_iter().find(|f| f.name == name) {
+                crate::theme::preview(crate::settings::themes::family_preview(&family), cx);
+            }
+        }
+        _ => crate::theme::end_preview(cx),
+    }
+}
+
 /// Leaves the innermost submenu.
 fn pop(session: &Rc<Session>, window: &mut Window, cx: &mut App) {
+    crate::theme::end_preview(cx);
     session.pages.borrow_mut().pop();
     session.state.update(cx, |state, cx| state.set_query("", window, cx));
     window.refresh();
@@ -363,7 +409,7 @@ fn act(workspace: WeakEntity<Workspace>, target: Target, window: &mut Window, cx
                 }
             });
         }
-        Target::Theme { name, dark } => commands::apply_theme(&name, dark, cx),
+        Target::Theme(name) => commands::apply_theme(&name, cx),
         Target::Setting(entry) => settings::open(&entry, window, cx),
         Target::Mode(_) | Target::ModeIn(..) | Target::Page(_) => {}
     }
@@ -935,8 +981,16 @@ fn plural(n: usize) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{Groups, Mode, Row, Target, promote, split_line};
+    use super::{Groups, Mode, Row, Target, next_mode, promote, split_line};
     use gpui_kit::component::command::CommandItem;
+    use orbit_proto::ColorMode;
+
+    #[test]
+    fn cycle_appearance_goes_system_light_dark_and_round() {
+        assert_eq!(next_mode(ColorMode::System), ColorMode::Light);
+        assert_eq!(next_mode(ColorMode::Light), ColorMode::Dark);
+        assert_eq!(next_mode(ColorMode::Dark), ColorMode::System);
+    }
 
     #[test]
     fn the_first_character_picks_the_mode() {

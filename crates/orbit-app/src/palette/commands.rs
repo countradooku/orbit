@@ -154,7 +154,9 @@ pub fn all(ctx: &Ctx) -> Vec<Def> {
         action("Next thread", IconName::ArrowDown, "", NextThread),
         action("Previous thread", IconName::ArrowUp, "", PreviousThread),
         action("Show or hide the sidebar", IconName::PanelLeft, "toggle", ToggleSidebar),
-        submenu("Change theme…", IconName::Palette, "appearance dark light mode color colour", Page::Themes),
+        Def { keys: Some(Box::new(ChangeTheme)), ..submenu("Change theme…", IconName::Palette, "appearance dark light mode color colour", Page::Themes) },
+        action("Cycle appearance", Lucide::Monitor, "color scheme dark light system mode toggle", CycleAppearance),
+        action("Theme editor…", Lucide::Paintbrush, "custom theme colors create edit import vs code", ToggleThemeEditor),
         action("Keyboard shortcuts", Lucide::Keyboard, "keys cheat sheet help", ShowShortcuts),
         action("Edit keybindings…", Lucide::Keyboard, "keymap shortcuts json", OpenKeybindings),
         action("Reload keybindings", IconName::RefreshCw, "keymap", ReloadKeybindings),
@@ -393,53 +395,66 @@ fn project_commands(project: &Project, ctx: &Ctx, cx: &App) -> Vec<Def> {
     ]
 }
 
-/// The themes, light and dark, with the one in use checked. Picking one
-/// shows it now: the window switches to its appearance when it is the
-/// other one.
+/// The theme families, each with an orb per variant: the one in use first,
+/// under its own heading, with a Current tag; single-mode families say
+/// which mode they are for. Highlighting a row previews it
+/// (`super::preview_row`), picking it uses it for every mode it has.
 fn theme_groups(query: &str, ctx: &Ctx, cx: &App) -> Vec<(SharedString, Vec<Row>)> {
+    use crate::settings::themes::{family, orb};
     let appearance = &crate::settings::get(cx).appearance;
-    let mut groups = Vec::new();
-    for dark in [false, true] {
-        let current = crate::theme::resolve(if dark { &appearance.dark_theme } else { &appearance.light_theme }, dark, cx);
-        let rows: Vec<Row> = crate::theme::names(dark, cx)
-            .into_iter()
-            .filter_map(|name| {
-                let m = rank::find(query, &name)?;
-                let label = Text::matched(name.clone(), Some(&m));
-                let chosen = name == current;
-                let icon = if dark { IconName::Moon } else { IconName::Sun };
-                let item = gpui_kit::component::command::CommandItem::new().label(name.clone()).child(move |_, cx| {
-                    let lead = Icon::new(icon.clone()).size_4().text_color(cx.theme().muted_foreground).into_any_element();
-                    let trail = chosen.then(|| Icon::new(IconName::Check).size_4().into_any_element());
-                    rows::row(lead, &label, None, trail, cx)
-                });
-                Some(Row { item, target: Target::Theme { name, dark }, key: None })
-            })
-            .collect();
-        if !rows.is_empty() {
-            groups.push((if dark { "Dark themes" } else { "Light themes" }.into(), rows));
-        }
+    let showing = crate::theme::resolve(if ctx.dark { &appearance.dark_theme } else { &appearance.light_theme }, ctx.dark, cx);
+    let (mut current, mut others) = (Vec::new(), Vec::new());
+    for family in family::families(cx) {
+        // The family's name, else one of its themes' names, finds it.
+        let found = rank::find(query, &family.name)
+            .or_else(|| family.variants.iter().find_map(|v| rank::find(query, v.name())).map(|m| Match { score: m.score - 10, ranges: Vec::new() }));
+        let Some(found) = found else { continue };
+        let is_current = family.holds(&showing);
+        let label = Text::matched(family.name.clone(), Some(&found));
+        let meta = match family.single_mode() {
+            Some(true) => Some(Text::plain("For dark mode")),
+            Some(false) => Some(Text::plain("For light mode")),
+            None => None,
+        };
+        // Two orbs at most, in a lane of their own so every label starts
+        // on the same line.
+        let swatches: Vec<orb::Swatch> = family.variants.iter().take(2).map(|v| orb::Swatch::of(&v.theme)).collect();
+        let item = gpui_kit::component::command::CommandItem::new().label(family.name.clone()).child(move |_, cx| {
+            let page = cx.theme().background;
+            let orbs = gpui_kit::component::h_flex()
+                .flex_none()
+                .w(rems(2.75))
+                .gap_0p5()
+                .children(swatches.iter().map(|s| orb::orb(s, rems(1.25), page)))
+                .into_any_element();
+            let trail = is_current.then(|| rows::tag("Current", cx));
+            rows::wide_row(orbs, &label, meta.as_ref(), trail, cx)
+        });
+        let row = Row { item, target: Target::Theme(family.name.clone()), key: None };
+        if is_current { current.push(row) } else { others.push(row) }
     }
-    // The theme of the appearance in use first.
-    if ctx.dark {
-        groups.reverse();
+    let mut groups = Vec::new();
+    if !current.is_empty() {
+        groups.push(("In use".into(), current));
+    }
+    if !others.is_empty() {
+        groups.push(("Themes".into(), others));
     }
     groups
 }
 
-/// Applies a theme picked in the palette.
-pub fn apply_theme(name: &SharedString, dark: bool, cx: &mut App) {
-    let orbit = if dark { crate::theme::ORBIT_DARK } else { crate::theme::ORBIT_LIGHT };
-    let stored = if name.as_ref() == orbit { String::new() } else { name.to_string() };
+/// Uses a theme family picked in the palette for every mode it has. One
+/// that has only the other mode switches the window to it, so the pick
+/// shows.
+pub fn apply_theme(name: &SharedString, cx: &mut App) {
+    use crate::settings::themes;
+    let Some(family) = themes::family::families(cx).into_iter().find(|f| &f.name == name) else { return };
+    themes::use_family(&family, cx);
     let showing_dark = cx.theme().mode.is_dark();
-    crate::settings::update(cx, |s| {
-        if dark {
-            s.appearance.dark_theme = stored;
-        } else {
-            s.appearance.light_theme = stored;
-        }
-        if dark != showing_dark {
-            s.appearance.mode = if dark { ColorMode::Dark } else { ColorMode::Light };
-        }
-    });
+    if let Some(dark) = family.single_mode()
+        && dark != showing_dark
+    {
+        crate::settings::update(cx, |s| s.appearance.mode = if dark { ColorMode::Dark } else { ColorMode::Light });
+    }
+    crate::theme::end_preview(cx);
 }
