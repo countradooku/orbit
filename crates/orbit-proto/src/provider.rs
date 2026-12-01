@@ -46,6 +46,8 @@ pub enum ProvidersCommand {
     /// Reads the latest version of every installed agent whose last check
     /// is older than a few hours (all of them with `force`), then replies
     /// `State`. Failed checks back off; offline, the last answer stays.
+    /// Without `force`, nothing is read while automatic checks are off
+    /// ([`ProvidersState::auto_update_checks`]).
     CheckUpdates { force: bool },
     /// Updates an instance's agent: a registry agent is moved to the
     /// registry's current version ([`ProvidersReply::Repinned`]); any other
@@ -53,6 +55,12 @@ pub enum ProvidersCommand {
     /// ([`ProvidersReply::Updating`]), and the agent is checked again when
     /// it ends.
     Update { instance: String },
+    /// Turns the automatic update checks on or off (about once an hour, and
+    /// when an agent is found, they ask npm and the ACP registry for new
+    /// versions). Off, the engine reads the network only when asked
+    /// (`CheckUpdates { force: true }`, the registry dialog, Update now).
+    /// Kept by the engine. Replies `State`.
+    SetUpdateChecks { on: bool },
 }
 
 impl std::fmt::Debug for ProvidersCommand {
@@ -72,6 +80,7 @@ impl std::fmt::Debug for ProvidersCommand {
                 .finish(),
             ProvidersCommand::CheckUpdates { force } => f.debug_struct("CheckUpdates").field("force", force).finish(),
             ProvidersCommand::Update { instance } => f.debug_struct("Update").field("instance", instance).finish(),
+            ProvidersCommand::SetUpdateChecks { on } => f.debug_struct("SetUpdateChecks").field("on", on).finish(),
         }
     }
 }
@@ -102,6 +111,9 @@ pub struct ProvidersState {
     pub updates: Vec<AgentUpdate>,
     /// Where secret values are kept.
     pub secret_storage: SecretStorage,
+    /// Whether the engine checks for new agent versions by itself (on
+    /// unless the user switched it off).
+    pub auto_update_checks: bool,
 }
 
 impl ProvidersState {
@@ -429,6 +441,7 @@ mod tests {
                 running: Some(TermId(3)),
             }],
             secret_storage: SecretStorage::Keychain,
+            auto_update_checks: true,
         };
         let reply = crate::Reply::Providers(ProvidersReply::State(Box::new(state)));
         let back: crate::Reply = decode(&encode(&reply)).unwrap();

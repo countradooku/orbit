@@ -91,6 +91,8 @@ enum Call {
     RateLimits,
     ThreadOpen(Open),
     TurnStart { seq: u64 },
+    /// `thread/compact/start`, which runs as the turn `seq`.
+    Compact { seq: u64 },
     Steer(Prompt),
     Interrupt,
 }
@@ -110,6 +112,7 @@ impl Call {
             Call::ThreadOpen(Open::Resume) => "thread/resume",
             Call::ThreadOpen(Open::Fork) => "thread/fork",
             Call::TurnStart { .. } => "turn/start",
+            Call::Compact { .. } => "thread/compact/start",
             _ => "request",
         }
     }
@@ -130,6 +133,22 @@ struct ActiveTurn {
     plan: Option<String>,
     /// Steers sent before the turn id was known.
     steer_waiting: Vec<Prompt>,
+}
+
+impl ActiveTurn {
+    fn new(seq: u64, turn_id: Option<String>) -> Self {
+        Self {
+            seq,
+            turn_id,
+            started: Instant::now(),
+            usage: Usage::default(),
+            interrupt_pending: false,
+            interrupt_deadline: None,
+            failure: None,
+            plan: None,
+            steer_waiting: Vec::new(),
+        }
+    }
 }
 
 /// A request shown to the user, keyed by its `provider_ref`.
@@ -379,7 +398,9 @@ impl Session {
             self.start_turn(conn, prompt);
             return;
         };
-        if !steer || !self.steer_supported {
+        // `/compact` runs as a turn of its own, after this one.
+        let compact = super::super::compact_command(&prompt.text, &prompt.attachments).is_some();
+        if !steer || !self.steer_supported || compact {
             self.queue.push_back(prompt);
             return;
         }
@@ -421,6 +442,11 @@ impl Session {
         if prompt.uuid.is_some() {
             // The user moved on instead of answering a plan offer.
             self.withdraw_requests(true);
+            if let Some(rest) = super::super::compact_command(&prompt.text, &prompt.attachments) {
+                let dropped = (!rest.is_empty()).then(|| super::super::compact_instructions_dropped("Codex"));
+                self.start_compaction(conn, prompt.uuid, dropped);
+                return;
+            }
         }
         let Some(thread_id) = self.thread_id.as_deref() else { return };
         let config = &self.spec.config;
@@ -457,18 +483,24 @@ impl Session {
         self.turn_seq += 1;
         let seq = self.turn_seq;
         self.calls.insert(id, (Call::TurnStart { seq }, Some(Instant::now() + REQUEST_TIMEOUT)));
-        self.turn = Some(ActiveTurn {
-            seq,
-            turn_id: None,
-            started: Instant::now(),
-            usage: Usage::default(),
-            interrupt_pending: false,
-            interrupt_deadline: None,
-            failure: None,
-            plan: None,
-            steer_waiting: Vec::new(),
-        });
+        self.turn = Some(ActiveTurn::new(seq, None));
         self.emit(AgentEvent::TurnStarted { prompt: prompt.uuid });
+    }
+
+    /// `/compact`: Codex summarizes the thread in a turn of its own
+    /// (`turn/started`, a `contextCompaction` item, `turn/completed`).
+    fn start_compaction(&mut self, conn: &mut Connection, uuid: Option<String>, dropped: Option<String>) {
+        let Some(thread_id) = self.thread_id.as_deref() else { return };
+        let id = conn.request("thread/compact/start", &json!({ "threadId": thread_id }));
+        self.turn_seq += 1;
+        let seq = self.turn_seq;
+        self.calls.insert(id, (Call::Compact { seq }, Some(Instant::now() + REQUEST_TIMEOUT)));
+        self.turn = Some(ActiveTurn::new(seq, None));
+        self.emit(AgentEvent::TurnStarted { prompt: uuid });
+        self.emit(AgentEvent::Compacting(true));
+        if let Some(text) = dropped {
+            self.emit(AgentEvent::Notice { level: NoticeLevel::Info, text });
+        }
     }
 
     fn interrupt(&mut self, conn: &mut Connection) {
@@ -825,6 +857,19 @@ impl Session {
             }
             Call::ThreadOpen(kind) => return self.on_thread_open(conn, kind, result),
             Call::TurnStart { seq } => self.on_turn_start(conn, seq, result),
+            Call::Compact { seq } => {
+                // The turn's id and end arrive as notifications.
+                if let Err(err) = result
+                    && self.turn.as_ref().is_some_and(|t| t.seq == seq)
+                {
+                    let message = if err.code == METHOD_NOT_FOUND {
+                        "This version of Codex can’t compact on request. Update Codex to use /compact.".to_owned()
+                    } else {
+                        format!("Codex couldn’t compact the conversation: {}", err.message)
+                    };
+                    self.finish_turn(conn, TurnOutcome::Failed { message }, Some(0));
+                }
+            }
             Call::Steer(prompt) => match result {
                 Ok(_) => {
                     if let Some(uuid) = prompt.uuid {
@@ -1058,17 +1103,7 @@ impl Session {
                     None => {
                         // A turn Codex started by itself.
                         self.turn_seq += 1;
-                        self.turn = Some(ActiveTurn {
-                            seq: self.turn_seq,
-                            turn_id: Some(id),
-                            started: Instant::now(),
-                            usage: Usage::default(),
-                            interrupt_pending: false,
-                            interrupt_deadline: None,
-                            failure: None,
-                            plan: None,
-                            steer_waiting: Vec::new(),
-                        });
+                        self.turn = Some(ActiveTurn::new(self.turn_seq, Some(id)));
                         self.emit(AgentEvent::TurnStarted { prompt: None });
                     }
                 }

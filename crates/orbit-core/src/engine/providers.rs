@@ -5,8 +5,9 @@
 //! Files in the data folder:
 //!
 //! * `providers.bin`: each instance's custom models, the names of its
-//!   secret variables and the registry agent it was added from. One
-//!   version byte, then Orbit's wire format.
+//!   secret variables and the registry agent it was added from, and whether
+//!   update checks run by themselves. One version byte, then Orbit's wire
+//!   format (version 1 held the instances only; it is read as checks on).
 //! * `provider-secrets/`: secret values when there is no usable keychain
 //!   (readable by the user only); with a keychain they live there, filed
 //!   under "Orbit agents". Values reach only the agent's process: never
@@ -35,7 +36,9 @@ use crate::provider::registry::{self, Entry, Host};
 use crate::provider::{presets, updates};
 
 const EXTRAS_FILE: &str = "providers.bin";
-const EXTRAS_VERSION: u8 = 1;
+const EXTRAS_VERSION: u8 = 2;
+/// `providers.bin` before the update-check switch: the instances alone.
+const EXTRAS_VERSION_1: u8 = 1;
 const SECRETS_DIR: &str = "provider-secrets";
 const REGISTRY_FILE: &str = "acp-registry.json";
 const VERSIONS_FILE: &str = "agent-versions.json";
@@ -76,7 +79,7 @@ fn http_fetcher() -> Fetcher {
 
 /// The latest version of one npm package, as last read.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct Latest {
+pub(crate) struct Latest {
     version: Option<String>,
     checked_ms: u64,
     problem: Option<String>,
@@ -91,9 +94,19 @@ struct RegistryCopy {
     fetched_ms: u64,
 }
 
+/// `providers.bin` (version 2).
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+struct ExtrasFile {
+    instances: Vec<InstanceExtras>,
+    auto_update_checks: bool,
+}
+
 pub(crate) struct ProvidersExtra {
     dir: PathBuf,
     extras: Vec<InstanceExtras>,
+    /// The engine checks for new agent versions by itself (hourly, and when
+    /// a probe finds an agent). Off, only checks asked for read the network.
+    auto_checks: bool,
     keychain: bool,
     secrets: OnceLock<Arc<Secrets>>,
     /// Secret values by instance, read from the keychain on first launch.
@@ -110,10 +123,10 @@ pub(crate) struct ProvidersExtra {
     /// read it again (Unix ms), like [`Latest`]'s.
     registry_failures: u32,
     registry_retry_ms: u64,
-    latest: HashMap<String, Latest>,
+    pub(crate) latest: HashMap<String, Latest>,
     /// Update terminals running, by instance.
     pub(crate) running: HashMap<TermId, String>,
-    next_check: Option<Instant>,
+    pub(crate) next_check: Option<Instant>,
     /// Packages (and the registry) being read now, so checks don't overlap.
     in_flight: HashSet<String>,
     started: bool,
@@ -125,9 +138,11 @@ pub(crate) struct ProvidersExtra {
 impl ProvidersExtra {
     /// Reads the extras and the version cache (small files) from `dir`.
     pub(crate) fn open(dir: &Path) -> Self {
+        let (extras, auto_checks) = load_extras(&dir.join(EXTRAS_FILE));
         Self {
             dir: dir.to_owned(),
-            extras: load_extras(&dir.join(EXTRAS_FILE)),
+            extras,
+            auto_checks,
             // The crate's own tests never touch the user's keychain.
             keychain: !cfg!(test),
             secrets: OnceLock::new(),
@@ -173,7 +188,11 @@ impl ProvidersExtra {
         edit(&mut self.extras[ix]);
         self.extras.retain(|e| !e.is_empty());
         self.extras.sort_by(|a, b| a.instance.cmp(&b.instance));
-        save_extras(&self.dir.join(EXTRAS_FILE), &self.extras).map_err(|e| format!("Couldn’t save the agent settings: {e}"))
+        self.save()
+    }
+
+    fn save(&self) -> Result<(), String> {
+        save_extras(&self.dir.join(EXTRAS_FILE), &self.extras, self.auto_checks).map_err(|e| format!("Couldn’t save the agent settings: {e}"))
     }
 
     /// The secret variables of `instance` for its process. Reads the
@@ -279,22 +298,24 @@ fn read_secrets(secrets: &Secrets, instance: &str, names: &[String]) -> Vec<(Str
         .collect()
 }
 
-fn load_extras(path: &Path) -> Vec<InstanceExtras> {
-    match std::fs::read(path) {
-        Ok(bytes) => match bytes.split_first() {
-            Some((&EXTRAS_VERSION, rest)) => decode(rest).unwrap_or_else(|e| {
-                log::warn!("{}: unreadable ({e}); starting without custom models and secrets", path.display());
-                Vec::new()
-            }),
-            _ => Vec::new(),
-        },
-        Err(_) => Vec::new(),
-    }
+/// The instances' extras and whether update checks run by themselves (on
+/// when the file is missing, unreadable or from before the switch).
+fn load_extras(path: &Path) -> (Vec<InstanceExtras>, bool) {
+    let Ok(bytes) = std::fs::read(path) else { return (Vec::new(), true) };
+    let read = match bytes.split_first() {
+        Some((&EXTRAS_VERSION, rest)) => decode::<ExtrasFile>(rest).map(|f| (f.instances, f.auto_update_checks)),
+        Some((&EXTRAS_VERSION_1, rest)) => decode::<Vec<InstanceExtras>>(rest).map(|instances| (instances, true)),
+        _ => return (Vec::new(), true),
+    };
+    read.unwrap_or_else(|e| {
+        log::warn!("{}: unreadable ({e}); starting without custom models and secrets", path.display());
+        (Vec::new(), true)
+    })
 }
 
-fn save_extras(path: &Path, extras: &Vec<InstanceExtras>) -> std::io::Result<()> {
+fn save_extras(path: &Path, extras: &[InstanceExtras], auto_update_checks: bool) -> std::io::Result<()> {
     let mut bytes = vec![EXTRAS_VERSION];
-    encode_into(extras, &mut bytes);
+    encode_into(&ExtrasFile { instances: extras.to_vec(), auto_update_checks }, &mut bytes);
     let tmp = path.with_extension("bin.tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)
@@ -328,6 +349,7 @@ impl Orchestrator {
             ProvidersCommand::SetSecret { instance, name, value } => self.set_secret(instance, name, value),
             ProvidersCommand::CheckUpdates { force } => self.check_updates(force),
             ProvidersCommand::Update { instance } => self.update_agent(&instance),
+            ProvidersCommand::SetUpdateChecks { on } => Outcome::Ready(self.set_update_checks(on)),
         }
     }
 
@@ -360,6 +382,7 @@ impl Orchestrator {
             instances: self.providers_extra.extras.clone(),
             updates,
             secret_storage: self.providers_extra.secret_storage(),
+            auto_update_checks: self.providers_extra.auto_checks,
         }
     }
 
@@ -722,7 +745,26 @@ impl Orchestrator {
         out
     }
 
+    fn set_update_checks(&mut self, on: bool) -> CommandResult {
+        if self.providers_extra.auto_checks != on {
+            self.providers_extra.auto_checks = on;
+            if let Err(e) = self.providers_extra.save() {
+                self.providers_extra.auto_checks = !on;
+                return Err(e);
+            }
+            self.providers_state_changed();
+            if on {
+                // What fell due while they were off is read now.
+                self.check_due_updates();
+            }
+        }
+        reply(ProvidersReply::State(Box::new(self.providers_state())))
+    }
+
     fn check_updates(&mut self, force: bool) -> Outcome {
+        if !force && !self.providers_extra.auto_checks {
+            return Outcome::Ready(reply(ProvidersReply::State(Box::new(self.providers_state()))));
+        }
         let now = now_ms();
         let targets = self.update_targets();
         let mut packages: Vec<String> = targets
@@ -903,10 +945,10 @@ impl Orchestrator {
     /// Reads, in the background, the latest versions whose check is due:
     /// called when a probe finds an agent (so a check asked for before the
     /// probes answered still sees it) and from [`Self::providers_tick`].
-    /// Only when probes run: tests and tools never reach the network on
-    /// their own.
+    /// Only when probes run (tests and tools never reach the network on
+    /// their own) and the user left automatic checks on.
     pub(crate) fn check_due_updates(&mut self) {
-        if !self.probes {
+        if !self.probes || !self.providers_extra.auto_checks {
             return;
         }
         if let Outcome::Deferred(work) = self.check_updates(false) {
@@ -1006,6 +1048,31 @@ mod tests {
         assert_eq!(back.extras[0].secrets, ["ANTHROPIC_API_KEY"]);
         let bytes = std::fs::read(dir.path().join(EXTRAS_FILE)).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("sk-"), "the file holds names only");
+    }
+
+    #[test]
+    fn a_file_from_before_the_update_check_switch_reads_as_checks_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(EXTRAS_FILE);
+        // Version 1: the version byte, then the instances alone.
+        let old = vec![InstanceExtras { instance: "claude".into(), secrets: vec!["ANTHROPIC_API_KEY".into()], ..Default::default() }];
+        let mut bytes = vec![EXTRAS_VERSION_1];
+        encode_into(&old, &mut bytes);
+        std::fs::write(&path, bytes).unwrap();
+        let mut extra = ProvidersExtra::open(dir.path());
+        assert_eq!(extra.extras, old, "the instances survive the new format");
+        assert!(extra.auto_checks, "checks were automatic before the switch existed");
+        // Switched off, it is written in the new format and stays off.
+        extra.auto_checks = false;
+        extra.save().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap()[0], EXTRAS_VERSION);
+        let back = ProvidersExtra::open(dir.path());
+        assert_eq!(back.extras, old);
+        assert!(!back.auto_checks);
+        // Missing or unreadable: on.
+        std::fs::write(&path, [EXTRAS_VERSION, 0xff, 0xff, 0xff]).unwrap();
+        assert!(ProvidersExtra::open(dir.path()).auto_checks);
+        assert!(ProvidersExtra::open(&dir.path().join("none")).auto_checks);
     }
 
     #[test]

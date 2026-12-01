@@ -551,10 +551,10 @@ impl Composer {
         let query = trigger.query.as_str();
         match trigger.kind {
             TriggerKind::Command => {
-                let listed = state.provider_for(&self.config).map(|p| p.slash_commands.as_slice()).unwrap_or_default();
-                let compacts = menu::compacts(self.config.provider, listed);
-                let mut items: Vec<Suggestion> =
-                    menu::rank_builtins(query, self.thread_id().is_some(), compacts).into_iter().map(Suggestion::Builtin).collect();
+                let mut items: Vec<Suggestion> = menu::rank_builtins(query, self.thread_id().is_some(), self.compaction(cx))
+                    .into_iter()
+                    .map(Suggestion::Builtin)
+                    .collect();
                 if let Some(provider) = state.provider_for(&self.config) {
                     items.extend(
                         menu::rank_commands(query, &provider.slash_commands, menu::MAX_ROWS)
@@ -647,6 +647,10 @@ impl Composer {
         let Some(completion) = self.completion.take() else { return };
         let Some(item) = completion.items.get(completion.selected).cloned() else { return };
         let range = completion.trigger.range.clone();
+        let start = range.start;
+        // A command word inserted whole stays closed: the menu would offer
+        // it again, and Enter would insert it again instead of sending.
+        let mut keep_closed = None;
         match item {
             Suggestion::File(file) => {
                 let text = trigger::mention_text(&file.path);
@@ -684,12 +688,18 @@ impl Composer {
                     }
                     // The question follows; sending starts the side chat.
                     Builtin::Side => self.input.update(cx, |input, cx| input.insert("/side ", window, cx)),
-                    // Sent as typed: the agent compacts ("Compacting…").
-                    Builtin::Compact => self.input.update(cx, |input, cx| input.insert("/compact ", window, cx)),
+                    // Sent as typed; the agent, or its adapter, compacts ("Compacting…").
+                    Builtin::Compact => {
+                        let text = menu::compact_text(self.compaction(cx));
+                        self.input.update(cx, |input, cx| input.insert(text, window, cx));
+                        if !text.ends_with(' ') {
+                            keep_closed = Some(start);
+                        }
+                    }
                 }
             }
         }
-        self.dismissed = None;
+        self.dismissed = keep_closed;
         self.on_text_changed(cx);
     }
 
@@ -1133,6 +1143,13 @@ impl Composer {
         )
     }
 
+    /// How this composer's agent compacts on `/compact`.
+    fn compaction(&self, cx: &App) -> menu::Compaction {
+        let state = self.app.read(cx).state();
+        let listed = state.provider_for(&self.config).map(|p| p.slash_commands.as_slice()).unwrap_or_default();
+        orbit_core::provider::compaction(self.config.provider, listed)
+    }
+
     fn render_suggestion(
         &self,
         ix: usize,
@@ -1205,7 +1222,7 @@ impl Composer {
             Suggestion::Builtin(builtin) => row
                 .child(Icon::new(Lucide::Orbit).xsmall().text_color(muted))
                 .child(div().flex_none().font_family(theme.mono_font_family.clone()).child(format!("/{}", builtin.name())))
-                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(builtin.description())),
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(builtin.description(self.compaction(cx)))),
         }
     }
 

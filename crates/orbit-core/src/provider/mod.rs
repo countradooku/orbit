@@ -377,6 +377,76 @@ pub fn start(kind: ProviderKind, spec: SessionSpec, events: EventSender) -> Sess
     }
 }
 
+/// How a runtime compacts its conversation when the user asks (`/compact`
+/// in the composer). The engine sends the command as the user typed it, as
+/// any prompt; what happens to it is the adapter's business.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compaction {
+    /// It has no way to (Pi), or it takes `/compact` as plain text.
+    Unsupported,
+    /// The agent reads the command itself, and text after it says what to
+    /// keep: Claude Code, and ACP agents that list `compact`.
+    Typed,
+    /// The adapter turns the command into the runtime's own call (Codex's
+    /// `thread/compact/start`, OpenCode's `summarize`), which takes no
+    /// instructions.
+    Call,
+}
+
+/// How an instance of `kind` that lists `commands` compacts.
+pub fn compaction(kind: ProviderKind, commands: &[SlashCommand]) -> Compaction {
+    match kind {
+        ProviderKind::Claude => Compaction::Typed,
+        ProviderKind::Acp if commands.iter().any(|c| c.name.eq_ignore_ascii_case("compact")) => Compaction::Typed,
+        ProviderKind::Codex | ProviderKind::OpenCode => Compaction::Call,
+        ProviderKind::Acp | ProviderKind::Pi => Compaction::Unsupported,
+    }
+}
+
+/// For adapters whose runtime compacts through a call: whether a prompt is
+/// the `/compact` command, and the text after it (which that call can't
+/// take). A prompt with attachments is a message, not the command.
+pub fn compact_command<'a>(text: &'a str, attachments: &[PromptAttachment]) -> Option<&'a str> {
+    if !attachments.is_empty() {
+        return None;
+    }
+    let rest = text.trim_start().strip_prefix("/compact")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// The notice for instructions after `/compact` that the runtime's call
+/// can't take.
+pub(crate) fn compact_instructions_dropped(agent: &str) -> String {
+    format!("{agent} compacts without instructions, so the text after /compact wasn’t used.")
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_command_itself_compacts() {
+        assert_eq!(compact_command("/compact", &[]), Some(""));
+        assert_eq!(compact_command("  /compact  keep the tests \n", &[]), Some("keep the tests"));
+        assert_eq!(compact_command("/compactify", &[]), None);
+        assert_eq!(compact_command("please /compact", &[]), None);
+        let attachment = Attachment { name: "a.png".into(), mime: "image/png".into(), hash: String::new(), size: 1 };
+        let file = PromptAttachment { attachment, path: PathBuf::from("/tmp/a.png") };
+        assert_eq!(compact_command("/compact", &[file]), None, "a message with a file is a message");
+    }
+
+    #[test]
+    fn every_runtime_but_pi_compacts_one_way_or_another() {
+        let listed = [SlashCommand { name: "compact".into(), description: String::new(), argument_hint: String::new() }];
+        assert_eq!(compaction(ProviderKind::Claude, &[]), Compaction::Typed);
+        assert_eq!(compaction(ProviderKind::Acp, &listed), Compaction::Typed);
+        assert_eq!(compaction(ProviderKind::Acp, &[]), Compaction::Unsupported);
+        assert_eq!(compaction(ProviderKind::Codex, &[]), Compaction::Call);
+        assert_eq!(compaction(ProviderKind::OpenCode, &listed), Compaction::Call);
+        assert_eq!(compaction(ProviderKind::Pi, &listed), Compaction::Unsupported);
+    }
+}
+
 /// How to start one provider instance: what [`probe`] and a session need,
 /// resolved from the settings (see `engine::sessions`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

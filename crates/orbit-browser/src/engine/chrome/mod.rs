@@ -14,15 +14,18 @@
 //!   and capture its pixels ([`capture`]).
 //!
 //! JavaScript dialogs become Orbit dialogs, file inputs open the system's
-//! file dialog, downloads go to the Downloads folder with a notice, and
-//! `window.open` and `target="_blank"` links are reported like the other
-//! engines' new-window requests. Developer tools are not offered: Chrome's
+//! file dialog, downloads go to the Downloads folder under a name no file
+//! there has ([`downloads`]) with a notice naming it, and `window.open`, `target="_blank"` and middle-click
+//! links are reported like the other engines' new-window requests (the
+//! window Chrome made for them is closed). Each page renders at its
+//! window's device scale, following it when it changes. Developer tools are not offered: Chrome's
 //! inspector can only attach to a headless browser over a debugging port,
 //! which any local process could then use.
 
 pub(crate) mod capture;
 pub(crate) mod cdp;
 pub(crate) mod discover;
+mod downloads;
 mod frames;
 mod keys;
 mod page;
@@ -79,8 +82,19 @@ pub(crate) struct Shared {
     pending_url: RefCell<Option<String>>,
     /// The element's bounds in window pixels, as last laid out.
     bounds: Cell<Bounds<Pixels>>,
-    /// The CSS size Chrome was last told to lay out at.
-    css_size: Cell<(u32, u32)>,
+    /// The CSS size and device scale Chrome was last told to lay out at.
+    metrics: Cell<((u32, u32), f32)>,
+    /// When Chrome was last told new metrics: frames a moment after can
+    /// still be of the old ones.
+    metrics_changed: Cell<Instant>,
+    /// Frames shown so far.
+    shown: Cell<u64>,
+    /// A fresh frame is due to be asked for if none is shown
+    /// ([`Self::refresh_frame_unless_shown`]): one request for a run of
+    /// skipped frames, not one each.
+    refresh_due: Cell<bool>,
+    /// The window's device scale, as last painted.
+    window_scale: Cell<f32>,
     visible: Cell<bool>,
     screencasting: Cell<bool>,
     pub(crate) texture: RefCell<page::Texture>,
@@ -101,8 +115,9 @@ pub(crate) struct Shared {
     input: RefCell<Option<Entity<page::PageInput>>>,
     /// The mouse buttons the page was told are down (DevTools bits).
     pressed: Cell<u8>,
-    /// Keys the page got a press of, to give it their release.
-    keys_down: RefCell<std::collections::HashSet<String>>,
+    /// Keys the page got a press of, to give it their release (also when
+    /// it loses the keyboard while they are down).
+    keys_down: RefCell<HashMap<String, gpui_kit::Keystroke>>,
     /// The region being dragged out for a capture, in window pixels.
     region: Cell<Option<(gpui_kit::Point<Pixels>, gpui_kit::Point<Pixels>)>>,
 }
@@ -117,6 +132,7 @@ impl Engine {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
+        let scale = window.scale_factor();
         let shared = Rc::new_cyclic(|this| Shared {
             this: this.clone(),
             events,
@@ -124,7 +140,11 @@ impl Engine {
             browser_events: RefCell::default(),
             pending_url: RefCell::new(initial.map(Url::to_string)),
             bounds: Cell::new(Bounds::default()),
-            css_size: Cell::new((0, 0)),
+            metrics: Cell::new(((0, 0), scale)),
+            metrics_changed: Cell::new(Instant::now()),
+            shown: Cell::new(0),
+            refresh_due: Cell::new(false),
+            window_scale: Cell::new(scale),
             visible: Cell::new(true),
             screencasting: Cell::new(true),
             texture: RefCell::default(),
@@ -189,6 +209,9 @@ impl Engine {
         self.shared.sync_screencast();
         if !visible {
             self.shared.set_mode(CaptureMode::None);
+            // A hidden page isn't painted, so paint can't take the keyboard
+            // from it: keys held as it went get their release now.
+            self.shared.sync_focus(false);
         }
     }
 
@@ -229,8 +252,8 @@ async fn run(weak: std::rc::Weak<Shared>, config: LaunchConfig, cx: &mut AsyncWi
     let browser = process::shared(&config)?;
     let (events_tx, mut events) = mpsc::unbounded::<Event>();
     let (wake_tx, mut wake) = mpsc::unbounded::<()>();
-    let css_size = weak.upgrade().map(|s| s.css_size_for_bounds()).unwrap_or((800, 600));
-    let target = Target::open(browser.clone(), css_size, events_tx.clone(), wake_tx).await.map_err(|err| {
+    let (css_size, scale) = weak.upgrade().map(|s| (s.css_size_for_bounds(), s.window_scale.get())).unwrap_or(((800, 600), 1.));
+    let target = Target::open(browser.clone(), css_size, scale, events_tx.clone(), wake_tx).await.map_err(|err| {
         anyhow::anyhow!("{} didn’t start: {err:#}", discover::display_name(&config.program))
     })?;
     // Titles, popups and downloads arrive as browser-level events.
@@ -241,12 +264,13 @@ async fn run(weak: std::rc::Weak<Shared>, config: LaunchConfig, cx: &mut AsyncWi
         }
     });
     browser.connection().send(None, "Target.setDiscoverTargets", json!({ "discover": true }));
-    let downloads = dirs::download_dir();
+    // Saved under their ids while they run, then moved to Downloads under a
+    // free name: Chrome itself would write over a file of the same name.
     browser.connection().send(
         None,
         "Browser.setDownloadBehavior",
-        match &downloads {
-            Some(dir) => json!({ "behavior": "allow", "downloadPath": dir, "eventsEnabled": true }),
+        match dirs::download_dir() {
+            Some(_) => json!({ "behavior": "allowAndName", "downloadPath": browser.staging_dir(), "eventsEnabled": true }),
             None => json!({ "behavior": "deny" }),
         },
     );
@@ -255,10 +279,12 @@ async fn run(weak: std::rc::Weak<Shared>, config: LaunchConfig, cx: &mut AsyncWi
     let Some(shared) = weak.upgrade() else { return Ok(()) };
     *shared.browser_events.borrow_mut() = Some(browser_events);
     *shared.target.borrow_mut() = Some(target);
-    // The element may have been laid out meanwhile.
-    shared.css_size.set(css_size);
+    shared.metrics.set((css_size, scale));
+    shared.metrics_changed.set(Instant::now());
+    // The element may have been laid out, or moved to another screen, meanwhile.
+    shared.sync_metrics();
     shared.sync_screencast();
-    log::debug!("preview: page ready at {css_size:?} CSS pixels, scale {}", browser.scale());
+    log::debug!("preview: page ready at {css_size:?} CSS pixels, scale {scale}");
     report(&shared.events, EngineEvent::Ready);
     if let Some(url) = shared.pending_url.borrow_mut().take() {
         cx.update(|_, cx| shared.navigate(url, cx))?;
@@ -272,7 +298,7 @@ async fn run(weak: std::rc::Weak<Shared>, config: LaunchConfig, cx: &mut AsyncWi
                     break;
                 }
                 let Some(shared) = weak.upgrade() else { break };
-                cx.update(|window, _| shared.show_frame(window))?;
+                cx.update(|window, cx| shared.show_frame(window, cx))?;
             }
             event = events.next() => {
                 let Some(event) = event else { break };
@@ -325,13 +351,21 @@ impl Shared {
         if width == 0 || height == 0 { (800, 600) } else { (width, height) }
     }
 
-    /// Lays the page out at the element's size, once it changed.
-    pub(crate) fn sync_size(&self) {
-        let size = self.css_size_for_bounds();
-        if self.css_size.replace(size) != size
-            && let Some(target) = self.target.borrow().as_ref()
-        {
-            target.send("Emulation.setDeviceMetricsOverride", target::metrics(size, target.browser().scale()));
+    /// Lays the page out at the element's size and renders it at the
+    /// window's scale, once either changed (a resize; a move to a monitor
+    /// with another scale). Nothing is sent before the page exists: it opens
+    /// at what is current then.
+    pub(crate) fn sync_metrics(&self) {
+        let target = self.target.borrow();
+        let Some(target) = target.as_ref() else { return };
+        let wanted = (self.css_size_for_bounds(), self.window_scale.get());
+        let before = self.metrics.replace(wanted);
+        if before != wanted {
+            if before.1 != wanted.1 {
+                log::debug!("preview: the window's scale is now {}; rendering at {}", wanted.1, target.browser().screen_for(wanted.1).scale);
+            }
+            target.set_metrics(wanted.0, wanted.1);
+            self.metrics_changed.set(Instant::now());
         }
     }
 
@@ -371,11 +405,44 @@ impl Shared {
         .detach();
     }
 
-    /// Tells Chrome whether the page has the keyboard, so it shows its
-    /// caret and focus rings only then.
+    /// Restarts the screencast (which sends the current frame) if no frame
+    /// is shown in a moment.
+    fn refresh_frame_unless_shown(&self, cx: &mut App) {
+        if self.refresh_due.replace(true) {
+            return;
+        }
+        let (before, this) = (self.shown.get(), self.this.clone());
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+            let Some(shared) = this.upgrade() else { return };
+            shared.refresh_due.set(false);
+            if shared.shown.get() == before && shared.screencasting.get() {
+                shared.send("Page.stopScreencast", json!({}));
+                shared.send("Page.startScreencast", screencast_params());
+            }
+        })
+        .detach();
+    }
+
+    /// Tells Chrome whether the page has the keyboard (focused, in the
+    /// active window), so it shows its caret and focus rings only then. A
+    /// page that loses it gets the release of every key still down, or it
+    /// would see them held forever.
     pub(crate) fn sync_focus(&self, focused: bool) {
         if self.page_focused.replace(focused) != focused {
             self.send("Emulation.setFocusEmulationEnabled", json!({ "enabled": focused }));
+            if !focused {
+                self.release_keys();
+            }
+        }
+    }
+
+    fn release_keys(&self) {
+        let held: Vec<gpui_kit::Keystroke> = self.keys_down.borrow_mut().drain().map(|(_, k)| k).collect();
+        for keystroke in held {
+            if let Some(params) = keys::key_up(&keystroke) {
+                self.notify("Input.dispatchKeyEvent", params);
+            }
         }
     }
 
@@ -430,8 +497,17 @@ impl Shared {
     }
 
     /// Shows the newest decoded frame.
-    fn show_frame(&self, window: &mut Window) {
+    fn show_frame(&self, window: &mut Window, cx: &mut App) {
         let Some(frame) = self.target.borrow().as_ref().and_then(|t| t.frames().take()) else { return };
+        // While the page's window moves to a screen of another scale, a
+        // frame or two come distorted: skipped, and the screencast asked
+        // for a fresh one if none follows (a still page sends no more).
+        if !frame.metadata.fits(frame.width, frame.height) && self.metrics_changed.get().elapsed() < METRICS_SETTLE {
+            log::trace!("preview: skipped a {}×{} frame caught between two scales", frame.width, frame.height);
+            self.refresh_frame_unless_shown(cx);
+            return;
+        }
+        self.shown.set(self.shown.get() + 1);
         let shown = Instant::now();
         self.stats.borrow_mut().record(&frame, shown);
         self.texture.borrow_mut().upload(frame, window);
@@ -479,18 +555,17 @@ impl Shared {
                     // Chrome shows the address as the title of a page without one.
                     let title = if title == url || url.ends_with(title) { "" } else { title };
                     report(&self.events, EngineEvent::TitleChanged(title.to_owned()));
-                } else if event.method == "Target.targetCreated"
-                    && info["type"] == "page"
-                    && own.is_some()
-                    && info["openerId"].as_str() == own.as_deref()
-                {
-                    // A popup this page opened: `Page.windowOpen` reported where to.
-                    if let Some(target) = self.target.borrow().as_ref() {
-                        target.browser().connection().send(None, "Target.closeTarget", json!({ "targetId": id }));
-                    }
+                } else if event.method == "Target.targetCreated" && info["type"] == "page" && own.is_some() {
+                    self.new_page(id, info["openerId"].as_str(), cx);
                 }
             }
-            "Page.windowOpen" => report(&self.events, EngineEvent::NewWindowRequested(event.str("url").to_owned())),
+            "Page.windowOpen" => {
+                let url = event.str("url").to_owned();
+                if let Some(target) = self.target.borrow().as_ref() {
+                    target.browser().note_window_open(&url);
+                }
+                report(&self.events, EngineEvent::NewWindowRequested(url));
+            }
             "Runtime.bindingCalled" if event.str("name") == target::CURSOR_BINDING => {
                 let cursor = css_cursor(event.str("payload"));
                 if self.cursor.replace(cursor) != cursor {
@@ -510,6 +585,70 @@ impl Shared {
             }
             _ => {}
         }
+    }
+
+    /// A page this preview didn't make appeared in the browser. Chrome makes
+    /// one for `window.open` and `target="_blank"` (reported by
+    /// `Page.windowOpen`), and also for a middle-click or a link without an
+    /// opener, which nothing reports. None of them is shown, so each is
+    /// closed here, once its address is known routed as a new window unless
+    /// that was reported already. Other previews' pages, and popups of
+    /// theirs, are theirs.
+    fn new_page(&self, id: &str, opener: Option<&str>, cx: &mut App) {
+        let Some((browser, own)) = self.target.borrow().as_ref().map(|t| (t.browser().clone(), t.id().to_owned())) else { return };
+        if id == own {
+            return;
+        }
+        match opener {
+            Some(opener) if opener == own => {
+                // A popup this page opened: `Page.windowOpen` reported where to.
+                browser.take_window_open(None);
+                browser.connection().send(None, "Target.closeTarget", json!({ "targetId": id }));
+                return;
+            }
+            Some(opener) if browser.is_own(opener) => return,
+            _ => {}
+        }
+        // Possibly a preview's page whose creation hasn't answered yet:
+        // decided once its address is known, or after a while.
+        if browser.is_own(id) || !browser.claim_stray(id, &own) {
+            return;
+        }
+        let (id, events) = (id.to_owned(), self.events.clone());
+        cx.spawn(async move |cx| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(3);
+            let url = loop {
+                if browser.is_own(&id) {
+                    browser.release_stray(&id);
+                    return;
+                }
+                let Ok(info) = browser.connection().call(None, "Target.getTargetInfo", json!({ "targetId": id })).await else {
+                    // Gone already.
+                    browser.release_stray(&id);
+                    return;
+                };
+                let url = info["targetInfo"]["url"].as_str().unwrap_or_default();
+                if !url.is_empty() && url != "about:blank" {
+                    break Some(url.to_owned());
+                }
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+            };
+            if browser.is_own(&id) || (url.is_none() && browser.is_creating()) {
+                browser.release_stray(&id);
+                return;
+            }
+            if let Some(url) = url
+                && !browser.take_window_open(Some(&url))
+            {
+                report(&events, EngineEvent::NewWindowRequested(url));
+            }
+            browser.connection().send(None, "Target.closeTarget", json!({ "targetId": id }));
+            browser.release_stray(&id);
+        })
+        .detach();
     }
 
     /// JavaScript's `alert`, `confirm` and `prompt` as Orbit dialogs.
@@ -653,25 +792,48 @@ impl Shared {
         let guid = params["guid"].as_str().unwrap_or_default();
         match params["state"].as_str() {
             Some("completed") => {
-                let Some(name) = self.downloads.borrow_mut().remove(guid) else { return };
-                let Some(dir) = dirs::download_dir() else { return };
-                let path: PathBuf = dir.join(&name);
-                let note = Notification::info(format!("Saved “{name}” to your Downloads folder."))
-                    .title("Downloaded from the preview")
-                    .action(move |_, _, _| {
-                        let path = path.clone();
-                        Button::new("preview-download-show")
-                            .small()
-                            .label("Show in folder")
-                            .on_click(move |_, _, cx| cx.reveal_path(&path))
+                let Some(suggested) = self.downloads.borrow_mut().remove(guid) else { return };
+                let (Some(dir), Some(staging)) = (dirs::download_dir(), self.staging_dir()) else { return };
+                let staged = staging.join(guid);
+                let handle = window.window_handle();
+                cx.spawn(async move |cx| {
+                    let to = dir.clone();
+                    let name = suggested.clone();
+                    let delivered = cx.background_spawn(async move { downloads::deliver(&staged, &to, &name) }).await;
+                    let _ = handle.update(cx, |_, window, cx| match delivered {
+                        Ok(path) => {
+                            let note = Notification::info(downloads::notice(&path, &dir, &suggested))
+                                .title("Downloaded from the preview")
+                                .action(move |_, _, _| {
+                                    let path = path.clone();
+                                    Button::new("preview-download-show")
+                                        .small()
+                                        .label("Show in folder")
+                                        .on_click(move |_, _, cx| cx.reveal_path(&path))
+                                });
+                            window.push_notification(note, cx);
+                        }
+                        Err(err) => window.push_notification(
+                            Notification::error(format!("Couldn’t save “{suggested}” to your Downloads folder: {err}."))
+                                .title("Download failed"),
+                            cx,
+                        ),
                     });
-                window.push_notification(note, cx);
+                })
+                .detach();
             }
             Some("canceled") => {
                 self.downloads.borrow_mut().remove(guid);
+                if let Some(staging) = self.staging_dir() {
+                    let _ = std::fs::remove_file(staging.join(guid));
+                }
             }
             _ => {}
         }
+    }
+
+    fn staging_dir(&self) -> Option<PathBuf> {
+        self.target.borrow().as_ref().map(|t| t.browser().staging_dir().to_owned())
     }
 
     fn set_mode(&self, mode: CaptureMode) {
@@ -717,6 +879,10 @@ impl Shared {
         .detach();
     }
 }
+
+/// How long after new metrics a distorted frame is taken for one of the
+/// old metrics (and skipped) rather than what the page shows.
+const METRICS_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `Page.startScreencast` parameters: JPEG (PNG costs Chrome ~5× the
 /// encoding time), every frame.

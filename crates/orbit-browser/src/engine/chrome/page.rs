@@ -182,12 +182,13 @@ impl FrameStats {
 
 impl Shared {
     fn mouse_button(&self, kind: &str, button: MouseButton, position: Point<Pixels>, modifiers: Modifiers, clicks: usize) {
-        let bit = button_bit(button);
-        let pressed = match kind {
-            "mousePressed" => self.pressed.get() | bit,
-            _ => self.pressed.get() & !bit,
-        };
+        let pressed = buttons_after(kind, self.pressed.get(), button);
         self.pressed.set(pressed);
+        if kind == "mousePressed"
+            && let Some(target) = self.target.borrow().as_ref()
+        {
+            target.browser().pressed_in(target.id());
+        }
         let (x, y) = self.css_point(position);
         self.notify(
             "Input.dispatchMouseEvent",
@@ -196,7 +197,7 @@ impl Shared {
                 "x": x,
                 "y": y,
                 "button": button_name(button),
-                "buttons": if kind == "mousePressed" { pressed } else { pressed | bit } ,
+                "buttons": pressed,
                 "clickCount": clicks.max(1),
                 "modifiers": keys::modifier_bits(&modifiers),
             }),
@@ -287,14 +288,14 @@ impl Shared {
         }
         if let Some(params) = keys::key_down(keystroke, event.is_held) {
             self.notify("Input.dispatchKeyEvent", params);
-            self.keys_down.borrow_mut().insert(keystroke.key.clone());
+            self.keys_down.borrow_mut().insert(keystroke.key.clone(), keystroke.clone());
             // Handled: the platform must not type the character again.
             cx.stop_propagation();
         }
     }
 
     pub(crate) fn key_up(&self, event: &KeyUpEvent, cx: &mut App) {
-        if self.keys_down.borrow_mut().remove(&event.keystroke.key)
+        if self.keys_down.borrow_mut().remove(&event.keystroke.key).is_some()
             && let Some(params) = keys::key_up(&event.keystroke)
         {
             self.notify("Input.dispatchKeyEvent", params);
@@ -350,6 +351,14 @@ fn drag_region(start: Point<Pixels>, end: Point<Pixels>, page: Bounds<Pixels>) -
         origin: point(f32::from(left - page.left()), f32::from(top - page.top())),
         size: size(width, height),
     })
+}
+
+/// The buttons down after a press or release of `button` (DevTools bits):
+/// what `Input.dispatchMouseEvent` reports as `buttons`. A release no longer
+/// counts the button released, as in a browser's own `MouseEvent.buttons`.
+fn buttons_after(kind: &str, before: u8, button: MouseButton) -> u8 {
+    let bit = button_bit(button);
+    if kind == "mousePressed" { before | bit } else { before & !bit }
 }
 
 fn button_bit(button: MouseButton) -> u8 {
@@ -484,7 +493,8 @@ impl Element for PageElement {
         _: &mut App,
     ) -> Hitbox {
         self.shared.bounds.set(bounds);
-        self.shared.sync_size();
+        self.shared.window_scale.set(window.scale_factor());
+        self.shared.sync_metrics();
         window.insert_hitbox(bounds, HitboxBehavior::Normal)
     }
 
@@ -520,7 +530,8 @@ impl Element for PageElement {
         if let Some(input) = shared.input.borrow().clone() {
             window.handle_input(&shared.focus, ElementInputHandler::new(bounds, input), cx);
         }
-        shared.sync_focus(shared.focus.is_focused(window));
+        // Switching to another app takes the keyboard too (GPUI repaints then).
+        shared.sync_focus(shared.focus.is_focused(window) && window.is_window_active());
         let cursor = match shared.mode.get() {
             CaptureMode::None => shared.cursor.get(),
             CaptureMode::Element | CaptureMode::Region => CursorStyle::Crosshair,
@@ -602,6 +613,17 @@ fn register_mouse(shared: Rc<Shared>, hitbox: Hitbox, window: &mut Window) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_reports_the_buttons_still_down() {
+        let pressed = buttons_after("mousePressed", 0, MouseButton::Left);
+        assert_eq!(pressed, 1);
+        let both = buttons_after("mousePressed", pressed, MouseButton::Right);
+        assert_eq!(both, 3);
+        assert_eq!(buttons_after("mouseReleased", both, MouseButton::Left), 2, "the right button is still down");
+        assert_eq!(buttons_after("mouseReleased", 2, MouseButton::Right), 0);
+        assert_eq!(buttons_after("mouseReleased", 0, MouseButton::Middle), 0);
+    }
 
     #[test]
     fn a_drag_selects_inside_the_page_and_a_click_takes_the_view() {
