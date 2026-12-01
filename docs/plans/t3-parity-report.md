@@ -1,8 +1,8 @@
 # T3 parity: final report
 
 The plan is [t3-parity-prompt.md](t3-parity-prompt.md). The work is on branch
-`fix/issues-and-ui-polish`: 216 commits since `4e3180e` (301 files, about
-51,800 lines added), not pushed. Each work package was built in its own
+`fix/issues-and-ui-polish`: 271 commits since `4e3180e` (306 files, about
+55,500 lines added), not pushed. Each work package was built in its own
 worktree by one agent, reviewed and fixed by a second, then merged here and
 checked as a whole.
 
@@ -12,18 +12,21 @@ checked as a whole.
 | --- | --- |
 | P0 rows open | 0 of 57 |
 | P1 rows | 198 Done, 2 Partial with a written reason (see "Still open"), 0 Missing |
-| PARITY summary | 623 rows: 298 Done, 66 Partial, 246 Missing (all P2), 13 N/A; recomputed by `scripts/parity-summary.sh` |
+| PARITY summary | 623 rows: 301 Done, 66 Partial, 243 Missing (all P2), 13 N/A; recomputed by `scripts/parity-summary.sh` |
 | `cargo test --workspace` | passes. Five timing tests can fail under heavy load and pass when run alone (listed below) |
 | `cargo clippy --workspace --all-targets` | no warnings |
 | Benchmarks | within a few percent of before the work ([BENCHMARKS.md](../BENCHMARKS.md), "After the T3 parity work") |
-| Log schema / protocol | schema 6 (schemas 4 and 5 still read, through `legacy::v5`); protocol 20 |
+| Log schema / protocol | schema 6 (schemas 4 and 5 still read, through `legacy::v5`); protocol 21 |
 
 Tests that can fail under load and pass alone:
 `instance::tests::a_second_launch_reaches_the_first`,
 `engine::tests::status::terminal_hooks_reach_the_thread_and_unknown_tokens_do_not`,
 `tests/git.rs watcher_coalesces_bursts_and_ignores_noise`,
 `tests/forge.rs links_follow_the_branch_and_can_be_made_and_removed_by_hand`,
-`git::worktree::tests::ports_skip_taken_blocks` (it probes real ports).
+`git::worktree::tests::ports_skip_taken_blocks` (it probes real ports),
+`engine::tests::worktrees::cleanup_policies_preview_then_remove_only_what_they_allow`,
+and orbit-browser's `a_real_chrome_loads_draws_and_takes_a_click` (it drives
+the installed Chrome, and is skipped where there is none).
 
 ## What changed, per package
 
@@ -171,6 +174,40 @@ with Orbit, crashes included.
 - Paste into the terminal instead of run.
 - Ctrl/Cmd+Shift+O for Add project.
 
+**Batch 5, the open decisions built.**
+
+- **Themes:**
+  - Each bundled theme file is one card: Catppuccin with four orbs, Tokyo Night with its variants. A custom file or a plugin is also one card.
+  - Each orb names its variant in a tooltip and an accessible label.
+  - The palette's Change theme shows one row per family. A search also lists matching variants ("mocha" finds Catppuccin Mocha).
+- **One rule for one-mode themes:** a pick from a card or the palette sets that mode's theme and never changes the color scheme. If the window shows the other mode, a notice says so and offers "Use dark now" (or light).
+- **Theme editor:** leaving with unsaved changes asks "Discard changes to "<name>"?" (Discard / Keep editing). This applies to Escape, Cancel, the X and the editor's own key. With no changes it closes at once. Escape while the pointer only rests on a theme card ends the preview without leaving Settings.
+- **Keyboard:** each key the bindings file changed has its own undo button: "Reset to Ctrl+I", or "Remove these keys" for an added binding. The row's "Reset to default" stays when one key reset would not restore the whole command.
+- **Agents:**
+  - A "Check for new versions" switch, on by default. Off, the engine makes no automatic npm or registry calls, while Check again still works. It is kept in `providers.bin`, whose format has a migration.
+  - `/compact` works for Codex (`thread/compact/start`) and OpenCode (session summarize) as well as Claude.
+- **Chrome preview:**
+  - Each page follows its window's display scale live, with no restart.
+  - Released mouse buttons are reported correctly.
+  - Keys held when the page loses focus are released.
+  - Middle-click pages are closed or routed instead of staying hidden.
+  - A download whose name is taken is saved under a free name, with a notice naming the file. This fixes a bug: before, Chrome wrote over the existing file.
+- **New project:** when `git init` fails, the empty folder Orbit made is removed and the reason is shown.
+- **Side chats:**
+  - A side chat's approval or question is in the Inbox as "Side chat · <thread>", counts toward the badge and notifications, and opens its thread with the side panel on it.
+  - A side chat closed unused is deleted.
+  - Archiving a thread archives its side chats, and unarchiving brings them back.
+  - Deleting a thread deletes its side chats and the automations that continue it. The confirmation names them.
+  - A side chat gets its thread's restrictions (lower access, plan mode), never more freedom.
+- **Other:**
+  - Home shows the sidebar's glyph for a failure you have seen.
+  - Viewed marks in a pull request's Code tab last across restarts, and carry over to a new commit where the file's change is the same. Marks older than 30 days are dropped.
+  - The quit confirmation names the agents that stop, and promises a continued turn only where Settings allows it.
+  - The review turn picker names turns not paged in yet.
+  - The Hosts page's state lines use the description style.
+  - A pinned project's pin no longer shortens its name.
+  - Emoji project icons fall back to the project's monogram where the system's only emoji font is `COLR` version 1. GPUI on Linux can't draw that format; it is Fedora's default font, and before this the icon showed as a blank square.
+
 ## Skipped, and why
 
 - **History paging still reads the whole log on the host:** the store reads all of it (about 4 ms for 13,000 items) and sends only the page. Reading backwards from disk needs a new log frame format.
@@ -180,7 +217,6 @@ with Orbit, crashes included.
 - **DevTools for Chrome pages:** Chrome's inspector can reach a headless page only over a debugging port, which any program on the computer could then use.
 - **Snap and Flatpak Chrome:** Flatpak doesn't pass the pipe, and Snap confinement hides Orbit's data folder.
 - **Screen recording:** only screenshots.
-- **`/compact` for Codex and OpenCode:** each compacts through its own server call, which needs a new provider operation.
 - **"from {child}" on a subagent's approval:** not done.
 - **Downloading binary-only ACP agents:** this needs streamed downloads, checksums and archive extraction with path checks, which is a security surface of its own. These agents say "Install … first".
 - **An `orbit` CLI command for providers:** CLI commands are also MCP tools for agents, and agents should not set their own secrets or start updaters.
@@ -188,6 +224,10 @@ with Orbit, crashes included.
 - **Click-to-inspect on the real window:** GPUI hit testing knows elements, not which theme role painted them. The editor inspects a labelled sample instead.
 - **Open VSX theme search:** not in the plan's spec.
 - **Unassigning keys and editing `when` clauses on the Keyboard page:** the file still supports both.
+- **The theme editor's X button from the keyboard:** a mouse click on X asks before discarding, but Tab to X and Enter closes the sheet at once. GPUI Kit's Sheet has no way to stop a close.
+- **A waiting side chat on its thread's sidebar row:** the Inbox, badge and notifications count it, but the thread's row doesn't move to "Needs you". That needs a derived attention state in the sidebar's grouping.
+- **Chrome older than about 2024:** without `--screen-info` its pages render at scale 1 (correct size, blurry on HiDPI). The installed Chrome is 158.
+- **Emoji in message text on such systems:** only project icons fall back; text emoji still draw blank until GPUI's Linux renderer supports `COLR` version 1.
 
 ## Still open (P1 rows not Done)
 
@@ -196,7 +236,7 @@ with Orbit, crashes included.
 
 ## Product decisions
 
-Already made by you:
+Made by you:
 
 - The base font is 15px.
 - No contrast slider.
@@ -207,38 +247,43 @@ Already made by you:
 - Claude's "Always" applies only Claude's own suggestions.
 - Code blocks are typed into the terminal, not run.
 - Ctrl+Shift+O adds a project.
+- Preview in the installed Chrome over the DevTools pipe.
 
-Waiting for you:
+Made on your instruction ("choose the best UI/UX"). Built in batch 5 (above):
 
-1. Automatic update checks contact registry.npmjs.org and the ACP registry hourly and when an agent is found, with no setting to turn them off. Add one?
-2. Keyboard page reset is per command (all its keys), not per key.
-3. Keyboard conflicts are flagged only for the same keys in the same context. A context binding that overrides a global one counts as precedence, not a conflict.
-4. Theme families are grouped by name, so Catppuccin's four variants and Tokyo Night's three are separate one-mode cards. Group them by file instead?
-5. Clicking a one-mode theme's card sets only its half, while picking it in the palette also switches the mode so the pick shows.
-6. Custom themes are listed right after Orbit's, not last as in T3.
-7. Escape or Cancel in the theme editor drops edits without asking.
-8. The page is still named "Agents", not T3's "Providers".
-9. Agent cards have a sixth status, "Not working", for an agent that is installed but fails its probe.
-10. Should a release build register `orbit://` links on its first start without asking (what it does now, unless another app already handles them), or only from the Settings button?
-11. Chrome keeps the display scale it started with. If Orbit moves to a monitor with a different scale, pages stay at the old scale until every preview has been closed. Should Chrome restart instead?
-12. The workspace's dev profile builds `zune-jpeg` and `base64` optimized (opt-level 3), so debug builds decode preview frames in 4 ms instead of 43 ms. Keep it?
-13. From earlier batches:
-    - Side-chat approvals in the Inbox.
-    - Home's glyph for a failure you have seen.
-    - Whether "viewed" marks persist.
-    - Pinning a project (needs a logged field).
-    - The format of "Copy prompt link".
-    - A "New project" flow.
-    - Client-side decorations on X11.
-    - What the quit confirmation covers.
-    - The Fleet chord (Ctrl+Alt+F) and the effort keys.
+- An update-check switch.
+- Theme families by file.
+- One rule for one-mode picks.
+- The editor asks before discarding.
+- A reset per key.
+- Chrome follows the scale live.
+- Side chats in the Inbox, with their lifecycle.
+- Home's seen-failure glyph.
+- Viewed marks persist.
+- Accurate quit wording.
+
+Kept as they are:
+
+| Decision | Reason |
+| --- | --- |
+| The page stays "Agents" | Orbit says "agent" everywhere |
+| The "Not working" status stays | A broken agent must not read as Ready |
+| Keyboard conflicts flagged only for the same keys in the same context | A context binding over a global one is deliberate |
+| Custom themes right after Orbit's | Themes you made stay in view |
+| A release build registers `orbit://` on first start unless another app handles it | Same as other desktop apps; the Settings button stays |
+| `zune-jpeg` and `base64` optimized in debug builds | Debug previews decode frames in 4 ms instead of 43 ms |
+| X11 keeps the window manager's title bar | It matches the desktop; client-side decorations only on Wayland |
+| The quit confirmation asks only when quitting stops agents | Agents the background host keeps are not at risk |
+| Fleet on Ctrl+Alt+F | No clash |
 
 ## Screenshots
 
 Every settings page in light and dark is in `.dev/shots/final/` (open
 `index.html` there), plus the Chrome preview with the agent banner
 (`banner-x11-*` and `banner-wayland-*`). The folder is not committed: it is local to this
-machine. Per-package before and after shots are in `.dev/shots/<package>/`.
+machine. Per-package before and after shots are in `.dev/shots/<package>/`
+(batch 5: `wp14-themes-keys`, `wp15-agents-preview`, `wp16-inbox-threads`;
+`wp16-inbox-threads/home-dark-before.png` is mislabeled and is really light).
 The final captures use stand-in agent CLIs and a temporary home folder, so
 no real account appears. Some earlier per-package captures of the Agents
 page (in `.dev/shots/wp9-settings/` and `wp8-providers-engine/`) do show the
