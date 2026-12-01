@@ -56,6 +56,9 @@ pub struct ShellPrefs {
     /// keep each line whole and scroll sideways. A reply's own toggle
     /// overrides it while the thread is open.
     pub wrap_code: bool,
+    /// A release build offered to open `orbit://` links already
+    /// (`crate::url_scheme`): it does so once.
+    pub url_scheme_offered: bool,
 }
 
 /// Font families by role; an empty name means the theme's own.
@@ -120,6 +123,7 @@ impl Default for ShellPrefs {
             sidebar_projects: Vec::new(),
             fonts: FontPrefs::default(),
             wrap_code: true,
+            url_scheme_offered: false,
         }
     }
 }

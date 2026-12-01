@@ -85,6 +85,7 @@ pub(super) fn general() -> SettingPage {
             crate::host::settings_group(),
         ])
         .groups(crate::display::settings_groups())
+        .groups(crate::url_scheme::settings_groups())
 }
 
 pub(super) fn chat() -> SettingPage {

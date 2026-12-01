@@ -60,6 +60,7 @@ mod regions;
 mod ui;
 mod usage;
 mod update;
+mod url_scheme;
 mod voice;
 
 use gpui_kit::component::TitleBar;
@@ -155,6 +156,9 @@ fn main() {
     #[cfg(not(target_os = "linux"))]
     let app = gpui_kit::application();
 
+    // macOS hands `orbit://` links to the running app rather than to a new
+    // process: they join the launches handed over.
+    app.on_open_urls(instance.url_opener());
     app.with_assets(assets::OrbitAssets).run(move |cx| {
         gpui_kit::init(cx);
         display::init(cx);
@@ -327,6 +331,7 @@ fn main() {
                     }
                     diagnostics::on_window_open(window, cx);
                     update::on_window_open(window, cx);
+                    url_scheme::on_start(cx);
                     voice::on_window_open(window, cx);
                 });
                 cx.spawn(async move |cx| {

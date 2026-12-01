@@ -4,6 +4,8 @@
   dist/orbit-<version>-<target>.zip with orbit-desktop.exe (the app), orbit.exe (the CLI), orbitd.exe,
   orbit-hook.exe (what agents' hooks run inside Orbit's terminals; it must sit next to the app) and README.md.
   The finished archive is checked: every executable must be in it.
+  There is no installer: orbit:// links are registered for the user (HKCU\Software\Classes\orbit) by
+  the app itself on its first start, or from Settings > General > Links (crates/orbit-app/src/url_scheme.rs).
 
 .EXAMPLE
   ./scripts/bundle.ps1

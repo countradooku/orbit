@@ -2,7 +2,8 @@
 # Builds Orbit in release mode and packages it for the current OS:
 #
 #   Linux:  dist/orbit-<version>-<target>.tar.gz   (orbit-desktop, orbit, orbitd,
-#                                                   orbit-hook, dev.orbit.Orbit.desktop)
+#                                                   orbit-hook, dev.orbit.Orbit.desktop,
+#                                                   which handles orbit:// links)
 #   macOS:  dist/orbit-<version>-<target>.zip      (Orbit.app; orbit, orbitd and
 #                                                   orbit-hook inside Contents/MacOS)
 #
@@ -94,6 +95,16 @@ case "$target" in
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Orbit transcribes your dictation on this Mac. Audio never leaves the computer.</string>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+  <!-- orbit:// links (a pairing link, a thread) open Orbit; Launch Services
+       registers the scheme from here, and the app receives the links through
+       on_open_urls (crates/orbit-app/src/url_scheme.rs). -->
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>dev.orbit.Orbit</string>
+      <key>CFBundleURLSchemes</key><array><string>orbit</string></array>
+    </dict>
+  </array>
 </dict>
 </plist>
 EOF
@@ -175,16 +186,19 @@ PLIST
     for exe in "${helpers[@]}"; do cp "$bin/$exe" "$dir/"; done
     # Named after the window's app_id, which Wayland compositors match to a
     # desktop entry by file name (and the dock badge's application:// URI);
-    # StartupWMClass does the same on X11.
+    # StartupWMClass does the same on X11. MimeType makes it a handler of
+    # orbit:// links; a release build also writes one with its own path
+    # under ~/.local/share/applications on its first start (url_scheme.rs).
     cat > "$dir/dev.orbit.Orbit.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Orbit
 Comment=A native control surface for coding agents
-Exec=orbit-desktop
+Exec=orbit-desktop %U
 Terminal=false
 Categories=Development;
 StartupWMClass=dev.orbit.Orbit
+MimeType=x-scheme-handler/orbit;
 EOF
     archive="$out/$name.tar.gz"
     tar -C "$stage" -czf "$archive" "$name"
