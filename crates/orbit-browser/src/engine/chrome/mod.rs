@@ -89,6 +89,10 @@ pub(crate) struct Shared {
     metrics_changed: Cell<Instant>,
     /// Frames shown so far.
     shown: Cell<u64>,
+    /// A fresh frame is due to be asked for if none is shown
+    /// ([`Self::refresh_frame_unless_shown`]): one request for a run of
+    /// skipped frames, not one each.
+    refresh_due: Cell<bool>,
     /// The window's device scale, as last painted.
     window_scale: Cell<f32>,
     visible: Cell<bool>,
@@ -139,6 +143,7 @@ impl Engine {
             metrics: Cell::new(((0, 0), scale)),
             metrics_changed: Cell::new(Instant::now()),
             shown: Cell::new(0),
+            refresh_due: Cell::new(false),
             window_scale: Cell::new(scale),
             visible: Cell::new(true),
             screencasting: Cell::new(true),
@@ -400,10 +405,14 @@ impl Shared {
     /// Restarts the screencast (which sends the current frame) if no frame
     /// is shown in a moment.
     fn refresh_frame_unless_shown(&self, cx: &mut App) {
+        if self.refresh_due.replace(true) {
+            return;
+        }
         let (before, this) = (self.shown.get(), self.this.clone());
         cx.spawn(async move |cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
             let Some(shared) = this.upgrade() else { return };
+            shared.refresh_due.set(false);
             if shared.shown.get() == before && shared.screencasting.get() {
                 shared.send("Page.stopScreencast", json!({}));
                 shared.send("Page.startScreencast", screencast_params());
