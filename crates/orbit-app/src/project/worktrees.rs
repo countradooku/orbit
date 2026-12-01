@@ -3,7 +3,8 @@
 //! * **Deleting a thread** says what happens to its worktree: removed with
 //!   it (a checkbox, on by Settings › Maintenance unless it has
 //!   uncommitted changes), kept because another thread works in it, and how
-//!   many uncommitted changes go with it.
+//!   many uncommitted changes go with it. It names what goes with the
+//!   thread: its side chats and the automations that continue it.
 //! * **Settings › Maintenance** previews what the cleanup policies would
 //!   remove now ("Would remove 3 worktrees, 1.2 GB"), and cleans up on
 //!   request. The preview is read again when the policies change and when
@@ -17,12 +18,13 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::notification::Notification;
 use crate::settings::kit::SettingItem;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
 
 use crate::app_state::AppState;
+use crate::assets::Lucide;
 use crate::thread::display_title;
 
 /// Candidates the preview lists by name; the rest are counted.
@@ -39,8 +41,9 @@ pub fn confirm_delete(app: Entity<AppState>, thread: &Thread, window: &mut Windo
         return;
     }
     let title = display_title(thread).to_owned();
+    let extras = delete_extras(app.read(cx).state(), &[id]);
     let Some(path) = thread.workspace.worktree.clone() else {
-        open_delete(app, id, title, None, window, cx);
+        open_delete(app, id, title, None, extras, window, cx);
         return;
     };
     let state = app.read(cx).state();
@@ -62,9 +65,59 @@ pub fn confirm_delete(app: Entity<AppState>, thread: &Thread, window: &mut Windo
                 _ => 0,
             };
             let worktree = DeleteWorktree { branch, sharing, changed };
-            cx.update(|window, cx| open_delete(app, id, title, Some(worktree), window, cx)).ok();
+            cx.update(|window, cx| open_delete(app, id, title, Some(worktree), extras, window, cx)).ok();
         })
         .detach();
+}
+
+/// What deleting threads takes with them: their side chats, and the
+/// automations that continue them (the engine removes those, as they would
+/// only skip from then on).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct DeleteExtras {
+    pub side_chats: Vec<String>,
+    pub automations: Vec<String>,
+}
+
+impl DeleteExtras {
+    pub fn is_empty(&self) -> bool {
+        self.side_chats.is_empty() && self.automations.is_empty()
+    }
+
+    /// "2 side chats and 1 automation", for a dialog about several threads.
+    pub fn summary(&self) -> Option<String> {
+        let part = |n: usize, one: &str, many: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            n => Some(format!("{n} {many}")),
+        };
+        let parts: Vec<String> = [
+            part(self.side_chats.len(), "side chat", "side chats"),
+            part(self.automations.len(), "automation that continues them", "automations that continue them"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(" and "))
+    }
+}
+
+/// [`DeleteExtras`] for deleting `threads`, oldest side chat first.
+pub(crate) fn delete_extras(state: &orbit_net::state::ClientState, threads: &[ThreadId]) -> DeleteExtras {
+    let mut sides: Vec<&Thread> =
+        state.threads.values().filter(|t| t.side && t.parent.is_some_and(|p| threads.contains(&p))).collect();
+    sides.sort_by_key(|t| t.created_ms);
+    let side_chats = sides
+        .into_iter()
+        .map(|t| if t.title.trim().is_empty() { "Untitled side chat".to_owned() } else { t.title.clone() })
+        .collect();
+    let automations = state
+        .automations
+        .iter()
+        .filter(|a| matches!(a.spec.target, RunTarget::Thread(t) if threads.contains(&t)))
+        .map(|a| a.spec.name.clone())
+        .collect();
+    DeleteExtras { side_chats, automations }
 }
 
 /// What the delete dialog says about the thread's worktree.
@@ -76,14 +129,51 @@ struct DeleteWorktree {
     changed: u32,
 }
 
-fn open_delete(app: Entity<AppState>, id: ThreadId, title: String, worktree: Option<DeleteWorktree>, window: &mut Window, cx: &mut App) {
+fn open_delete(
+    app: Entity<AppState>,
+    id: ThreadId,
+    title: String,
+    worktree: Option<DeleteWorktree>,
+    extras: DeleteExtras,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let remove = Rc::new(Cell::new(remove_by_default(crate::settings::get(cx).maintenance.worktrees.with_thread, worktree.as_ref())));
     window.open_alert_dialog(cx, move |alert, _, cx| {
         let (app, remove, worktree) = (app.clone(), remove.clone(), worktree.clone());
         let theme = cx.theme().clone();
+        // What goes with it, named: side chats, then automations.
+        let goes = |icon: Lucide, kind: &str, name: &str| {
+            h_flex()
+                .gap_2()
+                .child(Icon::new(icon).xsmall().text_color(theme.muted_foreground))
+                .child(div().flex_1().min_w_0().truncate().child(format!("{kind} “{name}”")))
+        };
+        let also = (!extras.is_empty()).then(|| {
+            v_flex()
+                .gap_1()
+                .child("Also deleted:")
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .pl_3()
+                        .border_l_2()
+                        .border_color(theme.border)
+                        .children(extras.side_chats.iter().map(|name| goes(Lucide::MessagesSquare, "Side chat", name)))
+                        .children(extras.automations.iter().map(|name| goes(Lucide::CalendarClock, "Automation", name))),
+                )
+                .when(!extras.automations.is_empty(), |el| {
+                    el.child(div().text_sm().text_color(theme.muted_foreground).child(if extras.automations.len() == 1 {
+                        "The automation continues this thread, so it would have nothing left to run in."
+                    } else {
+                        "The automations continue this thread, so they would have nothing left to run in."
+                    }))
+                })
+        });
         let body = v_flex()
             .gap_3()
             .child("Its messages, attachments and checkpoints are removed from this computer.")
+            .children(also)
             .map(|el| match &worktree {
                 None => el.child("Files in your project are not touched."),
                 Some(DeleteWorktree { sharing: Some(other), .. }) => {
@@ -328,8 +418,46 @@ fn clean_now(app: &Entity<AppState>, window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's `test` attribute would shadow the built-in one.
-    use super::{DeleteWorktree, preview_line, remove_by_default, worktree_consequence};
-    use orbit_proto::{CleanupCandidate, CleanupReason, WorktreeCleanupReport};
+    use super::{DeleteWorktree, delete_extras, preview_line, remove_by_default, worktree_consequence};
+    use orbit_net::state::ClientState;
+    use orbit_proto::{Automation, AutomationId, AutomationSpec, CleanupCandidate, CleanupReason, RunTarget, Thread, ThreadId, WorktreeCleanupReport};
+
+    #[test]
+    fn the_dialog_names_the_side_chats_and_automations_that_go_too() {
+        let mut state = ClientState::default();
+        let parent = Thread { id: ThreadId::new(), title: "Fix the parser".into(), ..Default::default() };
+        let other = Thread { id: ThreadId::new(), ..Default::default() };
+        let side = |title: &str, created_ms| Thread {
+            id: ThreadId::new(),
+            title: title.into(),
+            side: true,
+            parent: Some(parent.id),
+            created_ms,
+            ..Default::default()
+        };
+        for t in [parent.clone(), other.clone(), side("Why so slow?", 2), side("", 1)] {
+            state.threads.insert(t.id, t);
+        }
+        let automation = |name: &str, target| Automation {
+            id: AutomationId::new(),
+            spec: AutomationSpec { name: name.into(), target, ..Default::default() },
+            state: Default::default(),
+            paused: false,
+            created_ms: 0,
+            updated_ms: 0,
+        };
+        state.automations = vec![
+            automation("Nightly check", RunTarget::Thread(parent.id)),
+            automation("Elsewhere", RunTarget::Thread(other.id)),
+            automation("New worktree", RunTarget::Worktree),
+        ];
+        let extras = delete_extras(&state, &[parent.id]);
+        assert_eq!(extras.side_chats, vec!["Untitled side chat".to_owned(), "Why so slow?".to_owned()]);
+        assert_eq!(extras.automations, vec!["Nightly check".to_owned()]);
+        assert_eq!(extras.summary().as_deref(), Some("2 side chats and 1 automation that continues them"));
+        assert!(delete_extras(&state, &[other.id]).side_chats.is_empty());
+        assert_eq!(delete_extras(&state, &[ThreadId::new()]).summary(), None);
+    }
 
     #[test]
     fn the_preview_and_the_dialog_say_what_goes() {

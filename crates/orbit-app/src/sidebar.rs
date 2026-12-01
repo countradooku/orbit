@@ -866,11 +866,16 @@ impl Sidebar {
         let n = ids.len();
         let app = self.app.clone();
         let this = cx.weak_entity();
+        let mut description =
+            "Their messages, attachments and checkpoints are removed from this computer. Files in your projects are not touched.".to_owned();
+        if let Some(extras) = crate::project::worktrees::delete_extras(self.app.read(cx).state(), &ids).summary() {
+            description.push_str(&format!(" Their {extras} go too."));
+        }
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (app, ids, this) = (app.clone(), ids.clone(), this.clone());
             alert
                 .title(format!("Delete {n} thread{}?", if n == 1 { "" } else { "s" }))
-                .description("Their messages, attachments and checkpoints are removed from this computer. Files in your projects are not touched.")
+                .description(description.clone())
                 .confirm()
                 .ok_text("Delete")
                 .ok_variant(ButtonVariant::Danger)
