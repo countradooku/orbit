@@ -103,8 +103,11 @@ pub use workspace::*;
 /// `queue_held`, `compacting`, `background` and `turn_started_ms`; version
 /// 18, the provider engine: `Command::Providers` (the ACP registry, custom
 /// models, secret variables, update checks and Update now),
-/// `Reply::Providers` and the ephemeral `Event::ProvidersState`.
-pub const PROTOCOL_VERSION: u16 = 18;
+/// `Reply::Providers` and the ephemeral `Event::ProvidersState`; version 19,
+/// `Settings::sanitized` keeps a built-in agent that is switched off (as
+/// `{id, kind, enabled: false}`), which an older peer would drop and so
+/// switch back on.
+pub const PROTOCOL_VERSION: u16 = 19;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";
