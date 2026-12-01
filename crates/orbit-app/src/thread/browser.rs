@@ -151,20 +151,18 @@ fn engine_description() -> String {
     } else if cfg!(windows) {
         "Edge WebView2"
     } else {
-        "WebKitGTK, which needs X11"
+        "WebKitGTK (X11 only)"
     };
     let automatic = if cfg!(target_os = "linux") {
-        format!("Automatic uses Chrome when it is installed and {system} otherwise.")
+        format!("Automatic uses Chrome when it is installed, otherwise {system}.")
     } else {
         format!("Automatic uses {system}.")
     };
     let found = match orbit_browser::chrome_browser() {
         Some((name, path)) => format!(" Found {name} at {}.", path.display()),
-        None if cfg!(windows) => String::new(),
         None => " No Chrome, Chromium, Brave or Edge is installed.".to_owned(),
     };
-    let capture = if cfg!(windows) { "" } else { " Picking elements and screenshots for the composer need Chrome." };
-    format!("{automatic}{found}{capture} Open pages switch when reloaded.")
+    format!("{automatic}{found} Picking elements and screenshots need Chrome. Open pages switch when reloaded.")
 }
 
 /// A picked element or a screenshot from the preview, as composer context.
