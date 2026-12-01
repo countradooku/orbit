@@ -110,7 +110,8 @@ pub struct Workspace {
     /// (`ORBIT_DEBUG_ROUTE` = `latest`, `inbox`, `fleet`, `terminal`,
     /// `plugin-panel:<plugin>:<panel>`, `plugin-review:<plugin>`,
     /// `plugin-log:<plugin>`, `plugin-settings:<plugin>`,
-    /// `tiles`, `shortcuts`, `palette`), for screenshots and visual checks.
+    /// `tiles`, `shortcuts`, `palette`, `quit`, `delete`), for screenshots
+    /// and visual checks.
     debug_route: Option<String>,
     tracker: notify::Tracker,
     burst: Vec<Note>,
@@ -409,10 +410,39 @@ impl Workspace {
                     hint: Updates were rejected because the remote contains work that you do not have locally.";
                 window.push_notification(crate::notify::error(message).title("Couldn’t push"), cx);
             }
-            "quit" => window.defer(cx, |window, cx| {
-                allow_quit_reset(cx);
-                ask_quit(window, cx, 2);
-            }),
+            // The delete confirmation, on the thread with the most side
+            // chats (and automations), else the latest.
+            "delete" => {
+                let extras = |id: &ThreadId| {
+                    let e = crate::project::worktrees::delete_extras(state, &[*id]);
+                    e.side_chats.len() + e.automations.len()
+                };
+                let target = recent.iter().rev().max_by_key(|id| extras(id)).and_then(|id| state.threads.get(id)).cloned();
+                if let Some(thread) = target {
+                    let app = self.app.clone();
+                    window.defer(cx, move |window, cx| crate::project::worktrees::confirm_delete(app, &thread, window, cx));
+                }
+            }
+            // The confirmation as it reads with a running turn and one
+            // waiting for an answer (seeded threads are idle after a start).
+            "quit" => {
+                let stopping = match agents_quitting_stops(cx) {
+                    real if !real.is_empty() => real,
+                    _ => recent
+                        .iter()
+                        .take(2)
+                        .zip([Stops::Running, Stops::Waiting])
+                        .filter_map(|(id, state)| {
+                            let thread = thread_title_of(&self.app, *id, cx)?;
+                            Some(Stopping { title: thread, state })
+                        })
+                        .collect(),
+                };
+                window.defer(cx, move |window, cx| {
+                    allow_quit_reset(cx);
+                    ask_quit(window, cx, stopping);
+                })
+            }
             "usage" | "usage-spend" => self.navigate(Route::Usage, window, cx),
             // A thread waiting for its usage limit: the banner and its offer.
             "limited" => {
@@ -503,8 +533,12 @@ impl Workspace {
         let active = window.is_window_active();
         let visible = self.visible_threads();
         let state = self.app.read(cx).state();
-        // Side chats answer in their thread's panel, not as notifications.
-        let notes = self.tracker.observe(state.threads.values().filter(|t| !t.side), &prefs, |id| active && visible.contains(&id));
+        // A side chat is on screen when its thread is; only its requests
+        // notify (its answers show in the thread's panel).
+        let notes = self.tracker.observe(state.threads.values(), &prefs, |id| {
+            active && visible.contains(&crate::inbox::destination(state, id).0)
+        });
+        let notes = side_chat_notes(notes, state);
         let waiting = InboxView::waiting(state);
         // The dock or taskbar shows the count while the window is behind.
         crate::badge::show(if active { 0 } else { waiting }, window);
@@ -535,24 +569,31 @@ impl Workspace {
         self.burst_since = None;
         let active = window.is_window_active();
         let visible = self.visible_threads();
-        let notes: Vec<Note> =
-            std::mem::take(&mut self.burst).into_iter().filter(|n| !(active && visible.contains(&n.thread))).collect();
+        let state = self.app.read(cx).state();
+        let notes: Vec<Note> = std::mem::take(&mut self.burst)
+            .into_iter()
+            .filter(|n| !(active && visible.contains(&crate::inbox::destination(state, n.thread).0)))
+            .collect();
         let Some(summary) = notify::summarize(&notes) else { return };
+        // A side chat's note opens its thread with the side panel on it.
+        let open = summary.open.map(|id| crate::inbox::destination(state, id));
         let note = match summary.kind {
             NoteKind::NeedsYou => Notification::warning(summary.body.clone()),
             NoteKind::Failed => crate::notify::error(summary.body.clone()),
             NoteKind::Finished => Notification::success(summary.body.clone()),
         }
         .title(summary.title.clone());
-        let note = match summary.open {
-            Some(id) => note.id1::<ThreadNote>(("thread-note", id.0)),
+        let note = match open {
+            Some((id, _)) => note.id1::<ThreadNote>(("thread-note", id.0)),
             None => note.id::<BurstNote>(),
         };
         let weak = cx.weak_entity();
-        let open = summary.open;
         let note = note.on_click(move |_, window, cx| {
             window.activate_window();
-            let route = open.map_or(Route::Inbox, Route::Thread);
+            if let Some((id, Some(side))) = open {
+                crate::thread::side::show_chat(id, side, cx);
+            }
+            let route = open.map_or(Route::Inbox, |(id, _)| Route::Thread(id));
             let _ = weak.update(cx, |ws, cx| ws.navigate(route, window, cx));
         });
         if active {
@@ -1360,12 +1401,16 @@ impl Workspace {
     fn next_attention(&mut self, _: &NextAttention, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.app.read(cx).state();
         let (cards, _) = crate::inbox::triage(state);
-        let needs: Vec<ThreadId> = cards
+        // A side chat's request opens as its thread, with the side panel on it.
+        let needs: Vec<(ThreadId, Option<ThreadId>)> = cards
             .into_iter()
             .filter(|id| state.threads.get(id).is_some_and(|t| Attention::of(t) == Attention::Waiting))
+            .map(|id| crate::inbox::destination(state, id))
             .collect();
+        // A thread on screen with its side chat both waiting counts as the
+        // later one, so the next press moves on.
         let current = match self.route {
-            Route::Thread(id) => needs.iter().position(|t| *t == id),
+            Route::Thread(id) => needs.iter().rposition(|(t, _)| *t == id),
             _ => None,
         };
         let next = match current {
@@ -1373,7 +1418,12 @@ impl Workspace {
             None => needs.first().copied(),
         };
         match next {
-            Some(id) => self.navigate(Route::Thread(id), window, cx),
+            Some((id, side)) => {
+                if let Some(side) = side {
+                    crate::thread::side::show_chat(id, side, cx);
+                }
+                self.navigate(Route::Thread(id), window, cx)
+            }
             None => window.push_notification(Notification::info("Nothing needs you right now.").id::<BurstNote>(), cx),
         }
     }
@@ -1812,20 +1862,78 @@ pub fn allow_quit(cx: &mut App) {
     cx.set_global(QuitAllowed(true));
 }
 
-/// How many agents quitting would stop: those running in this window's own
-/// engine, or in a background host set to stop with the window. Agents on
-/// another computer, or in a host that keeps them running, carry on.
-fn agents_quitting_stops(cx: &App) -> usize {
-    let Some(app) = cx.try_global::<settings::SettingsModel>().map(|m| m.app().clone()) else { return 0 };
+/// Notes about side chats, as the Inbox shows them: only a request
+/// notifies, titled "Side chat · <its thread>"; an answer or a failure
+/// stays in the thread's side panel.
+fn side_chat_notes(notes: Vec<Note>, state: &orbit_net::state::ClientState) -> Vec<Note> {
+    notes
+        .into_iter()
+        .filter_map(|mut note| {
+            let Some(thread) = state.threads.get(&note.thread).filter(|t| t.side) else { return Some(note) };
+            if note.kind != NoteKind::NeedsYou {
+                return None;
+            }
+            let (kind, title) = crate::inbox::card_title(state, thread);
+            note.title = format!("{} · {title}", kind.unwrap_or("Side chat"));
+            Some(note)
+        })
+        .collect()
+}
+
+/// What an agent that quitting stops is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stops {
+    /// A turn runs: a restart may continue it (Settings › General ›
+    /// Sessions).
+    Running,
+    /// It waits for the user's answer, which the restart drops.
+    Waiting,
+    /// Its worktree is being made; its message stays queued.
+    SettingUp,
+}
+
+/// An agent quitting would stop: its thread's title and what it does.
+#[derive(Clone, Debug, PartialEq)]
+struct Stopping {
+    title: String,
+    state: Stops,
+}
+
+impl Stopping {
+    fn of(thread: &Thread, state: &orbit_net::state::ClientState) -> Option<Self> {
+        let stops = match thread.status {
+            ThreadStatus::Running => Stops::Running,
+            ThreadStatus::Waiting => Stops::Waiting,
+            ThreadStatus::Starting => Stops::SettingUp,
+            _ => return None,
+        };
+        let (kind, title) = crate::inbox::card_title(state, thread);
+        let title = match kind {
+            Some(kind) => format!("{kind} · {title}"),
+            None => title,
+        };
+        Some(Self { title, state: stops })
+    }
+}
+
+/// The agents quitting would stop, most recently active first: those in
+/// this window's own engine, or in a background host set to stop with the
+/// window. Agents on another computer, or in a host that keeps them
+/// running, carry on.
+fn agents_quitting_stops(cx: &App) -> Vec<Stopping> {
+    let Some(app) = cx.try_global::<settings::SettingsModel>().map(|m| m.app().clone()) else { return Vec::new() };
     let app = app.read(cx);
     if !app.active_entry().is_local() {
-        return 0;
+        return Vec::new();
     }
     let stops = app.runs_in_process() || crate::host::policy(cx) == KeepRunning::Never;
     if !stops {
-        return 0;
+        return Vec::new();
     }
-    app.state().threads.values().filter(|t| t.status.is_busy()).count()
+    let state = app.state();
+    let mut threads: Vec<&Thread> = state.threads.values().filter(|t| t.status.is_busy()).collect();
+    threads.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
+    threads.into_iter().filter_map(|t| Stopping::of(t, state)).collect()
 }
 
 /// Whether quitting now would ask first (Settings › General ›
@@ -1833,7 +1941,7 @@ fn agents_quitting_stops(cx: &App) -> usize {
 pub fn quit_needs_asking(cx: &App) -> bool {
     prefs::get(cx).confirm_quit
         && !cx.try_global::<QuitAllowed>().is_some_and(|q| q.0)
-        && agents_quitting_stops(cx) > 0
+        && !agents_quitting_stops(cx).is_empty()
 }
 
 /// Quits, asking first while agents would stop.
@@ -1842,8 +1950,8 @@ pub fn quit(window: &mut Window, cx: &mut App) {
         cx.quit();
         return;
     }
-    let working = agents_quitting_stops(cx);
-    ask_quit(window, cx, working);
+    let stopping = agents_quitting_stops(cx);
+    ask_quit(window, cx, stopping);
 }
 
 /// The close button of the title bar Orbit draws (client-side
@@ -1858,26 +1966,96 @@ pub fn close_window(window: &mut Window, cx: &mut App) {
     }
 }
 
+/// A thread's title, for the debug confirmation.
+fn thread_title_of(app: &Entity<AppState>, id: ThreadId, cx: &App) -> Option<String> {
+    app.read(cx).state().threads.get(&id).map(|t| crate::thread::display_title(t).to_owned())
+}
+
 /// Debug builds: a screen shows the confirmation whatever runs.
 fn allow_quit_reset(cx: &mut App) {
     cx.set_global(QuitAllowed(false));
 }
 
-/// The confirmation, for `working` agents that would stop.
-fn ask_quit(window: &mut Window, cx: &mut App, working: usize) {
-    let title = match working {
+/// Agents the quit confirmation names; the rest are counted.
+const QUIT_LISTED: usize = 4;
+
+/// The confirmation's title and what happens to each kind of work: only a
+/// running turn may continue after the restart, and only when Settings ›
+/// General › Sessions says so. Nothing is promised to a thread that waits
+/// for an answer: the restart drops the request.
+fn quit_wording(stopping: &[Stopping], resumes: bool) -> (String, Vec<String>) {
+    let title = match stopping.len() {
         1 => "Quit while an agent works?".to_owned(),
         n => format!("Quit while {n} agents work?"),
     };
+    let count = |state: Stops| stopping.iter().filter(|s| s.state == state).count();
+    let mut lines = Vec::new();
+    match (count(Stops::Running), resumes) {
+        (0, _) => {}
+        (1, true) => lines.push(
+            "The running turn stops. It continues if Orbit starts again within an hour, as Settings › General › Sessions allows."
+                .to_owned(),
+        ),
+        (_, true) => lines.push(
+            "Running turns stop. They continue if Orbit starts again within an hour, as Settings › General › Sessions allows."
+                .to_owned(),
+        ),
+        (1, false) => lines.push(
+            "The running turn stops and isn’t continued after the restart: Settings › General › Sessions has that off."
+                .to_owned(),
+        ),
+        (_, false) => lines.push(
+            "Running turns stop and aren’t continued after the restart: Settings › General › Sessions has that off."
+                .to_owned(),
+        ),
+    }
+    match count(Stops::Waiting) {
+        0 => {}
+        1 => lines.push("The question or approval waiting for you is dropped. Send that thread a message to continue.".to_owned()),
+        _ => lines.push("Questions and approvals waiting for you are dropped. Send each thread a message to continue.".to_owned()),
+    }
+    match count(Stops::SettingUp) {
+        0 => {}
+        1 => lines.push("The thread still setting up keeps its message queued until you resume it.".to_owned()),
+        _ => lines.push("Threads still setting up keep their messages queued until you resume them.".to_owned()),
+    }
+    (title, lines)
+}
+
+/// The confirmation, naming the agents that would stop.
+fn ask_quit(window: &mut Window, cx: &mut App, stopping: Vec<Stopping>) {
     let resumes = settings::get(cx).sessions.resume_after_restart;
-    let description = match (working == 1, resumes) {
-        (true, true) => "Its turn stops, and continues if Orbit starts again within an hour.",
-        (false, true) => "Their turns stop, and continue if Orbit starts again within an hour.",
-        (true, false) => "Its turn stops. Send it a message to continue after Orbit starts again.",
-        (false, false) => "Their turns stop. Send them a message to continue after Orbit starts again.",
-    };
-    window.open_alert_dialog(cx, move |alert, _, _| {
-        alert.title(title.clone()).description(description).footer(
+    let (title, lines) = quit_wording(&stopping, resumes);
+    let more = stopping.len().saturating_sub(QUIT_LISTED);
+    window.open_alert_dialog(cx, move |alert, _, cx| {
+        let theme = cx.theme().clone();
+        let rows = stopping.iter().take(QUIT_LISTED).map(|s| {
+            let state = match s.state {
+                Stops::Running => "working",
+                Stops::Waiting => "waiting for you",
+                Stops::SettingUp => "setting up",
+            };
+            h_flex()
+                .gap_3()
+                .child(div().flex_1().min_w_0().truncate().text_color(theme.foreground).child(s.title.clone()))
+                .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(state))
+        });
+        let body = v_flex()
+            .gap_3()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .pl_3()
+                    .border_l_2()
+                    .border_color(theme.border)
+                    .text_sm()
+                    .children(rows)
+                    .when(more > 0, |el| {
+                        el.child(div().text_xs().text_color(theme.muted_foreground).child(format!("and {more} more")))
+                    }),
+            )
+            .children(lines.iter().map(|line| div().child(line.clone())));
+        alert.title(title.clone()).description(body).footer(
             gpui_kit::component::dialog::DialogFooter::new()
                 .child(Button::new("quit-cancel").outline().label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
                 .child(Button::new("quit-confirm").danger().label("Quit").on_click(|_, window, cx| {
@@ -1887,4 +2065,62 @@ fn ask_quit(window: &mut Window, cx: &mut App, working: usize) {
                 })),
         )
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use orbit_net::state::ClientState;
+    use orbit_proto::{Thread, ThreadId};
+
+    use super::{Note, NoteKind, Stopping, Stops, quit_wording, side_chat_notes};
+
+    #[test]
+    fn a_side_chat_notifies_only_its_requests_as_its_threads_side_chat() {
+        let mut state = ClientState::default();
+        let parent = Thread { id: ThreadId::new(), title: "Fix the parser".into(), ..Default::default() };
+        let side = Thread { id: ThreadId::new(), title: "Why so slow?".into(), side: true, parent: Some(parent.id), ..Default::default() };
+        for t in [&parent, &side] {
+            state.threads.insert(t.id, t.clone());
+        }
+        let note = |thread: &Thread, kind| Note { thread: thread.id, kind, title: thread.title.clone(), detail: String::new() };
+        let notes = side_chat_notes(
+            vec![
+                note(&side, NoteKind::NeedsYou),
+                note(&side, NoteKind::Finished),
+                note(&side, NoteKind::Failed),
+                note(&parent, NoteKind::Finished),
+            ],
+            &state,
+        );
+        let kept: Vec<(ThreadId, NoteKind, &str)> = notes.iter().map(|n| (n.thread, n.kind, n.title.as_str())).collect();
+        assert_eq!(
+            kept,
+            vec![(side.id, NoteKind::NeedsYou, "Side chat · Fix the parser"), (parent.id, NoteKind::Finished, "Fix the parser")]
+        );
+    }
+
+    fn agent(state: Stops) -> Stopping {
+        Stopping { title: "A thread".into(), state }
+    }
+
+    #[test]
+    fn the_quit_confirmation_promises_only_what_a_restart_does() {
+        let (title, lines) = quit_wording(&[agent(Stops::Running)], true);
+        assert_eq!(title, "Quit while an agent works?");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("continues if Orbit starts again within an hour"), "{lines:?}");
+        assert!(lines[0].contains("Settings › General › Sessions"));
+
+        let (_, off) = quit_wording(&[agent(Stops::Running)], false);
+        assert!(off[0].contains("isn’t continued"), "{off:?}");
+
+        // A thread waiting for an answer is never told it continues.
+        let (title, waiting) = quit_wording(&[agent(Stops::Waiting), agent(Stops::Waiting)], true);
+        assert_eq!(title, "Quit while 2 agents work?");
+        assert_eq!(waiting.len(), 1);
+        assert!(waiting[0].contains("dropped") && !waiting[0].contains("continues if"), "{waiting:?}");
+
+        let (_, mixed) = quit_wording(&[agent(Stops::Running), agent(Stops::Waiting), agent(Stops::SettingUp)], true);
+        assert_eq!(mixed.len(), 3, "{mixed:?}");
+    }
 }

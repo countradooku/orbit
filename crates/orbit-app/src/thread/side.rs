@@ -5,12 +5,15 @@
 //! thread's own session. Its answer shows here, at the thread's right, with
 //! a composer of its own for follow-ups; the thread keeps working.
 //!
-//! The panel opens by itself when a side chat starts from this thread, and
-//! again from the thread menu ("Show side chat"); closing it keeps the
-//! chat. Side threads stay out of every list (sidebar, Inbox, Fleet,
-//! palette, search): they belong to their parent.
+//! The panel opens by itself when a side chat starts from this thread
+//! (`/side` with no question opens an empty one to ask in), again from the
+//! thread menu ("Show side chat"), and from the Inbox on a side chat that
+//! waits for an answer. Closing it keeps a chat something was said in; an
+//! empty one is deleted. Side threads stay out of every list (sidebar,
+//! Fleet, palette, search): they belong to their parent. Only their
+//! requests show in the Inbox and notify, labelled with the parent's title.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -28,15 +31,23 @@ use crate::ui;
 /// A side chat started this recently opens its panel by itself.
 const FRESH_MS: u64 = 30_000;
 
-/// Parents whose panel should show (the thread menu's "Show side chat").
+/// Parents whose panel should show, with the side chat to show (`None`:
+/// the latest), for the thread menu's "Show side chat" and the Inbox.
 #[derive(Default)]
-struct ShowRequests(HashSet<ThreadId>);
+struct ShowRequests(HashMap<ThreadId, Option<ThreadId>>);
 
 impl Global for ShowRequests {}
 
 /// Shows `parent`'s latest side chat in its panel.
 pub fn show(parent: ThreadId, cx: &mut App) {
-    cx.default_global::<ShowRequests>().0.insert(parent);
+    cx.default_global::<ShowRequests>().0.insert(parent, None);
+    cx.refresh_windows();
+}
+
+/// Shows side chat `chat` in `parent`'s panel, now or when the parent's
+/// view opens.
+pub fn show_chat(parent: ThreadId, chat: ThreadId, cx: &mut App) {
+    cx.default_global::<ShowRequests>().0.insert(parent, Some(chat));
     cx.refresh_windows();
 }
 
@@ -77,14 +88,12 @@ impl SidePanel {
         let known = chats(parent, app.read(cx).state()).into_iter().map(|t| t.id).collect();
         let subscriptions = vec![
             cx.observe_in(&app, window, |this, _, window, cx| this.sync(window, cx)),
-            cx.observe_global_in::<ShowRequests>(window, |this, window, cx| {
-                if cx.global_mut::<ShowRequests>().0.remove(&this.parent) {
-                    this.open_latest(window, cx);
-                }
-            }),
+            cx.observe_global_in::<ShowRequests>(window, |this, window, cx| this.take_request(window, cx)),
             cx.on_release(|this, cx| {
                 if let Some((id, _)) = this.chat.take() {
                     this.app.update(cx, |app, _| app.release_timeline(id));
+                    // The thread's view went: an empty chat goes with it.
+                    close_side_chat(&this.app, id, cx);
                 }
             }),
         ];
@@ -100,11 +109,25 @@ impl SidePanel {
             _paging: Task::ready(()),
             _subscriptions: subscriptions,
         };
+        // A request made before this thread's view opened (the Inbox opens
+        // the parent, then its side chat).
+        panel.take_request(window, cx);
         // Debug builds: `ORBIT_DEBUG_SIDE=1` shows the latest side chat (screenshots).
         if cfg!(debug_assertions) && std::env::var("ORBIT_DEBUG_SIDE").is_ok() {
             panel.open_latest(window, cx);
         }
         panel
+    }
+
+    /// Shows what [`show`] or [`show_chat`] asked of this panel, once.
+    fn take_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = cx.try_global::<ShowRequests>().and_then(|r| r.0.get(&self.parent).copied()) else { return };
+        cx.global_mut::<ShowRequests>().0.remove(&self.parent);
+        let known = request.filter(|id| chats(self.parent, self.app.read(cx).state()).iter().any(|t| t.id == *id));
+        match known {
+            Some(id) => self.show_chat(id, window, cx),
+            None => self.open_latest(window, cx),
+        }
     }
 
     /// A side chat longer than a page reads its earlier turns, once.
@@ -156,6 +179,7 @@ impl SidePanel {
         }
         if let Some((old, _)) = self.chat.take() {
             self.app.update(cx, |app, _| app.release_timeline(old));
+            close_side_chat(&self.app, old, cx);
         }
         self.app.update(cx, |app, cx| app.retain_timeline(id, cx));
         let config = self.app.read(cx).state().threads.get(&id).map(|t| t.config.clone()).unwrap_or_default();
@@ -175,6 +199,10 @@ impl SidePanel {
             this.scroll.scroll_to_bottom();
         });
         self._composer_events = Some(sub);
+        // An empty chat is there to be asked in.
+        if self.app.read(cx).state().threads.get(&id).is_some_and(|t| t.turns == 0) {
+            Composer::focus(&composer, window, cx);
+        }
         self.chat = Some((id, composer));
         self.scroll.scroll_to_bottom();
         cx.notify();
@@ -185,6 +213,7 @@ impl SidePanel {
         self._composer_events = None;
         if let Some((id, _)) = self.chat.take() {
             self.app.update(cx, |app, _| app.release_timeline(id));
+            close_side_chat(&self.app, id, cx);
         }
         cx.notify();
     }
@@ -264,6 +293,22 @@ impl SidePanel {
     }
 }
 
+/// The panel let go of side chat `id`: the engine deletes it if nothing was
+/// said in it ([`Command::CloseSideChat`]). Its own rule decides, so a chat
+/// whose first message is on its way is kept.
+fn close_side_chat(app: &Entity<AppState>, id: ThreadId, cx: &mut App) {
+    if !app.read(cx).state().threads.get(&id).is_some_and(|t| t.side && t.turns == 0) {
+        return;
+    }
+    let task = app.update(cx, |app, cx| app.call(Command::CloseSideChat { thread: id }, cx));
+    cx.spawn(async move |_| {
+        if let Err(err) = task.await {
+            log::debug!("closing side chat {id}: {err}");
+        }
+    })
+    .detach();
+}
+
 impl Render for SidePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some((id, composer)) = self.chat.clone().filter(|_| self.open) else { return div().into_any_element() };
@@ -274,6 +319,7 @@ impl Render for SidePanel {
         let count = chats(self.parent, state).len();
         let items: Vec<AnyElement> = timeline.iter().filter_map(|item| self.render_item(item, cx)).collect();
         let working = thread.status.is_busy();
+        let empty = thread.turns == 0 && !working;
         let request = self.render_request(&thread, cx);
         v_flex()
             .id("side-chat")
@@ -306,7 +352,11 @@ impl Render for SidePanel {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
-                            .tooltip("Close (the chat is kept: Show side chat brings it back)")
+                            .tooltip(if empty {
+                                "Close (nothing was asked, so the chat is deleted)"
+                            } else {
+                                "Close (the chat is kept: Show side chat brings it back)"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     ),
             )
@@ -321,6 +371,15 @@ impl Render for SidePanel {
                         v_flex()
                             .p_3()
                             .gap_3()
+                            .when(empty, |el| {
+                                el.child(
+                                    div()
+                                        .pt_2()
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Ask about this thread without adding to it. The agent knows the conversation so far."),
+                                )
+                            })
                             .children(items)
                             .children(request)
                             .when(working, |el| {

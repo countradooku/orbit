@@ -56,6 +56,12 @@ fn requests(title: &str) -> Vec<PendingRequest> {
             },
             3,
         )],
+        // A side chat of the seed's main thread (`examples/seed.rs`).
+        "Does the benchmark cover CRLF input?" => vec![command(
+            "unix2dos -n benches/data/large.txt /tmp/large-crlf.txt && cargo bench --bench tokenize -- crlf",
+            "Run the benchmark on a copy with CRLF line endings",
+            1,
+        )],
         "Plan the settings page split" => vec![request(
             RequestKind::Plan {
                 plan: "1. Move each settings page into its own module.\n2. Keep one SettingsModel global.\n3. Add a search index over item titles and keywords.".into(),

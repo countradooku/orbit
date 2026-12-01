@@ -495,6 +495,7 @@ impl Orchestrator {
         self.ensure_watch_loop();
         // Before the queues below, so a continued turn runs first.
         let continued = self.resume_cut_off();
+        self.drop_unused_side_chats();
         let threads: Vec<Thread> = self.store.threads().cloned().collect();
         for thread in threads {
             let id = thread.id;
@@ -934,6 +935,9 @@ impl Orchestrator {
             Command::BeginThread(begin) => self.begin_thread(*begin),
             Command::StartSideChat { parent, text, attachments } => self.start_side_chat(parent, text, attachments),
             Command::RegenerateTitle { thread } => self.regenerate_title(thread),
+            Command::OpenSideChat { parent } => self.open_side_chat(parent),
+            Command::CloseSideChat { thread } => self.close_side_chat(thread),
+            Command::TurnPrompts { thread } => self.turn_prompts(thread),
             // Its slow work finishes on the engine thread, which blocking
             // here would hold: it runs in a task as `handle` would run it,
             // and what it finds arrives as `Event::ProvidersState`. With no
@@ -1081,6 +1085,10 @@ impl Orchestrator {
         if patch.settled == Some(true) || patch.archived == Some(true) {
             self.worktree_policy_check(id);
         }
+        // Side chats are archived and brought back with their thread.
+        if let Some(archived) = patch.archived {
+            self.archive_side_chats(id, archived);
+        }
         if let Some(Some(until)) = patch.snooze_until {
             let wait = Duration::from_millis(until.saturating_sub(now_ms()));
             let tx = self.internal_tx.clone();
@@ -1093,6 +1101,7 @@ impl Orchestrator {
             // Another instance ends the session and hands the conversation
             // off; the same one applies the change live.
             self.apply_config_change(id, &previous, &config);
+            self.restrict_side_chats(id, &config);
             self.emit(Event::DefaultsChanged(Box::new(config)));
         }
         Ok(Reply::Done)
@@ -1107,6 +1116,17 @@ impl Orchestrator {
         // never decide the fate of.
         for side in self.side_chats(id) {
             self.delete_thread_with(side, super::workspaces::worktrees::WorktreeFate::Keep)?;
+        }
+        // Automations that continue it would only skip from now on.
+        let continuing: Vec<AutomationId> = self
+            .store
+            .automations()
+            .iter()
+            .filter(|a| a.spec.target == RunTarget::Thread(id))
+            .map(|a| a.id)
+            .collect();
+        for automation in continuing {
+            let _ = self.automation_command(AutomationCommand::Delete { id: automation });
         }
         // Its terminals go with it (they outlive its views, not the thread).
         self.host_thread_deleted(id);
@@ -1253,6 +1273,9 @@ impl Orchestrator {
         }
         if let Some(result) = self.intercept_clear(thread_id, &text, &attachments) {
             return result;
+        }
+        if thread.side {
+            self.catch_up_side_chat(thread_id);
         }
         self.store.load_timeline(thread_id).map_err(|e| e.to_string())?;
         let in_turn = self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some());
