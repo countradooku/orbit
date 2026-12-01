@@ -296,6 +296,54 @@ fn main() {
         store.commit(Event::ItemUpserted { thread: limited.id, item: Box::new(item) }).unwrap();
     }
 
+    // Side chats of the main thread: one answered, one asking to run a
+    // command (`ORBIT_DEBUG_DEMO=attention` gives it its request back after
+    // a start), and an automation that continues the thread. Deleting it
+    // names all three.
+    let side = |title: &str, minutes_ago: u64, f: &dyn Fn(&mut Thread)| {
+        let mut t = Thread {
+            id: ThreadId::new(),
+            project: main.project,
+            title: title.into(),
+            config: main.config.clone(),
+            workspace: main.workspace.clone(),
+            created_ms: now - minutes_ago * 60_000,
+            updated_ms: now - minutes_ago * 60_000,
+            parent: Some(main.id),
+            side: true,
+            turns: 1,
+            ..Default::default()
+        };
+        f(&mut t);
+        t
+    };
+    let answered = side("Why a 64 KB ring buffer?", 30, &|_| {});
+    let asking = side("Does the benchmark cover CRLF input?", 2, &|t| t.status = ThreadStatus::Waiting);
+    for (t, question, answer) in [
+        (&answered, "Why a 64 KB ring buffer and not 16?", "It fits the largest token in the corpus with room to spare."),
+        (&asking, "Does the benchmark cover files with CRLF line endings?", "Let me check by running it on a converted copy."),
+    ] {
+        store.commit(Event::ThreadUpserted(Box::new(t.clone()))).unwrap();
+        store.commit(Event::ItemUpserted { thread: t.id, item: Box::new(item(1, ItemBody::User(UserMessage { text: question.into(), ..Default::default() }))) }).unwrap();
+        store.commit(Event::ItemUpserted { thread: t.id, item: Box::new(item(1, ItemBody::Assistant { text: answer.into() })) }).unwrap();
+    }
+    let nightly = Automation {
+        id: AutomationId::new(),
+        spec: AutomationSpec {
+            name: "Nightly tokenizer benchmark".into(),
+            project: Some(project.id),
+            target: RunTarget::Thread(main.id),
+            prompt: "Run the tokenizer benchmark and compare it with yesterday's numbers.".into(),
+            triggers: vec![Trigger::Cron { expr: "0 3 * * *".into(), tz: String::new() }],
+            ..Default::default()
+        },
+        paused: false,
+        state: Default::default(),
+        created_ms: now - 86_400_000,
+        updated_ms: now - 86_400_000,
+    };
+    store.commit(Event::AutomationUpserted(Box::new(nightly))).unwrap();
+
     // `SEED_FOCUS=main|questions|failed|limited` makes that thread the latest, for
     // `ORBIT_DEBUG_ROUTE=latest`.
     let focus = match std::env::var("SEED_FOCUS").as_deref() {
