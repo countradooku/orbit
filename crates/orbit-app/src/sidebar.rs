@@ -1263,34 +1263,54 @@ impl Sidebar {
                             Some(project) => crate::project::mark(project, &state.project_config(project.id)),
                             None => ui::Monogram::new(name.clone(), seed).into_any_element(),
                         })
-                        .child(div().flex_1().min_w_0().truncate().child(name))
-                        .when(id.is_some_and(|p| prefs::get(cx).is_pinned(p.0)), |el| {
-                            el.child(Icon::new(Lucide::Pin).xsmall().flex_none().text_color(theme.muted_foreground))
-                        })
+                        // The name takes the room it needs first; the branch
+                        // badge gives way before it does.
+                        .child(div().flex_initial().min_w_0().truncate().child(name))
                         .when_some(id, |el, project| {
                             el.child(
-                                div().flex_shrink(1.).min_w_0().max_w(rems(7.)).child(
+                                div().flex_shrink(8.).min_w_0().max_w(rems(7.)).child(
                                     crate::project::GitBadge::new(("project-git", project.0), state.git.get(&WorkspaceRoot::Project(project)))
                                         .compact(),
                                 ),
                             )
                         })
-                        .child(self.activity_strip(id, cx))
+                        .child(self.activity_strip(id, cx).ml_auto())
                         // Open, the rows below are the count; closed, it says what is inside.
                         .when(!open && count > 0, |el| el.child(div().text_color(theme.muted_foreground).child(count.to_string())))
-                        // On hover only: the project's menu, mod-shift-n and
-                        // the palette reach it too.
+                        // The row's last slot: a pinned project's pin at rest,
+                        // and on hover New thread (the project's menu,
+                        // mod-shift-n and the palette reach it too), so the pin
+                        // takes no width from the name.
                         .when_some(new_in, |el, project| {
-                            el.child(div().invisible().group_hover(group.clone(), |s| s.visible()).child(
-                                Button::new(("new-in", project.0))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Lucide::SquarePen)
-                                    .tooltip("New thread in this project")
-                                    .on_click(move |_, window, cx| {
-                                        window.dispatch_action(Box::new(NewThreadIn { project: project.0 }), cx)
-                                    }),
-                            ))
+                            let pinned = prefs::get(cx).is_pinned(project.0);
+                            el.child(
+                                h_flex()
+                                    .flex_none()
+                                    .relative()
+                                    .justify_center()
+                                    .when(pinned, |slot| {
+                                        slot.child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .group_hover(group.clone(), |s| s.invisible())
+                                                .child(Icon::new(Lucide::Pin).xsmall().text_color(theme.muted_foreground)),
+                                        )
+                                    })
+                                    .child(div().invisible().group_hover(group.clone(), |s| s.visible()).child(
+                                        Button::new(("new-in", project.0))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Lucide::SquarePen)
+                                            .tooltip("New thread in this project")
+                                            .on_click(move |_, window, cx| {
+                                                window.dispatch_action(Box::new(NewThreadIn { project: project.0 }), cx)
+                                            }),
+                                    )),
+                            )
                         })
                         ;
                     match menu_project {
