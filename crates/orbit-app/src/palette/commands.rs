@@ -449,43 +449,73 @@ fn project_commands(project: &Project, ctx: &Ctx, cx: &App) -> Vec<Def> {
     out
 }
 
-/// The theme families, each with an orb per variant: the one in use first,
-/// under its own heading, with a Current tag; single-mode families say
-/// which mode they are for. Highlighting a row previews it
-/// (`super::preview_row`), picking it uses it for every mode it has.
+/// Orbs a theme row shows at most, overlapping in a lane of their own so
+/// every label starts on the same line.
+const LANE_ORBS: usize = 4;
+const LANE_ORB_REMS: f32 = 1.25;
+/// How far each orb in the lane sits from the one before.
+const LANE_STEP_REMS: f32 = 0.75;
+
+/// The theme families, one row per theme file with an orb per variant: the
+/// one showing first, under its own heading, with a Current tag;
+/// single-mode families say which mode they are for. A search also lists
+/// the variants it finds ("mocha" finds Catppuccin Mocha), each picked on
+/// its own. Highlighting a row previews it (`super::preview_row`); picking
+/// a family uses it for every mode it has, a variant for its own mode
+/// (`apply_theme`).
 fn theme_groups(query: &str, ctx: &Ctx, cx: &App) -> Vec<(SharedString, Vec<Row>)> {
     use crate::settings::themes::{family, orb};
     let appearance = &crate::settings::get(cx).appearance;
     let showing = crate::theme::resolve(if ctx.dark { &appearance.dark_theme } else { &appearance.light_theme }, ctx.dark, cx);
-    let (mut current, mut others) = (Vec::new(), Vec::new());
-    for family in family::families(cx) {
-        // The family's name, else one of its themes' names, finds it.
-        let found = rank::find(query, &family.name)
-            .or_else(|| family.variants.iter().find_map(|v| rank::find(query, v.name())).map(|m| Match { score: m.score - 10, ranges: Vec::new() }));
-        let Some(found) = found else { continue };
-        let is_current = family.holds(&showing);
-        let label = Text::matched(family.name.clone(), Some(&found));
-        let meta = match family.single_mode() {
-            Some(true) => Some(Text::plain("For dark mode")),
-            Some(false) => Some(Text::plain("For light mode")),
-            None => None,
-        };
-        // Two orbs at most, in a lane of their own so every label starts
-        // on the same line.
-        let swatches: Vec<orb::Swatch> = family.variants.iter().take(2).map(|v| orb::Swatch::of(&v.theme)).collect();
-        let item = gpui_kit::component::command::CommandItem::new().label(family.name.clone()).child(move |_, cx| {
-            let page = cx.theme().background;
+    let searching = !query.trim().is_empty();
+    let for_mode = |dark: bool| Text::plain(if dark { "For dark mode" } else { "For light mode" });
+    let row = |swatches: Vec<orb::Swatch>, label: Text, meta: Option<Text>, current: bool, target: Target, name: SharedString| {
+        let item = gpui_kit::component::command::CommandItem::new().label(name).child(move |_, cx| {
+            let ring = cx.theme().popover;
             let orbs = gpui_kit::component::h_flex()
                 .flex_none()
-                .w(rems(2.75))
-                .gap_0p5()
-                .children(swatches.iter().map(|s| orb::orb(s, rems(1.25), page)))
+                .relative()
+                .w(rems(LANE_ORB_REMS + LANE_STEP_REMS * (LANE_ORBS - 1) as f32))
+                .h(rems(LANE_ORB_REMS))
+                .children(
+                    swatches.iter().enumerate().map(|(ix, s)| orb::orb(s, rems(LANE_ORB_REMS), ring).absolute().top_0().left(rems(LANE_STEP_REMS * ix as f32))),
+                )
                 .into_any_element();
-            let trail = is_current.then(|| rows::tag("Current", cx));
+            let trail = current.then(|| rows::tag("Current", cx));
             rows::wide_row(orbs, &label, meta.as_ref(), trail, cx)
         });
-        let row = Row { item, target: Target::Theme(family.name.clone()), key: None };
-        if is_current { current.push(row) } else { others.push(row) }
+        Row { item, target, key: None }
+    };
+    let (mut current, mut others) = (Vec::new(), Vec::new());
+    for family in family::families(cx) {
+        let named = rank::find(query, &family.name);
+        // With a search, the variants it finds by their full names, when
+        // the family has more than one to choose from.
+        let variants: Vec<(&family::Variant, Match)> = if searching && family.variants.len() > 1 {
+            family.variants.iter().filter_map(|v| rank::find(query, v.name()).map(|m| (v, m))).collect()
+        } else {
+            Vec::new()
+        };
+        if named.is_none() && variants.is_empty() {
+            continue;
+        }
+        let is_current = family.holds(&showing);
+        let mut rows_here = Vec::new();
+        // The family's own row: always, unless only a variant was found.
+        if named.is_some() || variants.len() > 1 {
+            let label = Text::matched(family.name.clone(), named.as_ref());
+            let meta = family.single_mode().map(for_mode);
+            let swatches = family.variants.iter().take(LANE_ORBS).map(|v| orb::Swatch::of(&v.theme)).collect();
+            let target = Target::Theme { family: family.key.clone(), variant: None };
+            rows_here.push(row(swatches, label, meta, is_current, target, family.name.clone()));
+        }
+        for (variant, found) in variants {
+            let label = Text::matched(variant.name().clone(), Some(&found));
+            let target = Target::Theme { family: family.key.clone(), variant: Some(variant.name().clone()) };
+            let swatches = vec![orb::Swatch::of(&variant.theme)];
+            rows_here.push(row(swatches, label, Some(for_mode(variant.dark())), *variant.name() == showing, target, variant.name().clone()));
+        }
+        if is_current { current.extend(rows_here) } else { others.extend(rows_here) }
     }
     let mut groups = Vec::new();
     if !current.is_empty() {
@@ -497,19 +527,15 @@ fn theme_groups(query: &str, ctx: &Ctx, cx: &App) -> Vec<(SharedString, Vec<Row>
     groups
 }
 
-/// Uses a theme family picked in the palette for every mode it has. One
-/// that has only the other mode switches the window to it, so the pick
-/// shows.
-pub fn apply_theme(name: &SharedString, cx: &mut App) {
+/// Uses a theme picked in the palette as the cards do: a family for every
+/// mode it has, a variant for its own mode. Neither changes the color
+/// scheme; a pick for the mode not showing says so, with a way to show it.
+pub fn apply_theme(family: &SharedString, variant: Option<&SharedString>, window: &mut Window, cx: &mut App) {
     use crate::settings::themes;
     crate::theme::end_preview(cx);
-    let Some(family) = themes::family::families(cx).into_iter().find(|f| &f.name == name) else { return };
-    // The mode the stored settings show, not the one the preview forced.
-    let showing_dark = crate::theme::stored_dark(cx);
-    themes::use_family(&family, cx);
-    if let Some(dark) = family.single_mode()
-        && dark != showing_dark
-    {
-        crate::settings::update(cx, |s| s.appearance.mode = if dark { ColorMode::Dark } else { ColorMode::Light });
+    let Some(family) = themes::family::families(cx).into_iter().find(|f| &f.key == family) else { return };
+    match variant.and_then(|name| family.variants.iter().find(|v| v.name() == name)) {
+        Some(variant) => themes::use_variant(variant, window, cx),
+        None => themes::use_family(&family, window, cx),
     }
 }

@@ -2,8 +2,9 @@
 //!
 //! Colors live only in theme files (the theme layer): Orbit's own pair in
 //! `assets/orbit-theme.json`, plus the GPUI Kit theme collection in
-//! `assets/themes/` (copied from the GPUI Kit repository, Apache-2.0). Views
-//! read semantic tokens from `cx.theme()`.
+//! `assets/themes/` (copied from the GPUI Kit repository, Apache-2.0), each
+//! file one family of themes ([`bundled_files`]). Views read semantic tokens
+//! from `cx.theme()`.
 //!
 //! [`apply`] is the one place appearance settings reach the theme: the light
 //! and dark theme choice, the color mode, interface zoom (the base font, so
@@ -35,28 +36,29 @@ use gpui_kit::*;
 use orbit_proto::{AppearanceSettings, ColorMode};
 
 const ORBIT_THEMES: &str = include_str!("../assets/orbit-theme.json");
-const BUNDLED_THEMES: &[&str] = &[
-    include_str!("../assets/themes/adventure.json"),
-    include_str!("../assets/themes/alduin.json"),
-    include_str!("../assets/themes/asciinema.json"),
-    include_str!("../assets/themes/aurora.json"),
-    include_str!("../assets/themes/ayu.json"),
-    include_str!("../assets/themes/catppuccin.json"),
-    include_str!("../assets/themes/everforest.json"),
-    include_str!("../assets/themes/fahrenheit.json"),
-    include_str!("../assets/themes/flexoki.json"),
-    include_str!("../assets/themes/gruvbox.json"),
-    include_str!("../assets/themes/harper.json"),
-    include_str!("../assets/themes/hybrid.json"),
-    include_str!("../assets/themes/jellybeans.json"),
-    include_str!("../assets/themes/kibble.json"),
-    include_str!("../assets/themes/macos-classic.json"),
-    include_str!("../assets/themes/mellifluous.json"),
-    include_str!("../assets/themes/molokai.json"),
-    include_str!("../assets/themes/solarized.json"),
-    include_str!("../assets/themes/spaceduck.json"),
-    include_str!("../assets/themes/tokyonight.json"),
-    include_str!("../assets/themes/twilight.json"),
+/// The bundled theme files, each one family, by the name its card shows.
+const BUNDLED_THEMES: &[(&str, &str)] = &[
+    ("Adventure", include_str!("../assets/themes/adventure.json")),
+    ("Alduin", include_str!("../assets/themes/alduin.json")),
+    ("Asciinema", include_str!("../assets/themes/asciinema.json")),
+    ("Aurora", include_str!("../assets/themes/aurora.json")),
+    ("Ayu", include_str!("../assets/themes/ayu.json")),
+    ("Catppuccin", include_str!("../assets/themes/catppuccin.json")),
+    ("Everforest", include_str!("../assets/themes/everforest.json")),
+    ("Fahrenheit", include_str!("../assets/themes/fahrenheit.json")),
+    ("Flexoki", include_str!("../assets/themes/flexoki.json")),
+    ("Gruvbox", include_str!("../assets/themes/gruvbox.json")),
+    ("Harper", include_str!("../assets/themes/harper.json")),
+    ("Hybrid", include_str!("../assets/themes/hybrid.json")),
+    ("Jellybeans", include_str!("../assets/themes/jellybeans.json")),
+    ("Kibble", include_str!("../assets/themes/kibble.json")),
+    ("macOS Classic", include_str!("../assets/themes/macos-classic.json")),
+    ("Mellifluous", include_str!("../assets/themes/mellifluous.json")),
+    ("Molokai", include_str!("../assets/themes/molokai.json")),
+    ("Solarized", include_str!("../assets/themes/solarized.json")),
+    ("Spaceduck", include_str!("../assets/themes/spaceduck.json")),
+    ("Tokyo Night", include_str!("../assets/themes/tokyonight.json")),
+    ("Twilight", include_str!("../assets/themes/twilight.json")),
 ];
 
 pub const ORBIT_LIGHT: &str = "Orbit Light";
@@ -84,15 +86,41 @@ pub fn install(cx: &mut App) {
     let defaults = DefaultFonts { ui: cx.theme().font_family.clone(), mono: cx.theme().mono_font_family.clone() };
     cx.set_global(defaults);
     let registry = ThemeRegistry::global_mut(cx);
-    if let Err(err) = registry.load_themes_from_str(ORBIT_THEMES) {
-        log::error!("Orbit theme failed to load: {err}");
-    }
-    for themes in BUNDLED_THEMES {
-        if let Err(err) = registry.load_themes_from_str(themes) {
-            log::warn!("A bundled theme failed to load: {err}");
+    let mut files = Vec::with_capacity(BUNDLED_THEMES.len() + 1);
+    for (family, json) in std::iter::once((ORBIT_FAMILY, ORBIT_THEMES)).chain(BUNDLED_THEMES.iter().copied()) {
+        // The registry parses the file; the themes it gained are this
+        // file's, in the order the file names them (no second parse).
+        let before: std::collections::HashSet<SharedString> = registry.themes().keys().cloned().collect();
+        if let Err(err) = registry.load_themes_from_str(json) {
+            log::error!("The bundled theme file {family} failed to load: {err}");
+            continue;
         }
+        let mut names: Vec<SharedString> = registry.themes().keys().filter(|n| !before.contains(*n)).cloned().collect();
+        names.sort_by_key(|n| json.find(&format!("\"{n}\"")).unwrap_or(usize::MAX));
+        files.push(BundledFile { family: family.into(), names });
     }
+    cx.set_global(BundledFiles(Rc::new(files)));
     apply(&AppearanceSettings::default(), None, cx);
+}
+
+/// The family name of Orbit's own theme file.
+pub const ORBIT_FAMILY: &str = "Orbit";
+
+/// One bundled theme file: its family's name and its themes, in file order.
+#[derive(Clone, Debug)]
+pub struct BundledFile {
+    pub family: SharedString,
+    pub names: Vec<SharedString>,
+}
+
+#[derive(Default)]
+struct BundledFiles(Rc<Vec<BundledFile>>);
+
+impl Global for BundledFiles {}
+
+/// The bundled theme files, Orbit's first, as [`install`] loaded them.
+pub fn bundled_files(cx: &App) -> Rc<Vec<BundledFile>> {
+    cx.try_global::<BundledFiles>().map(|f| f.0.clone()).unwrap_or_default()
 }
 
 /// Names of the installed themes for light or dark mode: Orbit's first,

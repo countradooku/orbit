@@ -4,10 +4,12 @@
 //! Clicking a key records new keys for that binding: the next keystroke
 //! (with its modifiers) replaces it, and Escape keeps the old one. "Add
 //! binding" picks a command and records keys for it. Changes go into the
-//! user's bindings file (`crate::keymap`), which reloads at once; a row
-//! whose command the file changes has a reset that takes those rules out
-//! again. Keys that another command also has in the same context are
-//! flagged.
+//! user's bindings file (`crate::keymap`), which reloads at once. Keys
+//! the file gave a command carry their own reset (back to the default they
+//! replaced, or gone when they were added); a row whose command the file
+//! changes in other ways too (keys removed, several changed) also has a
+//! reset for the whole command. Keys that another command also has in the
+//! same context are flagged.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -24,6 +26,7 @@ use orbit_proto::SubmitKey;
 use super::kit::{SettingField, SettingGroup, SettingItem, SettingPage};
 use super::{get, nav};
 use crate::actions::{OpenKeybindings, platform};
+use crate::assets::Lucide;
 use crate::keymap::{self, LiveBinding};
 
 /// Commands by group, with their names in words. Commands bound elsewhere
@@ -435,15 +438,32 @@ fn recorder(theme: &gpui_kit::component::Theme, cx: &App) -> Div {
         .child("Press keys… Escape cancels")
 }
 
+/// Keys as GPUI writes them (`ctrl-j`, strokes of a chord apart), as the
+/// key chips spell them.
+fn keys_words(keys: &str) -> String {
+    keymap::strokes(keys).iter().map(Kbd::format).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a command's own reset adds nothing to its keys' resets: one
+/// changed key, and resetting it takes out every rule the file has about
+/// the command.
+fn row_reset_redundant(bindings: &[(LiveBinding, Vec<SharedString>)], replaced: bool, rules: usize) -> bool {
+    let changed = bindings.iter().filter(|(b, _)| b.user).count();
+    changed == 1 && rules == if replaced { 2 } else { 1 }
+}
+
 /// A command's keys: one chip per binding, each one click from being
-/// recorded again, and what they clash with.
+/// recorded again, the file's own with a reset beside them, and what they
+/// clash with.
 fn binding_field(command: SharedString, bindings: Vec<(LiveBinding, Vec<SharedString>)>, changed: bool) -> SettingField<SharedString> {
     let reset_command = command.clone();
+    let (dirty_command, dirty_bindings) = (command.clone(), bindings.clone());
     SettingField::render(move |_, window, cx| {
         let theme = cx.theme().clone();
         let model = cx.global::<Model>();
         let focused = model.focus.is_focused(window);
         let recording = model.recording.clone().filter(|r| focused && r.command == command);
+        let command_name = command.clone();
         let mut chips = h_flex().gap_1().flex_wrap().justify_end();
         for (ix, (binding, _)) in bindings.iter().enumerate() {
             if recording.as_ref().is_some_and(|r| r.old.as_ref() == Some(binding)) {
@@ -455,18 +475,44 @@ fn binding_field(command: SharedString, bindings: Vec<(LiveBinding, Vec<SharedSt
                 Some(when) => format!("Change these keys (only where {when})"),
                 None => "Change these keys".to_owned(),
             };
-            chips = chips.child(
-                h_flex()
-                    .id(("keys", ix))
-                    .gap_0p5()
-                    .px_1()
-                    .py_0p5()
-                    .rounded(theme.radius)
-                    .hover(|s| s.bg(theme.muted))
-                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-                    .on_click(move |_, window, cx| start_recording(command.clone(), Some(old.clone()), false, window, cx))
-                    .children(binding.strokes.iter().map(|s| Kbd::new(s.clone()).into_any_element())),
-            );
+            let chip = h_flex()
+                .id(("keys", ix))
+                .gap_0p5()
+                .px_1()
+                .py_0p5()
+                .rounded(theme.radius)
+                .hover(|s| s.bg(theme.muted))
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(move |_, window, cx| start_recording(command.clone(), Some(old.clone()), false, window, cx))
+                .children(binding.strokes.iter().map(|s| Kbd::new(s.clone()).into_any_element()));
+            // Keys from the user's file reset on their own: back to the
+            // default they took the place of, or gone when they were added.
+            let reset = binding.user.then(|| {
+                // The icon has no words of its own: its name says which keys
+                // it acts on, for a screen reader.
+                let keys = keys_words(&binding.keys);
+                let (tip, name): (SharedString, SharedString) = match keymap::replaced_keys(&command_name, binding, cx) {
+                    Some(old) => {
+                        let old = keys_words(&old);
+                        (format!("Reset to {old}").into(), format!("Reset {keys} to {old}").into())
+                    }
+                    None => ("Remove these keys: they aren’t a default".into(), format!("Remove {keys}").into()),
+                };
+                let (command, binding) = (command_name.clone(), binding.clone());
+                Button::new(("reset-keys", ix))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(Lucide::Undo2))
+                    .accessibility_label(name)
+                    .tooltip(tip)
+                    .on_click(move |_, window, cx| {
+                        if let Err(message) = keymap::reset_binding(&command, &binding, cx) {
+                            cx.global_mut::<Model>().problem = Some(message);
+                        }
+                        window.refresh();
+                    })
+            });
+            chips = chips.child(h_flex().gap_0p5().child(chip).children(reset));
         }
         let adding_here = recording.as_ref().is_some_and(|r| r.old.is_none() && !r.from_toolbar);
         if adding_here {
@@ -510,7 +556,12 @@ fn binding_field(command: SharedString, bindings: Vec<(LiveBinding, Vec<SharedSt
             })
     })
     .on_reset(
-        move |_| changed,
+        // A command whose one changed key has its own reset needs no
+        // second one for the row.
+        move |cx| {
+            let replaced = dirty_bindings.iter().find(|(b, _)| b.user).is_some_and(|(b, _)| keymap::replaced_keys(&dirty_command, b, cx).is_some());
+            changed && !row_reset_redundant(&dirty_bindings, replaced, keymap::rules_about(&dirty_command, cx))
+        },
         move |window, cx| {
             let result = keymap::reset_command(&reset_command, cx);
             if let Err(message) = result {
@@ -594,7 +645,33 @@ fn file_section(cx: &App) -> SettingGroup {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMMANDS, label};
+    use super::{COMMANDS, keys_words, label, row_reset_redundant};
+    use crate::keymap::LiveBinding;
+
+    fn live(keys: &str, user: bool) -> (LiveBinding, Vec<gpui_kit::SharedString>) {
+        let binding =
+            LiveBinding { action: "orbit::GoInbox".into(), keys: keys.into(), strokes: Vec::new(), when: None, user };
+        (binding, Vec::new())
+    }
+
+    #[test]
+    fn a_row_keeps_its_reset_only_when_a_key_reset_falls_short() {
+        // One default given new keys: the key's reset is the row's.
+        assert!(row_reset_redundant(&[live("x", true)], true, 2));
+        // One key added beside the default: the same.
+        assert!(row_reset_redundant(&[live("ctrl-i", false), live("x", true)], false, 1));
+        // A default removed as well, or two keys changed: the row resets all.
+        assert!(!row_reset_redundant(&[live("x", true)], false, 2));
+        assert!(!row_reset_redundant(&[live("x", true), live("y", true)], false, 2));
+        // Only removed: no key to reset, the row does it.
+        assert!(!row_reset_redundant(&[], false, 1));
+    }
+
+    #[test]
+    fn replaced_keys_read_as_the_chips_spell_them() {
+        assert_eq!(keys_words("ctrl-j"), gpui_kit::component::kbd::Kbd::format(&gpui_kit::Keystroke::parse("ctrl-j").unwrap()));
+        assert_eq!(keys_words("a b").split(' ').count(), 2, "a chord keeps its strokes apart");
+    }
 
     #[test]
     fn commands_read_as_words() {

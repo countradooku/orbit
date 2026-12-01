@@ -20,9 +20,11 @@
 //! file changed, so editing it in another app takes effect on return.
 //!
 //! Settings › Keyboard edits the same file ([`rebind`], [`add_binding`],
-//! [`reset_command`]): rules are added and removed as text, so the user's
-//! comments and the order of the other rules stay as they were, and the
-//! keymap reloads at once.
+//! [`reset_binding`], [`reset_command`]): rules are added, rewritten in
+//! place and removed as text, so the user's comments and the order of the
+//! other rules stay as they were, and the keymap reloads at once. A default
+//! given new keys is written as a pair, its `-command` removal right before
+//! the new rule, which is how one binding can be reset on its own.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -93,8 +95,22 @@ struct KeymapState {
     modified: Option<SystemTime>,
     /// What the last read found wrong with the file.
     report: Report,
-    /// The commands its rules are about, as of the last read.
+    /// The commands its rules are about, one per rule, as of the last read.
     commands: Vec<String>,
+    /// Defaults the file gave new keys, as of the last read.
+    replaced: Vec<Replaced>,
+}
+
+/// A default the file gave new keys: a `-command` rule right before a rule
+/// binding the same command.
+#[derive(Clone, Debug, PartialEq)]
+struct Replaced {
+    command: String,
+    /// The new keys and context, normalised.
+    keys: String,
+    when: Option<String>,
+    /// The default's keys, as the file writes them.
+    old: String,
 }
 
 impl Global for KeymapState {}
@@ -112,7 +128,13 @@ pub fn install(data_dir: &Path, cx: &mut App) {
         })
         .collect();
     cx.bind_keys(defaults);
-    cx.set_global(KeymapState { path: data_dir.join(FILE_NAME), modified: None, report: Report::default(), commands: Vec::new() });
+    cx.set_global(KeymapState {
+        path: data_dir.join(FILE_NAME),
+        modified: None,
+        report: Report::default(),
+        commands: Vec::new(),
+        replaced: Vec::new(),
+    });
 }
 
 /// The user's keybindings file.
@@ -134,7 +156,9 @@ pub fn reload(cx: &mut App) -> Report {
     let path = state.path.clone();
     let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     let text = std::fs::read_to_string(&path);
-    let commands = text.as_ref().map(|t| parse(t).0.iter().filter_map(rule_command).map(str::to_owned).collect()).unwrap_or_default();
+    let rules = text.as_ref().map(|t| parse(t).0).unwrap_or_default();
+    let commands = rules.iter().filter_map(rule_command).map(str::to_owned).collect();
+    let replaced = replaced_pairs(&rules);
     let (bindings, report) = match text {
         Ok(text) => load(&text, cx),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Report::default()),
@@ -153,7 +177,25 @@ pub fn reload(cx: &mut App) -> Report {
     state.modified = modified;
     state.report = report.clone();
     state.commands = commands;
+    state.replaced = replaced;
     report
+}
+
+/// The defaults the rules give new keys: each `-command` rule directly
+/// followed by a rule binding the same command, as [`rebind`] writes them.
+fn replaced_pairs(rules: &[Rule]) -> Vec<Replaced> {
+    rules
+        .windows(2)
+        .filter_map(|pair| match (&pair[0].target, &pair[1].target) {
+            (Target::Unbind(removed), Target::Bind(bound)) if removed == bound => Some(Replaced {
+                command: bound.clone(),
+                keys: normal_keys(&pair[1].keys),
+                when: normal_when(pair[1].when.as_deref()),
+                old: pair[0].keys.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// What the last read of the file found.
@@ -297,6 +339,16 @@ fn normal_keys(keys: &str) -> String {
 
 /// One keystroke, modifiers in [`keys_text`]'s order.
 fn normal_stroke(stroke: &str) -> String {
+    parse_stroke(stroke).map_or_else(|| stroke.to_owned(), |k| keys_text(&k))
+}
+
+/// Keys as GPUI or the file writes them (`ctrl-j`, `mod-k mod-s`), one
+/// keystroke per stroke; one that doesn't parse is left out.
+pub fn strokes(keys: &str) -> Vec<Keystroke> {
+    expand_mod(keys).split_whitespace().filter_map(parse_stroke).collect()
+}
+
+fn parse_stroke(stroke: &str) -> Option<Keystroke> {
     let (mods, key) = match stroke.strip_suffix("--") {
         Some(mods) => (mods, "-"),
         None if stroke == "-" => ("", "-"),
@@ -312,10 +364,10 @@ fn normal_stroke(stroke: &str) -> String {
             "cmd" | "super" | "win" | "platform" => modifiers.platform = true,
             "secondary" if cfg!(target_os = "macos") => modifiers.platform = true,
             "secondary" => modifiers.control = true,
-            _ => return stroke.to_owned(),
+            _ => return None,
         }
     }
-    keys_text(&Keystroke { modifiers, key: key.to_owned(), key_char: None })
+    Some(Keystroke { modifiers, key: key.to_owned(), key_char: None })
 }
 
 /// A `when` clause as GPUI writes it back.
@@ -344,29 +396,44 @@ pub fn conflicts(bindings: &[LiveBinding]) -> Vec<Vec<SharedString>> {
 // ── Editing the file ─────────────────────────────────────────────────────
 
 /// Gives `command` new keys. `old` is the binding replaced: one of the
-/// user's own rules is rewritten; a default is removed with a `-command`
-/// rule and the new keys added, in the same context.
+/// user's own rules is rewritten where it stands; a default is removed
+/// with a `-command` rule and the new keys added right after it, in the
+/// same context.
 pub fn rebind(command: &str, old: &LiveBinding, keys: &str, cx: &mut App) -> Result<Report, String> {
     let (command, keys) = (command.to_owned(), file_keys(keys));
     let old_keys = file_keys(&old.keys);
     let (user, when) = (old.user, old.when.clone());
     edit(cx, move |text| {
-        let mut text = text.to_owned();
+        let new = Rule { keys: keys.clone(), target: Target::Bind(command.clone()), when: when.clone() };
         if user {
             let (old, when) = (normal_keys(&old_keys), normal_when(when.as_deref()));
-            text = remove_rules(&text, |rule| {
-                rule.target == Target::Bind(command.clone())
-                    && normal_keys(&rule.keys) == old
-                    && normal_when(rule.when.as_deref()) == when
-            })?;
+            return replace_rule(text, |rule| {
+                rule.target == Target::Bind(command.clone()) && normal_keys(&rule.keys) == old && normal_when(rule.when.as_deref()) == when
+            }, &new);
         }
-        let mut rules = Vec::new();
-        if !user {
-            rules.push(Rule { keys: old_keys.clone(), target: Target::Unbind(command.clone()), when: None });
-        }
-        rules.push(Rule { keys: keys.clone(), target: Target::Bind(command.clone()), when: when.clone() });
-        append_rules(&text, &rules)
+        append_rules(text, &[Rule { keys: old_keys.clone(), target: Target::Unbind(command.clone()), when: None }, new])
     })
+}
+
+/// Takes one of the user's bindings out again: its rule, and the
+/// `-command` rule right before it when the pair gave a default new keys,
+/// so that default comes back.
+pub fn reset_binding(command: &str, binding: &LiveBinding, cx: &mut App) -> Result<Report, String> {
+    let (command, keys, when) = (command.to_owned(), binding.keys.clone(), binding.when.clone());
+    edit(cx, move |text| reset_rule(text, &command, &keys, when.as_deref()))
+}
+
+/// The default `binding` took the place of, as GPUI writes keys
+/// (`ctrl-j`), when the file gave that default new keys.
+pub fn replaced_keys(command: &str, binding: &LiveBinding, cx: &App) -> Option<String> {
+    let state = cx.try_global::<KeymapState>()?;
+    let (keys, when) = (normal_keys(&binding.keys), normal_when(binding.when.as_deref()));
+    state.replaced.iter().find(|r| r.command == command && r.keys == keys && r.when == when).map(|r| normal_keys(&r.old))
+}
+
+/// How many rules of the user's file are about `command`.
+pub fn rules_about(command: &str, cx: &App) -> usize {
+    cx.try_global::<KeymapState>().map_or(0, |s| s.commands.iter().filter(|c| *c == command).count())
 }
 
 /// Binds `command` to `keys` as well, everywhere.
@@ -487,9 +554,50 @@ fn rule_at(object: &str) -> Option<Rule> {
 /// when they had them to themselves, their lines.
 pub(crate) fn remove_rules(text: &str, matches: impl Fn(&Rule) -> bool) -> Result<String, String> {
     let (spans, _) = rule_spans(text).ok_or_else(|| BROKEN.to_owned())?;
+    let picked: Vec<usize> = spans.iter().enumerate().filter(|(_, span)| rule_at(&text[(*span).clone()]).is_some_and(|rule| matches(&rule))).map(|(ix, _)| ix).collect();
+    Ok(remove_spans(text, &spans, &picked))
+}
+
+/// [`reset_binding`] on the file's text: the last rule binding `command`
+/// to `keys` (as GPUI writes them) in `when`, and the `-command` rule
+/// right before it.
+pub(crate) fn reset_rule(text: &str, command: &str, keys: &str, when: Option<&str>) -> Result<String, String> {
+    let (spans, _) = rule_spans(text).ok_or_else(|| BROKEN.to_owned())?;
+    let rules: Vec<Option<Rule>> = spans.iter().map(|span| rule_at(&text[span.clone()])).collect();
+    let (keys, when) = (normal_keys(keys), normal_when(when));
+    let bind = Target::Bind(command.to_owned());
+    let found = rules.iter().rposition(|rule| {
+        rule.as_ref().is_some_and(|r| r.target == bind && normal_keys(&r.keys) == keys && normal_when(r.when.as_deref()) == when)
+    });
+    let Some(ix) = found else { return Err("That binding isn’t in the bindings file any more.".to_owned()) };
+    let mut picked = vec![ix];
+    if ix > 0 && rules[ix - 1].as_ref().is_some_and(|r| r.target == Target::Unbind(command.to_owned())) {
+        picked.push(ix - 1);
+    }
+    Ok(remove_spans(text, &spans, &picked))
+}
+
+/// Rewrites the first rule `matches` picks as `rule`, where it stands;
+/// comments around it stay.
+pub(crate) fn replace_rule(text: &str, matches: impl Fn(&Rule) -> bool, rule: &Rule) -> Result<String, String> {
+    let (spans, _) = rule_spans(text).ok_or_else(|| BROKEN.to_owned())?;
+    match spans.iter().find(|span| rule_at(&text[(*span).clone()]).is_some_and(|r| matches(&r))) {
+        Some(span) => {
+            let mut out = text.to_owned();
+            out.replace_range(span.clone(), &rule_json(rule));
+            Ok(out)
+        }
+        // Gone since the page was drawn: add it.
+        None => append_rules(text, std::slice::from_ref(rule)),
+    }
+}
+
+/// Takes the rules at `picked` (indexes into `spans`) out of the text, with
+/// their commas and, when they had them to themselves, their lines.
+fn remove_spans(text: &str, spans: &[std::ops::Range<usize>], picked: &[usize]) -> String {
     let mut out = text.to_owned();
-    for span in spans.into_iter().rev() {
-        if !rule_at(&text[span.clone()]).is_some_and(|rule| matches(&rule)) {
+    for (ix, span) in spans.iter().enumerate().rev() {
+        if !picked.contains(&ix) {
             continue;
         }
         let (mut start, mut end) = (span.start, span.end);
@@ -507,7 +615,7 @@ pub(crate) fn remove_rules(text: &str, matches: impl Fn(&Rule) -> bool) -> Resul
         }
         out.replace_range(start..end, "");
     }
-    Ok(out)
+    out
 }
 
 /// Adds rules at the end of the array, each on its own line.
@@ -779,7 +887,10 @@ fn remove_trailing_commas(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveBinding, Rule, TEMPLATE, Target, append_rules, check_when, conflicts, file_keys, parse, remove_rules, strip_jsonc};
+    use super::{
+        LiveBinding, Rule, TEMPLATE, Target, append_rules, check_when, conflicts, file_keys, parse, remove_rules, replace_rule, replaced_pairs,
+        reset_rule, strip_jsonc,
+    };
 
     fn bind(keys: &str, command: &str) -> Rule {
         Rule { keys: keys.into(), target: Target::Bind(command.into()), when: None }
@@ -814,6 +925,34 @@ mod tests {
         // A file that is not an array is left alone.
         assert!(remove_rules("{ nope", |_| true).is_err());
         assert!(append_rules("{}", &[]).is_err());
+    }
+
+    #[test]
+    fn one_binding_resets_with_the_removal_written_for_it() {
+        let text = "// mine\n[\n  // the deck\n  { \"key\": \"j\", \"command\": \"-orbit::DeckNext\" },\n  { \"key\": \"x\", \"command\": \"orbit::DeckNext\", \"when\": \"Deck && !Input\" },\n  // extra\n  { \"key\": \"mod-j\", \"command\": \"orbit::DeckNext\" },\n]\n";
+        let pairs = replaced_pairs(&parse(text).0);
+        assert_eq!(pairs.len(), 1, "only a removal right before a binding pairs with it");
+        assert_eq!((pairs[0].keys.as_str(), pairs[0].old.as_str()), ("x", "j"));
+        // The rebound key: both rules go, the default comes back, comments stay.
+        let out = reset_rule(text, "orbit::DeckNext", "x", Some("Deck && !Input")).unwrap();
+        assert!(out.contains("// the deck") && out.contains("// extra") && out.starts_with("// mine"), "{out}");
+        assert_eq!(parse(&out).0, [Rule { keys: "mod-j".into(), target: Target::Bind("orbit::DeckNext".into()), when: None }]);
+        // An added key: only its rule goes.
+        let platform = if cfg!(target_os = "macos") { "cmd-j" } else { "ctrl-j" };
+        let out = reset_rule(text, "orbit::DeckNext", platform, None).unwrap();
+        assert_eq!(parse(&out).0.len(), 2);
+        assert!(out.contains("-orbit::DeckNext") && out.contains("\"x\""), "{out}");
+        assert!(reset_rule(text, "orbit::DeckNext", "q", None).is_err(), "a binding the file doesn't have");
+    }
+
+    #[test]
+    fn a_users_rule_is_rewritten_where_it_stands() {
+        let text = "[\n  { \"key\": \"a\", \"command\": \"orbit::GoInbox\" }, // inbox\n  { \"key\": \"b\", \"command\": \"orbit::GoFleet\" },\n]\n";
+        let new = Rule { keys: "c".into(), target: Target::Bind("orbit::GoInbox".into()), when: None };
+        let out = replace_rule(text, |r| r.keys == "a", &new).unwrap();
+        assert!(out.contains("// inbox"), "{out}");
+        let keys: Vec<String> = parse(&out).0.into_iter().map(|r| r.keys).collect();
+        assert_eq!(keys, ["c", "b"], "same place, so a pair written before it stays a pair");
     }
 
     #[test]
@@ -1042,6 +1181,40 @@ mod ui_tests {
         });
         assert_eq!(press(&["j"], cx), 1);
         assert_eq!(press(&["x"], cx), 0);
+    }
+
+    #[gpui_kit::test]
+    fn a_rebound_default_resets_on_its_own(cx: &mut TestAppContext) {
+        let (handle, log, deck, _, _) = open(cx, "[]");
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| cx.global_mut::<super::KeymapState>().path = dir.path().join(super::FILE_NAME));
+        cx.update(|cx| {
+            let live = super::live_bindings(cx);
+            let j = live.iter().find(|b| b.action == "orbit::DeckNext" && b.keys == "j").unwrap().clone();
+            super::rebind("orbit::DeckNext", &j, "x", cx).unwrap();
+            super::add_binding("orbit::DeckNext", "y", cx).unwrap();
+            let live = super::live_bindings(cx);
+            let x = live.iter().find(|b| b.action == "orbit::DeckNext" && b.keys == "x").unwrap().clone();
+            let y = live.iter().find(|b| b.action == "orbit::DeckNext" && b.keys == "y").unwrap().clone();
+            assert_eq!(super::replaced_keys("orbit::DeckNext", &x, cx).as_deref(), Some("j"), "x took j's place");
+            assert_eq!(super::replaced_keys("orbit::DeckNext", &y, cx), None, "y was added");
+            assert_eq!(super::rules_about("orbit::DeckNext", cx), 3);
+            // Rebinding x again keeps the pair together.
+            super::rebind("orbit::DeckNext", &x, "z", cx).unwrap();
+            let z = super::live_bindings(cx).into_iter().find(|b| b.action == "orbit::DeckNext" && b.keys == "z").unwrap();
+            assert_eq!(super::replaced_keys("orbit::DeckNext", &z, cx).as_deref(), Some("j"));
+            super::reset_binding("orbit::DeckNext", &z, cx).unwrap();
+            assert_eq!(super::rules_about("orbit::DeckNext", cx), 1, "y stays");
+        });
+        cx.update_window(handle, |_, window, cx| {
+            deck.focus(window, cx);
+            window.render_frame(cx);
+            window.press("j", cx);
+            window.press("z", cx);
+            window.press("y", cx);
+        })
+        .unwrap();
+        assert_eq!(*log.borrow(), vec!["next", "next"], "j is back, z is gone, y still runs it");
     }
 
     #[gpui_kit::test]

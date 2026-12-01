@@ -159,8 +159,10 @@ fn default_listen(status: &ShareStatus) -> String {
     format!("{ip}:{}", orbit_net::DEFAULT_PORT)
 }
 
+/// A row's state in words ("No devices."), in the settings rows'
+/// description style: it reads as part of the row, not as its title.
 fn muted(text: impl Into<SharedString>, cx: &App) -> AnyElement {
-    div().text_sm().text_color(cx.theme().muted_foreground).child(text.into()).into_any_element()
+    div().text_xs().text_color(cx.theme().muted_foreground).child(text.into()).into_any_element()
 }
 
 fn address(disabled: bool, cx: &mut App) -> AnyElement {
