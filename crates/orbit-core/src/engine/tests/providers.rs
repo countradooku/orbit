@@ -586,6 +586,54 @@ fn an_agent_a_probe_finds_is_checked_at_once_and_only_once() {
 }
 
 #[test]
+fn switched_off_update_checks_reach_the_network_only_when_asked() {
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rig::new(dir.path());
+        let npm = crate::provider::updates::npm_latest_url("@anthropic-ai/claude-code");
+        r.net.answer(&npm, 200, NPM_CLAUDE);
+        assert!(r.state().await.auto_update_checks, "on by default");
+        let ProvidersReply::State(state) = r.ok(ProvidersCommand::SetUpdateChecks { on: false }).await else { panic!() };
+        assert!(!state.auto_update_checks);
+        assert!(r.drain().iter().any(|e| matches!(e, Event::ProvidersState(s) if !s.auto_update_checks)), "clients hear of it");
+
+        // As the app runs, with probes: an agent found, Settings opened, the
+        // hourly tick. None of them reads the network.
+        r.o.probes = true;
+        r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
+        r.ok(ProvidersCommand::CheckUpdates { force: false }).await;
+        r.o.providers_tick();
+        r.o.providers_extra.next_check = Some(std::time::Instant::now());
+        r.o.providers_tick();
+        r.pump().await;
+        assert!(r.net.calls.lock().unwrap().is_empty(), "{:?}", r.net.calls.lock().unwrap());
+        assert_eq!(r.state().await.update("claude").unwrap().latest, None);
+
+        // Check again still checks.
+        r.ok(ProvidersCommand::CheckUpdates { force: true }).await;
+        assert_eq!(r.net.calls(&npm), 1);
+        assert!(r.state().await.update("claude").unwrap().available());
+        r.o.probes = false;
+
+        // The choice survives a restart.
+        drop(r);
+        let mut r = Rig::new(dir.path());
+        r.net.answer(&npm, 200, NPM_CLAUDE);
+        assert!(!r.state().await.auto_update_checks);
+        r.o.probes = true;
+        r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
+        r.pump().await;
+        assert_eq!(r.net.calls(&npm), 0);
+        // Switched back on, what is due is read at once.
+        std::fs::remove_file(dir.path().join("agent-versions.json")).unwrap();
+        r.o.providers_extra.latest.clear();
+        r.ok(ProvidersCommand::SetUpdateChecks { on: true }).await;
+        r.until("the check", Duration::from_secs(5), |r| r.net.calls(&npm) == 1).await;
+        r.o.probes = false;
+    });
+}
+
+#[test]
 fn a_registry_that_cant_be_read_backs_off_too() {
     run(async || {
         let dir = tempfile::tempdir().unwrap();
