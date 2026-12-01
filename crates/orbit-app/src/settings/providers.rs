@@ -1,13 +1,12 @@
 //! Settings › Agents' way into the engine's provider extras
-//! (`ProvidersCommand`), until the Providers page is rebuilt: each agent's
-//! update ("Update now" runs its updater in a terminal shown in a dialog),
-//! custom models and secret variables, and the ACP registry (browse it, add
-//! an agent).
+//! (`ProvidersCommand`): each agent's update ("Update now" runs its updater
+//! in a terminal shown in a dialog), custom models and secret variables,
+//! and the ACP registry (browse it, add an agent).
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use super::kit::{RenderOptions, SettingField};
+use super::kit::RenderOptions;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -18,37 +17,30 @@ use orbit_terminal::{TerminalEvent, TerminalView};
 use crate::app_state::{AppEvent, AppState};
 use crate::assets::Lucide;
 
-/// The engine's answer to the first check, kept until an event replaces it.
-#[derive(Default)]
-struct Loaded {
-    state: Option<ProvidersState>,
-    asked: bool,
-}
+/// Settings asked this run for a check of agent updates.
+struct Asked;
 
-impl Global for Loaded {}
+impl Global for Asked {}
 
-/// Asks the engine once per run for the update state (it reads the latest
-/// versions when its last check is old).
+/// When Settings opens: the extras when the connection didn't bring them
+/// (a host that answered late), and the update checks that are due, once
+/// per run (the engine checks again every few hours by itself).
 pub(super) fn ensure_loaded(app: &Entity<AppState>, cx: &mut App) {
-    if cx.try_global::<Loaded>().is_some_and(|l| l.asked) {
+    if cx.has_global::<Asked>() {
         return;
     }
-    cx.default_global::<Loaded>().asked = true;
-    let task = app.update(cx, |app, cx| app.call(Command::Providers(ProvidersCommand::CheckUpdates { force: false }), cx));
-    cx.spawn(async move |cx| {
-        if let Ok(Reply::Providers(ProvidersReply::State(state))) = task.await {
-            cx.update(|cx| {
-                cx.default_global::<Loaded>().state = Some(*state);
-                cx.refresh_windows();
-            });
+    cx.set_global(Asked);
+    app.update(cx, |app, cx| {
+        if app.state().provider_extras.is_none() {
+            app.fetch_provider_extras(cx);
         }
-    })
-    .detach();
+        app.send(Command::Providers(ProvidersCommand::CheckUpdates { force: false }));
+    });
 }
 
-/// The latest state: broadcast, else the first answer.
+/// What the engine keeps about provider instances besides the settings.
 pub(super) fn state(app: &Entity<AppState>, cx: &App) -> Option<ProvidersState> {
-    app.read(cx).state().provider_extras.clone().or_else(|| cx.try_global::<Loaded>().and_then(|l| l.state.clone()))
+    app.read(cx).state().provider_extras.clone()
 }
 
 /// "Update to x.y.z" (or "Show update" while one runs) for `instance`.
@@ -220,24 +212,62 @@ impl Render for UpdateView {
 
 // ── The ACP registry ─────────────────────────────────────────────────────
 
-/// Opens the registry: agents to add as instances.
+/// Opens the registry: agents to add as instances, with a filter.
 pub(super) fn open_registry(app: Entity<AppState>, window: &mut Window, cx: &mut App) {
+    let query = cx.new(|cx| InputState::new(window, cx).placeholder("Filter agents"));
+    let focus = query.read(cx).focus_handle(cx);
     let view = cx.new(|cx| {
-        let mut view = RegistryView { app, registry: None, loading: false, error: None, adding: None, _task: None };
+        let _query = cx.subscribe(&query, |_: &mut RegistryView, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let mut view = RegistryView { app, query, registry: None, loading: false, error: None, adding: None, _task: None, _query };
         view.load(false, cx);
         view
     });
-    crate::ui::open_dialog(window, cx, move |dialog, _, _| dialog.title("ACP registry").w(px(640.)).child(view.clone()));
+    crate::ui::open_dialog(window, cx, move |dialog, _, _| dialog.title("Add from the ACP registry").w(px(672.)).child(view.clone()));
+    window.focus(&focus, cx);
 }
 
 struct RegistryView {
     app: Entity<AppState>,
+    query: Entity<InputState>,
     registry: Option<AcpRegistry>,
     loading: bool,
     error: Option<String>,
     /// The agent being added.
     adding: Option<String>,
     _task: Option<Task<()>>,
+    _query: Subscription,
+}
+
+/// Whether `agent` matches every word of `query` (name, id, description,
+/// authors), ignoring case.
+fn registry_matches(agent: &RegistryAgent, query: &str) -> bool {
+    let haystack = format!("{} {} {} {}", agent.name, agent.id, agent.description, agent.authors.join(" ")).to_lowercase();
+    query.to_lowercase().split_whitespace().all(|word| haystack.contains(word))
+}
+
+/// What a registry row says under the description: how Orbit would run it
+/// and its license, or why it can't be added here.
+fn registry_meta(agent: &RegistryAgent) -> String {
+    if agent.added.is_none()
+        && let Some(why) = &agent.unavailable
+    {
+        return why.clone();
+    }
+    let mut parts = Vec::new();
+    if let Some(launch) = &agent.launch {
+        parts.push(format!("Runs with {}", launch.binary));
+    }
+    if let Some(license) = &agent.license {
+        parts.push(license.clone());
+    }
+    if !agent.authors.is_empty() {
+        parts.push(format!("by {}", agent.authors.join(", ")));
+    }
+    parts.join(" · ")
 }
 
 impl RegistryView {
@@ -289,7 +319,7 @@ impl RegistryView {
         .detach();
     }
 
-    fn row(&self, agent: &RegistryAgent, cx: &mut Context<Self>) -> impl IntoElement {
+    fn row(&self, agent: &RegistryAgent, first: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let action = match (&agent.added, &agent.launch) {
             (Some(_), _) => h_flex()
@@ -299,13 +329,12 @@ impl RegistryView {
                 .child(Icon::new(IconName::Check).small())
                 .child("Added")
                 .into_any_element(),
-            (None, Some(launch)) => {
+            (None, Some(_)) => {
                 let agent_for_click = agent.clone();
                 Button::new(SharedString::from(format!("registry-add-{}", agent.id)))
                     .outline()
                     .small()
                     .label("Add")
-                    .tooltip(format!("Runs it with {}", launch.binary))
                     .loading(self.adding.as_deref() == Some(agent.id.as_str()))
                     .disabled(self.adding.is_some())
                     .on_click(cx.listener(move |this, _, window, cx| this.add(&agent_for_click, window, cx)))
@@ -313,14 +342,16 @@ impl RegistryView {
             }
             (None, None) => div().into_any_element(),
         };
+        let meta = registry_meta(agent);
+        let unavailable = agent.added.is_none() && agent.unavailable.is_some();
         h_flex()
             .id(SharedString::from(format!("registry-{}", agent.id)))
-            .gap_3()
-            .px_3()
-            .py_2()
+            .w_full()
+            .gap_4()
+            .px_4()
+            .py_3()
             .items_start()
-            .border_b_1()
-            .border_color(theme.border)
+            .when(!first, |el| el.border_t_1().border_color(theme.border))
             .child(
                 v_flex()
                     .flex_1()
@@ -329,14 +360,27 @@ impl RegistryView {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(agent.name.clone()))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(agent.version.clone())),
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child(agent.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .child(agent.version.clone()),
+                            ),
                     )
                     .when(!agent.description.is_empty(), |col| {
                         col.child(div().text_xs().text_color(theme.muted_foreground).child(agent.description.clone()))
                     })
-                    .when_some(agent.unavailable.clone().filter(|_| agent.added.is_none()), |col, why| {
-                        col.child(div().text_xs().text_color(theme.muted_foreground).italic().child(why))
+                    .when(!meta.is_empty(), |col| {
+                        col.child(
+                            h_flex()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .when(unavailable, |el| el.child(Icon::new(IconName::Info).xsmall()))
+                                .child(meta),
+                        )
                     }),
             )
             .child(div().flex_none().child(action))
@@ -346,44 +390,45 @@ impl RegistryView {
 impl Render for RegistryView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let agents = self.registry.as_ref().map(|r| r.agents.clone()).unwrap_or_default();
+        let query = self.query.read(cx).value().trim().to_owned();
+        let agents: Vec<RegistryAgent> = self
+            .registry
+            .as_ref()
+            .map(|r| r.agents.iter().filter(|a| registry_matches(a, &query)).cloned().collect())
+            .unwrap_or_default();
         let problem = self.registry.as_ref().and_then(|r| r.problem.clone());
+        let card = || v_flex().w_full().h(rems(24.)).rounded(theme.radius_lg).border_1().border_color(theme.border).bg(theme.group_box);
         let body = if self.registry.is_none() && self.loading {
-            h_flex().h(px(360.)).justify_center().child(Spinner::new()).into_any_element()
+            card().justify_center().items_center().child(Spinner::new()).into_any_element()
         } else if let (None, Some(error)) = (&self.registry, &self.error) {
-            v_flex()
-                .h(px(360.))
+            card()
                 .justify_center()
                 .items_center()
                 .gap_3()
-                .child(div().text_sm().text_color(theme.muted_foreground).child(error.clone()))
+                .px_8()
+                .child(div().text_sm().text_center().text_color(theme.muted_foreground).child(error.clone()))
                 .child(Button::new("registry-retry").outline().small().label("Try again").on_click(cx.listener(|this, _, _, cx| this.load(true, cx))))
                 .into_any_element()
-        } else {
-            let rows: Vec<AnyElement> = agents.iter().map(|a| self.row(a, cx).into_any_element()).collect();
-            v_flex()
-                .id("registry-agents")
-                .h(px(360.))
-                .overflow_y_scroll()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(theme.border)
-                .children(rows)
+        } else if agents.is_empty() {
+            card()
+                .justify_center()
+                .items_center()
+                .child(div().text_sm().text_color(theme.muted_foreground).child(format!("No agents match “{query}”.")))
                 .into_any_element()
+        } else {
+            let rows: Vec<AnyElement> = agents.iter().enumerate().map(|(ix, a)| self.row(a, ix == 0, cx).into_any_element()).collect();
+            card().id("registry-agents").overflow_y_scroll().children(rows).into_any_element()
         };
         v_flex()
             .gap_3()
+            .child(div().text_sm().text_color(theme.muted_foreground).child(
+                "Agents that speak the Agent Client Protocol. Orbit runs them with npx or uvx, pinned to the version listed, \
+                 or runs their own program when it is installed.",
+            ))
             .child(
                 h_flex()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("Orbit runs these agents with npx or uvx, pinned to the version listed, or runs their program when it is installed."),
-                    )
+                    .child(Input::new(&self.query).small().prefix(Icon::new(IconName::Search).small().text_color(theme.muted_foreground)).w_full())
                     .child(
                         Button::new("registry-refresh")
                             .ghost()
@@ -428,108 +473,116 @@ fn format_models(models: &[CustomModel]) -> String {
     models.iter().map(|m| m.slug.as_str()).collect::<Vec<_>>().join("\n")
 }
 
+/// `instance`'s custom models.
+pub(super) fn custom_models(app: &Entity<AppState>, instance: &str, cx: &App) -> Vec<CustomModel> {
+    state(app, cx).and_then(|s| s.extras(instance).map(|e| e.models.clone())).unwrap_or_default()
+}
+
+/// `instance`'s secret variables' names.
+pub(super) fn secret_names(app: &Entity<AppState>, instance: &str, cx: &App) -> Vec<String> {
+    state(app, cx).and_then(|s| s.extras(instance).map(|e| e.secrets.clone())).unwrap_or_default()
+}
+
 /// `instance`'s custom models, one id per line, saved shortly after typing
 /// stops.
-pub(super) fn custom_models_field(app: Entity<AppState>, instance: &'static str) -> SettingField<SharedString> {
-    SettingField::render(move |options: &RenderOptions, window, cx| {
-        let current = state(&app, cx).and_then(|s| s.extras(instance).map(|e| e.models.clone())).unwrap_or_default();
-        let field = window.use_keyed_state(SharedString::from(format!("custom-models-{instance}")), cx, {
-            let (app, text) = (app.clone(), format_models(&current));
-            move |window, cx| {
-                let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8).placeholder("model-id").default_value(text));
-                let _change = cx.subscribe(&input, move |this: &mut ModelsFieldState, input, event: &InputEvent, cx| {
-                    if !matches!(event, InputEvent::Change) {
-                        return;
-                    }
-                    let text = input.read(cx).value().to_string();
-                    let app = app.clone();
-                    this.saving = true;
-                    this._save = Some(cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(MODELS_SAVE_DELAY).await;
-                        let reply = cx.update(|cx| {
-                            let current = state(&app, cx).and_then(|s| s.extras(instance).map(|e| e.models.clone())).unwrap_or_default();
-                            let models = parse_models(&text, &current);
-                            let command = ProvidersCommand::SetCustomModels { instance: instance.to_owned(), models };
-                            app.update(cx, |app, cx| app.call(Command::Providers(command), cx))
-                        });
-                        let error = reply.await.err();
-                        let _ = this.update(cx, |this, cx| {
-                            this.error = error;
-                            this.saving = false;
-                            cx.notify();
-                        });
-                    }));
-                });
-                ModelsFieldState { input, error: None, saving: false, _save: None, _change }
-            }
-        });
-        let (input, error, saving) = {
-            let field = field.read(cx);
-            (field.input.clone(), field.error.clone(), field.saving)
-        };
-        let focused = input.read(cx).presentation().focus_handle().is_focused(window);
-        if !focused && !saving && parse_models(&input.read(cx).value(), &current) != current {
-            input.update(cx, |input, cx| input.set_value(format_models(&current), window, cx));
+pub(super) fn custom_models_editor(app: &Entity<AppState>, instance: SharedString, options: &RenderOptions, window: &mut Window, cx: &mut App) -> AnyElement {
+    let current = custom_models(app, &instance, cx);
+    let field = window.use_keyed_state(SharedString::from(format!("custom-models-{instance}")), cx, {
+        let (app, text, instance) = (app.clone(), format_models(&current), instance.clone());
+        move |window, cx| {
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8).placeholder("model-id").default_value(text));
+            let _change = cx.subscribe(&input, move |this: &mut ModelsFieldState, input, event: &InputEvent, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let text = input.read(cx).value().to_string();
+                let (app, instance) = (app.clone(), instance.clone());
+                this.saving = true;
+                this._save = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(MODELS_SAVE_DELAY).await;
+                    let reply = cx.update(|cx| {
+                        let models = parse_models(&text, &custom_models(&app, &instance, cx));
+                        let command = ProvidersCommand::SetCustomModels { instance: instance.to_string(), models };
+                        app.update(cx, |app, cx| app.call(Command::Providers(command), cx))
+                    });
+                    let error = reply.await.err();
+                    let _ = this.update(cx, |this, cx| {
+                        this.error = error;
+                        this.saving = false;
+                        cx.notify();
+                    });
+                }));
+            });
+            ModelsFieldState { input, error: None, saving: false, _save: None, _change }
         }
-        let theme = cx.theme().clone();
-        v_flex()
-            .w_full()
-            .gap_1()
-            .child(div().w_full().font_family(theme.mono_font_family.clone()).child(Textarea::new(&input).disabled(options.is_disabled())))
-            .when_some(error, |col, error| col.child(div().text_xs().text_color(theme.danger).child(error)))
-    })
+    });
+    let (input, error, saving) = {
+        let field = field.read(cx);
+        (field.input.clone(), field.error.clone(), field.saving)
+    };
+    let focused = input.read(cx).presentation().focus_handle().is_focused(window);
+    if !focused && !saving && parse_models(&input.read(cx).value(), &current) != current {
+        input.update(cx, |input, cx| input.set_value(format_models(&current), window, cx));
+    }
+    let theme = cx.theme().clone();
+    v_flex()
+        .w_full()
+        .gap_1()
+        .child(div().w_full().font_family(theme.mono_font_family.clone()).child(Textarea::new(&input).disabled(options.is_disabled())))
+        .when_some(error, |col, error| col.child(div().text_xs().text_color(theme.danger).child(error)))
+        .into_any_element()
 }
 
 /// The names of `instance`'s secret variables, each removable, and a way
 /// to add one. Values are never shown: they go straight to the engine.
-pub(super) fn secrets_field(app: Entity<AppState>, instance: &'static str, agent: &'static str) -> SettingField<SharedString> {
-    SettingField::render(move |_, _, cx| {
-        let theme = cx.theme().clone();
-        let names = state(&app, cx).and_then(|s| s.extras(instance).map(|e| e.secrets.clone())).unwrap_or_default();
-        let chips = names.into_iter().map(|name| {
-            let (app, remove) = (app.clone(), name.clone());
-            h_flex()
-                .gap_1()
-                .pl_2()
-                .pr_0p5()
-                .py_0p5()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(theme.border)
-                .text_xs()
-                .font_family(theme.mono_font_family.clone())
-                .child(name.clone())
-                .child(
-                    Button::new(SharedString::from(format!("remove-secret-{instance}-{name}")))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .tooltip(format!("Remove {name}"))
-                        .on_click(move |_, window, cx| {
-                            let command = ProvidersCommand::SetSecret { instance: instance.to_owned(), name: remove.clone(), value: None };
-                            send(&app, command, window, cx);
-                        }),
-                )
-        });
-        let app = app.clone();
+pub(super) fn secrets_editor(app: &Entity<AppState>, instance: SharedString, agent: SharedString, cx: &App) -> AnyElement {
+    let theme = cx.theme().clone();
+    let names = secret_names(app, &instance, cx);
+    let chips = names.into_iter().map(|name| {
+        let (app, remove, instance) = (app.clone(), name.clone(), instance.clone());
         h_flex()
-            .flex_wrap()
-            .justify_end()
-            .gap_2()
-            .children(chips)
+            .gap_1()
+            .pl_2()
+            .pr_0p5()
+            .py_0p5()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .text_xs()
+            .font_family(theme.mono_font_family.clone())
+            .child(name.clone())
             .child(
-                Button::new(SharedString::from(format!("add-secret-{instance}")))
-                    .outline()
-                    .small()
-                    .icon(Icon::new(Lucide::KeyRound))
-                    .label("Add secret…")
-                    .on_click(move |_, window, cx| add_secret(app.clone(), instance, agent, window, cx)),
+                Button::new(SharedString::from(format!("remove-secret-{instance}-{name}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .tooltip(format!("Remove {name}"))
+                    .on_click(move |_, window, cx| {
+                        let command = ProvidersCommand::SetSecret { instance: instance.to_string(), name: remove.clone(), value: None };
+                        send(&app, command, window, cx);
+                    }),
             )
-    })
+    });
+    let app = app.clone();
+    h_flex()
+        .w_full()
+        .flex_wrap()
+        .gap_2()
+        .children(chips)
+        .child(
+            Button::new(SharedString::from(format!("add-secret-{instance}")))
+                .outline()
+                .small()
+                .icon(Icon::new(Lucide::KeyRound))
+                .label("Add secret…")
+                .on_click(move |_, window, cx| add_secret(app.clone(), instance.clone(), agent.clone(), window, cx)),
+        )
+        .into_any_element()
 }
 
 /// Sends a command whose answer is only worth showing when it fails.
-fn send(app: &Entity<AppState>, command: ProvidersCommand, window: &mut Window, cx: &mut App) {
+pub(super) fn send(app: &Entity<AppState>, command: ProvidersCommand, window: &mut Window, cx: &mut App) {
     let task = app.update(cx, |app, cx| app.call(Command::Providers(command), cx));
     let handle = window.window_handle();
     cx.spawn(async move |cx| {
@@ -541,7 +594,7 @@ fn send(app: &Entity<AppState>, command: ProvidersCommand, window: &mut Window, 
 }
 
 /// Asks for a secret's name and value.
-fn add_secret(app: Entity<AppState>, instance: &'static str, agent: &'static str, window: &mut Window, cx: &mut App) {
+fn add_secret(app: Entity<AppState>, instance: SharedString, agent: SharedString, window: &mut Window, cx: &mut App) {
     let name = cx.new(|cx| InputState::new(window, cx).placeholder("API_KEY"));
     let value = cx.new(|cx| InputState::new(window, cx).placeholder("Value").masked(true));
     let focus = name.clone();
@@ -550,7 +603,7 @@ fn add_secret(app: Entity<AppState>, instance: &'static str, agent: &'static str
         handle.focus(window, cx);
     });
     crate::ui::open_dialog(window, cx, move |dialog, _, cx| {
-        let (name, value, app) = (name.clone(), value.clone(), app.clone());
+        let (name, value, app, instance) = (name.clone(), value.clone(), app.clone(), instance.clone());
         let theme = cx.theme().clone();
         let label = |text: &'static str| div().text_sm().font_weight(FontWeight::MEDIUM).child(text);
         dialog
@@ -579,7 +632,8 @@ fn add_secret(app: Entity<AppState>, instance: &'static str, agent: &'static str
                 if key.is_empty() || secret.is_empty() {
                     return false;
                 }
-                send(&app, ProvidersCommand::SetSecret { instance: instance.to_owned(), name: key, value: Some(secret) }, window, cx);
+                let command = ProvidersCommand::SetSecret { instance: instance.to_string(), name: key, value: Some(secret) };
+                send(&app, command, window, cx);
                 true
             })
     });
@@ -587,8 +641,8 @@ fn add_secret(app: Entity<AppState>, instance: &'static str, agent: &'static str
 
 #[cfg(test)]
 mod tests {
-    use super::{format_models, parse_models};
-    use orbit_proto::CustomModel;
+    use super::{format_models, parse_models, registry_matches, registry_meta};
+    use orbit_proto::{CustomModel, RegistryAgent, RegistryLaunch};
 
     #[test]
     fn custom_models_are_one_id_per_line_and_keep_what_is_known() {
@@ -597,5 +651,35 @@ mod tests {
         assert_eq!(models, [known.clone(), CustomModel { slug: "other".into(), ..Default::default() }]);
         assert_eq!(format_models(&models), "next\nother");
         assert!(parse_models("  \n", &[]).is_empty());
+    }
+
+    #[test]
+    fn the_registry_filter_matches_every_word_anywhere() {
+        let agent = RegistryAgent {
+            id: "gemini".into(),
+            name: "Gemini CLI".into(),
+            description: "Google's coding agent".into(),
+            authors: vec!["Google".into()],
+            ..Default::default()
+        };
+        assert!(registry_matches(&agent, ""));
+        assert!(registry_matches(&agent, "gem coding"));
+        assert!(registry_matches(&agent, "GOOGLE"));
+        assert!(!registry_matches(&agent, "gemini python"));
+    }
+
+    #[test]
+    fn a_registry_row_says_how_it_runs_or_why_it_cant() {
+        let mut agent = RegistryAgent {
+            license: Some("Apache-2.0".into()),
+            launch: Some(RegistryLaunch { binary: "npx".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        assert_eq!(registry_meta(&agent), "Runs with npx · Apache-2.0");
+        agent.launch = None;
+        agent.unavailable = Some("Install uv first.".into());
+        assert_eq!(registry_meta(&agent), "Install uv first.");
+        agent.added = Some("gemini".into());
+        assert_eq!(registry_meta(&agent), "Apache-2.0");
     }
 }

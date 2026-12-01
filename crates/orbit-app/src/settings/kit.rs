@@ -376,6 +376,13 @@ impl SettingItem {
         }
     }
 
+    /// Names a row drawn whole ([`Self::render`]), which draws its own
+    /// title: search lists it, and a jump lands on it.
+    pub fn titled(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
     /// Words that find the row in search besides its title and page.
     pub fn keywords<S: Into<SharedString>>(mut self, keywords: impl IntoIterator<Item = S>) -> Self {
         self.keywords = keywords.into_iter().map(Into::into).collect();
