@@ -164,7 +164,7 @@ mod imp {
 mod imp {
     use std::cell::RefCell;
 
-    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
@@ -181,7 +181,7 @@ mod imp {
     }
 
     pub fn show(count: usize, window: &gpui_kit::Window) {
-        let Ok(handle) = window.window_handle() else { return };
+        let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
         let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
         let raw = handle.hwnd.get();
         let changed = LAST.with(|last| {
