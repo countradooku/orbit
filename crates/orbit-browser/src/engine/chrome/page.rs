@@ -339,6 +339,19 @@ impl Shared {
     }
 }
 
+/// The part of the page a drag from `start` to `end` (window pixels)
+/// selected, in CSS pixels from the page's top left; `None` for a click,
+/// which takes the whole view. A drag past the page's edges stops at them.
+fn drag_region(start: Point<Pixels>, end: Point<Pixels>, page: Bounds<Pixels>) -> Option<Bounds<f32>> {
+    let (left, top) = (start.x.min(end.x).max(page.left()), start.y.min(end.y).max(page.top()));
+    let (right, bottom) = (start.x.max(end.x).min(page.right()), start.y.max(end.y).min(page.bottom()));
+    let (width, height) = (f32::from(right - left), f32::from(bottom - top));
+    (width >= 4. && height >= 4.).then(|| Bounds {
+        origin: point(f32::from(left - page.left()), f32::from(top - page.top())),
+        size: size(width, height),
+    })
+}
+
 fn button_bit(button: MouseButton) -> u8 {
     match button {
         MouseButton::Left => 1,
@@ -566,12 +579,7 @@ fn register_mouse(shared: Rc<Shared>, hitbox: Hitbox, window: &mut Window) {
             }
             if let Some((start, end)) = shared.region.take() {
                 window.refresh();
-                let origin = shared.bounds.get().origin;
-                let (left, top) = (f32::from(start.x.min(end.x) - origin.x), f32::from(start.y.min(end.y) - origin.y));
-                let (width, height) = (f32::from((start.x - end.x).abs()), f32::from((start.y - end.y).abs()));
-                // A click without a drag takes the whole view.
-                let region = (width >= 4. && height >= 4.)
-                    .then(|| Bounds { origin: point(left.max(0.), top.max(0.)), size: size(width, height) });
+                let region = drag_region(start, end, shared.bounds.get());
                 shared.capture_region(region, cx);
                 return;
             }
@@ -589,4 +597,22 @@ fn register_mouse(shared: Rc<Shared>, hitbox: Hitbox, window: &mut Window) {
         }
         cx.stop_propagation();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drag_selects_inside_the_page_and_a_click_takes_the_view() {
+        let page = Bounds { origin: point(px(100.), px(50.)), size: size(px(400.), px(300.)) };
+        let region = |a: (f32, f32), b: (f32, f32)| drag_region(point(px(a.0), px(a.1)), point(px(b.0), px(b.1)), page);
+        let bounds = |x, y, w, h| Some(Bounds { origin: point(x, y), size: size(w, h) });
+        assert_eq!(region((110., 60.), (160., 90.)), bounds(10., 10., 50., 30.));
+        // Dragged up and left: the same box.
+        assert_eq!(region((160., 90.), (110., 60.)), bounds(10., 10., 50., 30.));
+        // Past the page's left and bottom edges: cut at them.
+        assert_eq!(region((150., 300.), (20., 500.)), bounds(0., 250., 50., 50.));
+        assert_eq!(region((110., 60.), (112., 61.)), None, "a click");
+    }
 }
