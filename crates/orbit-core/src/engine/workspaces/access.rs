@@ -91,9 +91,8 @@ impl Orchestrator {
         };
         let (git, tx) = (self.git.clone(), self.internal_tx.clone());
         Outcome::Deferred(Box::pin(async move {
-            let made = folder.clone();
-            tokio::task::spawn_blocking(move || make_folder(&made)).await.map_err(|e| e.to_string())??;
-            git.git(&folder, ["init", "-q"]).await.map_err(|e| format!("Couldn’t run git init: {e}"))?;
+            let at = folder.clone();
+            init_project_folder(&folder, async move { git.git(&at, ["init", "-q"]).await.map(drop).map_err(|e| e.to_string()) }).await?;
             let path = folder.display().to_string();
             super::super::forge::on_engine(&tx, move |o| o.add_project(&path)).await
         }))
@@ -116,9 +115,41 @@ fn parent_folder(parent: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// Makes `folder` and runs `init` (git init) in it. When `init` fails, a
+/// folder this made goes again if it is still empty, so a failed attempt
+/// leaves nothing behind; the message says so.
+async fn init_project_folder(folder: &Path, init: impl Future<Output = Result<(), String>>) -> Result<(), String> {
+    let at = folder.to_owned();
+    let made = tokio::task::spawn_blocking(move || make_folder(&at)).await.map_err(|e| e.to_string())??;
+    let Err(problem) = init.await else { return Ok(()) };
+    let problem = format!("Couldn’t run git init: {problem}");
+    if made == Made::Created {
+        let at = folder.to_owned();
+        let removed = tokio::task::spawn_blocking(move || remove_if_empty(&at)).await.unwrap_or(false);
+        if removed {
+            return Err(format!("{problem}. The folder Orbit made for it was removed."));
+        }
+        return Err(format!("{problem}. Orbit left “{}” in place: it isn’t empty.", folder.display()));
+    }
+    Err(problem)
+}
+
+/// Removes `folder` when it holds nothing; whether it did.
+fn remove_if_empty(folder: &Path) -> bool {
+    // `remove_dir` itself refuses a folder with anything in it.
+    std::fs::read_dir(folder).is_ok_and(|mut d| d.next().is_none()) && std::fs::remove_dir(folder).is_ok()
+}
+
+/// Whether [`make_folder`] made the folder or found it empty.
+#[derive(Debug, PartialEq, Eq)]
+enum Made {
+    Created,
+    WasEmpty,
+}
+
 /// Makes `folder` in its parent, which must exist; one that exists must be
 /// an empty folder.
-fn make_folder(folder: &Path) -> Result<(), String> {
+fn make_folder(folder: &Path) -> Result<Made, String> {
     let parent = folder.parent().ok_or("Pick a folder to make the project in.")?;
     if !parent.is_dir() {
         return Err(format!("“{}” is not a folder.", parent.display()));
@@ -128,9 +159,9 @@ fn make_folder(folder: &Path) -> Result<(), String> {
         if !empty {
             return Err(format!("“{}” already exists. Add it with Add project, or pick another name.", folder.display()));
         }
-        return Ok(());
+        return Ok(Made::WasEmpty);
     }
-    std::fs::create_dir(folder).map_err(|e| format!("Couldn’t make “{}”: {e}", folder.display()))
+    std::fs::create_dir(folder).map(|_| Made::Created).map_err(|e| format!("Couldn’t make “{}”: {e}", folder.display()))
 }
 
 #[cfg(test)]
@@ -163,10 +194,44 @@ mod tests {
     #[test]
     fn a_new_project_folder_must_be_new_or_empty() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(make_folder(&dir.path().join("fresh")).is_ok());
-        assert!(make_folder(&dir.path().join("fresh")).is_ok(), "an empty folder is fine");
+        assert_eq!(make_folder(&dir.path().join("fresh")), Ok(Made::Created));
+        assert_eq!(make_folder(&dir.path().join("fresh")), Ok(Made::WasEmpty), "an empty folder is fine");
         std::fs::write(dir.path().join("fresh/README.md"), "hi").unwrap();
         assert!(make_folder(&dir.path().join("fresh")).unwrap_err().contains("already exists"));
         assert!(make_folder(&dir.path().join("missing/inner")).is_err(), "the parent must exist");
+    }
+
+    #[test]
+    fn a_failed_git_init_takes_away_only_the_empty_folder_orbit_made() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let failing = || async { Err::<(), String>("git: not found".into()) };
+        // Made for it and still empty: gone, and the message says so.
+        let fresh = dir.path().join("fresh");
+        let err = rt.block_on(init_project_folder(&fresh, failing())).unwrap_err();
+        assert!(err.starts_with("Couldn’t run git init: git: not found") && err.contains("removed"), "{err}");
+        assert!(!fresh.exists());
+        // Something was written meanwhile: kept.
+        let partial = dir.path().join("partial");
+        let writes = {
+            let partial = partial.clone();
+            async move {
+                std::fs::create_dir(partial.join(".git")).unwrap();
+                Err::<(), String>("disk full".into())
+            }
+        };
+        let err = rt.block_on(init_project_folder(&partial, writes)).unwrap_err();
+        assert!(err.contains("isn’t empty"), "{err}");
+        assert!(partial.join(".git").is_dir());
+        // An empty folder that was there before stays, whatever happens.
+        let before = dir.path().join("before");
+        std::fs::create_dir(&before).unwrap();
+        let err = rt.block_on(init_project_folder(&before, failing())).unwrap_err();
+        assert_eq!(err, "Couldn’t run git init: git: not found");
+        assert!(before.is_dir());
+        // And when git init works, the folder stays.
+        let ok = dir.path().join("ok");
+        rt.block_on(init_project_folder(&ok, async { Ok(()) })).unwrap();
+        assert!(ok.is_dir());
     }
 }
