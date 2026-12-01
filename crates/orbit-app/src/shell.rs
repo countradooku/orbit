@@ -161,6 +161,10 @@ impl Workspace {
                 {
                     this.show_keymap_report(&report, true, window, cx);
                 }
+                // ...and their own theme files.
+                if window.is_window_active() {
+                    crate::theme::reload_custom_if_changed(cx);
+                }
             }),
             // Follow deletions: never leave the user on a thread that is gone.
             cx.observe_in(&app, window, |this, app, window, cx| {
@@ -632,6 +636,10 @@ impl Workspace {
 
     pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         self.nav.visit(&self.route, &route);
+        // A theme previewed in Settings never outlives it.
+        if self.route == Route::Settings && route != Route::Settings {
+            crate::theme::end_preview(cx);
+        }
         if let Route::Thread(id) = route {
             // In tiles, a thread already tiled takes focus; another one takes
             // the focused tile's place.
