@@ -96,18 +96,24 @@ impl RenderOnce for Banner {
                     .pb(TUCK + px(8.))
                     .gap_2p5()
                     .items_start()
+                    // In a narrow composer (beside the preview or the
+                    // files) the actions wrap under the text instead of
+                    // squeezing it to a letter a line.
+                    .flex_wrap()
                     .child(div().pt_0p5().child(self.icon.small().text_color(color)))
                     .child(
                         v_flex()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(rems(12.))
                             .gap_0p5()
                             .child(div().text_sm().font_weight(FontWeight::MEDIUM).line_clamp(2).child(self.title))
                             .when_some(self.detail, |el, detail| {
                                 el.child(div().text_xs().text_color(theme.muted_foreground).line_clamp(3).child(detail))
                             }),
                     )
-                    .when(!self.actions.is_empty(), |el| el.child(h_flex().gap_1().flex_none().children(self.actions))),
+                    .when(!self.actions.is_empty(), |el| {
+                        el.child(h_flex().gap_1().flex_none().ml_auto().flex_wrap().justify_end().children(self.actions))
+                    }),
             );
         crate::ui::animate(surface, fade_id, Animation::new(FADE).with_easing(ease_out_quint()), 1.0, |el, t| el.opacity(t), cx)
     }
