@@ -346,6 +346,10 @@ fn status_field(app: Entity<AppState>) -> SettingField<SharedString> {
 
 struct TextState {
     input: Entity<InputState>,
+    /// The value last seen from the project: when it changes from outside
+    /// the field (a reset, another window), the field follows even while
+    /// focused.
+    synced: SharedString,
     _change: Subscription,
 }
 
@@ -364,7 +368,7 @@ fn text(
         let state = window.use_keyed_state(SharedString::from(format!("project-{}-{key}", id.0)), cx, {
             let (app, set, current) = (app.clone(), set.clone(), current.clone());
             move |window, cx| {
-                let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(current));
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(current.clone()));
                 let _change = cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
                         let text = input.read(cx).value().to_string();
@@ -372,12 +376,19 @@ fn text(
                         edit(&app, id, cx, move |p, c| set(p, c, text));
                     }
                 });
-                TextState { input, _change }
+                TextState { input, synced: current, _change }
             }
         });
         let input = state.read(cx).input.clone();
-        if !input.read(cx).presentation().focus_handle().is_focused(window) && input.read(cx).value() != current {
+        // Typing changes the value too, but then the field already shows it
+        // (or more: a trailing space the saved value trims).
+        let changed_elsewhere = state.read(cx).synced != current;
+        let focused = input.read(cx).presentation().focus_handle().is_focused(window);
+        if (changed_elsewhere || !focused) && input.read(cx).value() != current {
             input.update(cx, |input, cx| input.set_value(current.clone(), window, cx));
+        }
+        if changed_elsewhere {
+            state.update(cx, |state, _| state.synced = current.clone());
         }
         Input::new(&input).with_size(options.size()).disabled(options.is_disabled()).w_full().into_any_element()
     })
