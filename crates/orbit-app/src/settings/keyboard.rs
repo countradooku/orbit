@@ -176,6 +176,14 @@ fn ensure_model(cx: &mut App) {
     cx.set_global(Model { query: String::new(), recording: None, focus: cx.focus_handle(), problem: None, _intercept });
 }
 
+/// Makes sure a row Settings is about to open on this page shows: the
+/// page's filter would hide it.
+pub(super) fn reveal(target: &str, cx: &mut App) {
+    if super::search::page_of(target) == nav::KEYBOARD && target.matches('/').count() >= 2 && cx.has_global::<Model>() {
+        cx.global_mut::<Model>().query.clear();
+    }
+}
+
 /// Saves the recorded keys.
 fn record(keys: String, cx: &mut App) {
     let Some(recording) = cx.global_mut::<Model>().recording.take() else { return };
@@ -296,7 +304,10 @@ struct ToolbarState {
 fn toolbar(window: &mut Window, cx: &mut App) -> AnyElement {
     let theme = cx.theme().clone();
     let state = window.use_keyed_state("keyboard-toolbar", cx, |window, cx| {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts"));
+        // The filter outlives the box (it is made again each time the page
+        // shows), so the box starts with it.
+        let query = cx.global::<Model>().query.clone();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts").default_value(query));
         let mut commands: Vec<SharedString> = COMMANDS
             .iter()
             .flat_map(|(_, list)| list.iter().map(|(name, _)| SharedString::from(format!("orbit::{name}"))))
@@ -332,6 +343,11 @@ fn toolbar(window: &mut Window, cx: &mut App) -> AnyElement {
         ToolbarState { search, picker, _subscriptions }
     });
     let (search, picker) = (state.read(cx).search.clone(), state.read(cx).picker.clone());
+    // A filter cleared from elsewhere ([`reveal`]) shows in the box.
+    let query = cx.global::<Model>().query.clone();
+    if search.read(cx).value().trim() != query && !search.read(cx).presentation().focus_handle().is_focused(window) {
+        search.update(cx, |search, cx| search.set_value(query, window, cx));
+    }
     let model = cx.global::<Model>();
     let adding = model.recording.as_ref().filter(|r| r.from_toolbar).map(|r| r.command.clone());
     let recording = model.focus.is_focused(window);

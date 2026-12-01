@@ -91,6 +91,7 @@ impl SettingsView {
     /// Goes to a page, section or row: the page, its Advanced area when the
     /// row is folded in one, and a scroll to it on the next frames.
     fn open(&mut self, target: SharedString, advanced: bool, cx: &mut Context<Self>) {
+        super::keyboard::reveal(&target, cx);
         self.select_page(search::page_of(&target).to_owned().into(), cx);
         if advanced && let Some(section) = search::section_of(&target) {
             self.expanded.insert(section);
