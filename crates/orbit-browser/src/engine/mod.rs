@@ -225,6 +225,11 @@ impl Engine {
         each!(self, engine => engine.release(cx))
     }
 
+    /// Whether this page runs on Chrome.
+    pub(crate) fn is_chrome(&self) -> bool {
+        !matches!(self, Engine::System(_))
+    }
+
     /// Whether the page can be picked from and captured (Chrome only).
     pub(crate) fn captures(&self) -> bool {
         !matches!(self, Engine::System(_))

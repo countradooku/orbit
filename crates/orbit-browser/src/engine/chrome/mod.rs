@@ -69,6 +69,8 @@ pub(crate) struct Engine {
 
 /// What the engine, its page element and its event loop share (UI thread only).
 pub(crate) struct Shared {
+    /// Itself, for tasks that must not keep it alive.
+    this: std::rc::Weak<Shared>,
     events: EngineEvents,
     target: RefCell<Option<Target>>,
     /// Browser-level events (titles, popups, downloads) for this page.
@@ -115,7 +117,8 @@ impl Engine {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let shared = Rc::new(Shared {
+        let shared = Rc::new_cyclic(|this| Shared {
+            this: this.clone(),
             events,
             target: RefCell::default(),
             browser_events: RefCell::default(),
@@ -255,6 +258,7 @@ async fn run(weak: std::rc::Weak<Shared>, config: LaunchConfig, cx: &mut AsyncWi
     // The element may have been laid out meanwhile.
     shared.css_size.set(css_size);
     shared.sync_screencast();
+    log::debug!("preview: page ready at {css_size:?} CSS pixels, scale {}", browser.scale());
     report(&shared.events, EngineEvent::Ready);
     if let Some(url) = shared.pending_url.borrow_mut().take() {
         cx.update(|_, cx| shared.navigate(url, cx))?;
@@ -339,10 +343,32 @@ impl Shared {
             return;
         }
         if want {
-            self.send("Page.startScreencast", json!({ "format": "jpeg", "quality": 90, "everyNthFrame": 1 }));
+            self.send("Page.startScreencast", screencast_params());
         } else {
             self.send("Page.stopScreencast", json!({}));
         }
+    }
+
+    /// After a load or a resize the page must show: Chrome sometimes sends
+    /// no screencast frame for a page that changed while its renderer was
+    /// being swapped (a cross-site navigation, a resize at the same time),
+    /// and a page that doesn't change sends none after. If none arrived a
+    /// moment later, the screencast is restarted, which sends the current one.
+    fn ensure_frame(&self, cx: &mut App) {
+        let Some(before) = self.target.borrow().as_ref().map(|t| t.frames().received()) else { return };
+        let this = self.this.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+            let Some(shared) = this.upgrade() else { return };
+            let came = shared.target.borrow().as_ref().is_none_or(|t| t.frames().received() != before);
+            // A hidden page has no screencast to restart.
+            if came || !shared.screencasting.get() {
+                return;
+            }
+            shared.send("Page.stopScreencast", json!({}));
+            shared.send("Page.startScreencast", screencast_params());
+        })
+        .detach();
     }
 
     /// Tells Chrome whether the page has the keyboard, so it shows its
@@ -377,6 +403,10 @@ impl Shared {
             let Ok(history) = session.call("Page.getNavigationHistory", json!({})).await else { return };
             let index = history["currentIndex"].as_i64().unwrap_or_default() + delta;
             let Some(entry) = usize::try_from(index).ok().and_then(|ix| history["entries"].get(ix)) else { return };
+            // The blank page every target starts on is not a place to go back to.
+            if entry["url"] == "about:blank" {
+                return;
+            }
             session.send("Page.navigateToHistoryEntry", json!({ "entryId": entry["id"] }));
         })
         .detach();
@@ -393,12 +423,8 @@ impl Shared {
         let events = self.events.clone();
         cx.spawn(async move |_| {
             let Ok(history) = history.await else { return };
-            let current = history["currentIndex"].as_i64().unwrap_or_default();
-            let count = history["entries"].as_array().map(Vec::len).unwrap_or_default() as i64;
-            report(
-                &events,
-                EngineEvent::HistoryChanged { can_go_back: current > 0, can_go_forward: current + 1 < count },
-            );
+            let (can_go_back, can_go_forward) = history_moves(&history);
+            report(&events, EngineEvent::HistoryChanged { can_go_back, can_go_forward });
         })
         .detach();
     }
@@ -426,7 +452,10 @@ impl Shared {
             "Page.frameStoppedLoading" if is_main_frame(event.str("frameId")) => {
                 report(&self.events, EngineEvent::NavigationFinished(None));
                 self.refresh_history(cx);
+                self.ensure_frame(cx);
             }
+            "Page.frameResized" => self.ensure_frame(cx),
+            "Page.screencastVisibilityChanged" if event.params["visible"] == true => self.ensure_frame(cx),
             "Page.frameNavigated" => {
                 let frame = &event.params["frame"];
                 if frame.get("parentId").is_none() {
@@ -689,6 +718,23 @@ impl Shared {
     }
 }
 
+/// `Page.startScreencast` parameters: JPEG (PNG costs Chrome ~5× the
+/// encoding time), every frame.
+pub(crate) fn screencast_params() -> Value {
+    json!({ "format": "jpeg", "quality": 90, "everyNthFrame": 1 })
+}
+
+/// Whether `Page.getNavigationHistory`'s answer has somewhere to go back
+/// and forward to. The blank page a target starts on doesn't count.
+pub(crate) fn history_moves(history: &Value) -> (bool, bool) {
+    let current = history["currentIndex"].as_i64().unwrap_or_default().max(0) as usize;
+    let entries = history["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let real = |entry: &Value| entry["url"] != "about:blank";
+    let back = entries.iter().take(current).any(real);
+    let forward = entries.iter().skip(current + 1).any(real);
+    (back, forward)
+}
+
 /// Chrome's navigation error text (`net::ERR_…`) as the view explains it.
 pub(crate) fn navigation_error(text: &str) -> Option<NavigationError> {
     let code = text.trim().trim_start_matches("net::");
@@ -744,6 +790,20 @@ mod tests {
         assert_eq!(navigation_error("net::ERR_CERT_AUTHORITY_INVALID"), Some(NavigationError::Certificate));
         assert_eq!(navigation_error("net::ERR_ABORTED"), None, "a navigation replaced by another");
         assert_eq!(navigation_error("net::ERR_BLOCKED_BY_CLIENT"), Some(NavigationError::Other));
+    }
+
+    #[test]
+    fn history_skips_the_blank_start() {
+        let history = |current: i64, urls: &[&str]| {
+            json!({
+                "currentIndex": current,
+                "entries": urls.iter().enumerate().map(|(id, url)| json!({ "id": id, "url": url })).collect::<Vec<_>>(),
+            })
+        };
+        assert_eq!(history_moves(&history(1, &["about:blank", "http://localhost:3000/"])), (false, false));
+        assert_eq!(history_moves(&history(2, &["about:blank", "http://a/", "http://a/b"])), (true, false));
+        assert_eq!(history_moves(&history(1, &["about:blank", "http://a/", "http://a/b"])), (false, true));
+        assert_eq!(history_moves(&json!({})), (false, false));
     }
 
     #[test]

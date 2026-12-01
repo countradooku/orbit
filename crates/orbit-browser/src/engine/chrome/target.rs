@@ -65,7 +65,10 @@ impl Target {
         wake: UnboundedSender<()>,
     ) -> Result<Self> {
         let connection = browser.connection().clone();
-        let created = connection.call(None, "Target.createTarget", json!({ "url": "about:blank" })).await?;
+        // A window per page: tabs of one window hide each other, and a
+        // hidden page sends no frames.
+        let created =
+            connection.call(None, "Target.createTarget", json!({ "url": "about:blank", "newWindow": true })).await?;
         let id = created["targetId"].as_str().context("no target id")?.to_owned();
         let attached =
             connection.call(None, "Target.attachToTarget", json!({ "targetId": id, "flatten": true })).await?;
@@ -102,7 +105,7 @@ impl Target {
         }
         target.resize(css_size, target.browser.scale()).await?;
         target
-            .call("Page.startScreencast", json!({ "format": "jpeg", "quality": 90, "everyNthFrame": 1 }))
+            .call("Page.startScreencast", super::screencast_params())
             .await?;
         Ok(target)
     }

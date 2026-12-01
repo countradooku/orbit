@@ -110,26 +110,40 @@ pub(crate) async fn element(session: &Handle, node: Value) -> Result<PickedEleme
 }
 
 /// A PNG of the page, or of `region` (CSS pixels from the view's top left).
+///
+/// Always the whole view, cropped here: a clipped capture makes Chrome lay
+/// the page out at the clip's size for a moment, and the screencast would
+/// show that.
 pub(crate) async fn screenshot(session: &Handle, region: Option<Bounds<f32>>) -> Result<Screenshot> {
-    let mut params = json!({ "format": "png", "captureBeyondViewport": false });
-    if let Some(region) = region {
-        // The clip is in page coordinates: add where the view is scrolled.
-        let metrics = session.call("Page.getLayoutMetrics", json!({})).await?;
-        let viewport = &metrics["cssVisualViewport"];
-        let page_x = viewport["pageX"].as_f64().unwrap_or_default();
-        let page_y = viewport["pageY"].as_f64().unwrap_or_default();
-        params["clip"] = json!({
-            "x": page_x + f64::from(region.origin.x),
-            "y": page_y + f64::from(region.origin.y),
-            "width": f64::from(region.size.width).max(1.),
-            "height": f64::from(region.size.height).max(1.),
-            "scale": 1,
-        });
-    }
+    let params = json!({ "format": "png", "captureBeyondViewport": false });
+    let view_width = match region {
+        Some(_) => {
+            let metrics = session.call("Page.getLayoutMetrics", json!({})).await?;
+            metrics["cssVisualViewport"]["clientWidth"].as_f64().unwrap_or_default() as f32
+        }
+        None => 0.,
+    };
     let reply = session.call("Page.captureScreenshot", params).await?;
     let png = base64::engine::general_purpose::STANDARD.decode(reply["data"].as_str().context("no image")?)?;
+    let png = match region {
+        Some(region) if view_width > 0. => crop_png(&png, region, view_width)?,
+        _ => png,
+    };
     let size = png_size(&png).unwrap_or_default();
     Ok(Screenshot::new(Arc::from(png), size))
+}
+
+/// Cuts `region` (CSS pixels) out of a PNG of a view `view_width` CSS pixels wide.
+pub(crate) fn crop_png(png: &[u8], region: Bounds<f32>, view_width: f32) -> Result<Vec<u8>> {
+    let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)?;
+    let scale = image.width() as f32 / view_width;
+    let left = ((region.origin.x * scale).round().max(0.) as u32).min(image.width().saturating_sub(1));
+    let top = ((region.origin.y * scale).round().max(0.) as u32).min(image.height().saturating_sub(1));
+    let width = ((region.size.width * scale).round().max(1.) as u32).min(image.width() - left);
+    let height = ((region.size.height * scale).round().max(1.) as u32).min(image.height() - top);
+    let mut out = Vec::new();
+    image.crop_imm(left, top, width, height).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?;
+    Ok(out)
 }
 
 /// Markup longer than [`MAX_HTML`] is cut at a character boundary, with an ellipsis.
@@ -166,6 +180,16 @@ mod tests {
         let cut = trim_html(&long);
         assert!(cut.ends_with('…'));
         assert!(cut.len() <= MAX_HTML + '…'.len_utf8());
+    }
+
+    #[test]
+    fn crops_are_taken_at_the_device_scale_and_kept_inside() {
+        let mut png = Vec::new();
+        image::RgbaImage::new(200, 100).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        // A 100 CSS pixel wide view at scale 2.
+        let region = |x, y, w, h| Bounds { origin: gpui_kit::point(x, y), size: gpui_kit::size(w, h) };
+        assert_eq!(png_size(&crop_png(&png, region(10., 10., 20., 5.), 100.).unwrap()), Some((40, 10)));
+        assert_eq!(png_size(&crop_png(&png, region(90., 40., 50., 50.), 100.).unwrap()), Some((20, 20)), "cut at the edge");
     }
 
     #[test]

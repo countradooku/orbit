@@ -73,20 +73,23 @@ impl Texture {
             use gpui_kit::DevicePixels;
             let pixels = size(DevicePixels(frame.width as i32), DevicePixels(frame.height as i32));
             let stride = frame.width * 4;
-            if let Some((texture, current)) = self.dynamic
-                && current == (frame.width, frame.height)
-                && window
-                    .update_dynamic_texture(texture, Bounds { origin: point(DevicePixels(0), DevicePixels(0)), size: pixels }, &frame.bgra, stride)
-                    .is_ok()
-            {
-                return;
-            }
-            if let Some((old, _)) = self.dynamic.take() {
-                window.remove_dynamic_texture(old);
+            if let Some((texture, current)) = self.dynamic {
+                if current == (frame.width, frame.height) {
+                    let whole = Bounds { origin: point(DevicePixels(0), DevicePixels(0)), size: pixels };
+                    // Refused while earlier uploads wait for the window to draw:
+                    // this frame is skipped, the next one lands.
+                    if let Err(err) = window.update_dynamic_texture(texture, whole, &frame.bgra, stride) {
+                        log::trace!("preview frame skipped: {err:#}");
+                    }
+                    return;
+                }
+                window.remove_dynamic_texture(texture);
+                self.dynamic = None;
             }
             if self.image.is_none() {
                 match window.create_dynamic_texture(pixels, &frame.bgra, stride) {
                     Ok(texture) => {
+                        log::debug!("preview: drawing {}×{} frames into a dynamic texture", frame.width, frame.height);
                         self.dynamic = Some((texture, (frame.width, frame.height)));
                         window.refresh();
                         return;
@@ -129,7 +132,9 @@ impl Texture {
         let frame = if css.width > px(0.) && css.height > px(0.) { Bounds { origin: bounds.origin, size: css } } else { bounds };
         #[cfg(feature = "fast")]
         if let Some((texture, _)) = self.dynamic {
-            let _ = window.paint_dynamic_texture(frame, texture);
+            if let Err(err) = window.paint_dynamic_texture(frame, texture) {
+                log::debug!("painting the preview: {err:#}");
+            }
             return;
         }
         if let Some(image) = &self.image {

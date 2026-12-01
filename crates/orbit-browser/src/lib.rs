@@ -86,7 +86,9 @@ mod engines;
 
 pub use address::{AddressError, detect_urls, host_label, is_loopback, parse_address, port_url};
 pub use capture::{Capture, CaptureMode, PickedElement, Screenshot};
-pub use engines::{ActiveEngine, EnginePreference, active_engine, chrome_browser, configure, embeds_pages};
+pub use engines::{
+    ActiveEngine, EnginePreference, active_engine, chrome_browser, configure, embeds_pages, preference, set_preference,
+};
 pub use url::Url;
 pub use view::{BrowserEvent, BrowserView};
 

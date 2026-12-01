@@ -270,6 +270,16 @@ impl BrowserView {
 
     /// Reloads the page, or tries an address that failed again.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The engine was changed in settings: the page moves to the new one.
+        if let Some(engine) = &self.engine
+            && engine.is_chrome() != crate::active_engine(cx).is_chrome()
+        {
+            self.release_engine(cx);
+            if let Some(url) = self.url.clone() {
+                self.navigate(url, window, cx);
+            }
+            return;
+        }
         match (&self.page, &self.engine) {
             (Page::Live, Some(engine)) if self.engine_ready => engine.reload(cx),
             _ => {
@@ -314,6 +324,11 @@ impl BrowserView {
     /// can. `None` before a page exists.
     pub fn captures(&self) -> Option<bool> {
         self.engine.as_ref().map(Engine::captures)
+    }
+
+    /// Whether a page is shown and finished loading.
+    pub fn is_page_ready(&self) -> bool {
+        self.engine.is_some() && self.engine_ready && self.page == Page::Live && !self.loading
     }
 
     /// What the pointer does over the page now.
@@ -784,16 +799,17 @@ impl BrowserView {
         }
     }
 
-    /// What a click does while picking or capturing, over the page's top.
+    /// What a click does while picking or capturing, over the page.
     fn render_capture_hint(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let text = match self.capture_mode {
             CaptureMode::Element => "Click an element to add it to the message",
             _ => "Drag to select a region, or click to capture the whole view",
         };
+        // At the bottom: page headers and the element highlight's label are at the top.
         h_flex()
             .absolute()
-            .top_2()
+            .bottom_3()
             .left_0()
             .right_0()
             .justify_center()

@@ -97,6 +97,40 @@ fn a_real_chrome_loads_draws_and_takes_a_click() {
     assert_eq!(frame.bgra.len(), 800 * 600 * 4);
     assert_eq!((frame.metadata.css_width, frame.metadata.css_height), (400., 300.));
 
+    // Scrolling: the wheel to the first frame that shows it, and keeping up
+    // with a burst of wheel events.
+    block_on(target.evaluate("document.body.style.height = '5000px'")).unwrap();
+    while target.frames().take().is_some() {}
+    let mut latencies = Vec::new();
+    for step in 1..=20 {
+        let wheel = Instant::now();
+        target.notify(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseWheel", "x": 200, "y": 150, "deltaX": 0, "deltaY": 40 }),
+        );
+        let mut shown = None;
+        eventually("a scrolled frame", || {
+            if let Some(frame) = target.frames().take()
+                && frame.metadata.scroll_y >= (step * 40) as f32
+            {
+                shown = Some((frame.received.duration_since(wheel), frame.decoded.duration_since(frame.received)));
+            }
+            shown.is_some()
+        });
+        latencies.push(shown.unwrap());
+    }
+    let mut arrived: Vec<_> = latencies.iter().map(|(a, _)| *a).collect();
+    let mut decoding: Vec<_> = latencies.iter().map(|(_, d)| *d).collect();
+    arrived.sort();
+    decoding.sort();
+    eprintln!(
+        "wheel to frame received: median {:?}, worst {:?}; decoding: median {:?} (device scale 2, 800×600 pixels)",
+        arrived[arrived.len() / 2],
+        arrived.last().unwrap(),
+        decoding[decoding.len() / 2],
+    );
+    block_on(target.evaluate("scrollTo(0, 0); document.body.style.height = ''")).unwrap();
+
     // A click at the button's centre reaches it, with its click count.
     for kind in ["mousePressed", "mouseReleased"] {
         target.notify(
@@ -119,6 +153,40 @@ fn a_real_chrome_loads_draws_and_takes_a_click() {
     eventually("the typed text", || {
         block_on(target.evaluate("document.getElementById('field').value")).ok() == Some(json!("aé"))
     });
+
+    // Inspect mode: a click picks the element under the pointer instead of
+    // reaching the page.
+    block_on(target.call("DOM.enable", json!({}))).unwrap();
+    block_on(target.call("Overlay.enable", json!({}))).unwrap();
+    block_on(target.call(
+        "Overlay.setInspectMode",
+        json!({ "mode": "searchForNode", "highlightConfig": super::capture::HIGHLIGHT.clone() }),
+    ))
+    .unwrap();
+    for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 1)] {
+        let button = if kind == "mouseMoved" { "none" } else { "left" };
+        target.notify(
+            "Input.dispatchMouseEvent",
+            json!({ "type": kind, "x": 100, "y": 60, "button": button, "buttons": buttons, "clickCount": 1 }),
+        );
+    }
+    let requested = block_on(async {
+        while let Some(event) = events.next().await {
+            if event.method == "Overlay.inspectNodeRequested" {
+                return event.params["backendNodeId"].clone();
+            }
+        }
+        serde_json::Value::Null
+    });
+    let picked = block_on(super::capture::element(&target.handle(), requested)).expect("the picked element");
+    assert_eq!(picked.selector(), "#go", "the click picked the button");
+    eprintln!("picked {}", picked.selector());
+    assert_eq!(
+        block_on(target.evaluate("document.getElementById('out').textContent")).unwrap(),
+        json!("clicked 1"),
+        "the picking click didn't reach the page"
+    );
+    target.send("Overlay.setInspectMode", json!({ "mode": "none", "highlightConfig": {} }));
 
     // Picking the button gives a selector, its markup and a crop at device scale.
     let node = block_on(target.call("DOM.getDocument", json!({}))).and_then(|doc| {

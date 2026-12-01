@@ -68,6 +68,8 @@ struct Slots {
 
 /// The frames of one page, shared by the pipe thread, the decoder and the UI.
 pub(crate) struct Frames {
+    /// Frames received so far.
+    received: std::sync::atomic::AtomicU64,
     slots: Mutex<Slots>,
     ready: Condvar,
     wake: UnboundedSender<()>,
@@ -77,7 +79,7 @@ impl Frames {
     /// Starts a decoder thread; `wake` gets a message whenever a decoded
     /// frame waits in [`Frames::take`].
     pub(crate) fn start(wake: UnboundedSender<()>) -> Arc<Self> {
-        let frames = Arc::new(Self { slots: Mutex::default(), ready: Condvar::new(), wake });
+        let frames = Arc::new(Self { received: Default::default(), slots: Mutex::default(), ready: Condvar::new(), wake });
         let decoder = frames.clone();
         std::thread::Builder::new()
             .name("orbit-chrome-frames".into())
@@ -89,12 +91,18 @@ impl Frames {
 
     /// A frame arrived (on the pipe thread): it replaces any not yet decoded.
     pub(crate) fn push(&self, base64: String, metadata: FrameMetadata) {
+        self.received.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut slots = self.lock();
         if slots.closed {
             return;
         }
         slots.encoded = Some(Encoded { base64, metadata, received: Instant::now() });
         self.ready.notify_one();
+    }
+
+    /// How many frames Chrome has sent.
+    pub(crate) fn received(&self) -> u64 {
+        self.received.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The newest decoded frame, once.

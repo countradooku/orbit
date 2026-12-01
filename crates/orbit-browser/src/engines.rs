@@ -71,6 +71,18 @@ pub fn configure(preference: EnginePreference, profile: PathBuf, cx: &mut App) {
     cx.set_global(Config { preference, profile: Some(profile) });
 }
 
+/// Changes the engine new pages use, keeping Chrome's profile folder.
+/// Open pages switch when they are reloaded.
+pub fn set_preference(preference: EnginePreference, cx: &mut App) {
+    let profile = cx.try_global::<Config>().and_then(|c| c.profile.clone());
+    cx.set_global(Config { preference, profile });
+}
+
+/// The engine new pages use, as configured.
+pub fn preference(cx: &App) -> EnginePreference {
+    cx.try_global::<Config>().map(|c| c.preference).unwrap_or_default()
+}
+
 /// The Chromium browser installed here, by name and path, if any. Looked up
 /// once per run (`ORBIT_CHROME` names one explicitly).
 pub fn chrome_browser() -> Option<(&'static str, &'static Path)> {
@@ -104,7 +116,7 @@ fn chrome_name(_: &Path) -> &'static str {
 
 /// What new pages run on in this window, with the configured preference.
 pub fn active_engine(cx: &App) -> ActiveEngine {
-    let preference = cx.try_global::<Config>().map(|c| c.preference).unwrap_or_default();
+    let preference = preference(cx);
     let wayland = cfg!(target_os = "linux") && cx.compositor_name() == "Wayland";
     resolve(preference, installed_chrome(), wayland, Platform::current())
 }
