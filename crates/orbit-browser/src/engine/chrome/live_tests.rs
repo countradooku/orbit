@@ -302,5 +302,9 @@ fn a_real_chrome_loads_draws_and_takes_a_click() {
 
     drop(target);
     browser.kill();
-    let _ = std::fs::remove_dir_all(profile);
+    // Chrome's helpers may still write to the profile for a moment.
+    eventually("the profile removed", || {
+        let _ = std::fs::remove_dir_all(&profile);
+        !profile.exists()
+    });
 }
