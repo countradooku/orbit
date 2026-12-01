@@ -155,7 +155,7 @@ impl Workspace {
                     crate::usage::front(&this.app, cx);
                 }
                 let waiting = if window.is_window_active() { 0 } else { InboxView::waiting(this.app.read(cx).state()) };
-                crate::badge::show(waiting);
+                crate::badge::show(waiting, window);
                 if window.is_window_active()
                     && let Some(report) = keymap::reload_if_changed(cx)
                 {
@@ -507,7 +507,7 @@ impl Workspace {
         let notes = self.tracker.observe(state.threads.values().filter(|t| !t.side), &prefs, |id| active && visible.contains(&id));
         let waiting = InboxView::waiting(state);
         // The dock or taskbar shows the count while the window is behind.
-        crate::badge::show(if active { 0 } else { waiting });
+        crate::badge::show(if active { 0 } else { waiting }, window);
         if waiting != self.title_count {
             self.title_count = waiting;
             window.set_window_title(&match waiting {
