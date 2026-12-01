@@ -186,6 +186,18 @@ pub fn close(window: &mut Window, cx: &mut App) {
     window.close_sheet(cx);
 }
 
+/// The theme a mode stored as `stored` uses after a save: when it was one
+/// of the edited file's themes (`original`, in the order of `saved`), the
+/// same theme under its saved name, or, when that one changed mode, the
+/// file's first theme of the mode. `None` leaves the setting alone.
+fn follow(original: &[SharedString], saved: &[ThemeConfig], stored: &str, dark: bool) -> Option<String> {
+    let ix = original.iter().position(|o| o.as_ref() == stored)?;
+    match saved.get(ix) {
+        Some(theme) if theme.mode.is_dark() == dark => Some(theme.name.to_string()),
+        _ => saved.iter().find(|t| t.mode.is_dark() == dark).map(|t| t.name.to_string()),
+    }
+}
+
 impl ThemeEditor {
     fn new(seed: Seed, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let taken = super::name_taken(cx);
@@ -399,9 +411,8 @@ impl ThemeEditor {
         if self.path.is_some() {
             // Modes that used the edited themes follow them (a rename, or a
             // variant that changed mode).
-            let follows = |stored: &str| self.original.iter().position(|o| o.as_ref() == stored).map(|ix| names[ix].clone());
-            let light = follows(&a.light_theme).filter(|_| pick(false).is_some()).map(|_| pick(false).unwrap_or_default());
-            let dark = follows(&a.dark_theme).filter(|_| pick(true).is_some()).map(|_| pick(true).unwrap_or_default());
+            let light = follow(&self.original, &set.themes, &a.light_theme, false);
+            let dark = follow(&self.original, &set.themes, &a.dark_theme, true);
             super::store(light.as_deref(), dark.as_deref(), cx);
         } else {
             // A new theme is put to use for the modes it has.
@@ -722,5 +733,34 @@ impl Render for ThemeEditor {
                     }),
             )
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::SharedString;
+    use gpui_kit::component::{ThemeConfig, ThemeMode};
+
+    use super::follow;
+
+    fn theme(name: &str, dark: bool) -> ThemeConfig {
+        let mut t = ThemeConfig::default();
+        t.name = name.to_owned().into();
+        t.mode = if dark { ThemeMode::Dark } else { ThemeMode::Light };
+        t
+    }
+
+    #[test]
+    fn a_saved_family_keeps_each_mode_on_its_own_theme() {
+        let original: Vec<SharedString> = ["Brew Latte", "Brew Frappe", "Brew Mocha"].map(Into::into).to_vec();
+        let saved = [theme("Cafe Latte", false), theme("Cafe Frappe", true), theme("Cafe Mocha", true)];
+        // The second dark variant stays in use under its new name, not the first.
+        assert_eq!(follow(&original, &saved, "Brew Mocha", true).as_deref(), Some("Cafe Mocha"));
+        assert_eq!(follow(&original, &saved, "Brew Latte", false).as_deref(), Some("Cafe Latte"));
+        // A theme of another file is left alone.
+        assert_eq!(follow(&original, &saved, "Ayu Dark", true), None);
+        // A variant that turned light hands the dark half to the file’s first dark theme.
+        let turned = [theme("Cafe Latte", false), theme("Cafe Frappe", false), theme("Cafe Mocha", true)];
+        assert_eq!(follow(&original, &turned, "Brew Frappe", true).as_deref(), Some("Cafe Mocha"));
     }
 }
