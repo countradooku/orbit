@@ -172,6 +172,11 @@ fn main() {
     for (i, title) in ["Rename the settings keys", "Spike: SQLite vs append log", "Dark mode contrast pass"].iter().enumerate() {
         thread(title, &project, 600 + i as u64 * 300, &|t| t.settled_ms = Some(now));
     }
+    // A Codex thread, for what differs by agent (how /compact is offered).
+    let codex = thread("Make the release script fail fast", &web, 55, &|t| {
+        t.config.provider = ProviderKind::Codex;
+        t.config.model = "gpt-5-codex".into();
+    });
 
     // A rich timeline on the main thread.
     let items = vec![
@@ -296,13 +301,24 @@ fn main() {
         store.commit(Event::ItemUpserted { thread: limited.id, item: Box::new(item) }).unwrap();
     }
 
-    // `SEED_FOCUS=main|questions|failed|limited` makes that thread the latest, for
-    // `ORBIT_DEBUG_ROUTE=latest`.
+    // The Codex thread.
+    let codex_items = vec![
+        item(1, ItemBody::User(UserMessage { text: "The release script keeps going after a failed build. Make it stop at the first error.".into(), ..Default::default() })),
+        item(1, ItemBody::Assistant { text: "Added `set -euo pipefail` and a trap that prints the failing step. A failed build now stops the release before anything is tagged.".into() }),
+        item(1, ItemBody::TurnEnd(TurnSummary { duration_ms: 31_000, ..Default::default() })),
+    ];
+    for item in codex_items {
+        store.commit(Event::ItemUpserted { thread: codex.id, item: Box::new(item) }).unwrap();
+    }
+
+    // `SEED_FOCUS=main|questions|failed|limited|codex` makes that thread the
+    // latest, for `ORBIT_DEBUG_ROUTE=latest`.
     let focus = match std::env::var("SEED_FOCUS").as_deref() {
         Ok("main") => Some(main),
         Ok("questions") => Some(waiting),
         Ok("failed") => Some(failed),
         Ok("limited") => Some(limited),
+        Ok("codex") => Some(codex),
         _ => None,
     };
     if let Some(mut t) = focus {
