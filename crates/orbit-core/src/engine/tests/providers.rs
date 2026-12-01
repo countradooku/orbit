@@ -446,6 +446,12 @@ fn a_removed_instance_takes_its_secrets_with_it() {
     });
 }
 
+/// `path` made absolute on this platform: the engine only trusts an
+/// absolute probed binary, and `/home/…` is not one on Windows.
+fn abs(path: &str) -> String {
+    if cfg!(windows) { format!("C:{path}") } else { path.to_owned() }
+}
+
 #[test]
 fn update_checks_read_npm_back_off_and_keep_the_last_answer_offline() {
     run(async || {
@@ -458,15 +464,15 @@ fn update_checks_read_npm_back_off_and_keep_the_last_answer_offline() {
         assert!(state.updates.is_empty());
         assert!(r.net.calls.lock().unwrap().is_empty());
 
-        r.probed(ProviderKind::Claude, "claude", "/home/u/.local/bin/claude", "2.1.3");
-        r.probed(ProviderKind::Codex, "codex", "/opt/homebrew/bin/codex", "0.47.0");
+        r.probed(ProviderKind::Claude, "claude", &abs("/home/u/.local/bin/claude"), "2.1.3");
+        r.probed(ProviderKind::Codex, "codex", &abs("/opt/homebrew/bin/codex"), "0.47.0");
         r.net.answer(&npm, 200, NPM_CLAUDE);
         r.net.answer(&codex_npm, 200, r#"{"name":"@openai/codex","version":"0.47.0"}"#);
         let ProvidersReply::State(state) = r.ok(ProvidersCommand::CheckUpdates { force: false }).await else { panic!() };
         let claude = state.update("claude").unwrap();
         assert_eq!((claude.installed.as_deref(), claude.latest.as_deref()), (Some("2.1.3"), Some("2.1.40")));
         assert!(claude.available());
-        assert_eq!(claude.command.as_deref(), Some("/home/u/.local/bin/claude update"));
+        assert_eq!(claude.command, Some(format!("{} update", abs("/home/u/.local/bin/claude"))));
         assert!(claude.checked_ms > 0 && claude.problem.is_none());
         let codex = state.update("codex").unwrap();
         assert!(!codex.available());
@@ -490,7 +496,7 @@ fn update_checks_read_npm_back_off_and_keep_the_last_answer_offline() {
         // What was read is kept across restarts.
         drop(r);
         let mut r = Rig::new(dir.path());
-        r.probed(ProviderKind::Claude, "claude", "/home/u/.local/bin/claude", "2.1.3");
+        r.probed(ProviderKind::Claude, "claude", &abs("/home/u/.local/bin/claude"), "2.1.3");
         let claude = r.state().await.update("claude").cloned().unwrap();
         assert_eq!(claude.latest.as_deref(), Some("2.1.40"));
         r.ok(ProvidersCommand::CheckUpdates { force: false }).await;

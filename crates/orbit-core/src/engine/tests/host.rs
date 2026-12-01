@@ -33,6 +33,14 @@ fn output_until(h: &mut Harness, term: TermId, needle: &str, within: Duration) -
     let mut seen = Vec::new();
     while Instant::now() < deadline {
         match h.events.try_recv() {
+            // Every terminal's query is answered, not only `term`'s: ConPTY
+            // holds a shell back until it has its answer, so a sibling
+            // started meanwhile would otherwise never print.
+            Ok(Envelope { event: Event::TerminalOutput { term: t, data }, .. })
+                if t != term && memchr::memmem::find(&data, b"\x1b[6n").is_some() =>
+            {
+                h.call(Command::TerminalInput { term: t, data: b"\x1b[1;1R".to_vec() });
+            }
             Ok(Envelope { event: Event::TerminalOutput { term: t, data }, .. }) if t == term => {
                 if memchr::memmem::find(&data, b"\x1b[6n").is_some() {
                     h.call(Command::TerminalInput { term, data: b"\x1b[1;1R".to_vec() });

@@ -133,7 +133,8 @@ mod tests {
     fn known_agents_and_their_updaters() {
         assert_eq!(known(ProviderKind::Claude, "").unwrap().package, "@anthropic-ai/claude-code");
         assert_eq!(updater(CLAUDE, "/home/u/.local/bin/claude"), "/home/u/.local/bin/claude update");
-        assert_eq!(updater(CLAUDE, "/opt/My Tools/claude"), "'/opt/My Tools/claude' update");
+        let spaced = if cfg!(windows) { "\"/opt/My Tools/claude\" update" } else { "'/opt/My Tools/claude' update" };
+        assert_eq!(updater(CLAUDE, "/opt/My Tools/claude"), spaced);
         assert_eq!(updater(OPENCODE, "opencode"), "opencode upgrade");
         assert_eq!(updater(CODEX, "/opt/homebrew/bin/codex"), "brew upgrade codex");
         assert_eq!(updater(CODEX, "/home/u/.bun/bin/codex"), "bun add -g @openai/codex@latest");

@@ -134,7 +134,9 @@ fn setup_runs_in_a_terminal_and_messages_wait_for_it() {
     init_repo(repo.path());
     let mut h = Harness::new();
     let project = add_project(&h, repo.path());
-    let script = if cfg!(windows) { "echo setting up && ping -n 2 127.0.0.1 >NUL && exit 3" } else { "echo setting up; sleep 0.5; exit 3" };
+    // Windows runs it in pwsh (cmd when there is none): no `>NUL`, which
+    // only cmd knows.
+    let script = if cfg!(windows) { "echo setting up && ping -n 2 127.0.0.1 && exit 3" } else { "echo setting up; sleep 0.5; exit 3" };
     let Some(mut record) = h.engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap().projects.into_iter().find(|p| p.id == project) else {
         panic!()
     };
