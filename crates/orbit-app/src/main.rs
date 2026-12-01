@@ -168,6 +168,8 @@ fn main() {
         orbit_terminal::init(cx);
         theme::install(cx);
         prefs::init(&data_dir, cx);
+        // Viewed marks of pull request files, this computer's (Code tab).
+        forge::viewed::init(&data_dir, cx);
         // The preview's engine is this computer's choice (Settings › General › Preview).
         thread::browser::configure_engine(&data_dir, cx);
         // This computer's own themes (Settings › Appearance › Theme).

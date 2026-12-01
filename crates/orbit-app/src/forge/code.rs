@@ -3,8 +3,9 @@
 //! request changes) that sends them, pinned to the commit it was read at.
 //!
 //! One view per pull request and head commit, made when the tab first
-//! opens. Viewed marks last for the session: a new commit on the pull
-//! request starts a fresh set, as on the host.
+//! opens. Viewed marks are kept on this computer (`viewed.rs`): they last
+//! across restarts, and a new commit on the pull request keeps the marks of
+//! files whose change reads the same, as on the host.
 
 use std::collections::{HashMap, HashSet};
 
@@ -24,13 +25,6 @@ use orbit_proto::*;
 use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::ui;
-
-/// Files marked viewed, by pull request address and head commit, for the
-/// session.
-#[derive(Default)]
-struct Viewed(HashMap<(String, String), HashSet<SharedString>>);
-
-impl Global for Viewed {}
 
 /// A file's path with its added and removed lines.
 type FileStat = (SharedString, usize, usize);
@@ -53,6 +47,9 @@ pub struct PrCode {
     /// while loading.
     files: Option<Result<Vec<FileStat>, String>>,
     viewed: HashSet<SharedString>,
+    /// Each file's change, fingerprinted (`viewed::fingerprints`), once the
+    /// diff is read: a mark carries over to a new head when it matches.
+    changes: HashMap<String, String>,
     drafts: Vec<Draft>,
     next_id: u64,
     submitting: bool,
@@ -66,8 +63,8 @@ impl EventEmitter<ReviewSubmitted> for PrCode {}
 impl PrCode {
     pub fn new(app: Entity<AppState>, project: ProjectId, detail: &PullRequestDetail, cx: &mut Context<Self>) -> Self {
         let diff = cx.new(|cx| DiffState::new(Vec::new(), cx).with_inline_unit(Some(DiffInlineUnit::Word)));
-        let key = (detail.pr.url.clone(), detail.head_sha.clone());
-        let viewed = cx.try_global::<Viewed>().and_then(|v| v.0.get(&key)).cloned().unwrap_or_default();
+        let viewed =
+            super::viewed::on_head(&detail.pr.url, &detail.head_sha, cx).into_iter().map(SharedString::from).collect();
         let mut this = Self {
             app,
             project,
@@ -77,6 +74,7 @@ impl PrCode {
             diff,
             files: None,
             viewed,
+            changes: HashMap::new(),
             drafts: Vec::new(),
             next_id: 0,
             submitting: false,
@@ -90,19 +88,41 @@ impl PrCode {
         let task = self.app.update(cx, |app, cx| app.call(command, cx));
         cx.spawn(async move |this, cx| {
             let result = match task.await {
-                Ok(Reply::Diff(patch)) => DiffFile::parse(&patch).map_err(|e| format!("The diff couldn’t be read: {e}")),
+                Ok(Reply::Diff(patch)) => DiffFile::parse(&patch)
+                    .map(|files| {
+                        // Paired by position: one fingerprint per file, else none.
+                        let prints = super::viewed::fingerprints(&patch);
+                        let changes: HashMap<String, String> = if prints.len() == files.len() {
+                            files.iter().zip(prints).map(|(f, print)| (f.path().to_string(), print)).collect()
+                        } else {
+                            HashMap::new()
+                        };
+                        (files, changes)
+                    })
+                    .map_err(|e| format!("The diff couldn’t be read: {e}")),
                 Ok(_) => Err("Unexpected reply.".to_owned()),
                 Err(e) => Err(e),
             };
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(files) => {
+                    Ok((files, changes)) => {
                         this.files = Some(Ok(files.iter().map(|f| (f.path().clone(), f.additions(), f.deletions())).collect()));
+                        // Marks from an earlier head carry over where the change is the same.
+                        let adopted = super::viewed::adopt(&this.url, &this.head_sha, &changes, cx);
+                        let present: HashSet<&str> = files.iter().map(|f| f.path().as_ref()).collect();
+                        this.viewed = adopted.into_iter().filter(|p| present.contains(p.as_str())).map(SharedString::from).collect();
+                        this.changes = changes;
                         let viewed: Vec<SharedString> = this.viewed.iter().cloned().collect();
+                        let first = files.first().map(|f| f.path().clone());
                         this.diff.update(cx, |d, cx| {
                             d.set_files(files, cx);
-                            for path in &viewed {
-                                d.set_file_collapsed(path, true, cx);
+                            if !viewed.is_empty() {
+                                d.set_files_collapsed(viewed, true, cx);
+                                // Folding keeps the first line in place, which
+                                // would hide the first file's header.
+                                if let Some(first) = first {
+                                    d.scroll_to_file(&first, cx);
+                                }
                             }
                         });
                     }
@@ -122,8 +142,8 @@ impl PrCode {
         }
         // A viewed file folds away, as on the host.
         self.diff.update(cx, |d, cx| d.set_file_collapsed(&path, viewed, cx));
-        let key = (self.url.clone(), self.head_sha.clone());
-        cx.default_global::<Viewed>().0.insert(key, self.viewed.clone());
+        let change = self.changes.get(path.as_ref()).cloned().unwrap_or_default();
+        super::viewed::set(&self.url, &self.head_sha, &path, &change, viewed, cx);
         cx.notify();
     }
 

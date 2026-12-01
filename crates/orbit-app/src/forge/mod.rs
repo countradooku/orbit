@@ -22,6 +22,7 @@ mod issues;
 pub mod links;
 mod list;
 pub mod ship_pill;
+pub mod viewed;
 
 use std::collections::HashMap;
 use std::time::Duration;
