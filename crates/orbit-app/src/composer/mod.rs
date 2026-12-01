@@ -551,7 +551,10 @@ impl Composer {
         let query = trigger.query.as_str();
         match trigger.kind {
             TriggerKind::Command => {
-                let mut items: Vec<Suggestion> = menu::rank_builtins(query, self.thread_id().is_some()).into_iter().map(Suggestion::Builtin).collect();
+                let listed = state.provider_for(&self.config).map(|p| p.slash_commands.as_slice()).unwrap_or_default();
+                let compacts = menu::compacts(self.config.provider, listed);
+                let mut items: Vec<Suggestion> =
+                    menu::rank_builtins(query, self.thread_id().is_some(), compacts).into_iter().map(Suggestion::Builtin).collect();
                 if let Some(provider) = state.provider_for(&self.config) {
                     items.extend(
                         menu::rank_commands(query, &provider.slash_commands, menu::MAX_ROWS)
@@ -681,6 +684,8 @@ impl Composer {
                     }
                     // The question follows; sending starts the side chat.
                     Builtin::Side => self.input.update(cx, |input, cx| input.insert("/side ", window, cx)),
+                    // Sent as typed: the agent compacts ("Compacting…").
+                    Builtin::Compact => self.input.update(cx, |input, cx| input.insert("/compact ", window, cx)),
                 }
             }
         }

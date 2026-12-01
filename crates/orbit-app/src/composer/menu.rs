@@ -40,10 +40,29 @@ pub enum Builtin {
     Clear,
     /// Ask something in a side chat (`thread/side.rs`); also `/btw`.
     Side,
+    /// Have the agent summarize the conversation to free context: typed
+    /// as `/compact` (with what to keep after it) and sent to the agent,
+    /// which shows "Compacting…". Only for agents that take it
+    /// ([`compacts`]).
+    Compact,
+}
+
+/// Whether an agent compacts its conversation on `/compact`: Claude Code
+/// does, and so does an ACP agent that lists the command (ACP agents take
+/// their commands as typed). Codex's app server and OpenCode's server
+/// compact through calls of their own (`thread/compact/start`,
+/// `session/summarize`) that Orbit doesn't make yet, and take `/compact`
+/// as plain text; Pi has no such command.
+pub fn compacts(kind: ProviderKind, commands: &[SlashCommand]) -> bool {
+    match kind {
+        ProviderKind::Claude => true,
+        ProviderKind::Acp => commands.iter().any(|c| c.name.eq_ignore_ascii_case("compact")),
+        ProviderKind::Codex | ProviderKind::OpenCode | ProviderKind::Pi => false,
+    }
 }
 
 impl Builtin {
-    pub const ALL: [Builtin; 4] = [Builtin::Model, Builtin::Plan, Builtin::Clear, Builtin::Side];
+    pub const ALL: [Builtin; 5] = [Builtin::Model, Builtin::Plan, Builtin::Clear, Builtin::Side, Builtin::Compact];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -51,6 +70,7 @@ impl Builtin {
             Builtin::Plan => "plan",
             Builtin::Clear => "clear",
             Builtin::Side => "side",
+            Builtin::Compact => "compact",
         }
     }
 
@@ -61,6 +81,7 @@ impl Builtin {
             Builtin::Model => &["model"],
             Builtin::Plan => &["plan"],
             Builtin::Side => &["side", "btw"],
+            Builtin::Compact => &["compact"],
         }
     }
 
@@ -75,6 +96,7 @@ impl Builtin {
             Builtin::Plan => "Turn plan mode on or off",
             Builtin::Clear => "Start a fresh agent session here; the conversation stays visible",
             Builtin::Side => "Ask something on the side; this thread keeps working",
+            Builtin::Compact => "Summarize the conversation to free context; add what to keep after it",
         }
     }
 }
@@ -105,12 +127,14 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     needle.split_whitespace().all(|term| haystack.contains(&term.to_lowercase()))
 }
 
-/// Orbit's commands matching `query`, by any of their names. `/clear`
-/// needs a thread: Home starts a fresh session anyway.
-pub fn rank_builtins(query: &str, in_thread: bool) -> Vec<Builtin> {
+/// Orbit's commands matching `query`, by any of their names. `/clear`,
+/// `/side` and `/compact` need a thread (Home starts a fresh session
+/// anyway); `/compact` also an agent that [`compacts`].
+pub fn rank_builtins(query: &str, in_thread: bool, compacts: bool) -> Vec<Builtin> {
     let scored = Builtin::ALL
         .into_iter()
-        .filter(|b| in_thread || !matches!(b, Builtin::Clear | Builtin::Side))
+        .filter(|b| in_thread || !matches!(b, Builtin::Clear | Builtin::Side | Builtin::Compact))
+        .filter(|b| compacts || *b != Builtin::Compact)
         .filter_map(|b| b.names().iter().filter_map(|n| fuzzy::score(query, n)).max().map(|s| (s, b)));
     fuzzy::top(scored, Builtin::ALL.len())
 }
@@ -250,11 +274,23 @@ mod tests {
         assert_eq!(split_path("src/engine/files.rs"), ("files.rs", "src/engine/"));
         assert_eq!(split_path("src/engine/"), ("engine/", "src/"));
         assert_eq!(split_path("README.md"), ("README.md", ""));
-        assert_eq!(rank_builtins("mod", true), vec![Builtin::Model]);
-        assert_eq!(rank_builtins("reset", true), vec![Builtin::Clear], "aliases find it");
-        assert!(rank_builtins("clear", false).is_empty(), "Home has no session to clear");
-        assert_eq!(rank_builtins("btw", true), vec![Builtin::Side]);
-        assert!(rank_builtins("side", false).is_empty(), "Home has no thread to ask beside");
-        assert!(Builtin::replaces("new") && Builtin::replaces("CLEAR") && !Builtin::replaces("compact"));
+        assert_eq!(rank_builtins("mod", true, true), vec![Builtin::Model]);
+        assert_eq!(rank_builtins("reset", true, true), vec![Builtin::Clear], "aliases find it");
+        assert!(rank_builtins("clear", false, true).is_empty(), "Home has no session to clear");
+        assert_eq!(rank_builtins("btw", true, true), vec![Builtin::Side]);
+        assert!(rank_builtins("side", false, true).is_empty(), "Home has no thread to ask beside");
+        assert!(Builtin::replaces("new") && Builtin::replaces("CLEAR") && Builtin::replaces("compact"));
+    }
+
+    #[test]
+    fn compact_is_offered_in_a_thread_whose_agent_compacts() {
+        assert_eq!(rank_builtins("comp", true, true), vec![Builtin::Compact]);
+        assert!(rank_builtins("compact", true, false).is_empty(), "an agent that takes /compact as text");
+        assert!(rank_builtins("compact", false, true).is_empty(), "Home has nothing to compact");
+        assert!(compacts(ProviderKind::Claude, &[]));
+        let listed = [cmd("compact", "Compress the context")];
+        assert!(compacts(ProviderKind::Acp, &listed) && !compacts(ProviderKind::Acp, &[]));
+        // Codex and OpenCode would take it as text, whatever they list.
+        assert!(!compacts(ProviderKind::Codex, &listed) && !compacts(ProviderKind::OpenCode, &listed) && !compacts(ProviderKind::Pi, &[]));
     }
 }
