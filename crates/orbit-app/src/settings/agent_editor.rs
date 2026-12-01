@@ -6,7 +6,7 @@
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_core::provider::presets;
@@ -138,6 +138,8 @@ pub(super) fn add_custom_agent(window: &mut Window, cx: &mut App) {
         let theme = cx.theme().clone();
         let typed = name.read(cx).value().trim().to_owned();
         let id = (!typed.is_empty()).then(|| new_instance_id(&typed, |id| id_taken(&get(cx).agents.instances, id)));
+        // Both are needed: Add waits for them rather than doing nothing.
+        let ready = !typed.is_empty() && !program.read(cx).value().trim().is_empty();
         let field = |label: &'static str, input: &Entity<InputState>, help: Option<String>| {
             v_flex()
                 .gap_1p5()
@@ -171,7 +173,7 @@ pub(super) fn add_custom_agent(window: &mut Window, cx: &mut App) {
                     .gap_2()
                     .justify_end()
                     .child(DialogClose::new().child(Button::new("cancel").outline().label("Cancel")))
-                    .child(DialogAction::new().child(Button::new("add-agent").primary().label("Add agent"))),
+                    .child(DialogAction::new().child(Button::new("add-agent").primary().label("Add agent").disabled(!ready))),
             )
             .on_ok(move |_, window, cx| {
                 let name = name.read(cx).value().trim().to_owned();
