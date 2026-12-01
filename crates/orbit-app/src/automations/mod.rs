@@ -196,17 +196,24 @@ impl AutomationsView {
         self.selected.and_then(|id| state.automation(id)).and_then(|a| a.spec.project).or_else(|| state.projects.first().map(|p| p.id))
     }
 
+    /// The agent a recipe starts with: the project's for new threads, at
+    /// the last used access level (a built-in recipe sets its own).
+    fn recipe_agent(&self, project: Option<ProjectId>, cx: &App) -> ThreadConfig {
+        let access = self.app.read(cx).state().defaults.access;
+        ThreadConfig { access, ..crate::project::new_thread_config(&self.app, project, cx) }
+    }
+
     /// A plugin's recipe: the editor filled in, like a built-in one.
     pub fn open_plugin_recipe(&mut self, recipe: &PluginRecipe, window: &mut Window, cx: &mut Context<Self>) {
-        let defaults = self.app.read(cx).state().defaults.clone();
-        let spec = crate::plugins::recipe_spec(recipe, self.default_project(cx), &defaults);
+        let project = self.default_project(cx);
+        let spec = crate::plugins::recipe_spec(recipe, project, &self.recipe_agent(project, cx));
         editor::open(self.app.clone(), None, spec, self.on_saved(cx), window, cx);
     }
 
     pub fn open_recipe(&mut self, recipe: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(recipe) = orbit_core::automations::recipes::find(recipe) else { return };
-        let defaults = self.app.read(cx).state().defaults.clone();
-        let spec = recipe.spec(self.default_project(cx), &defaults);
+        let project = self.default_project(cx);
+        let spec = recipe.spec(project, &self.recipe_agent(project, cx));
         editor::open(self.app.clone(), None, spec, self.on_saved(cx), window, cx);
     }
 
