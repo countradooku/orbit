@@ -488,15 +488,22 @@ fn binding_field(command: SharedString, bindings: Vec<(LiveBinding, Vec<SharedSt
             // Keys from the user's file reset on their own: back to the
             // default they took the place of, or gone when they were added.
             let reset = binding.user.then(|| {
-                let tip: SharedString = match keymap::replaced_keys(&command_name, binding, cx) {
-                    Some(old) => format!("Reset to {}", keys_words(&old)).into(),
-                    None => "Remove these keys: they aren’t a default".into(),
+                // The icon has no words of its own: its name says which keys
+                // it acts on, for a screen reader.
+                let keys = keys_words(&binding.keys);
+                let (tip, name): (SharedString, SharedString) = match keymap::replaced_keys(&command_name, binding, cx) {
+                    Some(old) => {
+                        let old = keys_words(&old);
+                        (format!("Reset to {old}").into(), format!("Reset {keys} to {old}").into())
+                    }
+                    None => ("Remove these keys: they aren’t a default".into(), format!("Remove {keys}").into()),
                 };
                 let (command, binding) = (command_name.clone(), binding.clone());
                 Button::new(("reset-keys", ix))
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(Lucide::Undo2))
+                    .accessibility_label(name)
                     .tooltip(tip)
                     .on_click(move |_, window, cx| {
                         if let Err(message) = keymap::reset_binding(&command, &binding, cx) {
