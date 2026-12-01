@@ -585,7 +585,7 @@ impl RunDock {
 }
 
 /// `ESC [ row ; col R`: a terminal's answer to a cursor-position query.
-fn is_cursor_report(data: &[u8]) -> bool {
+pub(crate) fn is_cursor_report(data: &[u8]) -> bool {
     let Some(body) = data.strip_prefix(b"\x1b[").and_then(|b| b.strip_suffix(b"R")) else { return false };
     !body.is_empty() && body.iter().all(|b| b.is_ascii_digit() || *b == b';')
 }

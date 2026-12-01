@@ -32,6 +32,7 @@ pub mod kit;
 mod maintenance;
 mod nav;
 mod pages;
+mod providers;
 pub mod search;
 mod view;
 
@@ -230,6 +231,7 @@ pub fn chat_column(cx: &App) -> Length {
 
 /// The Settings screen.
 pub fn page(app: Entity<AppState>, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    providers::ensure_loaded(&app, cx);
     view::render(&app, window, cx)
 }
 

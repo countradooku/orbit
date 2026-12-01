@@ -54,7 +54,14 @@ impl Secrets {
     /// Opens the keychain when `keychain` is set and it answers within a
     /// few seconds; otherwise secrets go to files under `dir`.
     pub fn open(dir: &Path, keychain: bool) -> Self {
-        let service = format!("Orbit plugins {}", &blake3::hash(dir.display().to_string().as_bytes()).to_hex()[..12]);
+        Self::open_as("Orbit plugins", dir, keychain)
+    }
+
+    /// [`Self::open`] for another kind of owner: keychain entries are filed
+    /// under `label` (`Orbit agents`), and `plugin` names the owner within
+    /// it.
+    pub fn open_as(label: &str, dir: &Path, keychain: bool) -> Self {
+        let service = format!("{label} {}", &blake3::hash(dir.display().to_string().as_bytes()).to_hex()[..12]);
         Self { dir: dir.to_owned(), service, keychain, store: std::sync::OnceLock::new() }
     }
 

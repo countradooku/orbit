@@ -166,6 +166,10 @@ pub enum Event {
     /// A plugin asked to show a notification (it holds
     /// [`crate::Capability::Notifications`]). Ephemeral.
     PluginNotice { plugin: String, title: String, body: String },
+    /// Provider instances' custom models, secret names and update checks
+    /// changed (see [`crate::provider`]). Ephemeral; read the current state
+    /// with [`ProvidersCommand::State`].
+    ProvidersState(Box<crate::provider::ProvidersState>),
 }
 
 impl Event {
@@ -192,6 +196,7 @@ impl Event {
                 | Event::Plugins(_)
                 | Event::PluginStorage { .. }
                 | Event::PluginNotice { .. }
+                | Event::ProvidersState(_)
         )
     }
 }
@@ -439,6 +444,10 @@ pub enum Command {
     /// background; it lands as a thread update unless the thread is renamed
     /// meanwhile. Replies [`Reply::Done`] at once.
     RegenerateTitle { thread: ThreadId },
+    /// The ACP agent registry, provider instances' custom models and
+    /// secrets, and agent update checks; see [`ProvidersCommand`]. Replies
+    /// [`Reply::Providers`].
+    Providers(crate::provider::ProvidersCommand),
 }
 
 /// What [`Command::BeginThread`] starts a thread with.
@@ -617,6 +626,7 @@ pub enum Reply {
     Maintenance(MaintenanceReport),
     WorktreeCleanup(Box<WorktreeCleanupReport>),
     Git(crate::git::GitReply),
+    Providers(crate::provider::ProvidersReply),
 }
 
 /// A local merge of a thread's branch, previewed or done.
