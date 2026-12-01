@@ -133,9 +133,10 @@ pub struct OpenThreadBeside {
 }
 
 /// Where a binding applies. Deck letters and `?` never fire while a text
-/// field or the terminal has focus.
+/// field, the terminal or a preview page (`orbit_browser::PAGE_CONTEXT`,
+/// which types into its own fields) has focus.
 pub const IN_WORKSPACE: Option<&str> = Some("Workspace");
-const OUTSIDE_TEXT: Option<&str> = Some("Workspace && !Input && !Terminal");
+const OUTSIDE_TEXT: Option<&str> = Some("Workspace && !Input && !Terminal && !BrowserPage");
 const IN_DECK: Option<&str> = Some("Deck && !Input");
 const IN_TILES: Option<&str> = Some("Tiles");
 /// A focused row or card ([`crate::ui::focusable_row`]).
@@ -274,6 +275,13 @@ mod tests {
         // `mod--` is zoom out: the trailing `-` is the key.
         assert!(expand_mod("mod--").ends_with("--"));
         assert_eq!(expand_mod("ctrl-tab"), "ctrl-tab");
+    }
+
+    #[test]
+    fn plain_keys_stay_out_of_preview_pages() {
+        // `?`, Escape, F2 and Ctrl+Z belong to a page's own fields while it has the keyboard.
+        let page = format!("!{}", orbit_browser::PAGE_CONTEXT);
+        assert!(super::OUTSIDE_TEXT.is_some_and(|context| context.contains(&page)));
     }
 
     #[test]
