@@ -110,6 +110,25 @@ fn views(window: &mut Window, cx: &mut App) -> (Entity<SchemeTiles>, Entity<Them
     (tiles, cards)
 }
 
+/// Settings is left: what the pointer and the keyboard were on goes with
+/// it. The page's elements are dropped without a hover-out, so a card
+/// would otherwise come back tinted and preview again on the next focus.
+pub fn forget_pointer(cx: &mut App) {
+    let Some((tiles, cards)) = cx.try_global::<Views>().map(|v| (v.tiles.clone(), v.cards.clone())) else { return };
+    tiles.update(cx, |tiles, cx| {
+        if tiles.hovered.take().is_some() {
+            cx.notify();
+        }
+    });
+    cards.update(cx, |cards, cx| {
+        cards.hovered_card = None;
+        cards.hovered_orb = None;
+        cards.focused = None;
+        cards.left_orb = None;
+        cx.notify();
+    });
+}
+
 /// The stored theme for a mode, as a swatch.
 fn stored_swatch(dark: bool, cx: &App) -> Option<Swatch> {
     let a = &super::get(cx).appearance;

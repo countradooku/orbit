@@ -638,6 +638,7 @@ impl Workspace {
         self.nav.visit(&self.route, &route);
         // A theme previewed in Settings never outlives it.
         if self.route == Route::Settings && route != Route::Settings {
+            settings::themes::forget_pointer(cx);
             crate::theme::end_preview(cx);
         }
         if let Route::Thread(id) = route {
