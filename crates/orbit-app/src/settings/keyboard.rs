@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -340,6 +340,7 @@ fn toolbar(window: &mut Window, cx: &mut App) -> AnyElement {
     // so Escape and `/` keep working after keys were recorded.
     let resting = !(model.recording.is_some() && recording);
     let focus = model.focus.clone();
+    let clear = search.clone();
     v_flex()
         .w_full()
         .gap_2()
@@ -349,14 +350,29 @@ fn toolbar(window: &mut Window, cx: &mut App) -> AnyElement {
                 .w_full()
                 .gap_2()
                 .child(
-                    div().flex_1().min_w_0().child(
-                        Input::new(&search)
-                            .small()
-                            .aria_label("Search shortcuts")
-                            .prefix(Icon::new(IconName::Search).size_4().text_color(theme.muted_foreground))
-                            .cleanable(true)
-                            .w_full(),
-                    ),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        // Escape clears a query first, as in Settings' own
+                        // search; with none it leaves Settings.
+                        .on_action(move |_: &Escape, window, cx| {
+                            if clear.read(cx).value().is_empty() {
+                                cx.propagate();
+                            } else {
+                                // Setting the text raises no change event.
+                                clear.update(cx, |search, cx| search.set_value("", window, cx));
+                                cx.global_mut::<Model>().query.clear();
+                                cx.refresh_windows();
+                            }
+                        })
+                        .child(
+                            Input::new(&search)
+                                .small()
+                                .aria_label("Search shortcuts")
+                                .prefix(Icon::new(IconName::Search).size_4().text_color(theme.muted_foreground))
+                                .cleanable(true)
+                                .w_full(),
+                        ),
                 )
                 // A select takes the whole row unless its box is sized.
                 .child(
