@@ -110,7 +110,8 @@ pub struct Workspace {
     /// (`ORBIT_DEBUG_ROUTE` = `latest`, `inbox`, `fleet`, `terminal`,
     /// `plugin-panel:<plugin>:<panel>`, `plugin-review:<plugin>`,
     /// `plugin-log:<plugin>`, `plugin-settings:<plugin>`,
-    /// `tiles`, `shortcuts`, `palette`), for screenshots and visual checks.
+    /// `tiles`, `shortcuts`, `palette`, `quit`, `delete`), for screenshots
+    /// and visual checks.
     debug_route: Option<String>,
     tracker: notify::Tracker,
     burst: Vec<Note>,
