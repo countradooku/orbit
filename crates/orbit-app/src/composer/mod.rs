@@ -647,6 +647,10 @@ impl Composer {
         let Some(completion) = self.completion.take() else { return };
         let Some(item) = completion.items.get(completion.selected).cloned() else { return };
         let range = completion.trigger.range.clone();
+        let start = range.start;
+        // A command word inserted whole stays closed: the menu would offer
+        // it again, and Enter would insert it again instead of sending.
+        let mut keep_closed = None;
         match item {
             Suggestion::File(file) => {
                 let text = trigger::mention_text(&file.path);
@@ -687,12 +691,15 @@ impl Composer {
                     // Sent as typed; the agent, or its adapter, compacts ("Compacting…").
                     Builtin::Compact => {
                         let text = menu::compact_text(self.compaction(cx));
-                        self.input.update(cx, |input, cx| input.insert(text, window, cx))
+                        self.input.update(cx, |input, cx| input.insert(text, window, cx));
+                        if !text.ends_with(' ') {
+                            keep_closed = Some(start);
+                        }
                     }
                 }
             }
         }
-        self.dismissed = None;
+        self.dismissed = keep_closed;
         self.on_text_changed(cx);
     }
 
