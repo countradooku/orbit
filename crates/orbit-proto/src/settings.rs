@@ -79,8 +79,13 @@ impl Settings {
             trim(&mut i.config_dir);
             i.args.retain(|a| !a.trim().is_empty());
             i.env.retain(|v| is_env_name(&v.name));
-            let builtin = ProviderKind::ALL.iter().any(|k| k.id() == i.id);
-            let keep = is_instance_id(&i.id) && !builtin && !seen.contains(&i.id);
+            let builtin = ProviderKind::ALL.into_iter().find(|k| k.id() == i.id);
+            // A built-in instance is configured only to switch it off: its
+            // program and environment are its runtime's settings.
+            if let (Some(kind), false) = (builtin, i.enabled) {
+                *i = ProviderInstance { id: kind.id().to_owned(), kind, enabled: false, ..Default::default() };
+            }
+            let keep = is_instance_id(&i.id) && (builtin.is_none() || !i.enabled) && !seen.contains(&i.id);
             seen.push(i.id.clone());
             keep
         });
@@ -668,7 +673,7 @@ mod tests {
         };
         s.agents.instances = vec![
             work.clone(),
-            ProviderInstance { id: "claude".into(), kind: ProviderKind::Claude, ..Default::default() },
+            ProviderInstance { id: "claude".into(), kind: ProviderKind::Claude, enabled: true, ..Default::default() },
             ProviderInstance { id: "9lives".into(), ..Default::default() },
             ProviderInstance { id: "claude-work".into(), ..Default::default() },
         ];
@@ -687,6 +692,22 @@ mod tests {
             ]
         );
         assert!(!work.shares_sessions_with(&ProviderInstance::builtin(ProviderKind::Claude)));
+    }
+
+    #[test]
+    fn a_built_in_instance_is_kept_only_to_switch_it_off() {
+        let mut s = Settings::default();
+        s.agents.instances = vec![ProviderInstance {
+            id: "codex".into(),
+            kind: ProviderKind::Claude,
+            enabled: false,
+            binary: "/opt/codex".into(),
+            config_dir: "~/.codex-2".into(),
+            ..Default::default()
+        }];
+        let s = s.sanitized();
+        assert_eq!(s.agents.instances, [ProviderInstance { id: "codex".into(), kind: ProviderKind::Codex, ..Default::default() }]);
+        assert_eq!(s.clone().sanitized(), s);
     }
 
     #[test]
