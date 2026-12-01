@@ -9,7 +9,13 @@
 //! * **Handshake.** `initialize` with protocol version 1. Orbit advertises
 //!   no file system or terminal capabilities: the agent uses its own, inside
 //!   the thread's worktree and process tree, so there is no second,
-//!   client-side sandbox to keep consistent.
+//!   client-side sandbox to keep consistent. The answer is read by its
+//!   shape, not its number: some agents report version 2 with version 1's
+//!   fields, and work. An agent that answers in ACP version 2's shape
+//!   (`info` and `capabilities`) is stopped with a clear message ([`v2_only`]):
+//!   version 2 is still a draft that redesigns the turn (it ends with a
+//!   `state_update`, messages carry ids, `tool_call` and `session/load` are
+//!   gone), and no agent ships it, so Orbit speaks version 1 until it settles.
 //! * **Sessions.** `session/new`; an existing session is reopened with
 //!   `session/resume` when the agent advertises it, else `session/load`
 //!   (whose history replay is ignored: the timeline already has it), else a
@@ -64,6 +70,22 @@ pub(crate) fn initialize_params() -> Value {
         "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
         "clientInfo": {"name": "orbit", "title": "Orbit", "version": env!("CARGO_PKG_VERSION")}
     })
+}
+
+/// Whether an `initialize` result is in ACP version 2's shape only (`info`
+/// and `capabilities`, none of version 1's `agentInfo` or
+/// `agentCapabilities`): such an agent can't run a version 1 session.
+pub(crate) fn v2_only(result: &Value) -> bool {
+    let v1 = result.get("agentCapabilities").is_some() || result.get("agentInfo").is_some();
+    let v2 = result.get("capabilities").is_some() || result.get("info").is_some();
+    v2 && !v1
+}
+
+/// Why an agent that only speaks ACP version 2 can't be used.
+pub(crate) fn v2_message(name: &str) -> String {
+    format!(
+        "{name} speaks only version 2 of the Agent Client Protocol, a draft Orbit doesn't support yet. Use a version of {name} that speaks version 1."
+    )
 }
 
 /// The agent's binary; `binary` is a path or a command name.
@@ -122,6 +144,10 @@ pub async fn probe(binary: Option<PathBuf>, args: &[String], env: &[(String, Str
                 return ProviderInfo { message: Some(format!("The agent rejected the handshake: {text}")), ..base };
             }
             let result = message.get("result").cloned().unwrap_or_default();
+            if v2_only(&result) {
+                let version = result.get("info").and_then(|i| map::str_of(i, "version"));
+                return ProviderInfo { version, message: Some(v2_message("The agent")), ..base };
+            }
             let version = result.get("agentInfo").and_then(|i| map::str_of(i, "version"));
             ProviderInfo { version, ..base }
         }
