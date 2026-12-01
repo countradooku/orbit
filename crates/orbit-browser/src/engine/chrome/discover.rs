@@ -99,10 +99,20 @@ pub(crate) fn find(search: &Search) -> Option<PathBuf> {
         .find(|candidate| is_executable(candidate) && !is_confined(candidate))
 }
 
-/// A Snap package, whose confinement hides Orbit's data folder from it.
+/// A Snap package, whose confinement hides Orbit's data folder from it:
+/// under `/snap`, or a script that starts one (Ubuntu's
+/// `/usr/bin/chromium-browser` runs `/snap/bin/chromium`).
 fn is_confined(path: &Path) -> bool {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    [path, resolved.as_path()].iter().any(|p| p.starts_with("/snap/") || p.ends_with("snap"))
+    [path, resolved.as_path()].iter().any(|p| p.starts_with("/snap/") || p.ends_with("snap")) || starts_a_snap(&resolved)
+}
+
+/// Whether `path` is a script that runs something under `/snap/`.
+fn starts_a_snap(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut head = Vec::with_capacity(4096);
+    let read = std::fs::File::open(path).and_then(|file| file.take(4096).read_to_end(&mut head));
+    read.is_ok() && head.starts_with(b"#!") && memchr::memmem::find(&head, b"/snap/").is_some()
 }
 
 #[cfg(unix)]
@@ -184,6 +194,14 @@ mod tests {
     fn snaps_are_left_out() {
         assert!(is_confined(Path::new("/snap/bin/chromium")));
         assert!(!is_confined(Path::new("/usr/bin/chromium")));
+        // A wrapper script that starts the snap, as Ubuntu installs.
+        let dir = temp_dir("snap-wrapper");
+        let wrapper = dir.join("chromium-browser");
+        std::fs::write(&wrapper, "#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n").unwrap();
+        assert!(is_confined(&wrapper));
+        let plain = program(&dir, "chromium", true);
+        assert!(!is_confined(&plain));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
