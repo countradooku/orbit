@@ -26,10 +26,12 @@ pub(super) fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
         .group(more_group(app, missing))
 }
 
-/// Adding agents, and looking for them again.
+/// Adding agents, looking for them again, and whether new versions are
+/// looked for by themselves.
 fn more_group(app: &Entity<AppState>, missing: Vec<String>) -> SettingGroup {
     let registry_app = app.clone();
     let check_app = app.clone();
+    let (checks_app, set_checks_app) = (app.clone(), app.clone());
     let mut group = SettingGroup::new().title("More agents").items([
         SettingItem::new(
             "ACP registry",
@@ -69,6 +71,20 @@ fn more_group(app: &Entity<AppState>, missing: Vec<String>) -> SettingGroup {
     }
     group.item(
         SettingItem::new(
+            "Check for new versions",
+            SettingField::switch(
+                move |cx| auto_update_checks(super::providers::state(&checks_app, cx).as_ref()),
+                move |on, cx| set_checks_app.read(cx).send(Command::Providers(ProvidersCommand::SetUpdateChecks { on })),
+            ),
+        )
+        .description(
+            "Asks npm and the ACP registry about once an hour whether your agents have newer versions. \
+             Off, Orbit asks only when you click Check again.",
+        )
+        .keywords(["update", "version", "automatic", "npm", "registry", "network", "offline", "privacy"]),
+    )
+    .item(
+        SettingItem::new(
             "Look for agents again",
             SettingField::render(move |_, _, _| {
                 let app = check_app.clone();
@@ -85,9 +101,15 @@ fn more_group(app: &Entity<AppState>, missing: Vec<String>) -> SettingGroup {
                     })
             }),
         )
-        .description("Orbit checks each agent, its account and its newest version when it starts, and for updates every few hours.")
+        .description("Orbit checks each agent and its account when it starts. Check again does it now, and looks for new versions too.")
         .keywords(["refresh", "probe", "status", "update", "version"]),
     )
+}
+
+/// Whether the engine checks for new versions by itself: on until the
+/// engine says otherwise (its state not read yet reads as on, the default).
+fn auto_update_checks(state: Option<&ProvidersState>) -> bool {
+    state.is_none_or(|s| s.auto_update_checks)
 }
 
 /// "A, B and C".
@@ -119,6 +141,15 @@ fn debug_dialogs(app: &Entity<AppState>, window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::list_names;
+
+    #[test]
+    fn update_checks_read_as_on_until_the_engine_says_otherwise() {
+        use orbit_proto::ProvidersState;
+        assert!(super::auto_update_checks(None));
+        let state = |on| ProvidersState { auto_update_checks: on, ..Default::default() };
+        assert!(super::auto_update_checks(Some(&state(true))));
+        assert!(!super::auto_update_checks(Some(&state(false))));
+    }
 
     #[test]
     fn names_read_as_a_list() {
