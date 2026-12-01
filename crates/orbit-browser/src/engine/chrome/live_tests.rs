@@ -87,8 +87,9 @@ fn a_real_chrome_loads_draws_and_takes_a_click() {
     let started = Instant::now();
     block_on(wake.next()).expect("woken for a frame");
     let mut frame = None;
-    eventually("a decoded frame", || {
-        frame = target.frames().take();
+    // A frame laid out before the size applied may come first.
+    eventually("a decoded frame of the page's size", || {
+        frame = target.frames().take().filter(|f| f.metadata.css_width == 400.);
         frame.is_some()
     });
     let frame = frame.unwrap();
