@@ -85,7 +85,10 @@ impl Orchestrator {
         if let Some(problem) = new_project_name_error(&name) {
             return Outcome::Ready(Err(problem.into()));
         }
-        let folder = PathBuf::from(parent.trim()).join(name.trim());
+        let folder = match parent_folder(&parent) {
+            Ok(parent) => parent.join(name.trim()),
+            Err(problem) => return Outcome::Ready(Err(problem)),
+        };
         let (git, tx) = (self.git.clone(), self.internal_tx.clone());
         Outcome::Deferred(Box::pin(async move {
             let made = folder.clone();
@@ -97,8 +100,24 @@ impl Orchestrator {
     }
 }
 
-/// Makes `folder` (and its parents); one that exists must be an empty
-/// folder.
+/// The folder a new project goes in: a full path on this computer, `~`
+/// being its home folder (as the dialog shows paths).
+fn parent_folder(parent: &str) -> Result<PathBuf, String> {
+    let parent = parent.trim();
+    let expanded = match (parent, parent.strip_prefix("~/"), std::env::home_dir()) {
+        ("~", _, Some(home)) => home,
+        (_, Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(parent),
+    };
+    if expanded.is_absolute() {
+        Ok(expanded)
+    } else {
+        Err(format!("“{parent}” isn’t a full path: pick the folder to make the project in."))
+    }
+}
+
+/// Makes `folder` in its parent, which must exist; one that exists must be
+/// an empty folder.
 fn make_folder(folder: &Path) -> Result<(), String> {
     let parent = folder.parent().ok_or("Pick a folder to make the project in.")?;
     if !parent.is_dir() {
@@ -128,6 +147,17 @@ mod tests {
         assert_eq!(load(&path), levels);
         std::fs::write(&path, [VERSION, 0xff, 0xff]).unwrap();
         assert!(load(&path).is_empty());
+    }
+
+    #[test]
+    fn a_new_projects_parent_is_a_full_path_and_tilde_is_home() {
+        let home = std::env::home_dir().expect("a home folder");
+        assert_eq!(parent_folder(" ~/Code ").unwrap(), home.join("Code"));
+        assert_eq!(parent_folder("~").unwrap(), home);
+        assert!(parent_folder("Code").is_err(), "relative to nothing the user can see");
+        assert!(parent_folder("").is_err());
+        let full = if cfg!(windows) { "C:\\Code" } else { "/srv/code" };
+        assert_eq!(parent_folder(full).unwrap(), PathBuf::from(full));
     }
 
     #[test]
