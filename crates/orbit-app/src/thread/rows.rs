@@ -30,7 +30,7 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
@@ -389,7 +389,8 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
             let Some(md) = this.markdown.get(id).cloned() else { return empty() };
             let ItemBody::Assistant { text } = &item.body else { return empty() };
             let meta = this.replies.get(id).copied().unwrap_or_default();
-            render_assistant(&weak, item, text, md, meta, now, &theme).into_any_element()
+            let wrap = this.wraps_code(item.id);
+            render_assistant(&weak, item, text, md, meta, wrap, now, &theme).into_any_element()
         }
         Row::Reasoning(id) => {
             let Some(item) = item(*id) else { return empty() };
@@ -817,6 +818,7 @@ fn render_assistant(
     text: &str,
     md: Entity<gpui_kit::component::text::TextViewState>,
     meta: ReplyMeta,
+    wrap: bool,
     now: u64,
     theme: &gpui_kit::component::Theme,
 ) -> impl IntoElement {
@@ -828,13 +830,14 @@ fn render_assistant(
         .id(("agent-body", id.0))
         .child(
             TextView::new(&md)
+                .when(!wrap, |view| view.style(unwrapped_code()))
                 .selectable(true)
                 .stream_fade(streaming)
                 .on_link_click(move |url, _, window, cx| {
                     let url = url.to_string();
                     let _ = links.update(cx, |this, cx| this.open_link(&url, window, cx));
                 })
-                .code_block_actions(move |block, _, cx| code_block_actions(&code, block.lang(), block.code(), cx)),
+                .code_block_actions(move |block, _, cx| code_block_actions(&code, id, wrap, block.lang(), block.code(), cx)),
         )
         .context_menu({
             let (weak, text) = (weak.clone(), text.clone());
@@ -921,14 +924,59 @@ pub fn shell_input(code: &str) -> String {
     }
 }
 
+/// Code blocks that keep each line whole and scroll sideways (a trackpad,
+/// or Shift with the wheel), instead of wrapping long lines.
+fn unwrapped_code() -> gpui_kit::component::text::TextViewStyle {
+    // A flex row lets the code be as wide as its longest line (a block
+    // would hold it to the width of the reply), so there is something to
+    // scroll to.
+    let mut block = StyleRefinement::default().flex().whitespace_nowrap();
+    block.overflow.x = Some(Overflow::Scroll);
+    // With `overflow.y` scrolling too (and no height cap, so nothing moves
+    // that way) GPUI Kit draws the block's actions beside the scrolled code
+    // rather than in it: they hold their corner while the code moves.
+    block.overflow.y = Some(Overflow::Scroll);
+    gpui_kit::component::text::TextViewStyle::default().code_block(block)
+}
+
+impl ThreadView {
+    /// Whether reply `item`'s code blocks wrap long lines: Settings › Chat,
+    /// unless the reply's own toggle said otherwise.
+    pub(crate) fn wraps_code(&self, item: ItemId) -> bool {
+        self.wrap_code != self.code_wrap.contains(&item)
+    }
+
+    /// Flips how reply `item`'s code blocks treat long lines.
+    fn toggle_code_wrap(&mut self, item: ItemId, cx: &mut Context<Self>) {
+        if !self.code_wrap.remove(&item) {
+            self.code_wrap.insert(item);
+        }
+        if let Some(&row) = self.item_row.get(&item) {
+            self.scroller.update(cx, |s, cx| {
+                s.remeasure_items(row..row + 1, cx);
+            });
+        }
+        cx.notify();
+    }
+}
+
 /// The corner of a fenced code block: its language, Paste in terminal for
-/// shell code, and copy.
-fn code_block_actions(weak: &WeakEntity<ThreadView>, lang: Option<SharedString>, code: SharedString, cx: &App) -> AnyElement {
+/// shell code, the wrap toggle (for every code block of the reply), and
+/// copy.
+fn code_block_actions(
+    weak: &WeakEntity<ThreadView>,
+    item: ItemId,
+    wrap: bool,
+    lang: Option<SharedString>,
+    code: SharedString,
+    cx: &App,
+) -> AnyElement {
     use std::hash::{Hash as _, Hasher as _};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     code.hash(&mut hasher);
     let hash = hasher.finish();
     let shell = lang.as_ref().is_some_and(|l| is_shell(l)) && !shell_input(&code).is_empty();
+    let toggle = weak.clone();
     let weak = weak.clone();
     let run = code.clone();
     h_flex()
@@ -950,6 +998,20 @@ fn code_block_actions(weak: &WeakEntity<ThreadView>, lang: Option<SharedString>,
                     }),
             )
         })
+        .child(
+            Button::new(ElementId::Name(format!("wrap-{hash:x}").into()))
+                .ghost()
+                .xsmall()
+                .icon(Lucide::TextWrap)
+                .selected(!wrap)
+                .tooltip(match wrap {
+                    true => "Don’t wrap long lines: scroll sideways (this reply’s code)",
+                    false => "Wrap long lines (this reply’s code)",
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = toggle.update(cx, |this, cx| this.toggle_code_wrap(item, cx));
+                }),
+        )
         .child(Clipboard::new(ElementId::Name(format!("code-{hash:x}").into())).value(code))
         .into_any_element()
 }

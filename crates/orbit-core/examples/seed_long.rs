@@ -43,7 +43,8 @@ fn main() {
         };
         let reply = format!(
             "Round {turn} is done. I split the tokenizer out of the parser and added tests for it.\n\n\
-             ```rust\nfn tokens(input: &str) -> impl Iterator<Item = Token> + '_ {{\n    Lexer::new(input).filter(|t| !t.is_trivia())\n}}\n```\n\n\
+             ```rust\nfn tokens(input: &str) -> impl Iterator<Item = Token> + '_ {{\n    Lexer::new(input).filter(|t| !t.is_trivia())\n}}\n\n\
+             let spans: Vec<Span> = tokens(source).map(|t| source_map.span_for(t.range())).filter(|s| !s.is_empty()).collect(); // spans for diagnostics\n```\n\n\
              All 14 tests pass."
         );
         for body in [

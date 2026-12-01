@@ -214,6 +214,11 @@ pub struct ThreadView {
     header: header::HeaderState,
     /// A palette hit to show once the timeline loads (`jump.rs`).
     pending_jump: Option<(ItemId, String)>,
+    /// Replies whose code blocks wrap differently from Settings › Chat
+    /// (their code blocks' wrap toggle), and the setting they were read
+    /// against: a change of the setting clears them.
+    code_wrap: HashSet<ItemId>,
+    wrap_code: bool,
     /// Paging earlier turns in (`history.rs`), the page on its way, and
     /// what waits for turns back to a reach.
     history: history::History,
@@ -260,6 +265,15 @@ impl ThreadView {
             let layout = Self::layout_key(cx);
             if layout != this.layout {
                 this.layout = layout;
+                this.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.observe_global::<crate::prefs::Prefs>(|this, cx| {
+            let wrap = crate::prefs::get(cx).wrap_code;
+            if wrap != this.wrap_code {
+                this.wrap_code = wrap;
+                this.code_wrap.clear();
                 this.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
                 cx.notify();
             }
@@ -333,6 +347,8 @@ impl ThreadView {
             debug_questions: false,
             header: Default::default(),
             pending_jump: None,
+            code_wrap: HashSet::new(),
+            wrap_code: crate::prefs::get(cx).wrap_code,
             history: Default::default(),
             history_task: Task::ready(()),
             after_earlier: Vec::new(),

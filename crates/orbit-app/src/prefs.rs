@@ -52,6 +52,10 @@ pub struct ShellPrefs {
     /// Font families (Settings › Appearance › Text). Kept per computer:
     /// the fonts installed differ from one to the next.
     pub fonts: FontPrefs,
+    /// Code blocks in replies wrap long lines (Settings › Chat); off, they
+    /// keep each line whole and scroll sideways. A reply's own toggle
+    /// overrides it while the thread is open.
+    pub wrap_code: bool,
 }
 
 /// Font families by role; an empty name means the theme's own.
@@ -115,6 +119,7 @@ impl Default for ShellPrefs {
             favourite_models: Vec::new(),
             sidebar_projects: Vec::new(),
             fonts: FontPrefs::default(),
+            wrap_code: true,
         }
     }
 }
