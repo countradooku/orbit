@@ -31,6 +31,7 @@ use crate::theme;
 const PROJECTS_PAGE: usize = 6;
 
 pub fn render(app: Entity<AppState>, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    super::providers::ensure_loaded(&app, cx);
     let view = SettingsView::new("orbit-settings");
     // Debug builds: ORBIT_DEBUG_SETTINGS_PAGE=<page>[.<group>] opens there
     // (zero-based), for screenshots and visual checks.
@@ -286,6 +287,28 @@ fn agents(app: &Entity<AppState>, cx: &App) -> SettingPage {
         .icon(Icon::new(IconName::Bot))
         // ACP agents are instances (presets or configured), not one program.
         .groups(ProviderKind::ALL.into_iter().filter(|k| *k != ProviderKind::Acp).map(|kind| provider_group(app, kind, cx)))
+        .group(registry_group(app))
+}
+
+/// The ACP registry: more agents to add as instances.
+fn registry_group(app: &Entity<AppState>) -> SettingGroup {
+    let app = app.clone();
+    SettingGroup::new().title("More agents").item(
+        SettingItem::new(
+            "ACP registry",
+            SettingField::render(move |_, _, _| {
+                let app = app.clone();
+                Button::new("browse-acp-registry")
+                    .outline()
+                    .small()
+                    .icon(Icon::new(Lucide::PackagePlus))
+                    .label("Browse…")
+                    .on_click(move |_, window, cx| super::providers::open_registry(app.clone(), window, cx))
+            }),
+        )
+        .description("Agents that speak the Agent Client Protocol, listed at agentclientprotocol.com. Each one you add appears in the model picker.")
+        .keywords(["acp", "registry", "agent", "add", "gemini", "goose"]),
+    )
 }
 
 fn provider_group(app: &Entity<AppState>, kind: ProviderKind, cx: &App) -> SettingGroup {
@@ -353,10 +376,12 @@ fn provider_status(app: Entity<AppState>, kind: ProviderKind) -> SettingField<Sh
             (true, Some(false)) => ("Signed out", theme.warning),
             (true, _) => ("Ready", theme.success),
         };
+        let update = super::providers::update_button(&app, kind.id(), kind.label(), cx);
         let app = app.clone();
         h_flex()
             .gap_3()
             .child(h_flex().gap_1p5().text_sm().child(div().size_2().rounded_full().bg(color)).child(label))
+            .children(update)
             .child(
                 Button::new(("check-provider", kind as usize))
                     .outline()

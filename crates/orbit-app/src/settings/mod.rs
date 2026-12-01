@@ -19,6 +19,7 @@
 //! the single remote host of older versions, is read once to migrate it.
 
 mod page;
+mod providers;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
