@@ -633,6 +633,7 @@ impl AppState {
                     self.tell_kept_work(cx);
                 }
                 self.fetch_kept_terminals(cx);
+                self.fetch_provider_extras(cx);
             }
             Some(ConnectionStatus::Disconnected { .. }) => {
                 if let Some(HostLink::Outdated { version, status, restart }) = self.active.host.as_ref().map(LocalHost::link)
@@ -645,6 +646,27 @@ impl AppState {
             }
             _ => {}
         }
+    }
+
+    /// Provider instances' custom models, secret names and update checks
+    /// are not in the snapshot: they are asked for on every connection
+    /// (and by Settings when they are still missing). A broadcast that
+    /// arrives before the answer is newer, and wins.
+    pub(crate) fn fetch_provider_extras(&self, cx: &mut Context<Self>) {
+        let serial = self.active.serial;
+        let before = self.active.state.provider_extras.clone();
+        let reply = self.call(Command::Providers(ProvidersCommand::State), cx);
+        cx.spawn(async move |this, cx| {
+            let Ok(Reply::Providers(ProvidersReply::State(state))) = reply.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let Some(session) = this.find_mut(serial) else { return };
+                if session.state.provider_extras == before {
+                    session.state.provider_extras = Some(*state);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// On the first connection to a host that was already running: what it
