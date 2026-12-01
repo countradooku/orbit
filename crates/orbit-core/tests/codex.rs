@@ -796,3 +796,58 @@ async fn an_unconfirmed_stop_closes_the_turn_after_the_timeout() {
     assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { level: NoticeLevel::Warning, text } if text.contains("didn't confirm"))));
     assert_eq!(fake.requests(0, "turn/interrupt").len(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// Compaction
+
+#[tokio::test]
+async fn compact_runs_codex_compaction_as_a_turn_of_its_own() {
+    let compaction = json!({"threadId": "thr_1", "turnId": "t-compact", "item": {"type": "contextCompaction", "id": "cc_1"}});
+    let fake = Fake::new(vec![run(vec![
+        expect("thread/compact/start", json!({})),
+        turn_started("t-compact"),
+        send("item/started", compaction.clone()),
+        send("item/completed", compaction),
+        turn_completed("t-compact", "completed"),
+    ])]);
+    let (session, rx) = fake.start(fake.spec(codex_config()));
+    ready(&rx).await;
+    // Text after the command can't go with Codex's call: it is said so.
+    session.send(prompt("u1", "/compact keep the failing tests", false));
+    let (events, outcome, _) = turn_finished(&rx).await;
+    assert_eq!(outcome, TurnOutcome::Completed);
+    let started = events.iter().position(|e| matches!(e, AgentEvent::TurnStarted { prompt: Some(uuid) } if uuid == "u1")).expect("a turn");
+    assert!(matches!(events[started + 1], AgentEvent::Compacting(true)), "Compacting… shows at once: {events:#?}");
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacting(false))), "Compacting… ends");
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("without instructions"))));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("compacted the conversation"))));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Checkpoint { provider_message } if provider_message == "t-compact")));
+    assert_eq!(fake.requests(0, "thread/compact/start"), vec![json!({"threadId": "thr_1"})]);
+    assert!(fake.requests(0, "turn/start").is_empty(), "the command never reaches the model as text");
+    session.send(SessionInput::Shutdown);
+}
+
+#[tokio::test]
+async fn compact_waits_for_the_running_turn_and_an_old_codex_says_why_it_cant() {
+    let fake = Fake::new(vec![run(vec![
+        turn_start("t1"),
+        turn_started("t1"),
+        // The compaction arrives as a steer; it must wait for the turn.
+        json!({"sleepMs": 200}),
+        turn_completed("t1", "completed"),
+        json!({"expect": "thread/compact/start", "error": {"code": -32601, "message": "unknown method"}}),
+    ])]);
+    let (session, rx) = fake.start(fake.spec(codex_config()));
+    ready(&rx).await;
+    session.send(prompt("u1", "fix it", false));
+    until(&rx, |e| matches!(e, AgentEvent::TurnStarted { .. })).await;
+    session.send(prompt("u2", "/compact", true));
+    let (_, first, _) = turn_finished(&rx).await;
+    assert_eq!(first, TurnOutcome::Completed);
+    assert!(fake.requests(0, "turn/steer").is_empty(), "/compact is not a steer");
+    let (events, outcome, _) = turn_finished(&rx).await;
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnStarted { prompt: Some(uuid) } if uuid == "u2")));
+    let TurnOutcome::Failed { message } = outcome else { panic!("{outcome:?}") };
+    assert!(message.contains("Update Codex"), "{message}");
+    session.send(SessionInput::Shutdown);
+}

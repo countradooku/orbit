@@ -7,6 +7,7 @@
 //! ([`Command::SearchFiles`]); this module only shows its answer.
 
 use orbit_core::fuzzy;
+pub use orbit_core::provider::Compaction;
 use orbit_proto::*;
 
 /// Rows a list shows.
@@ -41,23 +42,20 @@ pub enum Builtin {
     /// Ask something in a side chat (`thread/side.rs`); also `/btw`.
     Side,
     /// Have the agent summarize the conversation to free context: typed
-    /// as `/compact` (with what to keep after it) and sent to the agent,
-    /// which shows "Compacting…". Only for agents that take it
-    /// ([`compacts`]).
+    /// as `/compact` and sent like a message; the thread shows
+    /// "Compacting…". Claude Code and ACP agents read the command
+    /// themselves (with what to keep after it); Codex and OpenCode compact
+    /// through their own call, which the adapter makes. Only for agents
+    /// that compact one way or the other ([`Compaction`]).
     Compact,
 }
 
-/// Whether an agent compacts its conversation on `/compact`: Claude Code
-/// does, and so does an ACP agent that lists the command (ACP agents take
-/// their commands as typed). Codex's app server and OpenCode's server
-/// compact through calls of their own (`thread/compact/start`,
-/// `session/summarize`) that Orbit doesn't make yet, and take `/compact`
-/// as plain text; Pi has no such command.
-pub fn compacts(kind: ProviderKind, commands: &[SlashCommand]) -> bool {
-    match kind {
-        ProviderKind::Claude => true,
-        ProviderKind::Acp => commands.iter().any(|c| c.name.eq_ignore_ascii_case("compact")),
-        ProviderKind::Codex | ProviderKind::OpenCode | ProviderKind::Pi => false,
+/// What selecting `/compact` puts in the composer: room for what to keep
+/// when the agent reads it, the bare command when its call takes nothing.
+pub fn compact_text(compaction: Compaction) -> &'static str {
+    match compaction {
+        Compaction::Typed => "/compact ",
+        Compaction::Call | Compaction::Unsupported => "/compact",
     }
 }
 
@@ -90,13 +88,17 @@ impl Builtin {
         Builtin::ALL.iter().any(|b| b.names().iter().any(|n| n.eq_ignore_ascii_case(name)))
     }
 
-    pub fn description(self) -> &'static str {
+    /// What the row says, for an agent that compacts as `compaction`.
+    pub fn description(self, compaction: Compaction) -> &'static str {
         match self {
             Builtin::Model => "Choose the agent, model and effort",
             Builtin::Plan => "Turn plan mode on or off",
             Builtin::Clear => "Start a fresh agent session here; the conversation stays visible",
             Builtin::Side => "Ask something on the side; this thread keeps working",
-            Builtin::Compact => "Summarize the conversation to free context; add what to keep after it",
+            Builtin::Compact if compaction == Compaction::Typed => {
+                "Summarize the conversation to free context; add what to keep after it"
+            }
+            Builtin::Compact => "Summarize the conversation to free context",
         }
     }
 }
@@ -129,8 +131,9 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
 
 /// Orbit's commands matching `query`, by any of their names. `/clear`,
 /// `/side` and `/compact` need a thread (Home starts a fresh session
-/// anyway); `/compact` also an agent that [`compacts`].
-pub fn rank_builtins(query: &str, in_thread: bool, compacts: bool) -> Vec<Builtin> {
+/// anyway); `/compact` also an agent that compacts ([`Compaction`]).
+pub fn rank_builtins(query: &str, in_thread: bool, compaction: Compaction) -> Vec<Builtin> {
+    let compacts = compaction != Compaction::Unsupported;
     let scored = Builtin::ALL
         .into_iter()
         .filter(|b| in_thread || !matches!(b, Builtin::Clear | Builtin::Side | Builtin::Compact))
@@ -274,23 +277,32 @@ mod tests {
         assert_eq!(split_path("src/engine/files.rs"), ("files.rs", "src/engine/"));
         assert_eq!(split_path("src/engine/"), ("engine/", "src/"));
         assert_eq!(split_path("README.md"), ("README.md", ""));
-        assert_eq!(rank_builtins("mod", true, true), vec![Builtin::Model]);
-        assert_eq!(rank_builtins("reset", true, true), vec![Builtin::Clear], "aliases find it");
-        assert!(rank_builtins("clear", false, true).is_empty(), "Home has no session to clear");
-        assert_eq!(rank_builtins("btw", true, true), vec![Builtin::Side]);
-        assert!(rank_builtins("side", false, true).is_empty(), "Home has no thread to ask beside");
+        assert_eq!(rank_builtins("mod", true, Compaction::Typed), vec![Builtin::Model]);
+        assert_eq!(rank_builtins("reset", true, Compaction::Typed), vec![Builtin::Clear], "aliases find it");
+        assert!(rank_builtins("clear", false, Compaction::Typed).is_empty(), "Home has no session to clear");
+        assert_eq!(rank_builtins("btw", true, Compaction::Typed), vec![Builtin::Side]);
+        assert!(rank_builtins("side", false, Compaction::Typed).is_empty(), "Home has no thread to ask beside");
         assert!(Builtin::replaces("new") && Builtin::replaces("CLEAR") && Builtin::replaces("compact"));
     }
 
     #[test]
     fn compact_is_offered_in_a_thread_whose_agent_compacts() {
-        assert_eq!(rank_builtins("comp", true, true), vec![Builtin::Compact]);
-        assert!(rank_builtins("compact", true, false).is_empty(), "an agent that takes /compact as text");
-        assert!(rank_builtins("compact", false, true).is_empty(), "Home has nothing to compact");
-        assert!(compacts(ProviderKind::Claude, &[]));
+        use orbit_core::provider::compaction;
+        assert_eq!(rank_builtins("comp", true, Compaction::Typed), vec![Builtin::Compact]);
+        assert!(rank_builtins("compact", true, Compaction::Unsupported).is_empty(), "an agent that can't");
+        assert!(rank_builtins("compact", false, Compaction::Typed).is_empty(), "Home has nothing to compact");
         let listed = [cmd("compact", "Compress the context")];
-        assert!(compacts(ProviderKind::Acp, &listed) && !compacts(ProviderKind::Acp, &[]));
-        // Codex and OpenCode would take it as text, whatever they list.
-        assert!(!compacts(ProviderKind::Codex, &listed) && !compacts(ProviderKind::OpenCode, &listed) && !compacts(ProviderKind::Pi, &[]));
+        // Codex and OpenCode compact through their own call; Pi can't.
+        for kind in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::OpenCode] {
+            assert_eq!(rank_builtins("compact", true, compaction(kind, &[])), vec![Builtin::Compact], "{kind:?}");
+        }
+        assert!(rank_builtins("compact", true, compaction(ProviderKind::Pi, &listed)).is_empty());
+        assert_eq!(rank_builtins("compact", true, compaction(ProviderKind::Acp, &listed)), vec![Builtin::Compact]);
+        assert!(rank_builtins("compact", true, compaction(ProviderKind::Acp, &[])).is_empty());
+        // What to keep goes only to agents that read the command.
+        assert_eq!(compact_text(compaction(ProviderKind::Claude, &[])), "/compact ");
+        assert_eq!(compact_text(compaction(ProviderKind::Codex, &[])), "/compact");
+        assert!(Builtin::Compact.description(Compaction::Typed).contains("what to keep"));
+        assert!(!Builtin::Compact.description(Compaction::Call).contains("what to keep"));
     }
 }

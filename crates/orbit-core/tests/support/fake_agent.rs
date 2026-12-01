@@ -21,8 +21,10 @@
 //!   the answer until a later `respond` step.
 //! * `opencode` serves HTTP on the `--port=` it is given and prints the
 //!   line `opencode serve` prints. `routes` maps `"METHOD /path"` to a JSON
-//!   body; `on` maps a route to events pushed on `/event` after it is hit;
-//!   `events` are pushed as soon as the event stream connects.
+//!   body; `on` maps a route to events pushed on `/event` after it is hit,
+//!   `before` to events pushed before it answers (a call that answers once
+//!   its work is done); `events` are pushed as soon as the event stream
+//!   connects.
 //!
 //! Everything received is appended to `fake-agent.log.jsonl`.
 //!
@@ -300,6 +302,13 @@ fn serve(mut conn: std::net::TcpStream, script: &Value, log: &Arc<Mutex<std::fs:
             }
         }
         return;
+    }
+    if let Some(events) = script.get("before").and_then(|o| o.get(&route)).and_then(|e| e.as_array()) {
+        for event in events.iter() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            push(streams, event);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let reply = script.get("routes").and_then(|r| r.get(&route)).cloned();
     let (status, text) = match reply {

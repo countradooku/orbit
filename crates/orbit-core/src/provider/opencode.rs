@@ -17,6 +17,9 @@
 //!   `webfetch`: allow / ask / deny), so OpenCode enforces them itself.
 //! * Stop is `abort`; the turn stays open until OpenCode reports the
 //!   session idle or aborted.
+//! * `/compact` is OpenCode's `summarize`, run as a turn of its own: the
+//!   call answers once the summary is written, so it runs beside the event
+//!   loop, and the summary itself isn't shown as a reply.
 
 mod http;
 
@@ -39,6 +42,9 @@ pub use http::{Client, SseParser};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const ABORT_TIMEOUT: Duration = Duration::from_secs(10);
+/// After `summarize` answered, how long `session.idle` may take to arrive
+/// before the compaction's turn is closed anyway.
+const SUMMARY_SETTLE: Duration = Duration::from_secs(2);
 
 pub type Inputs = crossfire::AsyncRx<crossfire::mpsc::Array<SessionInput>>;
 
@@ -232,11 +238,49 @@ fn message_id() -> String {
 }
 
 struct Turn {
+    /// Tells a late answer to `summarize` from this turn's.
+    seq: u64,
     started: Instant,
     usage: Usage,
     abort_deadline: Option<Instant>,
     failure: Option<String>,
     prompt_message: String,
+    /// A `/compact` turn: `summarize`, not a prompt.
+    compaction: bool,
+    /// `summarize` answered: the turn ends at `session.idle`, or then.
+    settle_by: Option<Instant>,
+}
+
+impl Turn {
+    fn new(seq: u64, prompt_message: String, compaction: bool) -> Self {
+        Self {
+            seq,
+            started: Instant::now(),
+            usage: Usage::default(),
+            abort_deadline: None,
+            failure: None,
+            prompt_message,
+            compaction,
+            settle_by: None,
+        }
+    }
+
+    /// When the loop must act on its own: a stop OpenCode never confirmed,
+    /// or a summary whose idle never came.
+    fn deadline(&self) -> Option<Instant> {
+        match (self.abort_deadline, self.settle_by) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// How OpenCode answered `summarize`.
+enum Summarized {
+    Done,
+    Failed(String),
+    /// It took longer than an HTTP answer may: the events end the turn.
+    StillRunning,
 }
 
 #[derive(Default)]
@@ -262,6 +306,12 @@ struct Session {
     counted: HashSet<String>,
     /// provider_ref → (request id, is question)
     asks: HashMap<String, (String, bool)>,
+    turn_seq: u64,
+    /// The model OpenCode uses when the thread names none (summarize
+    /// needs one).
+    default_model: Option<String>,
+    /// Where a `summarize` running beside the loop reports.
+    summarized: tokio::sync::mpsc::UnboundedSender<(u64, Summarized)>,
 }
 
 pub async fn run(spec: SessionSpec, events: EventSender, inputs: Inputs) {
@@ -327,6 +377,7 @@ pub async fn run(spec: SessionSpec, events: EventSender, inputs: Inputs) {
             }
         }
     };
+    let (summarized, mut summaries) = tokio::sync::mpsc::unbounded_channel();
     let mut session = Session {
         spec,
         events,
@@ -339,9 +390,13 @@ pub async fn run(spec: SessionSpec, events: EventSender, inputs: Inputs) {
         tools_done: HashSet::new(),
         counted: HashSet::new(),
         asks: HashMap::new(),
+        turn_seq: 0,
+        default_model: None,
+        summarized,
     };
     session.emit(AgentEvent::Ready { session_id, model: (!session.spec.config.model.is_empty()).then(|| session.spec.config.model.clone()) });
     let catalog = models(&client).await;
+    session.default_model = catalog.iter().find(|m| m.is_default).map(|m| m.slug.clone());
     session.emit(AgentEvent::Catalog(ProviderInfo {
         kind: ProviderKind::OpenCode,
         installed: true,
@@ -353,7 +408,7 @@ pub async fn run(spec: SessionSpec, events: EventSender, inputs: Inputs) {
     }));
     let mut exit = server.process.exit_watch();
     let error = loop {
-        let deadline = session.turn.as_ref().and_then(|t| t.abort_deadline);
+        let deadline = session.turn.as_ref().and_then(Turn::deadline);
         tokio::select! {
             input = inputs.recv() => match input {
                 Ok(SessionInput::Shutdown) | Err(_) => break None,
@@ -374,7 +429,14 @@ pub async fn run(spec: SessionSpec, events: EventSender, inputs: Inputs) {
                 session.finish(TurnOutcome::Failed { message: reason.clone() }).await;
                 break Some(reason);
             }
+            Some((seq, result)) = summaries.recv() => session.on_summarized(seq, result).await,
             _ = async { match deadline { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
+                let stop_overdue = session.turn.as_ref().and_then(|t| t.abort_deadline).is_some_and(|at| at <= Instant::now());
+                if !stop_overdue {
+                    // The summary was written; OpenCode just never said idle.
+                    session.finish(TurnOutcome::Completed).await;
+                    continue;
+                }
                 session.finish(TurnOutcome::Interrupted).await;
                 server.process.kill();
                 break None;
@@ -479,6 +541,11 @@ impl Session {
             return;
         }
         let Some((uuid, text, attachments)) = self.queue.pop_front() else { return };
+        if let Some(rest) = super::compact_command(&text, &attachments) {
+            let dropped = (!rest.is_empty()).then(|| super::compact_instructions_dropped("OpenCode"));
+            self.start_compaction(uuid, dropped);
+            return;
+        }
         let message = message_id();
         let mut parts = vec![json!({"type": "text", "text": text})];
         for a in &attachments {
@@ -495,19 +562,56 @@ impl Session {
             body.as_object_mut().unwrap().insert("model", json!({"providerID": provider, "modelID": model}));
         }
         self.roles.insert(message.clone(), "user".into());
-        self.turn = Some(Turn {
-            started: Instant::now(),
-            usage: Usage::default(),
-            abort_deadline: None,
-            failure: None,
-            prompt_message: message,
-        });
+        self.turn_seq += 1;
+        self.turn = Some(Turn::new(self.turn_seq, message, false));
         self.emit(AgentEvent::TurnStarted { prompt: Some(uuid) });
         let path = format!("/session/{}/prompt_async", self.session_id);
         match self.post(&path, &body).await {
             Ok(r) if r.ok() => {}
             Ok(r) => self.finish(TurnOutcome::Failed { message: format!("OpenCode refused the message ({}): {}", r.status, r.body) }).await,
             Err(err) => self.finish(TurnOutcome::Failed { message: format!("OpenCode didn't take the message: {err}") }).await,
+        }
+    }
+
+    /// `/compact`: OpenCode's `summarize` with the thread's model (its
+    /// default when the thread names none), beside the event loop since it
+    /// answers only once the summary is written.
+    fn start_compaction(&mut self, uuid: String, dropped: Option<String>) {
+        self.turn_seq += 1;
+        let seq = self.turn_seq;
+        self.turn = Some(Turn::new(seq, String::new(), true));
+        self.emit(AgentEvent::TurnStarted { prompt: Some(uuid) });
+        self.emit(AgentEvent::Compacting(true));
+        if let Some(text) = dropped {
+            self.emit(AgentEvent::Notice { level: NoticeLevel::Info, text });
+        }
+        let configured = Some(self.spec.config.model.clone()).filter(|m| !m.is_empty());
+        let model = configured.or_else(|| self.default_model.clone());
+        let tx = self.summarized.clone();
+        let Some((provider, model)) = model.as_deref().and_then(|m| m.split_once('/')).map(|(p, m)| (p.to_owned(), m.to_owned())) else {
+            let message = "OpenCode needs a model to compact with: pick one in the model picker.".to_owned();
+            let _ = tx.send((seq, Summarized::Failed(message)));
+            return;
+        };
+        let body = sonic_rs::to_string(&json!({"providerID": provider, "modelID": model, "auto": false})).unwrap_or_default();
+        let (client, path) = (self.client.clone(), format!("/session/{}/summarize", self.session_id));
+        tokio::spawn(async move {
+            let result = match client.request("POST", &path, Some(&body)).await {
+                Ok(r) if r.ok() => Summarized::Done,
+                Ok(r) => Summarized::Failed(format!("OpenCode couldn’t compact the conversation ({}): {}", r.status, r.body)),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Summarized::StillRunning,
+                Err(e) => Summarized::Failed(format!("OpenCode couldn’t compact the conversation: {e}")),
+            };
+            let _ = tx.send((seq, result));
+        });
+    }
+
+    async fn on_summarized(&mut self, seq: u64, result: Summarized) {
+        let Some(turn) = self.turn.as_mut().filter(|t| t.seq == seq) else { return };
+        match result {
+            Summarized::Done => turn.settle_by = Some(Instant::now() + SUMMARY_SETTLE),
+            Summarized::Failed(message) => self.finish(TurnOutcome::Failed { message }).await,
+            Summarized::StillRunning => {}
         }
     }
 
@@ -628,10 +732,18 @@ impl Session {
                     self.emit(AgentEvent::TitleChanged(title));
                 }
             }
-            "session.compacted" => self.emit(AgentEvent::Notice {
-                level: NoticeLevel::Info,
-                text: "OpenCode compacted the conversation to fit its context window.".into(),
-            }),
+            "session.compacted" => {
+                let asked = self.turn.as_ref().is_some_and(|t| t.compaction);
+                if asked {
+                    self.emit(AgentEvent::Compacting(false));
+                }
+                let text = if asked {
+                    "OpenCode compacted the conversation to free context."
+                } else {
+                    "OpenCode compacted the conversation to fit its context window."
+                };
+                self.emit(AgentEvent::Notice { level: NoticeLevel::Info, text: text.into() });
+            }
             _ => {}
         }
     }
@@ -684,6 +796,10 @@ impl Session {
         let message = str_of(part, "messageID").unwrap_or_default();
         let ours = self.turn.as_ref().is_some_and(|t| t.prompt_message == message);
         if ours || self.roles.get(&message).is_some_and(|r| r == "user") {
+            return;
+        }
+        // A compaction's reply is the summary OpenCode keeps, not an answer.
+        if self.turn.as_ref().is_some_and(|t| t.compaction) && matches!(kind.as_str(), "text" | "reasoning") {
             return;
         }
         match kind.as_str() {
