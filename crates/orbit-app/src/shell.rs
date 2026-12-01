@@ -1694,6 +1694,10 @@ impl Render for Workspace {
                 Some(project) => this.new_thread_in(&NewThreadIn { project: project.0 }, window, cx),
                 None => this.navigate(Route::Home, window, cx),
             }))
+            .on_action(cx.listener(|this, _: &NewThreadWithoutProject, window, cx| {
+                this.home.update(cx, |home, cx| home.select_project(None, window, cx));
+                this.navigate(Route::Home, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &SearchInFiles, window, cx| {
                 let thread = this.current_thread(cx);
                 let view = this.current_thread_view().cloned();

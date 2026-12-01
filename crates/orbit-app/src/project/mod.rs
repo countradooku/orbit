@@ -11,9 +11,11 @@
 //!   base, a previous worktree), under Home's composer.
 //! * [`worktrees`] says what deleting a thread does to its worktree, and
 //!   previews and runs the worktree cleanup policies.
+//! * [`new_project`] makes a project from scratch: a folder, git init.
 //! * [`GitBadge`] is a checkout's branch, ahead/behind, changes and
 //!   conflicts, as the sidebar and the thread header show them.
 
+pub mod new_project;
 pub mod picker;
 pub mod runs;
 pub mod scripts;
@@ -225,17 +227,34 @@ pub fn mark(project: &Project, config: &ProjectConfig) -> AnyElement {
         .into_any_element()
 }
 
-/// A project's menu (its sidebar row): new thread, settings, open it in
-/// the user's tools, archive.
+/// Pins a project to the top of the sidebar and the pickers, or unpins it
+/// (this computer's choice).
+pub fn set_pinned(project: ProjectId, pinned: bool, cx: &mut App) {
+    crate::prefs::update(cx, |p| p.set_pinned(project.0, pinned));
+}
+
+/// "Pin project" or "Unpin project", for menus and the palette.
+pub fn pin_label(project: ProjectId, cx: &App) -> &'static str {
+    if crate::prefs::get(cx).is_pinned(project.0) { "Unpin project" } else { "Pin project" }
+}
+
+/// A project's menu (its sidebar row): new thread, settings, pin, open it
+/// in the user's tools.
 pub fn project_menu(menu: PopupMenu, project: &Project, cx: &App) -> PopupMenu {
     let (id, path) = (project.id, std::path::PathBuf::from(&project.path));
     let (editor_path, reveal_path, terminal_path) = (path.clone(), path.clone(), path);
+    let pinned = crate::prefs::get(cx).is_pinned(id.0);
     menu.item(PopupMenuItem::new("New thread").icon(Lucide::SquarePen).on_click(move |_, window, cx| {
         window.dispatch_action(Box::new(crate::sidebar::NewThreadIn { project: id.0 }), cx)
     }))
     .item(PopupMenuItem::new("Project settings…").icon(IconName::Settings2).on_click(move |_, window, cx| {
         settings::open(Some(id), window, cx)
     }))
+    .item(
+        PopupMenuItem::new(pin_label(id, cx))
+            .icon(if pinned { Lucide::PinOff } else { Lucide::Pin })
+            .on_click(move |_, _, cx| set_pinned(id, !pinned, cx)),
+    )
     .separator()
     .item(
         PopupMenuItem::new(crate::files::editor::open_label(cx))

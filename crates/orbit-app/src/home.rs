@@ -243,12 +243,16 @@ impl Render for HomeView {
             .and_then(|id| state.projects.iter().find(|p| p.id == id))
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "No project".into());
-        let projects: Vec<(ProjectId, String)> = state.active_projects().map(|p| (p.id, p.name.clone())).collect();
+        let mut projects: Vec<(ProjectId, String)> = state.active_projects().map(|p| (p.id, p.name.clone())).collect();
+        // Pinned projects first.
+        let prefs = crate::prefs::get(cx);
+        projects.sort_by_key(|(id, _)| prefs.pin_rank(id.0));
         let mut recent: Vec<&Thread> = state.threads.values().filter(|t| !t.archived && !t.side).collect();
         recent.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
         let recent: Vec<Thread> = recent.into_iter().take(5).cloned().collect();
         let this = cx.weak_entity();
         let now = now_ms();
+        let app = self.app.clone();
         let picker = Button::new("home-project")
             .ghost()
             .small()
@@ -273,6 +277,10 @@ impl Render for HomeView {
                 .separator()
                 .item(PopupMenuItem::new("Add project…").icon(Lucide::FolderPlus).on_click(|_, window, cx| {
                     window.dispatch_action(Box::new(AddProject), cx)
+                }))
+                .item(PopupMenuItem::new("New project…").icon(Lucide::FolderGit2).on_click({
+                    let app = app.clone();
+                    move |_, window, cx| crate::project::new_project::open(app.clone(), window, cx)
                 }))
             });
         // Where the thread runs: shown once there is more than one host.

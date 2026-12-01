@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
 
@@ -120,6 +121,7 @@ pub fn all(ctx: &Ctx) -> Vec<Def> {
     out.extend([
         action("New thread", Lucide::SquarePen, "start create", NewThread),
         submenu("New thread in…", Lucide::MessageSquarePlus, "start create project", Page::NewThreadIn),
+        action("New thread without a project", Lucide::SquarePen, "start create scratch folder", NewThreadWithoutProject),
         action("Inbox", IconName::Inbox, "needs you deck approvals questions", GoInbox),
         action("Next thread that needs you", Lucide::BellRing, "attention waiting", NextAttention),
         action("Fleet", IconName::LayoutDashboard, "status board all threads", GoFleet),
@@ -134,6 +136,9 @@ pub fn all(ctx: &Ctx) -> Vec<Def> {
         action("Refresh usage limits", Lucide::Gauge, "quota rate limits accounts", crate::usage::RefreshUsage),
         submenu("Projects…", IconName::Folder, "project folder repository", Page::Projects),
         action("Add project…", Lucide::FolderPlus, "folder open repository import", AddProject),
+        run("New project…", Lucide::FolderGit2, "create folder git init repository scratch empty", |ws, window, cx| {
+            crate::project::new_project::open(ws.app().clone(), window, cx)
+        }),
         action("Open in editor", IconName::ExternalLink, "editor vscode zed cursor folder open", OpenInEditor),
         action("Add host…", Lucide::Server, "remote ssh wsl computer machine server connect pair environment", crate::hosts::AddHost),
         action("Hosts", Lucide::Server, "remote ssh wsl switch share computer machines environments", crate::hosts::ManageHosts),
@@ -254,14 +259,6 @@ pub fn plugin_commands(cx: &App) -> Vec<Def> {
         .collect()
 }
 
-/// `path` with the home folder written `~`.
-fn tilde(path: &str) -> String {
-    match std::env::home_dir().and_then(|home| std::path::Path::new(path).strip_prefix(home).ok().map(|rest| rest.display().to_string())) {
-        Some(rest) if rest.is_empty() => "~".into(),
-        Some(rest) => format!("~/{rest}"),
-        None => path.to_owned(),
-    }
-}
 
 fn copy(text: String, done: &'static str, window: &mut Window, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -292,12 +289,17 @@ fn confirm_restart(app: Entity<AppState>, thread: ThreadId, running: bool, windo
 pub fn page_groups(page: Page, query: &str, ctx: &Ctx, cx: &App) -> Vec<(SharedString, Vec<Row>)> {
     match page {
         Page::Themes => theme_groups(query, ctx, cx),
-        Page::NewThreadIn => vec![("Projects".into(), project_rows(query, ctx, Target::NewThreadIn, "n"))],
+        Page::NewThreadIn => vec![("Projects".into(), project_rows(query, ctx, Target::NewThreadIn, "n", cx))],
         Page::Projects => {
-            let mut rows = project_rows(query, ctx, |id| Target::Page(Page::Project(id)), "p");
+            let mut rows = project_rows(query, ctx, |id| Target::Page(Page::Project(id)), "p", cx);
             let add = action("Add project…", Lucide::FolderPlus, "folder open repository import", AddProject);
-            if let Some(found) = add.find(query) {
-                rows.push(add.row(Some(&found)));
+            let new = run("New project…", Lucide::FolderGit2, "create folder git init repository scratch empty", |ws, window, cx| {
+                crate::project::new_project::open(ws.app().clone(), window, cx)
+            });
+            for def in [add, new] {
+                if let Some(found) = def.find(query) {
+                    rows.push(def.row(Some(&found)));
+                }
             }
             vec![("Projects".into(), rows)]
         }
@@ -314,7 +316,7 @@ pub fn page_groups(page: Page, query: &str, ctx: &Ctx, cx: &App) -> Vec<(SharedS
 }
 
 /// One row per project, the best matches first.
-fn project_rows(query: &str, ctx: &Ctx, target: impl Fn(ProjectId) -> Target, key: &str) -> Vec<Row> {
+fn project_rows(query: &str, ctx: &Ctx, target: impl Fn(ProjectId) -> Target, key: &str, cx: &App) -> Vec<Row> {
     let mut found: Vec<(i32, &Project, Match)> = ctx
         .state
         .projects
@@ -324,18 +326,29 @@ fn project_rows(query: &str, ctx: &Ctx, target: impl Fn(ProjectId) -> Target, ke
             Some((m.score + ctx.memory.frecency(&format!("{key}:{}", p.id.0), ctx.now), p, m))
         })
         .collect();
-    found.sort_by_key(|(score, p, _)| (std::cmp::Reverse(*score), p.order));
+    // Pinned projects first; then the best match, then sidebar order.
+    let prefs = crate::prefs::get(cx);
+    found.sort_by_key(|(score, p, _)| (prefs.pin_rank(p.id.0), std::cmp::Reverse(*score), p.order));
     found
         .into_iter()
         .map(|(_, p, m)| {
             let (name, seed, id) = (p.name.clone(), p.id.0, p.id);
             let label = Text::matched(name.clone(), Some(&m));
-            let path = Text::plain(tilde(&p.path));
+            let path = Text::plain(crate::format::tilde(&p.path));
             let opens_menu = matches!(target(id), Target::Page(_));
+            let pinned = prefs.is_pinned(id.0);
             let item = gpui_kit::component::command::CommandItem::new().label(name.clone()).child(move |_, cx| {
-                let trail = opens_menu.then(|| {
-                    Icon::new(IconName::ChevronRight).size_4().text_color(cx.theme().muted_foreground).into_any_element()
-                });
+                let muted = cx.theme().muted_foreground;
+                let trail = match (pinned, opens_menu) {
+                    (false, false) => None,
+                    (pinned, opens_menu) => Some(
+                        gpui_kit::component::h_flex()
+                            .gap_1()
+                            .when(pinned, |el| el.child(Icon::new(Lucide::Pin).size_3p5().text_color(muted)))
+                            .when(opens_menu, |el| el.child(Icon::new(IconName::ChevronRight).size_4().text_color(muted)))
+                            .into_any_element(),
+                    ),
+                };
                 rows::row(ui::Monogram::new(name.clone(), seed).into_any_element(), &label, Some(&path), trail, cx)
             });
             Row { item, target: target(id), key: Some(format!("{key}:{}", id.0)) }
@@ -386,6 +399,10 @@ fn project_commands(project: &Project, ctx: &Ctx, cx: &App) -> Vec<Def> {
         }),
         run("Project settings…", IconName::Settings2, "scripts targets worktree env ports orbit.toml", move |_, window, cx| {
             crate::project::settings::open(Some(id), window, cx)
+        }),
+        run(crate::project::pin_label(id, cx), if crate::prefs::get(cx).is_pinned(id.0) { Lucide::PinOff } else { Lucide::Pin }, "pin unpin top favourite favorite", move |_, _, cx| {
+            let pinned = crate::prefs::get(cx).is_pinned(id.0);
+            crate::project::set_pinned(id, !pinned, cx)
         }),
         run(crate::files::editor::open_label(cx), IconName::ExternalLink, "editor code folder", move |_, _, cx| {
             crate::files::editor::open_folder(&open, cx)

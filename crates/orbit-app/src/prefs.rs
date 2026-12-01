@@ -52,6 +52,30 @@ pub struct ShellPrefs {
     /// Font families (Settings › Appearance › Text). Kept per computer:
     /// the fonts installed differ from one to the next.
     pub fonts: FontPrefs,
+    /// Projects pinned to the top of the sidebar and the pickers, by id,
+    /// in the order pinned. This computer's choice, like the sidebar's
+    /// filter.
+    pub pinned_projects: Vec<u64>,
+}
+
+impl ShellPrefs {
+    pub fn is_pinned(&self, project: u64) -> bool {
+        self.pinned_projects.contains(&project)
+    }
+
+    /// Pins or unpins a project; a pinned one goes last among the pins.
+    pub fn set_pinned(&mut self, project: u64, pinned: bool) {
+        self.pinned_projects.retain(|p| *p != project);
+        if pinned {
+            self.pinned_projects.push(project);
+        }
+    }
+
+    /// Where a project sorts: pinned ones first, in the order pinned, then
+    /// the rest as they were.
+    pub fn pin_rank(&self, project: u64) -> usize {
+        self.pinned_projects.iter().position(|p| *p == project).unwrap_or(usize::MAX)
+    }
 }
 
 /// Font families by role; an empty name means the theme's own.
@@ -115,6 +139,7 @@ impl Default for ShellPrefs {
             favourite_models: Vec::new(),
             sidebar_projects: Vec::new(),
             fonts: FontPrefs::default(),
+            pinned_projects: Vec::new(),
         }
     }
 }
@@ -215,6 +240,7 @@ mod tests {
             confirm_quit: false,
             favourite_models: vec![super::FavouriteModel { instance: "claude".into(), model: "opus".into() }],
             fonts: super::FontPrefs { interface: "Inter".into(), code: String::new(), terminal: "Iosevka".into() },
+            pinned_projects: vec![42, 7],
             ..ShellPrefs::default()
         };
         write(&path, &prefs).unwrap();
@@ -224,5 +250,19 @@ mod tests {
         assert_eq!(read(&path), ShellPrefs { sounds: false, ..ShellPrefs::default() });
         std::fs::write(&path, "garbage").unwrap();
         assert_eq!(read(&path), ShellPrefs::default());
+    }
+
+    #[test]
+    fn pinned_projects_sort_first_in_the_order_pinned() {
+        let mut prefs = ShellPrefs::default();
+        prefs.set_pinned(5, true);
+        prefs.set_pinned(2, true);
+        prefs.set_pinned(5, true);
+        assert_eq!(prefs.pinned_projects, vec![2, 5], "pinning again moves it last");
+        let mut ids = vec![1, 2, 3, 5];
+        ids.sort_by_key(|id| prefs.pin_rank(*id));
+        assert_eq!(ids, vec![2, 5, 1, 3], "the rest keep their order");
+        prefs.set_pinned(2, false);
+        assert!(!prefs.is_pinned(2) && prefs.is_pinned(5));
     }
 }

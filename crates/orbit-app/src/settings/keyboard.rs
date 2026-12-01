@@ -37,6 +37,7 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
             ("SearchInFiles", "Find in files"),
             ("NewThread", "New thread"),
             ("NewThreadHere", "New thread in this project"),
+            ("NewThreadWithoutProject", "New thread without a project"),
             ("GoInbox", "Inbox"),
             ("NextAttention", "Next thread that needs you"),
             ("GoFleet", "Fleet"),
