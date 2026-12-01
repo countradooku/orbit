@@ -64,6 +64,28 @@ pub fn add_dropped_folders(
     }
 }
 
+/// What a new thread in `project` starts with: the project's agent and
+/// access level, else the last used agent at Settings › Agents' level, never
+/// Full ([`orbit_proto::new_thread_config`]). Reads this window's settings,
+/// which apply before the host echoes them.
+pub fn new_thread_config(app: &Entity<crate::app_state::AppState>, project: Option<ProjectId>, cx: &App) -> ThreadConfig {
+    let state = app.read(cx).state();
+    orbit_proto::new_thread_config(
+        &state.defaults,
+        project.and_then(|p| state.project_configs.get(&p)),
+        project.and_then(|p| state.project_access.get(&p).copied()),
+        crate::settings::get(cx).agents.default_access,
+    )
+}
+
+/// Whether new threads in `project` start on their own worktree: the
+/// project's choice, else Settings › Workspace's.
+pub fn worktree_by_default(app: &Entity<crate::app_state::AppState>, project: Option<ProjectId>, cx: &App) -> bool {
+    let state = app.read(cx).state();
+    let own = project.and_then(|p| state.project_configs.get(&p));
+    orbit_proto::new_thread_on_worktree(own, true, crate::settings::get(cx).workspace.worktree_by_default)
+}
+
 /// A checkout's git status in one line: branch, commits ahead and behind,
 /// changed files and conflicts. Words carry the meaning; color repeats it.
 #[derive(IntoElement)]

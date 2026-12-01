@@ -35,7 +35,7 @@ pub struct HomeView {
 
 impl HomeView {
     pub fn new(app: Entity<AppState>, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let defaults = new_thread_config(&app, cx);
+        let defaults = crate::project::new_thread_config(&app, None, cx);
         let composer = cx.new(|cx| Composer::new(app.clone(), defaults, window, cx));
         let picker = cx.new(|cx| WorkspacePicker::new(app.clone(), window, cx));
         let subs = vec![
@@ -57,7 +57,7 @@ impl HomeView {
                 // Adopt the last used settings until the user changes them here.
                 if !this.config_touched {
                     let project = this.project(cx);
-                    let defaults = project_config(&app, project, cx);
+                    let defaults = crate::project::new_thread_config(&app, project, cx);
                     this.composer.update(cx, |c, cx| c.set_config(defaults, cx));
                 }
                 this.sync_context(window, cx);
@@ -86,7 +86,7 @@ impl HomeView {
         self.picked = Some(project);
         // A project's own agent, unless the user picked one here.
         if !self.config_touched {
-            let config = project_config(&self.app, project, cx);
+            let config = crate::project::new_thread_config(&self.app, project, cx);
             self.composer.update(cx, |c, cx| c.set_config(config, cx));
         }
         self.sync_context(window, cx);
@@ -104,8 +104,8 @@ impl HomeView {
 
     fn sync_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let project = self.project(cx);
-        let own = project.and_then(|p| self.app.read(cx).state().project_configs.get(&p).and_then(|c| c.worktree_by_default));
-        let default_worktree = own.unwrap_or(crate::settings::get(cx).workspace.worktree_by_default);
+        // A project's own choice, else Settings › Workspace's.
+        let default_worktree = crate::project::worktree_by_default(&self.app, project, cx);
         let state = self.app.read(cx).state();
         let project = project.and_then(|id| state.projects.iter().find(|p| p.id == id));
         let context = Some(project.map(|_| "Current checkout".to_owned()).unwrap_or_else(|| "Scratch folder".into()));
@@ -232,27 +232,6 @@ impl HomeView {
         })
         .detach();
     }
-}
-
-/// The project's own agent for new threads (Settings › Projects), else the
-/// last used.
-fn project_config(app: &Entity<AppState>, project: Option<ProjectId>, cx: &App) -> ThreadConfig {
-    let own = project.and_then(|p| app.read(cx).state().project_configs.get(&p).and_then(|c| c.default_config.clone()));
-    match own {
-        Some(mut config) => {
-            config.access = config.access.for_new_thread();
-            config
-        }
-        None => new_thread_config(app, cx),
-    }
-}
-
-/// The last used model and options, with the access level from settings: a
-/// new thread starts at the chosen default, never at full access.
-fn new_thread_config(app: &Entity<AppState>, cx: &App) -> ThreadConfig {
-    let mut config = app.read(cx).state().defaults.clone();
-    config.access = crate::settings::get(cx).agents.default_access.for_new_thread();
-    config
 }
 
 impl Render for HomeView {

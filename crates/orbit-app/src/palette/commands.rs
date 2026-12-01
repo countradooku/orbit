@@ -350,12 +350,13 @@ fn project_commands(project: &Project, ctx: &Ctx, cx: &App) -> Vec<Def> {
     let reveal = path.clone();
     let open = path.clone();
     let app = ctx.app.clone();
-    let defaults = ctx.state.defaults.clone();
     vec![
         def("New thread", Lucide::SquarePen, "start create", Target::NewThreadIn(id)),
         run("New thread in a new worktree", Lucide::GitBranch, "start create branch worktree", move |_, window, cx| {
             let place = ThreadPlace::NewWorktree { base: None };
-            let task = app.update(cx, |app, cx| app.call(Command::CreateThreadAt { project: id, config: defaults.clone(), place }, cx));
+            // The project's agent and access level, as Home starts threads.
+            let config = crate::project::new_thread_config(&app, Some(id), cx);
+            let task = app.update(cx, |app, cx| app.call(Command::CreateThreadAt { project: id, config, place }, cx));
             cx.spawn_in(window, async move |ws, cx| match task.await {
                 Ok(Reply::Thread(thread)) => {
                     let _ = ws.update_in(cx, |ws, window, cx| ws.navigate(Route::Thread(thread), window, cx));

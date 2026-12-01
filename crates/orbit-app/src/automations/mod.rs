@@ -178,10 +178,13 @@ impl AutomationsView {
     }
 
     fn blank_spec(&self, cx: &App) -> AutomationSpec {
-        let state = self.app.read(cx).state();
+        let project = self.default_project(cx);
+        // The project's agent for new threads; runs go unattended, so they
+        // start at auto-edit until the editor says otherwise.
+        let agent = crate::project::new_thread_config(&self.app, project, cx);
         AutomationSpec {
-            project: self.default_project(cx),
-            config: ThreadConfig { access: Access::AutoEdit, ..state.defaults.clone() },
+            project,
+            config: ThreadConfig { access: Access::AutoEdit, ..agent },
             triggers: vec![Trigger::Rule { rule: "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0".into(), tz: String::new() }],
             ..Default::default()
         }
