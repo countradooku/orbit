@@ -110,8 +110,12 @@ pub use workspace::*;
 /// (`Command::OpenThreadTail`, `ReadEarlier`, `Reply::TimelinePage`), a
 /// project's own access level (`WorkspaceCommand::SetAccess`,
 /// `Event::ProjectAccess`, `Snapshot::project_access`) and new projects
-/// (`WorkspaceCommand::NewProject`).
-pub const PROTOCOL_VERSION: u16 = 20;
+/// (`WorkspaceCommand::NewProject`); version 21, batch 5: the update-check
+/// switch (`ProvidersCommand::SetUpdateChecks`,
+/// `ProvidersState::auto_update_checks`), side chats opened empty and closed
+/// (`Command::OpenSideChat`, `CloseSideChat`) and turn prompts for the review
+/// picker (`Command::TurnPrompts`, `Reply::TurnPrompts`).
+pub const PROTOCOL_VERSION: u16 = 21;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";

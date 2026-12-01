@@ -19,9 +19,9 @@ The table is computed from the rows by `scripts/parity-summary.sh` (run it after
 
 | Status | Rows | P0 | P1 | P2 |
 |---|---:|---:|---:|---:|
-| Done | 298 | 57 | 198 | 43 |
+| Done | 301 | 57 | 198 | 46 |
 | Partial | 66 | 0 | 2 | 64 |
-| Missing | 246 | 0 | 0 | 246 |
+| Missing | 243 | 0 | 0 | 243 |
 | N/A | 13 | 0 | 0 | 13 |
 | **Total** | **623** | **57** | **200** | **366** |
 <!-- summary:end -->
@@ -85,7 +85,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Project icon override (Lucide, emoji, monogram, custom image) | web/components/settings/ProjectIconPickerDialog.tsx | Missing | | | P2 |
 | Project icon auto-detection (favicon candidates, `<link rel=icon>`) | srv/project/ProjectFaviconResolver.ts:41-80 | Missing | | Detected once on add and on file-watch change, not per render. | P2 |
 | Two-letter monogram fallback with palette colour | web/components/ProjectMonogram.tsx | Missing | | | P2 |
-| Pin a project (sorts first in pickers and sidebar) | web/components/ProjectPinButton.tsx | Missing | | | P2 |
+| Pin a project (sorts first in pickers and sidebar) | web/components/ProjectPinButton.tsx | Done | app/prefs.rs (`pinned_projects`), app/sidebar.rs, app/palette/commands.rs | Pin or Unpin project from the project’s menu or the palette; pinned projects come first in the sidebar, Home’s picker and the palette, with a pin in the row’s last slot. Kept per computer. | P2 |
 | Manual project order | client settings `sidebarProjectSortOrder=manual` | Partial | proto/model.rs:14 (`order`) | Field exists, no reorder UI. Manual order broke in T3 (#27062); keep it in the host record. | P2 |
 | Archive a project (hidden from pickers, data kept) | ct/project.ts (`archivedAt`) | Missing | | | P2 |
 | Multi-repo projects (repos one or two levels down) | doc/multi-repo-projects.md, web/components/settings/ProjectRepositoriesSettings.tsx | Missing | | #1453 (33 reactions); one review across repos. | P2 |
