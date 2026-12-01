@@ -34,6 +34,7 @@ fn main() {
     results.extend(engine_streaming());
     results.extend(reducer());
     results.extend(storage());
+    results.extend(history());
     results.extend(network());
     if json {
         let rows: Vec<String> = results
@@ -313,6 +314,142 @@ fn storage() -> Vec<Result> {
             value: open.as_secs_f64() * 1e3,
             unit: "ms",
             note: format!("{n} items, {:.1} MB on disk", log_size as f64 / 1e6),
+        },
+    ]
+}
+
+// ── History ──────────────────────────────────────────────────────────────
+
+/// A long thread (13,000 items in 3,250 turns: your message, two steps
+/// and a reply each) opened through the background host's socket, as the
+/// app opens it: whole (`OpenThread`, what the app did before paging) and
+/// its newest page (`OpenThreadTail`), then earlier pages. Each open starts
+/// from disk: the thread is closed (and unloaded) in between.
+fn history() -> Vec<Result> {
+    use orbit_core::store::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let id = ThreadId::new();
+    let turns = 3_250u32;
+    {
+        let mut store = Store::open(dir.path()).unwrap();
+        store.commit(Event::ThreadUpserted(Box::new(Thread { id, title: "Long".into(), turns, ..Default::default() }))).unwrap();
+        for turn in 1..=turns {
+            let step = |n: u32| {
+                ItemBody::Tool(ToolCall {
+                    call_id: format!("call-{turn}-{n}"),
+                    kind: ToolKind::Command,
+                    name: "Bash".into(),
+                    title: "cargo test -p orbit-core".into(),
+                    input: r#"{"command":"cargo test -p orbit-core"}"#.into(),
+                    output: "test store::tests::a_page_is_the_newest_whole_turns ... ok\n".repeat(10),
+                    output_blob: None,
+                    exit_code: Some(0),
+                    files: Vec::new(),
+                })
+            };
+            for body in [
+                ItemBody::User(UserMessage { text: "Please refactor the parser and add tests.".into(), ..Default::default() }),
+                step(1),
+                step(2),
+                ItemBody::Assistant { text: "Done. I split the tokenizer out and added 14 tests.\n".repeat(8) },
+            ] {
+                let item = Item { id: ItemId::new(), turn, status: ItemStatus::Done, body };
+                store.commit(Event::ItemUpserted { thread: id, item: Box::new(item) }).unwrap();
+            }
+        }
+        store.sync().unwrap();
+    }
+    let log_size = std::fs::metadata(dir.path().join("threads").join(format!("{id}.log"))).unwrap().len();
+    let engine = EngineHandle::start_with(
+        EngineOptions { data_dir: dir.path().to_owned(), probe_providers: false },
+        streaming_launcher(0),
+    )
+    .unwrap();
+    let control = std::sync::Arc::new(orbit_net::host::HostControl::default());
+    let options = orbit_net::endpoint::EndpointOptions { control: Some(control), local: true };
+    let endpoint = orbit_net::endpoint::start_with(engine.clone(), dir.path(), "host", options).unwrap();
+    let info = endpoint.info().clone();
+    let backend = Backend::Remote(RemoteClient::connect(info.local.clone(), info.token.clone()).unwrap());
+    let mut feed = backend.feed();
+    wait_for(&mut feed, |u| matches!(u, Update::Status(orbit_net::ConnectionStatus::Connected)));
+
+    let call = |command: Command| block_on(backend.call(command)).unwrap().unwrap();
+    // The reply, decoded, and installed as the app's client state does.
+    let open = |command: Command| {
+        let start = Instant::now();
+        let items = match call(command) {
+            Reply::Timeline { items, .. } => items,
+            Reply::TimelinePage(page) => page.items,
+            other => panic!("{other:?}"),
+        };
+        let mut state = orbit_net::state::ClientState::default();
+        let n = items.len();
+        let bytes = encode(&Reply::Timeline { items: items.clone(), mark: 0 }).len();
+        state.set_timeline(id, items);
+        (start.elapsed(), n, bytes)
+    };
+    let runs = 9;
+    let median = |mut d: Vec<Duration>| {
+        d.sort();
+        d[d.len() / 2]
+    };
+    let (mut whole, mut tail, mut earlier, mut all) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut whole_n, mut tail_n, mut earlier_n, mut whole_bytes, mut tail_bytes) = (0, 0, 0, 0, 0);
+    let mut first_turn = 0;
+    for _ in 0..runs {
+        let (t, n, b) = open(Command::OpenThread { id });
+        (whole_n, whole_bytes) = (n, b);
+        whole.push(t);
+        call(Command::CloseThread { id });
+
+        let start = Instant::now();
+        let Reply::TimelinePage(page) = call(Command::OpenThreadTail { id }) else { panic!() };
+        first_turn = page.first_turn;
+        tail_n = page.items.len();
+        tail_bytes = encode(&Reply::Timeline { items: page.items.clone(), mark: 0 }).len();
+        let mut state = orbit_net::state::ClientState::default();
+        state.set_timeline(id, page.items);
+        tail.push(start.elapsed());
+
+        let (t, n, _) = open(Command::ReadEarlier { id, before: first_turn, reach: Reach::Page });
+        earlier_n = n;
+        earlier.push(t);
+        let (t, _, _) = open(Command::ReadEarlier { id, before: first_turn, reach: Reach::All });
+        all.push(t);
+        call(Command::CloseThread { id });
+    }
+    backend.shutdown();
+    endpoint.close();
+    engine.shutdown();
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    vec![
+        Result {
+            name: "Open a 13,000-item thread, whole",
+            value: ms(median(whole)),
+            unit: "ms",
+            note: format!(
+                "{whole_n} items, {:.1} MB on the wire ({:.1} MB on disk): what opening did before paging",
+                whole_bytes as f64 / 1e6,
+                log_size as f64 / 1e6
+            ),
+        },
+        Result {
+            name: "Open a 13,000-item thread, newest page",
+            value: ms(median(tail)),
+            unit: "ms",
+            note: format!("{tail_n} items from turn {first_turn}, {:.0} KB on the wire", tail_bytes as f64 / 1e3),
+        },
+        Result {
+            name: "Load earlier turns (one page)",
+            value: ms(median(earlier)),
+            unit: "ms",
+            note: format!("{earlier_n} items"),
+        },
+        Result {
+            name: "Load every earlier turn (find, Copy as Markdown)",
+            value: ms(median(all)),
+            unit: "ms",
+            note: format!("{} items", whole_n - tail_n),
         },
     ]
 }

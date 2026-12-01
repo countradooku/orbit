@@ -25,6 +25,7 @@ mod file_links;
 mod find;
 mod focus;
 mod header;
+mod history;
 mod inspector;
 mod jump;
 mod message_edit;
@@ -213,6 +214,15 @@ pub struct ThreadView {
     header: header::HeaderState,
     /// A palette hit to show once the timeline loads (`jump.rs`).
     pending_jump: Option<(ItemId, String)>,
+    /// Paging earlier turns in (`history.rs`), the page on its way, and
+    /// what waits for turns back to a reach.
+    history: history::History,
+    history_task: Task<()>,
+    after_earlier: Vec<(Reach, history::AfterEarlier)>,
+    /// The remembered reading position asked for its page already.
+    restore_paged: bool,
+    /// When the view was made, for `ORBIT_TIMELINE_PERF`.
+    created: Instant,
     busy: bool,
     _ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -323,6 +333,11 @@ impl ThreadView {
             debug_questions: false,
             header: Default::default(),
             pending_jump: None,
+            history: Default::default(),
+            history_task: Task::ready(()),
+            after_earlier: Vec::new(),
+            restore_paged: false,
+            created: Instant::now(),
             busy: false,
             _ticker: None,
             _subscriptions: subscriptions,
@@ -345,8 +360,10 @@ impl ThreadView {
         // closed.
         let app = view.app.clone();
         view._subscriptions.push(cx.subscribe_in(&app, window, |this, _, event: &AppEvent, window, cx| {
-            if matches!(event, AppEvent::HostTerminals) {
-                this.restore_terminals(window, cx);
+            match event {
+                AppEvent::HostTerminals => this.restore_terminals(window, cx),
+                AppEvent::Earlier(thread) if *thread == this.id => this.on_earlier(window, cx),
+                _ => {}
             }
         }));
         view.restore_terminals(window, cx);
@@ -579,7 +596,11 @@ impl ThreadView {
     fn on_app_event(&mut self, event: &AppEvent, cx: &mut Context<Self>) {
         match event {
             AppEvent::Timeline { thread, changes } if *thread == self.id => match changes {
-                None => self.rebuild(true, cx),
+                None => {
+                    let started = Instant::now();
+                    self.rebuild(true, cx);
+                    self.log_layout("opened", started, cx);
+                }
                 Some(changes) => self.apply_changes(changes, cx),
             },
             AppEvent::Workspace(thread) if *thread == self.id => self.refresh_ship(false, Duration::from_millis(800), cx),
@@ -738,7 +759,10 @@ impl ThreadView {
             let Some(timeline) = state.timeline(self.id) else { return };
             let items = timeline.items();
             let busy = state.threads.get(&self.id).is_some_and(|t| t.status.is_busy());
-            let layout = rows::build(items, busy, &self.folds, format::local_day);
+            let mut layout = rows::build(items, busy, &self.folds, format::local_day);
+            if timeline.earlier().is_some() {
+                layout.rows.insert(0, Row::Earlier);
+            }
             let mut item_row = HashMap::with_capacity(items.len());
             let mut marks = Vec::new();
             for (ix, row) in layout.rows.iter().enumerate() {
@@ -942,8 +966,13 @@ impl ThreadView {
         .detach();
     }
 
-    /// The whole conversation as Markdown, on the clipboard.
-    fn copy_markdown(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The whole conversation as Markdown, on the clipboard (its earlier
+    /// turns read from the host first, when they are not here).
+    fn copy_markdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_earlier(cx) {
+            self.with_earlier(Reach::All, Box::new(|this, window, cx| this.copy_markdown(window, cx)), window, cx);
+            return;
+        }
         let state = self.app.read(cx).state();
         let Some(timeline) = state.timeline(self.id) else { return };
         let Some(thread) = state.threads.get(&self.id) else { return };
@@ -1041,6 +1070,17 @@ impl ThreadView {
                 _ if step == "top" => self.scroller.update(cx, |s, cx| {
                     s.scroll_to_item(0, cx);
                 }),
+                // The "Load earlier" row while a page loads, and after one
+                // failed to.
+                _ if step == "earlier-loading" || step == "earlier-failed" => {
+                    self.history = match step {
+                        "earlier-loading" => history::History::Loading,
+                        _ => history::History::Failed("The host stopped answering.".into()),
+                    };
+                    self.scroller.update(cx, |s, cx| {
+                        s.scroll_to_item(0, cx);
+                    });
+                }
                 _ if step == "open-folds" => {
                     self.folds.extend(self.folded.values().copied());
                     self.rebuild(false, cx);
@@ -1142,6 +1182,9 @@ impl ThreadView {
             painted: HashSet::new(),
             _subscription: subscription,
         });
+        // Find searches the whole thread: its earlier turns come in behind
+        // the bar, and the matches are counted again when they land.
+        self.load_earlier(Reach::All, cx);
         cx.notify();
     }
 

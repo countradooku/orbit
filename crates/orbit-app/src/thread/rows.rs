@@ -71,6 +71,9 @@ pub enum Row {
     Fold(Fold),
     /// The live "working" line at the end while a turn runs.
     Working,
+    /// At the head, while earlier turns are still on the host: drawn, it
+    /// pages them in (`history.rs`).
+    Earlier,
 }
 
 /// A run of rows shown as one line until the reader opens it.
@@ -97,7 +100,7 @@ impl Row {
         match self {
             Row::Work { items, .. } => items.clone(),
             Row::Fold(fold) => fold.items.clone(),
-            Row::Day(_) | Row::Working => Vec::new(),
+            Row::Day(_) | Row::Working | Row::Earlier => Vec::new(),
             Row::User(id)
             | Row::Assistant(id)
             | Row::Reasoning(id)
@@ -509,6 +512,7 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
                 .into_any_element()
         }
         Row::Fold(fold) => render_fold(this, &weak, fold, timeline, &theme, window, cx).into_any_element(),
+        Row::Earlier => super::history::render(view, window, cx),
         // A worktree still being made or set up: its card instead.
         Row::Working if super::setup::shows(this, cx) => super::setup::card(view, cx),
         Row::Working => {
@@ -1336,6 +1340,7 @@ Team mail, delivered by Orbit.";
                 Row::Fold(Fold { kind: FoldKind::Work, open: true, .. }) => "fold-open",
                 Row::Fold(Fold { kind: FoldKind::Attempt(_), .. }) => "attempt",
                 Row::Working => "working",
+                Row::Earlier => "earlier",
             })
             .collect()
     }
