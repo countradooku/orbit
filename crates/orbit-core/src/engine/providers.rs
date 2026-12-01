@@ -48,6 +48,8 @@ const CHECK_TICK: Duration = Duration::from_secs(60 * 60);
 const REGISTRY_KEY: &str = "\0registry";
 /// Secret variables per instance.
 const SECRETS_MAX: usize = 32;
+/// The description of a custom model in the model list.
+const CUSTOM_MODEL_NOTE: &str = "Custom model";
 
 /// What a fetch read: the HTTP status and body.
 pub(crate) struct Fetched {
@@ -392,20 +394,27 @@ impl Orchestrator {
     // ── Custom models ────────────────────────────────────────────────────
 
     /// Adds `info`'s instance's custom models to its model list (those it
-    /// does not list already). `info` is fresh from a probe or a session.
+    /// does not list already). `info` is fresh from a probe or a session, or
+    /// is the entry listed now with a new quota: that one holds the custom
+    /// models already, and they stay marked as Orbit's so an edit can still
+    /// take them out.
     pub(crate) fn add_custom_models(&mut self, info: &mut ProviderInfo) {
         let id = info.instance_id().to_owned();
         let models = self.providers_extra.extras_of(&id).map(|e| e.models.clone()).unwrap_or_default();
+        let before = self.providers_extra.overlaid.get(&id).cloned().unwrap_or_default();
         let mut added = Vec::new();
         for m in models {
-            if info.models.iter().any(|x| x.slug == m.slug) {
+            if let Some(listed) = info.models.iter().find(|x| x.slug == m.slug) {
+                if before.contains(&m.slug) && listed.description.as_deref() == Some(CUSTOM_MODEL_NOTE) {
+                    added.push(m.slug);
+                }
                 continue;
             }
             added.push(m.slug.clone());
             info.models.push(ModelInfo {
                 name: m.display_name().to_owned(),
                 slug: m.slug,
-                description: Some("Custom model".into()),
+                description: Some(CUSTOM_MODEL_NOTE.into()),
                 context_window: m.context_window,
                 is_default: false,
                 options: Vec::new(),

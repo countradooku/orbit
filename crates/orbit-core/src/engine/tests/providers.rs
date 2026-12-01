@@ -333,6 +333,11 @@ fn custom_models_join_the_instances_models_and_survive_new_probes() {
         // A new probe keeps them; replacing them swaps them.
         r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
         assert_eq!(slugs(&r), ["default", "claude-next"]);
+        // A quota update sets the entry listed now, custom models included:
+        // they are still swapped out below.
+        let listed = r.provider("claude");
+        r.o.set_provider(listed);
+        assert_eq!(slugs(&r), ["default", "claude-next"]);
         let other = CustomModel { slug: "claude-other".into(), ..Default::default() };
         r.ok(ProvidersCommand::SetCustomModels { instance: "claude".into(), models: vec![other] }).await;
         assert_eq!(slugs(&r), ["default", "claude-other"]);
