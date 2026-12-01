@@ -343,6 +343,8 @@ pub struct SettingItem {
     /// search.
     pub(super) hidden: bool,
     pub(super) body: ItemBody,
+    /// A drawn row's own reset, for the page's Reset all.
+    pub(super) drawn_reset: Option<ResetHandler>,
 }
 
 impl SettingItem {
@@ -358,6 +360,7 @@ impl SettingItem {
             advanced: false,
             hidden: false,
             body: ItemBody::Field(Rc::new(field)),
+            drawn_reset: None,
         }
     }
 
@@ -373,6 +376,7 @@ impl SettingItem {
             advanced: false,
             hidden: false,
             body: ItemBody::Element(Rc::new(move |options, window, cx| render(options, window, cx).into_any_element())),
+            drawn_reset: None,
         }
     }
 
@@ -412,6 +416,14 @@ impl SettingItem {
         self
     }
 
+    /// What the page's Reset all does for a drawn row: whether its values
+    /// differ from their defaults, and how to put them back. A drawn row
+    /// shows no reset of its own.
+    pub fn on_reset(mut self, is_dirty: impl Fn(&App) -> bool + 'static, reset: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.drawn_reset = Some((Rc::new(is_dirty), Rc::new(reset)));
+        self
+    }
+
     /// The row goes in its section's collapsible Advanced area.
     pub fn advanced(mut self) -> Self {
         self.advanced = true;
@@ -421,7 +433,7 @@ impl SettingItem {
     pub(super) fn is_dirty(&self, cx: &App) -> bool {
         match &self.body {
             ItemBody::Field(field) => field.is_dirty(cx),
-            ItemBody::Element(_) => false,
+            ItemBody::Element(_) => self.drawn_reset.as_ref().is_some_and(|(is_dirty, _)| is_dirty(cx)),
         }
     }
 }

@@ -69,9 +69,25 @@ pub(super) fn sections(cx: &App) -> Vec<SettingGroup> {
     vec![
         SettingGroup::new().title("Color scheme").bare().item(
             SettingItem::render(|_, window, cx| views(window, cx).0)
-                .keywords(["appearance", "dark mode", "light mode", "match system", "color", "theme"]),
+                .keywords(["appearance", "dark mode", "light mode", "match system", "color", "theme"])
+                // Reset all: back to matching the system.
+                .on_reset(
+                    |cx| super::get(cx).appearance.mode != ColorMode::System,
+                    |_, cx| super::update(cx, |s| s.appearance.mode = ColorMode::System),
+                ),
         ),
-        SettingGroup::new().title("Theme").bare().item(SettingItem::render(|_, window, cx| views(window, cx).1).keywords(words)),
+        SettingGroup::new().title("Theme").bare().item(
+            SettingItem::render(|_, window, cx| views(window, cx).1)
+                .keywords(words)
+                // Reset all: Orbit's own themes (stored as the empty name).
+                .on_reset(
+                    |cx| {
+                        let a = &super::get(cx).appearance;
+                        !a.light_theme.is_empty() || !a.dark_theme.is_empty()
+                    },
+                    |_, cx| store(Some(theme::ORBIT_LIGHT), Some(theme::ORBIT_DARK), cx),
+                ),
+        ),
     ]
 }
 

@@ -57,7 +57,10 @@ fn resetter(item: &SettingItem) -> Run {
             let field = field.clone();
             Rc::new(move |window, cx| field.reset(window, cx))
         }
-        ItemBody::Element(_) => Rc::new(|_, _| {}),
+        ItemBody::Element(_) => match &item.drawn_reset {
+            Some((_, reset)) => reset.clone(),
+            None => Rc::new(|_, _| {}),
+        },
     }
 }
 
