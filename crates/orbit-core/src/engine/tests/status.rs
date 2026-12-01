@@ -102,6 +102,7 @@ fn a_silent_turn_shows_no_output_instead_of_working() {
         r.tick_after(threshold + Duration::from_secs(1)).await;
         let live = r.live(id).expect("a live update");
         assert!(matches!(live.liveness, Liveness::Quiet { tool: None, .. }), "{live:?}");
+        assert!(live.turn_started_ms > 0 && live.turn_started_ms <= live.last_signal_ms, "the working time counts from it");
         let thread = r.o.store.thread(id).unwrap().clone();
         assert_eq!(LiveStatus::of(&thread, Some(&live)), LiveStatus::Quiet);
         // The snapshot carries it to clients that connect now.
@@ -273,6 +274,14 @@ fn a_background_subagent_keeps_running_after_its_turn_until_it_reports() {
             .send((id, AgentEvent::TurnFinished { outcome: TurnOutcome::Completed, usage: Usage::default(), duration_ms: 1 }))
             .unwrap();
         r.pump().await;
+        // The thread's live status counts them, so an idle thread with
+        // agents at work doesn't look finished.
+        let live = r.live(id).expect("live status with background agents");
+        assert_eq!(live.background, 2);
+        let thread = r.o.store.thread(id).unwrap().clone();
+        assert_eq!(thread.status, ThreadStatus::Idle);
+        assert_eq!(LiveStatus::of(&thread, Some(&live)), LiveStatus::Working);
+        assert!(r.o.live_snapshot().iter().any(|(t, l)| *t == id && l.background == 2), "a fresh client sees them");
         let bg1 = r.o.tool_item(id, "bg1").expect("still tracked after its turn");
         let bg2 = r.o.tool_item(id, "bg2").unwrap();
         assert_eq!(r.o.item(id, bg1).unwrap().status, ItemStatus::Streaming, "not done when only launched");
@@ -296,10 +305,12 @@ fn a_background_subagent_keeps_running_after_its_turn_until_it_reports() {
         let ItemBody::Tool(call) = &done.body else { panic!() };
         assert_eq!(call.output, "Found 3 gaps.");
         assert!(r.o.tool_item(id, "bg1").is_none(), "forgotten once finished");
+        assert_eq!(r.live(id).unwrap().background, 1);
         // The other one dies with its session: stopped, never done.
         r.agent_tx.send((id, AgentEvent::Exited { error: None })).unwrap();
         r.pump().await;
         assert_eq!(r.o.item(id, bg2).unwrap().status, ItemStatus::Cancelled);
+        assert_eq!(r.live(id).map_or(0, |l| l.background), 0, "none left once the session ends");
     });
 }
 

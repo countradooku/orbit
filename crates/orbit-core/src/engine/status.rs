@@ -406,9 +406,9 @@ impl Orchestrator {
     // ── Publishing ───────────────────────────────────────────────────────
 
     pub(crate) fn thread_live(&self, thread: ThreadId) -> ThreadLive {
-        let (liveness, last_signal_ms, compacting) = match self.status.turns.get(&thread) {
-            Some(w) => (w.liveness.clone(), w.last_signal_ms, w.compacting),
-            None => (Liveness::Live, 0, false),
+        let (liveness, last_signal_ms, compacting, turn_started_ms) = match self.status.turns.get(&thread) {
+            Some(w) => (w.liveness.clone(), w.last_signal_ms, w.compacting, w.started_ms),
+            None => (Liveness::Live, 0, false, 0),
         };
         let mut terminals: Vec<TerminalAgent> = self
             .status
@@ -419,7 +419,8 @@ impl Orchestrator {
             .collect();
         terminals.sort_by_key(|a| a.term);
         let queue_held = self.runtimes.get(&thread).is_some_and(|r| r.queue_held);
-        ThreadLive { liveness, last_signal_ms, terminals, queue_held, compacting }
+        let background = self.runtimes.get(&thread).map_or(0, |r| r.background.len() as u32);
+        ThreadLive { liveness, last_signal_ms, terminals, queue_held, compacting, background, turn_started_ms }
     }
 
     /// Broadcasts a thread's live status if it changed in a way worth
@@ -434,7 +435,8 @@ impl Orchestrator {
         let same = previous.liveness == live.liveness
             && previous.terminals == live.terminals
             && previous.queue_held == live.queue_held
-            && previous.compacting == live.compacting;
+            && previous.compacting == live.compacting
+            && previous.background == live.background;
         // A turn starting or ending is worth an event; a new signal is not.
         let same_turn = (previous.last_signal_ms == 0) == (live.last_signal_ms == 0);
         if same && same_turn {
@@ -453,6 +455,7 @@ impl Orchestrator {
         let mut threads: Vec<ThreadId> = self.status.turns.keys().copied().collect();
         threads.extend(self.status.terminals.values().filter_map(|w| w.thread));
         threads.extend(self.runtimes.iter().filter(|(_, r)| r.queue_held).map(|(id, _)| *id));
+        threads.extend(self.runtimes.iter().filter(|(_, r)| !r.background.is_empty()).map(|(id, _)| *id));
         threads.sort();
         threads.dedup();
         threads

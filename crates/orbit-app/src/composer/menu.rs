@@ -38,16 +38,19 @@ pub enum Builtin {
     /// Start a fresh agent session in this thread; the history stays.
     /// Also answers to `/new` and `/reset`.
     Clear,
+    /// Ask something in a side chat (`thread/side.rs`); also `/btw`.
+    Side,
 }
 
 impl Builtin {
-    pub const ALL: [Builtin; 3] = [Builtin::Model, Builtin::Plan, Builtin::Clear];
+    pub const ALL: [Builtin; 4] = [Builtin::Model, Builtin::Plan, Builtin::Clear, Builtin::Side];
 
     pub fn name(self) -> &'static str {
         match self {
             Builtin::Model => "model",
             Builtin::Plan => "plan",
             Builtin::Clear => "clear",
+            Builtin::Side => "side",
         }
     }
 
@@ -57,6 +60,7 @@ impl Builtin {
             Builtin::Clear => &["clear", "new", "reset"],
             Builtin::Model => &["model"],
             Builtin::Plan => &["plan"],
+            Builtin::Side => &["side", "btw"],
         }
     }
 
@@ -70,6 +74,7 @@ impl Builtin {
             Builtin::Model => "Choose the agent, model and effort",
             Builtin::Plan => "Turn plan mode on or off",
             Builtin::Clear => "Start a fresh agent session here; the conversation stays visible",
+            Builtin::Side => "Ask something on the side; this thread keeps working",
         }
     }
 }
@@ -105,7 +110,7 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
 pub fn rank_builtins(query: &str, in_thread: bool) -> Vec<Builtin> {
     let scored = Builtin::ALL
         .into_iter()
-        .filter(|b| in_thread || *b != Builtin::Clear)
+        .filter(|b| in_thread || !matches!(b, Builtin::Clear | Builtin::Side))
         .filter_map(|b| b.names().iter().filter_map(|n| fuzzy::score(query, n)).max().map(|s| (s, b)));
     fuzzy::top(scored, Builtin::ALL.len())
 }
@@ -248,6 +253,8 @@ mod tests {
         assert_eq!(rank_builtins("mod", true), vec![Builtin::Model]);
         assert_eq!(rank_builtins("reset", true), vec![Builtin::Clear], "aliases find it");
         assert!(rank_builtins("clear", false).is_empty(), "Home has no session to clear");
+        assert_eq!(rank_builtins("btw", true), vec![Builtin::Side]);
+        assert!(rank_builtins("side", false).is_empty(), "Home has no thread to ask beside");
         assert!(Builtin::replaces("new") && Builtin::replaces("CLEAR") && !Builtin::replaces("compact"));
     }
 }

@@ -66,6 +66,7 @@ impl Attention {
 /// | Question    | filled disc with `?`          | warning |
 /// | Failed      | octagon with `!`              | danger  |
 /// | RateLimited | hourglass                     | warning |
+/// | SettingUp   | hammer                        | neutral |
 /// | Working     | rotating open arc             | neutral |
 /// | Quiet       | still open arc, faded         | neutral |
 /// | Unverified  | dashed ring (no live signal)  | neutral |
@@ -82,6 +83,8 @@ pub enum Glyph {
     Question,
     Failed,
     RateLimited,
+    /// A worktree being made or its setup script running.
+    SettingUp,
     Working,
     /// Working, but nothing heard for a while ("No output for 4m").
     Quiet,
@@ -118,6 +121,7 @@ impl Glyph {
             Glyph::Question => "Has a question",
             Glyph::Failed => "Failed",
             Glyph::RateLimited => "Waiting for quota",
+            Glyph::SettingUp => "Setting up",
             Glyph::Working => "Working",
             Glyph::Quiet => "No recent output",
             Glyph::Unverified => "Unverified",
@@ -137,7 +141,9 @@ impl Glyph {
             Glyph::Approval | Glyph::Question | Glyph::RateLimited => theme.warning,
             Glyph::Failed => theme.danger,
             Glyph::Unread => theme.primary,
-            Glyph::Working | Glyph::Quiet | Glyph::Unverified | Glyph::Settled | Glyph::Idle => theme.muted_foreground,
+            Glyph::SettingUp | Glyph::Working | Glyph::Quiet | Glyph::Unverified | Glyph::Settled | Glyph::Idle => {
+                theme.muted_foreground
+            }
         }
     }
 }
@@ -180,6 +186,7 @@ impl Look {
             LiveStatus::Working | LiveStatus::Quiet | LiveStatus::Unverified if !connected && status == own => {
                 Glyph::Unverified
             }
+            LiveStatus::SettingUp => Glyph::SettingUp,
             LiveStatus::Working => Glyph::Working,
             LiveStatus::Quiet => Glyph::Quiet,
             LiveStatus::Unverified => Glyph::Unverified,
@@ -438,6 +445,7 @@ fn glyph_shape(glyph: Glyph, id: &ElementId, window: &Window, cx: &App) -> AnyEl
         Glyph::Approval => Icon::new(Lucide::ShieldAlert).size_3p5().text_color(color).into_any_element(),
         Glyph::Failed => Icon::new(Lucide::OctagonAlert).size_3p5().text_color(color).into_any_element(),
         Glyph::RateLimited => Icon::new(Lucide::Hourglass).size_3p5().text_color(color).into_any_element(),
+        Glyph::SettingUp => Icon::new(Lucide::Hammer).size_3p5().text_color(color).into_any_element(),
         Glyph::Unread => div().size_2().rounded_full().bg(color).into_any_element(),
         Glyph::Settled => Icon::new(IconName::Check).size_3().text_color(color).into_any_element(),
         Glyph::Idle => div().into_any_element(),

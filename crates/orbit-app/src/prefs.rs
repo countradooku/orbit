@@ -46,6 +46,9 @@ pub struct ShellPrefs {
     pub palette: crate::palette::PaletteMemory,
     /// Models starred in the composer's model picker, in the order starred.
     pub favourite_models: Vec<FavouriteModel>,
+    /// The projects the sidebar shows, by id (0: threads without a
+    /// project); empty shows them all.
+    pub sidebar_projects: Vec<u64>,
 }
 
 /// A starred model: a provider instance's id and the model's slug.
@@ -95,11 +98,12 @@ impl Default for ShellPrefs {
             confirm_quit: true,
             palette: crate::palette::PaletteMemory::default(),
             favourite_models: Vec::new(),
+            sidebar_projects: Vec::new(),
         }
     }
 }
 
-struct Prefs {
+pub(crate) struct Prefs {
     path: PathBuf,
     current: ShellPrefs,
 }

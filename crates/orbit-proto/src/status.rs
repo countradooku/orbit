@@ -75,6 +75,12 @@ pub struct ThreadLive {
     pub queue_held: bool,
     /// The agent is compacting the conversation ("Compacting…").
     pub compacting: bool,
+    /// Subagents still working in the background after their turn ended
+    /// (Claude Code's background tasks), until they report back.
+    pub background: u32,
+    /// When the current turn started (Unix ms); 0 when no turn runs. The
+    /// sidebar's working time counts from it.
+    pub turn_started_ms: u64,
 }
 
 impl ThreadLive {
@@ -144,6 +150,9 @@ pub enum LiveStatus {
     Failed,
     /// Waiting for the provider's quota to reset.
     RateLimited,
+    /// Its worktree is being made or its setup script runs; messages wait
+    /// until it is ready.
+    SettingUp,
     /// Rotating arc.
     Working,
     /// Working, but nothing heard for a while ("No output for 2m").
@@ -160,12 +169,13 @@ impl LiveStatus {
     /// The glyph of a thread: its own status and freshness, and the most
     /// urgent of the agents in its terminals.
     pub fn of(thread: &Thread, live: Option<&ThreadLive>) -> LiveStatus {
-        let own = Self::of_thread(thread, live.map(|l| &l.liveness));
+        let own = Self::of_thread(thread, live);
         let terminals = live.into_iter().flat_map(|l| l.terminals.iter()).map(|a| Self::of_agent(a.state));
         terminals.fold(own, Ord::min)
     }
 
-    fn of_thread(thread: &Thread, liveness: Option<&Liveness>) -> LiveStatus {
+    fn of_thread(thread: &Thread, live: Option<&ThreadLive>) -> LiveStatus {
+        let liveness = live.map(|l| &l.liveness);
         if thread.status == ThreadStatus::Waiting || !thread.pending.is_empty() {
             let permission = thread.pending.iter().any(|p| {
                 matches!(p.request.kind, RequestKind::Command { .. } | RequestKind::FileChange { .. } | RequestKind::Tool { .. })
@@ -173,13 +183,19 @@ impl LiveStatus {
             return if permission { LiveStatus::Permission } else { LiveStatus::NeedsYou };
         }
         match &thread.status {
-            ThreadStatus::Failed { .. } => LiveStatus::Failed,
+            // A failure is news until the thread is opened; after that the
+            // thread is ready again (its banner still offers Retry).
+            ThreadStatus::Failed { .. } if thread.unread => LiveStatus::Failed,
             ThreadStatus::RateLimited { .. } => LiveStatus::RateLimited,
+            ThreadStatus::Starting if !matches!(liveness, Some(Liveness::Unverified { .. })) => LiveStatus::SettingUp,
             ThreadStatus::Running | ThreadStatus::Starting => match liveness {
                 Some(Liveness::Unverified { .. }) => LiveStatus::Unverified,
                 Some(Liveness::Quiet { .. }) => LiveStatus::Quiet,
                 _ => LiveStatus::Working,
             },
+            // The turn ended but its background agents still work: not
+            // finished yet.
+            _ if live.is_some_and(|l| l.background > 0) => LiveStatus::Working,
             _ if thread.unread => LiveStatus::DoneUnread,
             _ => LiveStatus::Idle,
         }
@@ -204,6 +220,7 @@ impl LiveStatus {
             LiveStatus::NeedsYou => "Needs you",
             LiveStatus::Failed => "Failed",
             LiveStatus::RateLimited => "Waiting for quota",
+            LiveStatus::SettingUp => "Setting up",
             LiveStatus::Working => "Working",
             LiveStatus::Quiet => "No recent output",
             LiveStatus::Unverified => "Unverified",
@@ -317,6 +334,27 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(LiveStatus::of(&idle, Some(&live)), LiveStatus::Permission);
+    }
+
+    #[test]
+    fn setting_up_is_its_own_state_and_a_seen_failure_is_ready() {
+        let starting = Thread { status: ThreadStatus::Starting, ..Default::default() };
+        assert_eq!(LiveStatus::of(&starting, None), LiveStatus::SettingUp);
+        let failed = Thread { status: ThreadStatus::Failed { message: "x".into() }, unread: true, ..Default::default() };
+        assert_eq!(LiveStatus::of(&failed, None), LiveStatus::Failed);
+        let seen = Thread { unread: false, ..failed };
+        assert_eq!(LiveStatus::of(&seen, None), LiveStatus::Idle, "opened: ready again");
+    }
+
+    #[test]
+    fn a_thread_with_background_agents_is_not_finished() {
+        let idle = Thread { unread: true, ..Default::default() };
+        let live = ThreadLive { background: 2, ..Default::default() };
+        assert_eq!(LiveStatus::of(&idle, Some(&live)), LiveStatus::Working);
+        assert_eq!(LiveStatus::of(&idle, None), LiveStatus::DoneUnread);
+        // What needs the user still comes first.
+        let failed = Thread { status: ThreadStatus::Failed { message: "x".into() }, unread: true, ..Default::default() };
+        assert_eq!(LiveStatus::of(&failed, Some(&live)), LiveStatus::Failed);
     }
 
     #[test]

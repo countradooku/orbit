@@ -674,6 +674,8 @@ impl Composer {
                             self.app.update(cx, |app, cx| app.run(Command::NewSession { thread }, window, cx));
                         }
                     }
+                    // The question follows; sending starts the side chat.
+                    Builtin::Side => self.input.update(cx, |input, cx| input.insert("/side ", window, cx)),
                 }
             }
         }

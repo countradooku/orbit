@@ -271,6 +271,33 @@ fn archiving_lets_a_clean_worktree_go_with_its_thread() {
 }
 
 #[test]
+fn a_side_chat_never_keeps_its_parents_worktree_alive() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    let mut h = Harness::new();
+    policies(&mut h, WorktreeCleanup { with_thread: true, ..off() });
+    let project = add_project(&h, repo.path());
+    let parent = create_at(&h, project, ThreadPlace::NewWorktree { base: None });
+    let tree = ready_worktree(&mut h, parent);
+    turn(&mut h, parent, "hello");
+    let Reply::Thread(side) = h.call(Command::StartSideChat { parent, text: "and this?".into(), attachments: vec![] }) else {
+        panic!()
+    };
+    h.wait_for("the side chat's turn", SLOW, |h| h.thread(side).turns == 1 && h.thread(side).status == ThreadStatus::Idle);
+    assert_eq!(h.thread(side).workspace, h.thread(parent).workspace, "it works in the parent's worktree");
+    // The side chat is never archived itself: the parent's archive decides.
+    h.call(Command::UpdateThread { id: parent, patch: ThreadPatch { archived: Some(true), ..Default::default() } });
+    // Archiving checks once; under load a turn's checkpoint may still be
+    // running then, so ask again until the policy has had its say.
+    let deadline = Instant::now() + SLOW;
+    while tree.exists() {
+        assert!(Instant::now() < deadline, "the side chat kept {}", tree.display());
+        cleanup(&h, false);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
 fn deleting_by_the_policy_spares_uncommitted_changes_and_the_dialog_can_take_them() {
     let repo = tempfile::tempdir().unwrap();
     init_repo(repo.path());

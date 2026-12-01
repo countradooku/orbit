@@ -50,11 +50,13 @@ pub struct TurnWatch {
     pub open_tools: Vec<(String, String)>,
     /// The runtime is compacting the conversation.
     pub compacting: bool,
+    /// When the turn started (Unix ms).
+    pub started_ms: u64,
 }
 
 impl TurnWatch {
     pub fn new(now: Instant, now_ms: u64) -> Self {
-        Self { last_signal: now, last_signal_ms: now_ms, liveness: Liveness::Live, open_tools: Vec::new(), compacting: false }
+        Self { last_signal: now, last_signal_ms: now_ms, liveness: Liveness::Live, open_tools: Vec::new(), compacting: false, started_ms: now_ms }
     }
 
     /// The agent said something. Returns whether the liveness changed.

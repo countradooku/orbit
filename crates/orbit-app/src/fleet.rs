@@ -44,7 +44,7 @@ impl FleetView {
             Attention::Unread => 4,
             Attention::Idle => 5,
         };
-        let mut threads: Vec<&Thread> = state.threads.values().filter(|t| !t.archived).collect();
+        let mut threads: Vec<&Thread> = state.threads.values().filter(|t| !t.archived && !t.side).collect();
         threads.sort_by(|a, b| {
             rank(Attention::of(a)).cmp(&rank(Attention::of(b))).then(b.updated_ms.cmp(&a.updated_ms))
         });

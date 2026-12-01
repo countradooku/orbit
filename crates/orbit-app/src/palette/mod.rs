@@ -536,6 +536,7 @@ fn home_groups(ctx: &Ctx) -> Groups {
         .values()
         .filter(|t| {
             !t.archived
+                && !t.side
                 && t.settled_ms.is_none()
                 && t.snoozed_until.is_none()
                 && matches!(Attention::of(t), Attention::Waiting | Attention::Failed | Attention::RateLimited)
@@ -550,7 +551,7 @@ fn home_groups(ctx: &Ctx) -> Groups {
         .state
         .threads
         .values()
-        .filter(|t| !t.archived && t.settled_ms.is_none() && !needs.iter().any(|n| n.id == t.id))
+        .filter(|t| !t.archived && !t.side && t.settled_ms.is_none() && !needs.iter().any(|n| n.id == t.id))
         .map(|t| (opened_boost(ctx, t.id, 30) + activity_boost(ctx, t) + ctx.memory.frecency(&thread_key(t.id), ctx.now), t))
         .collect();
     recent.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.updated_ms.cmp(&a.1.updated_ms)));
@@ -595,6 +596,8 @@ fn search_groups(ctx: &Ctx, q: &str, cx: &App) -> Groups {
         .state
         .threads
         .values()
+        // Side chats live in their parent's panel, never in lists.
+        .filter(|t| !t.side)
         .filter_map(|t| {
             let project = t.project.and_then(|p| ctx.state.projects.iter().find(|x| x.id == p));
             let by_title = rank::find(q, display_title(t));

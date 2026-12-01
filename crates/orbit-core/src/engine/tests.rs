@@ -14,6 +14,7 @@ mod host;
 mod maintenance;
 mod restart;
 mod review;
+mod side;
 mod status;
 mod teams;
 mod workspaces;
@@ -336,6 +337,9 @@ impl Harness {
             Event::ThreadLive { thread, live } => {
                 self.live.insert(thread, (*live).clone());
                 self.lives.push((thread, *live));
+            }
+            Event::ThreadRemoved(id) => {
+                self.threads.remove(&id);
             }
             _ => {}
         }
