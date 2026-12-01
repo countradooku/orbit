@@ -52,6 +52,20 @@ pub struct Instance {
     endpoint_file: PathBuf,
     /// Launches handed over by later processes.
     pub launches: UnboundedReceiver<Launch>,
+    /// Adds a launch of this process's own: macOS hands `orbit://` links to
+    /// the running app (`on_open_urls`), not to a second process.
+    sender: UnboundedSender<Launch>,
+}
+
+impl Instance {
+    /// Queues `urls` (links the platform asked this app to open) like a
+    /// launch with them as its arguments.
+    pub fn url_opener(&self) -> impl FnMut(Vec<String>) + 'static {
+        let sender = self.sender.clone();
+        move |urls| {
+            let _ = sender.unbounded_send(Launch { args: urls, cwd: String::new() });
+        }
+    }
 }
 
 impl Drop for Instance {
@@ -91,12 +105,12 @@ pub fn claim(data_dir: &Path, launch: &Launch) -> io::Result<Claim> {
     }
     let (tx, rx) = unbounded();
     let token = token();
-    let endpoint = listen(data_dir, token.clone(), tx)?;
+    let endpoint = listen(data_dir, token.clone(), tx.clone())?;
     let endpoint_file = data_dir.join(ENDPOINT_FILE);
     let tmp = endpoint_file.with_extension("tmp");
     std::fs::write(&tmp, format!("{endpoint}\n{token}\n{}\n", std::process::id()))?;
     std::fs::rename(&tmp, &endpoint_file)?;
-    Ok(Claim::Primary(Instance { _lock: lock, endpoint_file, launches: rx }))
+    Ok(Claim::Primary(Instance { _lock: lock, endpoint_file, launches: rx, sender: tx }))
 }
 
 /// 128 random bits from the standard library's per-process random keys.
@@ -394,6 +408,16 @@ mod tests {
         // Once the first is gone, the folder is free again.
         drop(first);
         assert!(matches!(claim(dir.path(), &Launch::default()).unwrap(), Claim::Primary(_)));
+    }
+
+    #[test]
+    fn links_the_platform_opens_arrive_as_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let Claim::Primary(mut instance) = claim(dir.path(), &Launch::default()).unwrap() else { panic!() };
+        let mut open = instance.url_opener();
+        open(vec!["orbit://thread/thr_4".into()]);
+        let got = futures::executor::block_on(futures::StreamExt::next(&mut instance.launches)).unwrap();
+        assert_eq!(intents(&got), vec![Intent::Thread("thr_4".into())]);
     }
 
     #[test]

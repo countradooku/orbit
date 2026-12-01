@@ -3,8 +3,9 @@
 //! hover states that a capture tool can't reach:
 //!
 //! `ORBIT_DEBUG_INPUT="wait:2000;click:478,428;wait:600;move:560,490;key:escape;type:hello"`
-//! (`dblclick:x,y` and `rclick:x,y` double-click and right-click, and
-//! `mods:ctrl` / `mods:none` hold or release modifiers)
+//! (`dblclick:x,y` and `rclick:x,y` double-click and right-click,
+//! `mods:ctrl` / `mods:none` hold or release modifiers, and
+//! `hscroll:x,y,dx` swipes sideways by `dx` pixels, as on a trackpad)
 //!
 //! Positions are window pixels; each step waits 250 ms after it.
 
@@ -73,6 +74,17 @@ fn play(kind: &str, value: &str, window: &mut Window, cx: &mut App) {
                     );
                     window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }), cx);
                 }
+            }
+        }
+        // A sideways trackpad swipe: `hscroll:x,y,dx` (negative moves the
+        // content left, showing what is to the right).
+        "hscroll" => {
+            let mut parts = value.split(',').map(|p| p.trim().parse::<f32>().ok());
+            if let (Some(Some(x)), Some(Some(y)), Some(Some(dx))) = (parts.next(), parts.next(), parts.next()) {
+                let position = gpui_kit::point(px(x), px(y));
+                window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() }), cx);
+                let delta = ScrollDelta::Pixels(gpui_kit::point(px(dx), px(0.)));
+                window.dispatch_event(PlatformInput::Scroll(ScrollEvent { position, delta, ..Default::default() }), cx);
             }
         }
         // Modifiers held (`mods:ctrl`) or released (`mods:none`).

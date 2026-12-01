@@ -726,6 +726,15 @@ pub static SPECS: &[Spec] = &[
         examples: &["orbit open latest"],
         ..spec(&["open"], "Show a thread in the desktop app", &[opt_pos("thread", Kind::Thread, "The thread to show.")])
     },
+    // Not an MCP tool: letting a device in is for the owner, never an agent.
+    Spec {
+        details: "Prints a pairing link and its QR code for another device, from this computer's sharing (Settings › \
+                  Hosts › Share this computer, which must be on). Like the window: a fresh code for one device, valid \
+                  ten minutes. Then waits for the device and, in a terminal, asks to allow it once both screens show \
+                  the same six digits; elsewhere the request waits in Orbit. Refused inside an agent's thread.",
+        examples: &["orbit pair", "orbit pair --no-wait", "orbit pair --json"],
+        ..spec(&["pair"], "Pair another device with this computer", &[arg("no-wait", Kind::Flag, "Print the link and code, and don't wait for the device.")])
+    },
     // ── Chat bots (orbit-bots) ────────────────────────────────────────────
     // Not MCP tools: letting people in is for the owner, never an agent.
     Spec {

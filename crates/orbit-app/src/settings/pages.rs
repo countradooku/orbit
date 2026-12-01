@@ -85,6 +85,7 @@ pub(super) fn general() -> SettingPage {
             crate::host::settings_group(),
         ])
         .groups(crate::display::settings_groups())
+        .groups(crate::url_scheme::settings_groups())
 }
 
 pub(super) fn chat() -> SettingPage {
@@ -122,6 +123,16 @@ pub(super) fn chat() -> SettingPage {
                 "A short title written by one quick model call once the first turn ends. Off, a thread keeps the first line of its first message. A title you set yourself is never replaced.",
             )
             .keywords(["title", "rename", "generate", "name"]),
+            // This computer's choice (`ShellPrefs`).
+            SettingItem::new(
+                "Wrap long lines in code blocks",
+                SettingField::switch(|cx| crate::prefs::get(cx).wrap_code, |v, cx| crate::prefs::update(cx, |p| p.wrap_code = v))
+                    .default_value(true),
+            )
+            .description(
+                "Off, each line of code stays whole and the block scrolls sideways (with a trackpad, or Shift and the wheel). The wrap button on a code block changes one reply.",
+            )
+            .keywords(["wrap", "word wrap", "line wrap", "code block", "horizontal scroll", "long lines"]),
         ]),
     ])
 }

@@ -118,6 +118,31 @@ Everything is within a few percent. Opening the 3,000-item thread swings
 between about 0.36 and 0.63 ms from run to run at both commits, so its row
 gives the range: three runs before, twelve after.
 
+### Long threads: history paging (Linux)
+
+Measured 2026-12-01 on the Linux machine above (AMD Ryzen 9 7950X), release
+build of `orbit-bench`, six runs while other builds ran on the machine (the
+range is given). The thread has 13,000 items in 3,250 turns (your message,
+two commands and a reply each; 6.2 MB on disk), opened through the
+background host's socket as the app opens it, from disk each time.
+
+| Measure | Result |
+| --- | ---: |
+| Open it whole (`OpenThread`, what the app did before paging): 13,000 items, 6.1 MB on the wire | 11–34 ms |
+| Open its newest page (`OpenThreadTail`): 40 items (ten of your turns), 19 KB on the wire | 3.8–7.9 ms |
+| Load earlier turns, one page (`ReadEarlier`) | 0.20–0.75 ms |
+| Load every earlier turn (find in thread, Copy as Markdown) | 7–14 ms |
+
+Most of what is left of the newest page's time is the host reading the
+whole log into memory (it keeps the open thread's items to append to and
+compact); a page is then cut from it backwards by item. In the app (debug
+build, `ORBIT_TIMELINE_PERF=<file>`), laying out the rows of the newest page
+takes 5 ms; laying out all 13,000 items, which opening did before, takes
+674 ms. Reproduce the app numbers with
+`cargo run -p orbit-core --example seed_long -- <data copy>`, then
+`ORBIT_DATA=<data copy> ORBIT_DEBUG_ROUTE=latest ORBIT_TIMELINE_PERF=<log>`
+(and `ORBIT_DEBUG_THREAD=find:Round` to read every turn).
+
 ## Review sheet (release build, 165 Hz display)
 
 Reproduce: `cargo run -p orbit-core --example seed_review -- <data> <work> --big`, then start Orbit with `ORBIT_DATA=<data>` and `ORBIT_REVIEW_PERF=<log>`, open "Stream the parser" and press Ctrl+R. The log gets load times and frame-time percentiles per 300 frames.

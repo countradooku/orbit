@@ -71,6 +71,7 @@ and `orbit agent-context` for a short guide written for agents.
 | `automation list\|show\|create\|run\|pause\|resume\|delete\|history` | Scheduled and event-triggered agent runs (see `orbit help automation create`) | `list_automations`, `get_automation`, `create_automation`, `run_automation`, `pause_automation`, `resume_automation`, `delete_automation`, `automation_history` |
 | `search <query>` | Full-text search across threads | `search` |
 | `bot status`, `bot pair <code> [--reject]`, `bot unpair <platform> <user>`, `bot allow <platform> <user> [--name N]` | Chat bots: connections, and who may drive Orbit from Telegram, Slack or Discord (see [BOTS.md](BOTS.md)). Pairing is refused inside an agent's thread | |
+| `pair [--no-wait]` | Pair another device with this computer: a pairing link and its QR code from Settings › Hosts › Share this computer (which must be on), for one device, for ten minutes; then, in a terminal, asks to allow the device once both screens show the same six digits. Refused inside an agent's thread | |
 | `team start <prompt> [--here] [--max-workers N] [--max-failures N] [--max-cost $]` | Start a thread as a team's architect | |
 | `team spawn <brief> [--title] [--depends-on w1,w2] [--scope paths] [--provider] [--model]` | Spawn a worker on your team | `team_spawn_worker` |
 | `team message <to> <text> [--kind] [--urgent]` | Mail a teammate, delivered between its turns | `team_message` |

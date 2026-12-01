@@ -29,6 +29,8 @@ case "$archive" in
     name="$(basename "$archive" .tar.gz)"
     dir="$work/$name"
     exes=(orbit-desktop orbit orbitd orbit-hook)
+    grep -q '^MimeType=x-scheme-handler/orbit;' "$dir/dev.orbit.Orbit.desktop" 2>/dev/null \
+      || fail "dev.orbit.Orbit.desktop doesn't handle orbit:// links"
     ;;
   *.zip)
     if command -v ditto >/dev/null; then ditto -x -k "$archive" "$work"; else unzip -q "$archive" -d "$work"; fi
@@ -37,6 +39,7 @@ case "$archive" in
       dir="$app/Contents/MacOS"
       exes=(orbit-desktop orbit orbitd orbit-hook)
       [[ -f "$app/Contents/Info.plist" ]] || fail "Orbit.app has no Info.plist"
+      grep -q '<string>orbit</string>' "$app/Contents/Info.plist" || fail "Info.plist doesn't declare the orbit:// scheme"
     else
       name="$(basename "$archive" .zip)"
       dir="$work/$name"

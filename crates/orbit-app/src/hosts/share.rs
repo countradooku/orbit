@@ -355,27 +355,15 @@ fn devices(disabled: bool, cx: &mut App) -> AnyElement {
 
 // ── The pairing link ─────────────────────────────────────────────────────
 
-/// The address a paired device should use: the one listened on, or (on
-/// every network) the first address, Tailscale's first.
+/// The address a paired device should use (`orbit_net::share::pair_host`,
+/// shared with `orbit pair`).
 fn pair_host(status: &ShareStatus) -> Option<String> {
-    let listen: std::net::SocketAddr = status.listen.trim().parse().ok()?;
-    let ip = if listen.ip().is_unspecified() {
-        // Every network (0.0.0.0 or [::]): the first address, Tailscale's first.
-        let mut addresses: Vec<_> = status.addresses.iter().collect();
-        addresses.sort_by_key(|a| !a.encrypted);
-        addresses.first()?.ip.parse().ok()?
-    } else {
-        listen.ip()
-    };
-    // SocketAddr brackets an IPv6 address.
-    Some(format!("ws://{}/", std::net::SocketAddr::new(ip, listen.port())))
+    orbit_net::share::pair_host(status)
 }
 
 /// `orbit://pair?host=<address>&code=<code>`.
 pub fn pair_link(host: &str, code: &str) -> String {
-    orbit_browser::Url::parse_with_params("orbit://pair", &[("host", host), ("code", code)])
-        .map(|url| url.to_string())
-        .unwrap_or_default()
+    orbit_net::share::pair_link(host, code)
 }
 
 /// The address and code a pairing link carries.

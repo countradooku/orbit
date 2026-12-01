@@ -38,7 +38,7 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     // Composer: what the send button does, starred models.
     ListPlus, CornerUpRight, Play, MessageSquareX, SendToBack, Star,
     // Timeline: attachments and context, the image viewer, code blocks.
-    MessagesSquare, SquareTerminal, MessageSquareText, ClipboardPaste, Image, ImageOff, ZoomIn, ZoomOut,
+    MessagesSquare, SquareTerminal, MessageSquareText, ClipboardPaste, Image, ImageOff, ZoomIn, ZoomOut, TextWrap,
     // Threads and the sidebar: setting up, back and forward, undo, badges, side chats.
     Hammer, ArrowLeft, ArrowRight, Undo2, PinOff, Bot, MailOpen, TextSearch,
     // Appearance: theme cards and the theme editor.

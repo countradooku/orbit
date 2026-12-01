@@ -278,3 +278,49 @@ async fn a_team_members_orbit_tools_ride_on_its_session_only() {
     assert_eq!(at(servers, &["0", "args", "0"]).and_then(|v| v.as_str()), Some("mcp"));
     assert_eq!(at(servers, &["0", "env", "0", "value"]).and_then(|v| v.as_str()), Some("thr_42"));
 }
+
+#[tokio::test]
+async fn an_agent_reporting_version_2_in_version_1_shape_works() {
+    // Some shipped agents report 2 but answer with version 1's fields.
+    let mut init = initialize(false);
+    init["protocolVersion"] = json!(2);
+    let fake = Fake::new("gemini", json!({"protocol": "acp", "handlers": {"initialize": init, "session/new": session("s-1")}, "steps": []}));
+    let (session, rx) = fake.start(ProviderKind::Acp, fake.spec(acp_config()));
+    until(&rx, |e| matches!(e, AgentEvent::Ready { session_id, .. } if session_id == "s-1")).await;
+    let sent = fake.sent("method", "initialize");
+    assert_eq!(sent[0]["params"]["protocolVersion"].as_u64(), Some(1), "Orbit asks for version 1");
+    session.send(SessionInput::Shutdown);
+}
+
+#[tokio::test]
+async fn an_agent_that_speaks_only_version_2_is_named_clearly() {
+    let v2 = json!({
+        "protocolVersion": 2,
+        "info": {"name": "fake-v2", "version": "2.0.0"},
+        "capabilities": {"session": {"prompt": {"image": {}}}},
+        "authMethods": []
+    });
+    let fake = Fake::new("gemini", json!({"protocol": "acp", "handlers": {"initialize": v2}, "steps": []}));
+    let (session, rx) = fake.start(ProviderKind::Acp, fake.spec(acp_config()));
+    let events = until(&rx, |e| matches!(e, AgentEvent::Exited { .. })).await;
+    let error = events.iter().find_map(|e| match e {
+        AgentEvent::Exited { error } => error.clone(),
+        _ => None,
+    });
+    assert!(error.as_deref().is_some_and(|e| e.contains("version 2 of the Agent Client Protocol")), "{events:?}");
+    assert!(fake.sent("method", "session/new").is_empty(), "no session is opened");
+    session.send(SessionInput::Shutdown);
+
+    // The probe says so on the agent's card.
+    let instance = ProviderInstance {
+        id: "v2".into(),
+        kind: ProviderKind::Acp,
+        name: "V2 agent".into(),
+        enabled: true,
+        binary: fake.exe.display().to_string(),
+        ..Default::default()
+    };
+    let info = provider::probe(Launch::of(&instance, &ProviderSettings::new(ProviderKind::Acp))).await;
+    assert_eq!(info.version.as_deref(), Some("2.0.0"));
+    assert!(info.message.as_deref().is_some_and(|m| m.contains("version 2")), "{info:?}");
+}

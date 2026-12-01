@@ -158,7 +158,10 @@ here).
 * **Pairing.** "Show a pairing code" makes a code (`ABCD-EFGH`, 40 bits from
   an unambiguous alphabet) that works for ten minutes, for one device, and
   stops after five wrong tries. On the other device, Add host › Direct with
-  the address and the code. The device sends the code and a random nonce; the
+  the address and the code, or the pairing link (`orbit://pair?host=…&code=…`)
+  shown beside the code as text and as a QR code. `orbit pair` prints the same
+  link and QR code in a terminal and asks there to allow the device (never
+  inside an agent's thread, and it is no MCP tool). The device sends the code and a random nonce; the
   host answers with its nonce; both derive the same six digits from the code
   and both nonces and show them. The person at this computer allows the
   device if the digits match; only then does it get its own token (128 random
@@ -244,5 +247,4 @@ To look at it by hand without a remote machine, copy the test binary as
   preview browser sees this computer's localhost.
 * Appearance settings live in each engine's settings, so a host shows its own
   theme.
-* No QR code or `orbit pair` command for pairing; no TLS on the shared
-  listener (see the threat model).
+* No TLS on the shared listener (see the threat model).

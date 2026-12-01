@@ -56,6 +56,13 @@ pub struct ShellPrefs {
     /// in the order pinned. This computer's choice, like the sidebar's
     /// filter.
     pub pinned_projects: Vec<u64>,
+    /// Code blocks in replies wrap long lines (Settings › Chat); off, they
+    /// keep each line whole and scroll sideways. A reply's own toggle
+    /// overrides it while the thread is open.
+    pub wrap_code: bool,
+    /// A release build offered to open `orbit://` links already
+    /// (`crate::url_scheme`): it does so once.
+    pub url_scheme_offered: bool,
 }
 
 impl ShellPrefs {
@@ -140,6 +147,8 @@ impl Default for ShellPrefs {
             sidebar_projects: Vec::new(),
             fonts: FontPrefs::default(),
             pinned_projects: Vec::new(),
+            wrap_code: true,
+            url_scheme_offered: false,
         }
     }
 }

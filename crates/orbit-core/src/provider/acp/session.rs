@@ -253,7 +253,10 @@ impl Session {
         }
     }
 
-    fn on_initialized(&mut self, result: &Value) {
+    fn on_initialized(&mut self, result: &Value) -> Result<(), String> {
+        if super::v2_only(result) {
+            return Err(super::v2_message(&self.name));
+        }
         let caps = result.get("agentCapabilities");
         let flag = |path: &[&str]| {
             let mut value = caps;
@@ -274,6 +277,7 @@ impl Session {
         self.version = result.get("agentInfo").and_then(|i| str_of(i, "version"));
         let open = self.first_open();
         self.open(open);
+        Ok(())
     }
 
     /// The agent said it needs a sign-in before `open`.
@@ -543,8 +547,7 @@ impl Session {
                     Some(error) => self.on_error(call, error),
                     None => {
                         let result = message.get("result").cloned().unwrap_or_default();
-                        self.on_result(call, &result);
-                        Ok(())
+                        self.on_result(call, &result)
                     }
                 }
             }
@@ -552,9 +555,9 @@ impl Session {
         }
     }
 
-    fn on_result(&mut self, call: Call, result: &Value) {
+    fn on_result(&mut self, call: Call, result: &Value) -> Result<(), String> {
         match call {
-            Call::Initialize => self.on_initialized(result),
+            Call::Initialize => return self.on_initialized(result),
             Call::Authenticate(open) => self.open(open),
             Call::Open(open) => self.on_opened(open, result),
             Call::Prompt => {
@@ -576,6 +579,7 @@ impl Session {
             }
             Call::Setter(_) => {}
         }
+        Ok(())
     }
 
     fn on_error(&mut self, call: Call, error: &Value) -> Result<(), String> {

@@ -36,6 +36,7 @@ fn row_key(row: &Row) -> u64 {
     match row {
         Row::Day(ms) => ms ^ (1 << 63),
         Row::Working => u64::MAX,
+        Row::Earlier => u64::MAX - 1,
         Row::Fold(fold) => fold.key.0 ^ (1 << 62),
         other => other.items().first().map(|i| i.0).unwrap_or(0),
     }
@@ -150,7 +151,16 @@ impl ThreadView {
     /// last dropped.
     pub(crate) fn restore_position(&mut self, cx: &mut Context<Self>) {
         let Some(Position::At { item, offset }) = remembered(self.id, cx) else { return };
-        let Some(&row) = self.item_row.get(&item).or_else(|| self.folded.get(&item).and_then(|k| self.item_row.get(k))) else { return };
+        let Some(&row) = self.item_row.get(&item).or_else(|| self.folded.get(&item).and_then(|k| self.item_row.get(k))) else {
+            // In an earlier turn still on the host: bring it in, then come
+            // back here (once; an item since removed stays lost).
+            if !self.restore_paged && self.has_earlier(cx) {
+                self.restore_paged = true;
+                self.position_restored = false;
+                self.load_earlier(Reach::Item(item), cx);
+            }
+            return;
+        };
         self.scroller.update(cx, |s, cx| {
             s.scroll_to_offset(ListOffset { item_ix: row, offset_in_item: offset }, cx);
         });

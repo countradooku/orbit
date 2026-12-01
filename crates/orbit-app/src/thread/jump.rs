@@ -5,7 +5,7 @@
 //! terminal.
 
 use gpui_kit::*;
-use orbit_proto::ItemId;
+use orbit_proto::{ItemId, Reach};
 
 use super::ThreadView;
 
@@ -16,6 +16,16 @@ impl ThreadView {
         if !self.loaded {
             self.pending_jump = Some((item, query));
             cx.notify();
+            return;
+        }
+        // A hit in an earlier turn still on the host: bring it in first.
+        if self.has_earlier(cx) && !self.item_row.contains_key(&item) && !self.folded.contains_key(&item) {
+            let then: super::history::AfterEarlier = Box::new(move |this, window, cx| {
+                if this.item_row.contains_key(&item) || this.folded.contains_key(&item) {
+                    this.jump_to_match(item, query, window, cx);
+                }
+            });
+            self.with_earlier(Reach::Item(item), then, window, cx);
             return;
         }
         // The engine matched regardless of case; so does an all-lowercase
