@@ -207,6 +207,17 @@ pub fn previewing(cx: &App) -> bool {
     cx.try_global::<PreviewSlot>().is_some_and(|s| s.0.is_some())
 }
 
+/// Whether the stored appearance shows dark (System asks the window),
+/// whatever a [`preview`] forces now.
+pub fn stored_dark(cx: &App) -> bool {
+    cx.try_global::<StoredDark>().map_or_else(|| cx.theme().mode.is_dark(), |s| s.0)
+}
+
+/// The mode the last [`apply`] resolved the stored settings to.
+struct StoredDark(bool);
+
+impl Global for StoredDark {}
+
 /// Applies appearance settings to the theme and refreshes every window.
 /// With `ColorMode::System`, `window` (when given) supplies the appearance.
 /// A [`preview`] showing is laid over them.
@@ -227,12 +238,26 @@ pub fn apply(settings: &AppearanceSettings, window: Option<&mut Window>, cx: &mu
     // Debug builds: ORBIT_DEBUG_APPEARANCE=light|dark overrides the mode,
     // for screenshots in both themes whatever the desktop uses.
     let forced = if cfg!(debug_assertions) { std::env::var("ORBIT_DEBUG_APPEARANCE").ok() } else { None };
-    let mode = match (forced.as_deref(), shown.dark_mode) {
-        (_, Some(true)) => ColorMode::Dark,
-        (_, Some(false)) => ColorMode::Light,
-        (Some("light"), None) => ColorMode::Light,
-        (Some("dark"), None) => ColorMode::Dark,
+    let stored = match forced.as_deref() {
+        Some("light") => ColorMode::Light,
+        Some("dark") => ColorMode::Dark,
         _ => settings.mode,
+    };
+    // What the stored settings show, whatever a preview forces: the
+    // palette and the cards mark the theme in use by it.
+    let stored_is_dark = match stored {
+        ColorMode::Light => false,
+        ColorMode::Dark => true,
+        ColorMode::System => {
+            let appearance = window.as_ref().map(|w| w.appearance()).unwrap_or_else(|| cx.window_appearance());
+            matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark)
+        }
+    };
+    cx.set_global(StoredDark(stored_is_dark));
+    let mode = match shown.dark_mode {
+        Some(true) => ColorMode::Dark,
+        Some(false) => ColorMode::Light,
+        None => stored,
     };
     // Re-applies the config for the resulting mode, even when it is unchanged.
     match mode {

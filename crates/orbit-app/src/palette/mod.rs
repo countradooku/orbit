@@ -144,7 +144,8 @@ pub struct Ctx<'a> {
     history: &'a [ThreadId],
     memory: &'a PaletteMemory,
     now: u64,
-    /// The window shows a dark theme.
+    /// The stored appearance shows dark (a theme previewed from the list
+    /// does not move what is marked in use).
     dark: bool,
 }
 
@@ -510,7 +511,7 @@ fn build(session: &Session, page: Option<Page>, query: &str, cx: &App) -> Groups
         history: ws.history(),
         memory,
         now: now_ms(),
-        dark: cx.theme().mode.is_dark(),
+        dark: crate::theme::stored_dark(cx),
     };
     let mut groups = match page {
         Some(page) => commands::page_groups(page, query.trim(), &ctx, cx),

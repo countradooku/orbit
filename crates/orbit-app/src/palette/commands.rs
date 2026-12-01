@@ -448,10 +448,10 @@ fn theme_groups(query: &str, ctx: &Ctx, cx: &App) -> Vec<(SharedString, Vec<Row>
 /// shows.
 pub fn apply_theme(name: &SharedString, cx: &mut App) {
     use crate::settings::themes;
-    // The mode the stored settings show, not the one the preview forced.
     crate::theme::end_preview(cx);
     let Some(family) = themes::family::families(cx).into_iter().find(|f| &f.name == name) else { return };
-    let showing_dark = cx.theme().mode.is_dark();
+    // The mode the stored settings show, not the one the preview forced.
+    let showing_dark = crate::theme::stored_dark(cx);
     themes::use_family(&family, cx);
     if let Some(dark) = family.single_mode()
         && dark != showing_dark

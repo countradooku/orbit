@@ -823,6 +823,24 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_preview_in_the_other_mode_leaves_the_stored_mode_known(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+            crate::settings::reapply_theme(cx);
+            let stored = cx.theme().mode.is_dark();
+            assert_eq!(crate::theme::stored_dark(cx), stored);
+            let other = if stored { crate::theme::ORBIT_LIGHT } else { crate::theme::ORBIT_DARK };
+            let theme = crate::theme::find(other, cx).expect("Orbit's themes are installed");
+            crate::theme::preview(crate::theme::Preview::of(theme), cx);
+            assert_ne!(cx.theme().mode.is_dark(), stored, "the preview shows its own mode");
+            assert_eq!(crate::theme::stored_dark(cx), stored, "what is in use is still read from the stored mode");
+            crate::theme::end_preview(cx);
+            assert_eq!(cx.theme().mode.is_dark(), stored);
+        });
+    }
+
+    #[gpui_kit::test]
     fn the_focus_ring_sits_inside_the_selection_ring_with_a_gap(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
