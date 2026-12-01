@@ -554,34 +554,40 @@ impl ThemeEditor {
                         Some(c) => el.bg(c),
                         None => el.bg(theme.background),
                     });
-                rows = rows.child(
-                    h_flex()
-                        .id(SharedString::from(format!("theme-role:{}:{role}", family.name)))
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded(theme.radius)
-                        .when(selected, |el| el.bg(theme.list_active))
-                        .hover(|el| el.bg(theme.list_hover))
-                        .child(swatch)
-                        .child(div().flex_1().min_w_0().truncate().text_sm().child(roles::label(role)))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_color(theme.muted_foreground)
-                                .child(value.unwrap_or_else(|| "default".into())),
-                        )
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            let now = if *hovered { Some(role) } else { this.pointed.filter(|p| *p != role) };
-                            if now != this.pointed {
-                                this.pointed = now;
-                                cx.notify();
-                            }
-                        }))
-                        .on_click(cx.listener(move |this, _, window, cx| this.select_role(role, window, cx))),
-                );
+                // A tab stop: Enter or Space selects the role, as a click does.
+                let id = SharedString::from(format!("theme-role:{}:{role}", family.name));
+                let focus = crate::ui::row_focus(id.clone(), window, cx);
+                let this = cx.weak_entity();
+                let activate = move |window: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |this, cx| this.select_role(role, window, cx));
+                };
+                let row = h_flex()
+                    .id(id)
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(theme.radius)
+                    .when(selected, |el| el.bg(theme.list_active))
+                    .hover(|el| el.bg(theme.list_hover))
+                    .child(swatch)
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(roles::label(role)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(theme.muted_foreground)
+                            .child(value.unwrap_or_else(|| "default".into())),
+                    )
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        let now = if *hovered { Some(role) } else { this.pointed.filter(|p| *p != role) };
+                        if now != this.pointed {
+                            this.pointed = now;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| this.select_role(role, window, cx)));
+                rows = rows.child(crate::ui::focusable_row(row, &focus, activate, &theme));
             }
             list = list.child(
                 v_flex()
@@ -590,7 +596,6 @@ impl ThemeEditor {
                     .child(rows),
             );
         }
-        let _ = window;
         v_flex()
             .gap_2()
             .child(Input::new(&self.filter).small().prefix(Icon::new(IconName::Search).xsmall().text_color(theme.muted_foreground)))
