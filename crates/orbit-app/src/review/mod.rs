@@ -165,6 +165,12 @@ pub struct ReviewView {
     drafts: Vec<Draft>,
     next_comment: u64,
     palette: Option<Rc<Palette>>,
+    /// Each turn's opening message from the whole log, for turns the
+    /// thread has not paged in (`Command::TurnPrompts`), and the turn count
+    /// they were asked for.
+    prompts: HashMap<u32, String>,
+    prompts_asked: Option<u32>,
+    _prompts: Task<()>,
     perf: Option<perf::PerfLog>,
     load_started: Option<Instant>,
     _subs: Vec<Subscription>,
@@ -272,6 +278,9 @@ impl ReviewView {
             drafts: Vec::new(),
             next_comment,
             palette: None,
+            prompts: HashMap::new(),
+            prompts_asked: None,
+            _prompts: Task::ready(()),
             perf: perf::PerfLog::from_env(),
             load_started: None,
             _subs: subs,
@@ -359,6 +368,7 @@ impl ReviewView {
     // ── Loading ──────────────────────────────────────────────────────────
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.ask_prompts(cx);
         if self.loading {
             self.reload = true;
             return;
@@ -1153,8 +1163,14 @@ impl ReviewView {
             .into_any_element()
     }
 
-    /// "Turn 3 · Fix the parser" for each turn, from the loaded timeline.
+    /// "Turn 3 · Fix the parser" for each turn: from the loaded timeline,
+    /// and for turns not paged in yet, from the engine's log.
     fn turn_labels(&self, turns: u32, cx: &App) -> Vec<(u32, SharedString)> {
+        turn_labels(turns, &self.loaded_prompts(cx), &self.prompts)
+    }
+
+    /// The opening message of each turn in the loaded timeline.
+    fn loaded_prompts(&self, cx: &App) -> HashMap<u32, String> {
         let mut prompts: HashMap<u32, String> = HashMap::new();
         if let Some(timeline) = self.app.read(cx).state().timeline(self.thread) {
             for item in timeline.items() {
@@ -1165,19 +1181,34 @@ impl ReviewView {
                 }
             }
         }
-        (1..=turns)
-            .map(|n| {
-                let label = match prompts.get(&n).map(|p| p.trim()).filter(|p| !p.is_empty()) {
-                    Some(p) => {
-                        let cut: String = p.chars().take(48).collect();
-                        let ellipsis = if cut.len() < p.len() { "…" } else { "" };
-                        format!("Turn {n} · {cut}{ellipsis}")
-                    }
-                    None => format!("Turn {n}"),
-                };
-                (n, label.into())
-            })
-            .collect()
+        prompts
+    }
+
+    /// Asks the engine for the opening messages of turns the thread has not
+    /// paged in, once per turn count, so the picker names every turn.
+    fn ask_prompts(&mut self, cx: &mut Context<Self>) {
+        let turns = self.turns(cx);
+        if self.scope != Scope::Turn || turns < 2 || self.prompts_asked == Some(turns) {
+            return;
+        }
+        let loaded = self.loaded_prompts(cx);
+        if !missing_prompts(turns, &loaded, &self.prompts) {
+            return;
+        }
+        self.prompts_asked = Some(turns);
+        let task = self.app.update(cx, |app, cx| app.call(Command::TurnPrompts { thread: self.thread }, cx));
+        self._prompts = cx.spawn(async move |this, cx| {
+            match task.await {
+                Ok(Reply::TurnPrompts(prompts)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.prompts = prompts.into_iter().map(|p| (p.turn, p.text)).collect();
+                        cx.notify();
+                    });
+                }
+                Ok(_) => {}
+                Err(err) => log::debug!("no turn prompts for the review picker: {err}"),
+            }
+        });
     }
 
     fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2175,4 +2206,52 @@ fn open_with(
         sheet.size(rems(68.)).resizable(true).title("Review changes").child(view.clone())
     });
     window.defer(cx, move |window, cx| focus.focus(window, cx));
+}
+
+/// "Turn 3 · Fix the parser" for turns 1 to `turns`: the loaded timeline's
+/// prompt first, then the engine's, else just "Turn 3".
+fn turn_labels(turns: u32, loaded: &HashMap<u32, String>, fetched: &HashMap<u32, String>) -> Vec<(u32, SharedString)> {
+    (1..=turns)
+        .map(|n| {
+            let prompt = [loaded.get(&n), fetched.get(&n)].into_iter().flatten().map(|p| p.trim()).find(|p| !p.is_empty());
+            let label = match prompt {
+                Some(p) => {
+                    let cut: String = p.chars().take(48).collect();
+                    let ellipsis = if cut.len() < p.len() { "…" } else { "" };
+                    format!("Turn {n} · {cut}{ellipsis}")
+                }
+                None => format!("Turn {n}"),
+            };
+            (n, label.into())
+        })
+        .collect()
+}
+
+/// Whether a turn up to `turns` has no prompt from either source.
+fn missing_prompts(turns: u32, loaded: &HashMap<u32, String>, fetched: &HashMap<u32, String>) -> bool {
+    (1..=turns).any(|n| !loaded.contains_key(&n) && !fetched.contains_key(&n))
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use std::collections::HashMap;
+
+    use super::{missing_prompts, turn_labels};
+
+    fn prompts(pairs: &[(u32, &str)]) -> HashMap<u32, String> {
+        pairs.iter().map(|(n, p)| (*n, (*p).to_owned())).collect()
+    }
+
+    #[test]
+    fn turns_not_paged_in_are_named_from_the_log() {
+        // Only turns 3 and 4 are loaded; the log knows 1 and 2.
+        let loaded = prompts(&[(3, "Add a benchmark"), (4, "Ship it")]);
+        assert!(missing_prompts(4, &loaded, &HashMap::new()));
+        let fetched = prompts(&[(1, "Fix the parser"), (2, "  "), (3, "stale")]);
+        let labels: Vec<String> = turn_labels(4, &loaded, &fetched).into_iter().map(|(_, l)| l.to_string()).collect();
+        assert_eq!(labels, ["Turn 1 · Fix the parser", "Turn 2", "Turn 3 · Add a benchmark", "Turn 4 · Ship it"]);
+        assert!(!missing_prompts(4, &loaded, &fetched));
+        let long = prompts(&[(1, &"x".repeat(60))]);
+        assert_eq!(turn_labels(1, &long, &HashMap::new())[0].1.to_string(), format!("Turn 1 · {}…", "x".repeat(48)));
+    }
 }
