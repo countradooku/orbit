@@ -1,10 +1,10 @@
 //! Worktrees as the user lets them go:
 //!
 //! * **Deleting a thread** says what happens to its worktree: removed with
-//!   it (a checkbox, on by Settings › Workspace & Git unless it has
+//!   it (a checkbox, on by Settings › Maintenance unless it has
 //!   uncommitted changes), kept because another thread works in it, and how
 //!   many uncommitted changes go with it.
-//! * **Settings › Workspace & Git** previews what the cleanup policies would
+//! * **Settings › Maintenance** previews what the cleanup policies would
 //!   remove now ("Would remove 3 worktrees, 1.2 GB"), and cleans up on
 //!   request. The preview is read again when the policies change and when
 //!   Settings opens.
@@ -208,7 +208,7 @@ pub fn preview_line(report: &WorktreeCleanupReport) -> String {
     }
 }
 
-/// Settings › Workspace & Git: what the policies would remove now, and
+/// Settings › Maintenance: what the policies would remove now, and
 /// Clean up now.
 pub fn preview_item(app: Entity<AppState>) -> SettingItem {
     SettingItem::render(move |_, _, cx| {

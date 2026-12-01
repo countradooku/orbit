@@ -516,7 +516,7 @@ fn report(result: Result<(), String>, cx: &mut App) {
     }
 }
 
-/// Settings › Workspace › "Open files in": the editor files and folders
+/// Settings › Workspace & Git › "Open files in": the editor files and folders
 /// open in, and the custom command.
 pub fn settings_group() -> crate::settings::kit::SettingGroup {
     use crate::settings::kit::{SettingField, SettingGroup, SettingItem};

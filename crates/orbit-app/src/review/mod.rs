@@ -1003,7 +1003,7 @@ impl ReviewView {
         self.sync_saved_prefs(cx);
     }
 
-    /// Follows Settings › Review, whether changed here or on the settings
+    /// Follows Settings › Diffs, whether changed here or on the settings
     /// page (or by another client of the host).
     fn sync_saved_prefs(&mut self, cx: &mut Context<Self>) {
         let saved = crate::settings::get(cx).review.clone();

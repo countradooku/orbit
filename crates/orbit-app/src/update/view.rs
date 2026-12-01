@@ -314,10 +314,10 @@ fn status_field() -> SettingField<SharedString> {
     })
 }
 
-/// Settings › Updates.
-/// Settings › Updates.
+/// The page's name in Settings.
 pub const SETTINGS_PAGE_TITLE: &str = "Updates";
 
+/// Settings › Updates.
 pub fn settings_page(cx: &App) -> SettingPage {
     let configured = with_updater(cx, Updater::is_configured).unwrap_or(false);
     let channels = Channel::ALL.into_iter().map(|c| (SharedString::from(c.id()), SharedString::from(c.label()))).collect();
