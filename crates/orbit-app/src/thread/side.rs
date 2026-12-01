@@ -11,7 +11,7 @@
 //! waits for an answer. Closing it keeps a chat something was said in; an
 //! empty one is deleted. Side threads stay out of every list (sidebar,
 //! Fleet, palette, search): they belong to their parent. Only their
-//! requests show in the Inbox, labelled with the parent's title.
+//! requests show in the Inbox and notify, labelled with the parent's title.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;

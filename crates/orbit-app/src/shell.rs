@@ -533,8 +533,12 @@ impl Workspace {
         let active = window.is_window_active();
         let visible = self.visible_threads();
         let state = self.app.read(cx).state();
-        // Side chats answer in their thread's panel, not as notifications.
-        let notes = self.tracker.observe(state.threads.values().filter(|t| !t.side), &prefs, |id| active && visible.contains(&id));
+        // A side chat is on screen when its thread is; only its requests
+        // notify (its answers show in the thread's panel).
+        let notes = self.tracker.observe(state.threads.values(), &prefs, |id| {
+            active && visible.contains(&crate::inbox::destination(state, id).0)
+        });
+        let notes = side_chat_notes(notes, state);
         let waiting = InboxView::waiting(state);
         // The dock or taskbar shows the count while the window is behind.
         crate::badge::show(if active { 0 } else { waiting }, window);
@@ -565,24 +569,31 @@ impl Workspace {
         self.burst_since = None;
         let active = window.is_window_active();
         let visible = self.visible_threads();
-        let notes: Vec<Note> =
-            std::mem::take(&mut self.burst).into_iter().filter(|n| !(active && visible.contains(&n.thread))).collect();
+        let state = self.app.read(cx).state();
+        let notes: Vec<Note> = std::mem::take(&mut self.burst)
+            .into_iter()
+            .filter(|n| !(active && visible.contains(&crate::inbox::destination(state, n.thread).0)))
+            .collect();
         let Some(summary) = notify::summarize(&notes) else { return };
+        // A side chat's note opens its thread with the side panel on it.
+        let open = summary.open.map(|id| crate::inbox::destination(state, id));
         let note = match summary.kind {
             NoteKind::NeedsYou => Notification::warning(summary.body.clone()),
             NoteKind::Failed => crate::notify::error(summary.body.clone()),
             NoteKind::Finished => Notification::success(summary.body.clone()),
         }
         .title(summary.title.clone());
-        let note = match summary.open {
-            Some(id) => note.id1::<ThreadNote>(("thread-note", id.0)),
+        let note = match open {
+            Some((id, _)) => note.id1::<ThreadNote>(("thread-note", id.0)),
             None => note.id::<BurstNote>(),
         };
         let weak = cx.weak_entity();
-        let open = summary.open;
         let note = note.on_click(move |_, window, cx| {
             window.activate_window();
-            let route = open.map_or(Route::Inbox, Route::Thread);
+            if let Some((id, Some(side))) = open {
+                crate::thread::side::show_chat(id, side, cx);
+            }
+            let route = open.map_or(Route::Inbox, |(id, _)| Route::Thread(id));
             let _ = weak.update(cx, |ws, cx| ws.navigate(route, window, cx));
         });
         if active {
@@ -1846,6 +1857,24 @@ pub fn allow_quit(cx: &mut App) {
     cx.set_global(QuitAllowed(true));
 }
 
+/// Notes about side chats, as the Inbox shows them: only a request
+/// notifies, titled "Side chat · <its thread>"; an answer or a failure
+/// stays in the thread's side panel.
+fn side_chat_notes(notes: Vec<Note>, state: &orbit_net::state::ClientState) -> Vec<Note> {
+    notes
+        .into_iter()
+        .filter_map(|mut note| {
+            let Some(thread) = state.threads.get(&note.thread).filter(|t| t.side) else { return Some(note) };
+            if note.kind != NoteKind::NeedsYou {
+                return None;
+            }
+            let (kind, title) = crate::inbox::card_title(state, thread);
+            note.title = format!("{} · {title}", kind.unwrap_or("Side chat"));
+            Some(note)
+        })
+        .collect()
+}
+
 /// What an agent that quitting stops is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stops {
@@ -2035,7 +2064,35 @@ fn ask_quit(window: &mut Window, cx: &mut App, stopping: Vec<Stopping>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Stopping, Stops, quit_wording};
+    use orbit_net::state::ClientState;
+    use orbit_proto::{Thread, ThreadId};
+
+    use super::{Note, NoteKind, Stopping, Stops, quit_wording, side_chat_notes};
+
+    #[test]
+    fn a_side_chat_notifies_only_its_requests_as_its_threads_side_chat() {
+        let mut state = ClientState::default();
+        let parent = Thread { id: ThreadId::new(), title: "Fix the parser".into(), ..Default::default() };
+        let side = Thread { id: ThreadId::new(), title: "Why so slow?".into(), side: true, parent: Some(parent.id), ..Default::default() };
+        for t in [&parent, &side] {
+            state.threads.insert(t.id, t.clone());
+        }
+        let note = |thread: &Thread, kind| Note { thread: thread.id, kind, title: thread.title.clone(), detail: String::new() };
+        let notes = side_chat_notes(
+            vec![
+                note(&side, NoteKind::NeedsYou),
+                note(&side, NoteKind::Finished),
+                note(&side, NoteKind::Failed),
+                note(&parent, NoteKind::Finished),
+            ],
+            &state,
+        );
+        let kept: Vec<(ThreadId, NoteKind, &str)> = notes.iter().map(|n| (n.thread, n.kind, n.title.as_str())).collect();
+        assert_eq!(
+            kept,
+            vec![(side.id, NoteKind::NeedsYou, "Side chat · Fix the parser"), (parent.id, NoteKind::Finished, "Fix the parser")]
+        );
+    }
 
     fn agent(state: Stops) -> Stopping {
         Stopping { title: "A thread".into(), state }
