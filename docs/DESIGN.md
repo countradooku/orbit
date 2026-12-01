@@ -97,10 +97,17 @@ what T3 Code does not have.
   LauncherEntry; macOS and Windows not yet).
 - Light and dark themes from the system; interface zoom through the base font.
 - Linux runs natively on Wayland when the session has it, and on X11
-  otherwise. The built-in preview (WebKitGTK) embeds only into X11 windows,
-  so on Wayland it explains and opens pages in the system browser, and
-  Settings › General › Window switches Orbit to X11 (XWayland) at the next
-  start; `ORBIT_DISPLAY=x11|wayland` overrides it for one run. The window
+  otherwise. The built-in preview renders pages with the Chrome or Chromium
+  installed on the computer, run headless over the DevTools pipe (no port)
+  with its own profile in the data folder, its frames drawn in the window,
+  so it works on Wayland and X11 alike and GPUI's overlays draw over it;
+  that also lets you pick an element or capture the page for the composer.
+  Without Chrome it falls back to WebKitGTK, which embeds only into X11
+  windows: on Wayland the panel explains and opens pages in the system
+  browser, and Settings › General › Window switches Orbit to X11 (XWayland)
+  at the next start. Settings › General › Preview picks the engine (macOS
+  and Windows keep their system web view unless Chrome is chosen).
+  `ORBIT_DISPLAY=x11|wayland` overrides the display server for one run. The window
   opens where it was left (size and state only on Wayland, which places
   windows itself).
 - While agents work the engine keeps the computer awake, and a restart
