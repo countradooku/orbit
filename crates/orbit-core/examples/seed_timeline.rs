@@ -115,7 +115,15 @@ fn main() {
         t
     };
 
-    let tour = thread("Timeline tour: sent files, work logs and a stopped turn", 1, &|_| {});
+    let tour = thread("Timeline tour: sent files, work logs and a stopped turn", 1, &|t| {
+        t.links = vec![ThreadLink {
+            kind: LinkKind::PullRequest,
+            url: "https://github.com/example/storefront/pull/128".into(),
+            key: "#128".into(),
+            title: "Fix the doubled shipping fee".into(),
+            manual: true,
+        }];
+    });
     let approvals = thread("Approvals with the provider's own choices", 4, &|t| t.status = ThreadStatus::Waiting);
     let questions = thread("A question with previews", 6, &|t| t.status = ThreadStatus::Waiting);
     let background = thread("A subagent still working in the background", 8, &|_| {});
@@ -137,13 +145,27 @@ fn main() {
             b"Terminal output selected in `~/seed-repo`:\n\n```\nFAIL src/cart.test.ts\n  expected 24.99, got 29.98\n```\n",
         )
         .unwrap();
+    let pr = store
+        .put_blob(
+            "#128 Fix the doubled shipping fee".into(),
+            "text/markdown; orbit-context=pr".into(),
+            b"Pull request #128: Fix the doubled shipping fee\nhttps://github.com/example/storefront/pull/128\n",
+        )
+        .unwrap();
+    let issue = store
+        .put_blob(
+            "#97 Express shipping total is wrong".into(),
+            "text/markdown; orbit-context=issue".into(),
+            b"Issue #97: Express shipping total is wrong\nhttps://github.com/example/storefront/issues/97\n",
+        )
+        .unwrap();
     let long = (1..=24)
         .map(|i| format!("{i}. The shipping total is added again when step {i} of the checkout re-renders, so the order summary shows the wrong amount."))
         .collect::<Vec<_>>()
         .join("\n");
     let reply = "Found it. `ShippingSummary` adds the fee on every render instead of once per change, so a re-render doubles it. See [src/cart/shipping.ts](src/cart/shipping.ts#L42) and [the test](src/cart.test.ts).\n\nRun the suite again with:\n\n```bash\nnpm test -- src/cart.test.ts\n```\n\nThe fix keeps the fee in the memoized total:\n\n```ts\nconst total = useMemo(() => subtotal + fee, [subtotal, fee]);\n```";
     let mut tour_items = vec![
-        item(1, ItemBody::User(UserMessage { text: format!("The checkout total is wrong after picking Express shipping. Steps below.\n\n{long}"), attachments: vec![shot, notes, terminal], ..Default::default() })),
+        item(1, ItemBody::User(UserMessage { text: format!("The checkout total is wrong after picking Express shipping. Steps below.\n\n{long}"), attachments: vec![shot, notes, terminal, pr, issue], ..Default::default() })),
         item(1, ItemBody::Reasoning { text: "The fee is probably applied in a render path. I should look at the summary component and how the cart recomputes its total when the shipping option changes; a memo with the wrong dependencies would explain a doubled fee.".into() }),
         item(1, tool(ToolKind::Search, "Grep", "shippingFee", "src/cart/shipping.ts:42\nsrc/cart/summary.tsx:18", Some(0), vec![])),
         item(1, tool(ToolKind::Read, "Read", "src/cart/shipping.ts", "", None, vec![])),
