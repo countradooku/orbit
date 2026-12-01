@@ -328,6 +328,109 @@ impl Timeline {
     }
 }
 
+/// How much one page of a timeline holds ([`Timeline::page`]): whole
+/// turns, up to the first limit reached, but always at least one turn
+/// however large, so a turn is never cut in two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagePolicy {
+    /// Turns that open with your message.
+    pub user_turns: u32,
+    pub items: usize,
+    /// Approximate size on the wire ([`approx_size`]).
+    pub bytes: usize,
+}
+
+impl PagePolicy {
+    /// About ten of your turns, which is a few screens: what a reader looks
+    /// at when they open a thread.
+    pub const DEFAULT: Self = Self { user_turns: 10, items: 500, bytes: 1 << 20 };
+}
+
+/// Whole turns of a timeline ([`Timeline::page`]).
+#[derive(Debug, PartialEq)]
+pub struct Page {
+    /// In display order.
+    pub items: Vec<Item>,
+    /// The oldest turn in `items` (the turn it stopped before, when empty).
+    pub first_turn: u32,
+    /// Turns older than `first_turn` exist.
+    pub earlier: bool,
+}
+
+/// About how many bytes `item` takes on the wire: its text, and a little
+/// for the rest.
+pub fn approx_size(item: &Item) -> usize {
+    const FILE: usize = 48;
+    32 + match &item.body {
+        ItemBody::User(m) => m.text.len() + m.attachments.len() * 160,
+        ItemBody::Assistant { text } | ItemBody::Reasoning { text } | ItemBody::Notice { text, .. } => text.len(),
+        ItemBody::Tool(c) => {
+            c.call_id.len() + c.name.len() + c.title.len() + c.input.len() + c.output.len() + c.files.len() * FILE
+        }
+        ItemBody::Plan { steps } => steps.iter().map(|s| s.text.len() + 2).sum(),
+        ItemBody::Request(r) => 64 * (1 + r.choices.len()) + match &r.kind {
+            RequestKind::Command { command, cwd, reason } => command.len() + cwd.len() + reason.len(),
+            RequestKind::FileChange { path, diff } => path.len() + diff.len(),
+            RequestKind::Tool { name, input } => name.len() + input.len(),
+            RequestKind::Question { header, question, options, .. } => {
+                header.len() + question.len() + options.iter().map(|o| o.label.len() + o.description.len() + 64).sum::<usize>()
+            }
+            RequestKind::Plan { plan } => plan.len(),
+        },
+        ItemBody::TurnEnd(s) => 128 + s.files.len() * FILE,
+        ItemBody::Handoff(h) => h.from.len() + h.to.len() + h.context.len(),
+    }
+}
+
+impl Timeline {
+    /// The newest whole turns before turn `before` (from the end when
+    /// `None`), read backwards by item, as many as `policy` allows; with
+    /// [`Reach::Item`] at least back to that item's turn, with
+    /// [`Reach::All`] back to the first.
+    ///
+    /// Turns, not items, are the unit: a message that waited in the queue
+    /// is older (by id) than the end of the turn before it, so a page cut
+    /// by id would split a turn.
+    pub fn page(&self, before: Option<u32>, reach: Reach, policy: PagePolicy) -> Page {
+        let before = before.unwrap_or(u32::MAX);
+        // Per turn, newest last: items, approximate bytes, opened by you.
+        let mut turns: std::collections::BTreeMap<u32, (usize, usize, bool)> = Default::default();
+        for item in self.items.iter().rev().filter(|i| i.turn < before) {
+            let turn = turns.entry(item.turn).or_default();
+            turn.0 += 1;
+            turn.1 += approx_size(item);
+            turn.2 |= matches!(&item.body, ItemBody::User(m) if !m.steer);
+        }
+        let Some(&oldest) = turns.keys().next() else {
+            return Page { items: Vec::new(), first_turn: if before == u32::MAX { 0 } else { before }, earlier: false };
+        };
+        let mut first = *turns.keys().next_back().unwrap();
+        let (mut items, mut bytes, mut users) = (0usize, 0usize, 0u32);
+        for (&turn, &(n, size, user)) in turns.iter().rev() {
+            let over = items + n > policy.items || bytes + size > policy.bytes || users + user as u32 > policy.user_turns;
+            if over && items > 0 {
+                break;
+            }
+            (items, bytes, users) = (items + n, bytes + size, users + user as u32);
+            first = turn;
+        }
+        match reach {
+            Reach::Page => {}
+            Reach::All => first = oldest,
+            Reach::Item(id) => {
+                if let Some(item) = self.get(id).filter(|i| i.turn < before) {
+                    first = first.min(item.turn);
+                }
+            }
+        }
+        Page {
+            items: self.items.iter().filter(|i| i.turn >= first && i.turn < before).cloned().collect(),
+            first_turn: first,
+            earlier: oldest < first,
+        }
+    }
+}
+
 struct OpenTimeline {
     log: Log,
     timeline: Timeline,
@@ -829,6 +932,102 @@ mod tests {
             status: ItemStatus::Done,
             body: ItemBody::Assistant { text: text.into() },
         }
+    }
+
+    fn message(turn: u32, text: &str) -> Item {
+        Item {
+            id: ItemId::new(),
+            turn,
+            status: ItemStatus::Done,
+            body: ItemBody::User(UserMessage { text: text.into(), ..Default::default() }),
+        }
+    }
+
+    /// `turns` turns of your message and a reply each, through the store.
+    fn long_thread(turns: u32) -> (tempfile::TempDir, ThreadId) {
+        let dir = tempfile::tempdir().unwrap();
+        let id = ThreadId::new();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.commit(Event::ThreadUpserted(Box::new(thread(id)))).unwrap();
+        for turn in 1..=turns {
+            for item in [message(turn, &format!("question {turn}")), text_item(turn, &format!("answer {turn}"))] {
+                store.commit(Event::ItemUpserted { thread: id, item: Box::new(item) }).unwrap();
+            }
+        }
+        (dir, id)
+    }
+
+    fn turns_of(page: &Page) -> Vec<u32> {
+        let mut turns: Vec<u32> = page.items.iter().map(|i| i.turn).collect();
+        turns.dedup();
+        turns
+    }
+
+    #[test]
+    fn a_page_is_the_newest_whole_turns_and_pages_walk_back_to_the_first() {
+        let (dir, id) = long_thread(25);
+        let mut store = Store::open(dir.path()).unwrap();
+        let timeline = store.load_timeline(id).unwrap();
+        let policy = PagePolicy::DEFAULT;
+        let tail = timeline.page(None, Reach::Page, policy);
+        assert_eq!(turns_of(&tail), (16..=25).collect::<Vec<_>>(), "ten of your turns");
+        assert_eq!((tail.first_turn, tail.earlier), (16, true));
+        assert_eq!(tail.items, timeline.items()[30..].to_vec(), "in display order");
+        let earlier = timeline.page(Some(16), Reach::Page, policy);
+        assert_eq!(turns_of(&earlier), (6..=15).collect::<Vec<_>>());
+        let first = timeline.page(Some(6), Reach::Page, policy);
+        assert_eq!(turns_of(&first), (1..=5).collect::<Vec<_>>());
+        assert!(!first.earlier, "nothing before the first turn");
+        let none = timeline.page(Some(1), Reach::Page, policy);
+        assert_eq!(none, Page { items: Vec::new(), first_turn: 1, earlier: false });
+    }
+
+    #[test]
+    fn a_page_stops_at_its_item_and_byte_budgets_but_never_splits_a_turn() {
+        let (dir, id) = long_thread(25);
+        let mut store = Store::open(dir.path()).unwrap();
+        let timeline = store.load_timeline(id).unwrap();
+        let by_items = timeline.page(None, Reach::Page, PagePolicy { items: 5, ..PagePolicy::DEFAULT });
+        assert_eq!(turns_of(&by_items), vec![24, 25], "two whole turns fit five items; a third does not");
+        let one = approx_size(&timeline.items()[48]) + approx_size(&timeline.items()[49]);
+        let by_bytes = timeline.page(None, Reach::Page, PagePolicy { bytes: one + 1, ..PagePolicy::DEFAULT });
+        assert_eq!(turns_of(&by_bytes), vec![25]);
+        let tiny = timeline.page(None, Reach::Page, PagePolicy { items: 1, bytes: 1, user_turns: 0 });
+        assert_eq!(turns_of(&tiny), vec![25], "a turn larger than the page still comes whole");
+        assert_eq!(tiny.items.len(), 2);
+    }
+
+    #[test]
+    fn a_page_reaches_back_to_an_item_or_to_the_first_turn() {
+        let (dir, id) = long_thread(25);
+        let mut store = Store::open(dir.path()).unwrap();
+        let timeline = store.load_timeline(id).unwrap();
+        let hit = timeline.items()[4].id; // turn 3
+        let through = timeline.page(Some(16), Reach::Item(hit), PagePolicy::DEFAULT);
+        assert_eq!(turns_of(&through), (3..=15).collect::<Vec<_>>());
+        assert!(through.earlier);
+        let all = timeline.page(Some(16), Reach::All, PagePolicy::DEFAULT);
+        assert_eq!(all.items, timeline.items()[..30].to_vec());
+        assert!(!all.earlier);
+    }
+
+    #[test]
+    fn a_queued_message_older_than_its_turn_stays_with_its_turn() {
+        // Sent while turn 1 ran: its id is older than turn 1's reply, but it
+        // opens turn 2.
+        let mut timeline = Timeline::default();
+        let first = message(1, "first");
+        let queued = message(2, "second");
+        let reply = text_item(1, "reply");
+        let second_reply = text_item(2, "reply 2");
+        for item in [first.clone(), queued.clone(), reply.clone(), second_reply.clone()] {
+            timeline.upsert(item);
+        }
+        let policy = PagePolicy { user_turns: 1, ..PagePolicy::DEFAULT };
+        let tail = timeline.page(None, Reach::Page, policy);
+        assert_eq!(tail.items, vec![queued, second_reply]);
+        let earlier = timeline.page(Some(tail.first_turn), Reach::Page, policy);
+        assert_eq!(earlier.items, vec![first, reply]);
     }
 
     #[test]

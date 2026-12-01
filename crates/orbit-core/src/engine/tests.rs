@@ -10,6 +10,7 @@ use crate::provider::{AgentEvent, BlockKind, SessionHandle, SessionInput, Sessio
 
 mod automations;
 mod git_actions;
+mod history;
 mod host;
 mod maintenance;
 mod providers;

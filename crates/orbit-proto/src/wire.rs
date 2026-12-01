@@ -448,6 +448,42 @@ pub enum Command {
     /// secrets, and agent update checks; see [`ProvidersCommand`]. Replies
     /// [`Reply::Providers`].
     Providers(crate::provider::ProvidersCommand),
+    /// Opens a thread like [`Command::OpenThread`], but replies with only
+    /// its newest whole turns, as many as fit one page (about ten of your
+    /// turns, 500 items or 1 MiB). Returns [`Reply::TimelinePage`]; earlier
+    /// turns are read with [`Command::ReadEarlier`].
+    OpenThreadTail { id: ThreadId },
+    /// Turns of an open thread before turn `before`, as far back as `reach`
+    /// says. Returns [`Reply::TimelinePage`], whose mark orders it against
+    /// the stream like `OpenThread`'s.
+    ReadEarlier { id: ThreadId, before: u32, reach: Reach },
+}
+
+/// How far back [`Command::ReadEarlier`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum Reach {
+    /// One more page.
+    Page,
+    /// Back to the turn that holds this item (a search hit to show).
+    Item(ItemId),
+    /// Back to the first turn (find in thread, a transcript).
+    All,
+}
+
+/// Whole turns of a thread's timeline, oldest first.
+#[derive(Clone, Debug, Default, PartialEq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct TimelinePage {
+    pub items: Vec<Item>,
+    /// The [`Event::TimelineMark`] emitted when the page was read: events
+    /// before it are in `items`.
+    pub mark: u64,
+    /// The oldest turn the page holds (the turn it was asked to stop
+    /// before, when it is empty).
+    pub first_turn: u32,
+    /// Turns before `first_turn` exist and are not in the page.
+    pub earlier: bool,
 }
 
 /// What [`Command::BeginThread`] starts a thread with.
@@ -627,6 +663,9 @@ pub enum Reply {
     WorktreeCleanup(Box<WorktreeCleanupReport>),
     Git(crate::git::GitReply),
     Providers(crate::provider::ProvidersReply),
+    /// Part of a thread's timeline ([`Command::OpenThreadTail`],
+    /// [`Command::ReadEarlier`]).
+    TimelinePage(TimelinePage),
 }
 
 /// A local merge of a thread's branch, previewed or done.

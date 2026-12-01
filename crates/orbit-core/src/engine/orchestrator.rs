@@ -18,7 +18,7 @@ use crate::provider::{
     TurnOutcome,
 };
 use crate::git::{Git, TreeId};
-use crate::store::Store;
+use crate::store::{PagePolicy, Store, Timeline};
 use crate::terminal::{ExitSender, OutputSender, TermSize, Terminals};
 
 /// Results of background work, applied on the engine thread.
@@ -813,6 +813,8 @@ impl Orchestrator {
             Command::DeleteThread { id } => self.delete_thread(id),
             Command::ForkThread { id, at } => self.fork_thread(id, at),
             Command::OpenThread { id } => self.open_thread(id),
+            Command::OpenThreadTail { id } => self.open_thread_tail(id),
+            Command::ReadEarlier { id, before, reach } => self.read_earlier(id, before, reach),
             Command::CloseThread { id } => {
                 self.open.remove(&id);
                 self.unwatch_workspace(id);
@@ -1172,17 +1174,55 @@ impl Orchestrator {
     }
 
     pub(crate) fn open_thread(&mut self, id: ThreadId) -> CommandResult {
+        let (items, mark) = self.open_timeline(id, |timeline| timeline.items().to_vec())?;
+        Ok(Reply::Timeline { items, mark })
+    }
+
+    /// Opens a thread with only its newest page of turns; the reader pages
+    /// earlier ones in with [`Command::ReadEarlier`] as they scroll up.
+    pub(crate) fn open_thread_tail(&mut self, id: ThreadId) -> CommandResult {
+        let (page, mark) =
+            self.open_timeline(id, |timeline| timeline.page(None, Reach::Page, PagePolicy::DEFAULT))?;
+        Ok(Reply::TimelinePage(TimelinePage { items: page.items, mark, first_turn: page.first_turn, earlier: page.earlier }))
+    }
+
+    /// Marks `id` open (deltas stream to it, its workspace is watched, it
+    /// is read) and returns what `read` takes from its timeline, with the
+    /// mark that orders it against the stream.
+    fn open_timeline<T>(&mut self, id: ThreadId, read: impl FnOnce(&Timeline) -> T) -> Result<(T, u64), String> {
         if self.store.thread(id).is_none() {
             return Err("That thread no longer exists.".into());
         }
         self.open.insert(id);
         self.watch_workspace(id);
-        let items = self.store.load_timeline(id).map_err(|e| e.to_string())?.items().to_vec();
-        // Everything emitted before this mark is in `items`.
+        let read = read(self.store.load_timeline(id).map_err(|e| e.to_string())?);
+        // Everything emitted before this mark is in what was read.
         let mark = next_raw_id();
         self.emit(Event::TimelineMark { thread: id, mark });
         self.update_thread(id, |t| t.unread = false);
-        Ok(Reply::Timeline { items, mark })
+        Ok((read, mark))
+    }
+
+    /// Earlier turns of a thread, before turn `before`. Like
+    /// [`Command::ReadTimeline`] it has no side effects: a timeline nobody
+    /// shows is unloaded again right away.
+    pub(crate) fn read_earlier(&mut self, id: ThreadId, before: u32, reach: Reach) -> CommandResult {
+        if self.store.thread(id).is_none() {
+            return Err("That thread no longer exists.".into());
+        }
+        let was_loaded = self.store.timeline(id).is_some();
+        let page = self
+            .store
+            .load_timeline(id)
+            .map_err(|e| e.to_string())?
+            .page(Some(before), reach, PagePolicy::DEFAULT);
+        let mark = next_raw_id();
+        self.emit(Event::TimelineMark { thread: id, mark });
+        let busy = self.runtimes.get(&id).is_some_and(|r| r.turn.is_some());
+        if !was_loaded && !busy && !self.open.contains(&id) {
+            self.unload_timeline(id);
+        }
+        Ok(Reply::TimelinePage(TimelinePage { items: page.items, mark, first_turn: page.first_turn, earlier: page.earlier }))
     }
 
     pub(crate) fn flush_thread(&mut self, id: ThreadId) {
