@@ -609,3 +609,28 @@ fn a_registry_that_cant_be_read_backs_off_too() {
         assert_eq!(r.net.calls(registry::URL), 2, "asked for, it reads again");
     });
 }
+
+#[test]
+fn a_changed_secret_reaches_the_next_session_without_reading_storage_again() {
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rig::new(dir.path());
+        let set = |name: &str, value: &str| ProvidersCommand::SetSecret {
+            instance: "claude".into(),
+            name: name.into(),
+            value: Some(value.into()),
+        };
+        let env = |r: &Rig| r.o.launch_of(&ProviderInstance::builtin(ProviderKind::Claude)).env;
+        r.ok(set("FIRST", "one")).await;
+        // The storage can't answer now (the keychain is locked, say): what
+        // was just set is still known.
+        std::fs::remove_dir_all(dir.path().join("provider-secrets")).unwrap();
+        assert!(env(&r).contains(&("FIRST".into(), "one".into())), "{:?}", env(&r));
+        r.ok(set("SECOND", "two")).await;
+        std::fs::remove_dir_all(dir.path().join("provider-secrets")).unwrap();
+        let both = env(&r);
+        assert!(both.contains(&("FIRST".into(), "one".into())) && both.contains(&("SECOND".into(), "two".into())), "{both:?}");
+        r.ok(ProvidersCommand::SetSecret { instance: "claude".into(), name: "FIRST".into(), value: None }).await;
+        assert!(env(&r).iter().all(|(k, _)| k != "FIRST"));
+    });
+}

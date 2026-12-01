@@ -98,6 +98,9 @@ pub(crate) struct ProvidersExtra {
     secrets: OnceLock<Arc<Secrets>>,
     /// Secret values by instance, read from the keychain on first launch.
     values: Mutex<HashMap<String, Vec<(String, String)>>>,
+    /// Counts secret changes, so a background read that began before one
+    /// doesn't put back what it replaced.
+    secrets_epoch: u64,
     /// Custom model slugs added to each instance's provider entry.
     overlaid: HashMap<String, Vec<String>>,
     registry: Option<RegistryCopy>,
@@ -129,6 +132,7 @@ impl ProvidersExtra {
             keychain: !cfg!(test),
             secrets: OnceLock::new(),
             values: Mutex::new(HashMap::new()),
+            secrets_epoch: 0,
             overlaid: HashMap::new(),
             registry: None,
             registry_problem: None,
@@ -383,6 +387,7 @@ impl Orchestrator {
             log::warn!("agents: {e}");
         }
         self.providers_extra.values.lock().remove(id);
+        self.providers_extra.secrets_epoch += 1;
         self.providers_extra.overlaid.remove(id);
         if !extras.secrets.is_empty() {
             let (secrets, id) = (self.providers_extra.secrets(), id.to_owned());
@@ -480,7 +485,7 @@ impl Orchestrator {
         let secrets = self.providers_extra.secrets();
         let tx = self.internal_tx.clone();
         Outcome::Deferred(Box::pin(async move {
-            let (id, key, set) = (instance.clone(), name.clone(), value.is_some());
+            let (id, key, cached) = (instance.clone(), name.clone(), value.clone());
             tokio::task::spawn_blocking(move || match &value {
                 Some(v) => secrets.set(&id, &key, v),
                 None => secrets.delete(&id, &key),
@@ -488,15 +493,31 @@ impl Orchestrator {
             .await
             .map_err(|e| e.to_string())??;
             on_engine(&tx, move |o| {
-                o.providers_extra.edit(&instance, |e| {
+                let extra = &mut o.providers_extra;
+                extra.edit(&instance, |e| {
                     e.secrets.retain(|n| *n != name);
-                    if set {
-                        e.secrets.push(name);
+                    if cached.is_some() {
+                        e.secrets.push(name.clone());
                         e.secrets.sort();
                     }
                 })?;
-                // Read again when the instance next starts.
-                o.providers_extra.values.lock().remove(&instance);
+                // The values the next session gets, without reading the
+                // keychain on the engine thread again. Unknown when other
+                // secrets were never read: then they are read at launch.
+                extra.secrets_epoch += 1;
+                let only = extra.extras_of(&instance).is_none_or(|e| e.secrets.len() <= 1);
+                let mut values = extra.values.lock();
+                match values.get_mut(&instance) {
+                    Some(list) => {
+                        list.retain(|(n, _)| *n != name);
+                        list.extend(cached.map(|v| (name, v)));
+                    }
+                    None if only => {
+                        values.insert(instance.clone(), cached.map(|v| (name, v)).into_iter().collect());
+                    }
+                    None => {}
+                }
+                drop(values);
                 o.providers_state_changed();
                 reply(ProvidersReply::State(Box::new(o.providers_state())))
             })
@@ -518,6 +539,7 @@ impl Orchestrator {
             return;
         }
         let (secrets, tx) = (self.providers_extra.secrets(), self.internal_tx.clone());
+        let epoch = self.providers_extra.secrets_epoch;
         tokio::spawn(async move {
             let read = tokio::task::spawn_blocking(move || {
                 wanted.into_iter().map(|(id, names)| (read_secrets(&secrets, &id, &names), id)).collect::<Vec<_>>()
@@ -525,6 +547,10 @@ impl Orchestrator {
             .await
             .unwrap_or_default();
             let _ = on_engine(&tx, move |o| {
+                if o.providers_extra.secrets_epoch != epoch {
+                    // Changed meanwhile: what was read may be old.
+                    return Ok(Reply::Done);
+                }
                 let mut values = o.providers_extra.values.lock();
                 for (read, id) in read {
                     values.entry(id).or_insert(read);
