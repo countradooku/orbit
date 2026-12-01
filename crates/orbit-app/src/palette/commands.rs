@@ -122,6 +122,7 @@ pub fn all(ctx: &Ctx) -> Vec<Def> {
     out.extend([
         action("New thread", Lucide::SquarePen, "start create", NewThread),
         submenu("New thread in…", Lucide::MessageSquarePlus, "start create project", Page::NewThreadIn),
+        action("New thread in this project", Lucide::SquarePen, "start create here same project", NewThreadHere),
         action("New thread without a project", Lucide::SquarePen, "start create scratch folder", NewThreadWithoutProject),
         run("Copy prompt link", Lucide::Link, "share draft composer url orbit://new", |ws, window, cx| {
             crate::project::prompt_link::copy_from_draft(ws, LinkScope::Prompt, window, cx)
