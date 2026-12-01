@@ -41,10 +41,11 @@ const REGISTRY_FILE: &str = "acp-registry.json";
 const VERSIONS_FILE: &str = "agent-versions.json";
 /// A registry copy younger than this is used without asking again.
 const REGISTRY_FRESH_MS: u64 = 60 * 60 * 1000;
-/// The first automatic update check, after the engine starts.
-const FIRST_CHECK: Duration = Duration::from_secs(90);
-/// Automatic checks look this often for packages whose check is due.
+/// Besides when a probe finds an agent, automatic checks look this often
+/// for packages whose check is due.
 const CHECK_TICK: Duration = Duration::from_secs(60 * 60);
+/// [`ProvidersExtra::in_flight`]'s key for the registry.
+const REGISTRY_KEY: &str = "\0registry";
 /// Secret variables per instance.
 const SECRETS_MAX: usize = 32;
 
@@ -104,6 +105,8 @@ pub(crate) struct ProvidersExtra {
     /// Update terminals running, by instance.
     pub(crate) running: HashMap<TermId, String>,
     next_check: Option<Instant>,
+    /// Packages (and the registry) being read now, so checks don't overlap.
+    in_flight: HashSet<String>,
     started: bool,
     last_state: Option<ProvidersState>,
     pub(crate) fetch: Fetcher,
@@ -129,6 +132,7 @@ impl ProvidersExtra {
                 .unwrap_or_default(),
             running: HashMap::new(),
             next_check: None,
+            in_flight: HashSet::new(),
             started: false,
             last_state: None,
             fetch: http_fetcher(),
@@ -683,10 +687,12 @@ impl Orchestrator {
                 _ => None,
             })
             .filter(|p| force || self.providers_extra.latest.get(p).is_none_or(|l| now >= l.retry_ms))
+            .filter(|p| !self.providers_extra.in_flight.contains(p))
             .collect();
         packages.sort();
         packages.dedup();
         let registry_due = targets.iter().any(|t| matches!(t.source, UpdateSource::Registry { .. }))
+            && !self.providers_extra.in_flight.contains(REGISTRY_KEY)
             && (force
                 || self
                     .providers_extra
@@ -696,6 +702,11 @@ impl Orchestrator {
             return Outcome::Ready(reply(ProvidersReply::State(Box::new(self.providers_state()))));
         }
         let registry = registry_due.then(|| self.registry_read(true));
+        let mut reading = packages.clone();
+        if registry_due {
+            reading.push(REGISTRY_KEY.to_owned());
+        }
+        self.providers_extra.in_flight.extend(reading.iter().cloned());
         let fetch = self.providers_extra.fetch.clone();
         let tx = self.internal_tx.clone();
         Outcome::Deferred(Box::pin(async move {
@@ -724,6 +735,9 @@ impl Orchestrator {
             }
             on_engine(&tx, move |o| {
                 let now = now_ms();
+                for key in &reading {
+                    o.providers_extra.in_flight.remove(key);
+                }
                 for (package, result) in read {
                     let entry = o.providers_extra.latest.entry(package).or_default();
                     match result {
@@ -824,20 +838,30 @@ impl Orchestrator {
         self.providers_state_changed();
     }
 
-    /// Background work: the secrets are read once, and update checks run a
-    /// while after start and then every few hours (each package on its own
-    /// schedule, backing off when it fails). Only when probes run: tests and
-    /// tools never reach the network on their own.
+    /// Background work: the secrets are read once, and every hour the
+    /// update checks that are due run (each package on its own schedule,
+    /// backing off when it fails).
     pub(crate) fn providers_tick(&mut self) {
         if !self.providers_extra.started {
             self.providers_extra.started = true;
             self.preload_secrets();
-            self.providers_extra.next_check = Some(Instant::now() + FIRST_CHECK);
+            self.providers_extra.next_check = Some(Instant::now() + CHECK_TICK);
         }
-        if !self.probes || self.providers_extra.next_check.is_none_or(|at| Instant::now() < at) {
+        if self.providers_extra.next_check.is_some_and(|at| Instant::now() >= at) {
+            self.providers_extra.next_check = Some(Instant::now() + CHECK_TICK);
+            self.check_due_updates();
+        }
+    }
+
+    /// Reads, in the background, the latest versions whose check is due:
+    /// called when a probe finds an agent (so a check asked for before the
+    /// probes answered still sees it) and from [`Self::providers_tick`].
+    /// Only when probes run: tests and tools never reach the network on
+    /// their own.
+    pub(crate) fn check_due_updates(&mut self) {
+        if !self.probes {
             return;
         }
-        self.providers_extra.next_check = Some(Instant::now() + CHECK_TICK);
         if let Outcome::Deferred(work) = self.check_updates(false) {
             tokio::spawn(async move {
                 if let Err(e) = work.await {

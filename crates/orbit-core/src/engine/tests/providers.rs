@@ -551,3 +551,31 @@ fn agents_run_by_a_package_runner_are_not_checked_as_npm_installs() {
         assert!(r.state().await.update("by-hand").is_none());
     });
 }
+
+#[test]
+fn an_agent_a_probe_finds_is_checked_at_once_and_only_once() {
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rig::new(dir.path());
+        let npm = crate::provider::updates::npm_latest_url("@anthropic-ai/claude-code");
+        r.net.answer(&npm, 200, NPM_CLAUDE);
+        // As the app runs: a check asked for before the probes answered
+        // found nothing installed.
+        r.ok(ProvidersCommand::CheckUpdates { force: false }).await;
+        assert_eq!(r.net.calls(&npm), 0);
+        // Only here: the engine reads the network on its own.
+        r.o.probes = true;
+        r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
+        // A second answer (a session's catalog) while the read is under way
+        // doesn't read again.
+        r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
+        r.until("the check", Duration::from_secs(5), |r| {
+            r.drain().iter().any(|e| matches!(e, Event::ProvidersState(s) if s.update("claude").is_some_and(|u| u.available())))
+        })
+        .await;
+        r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
+        r.pump().await;
+        assert_eq!(r.net.calls(&npm), 1);
+        r.o.probes = false;
+    });
+}

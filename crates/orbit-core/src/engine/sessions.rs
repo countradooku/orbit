@@ -139,8 +139,10 @@ impl Orchestrator {
             }
         }
         self.emit(Event::Providers(self.providers.clone()));
-        // Installed versions feed the update checks.
+        // Installed versions feed the update checks; an agent found for the
+        // first time is checked now.
         self.providers_state_changed();
+        self.check_due_updates();
     }
 
     /// The thread's provider entry (for catalog and quota updates from its
