@@ -53,6 +53,16 @@ pub struct PrCode {
     drafts: Vec<Draft>,
     next_id: u64,
     submitting: bool,
+    /// Review comments already on the code, shown on their lines.
+    threads: Vec<ReviewThread>,
+    /// The pull request's commits, oldest first.
+    commits: Vec<PrCommit>,
+    /// One commit on show instead of the whole change.
+    scope: Option<String>,
+    /// The review guide's stops, shown on their lines.
+    guide: Vec<GuideStop>,
+    /// Drafts kept from before a restart are put back once.
+    restored: bool,
 }
 
 /// A review was submitted: the pull request's conversation changed.
@@ -78,13 +88,79 @@ impl PrCode {
             drafts: Vec::new(),
             next_id: 0,
             submitting: false,
+            threads: detail.threads.clone(),
+            commits: detail.commits.clone(),
+            scope: None,
+            guide: Vec::new(),
+            restored: false,
         };
         this.load(cx);
+        this.load_guide(cx);
         this
     }
 
+    /// The review guide written for this pull request, if any.
+    fn load_guide(&mut self, cx: &mut Context<Self>) {
+        let command = Command::Forge(ForgeCommand::ReviewGuide { project: self.project, number: self.number });
+        let task = self.app.update(cx, |app, cx| app.call(command, cx));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Reply::Forge(ForgeReply::Guide(stops))) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.guide = stops;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Shows one commit, or the whole change (`None`).
+    fn set_scope(&mut self, scope: Option<String>, cx: &mut Context<Self>) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.files = None;
+            self.load(cx);
+            cx.notify();
+        }
+    }
+
+    /// Puts drafts kept from before back on their lines.
+    fn restore_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restored {
+            return;
+        }
+        self.restored = true;
+        for d in super::drafts::get(&self.url, cx) {
+            let side = if d.old_side { DiffSide::Original } else { DiffSide::Modified };
+            let range = DiffLineRange::new(d.path.clone(), side, d.start, d.end);
+            self.next_id += 1;
+            let body = d.body.clone();
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 10).placeholder("Leave a comment").default_value(body));
+            self.drafts.push(Draft { id: self.next_id, range, input });
+        }
+    }
+
+    /// Keeps the drafts as written now.
+    fn keep_drafts(&self, cx: &mut App) {
+        let stored: Vec<super::drafts::Stored> = self
+            .drafts
+            .iter()
+            .map(|d| super::drafts::Stored {
+                path: d.range.path().to_string(),
+                old_side: d.range.end_side() == DiffSide::Original,
+                start: d.range.start(),
+                end: d.range.end(),
+                body: d.input.read(cx).value().to_string(),
+            })
+            .collect();
+        super::drafts::set(&self.url, stored, cx);
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
-        let command = Command::Forge(ForgeCommand::PullRequestDiff { project: self.project, number: self.number });
+        let command = match &self.scope {
+            Some(sha) => Command::Forge(ForgeCommand::CommitDiff { project: self.project, sha: sha.clone() }),
+            None => Command::Forge(ForgeCommand::PullRequestDiff { project: self.project, number: self.number }),
+        };
         let task = self.app.update(cx, |app, cx| app.call(command, cx));
         cx.spawn(async move |this, cx| {
             let result = match task.await {
@@ -158,6 +234,7 @@ impl PrCode {
 
     fn discard_draft(&mut self, id: u64, cx: &mut Context<Self>) {
         self.drafts.retain(|d| d.id != id);
+        self.keep_drafts(cx);
         cx.notify();
     }
 
@@ -280,7 +357,10 @@ pub fn review_draft(range: &DiffLineRange, body: String) -> ReviewDraft {
 }
 
 impl Render for PrCode {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.restore_drafts(window, cx);
+        // Drafts are kept as they are typed.
+        self.keep_drafts(cx);
         let theme = cx.theme().clone();
         let files = match &self.files {
             None => return v_flex().flex_1().items_center().justify_center().child(Spinner::new()).into_any_element(),
@@ -296,7 +376,7 @@ impl Render for PrCode {
         let written = self.comments(cx).len();
         let view = cx.weak_entity();
 
-        let annotations: Vec<DiffAnnotation> = self
+        let mut annotations: Vec<DiffAnnotation> = self
             .drafts
             .iter()
             .map(|d| {
@@ -304,6 +384,21 @@ impl Render for PrCode {
                 DiffAnnotation::line(ElementId::from(("pr-draft", d.id)), position)
             })
             .collect();
+        // Existing review threads and guide stops sit on their lines in the
+        // whole change.
+        if self.scope.is_none() {
+            for (ix, t) in self.threads.iter().enumerate().filter(|(_, t)| t.line > 0 && !t.outdated) {
+                let side = if t.old_side { DiffSide::Original } else { DiffSide::Modified };
+                let position = DiffLinePosition::new(SharedString::from(t.path.clone()), side, t.line as usize);
+                annotations.push(DiffAnnotation::line(ElementId::from(("pr-thread", ix as u64)), position));
+            }
+            for (ix, stop) in self.guide.iter().enumerate().filter(|(_, s)| s.line > 0) {
+                let position = DiffLinePosition::new(SharedString::from(stop.path.clone()), DiffSide::Modified, stop.line as usize);
+                annotations.push(DiffAnnotation::line(ElementId::from(("pr-stop", ix as u64)), position));
+            }
+        }
+        let threads = self.threads.clone();
+        let stops = self.guide.clone();
         let drafts: HashMap<u64, (String, Entity<TextareaState>)> =
             self.drafts.iter().map(|d| (d.id, (location(&d.range), d.input.clone()))).collect();
         let viewed_set = self.viewed.clone();
@@ -315,7 +410,13 @@ impl Render for PrCode {
             .render_annotation({
                 let view = view.clone();
                 move |annotation, _, cx| {
-                    let ElementId::NamedInteger(_, id) = annotation.id() else { return div().into_any_element() };
+                    let ElementId::NamedInteger(kind, id) = annotation.id() else { return div().into_any_element() };
+                    if kind.as_ref() == "pr-thread" {
+                        return threads.get(*id as usize).map(|t| thread_note(t, cx)).unwrap_or_else(|| div().into_any_element());
+                    }
+                    if kind.as_ref() == "pr-stop" {
+                        return stops.get(*id as usize).map(|s| stop_note(*id as usize, s, cx)).unwrap_or_else(|| div().into_any_element());
+                    }
                     let Some((location, input)) = drafts.get(id) else { return div().into_any_element() };
                     let (id, view) = (*id, view.clone());
                     let theme = cx.theme();
@@ -386,6 +487,8 @@ impl Render for PrCode {
             .child("·")
             .child(format!("{viewed} of {} viewed", files.len()))
             .child(div().flex_1())
+            .child(self.scope_button(cx))
+            .when(!self.guide.is_empty(), |el| el.child(self.guide_button(cx)))
             .when(self.drafts.is_empty(), |el| el.child("Click + beside a line to comment"))
             .child(
                 Button::new("pr-submit-review")
@@ -399,6 +502,118 @@ impl Render for PrCode {
             );
         v_flex().size_full().min_h_0().child(bar).child(div().flex_1().min_h_0().child(diff)).into_any_element()
     }
+}
+
+impl PrCode {
+    /// Which commits the diff shows: all, or one.
+    fn scope_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+        let label = match &self.scope {
+            Some(sha) => self.commits.iter().find(|c| &c.sha == sha).map(|c| format!("{} {}", &c.sha[..7.min(c.sha.len())], c.title)).unwrap_or_else(|| sha.clone()),
+            None => format!("All commits ({})", self.commits.len()),
+        };
+        let (view, commits, current) = (cx.weak_entity(), self.commits.clone(), self.scope.clone());
+        Button::new("pr-scope")
+            .xsmall()
+            .ghost()
+            .icon(Lucide::GitCommitHorizontal)
+            .label(label.chars().take(40).collect::<String>())
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.min_w(px(320.)).max_h(px(420.)).scrollable(true);
+                let all = view.clone();
+                menu = menu.item(PopupMenuItem::new(format!("All commits ({})", commits.len())).checked(current.is_none()).on_click(move |_, _, cx| {
+                    let _ = all.update(cx, |this, cx| this.set_scope(None, cx));
+                }));
+                menu = menu.separator();
+                for c in &commits {
+                    let (view, sha) = (view.clone(), c.sha.clone());
+                    let label = format!("{}  {} · {}", &c.sha[..7.min(c.sha.len())], c.title, c.author);
+                    menu = menu.item(PopupMenuItem::new(label).checked(current.as_ref() == Some(&c.sha)).on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| this.set_scope(Some(sha.clone()), cx));
+                    }));
+                }
+                menu
+            })
+    }
+
+    /// The review guide's stops, in order; picking one shows its file.
+    fn guide_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+        let (view, stops) = (cx.weak_entity(), self.guide.clone());
+        Button::new("pr-guide")
+            .xsmall()
+            .ghost()
+            .icon(Lucide::Signpost)
+            .label(format!("Guide · {} stops", stops.len()))
+            .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.min_w(px(320.));
+                for (ix, stop) in stops.iter().enumerate() {
+                    let (view, path) = (view.clone(), stop.path.clone());
+                    menu = menu.item(PopupMenuItem::new(format!("{}. {} — {}:{}", ix + 1, stop.title, stop.path, stop.line)).on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.set_scope(None, cx);
+                            let path = SharedString::from(path.clone());
+                            this.diff.update(cx, |d, cx| d.scroll_to_file(&path, cx));
+                        });
+                    }));
+                }
+                menu
+            })
+    }
+}
+
+/// An existing review thread under its line.
+fn thread_note(thread: &ReviewThread, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    v_flex()
+        .mx_2()
+        .my_1()
+        .p_2()
+        .gap_1p5()
+        .max_w(rems(44.))
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .font_family(theme.font_family.clone())
+        .text_sm()
+        .when(thread.resolved, |el| el.opacity(0.7))
+        .children(thread.comments.iter().map(|c| {
+            v_flex()
+                .gap_0p5()
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(c.author.clone()))
+                .child(div().child(c.body.clone()))
+        }))
+        .when(thread.resolved, |el| el.child(div().text_xs().text_color(theme.muted_foreground).child("Resolved")))
+        .into_any_element()
+}
+
+/// A review guide stop under its line.
+fn stop_note(ix: usize, stop: &GuideStop, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    v_flex()
+        .mx_2()
+        .my_1()
+        .p_2()
+        .gap_1()
+        .max_w(rems(44.))
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.primary)
+        .bg(theme.background)
+        .font_family(theme.font_family.clone())
+        .text_sm()
+        .child(
+            h_flex()
+                .gap_1p5()
+                .text_xs()
+                .text_color(theme.primary)
+                .child(Icon::new(Lucide::Signpost).xsmall())
+                .child(format!("Stop {}: {}", ix + 1, stop.title)),
+        )
+        .child(div().child(stop.note.clone()))
+        .into_any_element()
 }
 
 /// "src/lib.rs:12" or "src/lib.rs:12–14".

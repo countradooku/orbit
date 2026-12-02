@@ -86,7 +86,10 @@ pub fn render(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeView>)
     let checks = render_checks(view, &detail, cx);
     let toolbar = super::edit::toolbar(view, super::edit::Subject::Pr, cx);
     let tasks = super::edit::task_list(view, super::edit::Subject::Pr, &detail.body, cx);
-    let conversation = render_conversation(&detail, cx).child(toolbar);
+    let conversation = render_conversation(view, &detail, cx)
+        .children(super::talk::review_threads(view, &detail, cx))
+        .child(toolbar)
+        .children(super::talk::linked_threads(view, &detail.pr.url, cx));
     let conversation = match tasks {
         Some(tasks) => v_flex().gap_4().child(tasks).child(conversation),
         None => conversation,
@@ -266,6 +269,13 @@ fn render_more(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<Fo
     let merged = detail.pr.state == PrState::Merged;
     let (handle, busy) = (cx.weak_entity(), view.busy.is_some());
     let revert = handle.clone();
+    let listed: Vec<PullRequest> = view.prs.value.as_ref().map(|l| l.items.clone()).unwrap_or_default();
+    let stacked = detail.pr.state.is_open() && orbit_core::forge::stack::parent(&listed, &detail.pr).is_some();
+    let waiting = detail.waiting_runs.len();
+    let fork = detail.pr.cross_repo && detail.pr.state.is_open();
+    let maintainer = detail.maintainer_can_modify;
+    let (project, number, method) = (view.project, detail.pr.number, view.method);
+    let extra = handle.clone();
     Button::new("forge-pr-more").ghost().small().icon(IconName::Ellipsis).tooltip("More actions").disabled(busy).dropdown_menu(move |mut menu, _, _| {
         menu = menu.min_w(px(220.));
         for action in &actions {
@@ -289,6 +299,42 @@ fn render_more(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<Fo
                     let _ = handle.update(cx, |this, cx| this.update_pr(action, window, cx));
                 });
             menu = menu.item(item);
+        }
+        if let Some(project) = project {
+            let item = |label: &str, icon: Icon, run: std::rc::Rc<dyn Fn(&mut ForgeView, &mut Window, &mut Context<ForgeView>)>| {
+                let extra = extra.clone();
+                PopupMenuItem::new(label.to_owned()).icon(icon).on_click(move |_, window, cx| {
+                    let run = run.clone();
+                    let _ = extra.update(cx, |this, cx| run(this, window, cx));
+                })
+            };
+            menu = menu.separator();
+            if stacked {
+                menu = menu
+                    .item(item("Merge stack", Icon::new(Lucide::GitMerge), std::rc::Rc::new(move |this, window, cx| {
+                        this.write("merge-stack", ForgeCommand::MergeStack { project, number, method }, window, cx)
+                    })))
+                    .item(item("Rebase stack", Icon::new(Lucide::GitBranch), std::rc::Rc::new(move |this, window, cx| {
+                        this.write("rebase-stack", ForgeCommand::RebaseStack { project, number }, window, cx)
+                    })));
+            }
+            if waiting > 0 {
+                let label = if waiting == 1 { "Approve 1 workflow run".to_owned() } else { format!("Approve {waiting} workflow runs") };
+                menu = menu.item(item(&label, Icon::new(Lucide::CircleCheckBig), std::rc::Rc::new(move |this, window, cx| {
+                    this.write("approve-runs", ForgeCommand::ApproveWorkflows { project, number }, window, cx)
+                })));
+            }
+            if fork {
+                let edits = extra.clone();
+                menu = menu.item(PopupMenuItem::new("Allow edits by maintainers").checked(maintainer).on_click(move |_, window, cx| {
+                    let edit = PrEdit::MaintainerEdits { allow: !maintainer };
+                    let _ = edits.update(cx, |this, cx| this.write("maintainer-edits", ForgeCommand::EditPullRequest { project, number, edit }, window, cx));
+                }));
+            }
+            menu = menu.item(item("Write a review guide", Icon::new(Lucide::Signpost), std::rc::Rc::new(move |this, window, cx| {
+                let config = this.config(cx);
+                this.run_to_thread("guide", ForgeCommand::StartReviewGuide { project, number, config }, window, cx)
+            })));
         }
         if merged {
             let revert = revert.clone();
@@ -481,8 +527,8 @@ fn render_checks(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<
         .children(rows)
 }
 
-fn render_conversation(detail: &PullRequestDetail, cx: &App) -> Div {
-    let theme = cx.theme();
+fn render_conversation(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<ForgeView>) -> Div {
+    let theme = cx.theme().clone();
     let number = detail.pr.number;
     // Reviews and comments in one timeline, oldest first.
     enum Entry<'a> {
@@ -504,6 +550,10 @@ fn render_conversation(detail: &PullRequestDetail, cx: &App) -> Div {
         TextView::markdown(SharedString::from(format!("forge-pr-body-{number}")), detail.body.clone()).selectable(true).into_any_element()
     };
     let items = entries.into_iter().enumerate().map(|(i, (at, entry))| {
+        let controls = match &entry {
+            Entry::Comment(c) => super::talk::comment_controls(view, super::edit::Subject::Pr, c, cx),
+            Entry::Review(_) => None,
+        };
         let (author, verdict, body, location) = match entry {
             Entry::Review(r) => {
                 let verdict = match r.state {
@@ -538,14 +588,20 @@ fn render_conversation(detail: &PullRequestDetail, cx: &App) -> Div {
             .when(!body.trim().is_empty(), |el| {
                 el.child(TextView::markdown(SharedString::from(format!("forge-pr-{number}-note-{i}")), body).selectable(true))
             })
+            .children(controls)
     });
+    let items: Vec<Div> = items.collect();
     v_flex()
         .gap_4()
-        .child(v_flex().gap_2().child(section("Description", None, cx)).child(body))
+        .child(v_flex().gap_2().child(section("Description", None, cx)).child(body).when(!detail.reactions.is_empty(), |el| {
+            el.child(h_flex().gap_1().children(detail.reactions.iter().map(|r| {
+                div().px_1p5().rounded_full().border_1().border_color(if r.mine { theme.primary } else { theme.border }).text_xs().child(format!("{} {}", r.reaction.emoji(), r.count))
+            })))
+        }))
         .child(
             v_flex()
                 .gap_4()
-                .child(section("Conversation", Some(format!("{}", detail.reviews.len() + detail.comments.len())), cx))
+                .child(section("Activity", Some(format!("{}", detail.reviews.len() + detail.comments.len())), cx))
                 .when(detail.reviews.is_empty() && detail.comments.is_empty(), |el| {
                     el.child(div().text_sm().text_color(theme.muted_foreground).child("No reviews or comments yet."))
                 })

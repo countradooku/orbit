@@ -273,6 +273,17 @@ impl ForgeView {
             _ => Vec::new(),
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(kind.placeholder()).default_value(before.join(", ")));
+        // The host's people and labels, offered under the input.
+        let candidate = match kind {
+            ListKind::Labels => CandidateKind::Labels,
+            ListKind::Reviewers => CandidateKind::Reviewers,
+            ListKind::Assignees => CandidateKind::Assignees,
+        };
+        let suggestions = self.project.map(|project| {
+            let load = self.call(ForgeCommand::Candidates { project, kind: candidate }, cx);
+            let input = input.clone();
+            cx.new(|cx| super::talk::Suggestions::new(input, load, cx))
+        });
         let view = cx.weak_entity();
         window.open_dialog(cx, move |dialog, _, _| {
             let (view, input, before) = (view.clone(), input.clone(), before.clone());
@@ -280,6 +291,7 @@ impl ForgeView {
                 .title(kind.title())
                 .w(px(480.))
                 .child(Input::new(&input))
+                .children(suggestions.clone())
                 .footer(
                     h_flex()
                         .gap_2()

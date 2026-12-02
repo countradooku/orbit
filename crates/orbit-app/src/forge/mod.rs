@@ -16,6 +16,7 @@ pub mod activity;
 pub mod branches;
 mod code;
 mod detail;
+pub mod drafts;
 mod edit;
 mod glyph;
 pub mod integrations;
@@ -23,6 +24,7 @@ mod issues;
 pub mod links;
 mod list;
 mod order;
+mod talk;
 pub mod preview;
 pub mod ship_pill;
 pub mod source_control;
@@ -143,7 +145,7 @@ impl<T> Slot<T> {
 
 pub struct ForgeView {
     app: Entity<AppState>,
-    workspace: WeakEntity<Workspace>,
+    pub(crate) workspace: WeakEntity<Workspace>,
     focus: FocusHandle,
     pub(crate) page: Page,
     pub(crate) project: Option<ProjectId>,
@@ -195,10 +197,8 @@ pub struct ForgeView {
     /// Older comments of the issue on show, loaded a page at a time.
     pub(crate) older_comments: Vec<Comment>,
     pub(crate) comment_page: u32,
-    /// The review guide of the pull request on show.
-    pub(crate) guide: Vec<GuideStop>,
-    /// Who and what the pickers offer, by kind, for the project on show.
-    pub(crate) candidates: HashMap<CandidateKind, Vec<PickerItem>>,
+    /// The pull request the merge method was last chosen for.
+    method_for: Option<u64>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -293,8 +293,7 @@ impl ForgeView {
             issue_query: IssueQuery::default(),
             older_comments: Vec::new(),
             comment_page: 0,
-            guide: Vec::new(),
-            candidates: HashMap::new(),
+            method_for: None,
             _subscriptions: subscriptions,
         }
     }
@@ -512,6 +511,15 @@ impl ForgeView {
             });
             let _ = this.update(cx, |this, cx| {
                 if this.pr.finish(generation, result) {
+                    // A new pull request starts at the preferred method: the
+                    // project's, the global one, or the last used in its repository.
+                    if let Some(d) = &this.pr.value
+                        && this.method_for != Some(d.pr.number)
+                    {
+                        this.method_for = Some(d.pr.number);
+                        let repo = this.info.value.as_ref().and_then(|i| i.repo.as_ref()).map(|r| format!("{}/{}", r.host, r.path)).unwrap_or_default();
+                        this.method = source_control::get(cx).merge_method_for(this.project, &repo);
+                    }
                     if let Some(d) = &this.pr.value
                         && !d.merge_methods.is_empty()
                         && !d.merge_methods.contains(&this.method)
@@ -831,7 +839,7 @@ impl ForgeView {
     // ── Actions ──────────────────────────────────────────────────────────
 
     /// Runs an action that ends in a thread, then opens it.
-    fn run_to_thread(&mut self, label: &'static str, command: ForgeCommand, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_to_thread(&mut self, label: &'static str, command: ForgeCommand, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
@@ -864,7 +872,7 @@ impl ForgeView {
 
     /// The project's agent and access level for new threads (Settings ›
     /// Projects), else the last used agent at the default access.
-    fn config(&self, cx: &App) -> ThreadConfig {
+    pub(crate) fn config(&self, cx: &App) -> ThreadConfig {
         crate::project::new_thread_config(&self.app, self.project, cx)
     }
 
@@ -1013,7 +1021,7 @@ impl ForgeView {
     }
 
     /// Runs a write to the host, then reloads the list and the detail.
-    fn write(&mut self, label: &'static str, command: ForgeCommand, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn write(&mut self, label: &'static str, command: ForgeCommand, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
@@ -1036,10 +1044,16 @@ impl ForgeView {
                         "close" => "Couldn’t close it",
                         "reopen" => "Couldn’t reopen it",
                         "delete-branch" => "Couldn’t delete the branch",
-                        "update-branch" => "Couldn’t update the branch",
+                        "update-branch" | "rebase-branch" => "Couldn’t update the branch",
+                        "merge-stack" => "The stack didn’t merge",
+                        "rebase-stack" => "The stack didn’t rebase",
+                        "approve-runs" => "Couldn’t approve the workflow runs",
+                        "maintainer-edits" => "Couldn’t change maintainer edits",
                         _ => "Couldn’t change auto-merge",
                     };
                     window.push_notification(crate::notify::error(message).title(title), cx);
+                } else if let Ok(Reply::Text(text)) = &result {
+                    window.push_notification(gpui_kit::component::notification::Notification::success(text.clone()), cx);
                 }
                 this.load_prs(true, cx);
                 this.load_pr(true, cx);
