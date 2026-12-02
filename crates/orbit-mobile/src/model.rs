@@ -10,8 +10,10 @@ use orbit_proto::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Why a core call failed, in words the app can show.
+/// Why a core call failed, in words the app can show. Flat: each case
+/// reaches Swift and Kotlin with its message as the text to show.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
 pub enum MobileError {
     /// The address, code or link can't be used.
     #[error("{message}")]

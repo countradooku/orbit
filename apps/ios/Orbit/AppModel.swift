@@ -178,9 +178,9 @@ extension ThreadSection {
 func describe(_ error: Error) -> String {
     guard let error = error as? MobileError else { return error.localizedDescription }
     switch error {
-    case .Invalid(let message), .Host(let message), .Storage(let message): return message
-    case .UnknownHost: return "That host is no longer paired."
-    case .WrongThread: return "Internal error: a blocking call on the core's thread."
+    case .Invalid(let message), .Host(let message), .Storage(let message), .UnknownHost(let message),
+         .WrongThread(let message):
+        return message
     }
 }
 
