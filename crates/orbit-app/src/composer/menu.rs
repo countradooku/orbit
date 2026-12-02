@@ -30,6 +30,149 @@ pub enum Suggestion {
     Builtin(Builtin),
     /// A code block's language, from the fence picker.
     Language(&'static str),
+    /// Another project of this host (`@` by name): inserts its folder's
+    /// full path, without changing where the thread works.
+    Project { name: String, path: String },
+    /// A model of an agent set up here (`@opus`): written into the prompt
+    /// as `model:<instance>/<slug>` for the agent to delegate to, without
+    /// changing this thread's own model.
+    Model { instance: String, slug: String, name: String, agent: String },
+    /// Another of the user's machines (`@` by name): a chip telling the
+    /// agent the machine exists and how it is reached.
+    Machine { id: String, name: String, detail: String },
+}
+
+/// Project rows of an `@` list.
+pub const MAX_PROJECT_ROWS: usize = 3;
+/// Model rows of an `@` list (T3 Code shows up to eight; Orbit's list is
+/// shared with files, so fewer).
+pub const MAX_MODEL_ROWS: usize = 3;
+/// Machine rows of an `@` list.
+pub const MAX_MACHINE_ROWS: usize = 2;
+
+/// How a model is named in a prompt for the agent: no `@`, which would read
+/// as a file. `model:claude-work/opus`.
+pub fn model_mention(instance: &str, slug: &str) -> String {
+    format!("model:{instance}/{slug}")
+}
+
+/// The `model:<instance>/<slug>` references in `text`, as byte ranges, for
+/// showing them as chips again (restored drafts, pastes). A sentence's
+/// closing punctuation is not part of the slug.
+pub fn model_mention_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(found) = text[from..].find("model:") {
+        let start = from + found;
+        from = start + "model:".len();
+        let at_word_start = text[..start].chars().next_back().is_none_or(|c| c.is_whitespace() || "([\"',".contains(c));
+        if !at_word_start {
+            continue;
+        }
+        let rest = &text[from..];
+        let end = rest.find(|c: char| c.is_whitespace() || c == ',' || c == '"' || c == '\'').unwrap_or(rest.len());
+        let word = rest[..end].trim_end_matches(['.', ';', ':', '!', '?', ')', ']']);
+        let Some((instance, slug)) = word.split_once('/') else { continue };
+        let instance_ok = instance.starts_with(|c: char| c.is_ascii_alphabetic())
+            && instance.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if instance_ok && !slug.is_empty() {
+            out.push(start..from + word.len());
+            from += word.len();
+        }
+    }
+    out
+}
+
+/// The `(instance, slug)` a model mention's text names.
+pub fn model_mention_parts(text: &str) -> Option<(&str, &str)> {
+    text.strip_prefix("model:")?.split_once('/')
+}
+
+/// The host's projects whose name (or folder name) matches `query`, best
+/// first; the open project is left out (its files are listed already).
+/// A bare `@` lists none: projects are found by name.
+pub fn rank_projects<'a>(
+    query: &str,
+    projects: impl Iterator<Item = (&'a str, &'a str)>,
+    exclude_path: Option<&str>,
+    limit: usize,
+) -> Vec<Suggestion> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    let scored = projects.filter(|(_, path)| Some(*path) != exclude_path).filter_map(|(name, path)| {
+        let folder = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let score = fuzzy::score(query, name).max(fuzzy::score(query, &folder))?;
+        Some((score, (score, (name, path))))
+    });
+    fuzzy::strong(fuzzy::top(scored, limit))
+        .into_iter()
+        .map(|(name, path)| Suggestion::Project { name: name.to_owned(), path: path.to_owned() })
+        .collect()
+}
+
+/// Models of the agents set up here that match `query` (two letters at
+/// least; `:`, `/` and `-` split words, as in `@opus:work`), best first.
+/// Every word must start a word of the model's name, slug or agent.
+pub fn rank_models(query: &str, providers: &[ProviderInfo], limit: usize) -> Vec<Suggestion> {
+    let words: Vec<String> =
+        query.to_lowercase().split([':', '/', '-', ' ']).filter(|w| !w.is_empty()).map(str::to_owned).collect();
+    if words.iter().map(|w| w.len()).sum::<usize>() < 2 {
+        return Vec::new();
+    }
+    let starts_a_word = |haystack: &str, word: &str| {
+        haystack.match_indices(word).any(|(i, _)| i == 0 || !haystack[..i].chars().next_back().is_some_and(char::is_alphanumeric))
+    };
+    let mut hits = Vec::new();
+    for provider in providers.iter().filter(|p| p.installed) {
+        for model in &provider.models {
+            let haystack =
+                format!("{} {} {} {}", model.name, model.slug, provider.display_name(), provider.kind.id()).to_lowercase();
+            if !words.iter().all(|w| starts_a_word(&haystack, w)) {
+                continue;
+            }
+            // Names that start with the query first, then shorter names.
+            let name = model.name.to_lowercase();
+            let rank = (!name.starts_with(&words[0]) as usize, model.name.len());
+            hits.push((
+                rank,
+                Suggestion::Model {
+                    instance: provider.instance_id().to_owned(),
+                    slug: model.slug.clone(),
+                    name: model.name.clone(),
+                    agent: provider.display_name().to_owned(),
+                },
+            ));
+        }
+    }
+    hits.sort_by_key(|(rank, _)| *rank);
+    hits.into_iter().take(limit).map(|(_, s)| s).collect()
+}
+
+/// How a machine is reached, as a machine chip tells the agent. Never its
+/// token.
+pub fn machine_detail(host: &orbit_net::remote::hosts::HostEntry) -> String {
+    use orbit_net::remote::hosts::HostKind;
+    match &host.kind {
+        HostKind::Local => "This computer's own Orbit host".into(),
+        HostKind::Ssh { target, port: Some(port), .. } => format!("SSH {target} (port {port})"),
+        HostKind::Ssh { target, .. } => format!("SSH {target}"),
+        HostKind::Wsl { distro } => format!("the WSL distribution {distro} on this computer"),
+        HostKind::Url { url, .. } => format!("an Orbit host at {url}"),
+    }
+}
+
+/// The user's other machines whose name matches `query`. `machines` are
+/// (id, name, how it is reached); a bare `@` lists none.
+pub fn rank_machines<'a>(query: &str, machines: impl Iterator<Item = (&'a str, &'a str, &'a str)>, limit: usize) -> Vec<Suggestion> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    let scored = machines.filter_map(|(id, name, detail)| fuzzy::score(query, name).map(|s| (s, (s, (id, name, detail)))));
+    fuzzy::strong(fuzzy::top(scored, limit))
+        .into_iter()
+        .map(|(id, name, detail)| Suggestion::Machine { id: id.to_owned(), name: name.to_owned(), detail: detail.to_owned() })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,6 +479,95 @@ mod tests {
         assert_eq!(ids("parser", None).len(), 2);
         assert_eq!(ids("", None), vec![b, c, a], "most recent first");
         assert_eq!(ids("", Some(b)), vec![c, a]);
+    }
+
+    #[test]
+    fn projects_are_found_by_name_or_folder_and_the_open_one_is_left_out() {
+        let projects = [("Storefront", "/code/shop-web"), ("api", "/code/api"), ("orbit", "/code/orbit")];
+        let paths = |q: &str, exclude: Option<&str>| {
+            rank_projects(q, projects.iter().copied(), exclude, 3)
+                .into_iter()
+                .map(|s| match s {
+                    Suggestion::Project { path, .. } => path,
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths("store", None), vec!["/code/shop-web"]);
+        assert_eq!(paths("shop", None), vec!["/code/shop-web"], "by folder name too");
+        assert!(paths("orbit", Some("/code/orbit")).is_empty(), "the open project's files are listed already");
+        assert!(paths("", None).is_empty(), "a bare @ lists files, not projects");
+    }
+
+    fn agent(kind: ProviderKind, instance: &str, name: &str, models: &[(&str, &str)]) -> ProviderInfo {
+        ProviderInfo {
+            kind,
+            installed: true,
+            instance: instance.into(),
+            name: name.into(),
+            models: models
+                .iter()
+                .map(|(slug, name)| ModelInfo {
+                    slug: (*slug).into(),
+                    name: (*name).into(),
+                    description: None,
+                    context_window: 0,
+                    is_default: false,
+                    options: Vec::new(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn models_match_word_starts_and_name_their_agent() {
+        let providers = [
+            agent(ProviderKind::Claude, "", "", &[("opus", "Opus 4.7"), ("sonnet", "Sonnet 4.6")]),
+            agent(ProviderKind::Claude, "claude-work", "Claude (work)", &[("opus", "Opus 4.7")]),
+            agent(ProviderKind::Codex, "", "", &[("gpt-5.5", "GPT-5.5"), ("gpt-5.5-mini", "GPT-5.5 mini")]),
+        ];
+        let found = |q: &str, providers: &[ProviderInfo]| {
+            rank_models(q, providers, 8)
+                .into_iter()
+                .map(|s| match s {
+                    Suggestion::Model { instance, slug, .. } => model_mention(&instance, &slug),
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found("opus", &providers), vec!["model:claude/opus", "model:claude-work/opus"]);
+        assert_eq!(found("opus:work", &providers), vec!["model:claude-work/opus"], "`:` splits words");
+        assert_eq!(found("gpt", &providers), vec!["model:codex/gpt-5.5", "model:codex/gpt-5.5-mini"], "shorter names first");
+        assert!(found("o", &providers).is_empty(), "one letter is too little");
+        assert!(found("pus", &providers).is_empty(), "words match from their start");
+        let mut missing = providers.to_vec();
+        missing[0].installed = false;
+        assert_eq!(found("sonnet", &missing), Vec::<String>::new(), "agents not set up are left out");
+    }
+
+    #[test]
+    fn model_mentions_are_found_in_text() {
+        let text = "Ask model:claude-work/opus. Then (model:codex/gpt-5.5) and xmodel:a/b, model:bad and model:9x/y";
+        let found: Vec<&str> = model_mention_ranges(text).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(found, vec!["model:claude-work/opus", "model:codex/gpt-5.5"]);
+        assert_eq!(model_mention_parts("model:codex/gpt-5.5"), Some(("codex", "gpt-5.5")));
+    }
+
+    #[test]
+    fn machines_are_found_by_name() {
+        let machines = [("ssh:dev@box", "Build box", "SSH dev@box"), ("local", "This Mac", "")];
+        let ids = |q: &str| {
+            rank_machines(q, machines.iter().copied(), 2)
+                .into_iter()
+                .map(|s| match s {
+                    Suggestion::Machine { id, .. } => id,
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("build"), vec!["ssh:dev@box"]);
+        assert!(ids("").is_empty());
     }
 
     #[test]

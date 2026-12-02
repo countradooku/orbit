@@ -54,7 +54,7 @@ impl HomeView {
                     let config = config.clone();
                     this.app.update(cx, |app, _| app.send(Command::SetDefaults { config }));
                 }
-                ComposerEvent::Stop => {}
+                ComposerEvent::Stop | ComposerEvent::RevealItem(_) => {}
             }),
             cx.observe_in(&app, window, |this, app, window, cx| {
                 if this.pending_link.is_some() && Self::state_arrived(&app, cx) {

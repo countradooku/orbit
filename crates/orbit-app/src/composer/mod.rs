@@ -48,6 +48,7 @@ use gpui_kit::component::attachment::{
     AttachmentStatus, AttachmentTitle,
 };
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _, Toggle};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::input::{
     Backspace as InputBackspace, Enter as InputEnter, Escape as InputEscape, IndentInline, InlineToken, InputContent,
     InputEvent, InputToken, MoveDown, MoveUp, OutdentInline, Textarea, TextareaState,
@@ -88,6 +89,8 @@ pub enum ComposerEvent {
     Submit { text: String, attachments: Vec<Attachment>, steer: bool, background: bool },
     Stop,
     ConfigChanged(ThreadConfig),
+    /// A citation chip was clicked: show the reply it quotes.
+    RevealItem(ItemId),
 }
 
 gpui_kit::actions!(
@@ -583,6 +586,7 @@ impl Composer {
                 content = next;
             }
         }
+        let content = tokens::with_model_chips(&content);
         self.input.update(cx, |input, cx| {
             input.set_value(content, window, cx);
             let end = input.value().len();
@@ -719,9 +723,37 @@ impl Composer {
                     (t.id, t.title.as_str(), t.project.and_then(|p| projects.get(&p).copied()), t.updated_ms)
                 });
                 items.extend(menu::rank_threads(query, threads, self.thread_id(), menu::MAX_THREAD_ROWS));
+                // Other projects by name: their folder's full path.
+                let open_path = self.workspace_project_path(cx);
+                let projects = state.projects.iter().map(|p| (p.name.as_str(), p.path.as_str()));
+                items.extend(menu::rank_projects(query, projects, open_path.as_deref(), menu::MAX_PROJECT_ROWS));
+                // Models to hand work to, and the user's other machines.
+                items.extend(menu::rank_models(query, &state.providers, menu::MAX_MODEL_ROWS));
+                let app = self.app.read(cx);
+                let active = app.active_entry().id.clone();
+                let machines: Vec<(String, String, String)> = app
+                    .hosts()
+                    .hosts
+                    .iter()
+                    .filter(|h| h.id != active)
+                    .map(|h| (h.id.clone(), h.label(), menu::machine_detail(h)))
+                    .collect();
+                items.extend(menu::rank_machines(
+                    query,
+                    machines.iter().map(|(id, name, detail)| (id.as_str(), name.as_str(), detail.as_str())),
+                    menu::MAX_MACHINE_ROWS,
+                ));
                 items
             }
         }
+    }
+
+    /// The folder of the project this composer works in, which `@` lists
+    /// files of already.
+    fn workspace_project_path(&self, cx: &App) -> Option<String> {
+        let state = self.app.read(cx).state();
+        let project = self.pull_request_project(cx)?;
+        state.projects.iter().find(|p| p.id == project).map(|p| p.path.clone())
     }
 
     /// The project `#` lists pull requests of: the thread's, or Home's pick.
@@ -841,6 +873,21 @@ impl Composer {
             Suggestion::Link(link) => {
                 self.replace_range(range, "", window, cx);
                 self.add_context(ContextChip::Link(link), window, cx);
+            }
+            // The folder's full path; where the thread works stays.
+            Suggestion::Project { path, .. } => {
+                let path = format!("{}/", path.trim_end_matches(['/', '\\']));
+                let text = trigger::mention_text(&path);
+                let token = mention_token(&path, &text);
+                self.insert_token(range, token, window, cx);
+            }
+            Suggestion::Model { instance, slug, .. } => {
+                let token = tokens::model_chip(&menu::model_mention(&instance, &slug));
+                self.insert_token(range, token, window, cx);
+            }
+            Suggestion::Machine { name, detail, .. } => {
+                self.replace_range(range, "", window, cx);
+                self.add_context(ContextChip::Machine { name, detail }, window, cx);
             }
             Suggestion::Language(language) => {
                 let text = self.input.read(cx).value();
@@ -1368,6 +1415,9 @@ impl Composer {
                 Suggestion::Link(_) => "Pull requests and issues",
                 Suggestion::Command(_) | Suggestion::Builtin(_) => "Commands",
                 Suggestion::Language(_) => "Languages",
+                Suggestion::Project { .. } => "Projects",
+                Suggestion::Model { .. } => "Models",
+                Suggestion::Machine { .. } => "Machines",
             };
             if completion.trigger.kind == TriggerKind::Mention && previous_section != Some(section) {
                 list = list.child(
@@ -1508,6 +1558,18 @@ impl Composer {
                 .child(Icon::new(Lucide::Orbit).xsmall().text_color(muted))
                 .child(div().flex_none().font_family(theme.mono_font_family.clone()).child(format!("/{}", builtin.name())))
                 .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(builtin.description(self.compaction(cx)))),
+            Suggestion::Project { name, path } => row
+                .child(Icon::new(Lucide::FolderGit2).xsmall().text_color(muted))
+                .child(div().flex_none().child(name.clone()))
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(path.clone())),
+            Suggestion::Model { name, agent, .. } => row
+                .child(Icon::new(Lucide::Bot).xsmall().text_color(muted))
+                .child(div().flex_none().child(name.clone()))
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(agent.clone())),
+            Suggestion::Machine { name, detail, .. } => row
+                .child(Icon::new(Lucide::Server).xsmall().text_color(muted))
+                .child(div().flex_none().child(name.clone()))
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(detail.clone())),
         }
     }
 
@@ -1614,6 +1676,10 @@ impl Composer {
                 .on_remove(remove);
             if let Some(kind) = kind {
                 chip = chip.tooltip(kind.tooltip());
+            }
+            // A citation leads back to the reply it quotes.
+            if let Some((_, item)) = attach::citation_target(&attachment.mime) {
+                chip = chip.on_click(cx.listener(move |_, _, _, cx| cx.emit(ComposerEvent::RevealItem(item))));
             }
             if self.pasted.contains_key(&hash) {
                 let hash = hash.clone();
@@ -1861,6 +1927,8 @@ impl Render for Composer {
                         }
                         let icon = if id.starts_with("skill:") {
                             Icon::new(Lucide::Sparkles)
+                        } else if id.starts_with("model:") {
+                            Icon::new(Lucide::Bot)
                         } else if id.ends_with('/') {
                             Icon::new(IconName::Folder)
                         } else {
@@ -1880,8 +1948,25 @@ impl Render for Composer {
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::Paperclip))
-                            .tooltip("Attach files… (or drop or paste them)")
-                            .on_click(cx.listener(|this, _, window, cx| this.attach_files(window, cx))),
+                            .tooltip("Attach files or a folder (or drop or paste them)")
+                            .dropdown_menu({
+                                let this = cx.weak_entity();
+                                move |menu, _, _| {
+                                    let (files, folder) = (this.clone(), this.clone());
+                                    menu.item(PopupMenuItem::new("Files…").icon(Icon::new(IconName::File)).on_click(
+                                        move |_, window, cx| {
+                                            let _ = files.update(cx, |this, cx| this.attach_files(window, cx));
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("Folder…").icon(Icon::new(IconName::Folder)).on_click(
+                                        move |_, window, cx| {
+                                            let _ = folder.update(cx, |this, cx| this.attach_folder(window, cx));
+                                        },
+                                    ))
+                                    .separator()
+                                    .item(PopupMenuItem::label("A folder goes in as its path; nothing is uploaded."))
+                                }
+                            }),
                     )
                     .children(self.render_plan_toggle(cx))
                     .children(self.render_stash_button(cx))

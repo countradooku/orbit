@@ -194,6 +194,8 @@ impl SidePanel {
                 ComposerEvent::ConfigChanged(config) => {
                     Command::UpdateThread { id, patch: ThreadPatch { config: Some(config.clone()), ..Default::default() } }
                 }
+                // A side chat has no citations of its own.
+                ComposerEvent::RevealItem(_) => return,
             };
             this.app.update(cx, |app, cx| app.run(command, window, cx));
             this.scroll.scroll_to_bottom();

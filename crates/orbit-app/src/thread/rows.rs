@@ -1172,13 +1172,16 @@ fn render_assistant(
             let (weak, text) = (weak.clone(), text.clone());
             let links = super::file_links::reply_links(&text);
             move |menu, _, cx| {
-                let (quote, copy, fork) = (weak.clone(), text.clone(), weak.clone());
+                let (quote, copy, fork, cite) = (weak.clone(), text.clone(), weak.clone(), weak.clone());
                 let menu = menu
                     .item(PopupMenuItem::new("Copy as Markdown").on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
                     }))
                     .item(PopupMenuItem::new("Quote in reply").on_click(move |_, window, cx| {
                         let _ = quote.update(cx, |this, cx| this.quote_reply(id, window, cx));
+                    }))
+                    .item(PopupMenuItem::new("Cite with a comment…").on_click(move |_, window, cx| {
+                        let _ = cite.update(cx, |this, cx| this.cite_reply(id, window, cx));
                     }))
                     .separator()
                     .item(PopupMenuItem::new("Fork from here").on_click(move |_, window, cx| {
@@ -1197,7 +1200,7 @@ fn render_assistant(
         // A reply that did not finish says so even without the bar.
         .when(!meta.last && !streaming, |el| el.when_some(badge, |el, label| el.child(h_flex().child(status_badge(label, theme)))))
         .when(meta.last && !streaming, |el| {
-            let (quote, fork) = (weak.clone(), weak.clone());
+            let (quote, fork, cite) = (weak.clone(), weak.clone(), weak.clone());
             el.child(
                 h_flex()
                     .h_6()
@@ -1213,6 +1216,16 @@ fn render_assistant(
                             .tooltip("Reply: quotes your selection, or the whole reply")
                             .on_click(move |_, window, cx| {
                                 let _ = quote.update(cx, |this, cx| this.quote_reply(id, window, cx));
+                            }),
+                    )
+                    .child(
+                        Button::new(("cite", id.0))
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::TextQuote)
+                            .tooltip("Cite: your selection (or the whole reply) as a quote chip with a comment")
+                            .on_click(move |_, window, cx| {
+                                let _ = cite.update(cx, |this, cx| this.cite_reply(id, window, cx));
                             }),
                     )
                     .child(

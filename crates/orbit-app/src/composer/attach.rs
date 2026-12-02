@@ -47,6 +47,12 @@ pub enum ContextChip {
     PageElement { url: Option<String>, selector: String, text: String, html: String, crop: Option<Arc<[u8]>> },
     /// A screenshot of the preview or of a region of it: an image.
     PageScreenshot { url: Option<String>, png: Arc<[u8]> },
+    /// Part of a reply cited into the message, with what the user says
+    /// about it; the chip leads back to the reply.
+    Citation { thread: ThreadId, item: ItemId, quote: String, comment: String },
+    /// Another of the user's machines (`@` by name): its name and how it is
+    /// reached, so the agent can hand work to it.
+    Machine { name: String, detail: String },
 }
 
 /// What a context attachment is, from its mime's `orbit-context` parameter.
@@ -60,6 +66,10 @@ pub enum ContextKind {
     Issue,
     /// An element picked in the preview.
     Element,
+    /// Part of a reply cited with a comment (`ContextChip::Citation`).
+    Citation,
+    /// Another machine of the user's (`ContextChip::Machine`).
+    Machine,
 }
 
 impl ContextKind {
@@ -72,6 +82,8 @@ impl ContextKind {
             ContextKind::PullRequest => "Pull request",
             ContextKind::Issue => "Issue",
             ContextKind::Element => "Page element",
+            ContextKind::Citation => "Quote",
+            ContextKind::Machine => "Machine",
         }
     }
 
@@ -84,6 +96,8 @@ impl ContextKind {
             ContextKind::PullRequest => "The pull request’s address and title; the agent can read it with gh",
             ContextKind::Issue => "The issue’s address and title, for the agent to read",
             ContextKind::Element => "An element picked in the preview: its selector and markup, for the agent to read",
+            ContextKind::Citation => "Part of a reply, with your comment on it. Click to go to the reply",
+            ContextKind::Machine => "Another of your machines: its name and how to reach it, for the agent to hand work to",
         }
     }
 
@@ -96,6 +110,8 @@ impl ContextKind {
             ContextKind::PullRequest => "text/markdown; orbit-context=pr",
             ContextKind::Issue => "text/markdown; orbit-context=issue",
             ContextKind::Element => "text/markdown; orbit-context=element",
+            ContextKind::Citation => "text/markdown; orbit-context=citation",
+            ContextKind::Machine => "text/markdown; orbit-context=machine",
         }
     }
 }
@@ -110,6 +126,8 @@ pub fn context_kind(mime: &str) -> Option<ContextKind> {
         "pr" => ContextKind::PullRequest,
         "issue" => ContextKind::Issue,
         "element" => ContextKind::Element,
+        "citation" => ContextKind::Citation,
+        "machine" => ContextKind::Machine,
         _ => return None,
     })
 }
@@ -236,6 +254,58 @@ fn element_digest(url: Option<&str>, selector: &str, text: &str, html: &str, cro
     out
 }
 
+/// A citation as the agent reads it: the quoted lines, then the comment.
+fn citation_digest(quote: &str, comment: &str) -> String {
+    let mut out = String::from("Quoted from your earlier reply in this conversation:\n\n");
+    for line in quote.trim().lines() {
+        out.push_str(if line.trim().is_empty() { ">" } else { "> " });
+        out.push_str(line);
+        out.push('\n');
+    }
+    let comment = comment.trim();
+    if !comment.is_empty() {
+        out.push('\n');
+        out.push_str(comment);
+        out.push('\n');
+    }
+    out
+}
+
+/// The mime of a citation of `item` in `thread`: the chip finds its reply
+/// from it (`citation_target`).
+fn citation_mime(thread: ThreadId, item: ItemId) -> String {
+    format!("{}; orbit-thread={}; orbit-item={}", ContextKind::Citation.mime(), thread.0, item.0)
+}
+
+/// The reply a citation's chip leads back to.
+pub fn citation_target(mime: &str) -> Option<(ThreadId, ItemId)> {
+    let param = |key: &str| {
+        mime.split(';').skip(1).find_map(|p| p.trim().strip_prefix(key)?.strip_prefix('=')?.trim().parse::<u64>().ok())
+    };
+    Some((ThreadId(param("orbit-thread")?), ItemId(param("orbit-item")?)))
+}
+
+/// What a citation's chip is called: its first words.
+fn citation_name(quote: &str) -> String {
+    const MAX: usize = 40;
+    let line = quote.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= MAX {
+        return format!("“{line}”");
+    }
+    let head: String = line.chars().take(MAX - 1).collect();
+    format!("“{}…”", head.trim_end())
+}
+
+/// A machine as the agent reads it.
+fn machine_digest(name: &str, detail: &str) -> String {
+    let mut out = format!("Another of my machines: {name}.\n");
+    if !detail.trim().is_empty() {
+        out.push_str(&format!("How it is reached: {}\n", detail.trim()));
+    }
+    out.push_str("It runs Orbit, so work can be handed to it there (`orbit --host <address>`, or over SSH).\n");
+    out
+}
+
 /// The title a context chip shows for an attachment named `name`: a picked
 /// element by its selector, without the file's extension.
 pub fn context_title(name: &str, kind: ContextKind) -> &str {
@@ -313,6 +383,14 @@ impl Composer {
                 let name = format!("screenshot-{}.png", page_stem(url.as_deref()));
                 self.store_png(name, &png, cx);
             }
+            ContextChip::Citation { thread, item, quote, comment } => {
+                let body = citation_digest(&quote, &comment);
+                self.store_bytes(citation_name(&quote), citation_mime(thread, item), body.into_bytes(), None, cx);
+            }
+            ContextChip::Machine { name, detail } => {
+                let body = machine_digest(&name, &detail);
+                self.store_bytes(name, ContextKind::Machine.mime().into(), body.into_bytes(), None, cx);
+            }
         }
     }
 
@@ -359,6 +437,30 @@ impl Composer {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else { return };
             let _ = this.update(cx, |this, cx| this.attach_paths(paths, cx));
+        })
+        .detach();
+    }
+
+    /// Attach's Folder…: a folder's path goes in as a mention (relative
+    /// inside the workspace, absolute outside it); nothing is uploaded, the
+    /// agent reads the folder where it is.
+    pub(super) fn attach_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Add folder".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let root = this.workspace_root(cx);
+                for path in paths {
+                    let mention = folder_mention(&path, root.as_deref());
+                    this.add_context(ContextChip::Path(mention), window, cx);
+                }
+                this.focus_input_now(window, cx);
+            });
         })
         .detach();
     }
@@ -647,7 +749,9 @@ impl Composer {
                     handled = true;
                 }
                 // Mentions in it become chips once it is in (`tokens`).
-                ClipboardEntry::String(text) => self.chip_after_paste |= text.text().contains('@'),
+                ClipboardEntry::String(text) => {
+                    self.chip_after_paste |= text.text().contains('@') || text.text().contains("model:")
+                }
             }
         }
         handled
@@ -676,6 +780,15 @@ impl Composer {
     }
 }
 
+/// How a picked folder is mentioned: relative inside the workspace,
+/// absolute outside it, with a trailing `/` either way.
+fn folder_mention(path: &Path, root: Option<&Path>) -> String {
+    match root.and_then(|root| relative_to(path, root)) {
+        Some(rel) => format!("{rel}/"),
+        None => format!("{}/", path.display().to_string().trim_end_matches(['/', '\\'])),
+    }
+}
+
 /// `path` relative to `root`, `/`-separated, if it is inside it.
 fn relative_to(path: &Path, root: &Path) -> Option<String> {
     let path = dunce_like(path);
@@ -697,7 +810,7 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        ContextKind, comment_digest, context_kind, context_title, element_digest, element_name, file_stem, link_digest, mime_for,
+        ContextKind, citation_digest, citation_mime, citation_name, citation_target, comment_digest, machine_digest, context_kind, context_title, element_digest, element_name, file_stem, link_digest, mime_for,
         page_stem, relative_to, size_label, terminal_digest,
     };
 
@@ -731,6 +844,22 @@ mod tests {
     }
 
     #[test]
+    fn citations_quote_the_reply_and_lead_back_to_it() {
+        use orbit_proto::{ItemId, ThreadId};
+        let digest = citation_digest("First line\n\nSecond line\n", " Why this? ");
+        assert_eq!(digest, "Quoted from your earlier reply in this conversation:\n\n> First line\n>\n> Second line\n\nWhy this?\n");
+        assert!(!citation_digest("x", "  ").ends_with("\n\n"), "no comment, no empty paragraph");
+        let mime = citation_mime(ThreadId(4), ItemId(77));
+        assert_eq!(context_kind(&mime), Some(ContextKind::Citation));
+        assert_eq!(citation_target(&mime), Some((ThreadId(4), ItemId(77))));
+        assert_eq!(citation_target(ContextKind::Machine.mime()), None);
+        assert_eq!(citation_name("Use   the\nv2 API"), "“Use the v2 API”");
+        assert_eq!(citation_name(&"word ".repeat(20)).chars().count(), 42);
+        assert_eq!(context_kind(ContextKind::Machine.mime()), Some(ContextKind::Machine));
+        assert!(machine_digest("Build box", "SSH dev@box").contains("How it is reached: SSH dev@box"));
+    }
+
+    #[test]
     fn picked_elements_read_well_and_have_short_names() {
         let digest = element_digest(Some("http://localhost:3000/"), "#go", " Go\nnow ", "<button id=\"go\">Go</button>", true);
         assert_eq!(
@@ -750,6 +879,14 @@ mod tests {
         assert_eq!(page_stem(None), "preview");
         assert_eq!(context_title("#go.md", ContextKind::Element), "#go");
         assert_eq!(context_title("terminal-selection.md", ContextKind::Terminal), "terminal-selection.md");
+    }
+
+    #[test]
+    fn picked_folders_are_mentioned_relative_inside_the_workspace() {
+        let root = Path::new("/home/me/repo");
+        assert_eq!(super::folder_mention(Path::new("/home/me/repo/src/engine"), Some(root)), "src/engine/");
+        assert_eq!(super::folder_mention(Path::new("/home/me/other/"), Some(root)), "/home/me/other/");
+        assert_eq!(super::folder_mention(Path::new("/tmp/x"), None), "/tmp/x/");
     }
 
     #[test]

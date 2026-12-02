@@ -88,6 +88,8 @@ fn context_label(a: &Attachment, kind: ContextKind) -> String {
         ContextKind::PullRequest | ContextKind::Issue if !a.name.trim().is_empty() => a.name.clone(),
         // The selector, as named when it was picked.
         ContextKind::Element => crate::composer::context_title(&a.name, kind).to_owned(),
+        // A quote by its first words, a machine by its name.
+        ContextKind::Citation | ContextKind::Machine if !a.name.trim().is_empty() => a.name.clone(),
         _ => kind.label().to_owned(),
     }
 }
@@ -101,6 +103,8 @@ fn context_icon(kind: ContextKind) -> Icon {
         ContextKind::PullRequest => Icon::new(Lucide::GitPullRequest),
         ContextKind::Issue => Icon::new(Lucide::CircleDot),
         ContextKind::Element => Icon::new(Lucide::SquareDashedMousePointer),
+        ContextKind::Citation => Icon::new(Lucide::TextQuote),
+        ContextKind::Machine => Icon::new(Lucide::Server),
     }
 }
 
