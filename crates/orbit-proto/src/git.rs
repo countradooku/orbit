@@ -75,6 +75,28 @@ pub enum GitCommand {
     /// Opens a pull request for the checkout's branch (pushing it first).
     /// Replies `Reply::PullRequest`.
     PullRequest { thread: ThreadId, title: String, body: String },
+    /// How the project's new worktrees are made: the repositories in its
+    /// folder (for a folder holding several) and what its checked-in file
+    /// says. Replies [`GitReply::ProjectWorktree`].
+    ProjectWorktree { project: ProjectId },
+}
+
+/// What [`GitCommand::ProjectWorktree`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ProjectWorktreeInfo {
+    /// The project folder is a repository itself.
+    pub repo: bool,
+    /// The repositories one or two folders down (a folder holding several).
+    pub repos: Vec<WorkspaceRepo>,
+    /// The checked-in commands that make and remove worktrees.
+    pub create: Option<String>,
+    pub remove: Option<String>,
+    pub submodules: Option<crate::prefs::Submodules>,
+    /// The checked-in sparse-checkout pattern file.
+    pub sparse_file: Option<String>,
+    /// Repositories the checked-in file leaves out.
+    pub ignored: Vec<String>,
 }
 
 impl GitCommand {
@@ -95,7 +117,7 @@ impl GitCommand {
             | GitCommand::PublishRepo { thread, .. }
             | GitCommand::PullRequest { thread, .. }
             | GitCommand::InRepo { thread, .. } => Some(*thread),
-            GitCommand::Init { .. } => None,
+            GitCommand::Init { .. } | GitCommand::ProjectWorktree { .. } => None,
         }
     }
 }
@@ -180,6 +202,7 @@ pub enum GitReply {
     Progress(Option<GitProgress>),
     Hooks(Vec<RepoHook>),
     Repos(Vec<WorkspaceRepo>),
+    ProjectWorktree(Box<ProjectWorktreeInfo>),
 }
 
 /// A branch as the branch selector shows it.

@@ -346,7 +346,13 @@ impl Render for WorkspacePicker {
             _ if self.loading_branches => Spinner::new().xsmall().into_any_element(),
             _ => div().into_any_element(),
         });
-        h_flex().gap_1().child(self.render_menu_button(cx)).children(base)
+        // A folder holding several repositories: which ones the worktree
+        // checks out.
+        let repos = (self.place == Place::NewWorktree)
+            .then_some(self.project)
+            .flatten()
+            .and_then(|project| super::worktree_prefs::repo_control(&self.app, project, cx));
+        h_flex().gap_1().child(self.render_menu_button(cx)).children(base).children(repos)
     }
 }
 

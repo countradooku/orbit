@@ -56,6 +56,11 @@ pub fn open(project: Option<ProjectId>, window: &mut Window, cx: &mut App) {
     crate::settings::open_at(PAGE_TITLE, window, cx);
 }
 
+/// The project the page shows.
+pub(super) fn selected_project(app: &Entity<AppState>, cx: &App) -> Option<ProjectId> {
+    selected(app, cx)
+}
+
 fn selected(app: &Entity<AppState>, cx: &App) -> Option<ProjectId> {
     let state = app.read(cx).state();
     let picked = cx.try_global::<Model>().and_then(|m| m.selected);
@@ -255,6 +260,7 @@ pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
             .keywords(["variables", "env"])
             .disabled(none),
         ]),
+        super::worktree_prefs::group(app, none, is_repo),
         SettingGroup::new().title("Configuration in the repository").item(
             SettingItem::new("Import", import_field(app.clone()))
                 .description(

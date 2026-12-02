@@ -232,6 +232,36 @@ impl Orchestrator {
                 self.repo_override = None;
                 outcome
             }
+            GitCommand::ProjectWorktree { project } => {
+                let root = self.store.project(project).map(|p| PathBuf::from(&p.path)).ok_or("That project no longer exists.")?;
+                Ok(deferred(async move {
+                    let (file, found) = tokio::task::spawn_blocking({
+                        let root = root.clone();
+                        move || (super::workspaces::layout::checked_in(&root), workspace_repos(&root))
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    let mut repos = Vec::new();
+                    for rel in found.into_iter().filter(|r| !r.is_empty()) {
+                        let status = git.status(&root.join(&rel)).await.ok();
+                        repos.push(WorkspaceRepo {
+                            branch: status.as_ref().and_then(|s| s.branch.clone()),
+                            changed: status.as_ref().map_or(0, |s| s.files.len() as u32),
+                            path: rel,
+                            ..Default::default()
+                        });
+                    }
+                    Ok(Reply::Git(GitReply::ProjectWorktree(Box::new(ProjectWorktreeInfo {
+                        repo: root.join(".git").exists(),
+                        repos,
+                        create: file.create,
+                        remove: file.remove,
+                        submodules: file.submodules,
+                        sparse_file: file.sparse_file,
+                        ignored: file.ignore_repositories,
+                    }))))
+                }))
+            }
             GitCommand::Repos { thread } => {
                 let record = self.store.thread(thread).cloned().ok_or("That thread no longer exists.")?;
                 let workspace = self.workspace_dir(&record);
