@@ -90,8 +90,15 @@ impl Section {
     }
 
     /// The section a thread is listed in; with the Working section off
-    /// (`working` false), threads at work stay in Recent.
-    fn of(thread: &Thread, working: bool) -> Section {
+    /// (`working` false), threads at work stay in Recent. One with a
+    /// watched pull request counts as working while nothing else needs the
+    /// user.
+    fn of(thread: &Thread, working: bool, watched: &std::collections::HashSet<ThreadId>) -> Section {
+        let section = Self::of_thread(thread, working);
+        if working && section == Section::Recent && watched.contains(&thread.id) { Section::Working } else { section }
+    }
+
+    fn of_thread(thread: &Thread, working: bool) -> Section {
         if thread.settled_ms.is_some() {
             return Section::Settled;
         }
@@ -747,6 +754,7 @@ impl Sidebar {
         // Side chats belong to their thread's panel; the filter keeps the
         // chosen projects (0: threads without one).
         let lifecycle = &state.threads_state;
+        let watched = &state.watched;
         let prefs = &lifecycle.prefs;
         // Threads with a hidden tag stay out (Settings › Threads).
         let mut threads: Vec<&Thread> = state
@@ -765,7 +773,7 @@ impl Sidebar {
         let first_build = self.sections.is_empty();
         let mut arrived: HashMap<ThreadId, bool> = HashMap::new();
         for thread in &threads {
-            let section = Section::of(thread, working_on);
+            let section = Section::of(thread, working_on, watched);
             match self.sections.insert(thread.id, section) {
                 Some(previous) if previous != section && !first_build => {
                     arrived.insert(thread.id, previous < section);
@@ -831,7 +839,7 @@ impl Sidebar {
             }
         } else {
             for section in [Section::Pinned, Section::NeedsYou, Section::Working, Section::Recent, Section::Snoozed, Section::Settled] {
-                let mut in_section: Vec<&&Thread> = threads.iter().filter(|t| Section::of(t, working_on) == section).collect();
+                let mut in_section: Vec<&&Thread> = threads.iter().filter(|t| Section::of(t, working_on, watched) == section).collect();
                 // While a thread is dragged, the sections it can go to show
                 // even when empty, so it can be pinned, unpinned or settled.
                 let drop_zone = self.drag.is_some() && matches!(section, Section::Pinned | Section::Recent | Section::Settled);
@@ -1333,7 +1341,7 @@ impl Sidebar {
         if self.by_project {
             changed |= self.closed_projects.remove(&thread.project);
         } else {
-            let section = Section::of(&thread, prefs::get(cx).working_section);
+            let section = Section::of(&thread, prefs::get(cx).working_section, &self.app.read(cx).state().watched);
             if !self.is_open(section) {
                 if section.open_by_default() {
                     self.closed_sections.remove(&section);
@@ -2964,8 +2972,8 @@ mod tests {
     fn with_the_working_section_off_working_threads_stay_in_recent() {
         use super::Section;
         let working = Thread { status: orbit_proto::ThreadStatus::Running, ..Default::default() };
-        assert_eq!(Section::of(&working, true), Section::Working);
-        assert_eq!(Section::of(&working, false), Section::Recent);
+        assert_eq!(Section::of_thread(&working, true), Section::Working);
+        assert_eq!(Section::of_thread(&working, false), Section::Recent);
     }
 
     #[test]

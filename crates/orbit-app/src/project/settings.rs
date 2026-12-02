@@ -291,6 +291,9 @@ pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
         ),
         super::setup::new_project_group(app),
         super::setup::machines_group(app),
+    ])
+    .groups(crate::forge::project_prefs::groups(id, cx))
+    .groups([
         SettingGroup::new().title("Archive or remove").items([
             SettingItem::new(
                 "Archived",

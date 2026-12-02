@@ -652,7 +652,7 @@ pub(super) fn diffs() -> SettingPage {
 
 /// Hosts and issue trackers. Stored by the engine in their own file, not
 /// with these settings, so tokens never travel in the logged settings.
-pub(super) fn integrations() -> SettingPage {
+pub(super) fn integrations(cx: &App) -> SettingPage {
     use crate::forge::integrations::{get as integ, update as set_integ};
     SettingPage::new(nav::INTEGRATIONS).groups([
         SettingGroup::new().title("GitLab").item(
@@ -668,7 +668,7 @@ pub(super) fn integrations() -> SettingPage {
                 "API key",
                 text_field("lin_api_…", true, |cx| integ(cx).linear_api_key.clone(), |v, cx| set_integ(cx, |s| s.linear_api_key = v)),
             )
-            .description("A personal API key from Linear › Settings › Security & access. Orbit reads the issues assigned to you and the ones you search for; it never changes them. A 1Password reference (op://vault/item/field) works too: Orbit reads it with the op CLI when it needs it.")
+            .description("A personal API key from Linear › Settings › Security & access. Orbit lists and searches your issues, and comments, moves and opens them when you ask. A 1Password reference (op://vault/item/field) works too: Orbit reads it with the op CLI when it needs it.")
             .keywords(["linear", "token", "issues"]),
         ),
         SettingGroup::new().title("Jira").items([
@@ -693,6 +693,8 @@ pub(super) fn integrations() -> SettingPage {
             .description("Create one at id.atlassian.com › Security › API tokens (Cloud) or in Jira › Profile › Personal access tokens. Stored in Orbit’s data folder and never written to logs; or write a 1Password reference (op://vault/item/field).")
             .keywords(["jira", "token", "pat"]),
         ]),
+        crate::forge::project_prefs::accounts_group(TrackerKind::Linear, cx),
+        crate::forge::project_prefs::accounts_group(TrackerKind::Jira, cx),
     ])
 }
 

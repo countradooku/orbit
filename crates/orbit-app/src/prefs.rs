@@ -121,6 +121,9 @@ pub struct ShellPrefs {
     pub row_layout: crate::row_layout::StoredRowLayout,
     /// SnapShot: the global capture shortcut and its feedback (`crate::snapshot`).
     pub snapshot: crate::snapshot::SnapshotPrefs,
+    /// What other machines may do through this one's host sign-in, by
+    /// machine (`crate::forge::hosts::Routing`).
+    pub pr_routing: Vec<(String, crate::forge::hosts::Routing)>,
 }
 
 /// Where a web link clicked in a reply opens.
@@ -298,6 +301,7 @@ impl Default for ShellPrefs {
             sidebar_hidden: false,
             row_layout: Default::default(),
             snapshot: Default::default(),
+            pr_routing: Vec::new(),
         }
     }
 }

@@ -21,6 +21,8 @@ pub(crate) struct Call<'a> {
     pub args: Vec<String>,
     pub stdin: Option<&'a [u8]>,
     pub timeout: Duration,
+    /// Variables set for this call (a token for the chosen account).
+    pub env: &'a [(String, String)],
 }
 
 pub(crate) struct Output {
@@ -74,6 +76,9 @@ pub(crate) async fn run(permits: &Semaphore, call: Call<'_>) -> Result<Output, F
         .env("NO_COLOR", "1")
         .env("CLICOLOR", "0")
         .env("GIT_TERMINAL_PROMPT", "0");
+    for (key, value) in call.env {
+        cmd.env(key, value);
+    }
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;

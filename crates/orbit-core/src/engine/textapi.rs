@@ -81,6 +81,79 @@ pub(crate) async fn generate(settings: &TextGenSettings, model: &str, prompt: &s
     if text.is_empty() { Err(format!("{name} answered with nothing.")) } else { Ok(text) }
 }
 
+/// The generator a model choice names (`<generator id>:<model>`, an
+/// enabled one), as settings for [`generate`], with the bare model.
+pub(crate) fn pick_generator(settings: &TextGenSettings, model: &str) -> Option<(TextGenSettings, String)> {
+    let (id, rest) = model.split_once(':')?;
+    let g = settings.generators.iter().find(|g| g.enabled && g.id == id.trim())?;
+    let rest = rest.trim();
+    let model = if rest.is_empty() { g.backend.default_model().to_owned() } else { rest.to_owned() };
+    Some((generator_settings(g), model))
+}
+
+fn generator_settings(g: &TextGenerator) -> TextGenSettings {
+    TextGenSettings { backend: g.backend, endpoint: g.endpoint.clone(), api_key: g.api_key.clone(), ..Default::default() }
+}
+
+/// [`generate`] after reading a key kept as a secret reference
+/// (`op://…`, `env:NAME`).
+pub(crate) async fn generate_resolved(mut settings: TextGenSettings, model: &str, prompt: &str) -> Result<String, String> {
+    if crate::secrets::is_reference(&settings.api_key) {
+        settings.api_key = crate::secrets::resolve_async(&settings.api_key).await?;
+    }
+    generate(&settings, model, prompt).await
+}
+
+/// The models a generator offers (`""` is the main one): its `/models`
+/// list, names sorted.
+pub(crate) async fn list_models(settings: &TextGenSettings, generator: &str) -> Result<Vec<String>, String> {
+    let mut api = if generator.is_empty() {
+        settings.clone()
+    } else {
+        let g = settings.generators.iter().find(|g| g.id == generator).ok_or("That generator no longer exists.")?;
+        generator_settings(g)
+    };
+    if api.backend == TextBackend::Agent {
+        return Err("A coding agent writes with its own models; name one as agent/model.".into());
+    }
+    if crate::secrets::is_reference(&api.api_key) {
+        api.api_key = crate::secrets::resolve_async(&api.api_key).await?;
+    }
+    if api.backend.needs_key() && api.api_key.is_empty() {
+        return Err(format!("Add your {} API key first.", api.backend.label()));
+    }
+    let mut headers = Vec::new();
+    match api.backend {
+        TextBackend::Anthropic => {
+            headers.push(("x-api-key", api.api_key.clone()));
+            headers.push(("anthropic-version", "2023-06-01".to_owned()));
+        }
+        _ if !api.api_key.is_empty() => headers.push(("authorization", format!("Bearer {}", api.api_key))),
+        _ => {}
+    }
+    let url = format!("{}/models", api.endpoint());
+    let response = http::send_with("GET", &url, &headers, None, Duration::from_secs(20)).await.map_err(|e| e.to_string())?;
+    if response.status != 200 {
+        return Err(format!("{} answered HTTP {} for its model list.", api.backend.label(), response.status));
+    }
+    let value: Value = sonic_rs::from_slice(&response.body).map_err(|_| "The model list couldn’t be read.".to_owned())?;
+    Ok(model_names(&value))
+}
+
+/// `data[].id` (OpenAI, Anthropic, OpenRouter, LM Studio) or
+/// `models[].name` (Ollama's own list), sorted and deduplicated.
+pub(crate) fn model_names(v: &Value) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (list, key) in [("data", "id"), ("models", "name")] {
+        if let Some(items) = v.get(list).and_then(|d| d.as_array()) {
+            names.extend(items.iter().filter_map(|m| m.get(key).and_then(|x| x.as_str()).map(str::to_owned)));
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 fn quote(text: &str) -> String {
     sonic_rs::to_string(text).unwrap_or_else(|_| "\"\"".into())
 }
@@ -132,6 +205,34 @@ pub(crate) mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
+
+    #[test]
+    fn a_named_generator_is_picked_by_its_id() {
+        let mut settings = TextGenSettings::default();
+        settings.generators.push(TextGenerator {
+            id: "local".into(),
+            name: "Ollama".into(),
+            enabled: true,
+            backend: TextBackend::Compatible,
+            ..Default::default()
+        });
+        let (api, model) = pick_generator(&settings, "local:qwen3").unwrap();
+        assert_eq!((api.backend, model.as_str()), (TextBackend::Compatible, "qwen3"));
+        assert_eq!(pick_generator(&settings, "local:").unwrap().1, "llama3.2");
+        assert!(pick_generator(&settings, "claude/sonnet").is_none());
+        settings.generators[0].enabled = false;
+        assert!(pick_generator(&settings, "local:qwen3").is_none(), "a disabled generator isn’t used");
+        let v: Value = sonic_rs::from_str(r#"{"data":[{"id":"b"},{"id":"a"}],"models":[{"name":"a"}]}"#).unwrap();
+        assert_eq!(model_names(&v), vec!["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn models_are_listed_from_the_endpoint() {
+        let (address, request) = serve_once(200, r#"{"data":[{"id":"gpt-4.1"},{"id":"gpt-4o-mini"}]}"#).await;
+        let settings = TextGenSettings { backend: TextBackend::Compatible, endpoint: address, ..Default::default() };
+        assert_eq!(list_models(&settings, "").await.unwrap(), vec!["gpt-4.1", "gpt-4o-mini"]);
+        assert!(request.await.unwrap().starts_with("GET /v1/models"));
+    }
 
     /// A one-request HTTP server on loopback that answers `status` and
     /// `body`, and hands back the request it got.

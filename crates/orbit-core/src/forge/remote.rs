@@ -7,11 +7,16 @@ use orbit_proto::{ForgeKind, ForgeRepo};
 /// and Azure DevOps' `_git` and `v3/` forms. `None` for local paths and
 /// hosts Orbit cannot place.
 pub fn parse_remote(remote: &str, url: &str) -> Option<ForgeRepo> {
+    parse_remote_known(remote, url, &[])
+}
+
+/// [`parse_remote`] with hosts whose kind Settings names.
+pub fn parse_remote_known(remote: &str, url: &str, known: &[(String, ForgeKind)]) -> Option<ForgeRepo> {
     let url = url.trim();
     let (host, path) = split_url(url)?;
     let host = host.to_ascii_lowercase();
     let path = path.trim_matches('/').trim_end_matches(".git").trim_end_matches('/');
-    let kind = kind_for_host(&host)?;
+    let kind = known.iter().find(|(h, _)| h.eq_ignore_ascii_case(&host)).map(|(_, k)| *k).or_else(|| kind_for_host(&host))?;
     let (path, web_url) = match kind {
         ForgeKind::AzureDevOps => azure_path(&host, path)?,
         _ => {
@@ -51,6 +56,11 @@ pub fn kind_for_host(host: &str) -> Option<ForgeKind> {
     } else {
         None
     }
+}
+
+/// The host a URL or remote names.
+pub fn parse_host(url: &str) -> Option<String> {
+    split_url(url.trim()).map(|(host, _)| host.to_ascii_lowercase())
 }
 
 /// `(host, path)` of a remote URL.
@@ -94,7 +104,13 @@ fn azure_path(host: &str, path: &str) -> Option<(String, String)> {
 /// pull requests go in a fork workflow only when the user asks for it, so
 /// `origin` wins, then the first remote on a known host.
 pub fn pick_remote(remotes: &[(String, String)]) -> Option<ForgeRepo> {
-    let parsed: Vec<ForgeRepo> = remotes.iter().filter_map(|(name, url)| parse_remote(name, url)).collect();
+    pick_remote_known(remotes, &[])
+}
+
+/// [`pick_remote`], also recognising the hosts in `known` (self-hosted
+/// ones named in Settings) whatever their names say.
+pub fn pick_remote_known(remotes: &[(String, String)], known: &[(String, ForgeKind)]) -> Option<ForgeRepo> {
+    let parsed: Vec<ForgeRepo> = remotes.iter().filter_map(|(name, url)| parse_remote_known(name, url, known)).collect();
     parsed.iter().find(|r| r.remote == "origin").or(parsed.first()).cloned()
 }
 

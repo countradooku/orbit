@@ -51,6 +51,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     ArrowUp, ArrowDown, ArchiveRestore, FolderInput,
     // Pull requests and issues: reactions, labels, reviewers.
     FaceSlightlySmilingPlus, Tag, Users,
+    // Pull request lists and pages: order, saved views, sections, guides, triage.
+    Rows3, ArrowUpDown, Bookmark, Signpost, Bug, CircleCheckBig,
     // Review: files a pull brought in, a diff cut at the size limit.
     GitPullRequestArrow, TriangleAlert,
     // Settings: rows a managed policy locks.

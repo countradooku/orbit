@@ -1413,3 +1413,102 @@ mod tests {
         }
     }
 }
+
+/// The forge's own files before per-host settings, more tracker accounts,
+/// named text generators and per-project overrides: `integrations.bin`
+/// versions 1 to 3 and `source-control.bin` version 1.
+pub mod forge_files_v1 {
+    use bitcode::{Decode, Encode};
+
+    use crate::forge::{TextBackend, TextTaskKind, WritingStyle};
+
+    #[derive(Clone, Default, PartialEq, Eq, Encode, Decode, wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct IntegrationSettings {
+        pub glab_binary: String,
+        pub linear_api_key: String,
+        pub jira_url: String,
+        pub jira_email: String,
+        pub jira_api_token: String,
+    }
+
+    impl From<IntegrationSettings> for crate::forge::IntegrationSettings {
+        fn from(old: IntegrationSettings) -> Self {
+            Self {
+                glab_binary: old.glab_binary,
+                linear_api_key: old.linear_api_key,
+                jira_url: old.jira_url,
+                jira_email: old.jira_email,
+                jira_api_token: old.jira_api_token,
+                ..Default::default()
+            }
+        }
+    }
+
+    #[derive(Clone, Default, PartialEq, Eq, Encode, Decode, wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct TextGenSettings {
+        pub backend: TextBackend,
+        pub endpoint: String,
+        pub api_key: String,
+        pub model: String,
+        pub task_models: Vec<(TextTaskKind, String)>,
+        pub style: WritingStyle,
+        pub instructions: String,
+        pub follow_templates: bool,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Encode, Decode, wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct SourceControlSettings {
+        pub auto_fetch: bool,
+        pub fetch_interval_secs: u32,
+        pub worktrees_from_remote: bool,
+        pub remove_agent_credits: bool,
+        pub text: TextGenSettings,
+    }
+
+    impl From<SourceControlSettings> for crate::forge::SourceControlSettings {
+        fn from(old: SourceControlSettings) -> Self {
+            let t = old.text;
+            Self {
+                auto_fetch: old.auto_fetch,
+                fetch_interval_secs: old.fetch_interval_secs,
+                worktrees_from_remote: old.worktrees_from_remote,
+                remove_agent_credits: old.remove_agent_credits,
+                text: crate::forge::TextGenSettings {
+                    backend: t.backend,
+                    endpoint: t.endpoint,
+                    api_key: t.api_key,
+                    model: t.model,
+                    task_models: t.task_models,
+                    style: t.style,
+                    instructions: t.instructions,
+                    follow_templates: t.follow_templates,
+                    generators: Vec::new(),
+                },
+                ..Default::default()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn old_forge_files_read_into_the_new_layouts() {
+            let old = IntegrationSettings { linear_api_key: "lin".into(), jira_url: "https://a.atlassian.net".into(), ..Default::default() };
+            let back: IntegrationSettings = crate::decode(&crate::encode(&old)).unwrap();
+            let new: crate::forge::IntegrationSettings = back.into();
+            assert_eq!((new.linear_api_key.as_str(), new.jira_url.as_str()), ("lin", "https://a.atlassian.net"));
+            assert!(new.hosts.is_empty());
+            let old = SourceControlSettings {
+                auto_fetch: false,
+                fetch_interval_secs: 60,
+                worktrees_from_remote: true,
+                remove_agent_credits: true,
+                text: TextGenSettings { model: "m".into(), ..Default::default() },
+            };
+            let new: crate::forge::SourceControlSettings = crate::decode::<SourceControlSettings>(&crate::encode(&old)).unwrap().into();
+            assert!(!new.auto_fetch && new.remove_agent_credits && new.text.model == "m" && new.projects.is_empty());
+        }
+    }
+}

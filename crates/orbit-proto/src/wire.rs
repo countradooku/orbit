@@ -224,6 +224,9 @@ pub enum Event {
     /// The host's agent preferences changed, or background activity paused
     /// or resumed. Ephemeral; the latest state is in the snapshot.
     AgentPrefs(Box<crate::agent_prefs::AgentPrefsState>),
+    /// The threads with a watched pull request (sent when it changes and
+    /// on each watch round). Ephemeral.
+    WatchedThreads(Vec<ThreadId>),
 }
 
 impl Event {
@@ -259,6 +262,7 @@ impl Event {
                 | Event::ProjectSetup { .. }
                 | Event::ProjectDefaults(_)
                 | Event::AgentPrefs(_)
+                | Event::WatchedThreads(_)
         )
     }
 }
@@ -564,6 +568,10 @@ pub enum Command {
     /// [`crate::agent_prefs::AgentPrefsCommand`]. Replies
     /// [`Reply::AgentPrefs`].
     AgentPrefs(crate::agent_prefs::AgentPrefsCommand),
+    /// Runs a forge command against `repo` through this machine's own
+    /// sign-in, for another machine that can't reach the host (pull
+    /// request routing). Commands that need a checkout are refused.
+    ForgeOnRepo { repo: Box<crate::forge::ForgeRepo>, command: Box<ForgeCommand> },
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).

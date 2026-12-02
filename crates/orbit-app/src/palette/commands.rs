@@ -200,6 +200,7 @@ pub fn all(ctx: &Ctx) -> Vec<Def> {
         action("What’s new", IconName::Info, "release notes changelog", crate::update::ShowWhatsNew),
         action("About Orbit", IconName::Info, "version build commit help", crate::diagnostics::ShowAbout),
         action("Collect diagnostics…", Lucide::LifeBuoy, "logs crash report support bug help", crate::diagnostics::CollectDiagnostics),
+        action("Triage a problem with Orbit…", Lucide::Bug, "bug report triage problem logs source help", crate::forge::triage::TriageProblem),
         action("Run setup again…", Lucide::ListChecks, "onboarding welcome first run guide", crate::onboarding::RunSetup),
         action("Quit Orbit", IconName::WindowClose, "exit", Quit),
     ]);

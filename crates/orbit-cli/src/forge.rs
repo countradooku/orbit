@@ -99,8 +99,31 @@ fn tracker(name: &str) -> TrackerKind {
         "gitlab" => TrackerKind::GitLab,
         "linear" => TrackerKind::Linear,
         "jira" => TrackerKind::Jira,
+        "forgejo" => TrackerKind::Forgejo,
+        "azure" => TrackerKind::AzureDevOps,
         _ => TrackerKind::GitHub,
     }
+}
+
+/// A comma list as trimmed, non-empty items.
+fn list(args: &Map<String, Value>, name: &str) -> Vec<String> {
+    s(args, name).unwrap_or_default().split(',').map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect()
+}
+
+/// The pull request's detail read now (for pins and thread ids).
+async fn detail(conn: &Conn, project: ProjectId, number: u64) -> Result<PullRequestDetail, CliError> {
+    match forge(conn, ForgeCommand::PullRequest { project, number, refresh: true }).await? {
+        Reply::Forge(ForgeReply::PullRequest(detail)) => Ok(*detail),
+        _ => Err(unexpected()),
+    }
+}
+
+async fn edit_pr(conn: &Conn, project: ProjectId, number: u64, edit: PrEdit) -> Result<Reply, CliError> {
+    forge(conn, ForgeCommand::EditPullRequest { project, number, edit }).await
+}
+
+fn comment_json(c: &Comment) -> Value {
+    json!({"id": c.id, "author": c.author, "body": c.body, "path": c.path, "line": c.line, "editable": c.editable})
 }
 
 /// `--tracker`, else the project's own host (GitHub or GitLab).
@@ -110,9 +133,9 @@ async fn tracker_for(conn: &Conn, args: &Map<String, Value>, project: Option<Pro
     }
     let Some(project) = project else { return Ok(TrackerKind::GitHub) };
     if let Reply::Forge(ForgeReply::Info(info)) = forge(conn, ForgeCommand::Info { project }).await?
-        && info.repo.as_ref().is_some_and(|r| r.kind == ForgeKind::GitLab)
+        && let Some(kind) = info.repo.as_ref().and_then(|r| TrackerKind::of_host(r.kind))
     {
-        return Ok(TrackerKind::GitLab);
+        return Ok(kind);
     }
     Ok(TrackerKind::GitHub)
 }
@@ -238,11 +261,20 @@ pub async fn run(ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Value
                 .iter()
                 .map(|r| json!({"author": r.author, "state": word(r.state), "body": r.body}))
                 .collect::<Vec<_>>());
-            value["comments"] = json!(detail
-                .comments
+            value["comments"] = json!(detail.comments.iter().map(comment_json).collect::<Vec<_>>());
+            value["threads"] = json!(detail
+                .threads
                 .iter()
-                .map(|c| json!({"author": c.author, "body": c.body, "path": c.path, "line": c.line}))
+                .map(|t| json!({
+                    "id": t.id,
+                    "path": t.path,
+                    "line": t.line,
+                    "resolved": t.resolved,
+                    "outdated": t.outdated,
+                    "comments": t.comments.iter().map(comment_json).collect::<Vec<_>>(),
+                }))
                 .collect::<Vec<_>>());
+            value["commits"] = json!(detail.commits.iter().map(|c| json!({"sha": c.sha, "title": c.title, "author": c.author})).collect::<Vec<_>>());
             let mut human = format!(
                 "#{} {}\n{} → {} · {} · {} · +{} -{} · {}\n{}",
                 detail.pr.number,
@@ -276,14 +308,13 @@ pub async fn run(ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Value
                 _ => MergeMethod::Squash,
             };
             let auto = flag(args, "auto");
-            let command = ForgeCommand::Merge {
-                project,
-                number,
-                method,
-                auto,
-                delete_branch: flag(args, "delete-branch"),
-                head_sha: String::new(),
+            // Pinned to the head read now: commits pushed since aren't merged unseen.
+            let head_sha = match s(args, "head") {
+                Some(head) => head.to_owned(),
+                None if auto => String::new(),
+                None => detail(conn, project, number).await?.head_sha,
             };
+            let command = ForgeCommand::Merge { project, number, method, auto, delete_branch: flag(args, "delete-branch"), head_sha };
             forge(conn, command).await?;
             let human = if auto { format!("Auto-merge is on for #{number}.") } else { format!("Merged #{number}.") };
             Ok(Outcome::ok(json!({"number": number, "auto": auto, "method": word(method)}), human))
@@ -351,6 +382,199 @@ pub async fn run(ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Value
             let mut outcome = links_outcome(&states);
             outcome.human = Some(format!("{} {key}.\n{}", if watch { "Watching" } else { "Stopped watching" }, outcome.human.unwrap_or_default()));
             Ok(outcome)
+        }
+        ["pr", "create"] => {
+            let thread = link_thread(ctx, conn, args)?;
+            let title = s(args, "title").ok_or_else(|| CliError::usage("Give the pull request a --title."))?.to_owned();
+            let command = ForgeCommand::OpenPullRequest {
+                thread,
+                title,
+                body: s(args, "body").unwrap_or_default().to_owned(),
+                draft: flag(args, "draft"),
+                base: s(args, "base").unwrap_or_default().to_owned(),
+            };
+            let Reply::Text(url) = forge(conn, command).await? else { return Err(unexpected()) };
+            Ok(Outcome::ok(json!({"url": url, "draft": flag(args, "draft")}), format!("Opened {url}")))
+        }
+        ["pr", "edit"] => {
+            let project = project(ctx, conn, args)?;
+            let number = number(args)?;
+            let mut done = Vec::new();
+            if s(args, "title").is_some() || s(args, "body").is_some() {
+                let current = detail(conn, project, number).await?;
+                let title = s(args, "title").map(str::to_owned).unwrap_or(current.pr.title);
+                let body = s(args, "body").map(str::to_owned).unwrap_or(current.body);
+                edit_pr(conn, project, number, PrEdit::Describe { title, body }).await?;
+                done.push("description");
+            }
+            let (add, remove) = (list(args, "add-label"), list(args, "remove-label"));
+            if !add.is_empty() || !remove.is_empty() {
+                edit_pr(conn, project, number, PrEdit::Labels { add, remove }).await?;
+                done.push("labels");
+            }
+            let reviewers = list(args, "reviewer");
+            if !reviewers.is_empty() {
+                edit_pr(conn, project, number, PrEdit::RequestReviewers { reviewers }).await?;
+                done.push("reviewers");
+            }
+            if let Some(state) = s(args, "state") {
+                let action = match state {
+                    "ready" => PrAction::MarkReady,
+                    "draft" => PrAction::MarkDraft,
+                    "closed" => PrAction::Close,
+                    _ => PrAction::Reopen,
+                };
+                forge(conn, ForgeCommand::Update { project, number, action }).await?;
+                done.push("state");
+            }
+            if done.is_empty() {
+                return Err(CliError::usage("Say what to change: --title, --body, --add-label, --remove-label, --reviewer or --state."));
+            }
+            Ok(Outcome::ok(json!({"number": number, "changed": done}), format!("Updated #{number}: {}.", done.join(", "))))
+        }
+        ["pr", "reply"] => {
+            let project = project(ctx, conn, args)?;
+            let number = number(args)?;
+            let body = s(args, "body").unwrap_or_default().to_owned();
+            let thread = s(args, "thread").map(str::to_owned);
+            match &thread {
+                Some(thread) if !body.is_empty() => {
+                    edit_pr(conn, project, number, PrEdit::Reply { thread: thread.clone(), body }).await?;
+                }
+                Some(_) => {}
+                None => {
+                    edit_pr(conn, project, number, PrEdit::Comment { body }).await?;
+                }
+            }
+            if flag(args, "resolve") {
+                let thread = thread.clone().ok_or_else(|| CliError::usage("--resolve needs the --thread to resolve."))?;
+                edit_pr(conn, project, number, PrEdit::Resolve { thread, resolved: true }).await?;
+            }
+            Ok(Outcome::ok(json!({"number": number, "thread": thread, "resolved": flag(args, "resolve")}), format!("Answered on #{number}.")))
+        }
+        ["pr", "review"] => {
+            let project = project(ctx, conn, args)?;
+            let number = number(args)?;
+            let event = match s(args, "event").unwrap_or("comment") {
+                "approve" => ReviewEvent::Approve,
+                "request-changes" => ReviewEvent::RequestChanges,
+                _ => ReviewEvent::Comment,
+            };
+            let head_sha = detail(conn, project, number).await?.head_sha;
+            let body = s(args, "body").unwrap_or_default().to_owned();
+            forge(conn, ForgeCommand::SubmitReview { project, number, event, body, comments: Vec::new(), head_sha }).await?;
+            Ok(Outcome::ok(json!({"number": number, "event": word(event)}), format!("Reviewed #{number}: {}.", event.label().to_lowercase())))
+        }
+        ["pr", "checks"] => {
+            let project = project(ctx, conn, args)?;
+            let number = number(args)?;
+            let detail = detail(conn, project, number).await?;
+            if let Some(name) = s(args, "log") {
+                let check = detail
+                    .checks
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(name) || format!("{} / {}", c.group, c.name).eq_ignore_ascii_case(name))
+                    .cloned()
+                    .ok_or_else(|| CliError::not_found(format!("#{number} has no check called {name}.")))?;
+                let Reply::Text(log) = forge(conn, ForgeCommand::CheckLog { project, check: check.clone() }).await? else {
+                    return Err(unexpected());
+                };
+                return Ok(Outcome::ok(json!({"check": check.name, "state": word(check.state), "log": log}), log));
+            }
+            let mut human = String::new();
+            for c in &detail.checks {
+                let _ = writeln!(human, "{:<10} {}{}", word(c.state), if c.group.is_empty() { String::new() } else { format!("{} / ", c.group) }, c.name);
+            }
+            if detail.checks.is_empty() {
+                human.push_str("No checks.");
+            }
+            let value = json!({"checks": detail.checks.iter().map(|c| json!({
+                "name": c.name, "group": c.group, "state": word(c.state), "url": c.url, "required": c.required, "has_log": !c.job.is_empty(),
+            })).collect::<Vec<_>>()});
+            Ok(Outcome::ok(value, human.trim_end().to_owned()))
+        }
+        ["pr", "rerun"] => {
+            let project = project(ctx, conn, args)?;
+            let number = number(args)?;
+            forge(conn, ForgeCommand::RerunChecks { project, number, failed_only: !flag(args, "all") }).await?;
+            Ok(Outcome::ok(json!({"number": number}), format!("Running #{number}’s checks again.")))
+        }
+        ["issue", "create"] => {
+            let project = project(ctx, conn, args).ok();
+            let tracker = tracker_for(conn, args, project).await?;
+            let title = s(args, "title").ok_or_else(|| CliError::usage("Give the issue a --title."))?.to_owned();
+            let issue = NewIssue {
+                title,
+                body: s(args, "body").unwrap_or_default().to_owned(),
+                labels: list(args, "label"),
+                assignees: list(args, "assignee"),
+                team: s(args, "team").unwrap_or_default().to_owned(),
+            };
+            let Reply::Forge(ForgeReply::Created { key, url }) = forge(conn, ForgeCommand::CreateIssue { project, tracker, issue }).await? else {
+                return Err(unexpected());
+            };
+            Ok(Outcome::ok(json!({"key": key, "url": url}), format!("Opened {key}: {url}")))
+        }
+        ["issue", "comment"] => {
+            let project = project(ctx, conn, args).ok();
+            let tracker = tracker_for(conn, args, project).await?;
+            let key = s(args, "key").unwrap_or_default().to_owned();
+            let body = s(args, "body").unwrap_or_default().to_owned();
+            let edit = if flag(args, "internal") { IssueEdit::InternalNote { body } } else { IssueEdit::Comment { body } };
+            forge(conn, ForgeCommand::EditIssue { project, tracker, key: key.clone(), edit }).await?;
+            Ok(Outcome::ok(json!({"key": key}), format!("Commented on {key}.")))
+        }
+        ["issue", "state"] => {
+            let project = project(ctx, conn, args).ok();
+            let tracker = tracker_for(conn, args, project).await?;
+            let key = s(args, "key").unwrap_or_default().to_owned();
+            let edit = match (flag(args, "close"), flag(args, "reopen"), s(args, "to")) {
+                (true, false, None) => IssueEdit::Close,
+                (false, true, None) => IssueEdit::Reopen,
+                (false, false, Some(to)) => IssueEdit::Transition { to: to.to_owned() },
+                _ => return Err(CliError::usage("Give one of --close, --reopen or --to <state>.")),
+            };
+            forge(conn, ForgeCommand::EditIssue { project, tracker, key: key.clone(), edit }).await?;
+            Ok(Outcome::ok(json!({"key": key}), format!("Moved {key}.")))
+        }
+        ["issue", "link"] => {
+            let thread = link_thread(ctx, conn, args)?;
+            let project = project(ctx, conn, args).ok();
+            let tracker = tracker_for(conn, args, project).await?;
+            let key = s(args, "key").unwrap_or_default().to_owned();
+            // A bare key is looked up for its address.
+            let target = if key.starts_with("https://") {
+                key.clone()
+            } else {
+                match forge(conn, ForgeCommand::Issue { project, tracker, key: key.clone(), refresh: false }).await? {
+                    Reply::Forge(ForgeReply::Issue(detail)) => detail.issue.url,
+                    _ => return Err(unexpected()),
+                }
+            };
+            let states = links(conn, ForgeCommand::Link { thread, target }).await?;
+            let mut outcome = links_outcome(&states);
+            outcome.human = Some(format!("Linked {key}.\n{}", outcome.human.unwrap_or_default()));
+            Ok(outcome)
+        }
+        ["issue", "unlink"] => {
+            let thread = link_thread(ctx, conn, args)?;
+            let key = s(args, "key").unwrap_or_default().to_owned();
+            let current = links(conn, ForgeCommand::Links { thread, refresh: false }).await?;
+            let url = current
+                .iter()
+                .find(|l| l.link.kind == LinkKind::Issue && (l.link.key == key || l.link.url == key))
+                .map(|l| l.link.url.clone())
+                .ok_or_else(|| CliError::not_found(format!("{key} isn’t linked to this thread.")))?;
+            let states = links(conn, ForgeCommand::Unlink { thread, url }).await?;
+            let mut outcome = links_outcome(&states);
+            outcome.human = Some(format!("Unlinked {key}.\n{}", outcome.human.unwrap_or_default()));
+            Ok(outcome)
+        }
+        ["issue", "links"] => {
+            let thread = link_thread(ctx, conn, args)?;
+            let states: Vec<LinkState> =
+                links(conn, ForgeCommand::Links { thread, refresh: false }).await?.into_iter().filter(|l| l.link.kind == LinkKind::Issue).collect();
+            Ok(links_outcome(&states))
         }
         ["issue", "list"] => {
             let project = project(ctx, conn, args).ok();

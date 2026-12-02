@@ -37,7 +37,7 @@ pub fn reload(cx: &mut App) {
                 let model = cx.global_mut::<Integrations>();
                 // An edit made while loading wins.
                 if model.save.is_none() {
-                    model.current = settings;
+                    model.current = *settings;
                 }
                 cx.refresh_windows();
             });
@@ -64,7 +64,7 @@ pub fn update(cx: &mut App, edit: impl FnOnce(&mut IntegrationSettings)) {
             let model = cx.global_mut::<Integrations>();
             model.save = None;
             let settings = model.current.clone();
-            app.update(cx, |app, _| app.send(Command::Forge(ForgeCommand::SetIntegrations { settings })));
+            app.update(cx, |app, _| app.send(Command::Forge(ForgeCommand::SetIntegrations { settings: Box::new(settings) })));
         });
     });
     cx.global_mut::<Integrations>().save = Some(task);

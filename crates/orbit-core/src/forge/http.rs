@@ -28,6 +28,8 @@ pub struct Response {
     pub status: u16,
     /// Seconds from a `Retry-After` header.
     pub retry_after: Option<u64>,
+    /// Where a redirect points.
+    pub location: Option<String>,
     pub body: Bytes,
 }
 
@@ -85,12 +87,13 @@ pub async fn send_with(
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok());
+        let location = response.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_owned);
         let body = Limited::new(response.into_body(), MAX_BODY)
             .collect()
             .await
             .map_err(|e| ForgeError::Offline(format!("{host} closed the connection: {e}")))?
             .to_bytes();
-        Ok(Response { status, retry_after, body })
+        Ok(Response { status, retry_after, location, body })
     };
     tokio::time::timeout(timeout, work)
         .await

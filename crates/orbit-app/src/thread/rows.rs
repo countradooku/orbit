@@ -1292,6 +1292,12 @@ fn render_assistant(
         .group("agent-msg")
         .text_sm()
         .child(body)
+        // Pull requests and issues it mentions, previewed on hover.
+        .when(!streaming, |el| {
+            let links: Vec<String> =
+                super::file_links::reply_links(&text).into_iter().filter(|l| crate::forge::preview::parse(l).is_some()).collect();
+            el.when(!links.is_empty(), |el| el.child(LinkChips { view: weak.clone(), links }))
+        })
         // A reply that did not finish says so even without the bar.
         .when(!meta.last && !streaming, |el| el.when_some(badge, |el, label| el.child(h_flex().child(status_badge(label, theme)))))
         .when(meta.last && !streaming, |el| {
@@ -1340,6 +1346,25 @@ fn render_assistant(
 
 /// The reply's links in its menu: a pull request or issue to link to the
 /// thread (or unlink), another thread to open, any address to copy.
+/// The pull request and issue chips under a reply.
+#[derive(IntoElement)]
+struct LinkChips {
+    view: WeakEntity<ThreadView>,
+    links: Vec<String>,
+}
+
+impl RenderOnce for LinkChips {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(view) = self.view.upgrade() else { return div().into_any_element() };
+        let app = view.read(cx).app.clone();
+        let weak = self.view.clone();
+        let open = move |url: &str, window: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| this.open_link(url, window, cx));
+        };
+        crate::forge::preview::chips(&app, &self.links, open, cx).unwrap_or_else(|| div().into_any_element())
+    }
+}
+
 fn link_items(
     mut menu: gpui_kit::component::menu::PopupMenu,
     weak: &WeakEntity<ThreadView>,

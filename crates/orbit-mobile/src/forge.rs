@@ -170,6 +170,8 @@ fn tracker_id(kind: TrackerKind) -> &'static str {
         TrackerKind::GitLab => "gitlab",
         TrackerKind::Linear => "linear",
         TrackerKind::Jira => "jira",
+        TrackerKind::Forgejo => "forgejo",
+        TrackerKind::AzureDevOps => "azure-devops",
     }
 }
 

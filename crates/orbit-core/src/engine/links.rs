@@ -39,6 +39,11 @@ pub(crate) const WATCH_FILE: &str = "pr-watch.txt";
 /// The first check after a change, and the longest wait while nothing does.
 const WATCH_FIRST: Duration = Duration::from_secs(60);
 const WATCH_MAX: Duration = Duration::from_secs(15 * 60);
+/// Wakes for comments alone before the watch stops (a chatty review would
+/// keep an agent busy forever).
+pub(crate) const MAX_COMMENT_WAKES: u32 = 10;
+/// Reads in a row that fail before the watch stops.
+pub(crate) const MAX_READ_FAILURES: u32 = 8;
 
 #[derive(Default)]
 pub(crate) struct LinksState {
@@ -48,6 +53,8 @@ pub(crate) struct LinksState {
     seen: HashMap<(ThreadId, String), Seen>,
     /// The watch loop runs.
     running: bool,
+    /// Comment-only wakes and failed reads in a row, per watch.
+    strikes: HashMap<(ThreadId, String), (u32, u32)>,
 }
 
 /// What the watch compares between two reads of a pull request.
@@ -60,6 +67,11 @@ pub(crate) struct Seen {
     pub comments: usize,
     pub reviews: usize,
     pub conflicting: bool,
+    /// Every required check (every check when none is marked required)
+    /// passed and none runs.
+    pub required_passed: bool,
+    /// In the merge queue.
+    pub queued: bool,
 }
 
 impl Seen {
@@ -79,8 +91,20 @@ impl Seen {
             comments: detail.comments.len(),
             reviews: detail.reviews.len(),
             conflicting: detail.mergeable == Mergeability::Conflicting,
+            required_passed: required_passed(&detail.checks),
+            queued: detail.queued,
         }
     }
+}
+
+/// Every required check passed (every check, when the host marks none
+/// required), none still runs, and there is at least one.
+pub(crate) fn required_passed(checks: &[Check]) -> bool {
+    let required: Vec<&Check> = checks.iter().filter(|c| c.required).collect();
+    let set: Vec<&Check> = if required.is_empty() { checks.iter().collect() } else { required };
+    !set.is_empty()
+        && !checks.iter().any(|c| c.state.is_pending())
+        && set.iter().all(|c| matches!(c.state, CheckState::Passed | CheckState::Skipped | CheckState::Neutral))
 }
 
 fn check_name(c: &Check) -> String {
@@ -97,6 +121,10 @@ pub(crate) enum Change {
     Approved(Vec<String>),
     Merged,
     Closed,
+    /// Every required check passed.
+    RequiredPassed,
+    /// It left the merge queue without merging.
+    QueueDropped,
 }
 
 /// What changed from `before` to `after` (read from `detail`).
@@ -139,6 +167,12 @@ pub(crate) fn changes(before: &Seen, after: &Seen, detail: &PullRequestDetail) -
     if after.conflicting && !before.conflicting {
         out.push(Change::Conflicts);
     }
+    if after.required_passed && !before.required_passed {
+        out.push(Change::RequiredPassed);
+    }
+    if before.queued && !after.queued && after.state.is_open() {
+        out.push(Change::QueueDropped);
+    }
     if after.review == ReviewDecision::Approved && before.review != ReviewDecision::Approved {
         let by = detail.reviews.iter().filter(|r| r.state == ReviewState::Approved).map(|r| r.author.clone()).collect();
         out.push(Change::Approved(by));
@@ -177,6 +211,13 @@ pub(crate) fn wake_message(forge: ForgeKind, pr: &PullRequest, changes: &[Change
                 "{name} no longer merges cleanly into {}. Bring {} into {} and resolve the conflicts. Don’t push; Orbit \
                  shows the change for review first.",
                 pr.base, pr.base, pr.head
+            )),
+            Change::RequiredPassed => parts.push(format!(
+                "All required checks on {name} passed. If the work is finished, say so in one line; otherwise carry on."
+            )),
+            Change::QueueDropped => parts.push(format!(
+                "{name} left the merge queue without merging. Find out why (a failing check, or a conflict with what merged \
+                 ahead of it) and fix it. Don’t push; Orbit shows the change for review first."
             )),
             Change::Approved(_) | Change::Merged | Change::Closed => {}
         }
@@ -334,6 +375,10 @@ impl Orchestrator {
         if !watch {
             self.forge.links.seen.remove(&key);
         }
+        self.forge.links.strikes.remove(&key);
+        if changed {
+            self.emit_watched();
+        }
         if changed {
             let path = self.store.dir().join(WATCH_FILE);
             if let Err(e) = save_watch(&path, self.watched()) {
@@ -342,6 +387,27 @@ impl Orchestrator {
         }
         if watch {
             self.ensure_watch_loop();
+        }
+    }
+
+    /// Tells clients which threads have a watched pull request (they stay
+    /// in the sidebar's Working section).
+    pub(crate) fn emit_watched(&mut self) {
+        let mut threads: Vec<ThreadId> = self.watched().iter().map(|(t, _)| *t).collect();
+        threads.dedup();
+        self.emit(Event::WatchedThreads(threads));
+    }
+
+    /// A watched pull request couldn't be read; the watch stops after
+    /// [`MAX_READ_FAILURES`] in a row.
+    fn note_read_failure(&mut self, thread: ThreadId, url: &str) {
+        let key = (thread, url.to_owned());
+        let strikes = self.forge.links.strikes.entry(key).or_default();
+        strikes.1 += 1;
+        if strikes.1 >= MAX_READ_FAILURES {
+            self.set_watch(thread, url, false);
+            let text = format!("Orbit stopped watching {url}: it couldn’t be read {MAX_READ_FAILURES} times in a row.");
+            self.notice(thread, NoticeLevel::Warning, text);
         }
     }
 
@@ -362,6 +428,8 @@ impl Orchestrator {
                     if targets.is_empty() {
                         o.forge.links.running = false;
                     }
+                    // Clients that connected since learn what is watched.
+                    o.emit_watched();
                     (targets, o.forge_config(), o.store.settings().activity, o.background_paused())
                 })
                 .await
@@ -384,6 +452,8 @@ impl Orchestrator {
                         Err(e) => {
                             log::debug!("watching {}: {e}", target.url);
                             failed = true;
+                            let (thread, url) = (target.thread, target.url.clone());
+                            ask(&tx, move |o| o.note_read_failure(thread, &url)).await;
                         }
                     }
                 }
@@ -400,7 +470,8 @@ impl Orchestrator {
         let mut targets = Vec::new();
         let mut gone = Vec::new();
         for (thread, url) in watched {
-            let path = self.store.thread(thread).filter(|t| !t.archived).and_then(|t| self.repo_of(t));
+            // Archiving or settling a thread stops its watches.
+            let path = self.store.thread(thread).filter(|t| !t.archived && t.settled_ms.is_none()).and_then(|t| self.repo_of(t));
             match (path, parse_pr_url(&url)) {
                 (Some(path), Some(pr)) => targets.push(Target { thread, url, number: pr.number, path }),
                 _ => gone.push((thread, url)),
@@ -422,6 +493,10 @@ impl Orchestrator {
             Some(before) => changes(before, &after, detail),
             None => Vec::new(),
         };
+        // A good read clears the failures in a row.
+        if let Some(strikes) = self.forge.links.strikes.get_mut(&key) {
+            strikes.1 = 0;
+        }
         self.forge.links.seen.insert(key, after);
         found
     }
@@ -451,10 +526,26 @@ impl Orchestrator {
             Change::Closed => Some(false),
             _ => None,
         });
-        if let Some(text) = wake_message(forge, pr, changes, logs)
-            && let Err(e) = self.send(thread, text, Vec::new(), false)
-        {
-            log::warn!("couldn’t wake the agent about {name}: {e}");
+        let woke = match wake_message(forge, pr, changes, logs) {
+            Some(text) => match self.send(thread, text, Vec::new(), false) {
+                Ok(_) => true,
+                Err(e) => {
+                    log::warn!("couldn’t wake the agent about {name}: {e}");
+                    false
+                }
+            },
+            None => false,
+        };
+        // Wakes for comments alone count; any other wake starts over.
+        if woke && self.is_watched(thread, url) {
+            let comments_only = changes.iter().all(|c| matches!(c, Change::Conversation(_) | Change::Approved(_)));
+            let strikes = self.forge.links.strikes.entry((thread, url.to_owned())).or_default();
+            strikes.0 = if comments_only { strikes.0 + 1 } else { 0 };
+            if strikes.0 >= MAX_COMMENT_WAKES {
+                self.set_watch(thread, url, false);
+                let text = format!("Orbit stopped watching {name} after {MAX_COMMENT_WAKES} wakes for comments alone; watch it again when needed.");
+                self.notice(thread, NoticeLevel::Info, text);
+            }
         }
         if let Some(merged) = finished {
             self.settle_after_pull_request(thread, merged);
@@ -651,6 +742,28 @@ mod tests {
         assert_eq!(changes(&mid, &end, &done), vec![Change::ChecksFailed(vec!["test".into()])]);
         let again = Seen::next(Some(&end), &done);
         assert!(changes(&end, &again, &done).is_empty(), "the same failure isn't reported twice");
+    }
+
+    #[test]
+    fn passing_required_checks_and_a_merge_queue_drop_wake_the_agent() {
+        let mut d = detail(&[("lint", CheckState::Running), ("test", CheckState::Running)]);
+        d.checks[1].required = true;
+        d.queued = true;
+        let before = Seen::next(None, &d);
+        assert!(!before.required_passed);
+        d.checks[1].state = CheckState::Passed;
+        d.checks[0].state = CheckState::Failed;
+        d.queued = false;
+        let after = Seen::next(Some(&before), &d);
+        assert!(after.required_passed, "only required checks count");
+        let found = changes(&before, &after, &d);
+        assert!(found.contains(&Change::RequiredPassed) && found.contains(&Change::QueueDropped), "{found:?}");
+        let text = wake_message(ForgeKind::GitHub, &d.pr, &found, &[]).unwrap();
+        assert!(text.contains("All required checks") && text.contains("left the merge queue"), "{text}");
+        // With nothing marked required, every check must pass.
+        assert!(!required_passed(&detail(&[("a", CheckState::Passed), ("b", CheckState::Failed)]).checks));
+        assert!(required_passed(&detail(&[("a", CheckState::Passed), ("b", CheckState::Skipped)]).checks));
+        assert!(!required_passed(&[]));
     }
 
     #[test]

@@ -7,7 +7,9 @@
 //!
 //! Layout: one version byte, then the payload. Version 1 held the tracker
 //! settings alone and version 2 both, in bitcode; version 3 holds both in
-//! Orbit's wire format. Unknown versions read as empty.
+//! Orbit's wire format; version 4 adds per-host settings, more tracker
+//! accounts and project bindings (versions 1 to 3 read through
+//! `legacy::forge_files_v1`). Unknown versions read as empty.
 
 use std::path::Path;
 
@@ -17,6 +19,7 @@ pub(crate) const FILE: &str = "integrations.bin";
 const V1: u8 = 1;
 const V2: u8 = 2;
 const V3: u8 = 3;
+const V4: u8 = 4;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Integrations {
@@ -30,14 +33,18 @@ pub(crate) fn load(path: &Path) -> Integrations {
         log::warn!("{}: unreadable ({e}); starting empty", path.display());
         Integrations::default()
     };
+    use orbit_proto::legacy::forge_files_v1 as v1;
     match bytes.split_first() {
-        Some((&V1, rest)) => bitcode_decode::<IntegrationSettings>(rest)
-            .map(|forge| Integrations { forge, bots: BotSecrets::default() })
+        Some((&V1, rest)) => bitcode_decode::<v1::IntegrationSettings>(rest)
+            .map(|forge| Integrations { forge: forge.into(), bots: BotSecrets::default() })
             .unwrap_or_else(unreadable),
-        Some((&V2, rest)) => bitcode_decode::<(IntegrationSettings, BotSecrets)>(rest)
-            .map(|(forge, bots)| Integrations { forge, bots })
+        Some((&V2, rest)) => bitcode_decode::<(v1::IntegrationSettings, BotSecrets)>(rest)
+            .map(|(forge, bots)| Integrations { forge: forge.into(), bots })
             .unwrap_or_else(unreadable),
-        Some((&V3, rest)) => decode::<(IntegrationSettings, BotSecrets)>(rest)
+        Some((&V3, rest)) => decode::<(v1::IntegrationSettings, BotSecrets)>(rest)
+            .map(|(forge, bots)| Integrations { forge: forge.into(), bots })
+            .unwrap_or_else(unreadable),
+        Some((&V4, rest)) => decode::<(IntegrationSettings, BotSecrets)>(rest)
             .map(|(forge, bots)| Integrations { forge, bots })
             .unwrap_or_else(unreadable),
         _ => Integrations::default(),
@@ -45,7 +52,7 @@ pub(crate) fn load(path: &Path) -> Integrations {
 }
 
 pub(crate) fn save(path: &Path, integrations: &Integrations) -> std::io::Result<()> {
-    let mut bytes = vec![V3];
+    let mut bytes = vec![V4];
     encode_into(&(integrations.forge.clone(), integrations.bots.clone()), &mut bytes);
     write_private(path, &bytes)
 }
@@ -87,9 +94,10 @@ mod tests {
     fn version_1_files_keep_their_tracker_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
-        let forge = IntegrationSettings { linear_api_key: "lin_api_x".into(), ..Default::default() };
+        let old = orbit_proto::legacy::forge_files_v1::IntegrationSettings { linear_api_key: "lin_api_x".into(), ..Default::default() };
+        let forge: IntegrationSettings = old.clone().into();
         let mut v1 = vec![V1];
-        v1.extend(bitcode::encode(&forge));
+        v1.extend(bitcode::encode(&old));
         std::fs::write(&path, v1).unwrap();
         assert_eq!(load(&path), Integrations { forge: forge.clone(), bots: BotSecrets::default() });
         // A bot token saved later keeps them, and the reverse.
@@ -98,6 +106,13 @@ mod tests {
         assert_eq!((both.forge.linear_api_key.as_str(), both.bots.telegram.as_str()), ("lin_api_x", "123:abc"));
         update(&path, |i| i.forge.jira_url = "https://a.atlassian.net".into()).unwrap();
         assert_eq!(load(&path).bots.telegram, "123:abc");
+        // Version 3 (wire format, before per-host settings) still reads.
+        let mut v3 = vec![V3];
+        encode_into(&(old, BotSecrets::default()), &mut v3);
+        std::fs::write(&path, v3).unwrap();
+        assert_eq!(load(&path).forge.linear_api_key, "lin_api_x");
+        update(&path, |i| i.forge.host_mut(ForgeKind::Gitea, "codeberg.org").token = "t".into()).unwrap();
+        assert_eq!(load(&path).forge.hosts.len(), 1);
         std::fs::write(&path, [9, 9]).unwrap();
         assert_eq!(load(&path), Integrations::default());
     }

@@ -13,9 +13,10 @@ use crate::model::ThreadConfig;
 // ── Hosts ────────────────────────────────────────────────────────────────
 
 /// A git hosting service, detected from the repository's remote.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
 pub enum ForgeKind {
+    #[default]
     GitHub,
     GitLab,
     Bitbucket,
@@ -30,9 +31,12 @@ impl ForgeKind {
             ForgeKind::GitLab => "GitLab",
             ForgeKind::Bitbucket => "Bitbucket",
             ForgeKind::AzureDevOps => "Azure DevOps",
-            ForgeKind::Gitea => "Gitea",
+            ForgeKind::Gitea => "Forgejo / Gitea",
         }
     }
+
+    /// Every kind, GitHub first.
+    pub const ALL: [ForgeKind; 5] = [ForgeKind::GitHub, ForgeKind::GitLab, ForgeKind::Gitea, ForgeKind::AzureDevOps, ForgeKind::Bitbucket];
 
     /// What the host calls a change proposal.
     pub fn review_noun(self) -> &'static str {
@@ -79,6 +83,10 @@ pub enum ForgeAuth {
     SignedOut { program: String, fix: String },
     /// Orbit has no adapter for this host yet.
     Unsupported,
+    /// Turned off in Settings › Source control › Hosts.
+    Disabled,
+    /// A host without a CLI Orbit uses, with no token saved for it.
+    NeedsToken,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -332,6 +340,11 @@ pub struct PullRequest {
     pub labels: Vec<String>,
     /// The source branch lives in a fork.
     pub cross_repo: bool,
+    /// People (logins) whose review is requested.
+    pub requested: Vec<String>,
+    pub assignees: Vec<String>,
+    /// As the list reports it; `Unknown` when the host doesn't say there.
+    pub mergeable: Mergeability,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
@@ -348,6 +361,8 @@ pub struct Check {
     /// The host's job id, used to fetch failure logs; empty when the check
     /// is not a job Orbit can read (an external status).
     pub job: String,
+    /// Branch protection requires it to pass.
+    pub required: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
@@ -381,6 +396,51 @@ pub struct Comment {
     /// A review comment's file, when it is attached to code.
     pub path: Option<String>,
     pub line: Option<u32>,
+    /// The host's id, for editing and reacting; empty when it has none.
+    pub id: String,
+    pub reactions: Vec<ReactionCount>,
+    /// The signed-in user may edit it (they wrote it).
+    pub editable: bool,
+    /// Visible to the team only (a Jira Service Management internal note).
+    pub internal: bool,
+}
+
+/// How many people reacted one way, and whether the user did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ReactionCount {
+    pub reaction: Reaction,
+    pub count: u32,
+    pub mine: bool,
+}
+
+/// Review comments on one place in the code, with their replies.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ReviewThread {
+    /// The host's id, for replying and resolving.
+    pub id: String,
+    pub path: String,
+    /// The line on the new side (or the old side when `old_side`); 0 when
+    /// the code it was on is gone.
+    pub line: u32,
+    pub old_side: bool,
+    pub resolved: bool,
+    /// The code moved on since it was written.
+    pub outdated: bool,
+    /// Oldest first.
+    pub comments: Vec<Comment>,
+}
+
+/// A commit of a pull request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct PrCommit {
+    pub sha: String,
+    /// The subject line.
+    pub title: String,
+    pub author: String,
+    pub committed_ms: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
@@ -401,6 +461,18 @@ pub struct PullRequestDetail {
     /// Conversation comments, oldest first.
     pub comments: Vec<Comment>,
     pub changed_files: u32,
+    /// Review comments on the code, by place.
+    pub threads: Vec<ReviewThread>,
+    /// Oldest first.
+    pub commits: Vec<PrCommit>,
+    /// The base repository's maintainers may push to the source branch.
+    pub maintainer_can_modify: bool,
+    /// Reactions on the pull request itself.
+    pub reactions: Vec<ReactionCount>,
+    /// Workflow runs from a fork waiting for a maintainer's approval.
+    pub waiting_runs: Vec<String>,
+    /// The pull request is in the merge queue.
+    pub queued: bool,
 }
 
 /// A list as the engine last fetched it.
@@ -412,6 +484,8 @@ pub struct PullRequestList {
     /// Set when the list comes from the cache because a refresh failed
     /// (rate limit, offline); says why.
     pub stale: Option<String>,
+    /// The host has more than these; ask again with a higher limit.
+    pub more: bool,
 }
 
 /// A change to a pull request's state on its host.
@@ -428,6 +502,8 @@ pub enum PrAction {
     DeleteBranch,
     /// Brings the base branch's new commits into the source branch.
     UpdateBranch,
+    /// Rebases the source branch onto the base branch on the host.
+    RebaseBranch,
 }
 
 impl PrAction {
@@ -439,6 +515,7 @@ impl PrAction {
             PrAction::Reopen => "Reopen",
             PrAction::DeleteBranch => "Delete branch",
             PrAction::UpdateBranch => "Update branch",
+            PrAction::RebaseBranch => "Rebase branch",
         }
     }
 }
@@ -493,17 +570,27 @@ pub struct LinkState {
 // ── Issues ───────────────────────────────────────────────────────────────
 
 /// Where issues come from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
 pub enum TrackerKind {
+    #[default]
     GitHub,
     GitLab,
     Linear,
     Jira,
+    Forgejo,
+    AzureDevOps,
 }
 
 impl TrackerKind {
-    pub const ALL: [TrackerKind; 4] = [TrackerKind::GitHub, TrackerKind::GitLab, TrackerKind::Linear, TrackerKind::Jira];
+    pub const ALL: [TrackerKind; 6] = [
+        TrackerKind::GitHub,
+        TrackerKind::GitLab,
+        TrackerKind::Forgejo,
+        TrackerKind::AzureDevOps,
+        TrackerKind::Linear,
+        TrackerKind::Jira,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -511,12 +598,30 @@ impl TrackerKind {
             TrackerKind::GitLab => "GitLab",
             TrackerKind::Linear => "Linear",
             TrackerKind::Jira => "Jira",
+            TrackerKind::Forgejo => "Forgejo",
+            TrackerKind::AzureDevOps => "Azure DevOps",
         }
     }
 
     /// Trackers that belong to the project's host rather than an account.
     pub fn is_forge(self) -> bool {
-        matches!(self, TrackerKind::GitHub | TrackerKind::GitLab)
+        self.host().is_some()
+    }
+
+    /// The host whose issues these are.
+    pub fn host(self) -> Option<ForgeKind> {
+        match self {
+            TrackerKind::GitHub => Some(ForgeKind::GitHub),
+            TrackerKind::GitLab => Some(ForgeKind::GitLab),
+            TrackerKind::Forgejo => Some(ForgeKind::Gitea),
+            TrackerKind::AzureDevOps => Some(ForgeKind::AzureDevOps),
+            TrackerKind::Linear | TrackerKind::Jira => None,
+        }
+    }
+
+    /// The tracker of a host's own issues.
+    pub fn of_host(kind: ForgeKind) -> Option<TrackerKind> {
+        TrackerKind::ALL.into_iter().find(|t| t.host() == Some(kind))
     }
 }
 
@@ -530,7 +635,7 @@ pub enum IssueState {
     Closed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
 pub struct Issue {
     pub tracker: TrackerKind,
@@ -550,7 +655,7 @@ pub struct Issue {
     pub branch: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
 pub struct IssueDetail {
     pub issue: Issue,
@@ -558,6 +663,110 @@ pub struct IssueDetail {
     pub body: String,
     /// Oldest first.
     pub comments: Vec<Comment>,
+    /// What happened to it, oldest first.
+    pub events: Vec<IssueEvent>,
+    /// Pull requests that mention or close it.
+    pub linked: Vec<LinkedPullRequest>,
+    /// Older comments than these exist; page 1 onwards has them.
+    pub more_comments: bool,
+    pub reactions: Vec<ReactionCount>,
+    pub assignees: Vec<String>,
+    /// The workflow states it can move to (Linear states, Jira
+    /// transitions), by name; empty when the tracker only opens and closes.
+    pub transitions: Vec<String>,
+    /// A Jira Service Management request: comments can be internal notes.
+    pub service_desk: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum IssueEventKind {
+    #[default]
+    Other,
+    Labeled,
+    Unlabeled,
+    Assigned,
+    Unassigned,
+    Renamed,
+    Referenced,
+    Closed,
+    Reopened,
+    /// Moved to another workflow state.
+    Moved,
+}
+
+/// One thing that happened to an issue.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct IssueEvent {
+    pub kind: IssueEventKind,
+    pub actor: String,
+    /// What it was about: the label, the person, the new title, the commit
+    /// or the new state.
+    pub subject: String,
+    pub at_ms: u64,
+}
+
+/// A pull request that mentions or closes an issue.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct LinkedPullRequest {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub state: PrState,
+    /// Merging it closes the issue.
+    pub closes: bool,
+}
+
+/// Which issues a list shows, beyond its search text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct IssueQuery {
+    pub text: String,
+    pub state: IssueStateFilter,
+    pub labels: Vec<String>,
+    /// A login, `@me`, or empty for anyone.
+    pub assignee: String,
+    pub author: String,
+    /// How many to fetch (0 is the default page).
+    pub limit: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum IssueStateFilter {
+    #[default]
+    Open,
+    Closed,
+    All,
+}
+
+impl IssueStateFilter {
+    pub const ALL: [IssueStateFilter; 3] = [IssueStateFilter::Open, IssueStateFilter::Closed, IssueStateFilter::All];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            IssueStateFilter::Open => "Open",
+            IssueStateFilter::Closed => "Closed",
+            IssueStateFilter::All => "All",
+        }
+    }
+}
+
+/// A new issue, for [`ForgeCommand::CreateIssue`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct NewIssue {
+    pub title: String,
+    /// Markdown.
+    pub body: String,
+    pub labels: Vec<String>,
+    /// Logins (`@me` is the signed-in user).
+    pub assignees: Vec<String>,
+    /// The Linear team key or Jira project key; empty uses the project's
+    /// binding, else the tracker's first.
+    pub team: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
@@ -566,6 +775,8 @@ pub struct IssueList {
     pub items: Vec<Issue>,
     pub fetched_ms: u64,
     pub stale: Option<String>,
+    /// The tracker has more; ask again with a higher limit.
+    pub more: bool,
 }
 
 // ── Ship state ───────────────────────────────────────────────────────────
@@ -666,7 +877,7 @@ pub enum ForgeCommand {
     /// The host and tracker settings. Replies [`ForgeReply::Integrations`].
     Integrations,
     /// Replaces them (sanitized). Replies `Reply::Done`.
-    SetIntegrations { settings: IntegrationSettings },
+    SetIntegrations { settings: Box<IntegrationSettings> },
     /// The thread's links with their pull requests' state, after looking
     /// up the pull request for the thread's branch. Replies
     /// [`ForgeReply::Links`].
@@ -715,6 +926,57 @@ pub enum ForgeCommand {
     /// each host's CLI and whether it is signed in, read afresh. Replies
     /// [`ForgeReply::Hosts`].
     RescanHosts,
+    /// Starts signing the host's CLI in with a one-time code entered in
+    /// the browser (GitHub's device flow, through `gh`). Replies
+    /// [`ForgeReply::SignIn`] at once; the sign-in finishes in the
+    /// background, and [`ForgeCommand::RescanHosts`] shows it.
+    SignIn { kind: ForgeKind, host: String },
+    /// Up to `limit` pull requests (0 is the default page). Replies
+    /// [`ForgeReply::PullRequests`] with `more` set when there are others.
+    ListPullRequests { project: ProjectId, filter: PrFilter, limit: u32, refresh: bool },
+    /// How many open pull requests each involvement list holds. Replies
+    /// [`ForgeReply::Counts`].
+    PullRequestCounts { project: ProjectId, refresh: bool },
+    /// Who and what a picker can offer. Replies [`ForgeReply::Candidates`].
+    Candidates { project: ProjectId, kind: CandidateKind },
+    /// Merges the stack this pull request tops, oldest first, each onto
+    /// the default branch. Replies `Reply::Text` with what happened.
+    MergeStack { project: ProjectId, number: u64, method: MergeMethod },
+    /// Rebases every pull request of the stack onto the one below it,
+    /// oldest first. Replies `Reply::Text`.
+    RebaseStack { project: ProjectId, number: u64 },
+    /// Approves the workflow runs from a fork waiting for a maintainer.
+    ApproveWorkflows { project: ProjectId, number: u64 },
+    /// Starts a thread that reads the pull request in a temporary checkout
+    /// and writes a review guide. Replies `Reply::Thread`.
+    StartReviewGuide { project: ProjectId, number: u64, config: ThreadConfig },
+    /// The review guide written for the pull request, empty when none.
+    /// Replies [`ForgeReply::Guide`].
+    ReviewGuide { project: ProjectId, number: u64 },
+    /// One commit's diff. Replies `Reply::Diff`.
+    CommitDiff { project: ProjectId, sha: String },
+    /// Opens an issue. Replies [`ForgeReply::Created`].
+    CreateIssue { project: Option<ProjectId>, tracker: TrackerKind, issue: NewIssue },
+    /// Issues matching `query` (state, labels, people, text, how many).
+    /// Replies [`ForgeReply::Issues`].
+    ListIssues { project: Option<ProjectId>, tracker: TrackerKind, query: IssueQuery, refresh: bool },
+    /// A page of an issue's older comments (page 1 is the one before the
+    /// detail's). Replies [`ForgeReply::Comments`].
+    IssueComments { project: Option<ProjectId>, tracker: TrackerKind, key: String, page: u32 },
+    /// The account's teams (Linear) or projects (Jira), for binding a
+    /// project. Replies [`ForgeReply::Candidates`].
+    Teams { tracker: TrackerKind, account: String },
+    /// The models a text generator offers (`""` is the main one, else a
+    /// [`TextGenerator::id`]), with `settings` as on the page. Replies
+    /// [`ForgeReply::Models`].
+    TextModels { generator: String, settings: Box<SourceControlSettings> },
+    /// Starts a project-less thread on Orbit's own source and logs that
+    /// turns `report` into a bug report. Replies `Reply::Thread`.
+    Triage { report: String, config: ThreadConfig },
+    /// Pushes the thread's branch and opens a pull request (a draft when
+    /// `draft`) against `base` (empty: the default branch). Replies
+    /// `Reply::Text` with its address.
+    OpenPullRequest { thread: ThreadId, title: String, body: String, draft: bool, base: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -726,10 +988,20 @@ pub enum ForgeReply {
     Issues(IssueList),
     Issue(Box<IssueDetail>),
     Ship(Box<ShipState>),
-    Integrations(IntegrationSettings),
+    Integrations(Box<IntegrationSettings>),
     Links(Vec<LinkState>),
     SourceControl(Box<SourceControlSettings>),
     Hosts(Vec<DetectedHost>),
+    SignIn(DeviceSignIn),
+    /// Open pull requests per involvement list.
+    Counts(Vec<(PrFilter, u32)>),
+    Candidates(Vec<PickerItem>),
+    Guide(Vec<GuideStop>),
+    /// Older comments, oldest first, and whether there are more still.
+    Comments { comments: Vec<Comment>, more: bool },
+    Models(Vec<String>),
+    /// A new issue's key and address.
+    Created { key: String, url: String },
 }
 
 /// An edit to a pull request that carries text, for
@@ -749,6 +1021,16 @@ pub enum PrEdit {
     React { reaction: Reaction },
     /// Opens a pull request that reverts this merged one.
     Revert,
+    /// Changes one of the user's own comments.
+    EditComment { id: String, body: String },
+    /// A reaction on a comment.
+    ReactComment { id: String, reaction: Reaction },
+    /// Answers a review thread.
+    Reply { thread: String, body: String },
+    /// Resolves a review thread, or opens it again.
+    Resolve { thread: String, resolved: bool },
+    /// Lets the base repository's maintainers push to the source branch.
+    MaintainerEdits { allow: bool },
 }
 
 /// The reactions every host offers.
@@ -832,6 +1114,13 @@ pub enum IssueEdit {
     /// Logins to assign and to unassign (`@me` is the signed-in user).
     Assignees { add: Vec<String>, remove: Vec<String> },
     React { reaction: Reaction },
+    /// Changes one of the user's own comments.
+    EditComment { id: String, body: String },
+    ReactComment { id: String, reaction: Reaction },
+    /// Moves it to a workflow state named in [`IssueDetail::transitions`].
+    Transition { to: String },
+    /// A comment only the team sees (Jira Service Management).
+    InternalNote { body: String },
 }
 
 /// A host found by [`ForgeCommand::RescanHosts`].
@@ -846,6 +1135,124 @@ pub struct DetectedHost {
     /// The CLI Orbit uses for it (`gh`, `glab`), empty when none.
     pub program: String,
     pub auth: ForgeAuth,
+    /// Every account the host's CLI is signed in with (several `gh`
+    /// logins), the one in use first.
+    pub accounts: Vec<String>,
+    /// Turned off in Settings: Orbit doesn't talk to it.
+    pub disabled: bool,
+    /// A token is saved in Settings for it.
+    pub token: bool,
+}
+
+/// What Settings › Source control keeps for one host.
+#[derive(Clone, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct HostSettings {
+    pub kind: ForgeKind,
+    /// `github.com`, `codeberg.org`, `dev.azure.com`.
+    pub host: String,
+    /// The CLI login to use when several are signed in; empty uses the
+    /// CLI's active one.
+    pub account: String,
+    /// A token (or a secret reference like `op://…`) used instead of the
+    /// CLI's sign-in; the only way in for hosts without a CLI.
+    pub token: String,
+    /// The Atlassian account email that goes with a Bitbucket API token.
+    pub email: String,
+    /// Orbit doesn't talk to this host.
+    pub disabled: bool,
+}
+
+impl std::fmt::Debug for HostSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostSettings")
+            .field("kind", &self.kind)
+            .field("host", &self.host)
+            .field("account", &self.account)
+            .field("token", &if self.token.is_empty() { "" } else { "<redacted>" })
+            .field("disabled", &self.disabled)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A device sign-in under way: the code to enter at `url`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct DeviceSignIn {
+    pub code: String,
+    pub url: String,
+}
+
+/// What a picker offers: reviewers, labels, assignees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum CandidateKind {
+    Reviewers,
+    Labels,
+    Assignees,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct PickerItem {
+    /// What is sent: a login, `org/team`, a label or a team key.
+    pub name: String,
+    /// A full name or description.
+    pub detail: String,
+    /// A label's colour (`d73a4a`), empty when none.
+    pub color: String,
+}
+
+/// One stop of a review guide: a place to read, in order, with why.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct GuideStop {
+    pub path: String,
+    pub line: u32,
+    pub title: String,
+    /// Markdown.
+    pub note: String,
+}
+
+/// An account on a tracker beyond the first (another Linear workspace,
+/// another Jira site).
+#[derive(Clone, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct TrackerAccount {
+    /// Stable; bindings name it.
+    pub id: String,
+    /// What the user calls it (`Acme`, `Side project`).
+    pub name: String,
+    /// The Jira site; empty for Linear.
+    pub url: String,
+    /// The Atlassian account email (Jira Cloud).
+    pub email: String,
+    /// The API key or token, or a secret reference.
+    pub token: String,
+}
+
+impl std::fmt::Debug for TrackerAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackerAccount")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("token", &if self.token.is_empty() { "" } else { "<redacted>" })
+            .finish_non_exhaustive()
+    }
+}
+
+/// A project's own account and team (Linear) or project (Jira) on a
+/// tracker: its issue list shows them and new issues go there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct TrackerBinding {
+    pub project: ProjectId,
+    pub tracker: TrackerKind,
+    /// A [`TrackerAccount::id`], empty for the first account.
+    pub account: String,
+    /// The Linear team key (`ENG`) or Jira project key (`PROJ`).
+    pub team: String,
 }
 
 // ── Source control and text generation preferences ───────────────────────
@@ -979,6 +1386,130 @@ pub struct TextGenSettings {
     pub instructions: String,
     /// Fill in the repository's pull request template when it has one.
     pub follow_templates: bool,
+    /// More named generators beside the main one; a model written
+    /// `<generator id>:<model>` runs on that one.
+    pub generators: Vec<TextGenerator>,
+}
+
+/// A named text generator beside the main one (Settings › Source control).
+#[derive(Clone, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct TextGenerator {
+    /// Stable, short, no spaces or colons; model choices name it.
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub backend: TextBackend,
+    /// Empty uses the backend's default.
+    pub endpoint: String,
+    /// The key, or a secret reference (`op://…`, `env:NAME`).
+    pub api_key: String,
+}
+
+impl std::fmt::Debug for TextGenerator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextGenerator")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("backend", &self.backend)
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "<redacted>" })
+            .finish()
+    }
+}
+
+impl TextGenerator {
+    /// The API's base address.
+    pub fn endpoint(&self) -> String {
+        let e = self.endpoint.trim().trim_end_matches('/');
+        if e.is_empty() { self.backend.default_endpoint().to_owned() } else { e.to_owned() }
+    }
+}
+
+/// How a pull request list is ordered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum PrSort {
+    /// Most recently updated first.
+    #[default]
+    Updated,
+    Newest,
+    Oldest,
+    /// Ready to merge first, then nearly ready, blocked last.
+    Readiness,
+    /// Waiting on the signed-in user (review requested, changes asked of
+    /// their own) first.
+    BlockedOnMe,
+    /// Smallest change first.
+    Size,
+}
+
+impl PrSort {
+    pub const ALL: [PrSort; 6] = [PrSort::Updated, PrSort::Readiness, PrSort::BlockedOnMe, PrSort::Newest, PrSort::Oldest, PrSort::Size];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PrSort::Updated => "Recently updated",
+            PrSort::Newest => "Newest",
+            PrSort::Oldest => "Oldest",
+            PrSort::Readiness => "Merge readiness",
+            PrSort::BlockedOnMe => "Blocked on me",
+            PrSort::Size => "Smallest first",
+        }
+    }
+}
+
+/// A saved pull request list: its tabs, search, narrowing and order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct PrView {
+    pub name: String,
+    pub filter: PrFilter,
+    pub query: String,
+    pub sort: PrSort,
+    /// Sections: review requested, created by me, others.
+    pub grouped: bool,
+    /// Every project's pull requests, not only the one picked.
+    pub all_projects: bool,
+    pub drafts: Option<bool>,
+    pub review: Option<ReviewDecision>,
+    pub checks: Option<CheckState>,
+    pub labels: Vec<String>,
+    pub authors: Vec<String>,
+}
+
+/// A saved issue list.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct IssueView {
+    pub name: String,
+    pub tracker: TrackerKind,
+    pub query: IssueQuery,
+}
+
+/// One project's own source control and text generation choices; each
+/// unset one follows Settings › Source control.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ProjectSourceControl {
+    pub project: ProjectId,
+    /// The model for commit messages, pull requests and branch names;
+    /// empty follows the settings.
+    pub writer_model: String,
+    /// The model for thread titles; empty follows the settings.
+    pub text_model: String,
+    pub style: Option<WritingStyle>,
+    /// The custom style's instructions, when `style` is custom.
+    pub instructions: String,
+    pub remove_agent_credits: Option<bool>,
+    pub merge_method: Option<MergeMethod>,
+}
+
+impl ProjectSourceControl {
+    pub fn is_empty(&self) -> bool {
+        *self == ProjectSourceControl { project: self.project, ..Default::default() }
+    }
 }
 
 impl TextGenSettings {
@@ -1046,6 +1577,15 @@ pub struct SourceControlSettings {
     /// merge commit's message.
     pub remove_agent_credits: bool,
     pub text: TextGenSettings,
+    /// The merge method offered first; `None` uses the last one used in
+    /// the repository, else squash.
+    pub merge_method: Option<MergeMethod>,
+    /// The last method used per repository (`host/owner/name`).
+    pub repo_merge_methods: Vec<(String, MergeMethod)>,
+    /// Per-project overrides.
+    pub projects: Vec<ProjectSourceControl>,
+    pub pr_views: Vec<PrView>,
+    pub issue_views: Vec<IssueView>,
 }
 
 impl Default for SourceControlSettings {
@@ -1056,6 +1596,11 @@ impl Default for SourceControlSettings {
             worktrees_from_remote: false,
             remove_agent_credits: false,
             text: TextGenSettings { follow_templates: true, ..Default::default() },
+            merge_method: None,
+            repo_merge_methods: Vec::new(),
+            projects: Vec::new(),
+            pr_views: Vec::new(),
+            issue_views: Vec::new(),
         }
     }
 }
@@ -1076,7 +1621,87 @@ impl SourceControlSettings {
         }
         t.task_models.sort_by_key(|(task, _)| TextTaskKind::ALL.iter().position(|t| t == task));
         t.task_models.dedup_by_key(|(task, _)| *task);
+        for g in &mut t.generators {
+            g.id = g.id.trim().replace([' ', ':', '/'], "-");
+            g.name = g.name.trim().to_owned();
+            g.endpoint = g.endpoint.trim().trim_end_matches('/').to_owned();
+            g.api_key = g.api_key.trim().to_owned();
+        }
+        t.generators.retain(|g| !g.id.is_empty());
+        let mut seen = std::collections::HashSet::new();
+        t.generators.retain(|g| seen.insert(g.id.clone()));
+        for p in &mut self.projects {
+            p.writer_model = p.writer_model.trim().to_owned();
+            p.text_model = p.text_model.trim().to_owned();
+            p.instructions = p.instructions.trim().to_owned();
+        }
+        self.projects.retain(|p| !p.is_empty());
+        self.repo_merge_methods.retain(|(repo, _)| !repo.trim().is_empty());
+        self.pr_views.retain(|v| !v.name.trim().is_empty());
+        self.issue_views.retain(|v| !v.name.trim().is_empty());
         self
+    }
+
+    /// The project's overrides, when it has any.
+    pub fn project(&self, project: ProjectId) -> Option<&ProjectSourceControl> {
+        self.projects.iter().find(|p| p.project == project)
+    }
+
+    /// The project's overrides, made empty when it has none yet.
+    pub fn project_mut(&mut self, project: ProjectId) -> &mut ProjectSourceControl {
+        if let Some(ix) = self.projects.iter().position(|p| p.project == project) {
+            return &mut self.projects[ix];
+        }
+        self.projects.push(ProjectSourceControl { project, ..Default::default() });
+        self.projects.last_mut().expect("pushed above")
+    }
+
+    /// Whether merges drop agent credits in `project`.
+    pub fn removes_credits(&self, project: Option<ProjectId>) -> bool {
+        project.and_then(|p| self.project(p)).and_then(|p| p.remove_agent_credits).unwrap_or(self.remove_agent_credits)
+    }
+
+    /// The text settings as `project` sees them: its writer model, title
+    /// model and writing style over the shared ones.
+    pub fn text_for(&self, project: Option<ProjectId>) -> TextGenSettings {
+        let mut text = self.text.clone();
+        let Some(o) = project.and_then(|p| self.project(p)) else { return text };
+        if !o.writer_model.is_empty() {
+            for task in [TextTaskKind::CommitMessage, TextTaskKind::PullRequest, TextTaskKind::BranchName] {
+                text.set_own_model(task, &o.writer_model);
+            }
+        }
+        if !o.text_model.is_empty() {
+            text.set_own_model(TextTaskKind::ThreadTitle, &o.text_model);
+        }
+        if let Some(style) = o.style {
+            text.style = style;
+            if style == WritingStyle::Custom && !o.instructions.is_empty() {
+                text.instructions = o.instructions.clone();
+            }
+        }
+        text
+    }
+
+    /// The merge method to offer first in `repo` (`host/owner/name`) of
+    /// `project`: the project's, else the global one, else the last used
+    /// there, else squash.
+    pub fn merge_method_for(&self, project: Option<ProjectId>, repo: &str) -> MergeMethod {
+        project
+            .and_then(|p| self.project(p))
+            .and_then(|p| p.merge_method)
+            .or(self.merge_method)
+            .or_else(|| self.repo_merge_methods.iter().find(|(r, _)| r == repo).map(|(_, m)| *m))
+            .unwrap_or_default()
+    }
+
+    /// Remembers the method last used in `repo`.
+    pub fn remember_merge_method(&mut self, repo: &str, method: MergeMethod) {
+        self.repo_merge_methods.retain(|(r, _)| r != repo);
+        self.repo_merge_methods.push((repo.to_owned(), method));
+        // The newest 200 repositories.
+        let excess = self.repo_merge_methods.len().saturating_sub(200);
+        self.repo_merge_methods.drain(..excess);
     }
 }
 
@@ -1102,9 +1727,43 @@ pub struct IntegrationSettings {
     /// the token as a bearer token (Server / Data Center personal tokens).
     pub jira_email: String,
     pub jira_api_token: String,
+    /// Per-host sign-in choices: account, token, turned off.
+    pub hosts: Vec<HostSettings>,
+    /// Hosts other than GitHub offered in pickers (clone, publish).
+    pub offered: Vec<ForgeKind>,
+    /// More Linear workspaces beside the first key.
+    pub linear_accounts: Vec<TrackerAccount>,
+    /// More Jira sites beside the first.
+    pub jira_sites: Vec<TrackerAccount>,
+    /// Projects bound to a tracker account and team.
+    pub bindings: Vec<TrackerBinding>,
 }
 
 impl IntegrationSettings {
+    /// The settings kept for `host` of `kind`, if any.
+    pub fn host(&self, kind: ForgeKind, host: &str) -> Option<&HostSettings> {
+        self.hosts.iter().find(|h| h.kind == kind && h.host.eq_ignore_ascii_case(host))
+    }
+
+    /// The settings for `host`, made empty when there are none yet.
+    pub fn host_mut(&mut self, kind: ForgeKind, host: &str) -> &mut HostSettings {
+        if let Some(ix) = self.hosts.iter().position(|h| h.kind == kind && h.host.eq_ignore_ascii_case(host)) {
+            return &mut self.hosts[ix];
+        }
+        self.hosts.push(HostSettings { kind, host: host.to_owned(), ..Default::default() });
+        self.hosts.last_mut().expect("pushed above")
+    }
+
+    /// The project's binding on `tracker`.
+    pub fn binding(&self, project: ProjectId, tracker: TrackerKind) -> Option<&TrackerBinding> {
+        self.bindings.iter().find(|b| b.project == project && b.tracker == tracker)
+    }
+
+    /// The host kind is offered in pickers (GitHub always is).
+    pub fn offers(&self, kind: ForgeKind) -> bool {
+        kind == ForgeKind::GitHub || self.offered.contains(&kind)
+    }
+
     /// Trimmed, with no trailing slash on the Jira URL. Idempotent.
     pub fn sanitized(mut self) -> Self {
         for field in [&mut self.glab_binary, &mut self.linear_api_key, &mut self.jira_url, &mut self.jira_email, &mut self.jira_api_token] {
@@ -1116,22 +1775,46 @@ impl IntegrationSettings {
         while self.jira_url.ends_with('/') {
             self.jira_url.pop();
         }
+        for h in &mut self.hosts {
+            h.host = h.host.trim().trim_end_matches('/').to_ascii_lowercase();
+            h.account = h.account.trim().to_owned();
+            h.token = h.token.trim().to_owned();
+            h.email = h.email.trim().to_owned();
+        }
+        self.hosts.retain(|h| !h.host.is_empty());
+        let mut seen = std::collections::HashSet::new();
+        self.hosts.retain(|h| seen.insert((h.kind, h.host.clone())));
+        for a in self.linear_accounts.iter_mut().chain(self.jira_sites.iter_mut()) {
+            a.id = a.id.trim().to_owned();
+            a.name = a.name.trim().to_owned();
+            a.url = a.url.trim().trim_end_matches('/').to_owned();
+            a.email = a.email.trim().to_owned();
+            a.token = a.token.trim().to_owned();
+        }
+        self.linear_accounts.retain(|a| !a.id.is_empty());
+        self.jira_sites.retain(|a| !a.id.is_empty());
+        for b in &mut self.bindings {
+            b.team = b.team.trim().to_owned();
+        }
+        self.bindings.retain(|b| !b.team.is_empty() || !b.account.is_empty());
+        self.offered.sort_by_key(|k| ForgeKind::ALL.iter().position(|x| x == k));
+        self.offered.dedup();
         self
     }
 
     pub fn linear_configured(&self) -> bool {
-        !self.linear_api_key.is_empty()
+        !self.linear_api_key.is_empty() || self.linear_accounts.iter().any(|a| !a.token.is_empty())
     }
 
     pub fn jira_configured(&self) -> bool {
-        !self.jira_url.is_empty() && !self.jira_api_token.is_empty()
+        (!self.jira_url.is_empty() && !self.jira_api_token.is_empty()) || self.jira_sites.iter().any(|a| !a.url.is_empty() && !a.token.is_empty())
     }
 
     pub fn configured(&self, tracker: TrackerKind) -> bool {
         match tracker {
             TrackerKind::Linear => self.linear_configured(),
             TrackerKind::Jira => self.jira_configured(),
-            TrackerKind::GitHub | TrackerKind::GitLab => true,
+            _ => true,
         }
     }
 }
@@ -1145,7 +1828,11 @@ impl std::fmt::Debug for IntegrationSettings {
             .field("jira_url", &self.jira_url)
             .field("jira_email", &self.jira_email)
             .field("jira_api_token", &secret(&self.jira_api_token))
-            .finish()
+            .field("hosts", &self.hosts)
+            .field("linear_accounts", &self.linear_accounts)
+            .field("jira_sites", &self.jira_sites)
+            .field("bindings", &self.bindings)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1204,6 +1891,47 @@ mod tests {
         assert!(!format!("{s:?}").contains("SECRET"));
         let reply = ForgeReply::SourceControl(Box::new(s));
         assert_eq!(decode::<ForgeReply>(&encode(&reply)).unwrap(), reply);
+    }
+
+    #[test]
+    fn projects_override_writing_merging_and_credits() {
+        let mut s = SourceControlSettings { remove_agent_credits: true, ..Default::default() };
+        s.text.model = "shared".into();
+        let p = ProjectId(4);
+        assert_eq!(s.text_for(Some(p)).model_for(TextTaskKind::CommitMessage), "shared");
+        let o = s.project_mut(p);
+        o.writer_model = "writer".into();
+        o.style = Some(WritingStyle::Conventional);
+        o.remove_agent_credits = Some(false);
+        o.merge_method = Some(MergeMethod::Rebase);
+        let text = s.text_for(Some(p));
+        assert_eq!(text.model_for(TextTaskKind::PullRequest), "writer");
+        assert_eq!(text.model_for(TextTaskKind::ThreadTitle), "shared");
+        assert_eq!(text.style, WritingStyle::Conventional);
+        assert!(!s.removes_credits(Some(p)) && s.removes_credits(None));
+        assert_eq!(s.merge_method_for(Some(p), "github.com/a/b"), MergeMethod::Rebase);
+        s.remember_merge_method("github.com/a/b", MergeMethod::Merge);
+        assert_eq!(s.merge_method_for(None, "github.com/a/b"), MergeMethod::Merge, "remembered per repository");
+        s.merge_method = Some(MergeMethod::Squash);
+        assert_eq!(s.merge_method_for(None, "github.com/a/b"), MergeMethod::Squash, "a global choice wins");
+        // An empty override is dropped.
+        s.project_mut(ProjectId(9));
+        let clean = s.clone().sanitized();
+        assert_eq!(clean.projects.len(), 1);
+        assert_eq!(clean.clone().sanitized(), clean);
+    }
+
+    #[test]
+    fn hosts_keep_tokens_out_of_debug_and_sanitize() {
+        let mut i = IntegrationSettings::default();
+        i.host_mut(ForgeKind::Gitea, " Codeberg.org/ ").token = " tok-SECRET ".into();
+        i.host_mut(ForgeKind::GitHub, "github.com");
+        let i = i.sanitized();
+        assert_eq!(i.hosts.len(), 2, "a host added by hand stays, to say its kind");
+        assert_eq!((i.hosts[0].host.as_str(), i.hosts[0].token.as_str()), ("codeberg.org", "tok-SECRET"));
+        assert!(i.host(ForgeKind::Gitea, "codeberg.org").is_some());
+        assert!(!format!("{i:?}").contains("SECRET"));
+        assert!(i.offers(ForgeKind::GitHub) && !i.offers(ForgeKind::Gitea));
     }
 
     #[test]

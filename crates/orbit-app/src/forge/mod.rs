@@ -16,13 +16,20 @@ pub mod activity;
 pub mod branches;
 mod code;
 mod detail;
+pub mod drafts;
 mod edit;
 mod glyph;
+pub mod hosts;
 pub mod integrations;
 mod issues;
 pub mod links;
 pub mod repo_actions;
 mod list;
+mod order;
+pub mod project_prefs;
+mod talk;
+pub mod triage;
+pub mod preview;
 pub mod ship_pill;
 pub mod source_control;
 pub mod viewed;
@@ -142,7 +149,7 @@ impl<T> Slot<T> {
 
 pub struct ForgeView {
     app: Entity<AppState>,
-    workspace: WeakEntity<Workspace>,
+    pub(crate) workspace: WeakEntity<Workspace>,
     focus: FocusHandle,
     pub(crate) page: Page,
     pub(crate) project: Option<ProjectId>,
@@ -173,6 +180,32 @@ pub struct ForgeView {
     pub(crate) split: Entity<ResizableState>,
     pub(crate) scroll: UniformListScrollHandle,
     search: Option<Task<()>>,
+    /// Searches the pull request list as you type.
+    pub(crate) pr_query: Entity<InputState>,
+    pub(crate) sort: PrSort,
+    /// Sections: review requested, created by me, others.
+    pub(crate) grouped: bool,
+    /// Every project's pull requests, not only the one picked.
+    pub(crate) all_projects: bool,
+    /// How many pull requests to ask for ("Load more" raises it).
+    pub(crate) limit: u32,
+    /// Open pull requests per involvement list, for the menu.
+    pub(crate) counts: Vec<(PrFilter, u32)>,
+    /// The project each listed pull request belongs to (by address), when
+    /// every project is listed.
+    pub(crate) sources: HashMap<String, ProjectId>,
+    /// Shift is held: rows show their quick actions.
+    pub(crate) shift: bool,
+    /// The issue list's state, labels and people, and how many to show.
+    pub(crate) issue_query: IssueQuery,
+    /// Older comments of the issue on show, loaded a page at a time.
+    pub(crate) older_comments: Vec<Comment>,
+    pub(crate) comment_page: u32,
+    /// The pull request the merge method was last chosen for.
+    method_for: Option<u64>,
+    /// Another machine that reads (or acts on) the project's host for
+    /// this one, which can't (pull request routing).
+    pub(crate) route: Option<RouteVia>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -180,7 +213,12 @@ impl ForgeView {
     pub fn new(app: Entity<AppState>, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search issues"));
         crate::voice::register_field(crate::voice::Field::input(&query), cx);
+        let pr_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search title, author, branch, label"));
         let subscriptions = vec![
+            cx.observe(&pr_query, |this, _, cx| {
+                this.keep_selection_visible(cx);
+                cx.notify();
+            }),
             cx.subscribe_in(&query, window, |this, _, event: &InputEvent, _, cx| match event {
                 InputEvent::Change => this.search_soon(cx),
                 InputEvent::PressEnter { .. } => this.load_issues(true, cx),
@@ -251,6 +289,19 @@ impl ForgeView {
             split: cx.new(|_| ResizableState::default()),
             scroll: UniformListScrollHandle::new(),
             search: None,
+            pr_query,
+            sort: PrSort::Updated,
+            grouped: false,
+            all_projects: false,
+            limit: 0,
+            counts: Vec::new(),
+            sources: HashMap::new(),
+            shift: false,
+            issue_query: IssueQuery::default(),
+            older_comments: Vec::new(),
+            comment_page: 0,
+            method_for: None,
+            route: None,
             _subscriptions: subscriptions,
         }
     }
@@ -294,8 +345,56 @@ impl ForgeView {
         }
     }
 
+    /// Asks the machines this device routes pull requests through, in
+    /// turn, whether they can reach `repo`'s host; the first that can
+    /// serves the page.
+    fn try_route(&mut self, repo: ForgeRepo, cx: &mut Context<Self>) {
+        let machines: Vec<(String, String, hosts::Routing)> = self
+            .app
+            .read(cx)
+            .connected_hosts()
+            .into_iter()
+            .skip(1)
+            .map(|(id, name, _)| (id.clone(), name, hosts::routing(&id, cx)))
+            .filter(|(_, _, r)| *r != hosts::Routing::Off)
+            .collect();
+        if machines.is_empty() {
+            return;
+        }
+        let asks: Vec<RouteAsk> = machines
+            .into_iter()
+            .map(|(id, name, r)| {
+                let command = Command::ForgeOnRepo { repo: Box::new(repo.clone()), command: Box::new(ForgeCommand::Info { project: ProjectId(0) }) };
+                let task = self.app.update(cx, |app, cx| app.call_on(&id, command, cx));
+                (id, name, r == hosts::Routing::ReadWrite, task)
+            })
+            .collect();
+        cx.spawn(async move |this, cx| {
+            for (id, name, write, task) in asks {
+                if let Ok(Reply::Forge(ForgeReply::Info(info))) = task.await
+                    && let ForgeAuth::Ready { account } = info.auth
+                {
+                    let _ = this.update(cx, |this, cx| {
+                        this.route = Some(RouteVia { host: id, label: name.clone(), repo: repo.clone(), write });
+                        if let Some(i) = this.info.value.as_mut() {
+                            i.auth = ForgeAuth::Ready { account: if account.is_empty() { format!("via {name}") } else { format!("{account} via {name}") } };
+                        }
+                        match this.page {
+                            Page::PullRequests => this.load_prs(true, cx),
+                            Page::Issues => this.load_issues(true, cx),
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Clears everything and loads the project's host from scratch.
     fn reset(&mut self, cx: &mut Context<Self>) {
+        self.route = None;
         self.info.clear();
         self.prs.clear();
         self.pr.clear();
@@ -335,6 +434,15 @@ impl ForgeView {
     // ── Loading ──────────────────────────────────────────────────────────
 
     fn call(&self, command: ForgeCommand, cx: &mut Context<Self>) -> Task<Result<Reply, String>> {
+        if let Some(route) = &self.route
+            && !matches!(command, ForgeCommand::Info { .. } | ForgeCommand::Issues { .. } | ForgeCommand::ListIssues { .. } | ForgeCommand::Issue { .. })
+        {
+            if !route.write && changes_host(&command) {
+                return Task::ready(Err(format!("{} lets this machine read pull requests only (Settings › Source control › Pull request routing).", route.label)));
+            }
+            let (id, repo) = (route.host.clone(), route.repo.clone());
+            return self.app.update(cx, |app, cx| app.call_on(&id, Command::ForgeOnRepo { repo: Box::new(repo), command: Box::new(command) }, cx));
+        }
         self.app.update(cx, |app, cx| app.call(Command::Forge(command), cx))
     }
 
@@ -349,6 +457,14 @@ impl ForgeView {
             });
             let _ = this.update(cx, |this, cx| {
                 if this.info.finish(generation, result) {
+                    // This machine can't reach the host: try the machines it
+                    // routes pull requests through.
+                    if let Some(info) = &this.info.value
+                        && !matches!(info.auth, ForgeAuth::Ready { .. })
+                        && let Some(repo) = info.repo.clone()
+                    {
+                        this.try_route(repo, cx);
+                    }
                     if let Some(info) = &this.info.value {
                         // Default to the project's own tracker.
                         if this.tracker.is_forge() {
@@ -380,16 +496,71 @@ impl ForgeView {
         self.info.value.as_ref().and_then(|i| i.repo.as_ref()).map(|r| r.kind).unwrap_or(ForgeKind::GitHub)
     }
 
+    /// The projects the list reads: the one picked, or one per repository
+    /// folder when every project is listed.
+    fn list_projects(&self, cx: &App) -> Vec<ProjectId> {
+        let Some(project) = self.project else { return Vec::new() };
+        if !self.all_projects {
+            return vec![project];
+        }
+        let mut seen = std::collections::HashSet::new();
+        let state = self.app.read(cx).state();
+        let mut projects: Vec<ProjectId> = vec![project];
+        seen.insert(state.projects.iter().find(|p| p.id == project).map(|p| p.path.clone()).unwrap_or_default());
+        projects.extend(state.projects.iter().filter(|p| seen.insert(p.path.clone())).map(|p| p.id));
+        projects
+    }
+
     fn load_prs(&mut self, refresh: bool, cx: &mut Context<Self>) {
-        let Some(project) = self.project else { return };
+        let projects = self.list_projects(cx);
+        if projects.is_empty() {
+            return;
+        }
         let generation = self.prs.begin();
-        let task = self.call(ForgeCommand::PullRequests { project, filter: self.filter, refresh }, cx);
+        let (filter, limit) = (self.filter, self.limit);
+        let tasks: Vec<(ProjectId, Task<Result<Reply, String>>)> = projects
+            .iter()
+            .map(|p| (*p, self.call(ForgeCommand::ListPullRequests { project: *p, filter, limit, refresh }, cx)))
+            .collect();
+        if let (Some(project), true) = (self.project, filter.open_only()) {
+            let counts = self.call(ForgeCommand::PullRequestCounts { project, refresh }, cx);
+            cx.spawn(async move |this, cx| {
+                if let Ok(Reply::Forge(ForgeReply::Counts(counts))) = counts.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.counts = counts;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
         cx.spawn(async move |this, cx| {
-            let result = task.await.and_then(|reply| match reply {
-                Reply::Forge(ForgeReply::PullRequests(list)) => Ok(list),
-                _ => Err("Unexpected reply.".into()),
-            });
+            let single = tasks.len() == 1;
+            let mut merged = PullRequestList::default();
+            let mut sources = HashMap::new();
+            let (mut failed, mut any) = (None, false);
+            for (project, task) in tasks {
+                match task.await {
+                    Ok(Reply::Forge(ForgeReply::PullRequests(list))) => {
+                        any = true;
+                        sources.extend(list.items.iter().map(|p| (p.url.clone(), project)));
+                        merged.more |= list.more;
+                        merged.fetched_ms = merged.fetched_ms.max(list.fetched_ms);
+                        merged.stale = merged.stale.or(list.stale);
+                        merged.items.extend(list.items);
+                    }
+                    Ok(_) => failed = failed.or(Some("Unexpected reply.".to_owned())),
+                    // Other projects without a host don't spoil the list.
+                    Err(e) if single || failed.is_none() => failed = Some(e),
+                    Err(_) => {}
+                }
+            }
+            let result = match failed {
+                Some(e) if !any => Err(e),
+                _ => Ok(merged),
+            };
             let _ = this.update(cx, |this, cx| {
+                this.sources = sources;
                 if this.prs.finish(generation, result) {
                     // Keep the selection while it is in the list, else take
                     // the first one, so the detail is never blank.
@@ -413,6 +584,15 @@ impl ForgeView {
             });
             let _ = this.update(cx, |this, cx| {
                 if this.pr.finish(generation, result) {
+                    // A new pull request starts at the preferred method: the
+                    // project's, the global one, or the last used in its repository.
+                    if let Some(d) = &this.pr.value
+                        && this.method_for != Some(d.pr.number)
+                    {
+                        this.method_for = Some(d.pr.number);
+                        let repo = this.info.value.as_ref().and_then(|i| i.repo.as_ref()).map(|r| format!("{}/{}", r.host, r.path)).unwrap_or_default();
+                        this.method = source_control::get(cx).merge_method_for(this.project, &repo);
+                    }
                     if let Some(d) = &this.pr.value
                         && !d.merge_methods.is_empty()
                         && !d.merge_methods.contains(&this.method)
@@ -436,9 +616,10 @@ impl ForgeView {
             cx.notify();
             return;
         }
-        let query = self.query.read(cx).value().to_string();
+        let mut query = self.issue_query.clone();
+        query.text = self.query.read(cx).value().to_string();
         let generation = self.issues.begin();
-        let task = self.call(ForgeCommand::Issues { project: self.project, tracker, query, refresh }, cx);
+        let task = self.call(ForgeCommand::ListIssues { project: self.project, tracker, query, refresh }, cx);
         cx.spawn(async move |this, cx| {
             let result = task.await.and_then(|reply| match reply {
                 Reply::Forge(ForgeReply::Issues(list)) => Ok(list),
@@ -464,6 +645,8 @@ impl ForgeView {
 
     fn load_issue(&mut self, refresh: bool, cx: &mut Context<Self>) {
         let Some(key) = self.selected_issue.clone() else { return };
+        self.older_comments.clear();
+        self.comment_page = 0;
         let generation = self.issue.begin();
         let task = self.call(ForgeCommand::Issue { project: self.project, tracker: self.tracker, key, refresh }, cx);
         cx.spawn(async move |this, cx| {
@@ -512,9 +695,110 @@ impl ForgeView {
         }
     }
 
-    /// The fetched pull requests the client-side filters keep, in order.
-    pub(crate) fn visible_prs(&self) -> Vec<&PullRequest> {
-        self.prs.value.as_ref().map(|l| l.items.iter().filter(|p| self.refine.matches(p)).collect()).unwrap_or_default()
+    /// The fetched pull requests the client-side filters and the search
+    /// keep, in the order chosen (grouped ones by section).
+    pub(crate) fn visible_prs_in(&self, cx: &App) -> Vec<&PullRequest> {
+        let query = self.pr_query.read(cx).value().trim().to_owned();
+        let me = self.me();
+        let mut shown: Vec<&PullRequest> = self
+            .prs
+            .value
+            .as_ref()
+            .map(|l| l.items.iter().filter(|p| self.refine.matches(p) && (query.is_empty() || order::matches(p, &query))).collect())
+            .unwrap_or_default();
+        order::sort(&mut shown, self.sort, &me);
+        if self.grouped {
+            let rows = order::grouped(&shown, &me);
+            return rows
+                .into_iter()
+                .filter_map(|r| match r {
+                    order::Row::Pr(ix) => Some(shown[ix]),
+                    order::Row::Header(..) => None,
+                })
+                .collect();
+        }
+        shown
+    }
+
+    /// The signed-in account on the project's host.
+    pub(crate) fn me(&self) -> String {
+        match self.info.value.as_ref().map(|i| &i.auth) {
+            Some(ForgeAuth::Ready { account }) => account.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// Lists every project's pull requests, or the picked one's.
+    pub(crate) fn set_all_projects(&mut self, all: bool, cx: &mut Context<Self>) {
+        if self.all_projects != all {
+            self.all_projects = all;
+            self.prs.clear();
+            self.load_prs(false, cx);
+        }
+    }
+
+    /// Asks for another page of pull requests.
+    pub(crate) fn load_more(&mut self, cx: &mut Context<Self>) {
+        let shown = self.prs.value.as_ref().map_or(0, |l| l.items.len() as u32);
+        self.limit = shown.max(50) + 50;
+        self.load_prs(false, cx);
+    }
+
+    /// Picks a pull request of another project (every project listed).
+    pub(crate) fn select_listed(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
+        if let Some(project) = self.sources.get(&pr.url).copied()
+            && self.project != Some(project)
+        {
+            self.project = Some(project);
+            self.on_worktree = crate::project::worktree_by_default(&self.app, self.project, cx);
+            self.selected_pr = None;
+            self.info.clear();
+            self.load_info(cx);
+        }
+        self.select_pr(pr.number, cx);
+    }
+
+    /// Applies a saved view.
+    pub(crate) fn apply_view(&mut self, view: &PrView, window: &mut Window, cx: &mut Context<Self>) {
+        self.refine = list::Refine {
+            drafts: view.drafts,
+            review: view.review,
+            checks: view.checks,
+            labels: view.labels.iter().cloned().collect(),
+            authors: view.authors.iter().cloned().collect(),
+        };
+        self.sort = view.sort;
+        self.grouped = view.grouped;
+        self.pr_query.update(cx, |q, cx| q.set_value(view.query.clone(), window, cx));
+        if view.filter.open_only() {
+            self.involvement = view.filter;
+        }
+        let reload = self.filter != view.filter || self.all_projects != view.all_projects;
+        self.filter = view.filter;
+        self.all_projects = view.all_projects;
+        if reload {
+            self.prs.clear();
+            self.load_prs(false, cx);
+        }
+        self.keep_selection_visible(cx);
+        cx.notify();
+    }
+
+    /// The list as it is now, as a view called `name`.
+    pub(crate) fn current_view(&self, name: String, cx: &App) -> PrView {
+        PrView {
+            name,
+            filter: self.filter,
+            query: self.pr_query.read(cx).value().trim().to_owned(),
+            sort: self.sort,
+            grouped: self.grouped,
+            all_projects: self.all_projects,
+            drafts: self.refine.drafts,
+            review: self.refine.review,
+            checks: self.refine.checks,
+            labels: self.refine.labels.iter().cloned().collect(),
+            authors: self.refine.authors.iter().cloned().collect(),
+        }
     }
 
     pub(crate) fn set_refine(&mut self, refine: list::Refine, cx: &mut Context<Self>) {
@@ -528,7 +812,7 @@ impl ForgeView {
     /// Keeps the selection while it is in the list, else takes the first
     /// one shown, so the detail is never blank.
     fn keep_selection_visible(&mut self, cx: &mut Context<Self>) {
-        let shown: Vec<u64> = self.visible_prs().iter().map(|p| p.number).collect();
+        let shown: Vec<u64> = self.visible_prs_in(cx).iter().map(|p| p.number).collect();
         let keep = self.selected_pr.filter(|n| shown.contains(n));
         let next = keep.or(shown.first().copied());
         if next != self.selected_pr || (next.is_some() && self.pr.value.is_none() && !self.pr.loading) {
@@ -609,7 +893,7 @@ impl ForgeView {
         };
         match self.page {
             Page::PullRequests => {
-                let items: Vec<u64> = self.visible_prs().iter().map(|p| p.number).collect();
+                let items: Vec<u64> = self.visible_prs_in(cx).iter().map(|p| p.number).collect();
                 let current = self.selected_pr.and_then(|n| items.iter().position(|x| *x == n));
                 if let Some(ix) = at(current, items.len()) {
                     self.select_pr(items[ix], cx);
@@ -631,7 +915,7 @@ impl ForgeView {
     // ── Actions ──────────────────────────────────────────────────────────
 
     /// Runs an action that ends in a thread, then opens it.
-    fn run_to_thread(&mut self, label: &'static str, command: ForgeCommand, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_to_thread(&mut self, label: &'static str, command: ForgeCommand, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
@@ -664,7 +948,7 @@ impl ForgeView {
 
     /// The project's agent and access level for new threads (Settings ›
     /// Projects), else the last used agent at the default access.
-    fn config(&self, cx: &App) -> ThreadConfig {
+    pub(crate) fn config(&self, cx: &App) -> ThreadConfig {
         crate::project::new_thread_config(&self.app, self.project, cx)
     }
 
@@ -813,7 +1097,7 @@ impl ForgeView {
     }
 
     /// Runs a write to the host, then reloads the list and the detail.
-    fn write(&mut self, label: &'static str, command: ForgeCommand, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn write(&mut self, label: &'static str, command: ForgeCommand, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
@@ -836,10 +1120,16 @@ impl ForgeView {
                         "close" => "Couldn’t close it",
                         "reopen" => "Couldn’t reopen it",
                         "delete-branch" => "Couldn’t delete the branch",
-                        "update-branch" => "Couldn’t update the branch",
+                        "update-branch" | "rebase-branch" => "Couldn’t update the branch",
+                        "merge-stack" => "The stack didn’t merge",
+                        "rebase-stack" => "The stack didn’t rebase",
+                        "approve-runs" => "Couldn’t approve the workflow runs",
+                        "maintainer-edits" => "Couldn’t change maintainer edits",
                         _ => "Couldn’t change auto-merge",
                     };
                     window.push_notification(crate::notify::error(message).title(title), cx);
+                } else if let Ok(Reply::Text(text)) = &result {
+                    window.push_notification(gpui_kit::component::notification::Notification::success(text.clone()), cx);
                 }
                 this.load_prs(true, cx);
                 this.load_pr(true, cx);
@@ -1032,7 +1322,38 @@ impl ForgeView {
                                     .child(command.clone())
                                     .child(Clipboard::new("forge-copy-login").value(command)),
                             )
+                            .when(repo.kind == ForgeKind::GitHub, |el| {
+                                let host = repo.host.clone();
+                                el.child(
+                                    Button::new("forge-sign-in-code")
+                                        .small()
+                                        .outline()
+                                        .label("Sign in with a code…")
+                                        .on_click(move |_, window, cx| hosts::sign_in(&host, window, cx)),
+                                )
+                            })
                             .child(check_again())
+                            .into_any_element(),
+                    ),
+                    cx,
+                )
+            }
+            ForgeAuth::Disabled | ForgeAuth::NeedsToken => {
+                let disabled = matches!(info.auth, ForgeAuth::Disabled);
+                ui::empty_state(
+                    Icon::new(IconName::Settings),
+                    if disabled { format!("{} on {} is turned off", repo.kind.label(), repo.host) } else { format!("{} needs a token", repo.host) },
+                    if disabled {
+                        "Turn it back on in Settings › Source control › Hosts to see its pull requests.".to_owned()
+                    } else {
+                        format!("Orbit reads {} through its API. Add a token for {} in Settings › Source control › Hosts.", repo.kind.label(), repo.host)
+                    },
+                    Some(
+                        Button::new("forge-open-hosts")
+                            .small()
+                            .outline()
+                            .label("Open host settings")
+                            .on_click(|_, window, cx| crate::settings::open_at(source_control::PAGE_TITLE, window, cx))
                             .into_any_element(),
                     ),
                     cx,
@@ -1050,6 +1371,41 @@ impl ForgeView {
     }
 }
 
+/// A machine asked whether it reaches the host: its id, its name, whether
+/// it may act, and its answer.
+type RouteAsk = (String, String, bool, Task<Result<Reply, String>>);
+
+/// A machine that reaches the project's host for this one.
+#[derive(Clone, Debug)]
+pub(crate) struct RouteVia {
+    pub host: String,
+    pub label: String,
+    pub repo: ForgeRepo,
+    /// It may act (merge, comment, review), not only read.
+    pub write: bool,
+}
+
+/// Commands that change something on the host.
+pub(crate) fn changes_host(command: &ForgeCommand) -> bool {
+    !matches!(
+        command,
+        ForgeCommand::Info { .. }
+            | ForgeCommand::PullRequests { .. }
+            | ForgeCommand::ListPullRequests { .. }
+            | ForgeCommand::PullRequestCounts { .. }
+            | ForgeCommand::PullRequest { .. }
+            | ForgeCommand::PullRequestDiff { .. }
+            | ForgeCommand::CommitDiff { .. }
+            | ForgeCommand::CheckLog { .. }
+            | ForgeCommand::Candidates { .. }
+            | ForgeCommand::Issues { .. }
+            | ForgeCommand::ListIssues { .. }
+            | ForgeCommand::Issue { .. }
+            | ForgeCommand::IssueComments { .. }
+            | ForgeCommand::ReviewGuide { .. }
+    )
+}
+
 /// The busy label of a state change, for its spinner and error title.
 fn update_label(action: PrAction) -> &'static str {
     match action {
@@ -1059,6 +1415,7 @@ fn update_label(action: PrAction) -> &'static str {
         PrAction::Reopen => "reopen",
         PrAction::DeleteBranch => "delete-branch",
         PrAction::UpdateBranch => "update-branch",
+        PrAction::RebaseBranch => "rebase-branch",
     }
 }
 

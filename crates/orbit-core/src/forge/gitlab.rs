@@ -23,6 +23,8 @@ pub(crate) struct GitLab {
     pub repo: ForgeRepo,
     pub root: PathBuf,
     pub permits: Arc<Semaphore>,
+    /// `GITLAB_TOKEN` when a token is saved in Settings.
+    pub env: Vec<(String, String)>,
 }
 
 impl GitLab {
@@ -40,7 +42,7 @@ impl GitLab {
             args.extend(["-f".into(), format!("{key}={value}")]);
         }
         args.push(endpoint.to_owned());
-        let call = Call { name: "glab", program: &self.glab, cwd: &self.root, args, stdin: None, timeout: TIMEOUT };
+        let call = Call { name: "glab", program: &self.glab, cwd: &self.root, args, stdin: None, timeout: TIMEOUT, env: &self.env };
         let out = cli::run(&self.permits, call).await?;
         if out.ok() { Ok(out) } else { Err(classify(&out.message(), &self.repo.host)) }
     }
@@ -65,13 +67,14 @@ impl ForgeHost for GitLab {
                 args: vec!["auth".into(), "status".into(), "--hostname".into(), self.repo.host.clone()],
                 stdin: None,
                 timeout: Duration::from_secs(20),
+                env: &self.env,
             };
             let out = cli::run(&self.permits, call).await?;
             Ok(parse_auth(&format!("{}\n{}", out.stdout_text(), out.stderr), &self.repo.host))
         })
     }
 
-    fn pull_requests(&self, filter: PrFilter) -> BoxFuture<'_, Vec<PullRequest>> {
+    fn pull_requests(&self, filter: PrFilter, limit: u32) -> BoxFuture<'_, Vec<PullRequest>> {
         Box::pin(async move {
             let scope = match filter {
                 PrFilter::Open => "state=opened".to_owned(),
@@ -85,9 +88,22 @@ impl ForgeHost for GitLab {
                 PrFilter::Merged => "state=merged".to_owned(),
                 PrFilter::Closed => "state=closed".to_owned(),
             };
-            let endpoint = format!("{}/merge_requests?{scope}&per_page=50&order_by=updated_at", self.project());
-            let v = self.get(&endpoint, "merge requests").await?;
-            Ok(json::items(&v).iter().map(parse_mr).collect())
+            // GitLab pages at 100.
+            let mut prs = Vec::new();
+            let mut page = 1;
+            while (prs.len() as u32) < limit {
+                let per_page = (limit - prs.len() as u32).min(100);
+                let endpoint = format!("{}/merge_requests?{scope}&per_page={per_page}&page={page}&order_by=updated_at", self.project());
+                let v = self.get(&endpoint, "merge requests").await?;
+                let batch: Vec<PullRequest> = json::items(&v).iter().map(parse_mr).collect();
+                let done = (batch.len() as u32) < per_page;
+                prs.extend(batch);
+                if done {
+                    break;
+                }
+                page += 1;
+            }
+            Ok(prs)
         })
     }
 
@@ -255,6 +271,23 @@ impl ForgeHost for GitLab {
                 PrEdit::Revert => Err(ForgeError::NotConfigured(
                     "GitLab reverts a merge request from its page: open it and choose Revert.".into(),
                 )),
+                PrEdit::EditComment { id, body } => {
+                    self.api("PUT", &format!("{base}/notes/{id}"), &[("body", body)]).await.map(|_| None)
+                }
+                PrEdit::ReactComment { id, reaction } => self
+                    .api("POST", &format!("{base}/notes/{id}/award_emoji"), &[("name", reaction.gitlab().to_owned())])
+                    .await
+                    .map(|_| None),
+                PrEdit::Reply { thread, body } => {
+                    self.api("POST", &format!("{base}/discussions/{thread}/notes"), &[("body", body)]).await.map(|_| None)
+                }
+                PrEdit::Resolve { thread, resolved } => self
+                    .api("PUT", &format!("{base}/discussions/{thread}"), &[("resolved", resolved.to_string())])
+                    .await
+                    .map(|_| None),
+                PrEdit::MaintainerEdits { allow } => {
+                    self.api("PUT", &base, &[("allow_collaboration", allow.to_string())]).await.map(|_| None)
+                }
             }
         })
     }
@@ -265,7 +298,7 @@ impl ForgeHost for GitLab {
             match action {
                 PrAction::Close => self.api("PUT", &base, &[("state_event", "close".into())]).await.map(drop),
                 PrAction::Reopen => self.api("PUT", &base, &[("state_event", "reopen".into())]).await.map(drop),
-                PrAction::UpdateBranch => self.api("PUT", &format!("{base}/rebase"), &[]).await.map(drop),
+                PrAction::UpdateBranch | PrAction::RebaseBranch => self.api("PUT", &format!("{base}/rebase"), &[]).await.map(drop),
                 PrAction::MarkReady | PrAction::MarkDraft => {
                     let title = s(&self.get(&base, "merge request").await?, "title");
                     let title = draft_title(&title, action == PrAction::MarkDraft);
@@ -401,17 +434,49 @@ impl IssueTracker for GitLab {
         TrackerKind::GitLab
     }
 
-    fn issues(&self, query: &str) -> BoxFuture<'_, Vec<Issue>> {
-        let query = query.trim().to_owned();
+    fn issues(&self, query: &IssueQuery) -> BoxFuture<'_, Vec<Issue>> {
+        let query = query.clone();
         Box::pin(async move {
-            let mut endpoint = format!("{}/issues?per_page=50&order_by=updated_at", self.project());
-            if query.is_empty() {
-                endpoint.push_str("&state=opened");
-            } else {
-                endpoint.push_str(&format!("&search={}", encode(&query)));
+            let per_page = super::limit_or_page(query.limit).min(100);
+            let mut endpoint = format!("{}/issues?per_page={per_page}&order_by=updated_at", self.project());
+            match query.state {
+                IssueStateFilter::Open if query.text.is_empty() => endpoint.push_str("&state=opened"),
+                IssueStateFilter::Closed => endpoint.push_str("&state=closed"),
+                _ => {}
+            }
+            if !query.text.is_empty() {
+                endpoint.push_str(&format!("&search={}", encode(&query.text)));
+            }
+            if !query.labels.is_empty() {
+                endpoint.push_str(&format!("&labels={}", encode(&query.labels.join(","))));
+            }
+            match query.assignee.as_str() {
+                "" => {}
+                "@me" => endpoint.push_str("&scope=assigned_to_me"),
+                name => endpoint.push_str(&format!("&assignee_username={}", encode(name.trim_start_matches('@')))),
+            }
+            if !query.author.is_empty() {
+                endpoint.push_str(&format!("&author_username={}", encode(query.author.trim_start_matches('@'))));
             }
             let v = self.get(&endpoint, "issues").await?;
             Ok(json::items(&v).iter().map(parse_issue).collect())
+        })
+    }
+
+    fn create(&self, issue: NewIssue) -> BoxFuture<'_, (String, String)> {
+        Box::pin(async move {
+            let mut fields = vec![("title", issue.title.clone()), ("description", issue.body.clone())];
+            if !issue.labels.is_empty() {
+                fields.push(("labels", issue.labels.join(",")));
+            }
+            let mut ids = Vec::new();
+            for name in issue.assignees.iter().map(|n| n.trim()) {
+                ids.push(if name == "@me" { u(&self.get("user", "account").await?, "id") } else { self.user_id(name.trim_start_matches('@')).await? });
+            }
+            fields.extend(id_fields("assignee_ids", &ids));
+            let out = self.api("POST", &format!("{}/issues", self.project()), &fields).await?;
+            let v = json::parse(&out.stdout, "issue")?;
+            Ok((format!("#{}", u(&v, "iid")), s(&v, "web_url")))
         })
     }
 
@@ -423,6 +488,19 @@ impl IssueTracker for GitLab {
                 IssueEdit::Comment { body } => return self.api("POST", &format!("{base}/notes"), &[("body", body)]).await.map(drop),
                 IssueEdit::React { reaction } => {
                     return self.api("POST", &format!("{base}/award_emoji"), &[("name", reaction.gitlab().to_owned())]).await.map(drop);
+                }
+                IssueEdit::EditComment { id, body } => {
+                    return self.api("PUT", &format!("{base}/notes/{id}"), &[("body", body)]).await.map(drop);
+                }
+                IssueEdit::ReactComment { id, reaction } => {
+                    let endpoint = format!("{base}/notes/{id}/award_emoji");
+                    return self.api("POST", &endpoint, &[("name", reaction.gitlab().to_owned())]).await.map(drop);
+                }
+                IssueEdit::InternalNote { body } => {
+                    return self.api("POST", &format!("{base}/notes"), &[("body", body), ("internal", "true".into())]).await.map(drop);
+                }
+                IssueEdit::Transition { .. } => {
+                    return Err(ForgeError::NotConfigured("GitLab issues are open or closed; close or reopen it instead.".into()));
                 }
                 IssueEdit::Describe { title, body } => vec![("title", title.trim().to_owned()), ("description", body)],
                 IssueEdit::Close => vec![("state_event", "close".to_owned())],
@@ -456,10 +534,15 @@ impl IssueTracker for GitLab {
             let notes = format!("{base}/notes?sort=asc&order_by=created_at&per_page=100");
             let (issue, notes) = tokio::join!(self.get(&base, "issue"), self.get(&notes, "comments"));
             let issue = issue?;
+            let notes = notes.unwrap_or_else(|_| Value::new_array());
             Ok(IssueDetail {
                 body: s(&issue, "description"),
-                comments: notes.map(|n| parse_notes(&n)).unwrap_or_default(),
+                comments: parse_notes(&notes),
+                events: parse_system_notes(&notes),
+                linked: parse_linked(&notes),
+                assignees: arr(&issue, "assignees").iter().map(|a| s(a, "username")).filter(|n| !n.is_empty()).collect(),
                 issue: parse_issue(&issue),
+                ..Default::default()
             })
         })
     }
@@ -533,7 +616,61 @@ pub(crate) fn parse_mr(v: &Value) -> PullRequest {
         deletions: 0,
         labels: arr(v, "labels").iter().filter_map(|l| l.as_str().map(str::to_owned)).collect(),
         cross_repo: u(v, "source_project_id") != u(v, "target_project_id"),
+        requested: arr(v, "reviewers").iter().map(|r| s(r, "username")).filter(|n| !n.is_empty()).collect(),
+        assignees: arr(v, "assignees").iter().map(|r| s(r, "username")).filter(|n| !n.is_empty()).collect(),
+        mergeable: match s(v, "detailed_merge_status").as_str() {
+            "mergeable" => Mergeability::Clean,
+            "broken_status" | "conflict" => Mergeability::Conflicting,
+            "need_rebase" => Mergeability::Behind,
+            "draft_status" => Mergeability::Draft,
+            "" | "checking" | "unchecked" | "preparing" => Mergeability::Unknown,
+            _ => Mergeability::Blocked,
+        },
     }
+}
+
+/// What GitLab's system notes say happened to an issue.
+pub(crate) fn parse_system_notes(notes: &Value) -> Vec<IssueEvent> {
+    json::items(notes)
+        .iter()
+        .filter(|n| b(n, "system"))
+        .filter_map(|n| {
+            let body = s(n, "body");
+            let (kind, subject) = if body == "closed" {
+                (IssueEventKind::Closed, String::new())
+            } else if body == "reopened" {
+                (IssueEventKind::Reopened, String::new())
+            } else if let Some(rest) = body.strip_prefix("assigned to ") {
+                (IssueEventKind::Assigned, rest.trim_start_matches('@').to_owned())
+            } else if let Some(rest) = body.strip_prefix("unassigned ") {
+                (IssueEventKind::Unassigned, rest.trim_start_matches('@').to_owned())
+            } else if let Some(rest) = body.strip_prefix("changed title from ") {
+                (IssueEventKind::Renamed, rest.rsplit(" to ").next().unwrap_or(rest).trim_matches('*').to_owned())
+            } else if let Some(rest) = body.strip_prefix("added ").filter(|r| r.ends_with(" label") || r.ends_with(" labels")) {
+                (IssueEventKind::Labeled, rest.trim_end_matches(" labels").trim_end_matches(" label").replace('~', ""))
+            } else if let Some(rest) = body.strip_prefix("removed ").filter(|r| r.ends_with(" label") || r.ends_with(" labels")) {
+                (IssueEventKind::Unlabeled, rest.trim_end_matches(" labels").trim_end_matches(" label").replace('~', ""))
+            } else {
+                let rest = body.strip_prefix("mentioned in commit ")?;
+                (IssueEventKind::Referenced, rest.chars().take(7).collect())
+            };
+            Some(IssueEvent { kind, actor: s(n, "author/username"), subject, at_ms: time(n, "created_at") })
+        })
+        .collect()
+}
+
+/// Merge requests a system note says mention the issue (`!12`).
+pub(crate) fn parse_linked(notes: &Value) -> Vec<LinkedPullRequest> {
+    let mut linked: Vec<LinkedPullRequest> = Vec::new();
+    for n in json::items(notes).iter().filter(|n| b(n, "system")) {
+        let body = s(n, "body");
+        let Some(rest) = body.strip_prefix("mentioned in merge request ") else { continue };
+        let Some(number) = rest.rsplit('!').next().and_then(|n| n.trim().parse::<u64>().ok()) else { continue };
+        if !linked.iter().any(|l| l.number == number) {
+            linked.push(LinkedPullRequest { number, title: format!("!{number}"), ..Default::default() });
+        }
+    }
+    linked
 }
 
 pub(crate) fn job_state(status: &str) -> CheckState {
@@ -568,6 +705,7 @@ pub(crate) fn parse_mr_detail(mr: &Value, notes: Option<&Value>, approvals: Opti
                         finished_ms: time(j, "finished_at"),
                         url: s(j, "web_url"),
                         job: u(j, "id").to_string(),
+                        required: !b(j, "allow_failure"),
                     }
                 })
                 .collect()
@@ -622,7 +760,9 @@ pub(crate) fn parse_mr_detail(mr: &Value, notes: Option<&Value>, approvals: Opti
         reviews,
         comments: notes.map(parse_notes).unwrap_or_default(),
         changed_files: s(mr, "changes_count").trim_end_matches('+').parse().unwrap_or(0),
+        maintainer_can_modify: b(mr, "allow_collaboration"),
         pr,
+        ..Default::default()
     }
 }
 
@@ -637,6 +777,10 @@ pub(crate) fn parse_notes(notes: &Value) -> Vec<Comment> {
             created_ms: time(n, "created_at"),
             path: json::opt_s(n, "position/new_path"),
             line: json::at(n, "position/new_line").and_then(|_| u32::try_from(u(n, "position/new_line")).ok()),
+            id: u(n, "id").to_string(),
+            reactions: Vec::new(),
+            editable: false,
+            internal: b(n, "internal") || b(n, "confidential"),
         })
         .collect()
 }

@@ -196,6 +196,7 @@ fn main() {
         emoji::init();
         // Viewed marks of pull request files, this computer's (Code tab).
         forge::viewed::init(&data_dir, cx);
+        forge::drafts::init(&data_dir, cx);
         // The preview's engine is this computer's choice (Settings › General › Preview).
         thread::browser::configure_engine(&data_dir, cx);
         // SnapShot's global shortcut and captures a crash left waiting.
@@ -311,6 +312,7 @@ fn main() {
                 MenuItem::action("Run Setup Again…", onboarding::RunSetup),
                 MenuItem::separator(),
                 MenuItem::action("Collect Diagnostics…", diagnostics::CollectDiagnostics),
+                MenuItem::action("Triage a Problem…", forge::triage::TriageProblem),
             ]),
         ]);
         // An engine that can't start opens the recovery window instead
