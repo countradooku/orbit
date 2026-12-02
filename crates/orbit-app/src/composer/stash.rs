@@ -5,8 +5,9 @@
 //!   prompt, or opens the stash when there are several.
 //! * **Kept on the host** as drafts ([`DraftTarget::Stash`]), so a stashed
 //!   prompt survives restarts, its attachments are never collected, and
-//!   every window and client sees the same stash. The host keeps the newest
-//!   [`MAX_STASHED`].
+//!   every window and client sees the same stash. It keeps up to
+//!   [`MAX_STASHED`]; a full stash says so and keeps the prompt in the
+//!   composer: nothing stashed is ever dropped by itself.
 //! * **One stash for every composer**, as T3 Code has it: stash in one
 //!   thread, restore in another.
 
@@ -79,6 +80,13 @@ impl Composer {
         }
         if self.attaching() > 0 {
             window.push_notification(Notification::info("Attachments are still storing. Stash once they are in."), cx);
+            return;
+        }
+        if stash.len() >= MAX_STASHED {
+            let full = format!("The stash is full: it keeps up to {MAX_STASHED} prompts. Restore or delete one to stash this.");
+            window.push_notification(Notification::warning(full), cx);
+            self.stash_open = true;
+            cx.notify();
             return;
         }
         let id = next_id(now_ms(), &stash);
@@ -158,6 +166,7 @@ impl Composer {
         }
         let theme = cx.theme().clone();
         let now = now_ms();
+        let count = stash.len();
         let mut list = v_flex().gap_0p5();
         for (id, draft) in stash {
             let attachments = draft.attachments.len();
@@ -228,7 +237,7 @@ impl Composer {
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .child(format!("Stash · newest first · the oldest goes after {MAX_STASHED}"))
+                        .child(format!("Stash · newest first · {count} of {MAX_STASHED}"))
                         .child(div().flex_1())
                         .child(
                             Button::new("stash-close")

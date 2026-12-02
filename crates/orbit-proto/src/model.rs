@@ -972,12 +972,13 @@ pub enum DraftTarget {
     /// A prompt set aside in the stash (`mod+s`), by its id: when it was
     /// stashed (Unix ms, made unique). Kept on the host like any draft, so
     /// its attachments stay and every client sees the same stash; the
-    /// host keeps the newest [`MAX_STASHED`].
+    /// host keeps up to [`MAX_STASHED`] and refuses more.
     Stash(u64),
 }
 
-/// Prompts the stash keeps; stashing one more drops the oldest.
-pub const MAX_STASHED: usize = 20;
+/// Prompts the stash keeps. A full stash refuses another (it never drops
+/// one by itself), as T3 Code's does.
+pub const MAX_STASHED: usize = 100;
 
 /// An unsent message, kept on the host so it survives restarts and follows
 /// the user to every client of that host.
