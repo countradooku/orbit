@@ -152,8 +152,6 @@ pub use workspace::*;
 /// (projects, thread views, thread lifecycle and worktrees, composer,
 /// sidebar, files and viewer, verify and mark, models and app shell, pull
 /// requests and issues, remote and workflows), one step each from 35.
-/// The file preview package adds `FileBody::Text::not_utf8`; it leaves the
-/// number to the merge.
 /// Version 46, the T3 pull requests and issues package: one change to
 /// several pull requests (`ForgeCommand::UpdateMany`, `ForgeReply::Batch`
 /// with `BatchOutcome`) and an issue linked to an existing thread
@@ -161,7 +159,10 @@ pub use workspace::*;
 /// Version 47, the T3 search, terminal links, providers and automations
 /// package: an ACP agent's terminal sign-in (`ProvidersCommand::SignIn`,
 /// `ProvidersReply::SigningIn`).
-pub const PROTOCOL_VERSION: u16 = 47;
+/// Version 48, the T3 file preview package (`FileBody::Text::not_utf8`)
+/// and the T3 git package (`expected`, the branch the user confirmed, on
+/// `GitCommand::Commit`, `Sync` and `Publish`).
+pub const PROTOCOL_VERSION: u16 = 48;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";
