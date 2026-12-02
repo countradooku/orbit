@@ -26,7 +26,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use gpui_kit::*;
-use orbit_browser::{Capture, EnginePreference, Url, detect_urls, port_url};
+use orbit_browser::{
+    Appearance, Capture, DEVICES, EnginePreference, PageDefaults, SearchEngine, Url, Viewport, detect_urls, port_url,
+};
 use orbit_proto::*;
 use serde::{Deserialize, Serialize};
 
@@ -113,17 +115,158 @@ impl PreviewEngine {
 /// storage and cache: never the user's own Chrome profile.
 pub const CHROME_PROFILE: &str = "chrome-preview";
 
-/// Tells the preview which engine to use; call once the preferences are read.
+/// Tells the preview which engine to use and what new pages start with;
+/// call once the preferences are read.
 pub fn configure_engine(data_dir: &Path, cx: &mut App) {
     let engine = crate::prefs::get(cx).preview_engine;
     orbit_browser::configure(engine.preference(), data_dir.join(CHROME_PROFILE), cx);
+    let defaults = crate::prefs::get(cx).preview.defaults();
+    orbit_browser::set_page_defaults(defaults, cx);
+}
+
+/// Settings › General › Preview beyond the engine: the search engine and
+/// what new pages start with. Kept per computer, like the engine.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreviewPrefs {
+    /// [`SearchEngine::key`].
+    pub search: String,
+    /// The custom engine's address, with `%s` for the query.
+    pub custom_search: String,
+    pub zoom: f32,
+    /// [`Appearance::key`].
+    pub appearance: String,
+    /// [`Viewport::key`] and whether it is turned.
+    pub viewport: String,
+    pub landscape: bool,
+}
+
+impl Default for PreviewPrefs {
+    fn default() -> Self {
+        Self {
+            search: SearchEngine::default().key().to_owned(),
+            custom_search: String::new(),
+            zoom: 1.,
+            appearance: Appearance::System.key().to_owned(),
+            viewport: Viewport::Fill.key().to_owned(),
+            landscape: false,
+        }
+    }
+}
+
+impl PreviewPrefs {
+    /// What new pages start with; anything unreadable is the default, and a
+    /// custom engine without a usable address searches with the default one.
+    pub fn defaults(&self) -> PageDefaults {
+        let search = SearchEngine::from_key(&self.search, &self.custom_search)
+            .filter(SearchEngine::is_valid)
+            .unwrap_or_default();
+        let zoom = if orbit_browser::ZOOM_STEPS.contains(&self.zoom) { self.zoom } else { 1. };
+        PageDefaults {
+            search,
+            zoom,
+            appearance: Appearance::from_key(&self.appearance).unwrap_or_default(),
+            viewport: Viewport::from_key(&self.viewport, self.landscape),
+        }
+    }
+}
+
+/// Saves a change to the preview's preferences and applies it to new pages.
+fn update_preview(cx: &mut App, edit: impl FnOnce(&mut PreviewPrefs)) {
+    crate::prefs::update(cx, |p| edit(&mut p.preview));
+    let defaults = crate::prefs::get(cx).preview.defaults();
+    orbit_browser::set_page_defaults(defaults, cx);
 }
 
 /// Settings › General › Preview: the engine, where there is a choice
-/// (Windows' system web view is Chromium already).
+/// (Windows' system web view is Chromium already), the search engine and
+/// what new pages start with.
 pub fn settings_groups() -> Vec<SettingGroup> {
+    let group = SettingGroup::new().title("Preview");
+    let group = match engine_item() {
+        Some(item) => group.item(item),
+        None => group,
+    };
+    vec![group.items(page_items())]
+}
+
+/// The search engine, the custom one's address, and new pages' zoom,
+/// appearance and viewport.
+fn page_items() -> Vec<SettingItem> {
+    let mut engines: Vec<(SharedString, SharedString)> = SearchEngine::BUILT_IN
+        .iter()
+        .map(|e| (SharedString::from(e.key()), SharedString::from(e.label())))
+        .collect();
+    engines.push(("custom".into(), "Custom…".into()));
+    let search = SettingField::dropdown(
+        engines,
+        |cx| SharedString::from(crate::prefs::get(cx).preview.search.clone()),
+        |picked: SharedString, cx| update_preview(cx, |p| p.search = picked.to_string()),
+    )
+    .default_value(SharedString::from(SearchEngine::default().key()));
+    let custom = SettingField::input(
+        |cx| SharedString::from(crate::prefs::get(cx).preview.custom_search.clone()),
+        |text: SharedString, cx| update_preview(cx, |p| p.custom_search = text.trim().to_owned()),
+    );
+    let zooms = orbit_browser::ZOOM_STEPS
+        .iter()
+        .map(|&z| (SharedString::from(zoom_key(z)), SharedString::from(orbit_browser::zoom_label(z))))
+        .collect();
+    let zoom = SettingField::dropdown(
+        zooms,
+        |cx| SharedString::from(zoom_key(crate::prefs::get(cx).preview.zoom)),
+        |picked: SharedString, cx| {
+            if let Ok(zoom) = picked.parse::<f32>() {
+                update_preview(cx, |p| p.zoom = zoom);
+            }
+        },
+    )
+    .default_value(SharedString::from(zoom_key(1.)));
+    let appearances = Appearance::ALL.iter().map(|a| (SharedString::from(a.key()), SharedString::from(a.label()))).collect();
+    let appearance = SettingField::dropdown(
+        appearances,
+        |cx| SharedString::from(crate::prefs::get(cx).preview.appearance.clone()),
+        |picked: SharedString, cx| update_preview(cx, |p| p.appearance = picked.to_string()),
+    )
+    .default_value(SharedString::from(Appearance::System.key()));
+    let mut viewports: Vec<(SharedString, SharedString)> = vec![("fill".into(), "Fill the panel".into())];
+    viewports.extend(
+        DEVICES.iter().map(|d| (SharedString::from(d.key), SharedString::from(format!("{} · {}×{}", d.label, d.width, d.height)))),
+    );
+    let viewport = SettingField::dropdown(
+        viewports,
+        |cx| SharedString::from(crate::prefs::get(cx).preview.viewport.clone()),
+        |picked: SharedString, cx| update_preview(cx, |p| p.viewport = picked.to_string()),
+    )
+    .default_value(SharedString::from(Viewport::Fill.key()));
+    vec![
+        SettingItem::new("Search engine", search)
+            .description("What the address field searches with when the text isn’t an address or a port.")
+            .keywords(["browser", "preview", "search", "google", "duckduckgo", "address bar"]),
+        SettingItem::new("Custom search address", custom)
+            .description("Used when the search engine is Custom: a web address with %s where the words go, such as https://search.example/?q=%s.")
+            .keywords(["browser", "preview", "search", "custom"]),
+        SettingItem::new("Page zoom", zoom)
+            .description("The zoom new preview pages open at. Each page’s menu changes its own.")
+            .keywords(["browser", "preview", "zoom"]),
+        SettingItem::new("Page appearance", appearance)
+            .description("The colour scheme pages are told the system uses (prefers-color-scheme). Needs the Chrome engine.")
+            .keywords(["browser", "preview", "dark", "light", "color scheme", "colour scheme"]),
+        SettingItem::new("Viewport", viewport)
+            .description("The screen new preview pages are laid out for: the panel, or a phone, tablet or laptop.")
+            .keywords(["browser", "preview", "device", "mobile", "phone", "tablet", "responsive"]),
+    ]
+}
+
+/// A zoom as a settings key (`1.25`).
+fn zoom_key(zoom: f32) -> String {
+    format!("{zoom}")
+}
+
+/// The engine picker, where there is a choice (not on Windows).
+fn engine_item() -> Option<SettingItem> {
     if cfg!(windows) {
-        return Vec::new();
+        return None;
     }
     let offered: Vec<_> = PreviewEngine::ALL.into_iter().filter(|e| e.preference().is_offered()).collect();
     let items = offered.iter().map(|e| (SharedString::from(e.key()), SharedString::from(e.label()))).collect();
@@ -137,11 +280,11 @@ pub fn settings_groups() -> Vec<SettingGroup> {
         },
     )
     .default_value(SharedString::from(PreviewEngine::default().key()));
-    vec![SettingGroup::new().title("Preview").item(
+    Some(
         SettingItem::new("Preview engine", field)
             .description(engine_description())
             .keywords(["browser", "preview", "chrome", "chromium", "webkit", "web view", "engine", "wayland"]),
-    )]
+    )
 }
 
 /// What each choice does here, and what is installed.
@@ -335,7 +478,38 @@ impl OutputScanner {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutputScanner, Suggestions, item_urls};
+    use super::{OutputScanner, PreviewPrefs, Suggestions, item_urls};
+
+    #[test]
+    fn preview_prefs_fall_back_to_defaults() {
+        use orbit_browser::{Appearance, SearchEngine, Viewport};
+        let defaults = PreviewPrefs::default().defaults();
+        assert_eq!(defaults, orbit_browser::PageDefaults::default());
+        let prefs = PreviewPrefs {
+            search: "kagi".into(),
+            zoom: 1.25,
+            appearance: "dark".into(),
+            viewport: "pixel-8".into(),
+            landscape: true,
+            ..PreviewPrefs::default()
+        };
+        let read = prefs.defaults();
+        assert_eq!((read.search, read.zoom, read.appearance), (SearchEngine::Kagi, 1.25, Appearance::Dark));
+        assert_eq!(read.viewport.size(), Some((915, 412)));
+        // A custom engine without %s, a zoom that isn't a step, unknown names.
+        let odd = PreviewPrefs {
+            search: "custom".into(),
+            custom_search: "https://s.example/".into(),
+            zoom: 7.,
+            appearance: "sepia".into(),
+            viewport: "fridge".into(),
+            ..PreviewPrefs::default()
+        };
+        let read = odd.defaults();
+        assert_eq!((read.search, read.zoom, read.appearance, read.viewport), (SearchEngine::DuckDuckGo, 1., Appearance::System, Viewport::Fill));
+        let custom = PreviewPrefs { search: "custom".into(), custom_search: "https://s.example/?q=%s".into(), ..PreviewPrefs::default() };
+        assert_eq!(custom.defaults().search, SearchEngine::Custom("https://s.example/?q=%s".into()));
+    }
     use orbit_proto::*;
 
     fn url(s: &str) -> orbit_browser::Url {
