@@ -457,19 +457,27 @@ fn render_plan(
             .gap_1()
             .child(
                 h_flex()
-                    .id(("plan-line", id.0))
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(theme.foreground))
-                    .on_click(toggle)
-                    .child(Icon::new(Lucide::ListChecks).xsmall())
-                    .child(badge("Plan", theme.muted_foreground))
-                    .child(div().flex_none().child(if approved { "Approved" } else { "Kept planning" }))
-                    .child("·")
-                    .child(div().min_w_0().truncate().child(heading))
-                    .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall()),
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .id(("plan-line", id.0))
+                            .min_w_0()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(theme.foreground))
+                            .on_click(toggle)
+                            .child(Icon::new(Lucide::ListChecks).xsmall())
+                            .child(badge("Plan", theme.muted_foreground))
+                            .child(div().flex_none().child(if approved { "Approved" } else { "Kept planning" }))
+                            .child("·")
+                            .child(div().min_w_0().truncate().child(heading))
+                            .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall()),
+                    )
+                    // Beside the line, not in it: opening the menu doesn't
+                    // fold the plan.
+                    .child(super::plan_menu::menu_button(id, plan.to_owned(), this.id, this.app.clone())),
             )
             .when(open, |el| {
                 el.child(div().pl_5().text_sm().child(TextView::markdown(("plan-done", id.0), plan.to_owned()).selectable(true)))
@@ -492,7 +500,8 @@ fn render_plan(
                 .font_weight(FontWeight::MEDIUM)
                 .child(Icon::new(Lucide::ListChecks).small().text_color(theme.primary))
                 .child(badge("Plan", theme.primary))
-                .child(div().min_w_0().truncate().child("Carry out this plan?")),
+                .child(div().flex_1().min_w_0().truncate().child("Carry out this plan?"))
+                .child(super::plan_menu::menu_button(id, plan.to_owned(), this.id, this.app.clone())),
         )
         .child(if long && !open {
             div()

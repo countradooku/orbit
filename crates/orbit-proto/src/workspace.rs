@@ -376,6 +376,11 @@ pub enum WorkspaceCommand {
     /// (see [`new_project_name_error`]) or the folder exists and is not
     /// empty. Replies [`crate::Reply::Project`].
     NewProject { parent: String, name: String },
+    /// Writes a text file the user asked to save (a plan as Markdown) at
+    /// `path` under the root, making its folders. Refused when the path
+    /// leaves the root, or names an existing file and `overwrite` is off.
+    /// Replies [`WorkspaceReply::Saved`].
+    WriteFile { root: WorkspaceRoot, path: String, contents: String, overwrite: bool },
 }
 
 /// Why `name` can’t be a new project’s folder, if it can’t: what
@@ -529,6 +534,8 @@ pub enum WorkspaceReply {
     Repos(Vec<FoundRepo>),
     Tried(Box<TriedCommand>),
     Contents(Box<ContentResults>),
+    /// The absolute path a file was saved to.
+    Saved { path: String },
 }
 
 /// Replaces `$PORT` / `${PORT}` in a target's address with the worktree's

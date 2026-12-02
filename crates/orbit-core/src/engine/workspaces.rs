@@ -28,6 +28,7 @@ pub(crate) mod contents;
 pub(crate) mod fs;
 mod history;
 mod import;
+mod save;
 mod try_command;
 pub(crate) mod worktrees;
 
@@ -148,6 +149,9 @@ impl Orchestrator {
             }),
             WorkspaceCommand::SetAccess { project, access } => self.set_project_access(project, access).into(),
             WorkspaceCommand::NewProject { parent, name } => self.new_project(parent, name),
+            WorkspaceCommand::WriteFile { root, path, contents, overwrite } => self.blocking(root, move |dir| {
+                save::write_text(&dir, &path, &contents, overwrite).map(|path| WorkspaceReply::Saved { path })
+            }),
         }
     }
 

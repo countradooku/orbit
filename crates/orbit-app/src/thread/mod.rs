@@ -31,6 +31,7 @@ mod jump;
 mod message_edit;
 mod minimap;
 pub(crate) mod panels;
+mod plan_menu;
 mod questions;
 pub(crate) mod rows;
 mod subagent;
