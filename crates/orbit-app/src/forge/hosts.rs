@@ -168,7 +168,7 @@ fn token_help(kind: ForgeKind) -> &'static str {
 }
 
 /// Starts gh's device sign-in and shows the code to enter.
-fn sign_in(host: &str, window: &mut Window, cx: &mut App) {
+pub(crate) fn sign_in(host: &str, window: &mut Window, cx: &mut App) {
     let app = cx.global::<super::source_control::SourceControl>().app();
     let task = app.update(cx, |app, cx| app.call(Command::Forge(ForgeCommand::SignIn { kind: ForgeKind::GitHub, host: host.to_owned() }), cx));
     let handle = window.window_handle();

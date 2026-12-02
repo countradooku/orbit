@@ -1321,6 +1321,16 @@ impl ForgeView {
                                     .child(command.clone())
                                     .child(Clipboard::new("forge-copy-login").value(command)),
                             )
+                            .when(repo.kind == ForgeKind::GitHub, |el| {
+                                let host = repo.host.clone();
+                                el.child(
+                                    Button::new("forge-sign-in-code")
+                                        .small()
+                                        .outline()
+                                        .label("Sign in with a code…")
+                                        .on_click(move |_, window, cx| hosts::sign_in(&host, window, cx)),
+                                )
+                            })
                             .child(check_again())
                             .into_any_element(),
                     ),
