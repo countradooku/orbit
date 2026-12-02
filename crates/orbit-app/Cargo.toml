@@ -88,6 +88,12 @@ blake2 = "0.10"
 gpui-kit = { version = "0.11", features = ["tree-sitter", "x11", "speech", "test-support"] }
 orbit-voice = { workspace = true, features = ["test-support"] }
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+# The composer's spell checking (`composer::spell`): Hunspell dictionaries
+# for the system's languages.
+spellbook = "0.4"
+sys-locale = "0.3"
+
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 # Reading the microphone privacy setting (`voice::mic`).
@@ -114,5 +120,6 @@ orbit-voice = { workspace = true, features = ["metal"] }
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat"] }
 # The dock tile's badge with the count of threads that need you (`badge`).
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSDockTile"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSRange"] }
+# The composer's spell checking (`composer::spell`): NSSpellChecker.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSDockTile", "NSSpellChecker"] }

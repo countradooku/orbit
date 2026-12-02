@@ -283,6 +283,144 @@ pub fn fence_for(line: &str, language: &str, line_start: usize) -> Edit {
     Edit { range: line_start..line_start + line.len(), text, caret }
 }
 
+/// How a stretch of the source looks in the field (`looks`): styled like
+/// what it means, with its Markdown markers drawn quietly, and quieter still
+/// away from the caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Heading,
+    Bold,
+    Italic,
+    Strike,
+    /// An inline code span or a code block's lines.
+    Code,
+    Quote,
+    /// A link's text.
+    Link,
+    /// A marker (`**`, `# `, a fence, a link's address) in the span the
+    /// caret is in.
+    Marker,
+    /// A marker away from the caret: dimmed further.
+    FarMarker,
+}
+
+/// A span's markers and the text they style.
+struct Styled {
+    whole: Range<usize>,
+    content: Range<usize>,
+    look: Look,
+    markers: Vec<Range<usize>>,
+}
+
+/// The closing `marker` for an opening one at `from` on `line` (offsets in
+/// the line): not right after the opening, not after a space.
+fn closing(line: &str, from: usize, marker: &str) -> Option<usize> {
+    let mut at = from;
+    while let Some(found) = line[at..].find(marker) {
+        let close = at + found;
+        let after_space = line[..close].ends_with(char::is_whitespace);
+        if close > from && !after_space {
+            return Some(close);
+        }
+        at = close + marker.len();
+    }
+    None
+}
+
+/// The inline spans of one line (`offset`: where the line starts).
+fn inline_spans(line: &str, offset: usize, out: &mut Vec<Styled>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &line[i..];
+        let span = |open: usize, close: usize, close_len: usize, look| Styled {
+            whole: offset + i..offset + close + close_len,
+            content: offset + i + open..offset + close,
+            look,
+            markers: vec![offset + i..offset + i + open, offset + close..offset + close + close_len],
+        };
+        let found = if rest.starts_with('`') {
+            line[i + 1..].find('`').map(|j| span(1, i + 1 + j, 1, Look::Code))
+        } else if rest.starts_with("**") || rest.starts_with("__") || rest.starts_with("~~") {
+            let marker = &rest[..2];
+            let look = if marker == "~~" { Look::Strike } else { Look::Bold };
+            let word_start = !(marker == "__" && line[..i].ends_with(char::is_alphanumeric));
+            let opens = word_start && !rest[2..].starts_with(char::is_whitespace);
+            opens.then(|| closing(line, i + 2, marker)).flatten().map(|close| span(2, close, 2, look))
+        } else if rest.starts_with('*') || rest.starts_with('_') {
+            let marker = &rest[..1];
+            // `snake_case` is a word, not emphasis.
+            let word_start = !(marker == "_" && line[..i].ends_with(char::is_alphanumeric));
+            let opens = word_start && !rest[1..].starts_with(char::is_whitespace) && !rest[1..].starts_with(marker);
+            opens.then(|| closing(line, i + 1, marker)).flatten().map(|close| span(1, close, 1, Look::Italic))
+        } else if rest.starts_with('[') {
+            rest.find("](").and_then(|mid| {
+                let close = rest[mid..].find(')')? + mid;
+                (mid > 1).then(|| Styled {
+                    whole: offset + i..offset + i + close + 1,
+                    content: offset + i + 1..offset + i + mid,
+                    look: Look::Link,
+                    markers: vec![offset + i..offset + i + 1, offset + i + mid..offset + i + close + 1],
+                })
+            })
+        } else {
+            None
+        };
+        match found {
+            Some(styled) => {
+                i = styled.whole.end - offset;
+                out.push(styled);
+            }
+            None => i += rest.chars().next().map_or(1, char::len_utf8),
+        }
+    }
+}
+
+/// How the source should look: each styled stretch, as byte ranges, with
+/// the markers of the span holding `caret` kept clearer than the rest.
+/// Pure and one pass over the text.
+pub fn looks(text: &str, caret: usize) -> Vec<(Range<usize>, Look)> {
+    let mut spans = Vec::new();
+    let mut in_code = false;
+    let mut offset = 0;
+    for line in text.split('\n') {
+        let end = offset + line.len();
+        if is_fence(line) {
+            spans.push(Styled { whole: offset..end, content: end..end, look: Look::Code, markers: vec![offset..end] });
+            in_code = !in_code;
+        } else if in_code {
+            if !line.is_empty() {
+                spans.push(Styled { whole: offset..end, content: offset..end, look: Look::Code, markers: Vec::new() });
+            }
+        } else {
+            let body = line.trim_start();
+            let indent = line.len() - body.len();
+            let hashes = body.chars().take_while(|&c| c == '#').count();
+            if (1..=6).contains(&hashes) && body[hashes..].starts_with(' ') {
+                let marker = offset + indent..offset + indent + hashes + 1;
+                spans.push(Styled { whole: offset..end, content: marker.end..end, look: Look::Heading, markers: vec![marker] });
+            } else if let Some(quoted) = body.strip_prefix('>') {
+                let marker_len = 1 + (quoted.starts_with(' ') as usize);
+                let marker = offset + indent..offset + indent + marker_len;
+                spans.push(Styled { whole: offset..end, content: marker.end..end, look: Look::Quote, markers: vec![marker] });
+            }
+            inline_spans(line, offset, &mut spans);
+        }
+        offset = end + 1;
+    }
+    let mut out = Vec::new();
+    for span in spans {
+        if !span.content.is_empty() {
+            out.push((span.content.clone(), span.look));
+        }
+        let near = span.whole.start <= caret && caret <= span.whole.end;
+        for marker in span.markers.into_iter().filter(|m| !m.is_empty()) {
+            out.push((marker, if near { Look::Marker } else { Look::FarMarker }));
+        }
+    }
+    out
+}
+
 /// A change that leaves a range selected: replace `range` with `text`,
 /// then select `select` (byte offsets in the new text).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -412,6 +550,55 @@ mod tests {
     fn sel(text: &str, part: &str) -> Range<usize> {
         let start = text.find(part).unwrap();
         start..start + part.len()
+    }
+
+    /// The looks of `text` (caret at the end), as `look:text` strings.
+    fn shown(text: &str, caret: usize) -> Vec<String> {
+        looks(text, caret).into_iter().map(|(r, look)| format!("{look:?}:{}", &text[r])).collect()
+    }
+
+    #[test]
+    fn the_source_is_styled_and_markers_away_from_the_caret_dim() {
+        let text = "# Plan\nUse **bold**, *it*, ~~old~~ and `code`; see [docs](https://x).";
+        let far = shown(text, 0);
+        for expected in [
+            "Heading:Plan",
+            "Bold:bold",
+            "FarMarker:**",
+            "Italic:it",
+            "Strike:old",
+            "Code:code",
+            "Link:docs",
+            "FarMarker:](https://x)",
+        ] {
+            assert!(far.contains(&expected.to_owned()), "{expected} in {far:?}");
+        }
+        assert!(far.contains(&"Marker:# ".to_owned()), "the caret's heading keeps its marker clear");
+        let caret_in_bold = text.find("bold").unwrap() + 2;
+        let near = shown(text, caret_in_bold);
+        assert_eq!(near.iter().filter(|s| *s == "Marker:**").count(), 2, "{near:?}");
+        assert!(near.contains(&"FarMarker:# ".to_owned()));
+    }
+
+    #[test]
+    fn code_blocks_quotes_and_words_with_underscores() {
+        let text = "> quoted\n```rust\nlet **x** = 1;\n```\nsnake_case_name and _it_";
+        let s = shown(text, text.len());
+        assert!(s.contains(&"Quote:quoted".to_owned()));
+        assert!(s.contains(&"Code:let **x** = 1;".to_owned()), "code is code: {s:?}");
+        assert!(!s.contains(&"Bold:x".to_owned()), "no bold inside a code block");
+        assert!(s.contains(&"FarMarker:```rust".to_owned()));
+        assert!(!s.iter().any(|x| x == "Italic:case"), "snake_case is a word: {s:?}");
+        assert!(s.contains(&"Italic:it".to_owned()));
+        assert!(shown("2 * 3 * 4", 0).iter().all(|s| !s.starts_with("Italic")), "spaced stars are arithmetic");
+    }
+
+    #[test]
+    fn styling_a_long_message_is_quick() {
+        let text = "Some **bold** and `code` in a line.\n".repeat(2_000);
+        let start = std::time::Instant::now();
+        assert!(!looks(&text, 10).is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_millis(100));
     }
 
     #[test]

@@ -34,7 +34,9 @@ mod menu;
 mod model_picker;
 mod queue;
 mod redirect;
+mod rich;
 mod send;
+mod spell;
 mod stash;
 mod suggest;
 mod tokens;
@@ -297,6 +299,10 @@ pub struct Composer {
     /// A paste with `@` mentions just went in: chip them on the next
     /// change (`tokens`).
     chip_after_paste: bool,
+    /// Misspelt words, checked when typing pauses (`spell`).
+    spell: spell::Spelling,
+    /// What the field's styling was last made from (`rich`).
+    looks_key: Option<rich::LooksKey>,
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -428,6 +434,8 @@ impl Composer {
             suggest_task: None,
             placeholder: suggest::PLACEHOLDER.into(),
             chip_after_paste: false,
+            spell: Default::default(),
+            looks_key: None,
         };
         composer._subscriptions.push(cx.on_release(|this, cx| this.flush_draft(cx)));
         crate::voice::register_composer(&composer.input, cx.weak_entity(), composer.voice_scope(), cx);
@@ -631,6 +639,7 @@ impl Composer {
         }
         self.update_completion(&text, cx);
         self.schedule_draft_save(cx);
+        self.schedule_spell_check(cx);
         cx.notify();
     }
 
@@ -1963,6 +1972,7 @@ fn char_end(s: &str, p: usize) -> usize {
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_placeholder(window, cx);
+        self.sync_looks(cx);
         let theme = cx.theme().clone();
         let blocker = self.blocker(cx);
         let token_muted = theme.muted_foreground;
@@ -1997,6 +2007,10 @@ impl Render for Composer {
             .child(
                 Textarea::new(&self.input)
                     .appearance(false)
+                    .context_menu({
+                        let this = this.clone();
+                        move |menu, _, cx| Composer::spelling_menu(&this, menu, cx)
+                    })
                     .on_paste(move |item, window, cx| this.update(cx, |this, cx| this.paste(item, window, cx)).unwrap_or(false))
                     .token(move |token, _, _| {
                         let id = token.token().id();
@@ -2096,6 +2110,8 @@ impl Render for Composer {
             .on_action(cx.listener(Self::on_toggle_strike))
             .on_action(cx.listener(Self::on_toggle_code))
             .capture_key_down(cx.listener(Self::on_key_down_capture))
+            .on_action(cx.listener(Self::on_replace_misspelling))
+            .on_action(cx.listener(Self::on_learn_spelling))
             // The primary button shows what a click does with the modifier
             // held, so it redraws when the modifier changes.
             .on_modifiers_changed(cx.listener(|_, _: &ModifiersChangedEvent, _, cx| cx.notify()))

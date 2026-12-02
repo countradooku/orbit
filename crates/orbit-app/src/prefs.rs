@@ -82,6 +82,9 @@ pub struct ShellPrefs {
     /// continue and nest, code blocks indent and close, a fence offers
     /// languages (`crate::composer` `markdown`). Off, it is a plain text box.
     pub markdown_editing: bool,
+    /// Misspelt words in the composer are underlined, with suggestions in
+    /// the right-click menu (Settings › Composer; `crate::composer` `spell`).
+    pub spell_check: bool,
     /// After a turn, guess the next prompt and offer it in the empty
     /// composer (Settings › Composer). Off by default: one quick model call
     /// per turn.
@@ -244,6 +247,7 @@ impl Default for ShellPrefs {
             review: Default::default(),
             sidebar_width: None,
             markdown_editing: true,
+            spell_check: true,
             suggest_prompts: false,
             preview: Default::default(),
             sound_kinds: Default::default(),
@@ -260,9 +264,19 @@ impl Global for Prefs {}
 
 /// Reads the preferences; a missing or unreadable file means defaults.
 pub fn init(data_dir: &Path, cx: &mut App) {
+    let _ = DATA_DIR.set(data_dir.to_owned());
     let path = data_dir.join(FILE_NAME);
     let current = read(&path);
     cx.set_global(Prefs { path, current });
+}
+
+/// The data folder, once `init` ran: for what is kept beside the
+/// preferences without an `App` at hand (the spell checker's dictionaries).
+static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn data_dir_hint() -> Option<PathBuf> {
+    DATA_DIR.get().cloned()
 }
 
 pub fn get(cx: &App) -> &ShellPrefs {
