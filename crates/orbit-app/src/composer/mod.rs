@@ -117,6 +117,14 @@ gpui_kit::actions!(
         SendAndNewThread,
         /// Step the access level to the next one allowed.
         CycleAccess,
+        /// Bold the selected text (`**…**`), or unbold it.
+        ToggleBold,
+        /// Italicize the selected text (`*…*`), or not.
+        ToggleItalic,
+        /// Strike the selected text through (`~~…~~`), or not.
+        ToggleStrike,
+        /// Mark the selected text as code (`` `…` ``), or not.
+        ToggleCode,
     ]
 );
 
@@ -186,6 +194,12 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(platform("cmd-alt-enter", "ctrl-alt-enter"), SendAndNewThread, Some(THREAD_KEYS)),
         // T3 Code's mod+shift+a is Orbit's "next thread that needs you".
         KeyBinding::new(platform("cmd-shift-y", "ctrl-shift-y"), CycleAccess, Some("Composer")),
+        // With nothing selected these keys go on to what they do elsewhere
+        // (the sidebar, Inbox, settle).
+        KeyBinding::new(platform("cmd-b", "ctrl-b"), ToggleBold, Some("Composer")),
+        KeyBinding::new(platform("cmd-i", "ctrl-i"), ToggleItalic, Some("Composer")),
+        KeyBinding::new(platform("cmd-shift-s", "ctrl-shift-s"), ToggleStrike, Some("Composer")),
+        KeyBinding::new(platform("cmd-e", "ctrl-e"), ToggleCode, Some("Composer")),
     ]);
 }
 
@@ -1123,6 +1137,75 @@ impl Composer {
         true
     }
 
+    /// The selection, when Markdown editing is on and it holds no chip: what
+    /// the formatting keys and wrap-on-type work on.
+    fn plain_selection(&self, cx: &App) -> Option<std::ops::Range<usize>> {
+        if !crate::prefs::get(cx).markdown_editing {
+            return None;
+        }
+        let input = self.input.read(cx);
+        let selection = input.selected_range();
+        let has_chip = input.tokens().iter().any(|t| t.range().start < selection.end && selection.start < t.range().end);
+        (!selection.is_empty() && !has_chip).then_some(selection)
+    }
+
+    fn apply_wrap(&mut self, wrap: markdown::Wrap, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            input.set_selected_range(wrap.range, cx);
+            input.replace(wrap.text, window, cx);
+            input.set_selected_range(wrap.select, cx);
+        });
+        self.on_text_changed(cx);
+    }
+
+    /// A formatting key: toggles the style on the selection; with nothing
+    /// selected the key goes on to its other use.
+    fn toggle_mark(&mut self, mark: markdown::Mark, window: &mut Window, cx: &mut Context<Self>) {
+        let wrap = self
+            .plain_selection(cx)
+            .filter(|_| self.input_focused(window, cx))
+            .and_then(|selection| markdown::toggle_mark(&self.input.read(cx).value(), selection, mark));
+        match wrap {
+            Some(wrap) => self.apply_wrap(wrap, window, cx),
+            None => cx.propagate(),
+        }
+    }
+
+    fn on_toggle_bold(&mut self, _: &ToggleBold, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_mark(markdown::Mark::Bold, window, cx);
+    }
+
+    fn on_toggle_italic(&mut self, _: &ToggleItalic, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_mark(markdown::Mark::Italic, window, cx);
+    }
+
+    fn on_toggle_strike(&mut self, _: &ToggleStrike, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_mark(markdown::Mark::Strike, window, cx);
+    }
+
+    fn on_toggle_code(&mut self, _: &ToggleCode, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_mark(markdown::Mark::Code, window, cx);
+    }
+
+    /// Typing a bracket, quote or emphasis marker over selected text wraps
+    /// it instead of replacing it.
+    fn on_key_down_capture(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.platform || modifiers.function || !self.input_focused(window, cx) {
+            return;
+        }
+        let Some(typed) = event.keystroke.key_char.as_deref().and_then(|k| {
+            let mut chars = k.chars();
+            chars.next().filter(|_| chars.next().is_none())
+        }) else {
+            return;
+        };
+        let Some(selection) = self.plain_selection(cx) else { return };
+        let Some(wrap) = markdown::surround(&self.input.read(cx).value(), selection, typed) else { return };
+        self.apply_wrap(wrap, window, cx);
+        cx.stop_propagation();
+    }
+
     fn apply_edit(&mut self, edit: markdown::Edit, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
             input.set_selected_range(edit.range, cx);
@@ -2008,6 +2091,11 @@ impl Render for Composer {
             .on_action(cx.listener(Self::on_stash))
             .on_action(cx.listener(Self::on_send_and_new_thread))
             .on_action(cx.listener(Self::on_cycle_access))
+            .on_action(cx.listener(Self::on_toggle_bold))
+            .on_action(cx.listener(Self::on_toggle_italic))
+            .on_action(cx.listener(Self::on_toggle_strike))
+            .on_action(cx.listener(Self::on_toggle_code))
+            .capture_key_down(cx.listener(Self::on_key_down_capture))
             // The primary button shows what a click does with the modifier
             // held, so it redraws when the modifier changes.
             .on_modifiers_changed(cx.listener(|_, _: &ModifiersChangedEvent, _, cx| cx.notify()))

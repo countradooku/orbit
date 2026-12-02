@@ -11,6 +11,9 @@
 //!   inserts spaces, and Backspace at the start of the first line unwraps
 //!   the block (the fences go, the code stays).
 //! * **Backspace after a marker** removes the marker (or outdents).
+//! * **Formatting keys and wrapping.** Mod+B, Mod+I, Mod+Shift+S and Mod+E
+//!   toggle bold, italic, strike and code on the selection; typing a
+//!   bracket, quote or emphasis marker over a selection wraps it.
 //!
 //! Pure text logic: each helper looks at the caret's line (and, for code
 //! blocks, counts fence lines above it), so it costs one pass over the text
@@ -280,9 +283,164 @@ pub fn fence_for(line: &str, language: &str, line_start: usize) -> Edit {
     Edit { range: line_start..line_start + line.len(), text, caret }
 }
 
+/// A change that leaves a range selected: replace `range` with `text`,
+/// then select `select` (byte offsets in the new text).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wrap {
+    pub range: Range<usize>,
+    pub text: String,
+    pub select: Range<usize>,
+}
+
+/// Inline styles the formatting keys toggle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// Mod+B: `**bold**`.
+    Bold,
+    /// Mod+I: `*italic*`.
+    Italic,
+    /// Mod+Shift+S: `~~strike~~`.
+    Strike,
+    /// Mod+E: `` `code` ``.
+    Code,
+}
+
+impl Mark {
+    pub fn marker(self) -> &'static str {
+        match self {
+            Mark::Bold => "**",
+            Mark::Italic => "*",
+            Mark::Strike => "~~",
+            Mark::Code => "`",
+        }
+    }
+}
+
+/// How many `c` end `s`.
+fn run_end(s: &str, c: char) -> usize {
+    s.chars().rev().take_while(|&x| x == c).count()
+}
+
+/// How many `c` start `s`.
+fn run_start(s: &str, c: char) -> usize {
+    s.chars().take_while(|&x| x == c).count()
+}
+
+/// Whether a run of `n` marker characters holds `marker` (for `*`, an odd
+/// run: `*a*` or `***a***`, not the bold `**a**`).
+fn run_holds(n: usize, marker: &str) -> bool {
+    match marker {
+        "*" => n % 2 == 1,
+        "**" => n >= 2,
+        _ => n >= marker.chars().count(),
+    }
+}
+
+/// Toggles `mark` on the selected text: markers around it (or just inside
+/// it) come off, else it is wrapped. The text stays selected. `None` when
+/// nothing is selected.
+pub fn toggle_mark(text: &str, selection: Range<usize>, mark: Mark) -> Option<Wrap> {
+    if selection.is_empty() || selection.end > text.len() {
+        return None;
+    }
+    let marker = mark.marker();
+    let m = marker.len();
+    let c = marker.chars().next()?;
+    let selected = &text[selection.clone()];
+    let (before, after) = (&text[..selection.start], &text[selection.end..]);
+    // `**word**` with `word` selected: the markers outside come off.
+    if run_holds(run_end(before, c), marker) && run_holds(run_start(after, c), marker) {
+        let range = selection.start - m..selection.end + m;
+        let start = range.start;
+        return Some(Wrap { range, text: selected.to_owned(), select: start..start + selected.len() });
+    }
+    // `**word**` selected whole: the markers inside come off.
+    if selected.len() > 2 * m && run_holds(run_start(selected, c), marker) && run_holds(run_end(selected, c), marker) {
+        let inner = &selected[m..selected.len() - m];
+        let start = selection.start;
+        return Some(Wrap { range: selection, text: inner.to_owned(), select: start..start + inner.len() });
+    }
+    Some(surround_with(selection, selected, marker, marker))
+}
+
+fn surround_with(selection: Range<usize>, selected: &str, open: &str, close: &str) -> Wrap {
+    let start = selection.start + open.len();
+    Wrap { range: selection, text: format!("{open}{selected}{close}"), select: start..start + selected.len() }
+}
+
+/// What typing `typed` over a selection closes with: brackets, quotes and
+/// emphasis markers wrap the selection instead of replacing it.
+pub fn closer(typed: char) -> Option<char> {
+    Some(match typed {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        '\'' | '"' | '`' | '*' | '_' => typed,
+        '“' => '”',
+        '«' => '»',
+        _ => return None,
+    })
+}
+
+/// Typing `typed` with `selection` selected: wraps the selection when
+/// `typed` opens a pair. The selection stays, inside the new pair.
+pub fn surround(text: &str, selection: Range<usize>, typed: char) -> Option<Wrap> {
+    if selection.is_empty() || selection.end > text.len() {
+        return None;
+    }
+    let close = closer(typed)?;
+    let selected = &text[selection.clone()];
+    Some(surround_with(selection, selected, &typed.to_string(), &close.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Applies `wrap` and shows the selection as `[` … `]`.
+    fn wrapped(text: &str, wrap: Wrap) -> String {
+        let mut out = String::new();
+        out.push_str(&text[..wrap.range.start]);
+        out.push_str(&wrap.text);
+        out.push_str(&text[wrap.range.end..]);
+        out.insert(wrap.select.end, '⟧');
+        out.insert(wrap.select.start, '⟦');
+        out
+    }
+
+    fn sel(text: &str, part: &str) -> Range<usize> {
+        let start = text.find(part).unwrap();
+        start..start + part.len()
+    }
+
+    #[test]
+    fn formatting_keys_wrap_and_unwrap_the_selection() {
+        let t = "make it bold now";
+        assert_eq!(wrapped(t, toggle_mark(t, sel(t, "bold"), Mark::Bold).unwrap()), "make it **⟦bold⟧** now");
+        let t = "make it **bold** now";
+        assert_eq!(wrapped(t, toggle_mark(t, sel(t, "bold"), Mark::Bold).unwrap()), "make it ⟦bold⟧ now", "off again");
+        assert_eq!(wrapped(t, toggle_mark(t, sel(t, "**bold**"), Mark::Bold).unwrap()), "make it ⟦bold⟧ now", "selected whole");
+        // Italic inside bold adds a star; it doesn't take one of bold's.
+        assert_eq!(wrapped(t, toggle_mark(t, sel(t, "bold"), Mark::Italic).unwrap()), "make it ***⟦bold⟧*** now");
+        let t = "an *idea*";
+        assert_eq!(wrapped(t, toggle_mark(t, sel(t, "idea"), Mark::Italic).unwrap()), "an ⟦idea⟧");
+        let t = "run cargo test";
+        assert_eq!(wrapped(t, toggle_mark(t, sel(t, "cargo test"), Mark::Code).unwrap()), "run `⟦cargo test⟧`");
+        assert_eq!(wrapped(t, toggle_mark(t, sel(t, "test"), Mark::Strike).unwrap()), "run cargo ~~⟦test⟧~~");
+        assert_eq!(toggle_mark(t, 3..3, Mark::Bold), None, "nothing selected: the key does what it does elsewhere");
+    }
+
+    #[test]
+    fn typing_a_bracket_or_quote_over_a_selection_wraps_it() {
+        let t = "see the docs";
+        assert_eq!(wrapped(t, surround(t, sel(t, "docs"), '(').unwrap()), "see the (⟦docs⟧)");
+        assert_eq!(wrapped(t, surround(t, sel(t, "docs"), '"').unwrap()), "see the \"⟦docs⟧\"");
+        assert_eq!(wrapped(t, surround(t, sel(t, "the docs"), '_').unwrap()), "see _⟦the docs⟧_");
+        assert_eq!(wrapped(t, surround(t, sel(t, "docs"), '“').unwrap()), "see the “⟦docs⟧”");
+        assert_eq!(surround(t, sel(t, "docs"), 'x'), None, "other keys replace the selection");
+        assert_eq!(surround(t, 4..4, '('), None);
+    }
 
     /// Applies `edit` and shows the caret as `|`.
     fn apply(text: &str, edit: Edit) -> String {
