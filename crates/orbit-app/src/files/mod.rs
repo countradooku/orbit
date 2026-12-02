@@ -104,6 +104,28 @@ pub enum FilesEvent {
     OpenInBrowser(String),
     /// A comment on lines of a file, for the composer as a chip.
     Comment { path: String, line: Option<u32>, quote: String, comment: String },
+    /// The panel opened by itself (a file opened from elsewhere): lay it out.
+    Shown,
+}
+
+/// Each open thread's files panel, so other views (the review sheet) can
+/// open a file in it.
+#[derive(Default)]
+struct ThreadFiles(HashMap<ThreadId, WeakEntity<FilesDock>>);
+
+impl Global for ThreadFiles {}
+
+/// Opens `path` (relative to the thread's workspace) in `thread`'s file
+/// viewer at `line`. Returns whether that thread's view is open to show it.
+pub fn open_in_viewer(thread: ThreadId, path: &str, line: Option<u32>, window: &mut Window, cx: &mut App) -> bool {
+    let Some(dock) = cx.try_global::<ThreadFiles>().and_then(|f| f.0.get(&thread)).and_then(|d| d.upgrade()) else {
+        return false;
+    };
+    dock.update(cx, |dock, cx| {
+        dock.open_file(path, line, window, cx);
+        cx.emit(FilesEvent::Shown);
+    });
+    true
 }
 
 /// The icon of a file by its kind, or of a folder.
@@ -198,6 +220,10 @@ impl EventEmitter<FilesEvent> for FilesDock {}
 impl FilesDock {
     pub fn new(app: Entity<AppState>, thread: ThreadId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let tree = cx.new(|cx| TreeState::new(cx));
+        let me = cx.entity().downgrade();
+        let files = cx.default_global::<ThreadFiles>();
+        files.0.retain(|_, d| d.upgrade().is_some());
+        files.0.insert(thread, me);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search files").clean_on_escape());
         let subscriptions = vec![
             cx.subscribe(&search, |this, _, event: &InputEvent, cx| {

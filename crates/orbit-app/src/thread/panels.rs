@@ -59,6 +59,7 @@ impl Panels {
                     Ok(url) => this.open_preview(url, window, cx),
                     Err(()) => log::warn!("can't make a file address of {path}"),
                 },
+                FilesEvent::Shown => cx.notify(),
                 FilesEvent::Comment { path, line, quote, comment } => {
                     let chip = ContextChip::ReviewComment { path: path.clone(), line: *line, quote: quote.clone(), comment: comment.clone() };
                     let composer = this.composer.clone();

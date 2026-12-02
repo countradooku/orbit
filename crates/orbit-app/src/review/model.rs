@@ -160,6 +160,72 @@ impl ReviewData {
     }
 }
 
+/// One match of Find in diff: a span of a line on one side of a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindMatch {
+    /// Index into [`ReviewData::files`].
+    pub file: usize,
+    pub side: Side,
+    pub line: u32,
+    /// Byte range in the line's text.
+    pub range: Range<usize>,
+}
+
+impl ReviewData {
+    /// Every match of `query` in the lines of `files` (in that order), at
+    /// most `limit`: removed lines on the old side, added and unchanged
+    /// lines on the new one.
+    pub fn find(&self, files: &[usize], query: &str, limit: usize) -> Vec<FindMatch> {
+        let mut out = Vec::new();
+        if query.is_empty() {
+            return out;
+        }
+        for &file in files {
+            let f = &self.files[file];
+            for hunk in &f.hunks {
+                for line in &hunk.lines {
+                    let (side, no) = match line.kind {
+                        LineKind::Removed => (Side::Old, line.old_no),
+                        LineKind::Added | LineKind::Context => (Side::New, line.new_no),
+                        LineKind::NoNewline => continue,
+                    };
+                    let Some(no) = no else { continue };
+                    for range in find_in_line(f.line_text(line), query) {
+                        out.push(FindMatch { file, side, line: no, range });
+                        if out.len() >= limit {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Where `query` occurs in `text`: case-insensitive unless the query has a
+/// capital letter (smart case), never overlapping.
+pub fn find_in_line(text: &str, query: &str) -> Vec<Range<usize>> {
+    let case_sensitive = query.chars().any(char::is_uppercase);
+    let (hay, needle) = if case_sensitive {
+        (std::borrow::Cow::Borrowed(text), std::borrow::Cow::Borrowed(query))
+    } else {
+        // ASCII folding keeps byte offsets; other letters match as typed.
+        (std::borrow::Cow::Owned(text.to_ascii_lowercase()), std::borrow::Cow::Owned(query.to_ascii_lowercase()))
+    };
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = hay[from..].find(needle.as_ref()) {
+        let start = from + at;
+        out.push(start..start + needle.len());
+        from = start + needle.len().max(1);
+        if from > hay.len() {
+            break;
+        }
+    }
+    out
+}
+
 fn fingerprint(text: &str) -> u64 {
     // FNV-1a over the bytes; a refresh compares this before re-laying out.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -398,6 +464,29 @@ pub fn comments_message(comments: &[Comment]) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::{ReviewData, find_in_line};
+    use orbit_proto::diff::Side;
+
+    const PATCH: &str = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,3 +1,3 @@\n fn main() {\n-    let total = 1;\n+    let Total = total + 1;\n }\n";
+
+    #[test]
+    fn find_in_diff_matches_both_sides_with_smart_case() {
+        let data = ReviewData::parse(PATCH);
+        let all: Vec<usize> = (0..data.len()).collect();
+        let found = data.find(&all, "total", 100);
+        let at: Vec<(Side, u32, std::ops::Range<usize>)> = found.iter().map(|m| (m.side, m.line, m.range.clone())).collect();
+        assert_eq!(at, vec![(Side::Old, 2, 8..13), (Side::New, 2, 8..13), (Side::New, 2, 16..21)]);
+        // A capital letter makes it exact.
+        assert_eq!(data.find(&all, "Total", 100).len(), 1);
+        assert_eq!(data.find(&all, "main", 100)[0].side, Side::New, "unchanged lines are found on the new side");
+        assert_eq!(data.find(&all, "total", 2).len(), 2, "bounded");
+        assert!(data.find(&all, "", 100).is_empty());
+        assert_eq!(find_in_line("aaaa", "aa"), vec![0..2, 2..4]);
+    }
 }
 
 #[cfg(test)]
