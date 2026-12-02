@@ -148,10 +148,16 @@ pub fn all(ctx: &Ctx) -> Vec<Def> {
         run("New project…", Lucide::FolderGit2, "create folder git init repository scratch empty", |ws, window, cx| {
             crate::project::new_project::open(ws.app().clone(), window, cx)
         }),
-        run("Clone repository…", Lucide::GitFork, "clone git url github owner name add project download", |ws, window, cx| {
-            crate::project::clone::open(ws.app().clone(), None, window, cx)
+        run("Clone repository…", Lucide::GitFork, "clone git url github gitlab owner name repository ghq add project download", |ws, window, cx| {
+            crate::project::clone::open(ws.app().clone(), crate::project::clone::Mode::Clone, window, cx)
         }),
         mode("Add project by path…", Lucide::FolderInput, "type folder path browse add project open", "~/", None),
+        run("Create & clone a repository…", Lucide::FolderGit2, "create private repository github gitlab gh glab clone", |ws, window, cx| {
+            crate::project::clone::open(ws.app().clone(), crate::project::clone::Mode::Create, window, cx)
+        }),
+        run("Import conversations…", Lucide::Import, "import claude codex pi t3 code sessions threads history migrate", |ws, window, cx| {
+            crate::onboarding::conversations::open(ws.app().clone(), window, cx)
+        }),
         action("Open in editor", IconName::ExternalLink, "editor vscode zed cursor folder open", OpenInEditor),
         action("Add host…", Lucide::Server, "remote ssh wsl computer machine server connect pair environment", crate::hosts::AddHost),
         action("Hosts", Lucide::Server, "remote ssh wsl switch share computer machines environments", crate::hosts::ManageHosts),
@@ -342,7 +348,7 @@ pub fn page_groups(page: Page, query: &str, ctx: &Ctx, cx: &App) -> Vec<(SharedS
                 crate::project::new_project::open(ws.app().clone(), window, cx)
             });
             let clone = run("Clone repository…", Lucide::GitFork, "clone git url github owner name", |ws, window, cx| {
-                crate::project::clone::open(ws.app().clone(), None, window, cx)
+                crate::project::clone::open(ws.app().clone(), crate::project::clone::Mode::Clone, window, cx)
             });
             for def in [add, new, clone] {
                 if let Some(found) = def.find(query) {

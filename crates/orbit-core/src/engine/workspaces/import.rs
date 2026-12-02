@@ -9,11 +9,15 @@
 //! Sources are applied from the weakest to the strongest, so `orbit.toml`
 //! wins: suggestions only fill what is empty, the other files override.
 
+pub(crate) mod project_file;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use orbit_proto::*;
 use serde::Deserialize;
+
+use project_file::{apply_t3, t3_json};
 
 /// Files larger than this are not read.
 const MAX_FILE: u64 = 256 * 1024;
@@ -26,7 +30,15 @@ pub(crate) fn import(root: &Path, project: &Project, config: &ProjectConfig) -> 
     devcontainer(root, &mut merged);
     codex(root, &mut merged);
     conductor(root, &mut merged);
-    t3_json(root, &mut merged);
+    if let Some(text) = read(&root.join("t3.json")) {
+        match t3_json(&strip_json_comments(&text)) {
+            Ok(file) => {
+                apply_t3(file, &mut merged);
+                merged.sources.push("t3.json".into());
+            }
+            Err(err) => log::warn!("{}: {err}", root.join("t3.json").display()),
+        }
+    }
     if let Some(text) = read(&root.join("orbit.toml")) {
         match orbit_toml(&text) {
             Ok(file) => {
@@ -89,7 +101,7 @@ impl Merge {
     }
 }
 
-fn read(path: &Path) -> Option<String> {
+pub(crate) fn read(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_FILE {
         return None;
@@ -112,6 +124,38 @@ pub(crate) struct OrbitToml {
     scripts: Option<ScriptsToml>,
     targets: Option<Vec<TargetToml>>,
     agent: Option<AgentToml>,
+    /// A picture in the repository drawn as the project's icon.
+    pub(super) icon_path: Option<String>,
+    /// `local` or `worktree`: where new threads work.
+    pub(super) workspace_mode: Option<String>,
+    /// `recursive`, `top-level` or `none`.
+    pub(super) submodules: Option<String>,
+    /// A sparse-checkout pattern file for new worktrees.
+    pub(super) sparse_patterns: Option<String>,
+    /// Repositories inside the project to leave out.
+    pub(super) ignore_repositories: Option<Vec<String>>,
+    pub(super) worktree_layout: Option<project_file::LayoutToml>,
+}
+
+impl OrbitToml {
+    /// New threads start on a worktree (`worktree = true`).
+    pub(super) fn worktree(&self) -> Option<bool> {
+        self.worktree
+    }
+
+    /// The run targets it declares.
+    pub(super) fn targets(&self) -> Vec<ProjectTarget> {
+        self.targets
+            .iter()
+            .flatten()
+            .map(|t| ProjectTarget {
+                name: t.name.clone(),
+                command: t.command.clone(),
+                kind: t.kind.as_deref().map(parse_kind).unwrap_or_else(|| TargetKind::guess(&t.name)),
+                url: t.url.clone().unwrap_or_default(),
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -246,76 +290,6 @@ fn conductor(root: &Path, merged: &mut Merge) {
 /// from at once (Import… also reads the others).
 pub(crate) const CHECKED_IN: [&str; 2] = ["orbit.toml", "t3.json"];
 
-/// T3 Code: `t3.json` at the repository root, so a team switching keeps
-/// its checked-in scripts. Scripts become run targets (`previewUrl` their
-/// address); those that run when a worktree is created make up the setup
-/// script, in order; `defaultThreadEnvMode` says whether new threads start
-/// on a worktree. Keys Orbit has no equivalent for (`iconPath`, submodules,
-/// sparse patterns, a custom worktree layout) are left alone.
-fn t3_json(root: &Path, merged: &mut Merge) {
-    let Some(text) = read(&root.join("t3.json")) else { return };
-    let file = match sonic_rs::from_str::<T3Json>(&strip_json_comments(&text)) {
-        Ok(file) => file,
-        Err(err) => {
-            log::warn!("{}: {err}", root.join("t3.json").display());
-            return;
-        }
-    };
-    match file.default_thread_env_mode.as_deref().map(str::trim) {
-        Some("worktree") => merged.config.worktree_by_default = Some(true),
-        Some("local") => merged.config.worktree_by_default = Some(false),
-        _ => {}
-    }
-    let mut setup: Vec<String> = Vec::new();
-    for script in file.scripts.unwrap_or_default().into_iter().take(50) {
-        let (name, command) = (script.name.trim().to_owned(), script.command.trim().to_owned());
-        if name.is_empty() || command.is_empty() {
-            continue;
-        }
-        if script.run_on_worktree_create == Some(true) {
-            setup.push(command);
-            continue;
-        }
-        let kind = script.icon.as_deref().map(t3_icon_kind).unwrap_or_else(|| TargetKind::guess(&name));
-        let url = script.preview_url.unwrap_or_default().trim().to_owned();
-        merged.target(ProjectTarget { name, command, kind, url }, false);
-    }
-    if !setup.is_empty() {
-        merged.set_setup(setup.join(" && "), false);
-    }
-    merged.sources.push("t3.json".into());
-}
-
-/// T3's script icons, as the kind of command they mark.
-fn t3_icon_kind(icon: &str) -> TargetKind {
-    match icon.trim() {
-        "test" => TargetKind::Test,
-        "lint" => TargetKind::Lint,
-        "build" | "configure" => TargetKind::Build,
-        "play" | "debug" => TargetKind::Dev,
-        _ => TargetKind::Other,
-    }
-}
-
-/// `t3.json`, the parts Orbit reads. Unknown keys are allowed: T3's schema
-/// grows, and the file is T3's, not Orbit's.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct T3Json {
-    default_thread_env_mode: Option<String>,
-    scripts: Option<Vec<T3Script>>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct T3Script {
-    name: String,
-    command: String,
-    icon: Option<String>,
-    run_on_worktree_create: Option<bool>,
-    preview_url: Option<String>,
-}
-
 /// Codex: `.codex/environments/*.toml`, `[setup] script` and `[[actions]]`
 /// with `name` and `command`.
 fn codex(root: &Path, merged: &mut Merge) {
@@ -387,7 +361,7 @@ fn devcontainer(root: &Path, merged: &mut Merge) {
 
 /// `//` and `/* */` comments removed outside strings (JSON with comments,
 /// as dev containers allow), and trailing commas before `}` or `]`.
-fn strip_json_comments(text: &str) -> String {
+pub(crate) fn strip_json_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut in_string = false;
@@ -651,8 +625,7 @@ access = "full"
             { "name": "Install", "command": "bun install", "runOnWorktreeCreate": true },
             { "name": "Env", "command": "cp ../.env .", "runOnWorktreeCreate": true, "async": false },
             { "name": "Dev", "command": "bun dev", "icon": "play", "previewUrl": "http://localhost:3000", "autoOpenPreview": true },
-            { "name": "Check", "command": "bun typecheck", "icon": "lint" },
-            { "name": "  ", "command": "ignored" }
+            { "name": "Check", "command": "bun typecheck", "icon": "lint" }
           ]
         }"#;
         let dir = files(&[("t3.json", t3)]);

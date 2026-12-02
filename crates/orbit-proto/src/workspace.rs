@@ -11,8 +11,12 @@
 use bitcode::{Decode, Encode};
 
 use crate::ids::*;
+use crate::forge::ForgeKind;
 use crate::model::{Access, ThreadConfig};
 use crate::settings::EnvVar;
+
+mod setup;
+pub use setup::*;
 
 /// The longest file [`WorkspaceCommand::ReadFile`] returns as text.
 pub const MAX_READ_TEXT: u32 = 8 * 1024 * 1024;
@@ -388,13 +392,15 @@ pub enum WorkspaceCommand {
     /// Replies [`WorkspaceReply::Paths`].
     CompletePath { input: String, project: Option<ProjectId> },
     /// Clones `source` (an address, `host/owner/name` or `owner/name`, see
-    /// [`clone_source`]) into `parent`/`name` (`name` empty: the
-    /// repository's name) and adds it as a project. Replies
-    /// [`WorkspaceReply::CloneStarted`] at once; progress, the result and
-    /// a stall (no progress for [`CLONE_STALL_SECONDS`]) go out as
-    /// [`crate::Event::CloneProgress`]. A failed or cancelled clone leaves
-    /// no folder behind.
-    Clone { source: String, parent: String, name: String },
+    /// [`clone_source`], or a repository folder on the host) into
+    /// `parent`/`name` (`name` empty: the repository's name) and adds it as
+    /// a project; a remote is tried over SSH, then HTTPS. `files` (ignored
+    /// files from another machine's checkout) are written into it after
+    /// the clone. Replies [`WorkspaceReply::CloneStarted`] at once;
+    /// progress, the result and a stall (no progress for
+    /// [`CLONE_STALL_SECONDS`]) go out as [`crate::Event::CloneProgress`].
+    /// A failed or cancelled clone leaves no folder behind.
+    Clone { source: String, parent: String, name: String, files: Vec<CopiedFile> },
     /// Stops a running clone and removes what it wrote.
     CancelClone { clone: u64 },
     /// Writes a text file the user asked to save (a plan as Markdown) at
@@ -402,6 +408,40 @@ pub enum WorkspaceCommand {
     /// leaves the root, or names an existing file and `overwrite` is off.
     /// Replies [`WorkspaceReply::Saved`].
     WriteFile { root: WorkspaceRoot, path: String, contents: String, overwrite: bool },
+    /// Replaces a project's host-kept settings (grouping override, icon,
+    /// tracked folders, auto-pull and the other inheritable values),
+    /// sanitized, and rescans it. Broadcast as
+    /// [`crate::Event::ProjectSetup`].
+    SetSetup { project: ProjectId, settings: Box<ProjectSettings> },
+    /// Replaces the environment's (this host's) project defaults, the layer
+    /// between a project's own value and its checked-in file. Broadcast as
+    /// [`crate::Event::ProjectDefaults`].
+    SetDefaults { defaults: Box<ProjectDefaults> },
+    /// Reads the project's folder again now: its repository identity, the
+    /// repositories inside it, its tracked folders, its checked-in file and
+    /// its icon. Normally a change on disk does this on its own.
+    Rescan { project: ProjectId },
+    /// Creates a repository on `forge` through the user's own `gh` or
+    /// `glab` (`name` may be `owner/name`), private unless `public`, then
+    /// clones it into `parent` and adds it. Replies [`crate::Reply::Project`].
+    CreateRepo { forge: ForgeKind, name: String, public: bool, parent: String },
+    /// The user's repositories on `forge` (through `gh` or `glab`), newest
+    /// first, matching `query`. Replies [`WorkspaceReply::RemoteRepos`].
+    RemoteRepos { forge: ForgeKind, query: String },
+    /// Ignored files of the project's checkout worth copying to another
+    /// machine (`.env` and friends): at most [`MAX_COPIED_FILES`], each at
+    /// most [`MAX_COPIED_FILE`] bytes. Replies [`WorkspaceReply::IgnoredFiles`].
+    IgnoredFiles { project: ProjectId },
+    /// Conversations other agents (Claude Code, Codex, Pi) had in the last
+    /// month, and T3 Code's own threads (from `t3_database`, else its
+    /// default `statev2.sqlite`), read only. Replies
+    /// [`WorkspaceReply::Sessions`].
+    FindSessions { t3_database: Option<String> },
+    /// Imports picked conversations as threads, adding their repositories
+    /// as projects when they are not yet. Each thread keeps the agent's own
+    /// session, which its first turn forks (the original is never written
+    /// to). Replies [`WorkspaceReply::ImportedThreads`].
+    ImportSessions { sessions: Vec<FoundSession> },
 }
 
 /// A clone that printed nothing new for this long is reported stalled.
@@ -507,6 +547,16 @@ pub struct PathSuggestion {
     /// It holds a `.git`: a repository's root.
     pub repo: bool,
 }
+
+/// At most this many ignored files go to another machine with a project.
+pub const MAX_COPIED_FILES: usize = 200;
+/// Ignored files larger than this stay behind.
+pub const MAX_COPIED_FILE: u64 = 1024 * 1024;
+/// Extra folders a project tracks, at most.
+pub const MAX_TRACKED_FOLDERS: usize = 128;
+/// Messages of an imported conversation copied into its thread (the rest
+/// stay in the agent's own files, which the forked session reads).
+pub const IMPORTED_MESSAGES: usize = 200;
 
 /// Why `name` can’t be a new project’s folder, if it can’t: what
 /// [`WorkspaceCommand::NewProject`] refuses, for the dialog to say first.
@@ -666,6 +716,12 @@ pub enum WorkspaceReply {
     CloneStarted(u64),
     /// The absolute path a file was saved to.
     Saved { path: String },
+    RemoteRepos(Vec<RemoteRepo>),
+    IgnoredFiles(Vec<CopiedFile>),
+    /// Newest first.
+    Sessions(Vec<FoundSession>),
+    /// The threads made, in the order the sessions were given.
+    ImportedThreads(Vec<ThreadId>),
 }
 
 /// Replaces `$PORT` / `${PORT}` in a target's address with the worktree's

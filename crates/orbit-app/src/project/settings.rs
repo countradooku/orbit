@@ -56,7 +56,7 @@ pub fn open(project: Option<ProjectId>, window: &mut Window, cx: &mut App) {
     crate::settings::open_at(PAGE_TITLE, window, cx);
 }
 
-fn selected(app: &Entity<AppState>, cx: &App) -> Option<ProjectId> {
+pub(super) fn selected(app: &Entity<AppState>, cx: &App) -> Option<ProjectId> {
     let state = app.read(cx).state();
     let picked = cx.try_global::<Model>().and_then(|m| m.selected);
     picked.filter(|id| state.projects.iter().any(|p| p.id == *id)).or_else(|| state.projects.first().map(|p| p.id))
@@ -182,12 +182,14 @@ pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
                 })
                 .disabled(none),
         ]),
+        super::setup::inherited_group(app, cx),
         SettingGroup::new().title("General").items([
             SettingItem::new("Name", name_field(app))
                 .description("Shown in the sidebar, pickers and thread headers. Reset to use the folder’s name.")
                 .disabled(none),
-            SettingItem::new("Icon", text(app, "icon", "🚀 or two letters", |_, c| c.icon.clone(), |_, c, v| c.icon = v))
-                .description("Shown in the sidebar and pickers. Leave empty for the project’s initials.")
+            super::setup::icon_item(app, cx).disabled(none),
+            SettingItem::new("Emoji or letters", text(app, "icon", "🚀 or two letters", |_, c| c.icon.clone(), |_, c, v| c.icon = v))
+                .description("Drawn as the icon unless another is picked above. Leave empty to use an icon found in the folder or the initials.")
                 .disabled(none),
             SettingItem::new(
                 "Base branch",
@@ -255,7 +257,8 @@ pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
             .keywords(["variables", "env"])
             .disabled(none),
         ]),
-        SettingGroup::new().title("Configuration in the repository").item(
+        super::setup::repositories_group(app),
+        SettingGroup::new().title("Configuration in the repository").item(super::setup::file_item(app).disabled(none)).item(
             SettingItem::new("Import", import_field(app.clone()))
                 .description(
                     "Reads orbit.toml, conductor.json, Codex environments, devcontainer.json and package.json, and shows what would change.",
@@ -263,6 +266,8 @@ pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
                 .keywords(["orbit.toml", "conductor", "codex", "devcontainer"])
                 .disabled(none),
         ),
+        super::setup::new_project_group(app),
+        super::setup::machines_group(app),
         SettingGroup::new().title("Archive or remove").items([
             SettingItem::new(
                 "Archived",
@@ -284,7 +289,7 @@ pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
             .description("Hidden from the sidebar and pickers, and no longer watched. Its threads are kept.")
             .disabled(none),
             SettingItem::new("Remove", remove_field(app.clone()))
-                .description("Removes the project and its threads from Orbit. Files in the folder are not touched.")
+                .description("Removes the project and its threads from this machine. Files in the folder are not touched.")
                 .disabled(none),
         ]),
     ])
@@ -302,7 +307,7 @@ fn picker_field(app: Entity<AppState>) -> SettingField<SharedString> {
             .map(|p| (p.id, p.name.clone(), state.project_config(p.id).archived))
             .collect();
         let label = id.and_then(|id| projects.iter().find(|p| p.0 == id)).map(|p| p.1.clone()).unwrap_or_else(|| "No projects".into());
-        let mark = id.and_then(|id| state.projects.iter().find(|p| p.id == id)).map(|p| super::mark(p, &state.project_config(p.id)));
+        let mark = id.and_then(|id| state.projects.iter().find(|p| p.id == id)).map(|p| super::mark(p, state, app.read(cx).active_entry().is_local()));
         let menu_app = app.clone();
         h_flex()
             .gap_2()
@@ -328,8 +333,20 @@ fn picker_field(app: Entity<AppState>) -> SettingField<SharedString> {
                             .item(PopupMenuItem::new("Add project…").icon(Lucide::FolderPlus).on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(crate::actions::AddProject), cx)
                             }))
-                            .item(PopupMenuItem::new("New project…").icon(Lucide::FolderGit2).on_click(move |_, window, cx| {
-                                super::new_project::open(app.clone(), window, cx)
+                            .item(PopupMenuItem::new("New project…").icon(Lucide::FolderGit2).on_click({
+                                let app = app.clone();
+                                move |_, window, cx| super::new_project::open(app.clone(), window, cx)
+                            }))
+                            .item(PopupMenuItem::new("Clone repository…").icon(Lucide::Download).on_click({
+                                let app = app.clone();
+                                move |_, window, cx| super::clone::open(app.clone(), super::clone::Mode::Clone, window, cx)
+                            }))
+                            .item(PopupMenuItem::new("Create & clone…").icon(Lucide::FolderGit2).on_click({
+                                let app = app.clone();
+                                move |_, window, cx| super::clone::open(app.clone(), super::clone::Mode::Create, window, cx)
+                            }))
+                            .item(PopupMenuItem::new("Import conversations…").icon(Lucide::Import).on_click(move |_, window, cx| {
+                                crate::onboarding::conversations::open(app.clone(), window, cx)
                             }))
                     }),
             )

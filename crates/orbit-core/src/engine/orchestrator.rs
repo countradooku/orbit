@@ -555,6 +555,8 @@ impl Orchestrator {
             project_access: self.project_access_snapshot(),
             threads_state: Box::new(self.threads_snapshot()),
             workflows: self.workflow_defs(),
+            project_setup: self.project_setup_snapshot(),
+            project_defaults: Box::new(self.project_defaults().clone()),
             ..self.store.snapshot(self.providers.clone())
         }
     }
@@ -1082,10 +1084,21 @@ impl Orchestrator {
     }
 
     pub(crate) fn create_worktree(&mut self, thread: ThreadId, project: Project) {
+        // The machine's "worktrees from the remote" fetches first.
         if self.source_control().worktrees_from_remote {
             return self.create_worktree_from_remote(thread, project);
         }
-        let base = project.base_branch.clone();
+        let mut base = project.base_branch.clone();
+        // "Start worktrees from the remote": the remote's branch, when the
+        // project has a remote (`origin/main`, else the remote's HEAD).
+        let setup = self.project_setup(project.id);
+        if setup.start_from_origin(self.project_defaults()).value && setup.scan.identity.as_ref().is_some_and(|i| i.remote.is_some()) {
+            base = Some(match base {
+                Some(branch) if !branch.starts_with("origin/") => format!("origin/{branch}"),
+                Some(branch) => branch,
+                None => "origin/HEAD".to_owned(),
+            });
+        }
         self.create_worktree_from(thread, project, base);
     }
 
@@ -1442,7 +1455,11 @@ impl Orchestrator {
         // The model as the agent lists it, never above the managed
         // policy's ceiling.
         let config = self.session_config(&thread.config);
-        let (binary, args, mut env) = (launch.binary, launch.args, launch.env);
+        let (binary, mut args, mut env) = (launch.binary, launch.args, launch.env);
+        // An imported Claude Code session is forked, never written to.
+        if self.forks_imported_session(&thread) {
+            args.push("--fork-session".into());
+        }
         if let Some(port) = thread.workspace.port_base {
             env.extend(self.port_env(thread.project, port));
         }
@@ -1496,6 +1513,7 @@ impl Orchestrator {
             self.put_item(thread_id, item);
         }
         self.ensure_session(thread_id)?;
+        self.imported_handoff(thread_id);
         let mut prompt = self.prompt_input(thread_id, user_item, text, &attachments, false);
         self.attach_handoff(thread_id, &mut prompt);
         let base = self.last_checkpoint(thread_id);
@@ -1916,6 +1934,7 @@ impl Orchestrator {
         self.plugins_on_agent(thread_id, &event);
         match event {
             AgentEvent::Ready { session_id, .. } => {
+                self.imported_session_ready(thread_id, &session_id);
                 self.update_thread(thread_id, |t| t.session = Some(session_id));
             }
             AgentEvent::Catalog(info) => {

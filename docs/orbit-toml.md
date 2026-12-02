@@ -21,6 +21,16 @@ base_branch = "main"             # what new worktrees branch from
 worktree = true                  # new threads start on their own worktree
 ports = 10                       # ports reserved for each worktree
 include = [".env", ".env.local", "config/local.json"]
+icon_path = "public/logo.svg"    # a picture drawn as the project's icon
+workspace_mode = "worktree"      # local or worktree (same as `worktree`)
+submodules = "recursive"         # recursive, top-level or none
+sparse_patterns = ".orbit/sparse" # a sparse-checkout pattern file
+ignore_repositories = ["vendor/big"] # repositories inside to leave out
+
+[worktree_layout]
+# Commands that make and remove a thread's folder instead of `git worktree`.
+create = "./scripts/new-workspace.sh"
+remove = "./scripts/remove-workspace.sh"
 
 [scripts]
 # Run in a new worktree before the agent starts (queued messages wait).
@@ -65,6 +75,36 @@ access = "ask"                   # readonly, ask or auto-edit; never full
 | `env` | Variables for the project's scripts and run targets. |
 | `targets` | Commands run on demand from the thread header, the palette or the terminal dock. `kind` is guessed from the name when absent. |
 | `agent` | The provider, model, mode and access of new threads. A checked-in file never grants full access. |
+| `icon_path` | A picture in the repository drawn as the project's icon, before any favicon found. |
+| `workspace_mode` | `local` or `worktree`: where new threads work. |
+| `submodules` | `recursive` (default), `top-level` or `none`: what a new worktree checks out. |
+| `sparse_patterns` | A repository path to a sparse-checkout pattern file for new worktrees. |
+| `ignore_repositories` | Repositories inside a multi-repo project to leave out (relative paths). |
+| `worktree_layout` | `create` and `remove` commands that make a thread's folder instead of `git worktree`. |
+
+## Inheritance
+
+The values a checked-in file can declare (workspace mode, submodules) resolve
+in this order, and Settings › Projects says which layer each value comes from:
+
+1. the project's own setting in Orbit,
+2. the machine's setting for all its projects,
+3. the checked-in file,
+4. Orbit's default.
+
+A file Orbit can't read is reported in Settings › Projects with what is
+wrong; until its syntax is fixed, the icon and actions it declares are
+ignored. Orbit notices changes to the file on its own (a file watcher, never
+a timer).
+
+## T3 Code's `t3.json`
+
+Where there is no `orbit.toml`, Orbit reads T3 Code's `t3.json`, so a team
+can switch without rewriting its configuration: `iconPath`,
+`defaultThreadEnvMode`, `worktreeSubmodules`, `worktreeSparsePatternsPath`,
+`ignoreRepositories`, `worktreeLayout` and up to 50 `scripts` (as run
+targets; one with `runOnWorktreeCreate` becomes the setup script, and
+`previewUrl` the target's address).
 
 ## The environment of scripts and targets
 

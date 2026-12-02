@@ -570,9 +570,15 @@ impl Sidebar {
             entries.extend(hits.into_iter().map(|id| Entry::Thread { id, compact: false, project: true, tall }));
         } else if self.by_project {
             // Archived projects stay out of the sidebar (Settings › Projects).
-            let mut groups: Vec<(Option<ProjectId>, String)> = state
-                .active_projects()
-                .filter(|p| shown.is_empty() || shown.contains(&p.id.0))
+            // Checkouts of one repository fold under its representative.
+            let folded = state.project_groups();
+            let group_of = |project: Option<ProjectId>| {
+                project.map(|p| folded.iter().find(|(_, members)| members.contains(&p)).map_or(p, |(rep, _)| *rep))
+            };
+            let mut groups: Vec<(Option<ProjectId>, String)> = folded
+                .iter()
+                .filter(|(_, members)| shown.is_empty() || members.iter().any(|m| shown.contains(&m.0)))
+                .filter_map(|(rep, _)| state.projects.iter().find(|p| p.id == *rep))
                 .map(|p| (Some(p.id), p.name.clone()))
                 .collect();
             // Pinned projects first (a stable sort keeps the rest in order).
@@ -589,7 +595,7 @@ impl Sidebar {
             groups.push((None, "No project".into()));
             for (project, name) in groups {
                 let in_group: Vec<&&Thread> =
-                    threads.iter().filter(|t| t.project == project && t.settled_ms.is_none()).collect();
+                    threads.iter().filter(|t| group_of(t.project) == project && t.settled_ms.is_none()).collect();
                 if in_group.is_empty() && project.is_none() {
                     continue;
                 }
@@ -1350,6 +1356,13 @@ impl Sidebar {
                 }
                 Entry::Project { id, name, count, open } => {
                     let new_in = id;
+                    let local = self.app.read(cx).active_entry().is_local();
+                    // A checked-in project file that can't be read says so here too.
+                    let broken = id.and_then(|p| {
+                        let setup = state.project_setup(p);
+                        let file = setup.scan.file.as_ref()?;
+                        file.error.as_ref().map(|e| format!("{} can’t be read: {e}. {}", file.source, PROJECT_FILE_HINT))
+                    });
                     let seed = id.map(|p| p.0).unwrap_or_default();
                     let menu_project = id.and_then(|p| state.projects.iter().find(|x| x.id == p)).cloned();
                     let this = cx.weak_entity();
@@ -1372,12 +1385,26 @@ impl Sidebar {
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(id, cx)))
                         .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall().text_color(theme.muted_foreground))
                         .child(match id.and_then(|p| state.projects.iter().find(|x| x.id == p)) {
-                            Some(project) => crate::project::mark(project, &state.project_config(project.id)),
+                            Some(project) => crate::project::mark(project, state, local),
                             None => ui::Monogram::new(name.clone(), seed).into_any_element(),
                         })
                         // The name takes the room it needs first; the branch
                         // badge gives way before it does.
                         .child(div().flex_initial().min_w_0().truncate().child(name))
+                        .when_some(broken.zip(id), |el, (problem, project)| {
+                            el.child(
+                                div()
+                                    .id(("project-file-error", project.0))
+                                    .flex_none()
+                                    .text_color(theme.warning)
+                                    .child(Icon::new(IconName::TriangleAlert).xsmall())
+                                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(problem.clone()).build(window, cx))
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        crate::project::settings::open(Some(project), window, cx)
+                                    }),
+                            )
+                        })
                         .when_some(id, |el, project| {
                             el.child(
                                 div().flex_shrink(8.).min_w_0().max_w(rems(7.)).child(

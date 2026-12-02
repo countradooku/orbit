@@ -26,11 +26,13 @@
 mod access;
 mod clone;
 pub(crate) mod contents;
+mod conversations;
 pub(crate) mod fs;
 mod history;
 mod import;
 mod paths;
 mod save;
+pub(crate) mod setup;
 mod try_command;
 pub(crate) mod worktrees;
 
@@ -58,12 +60,21 @@ pub(crate) struct WorkspacesState {
     /// Running clones' Cancel (see [`clone`]).
     clones: HashMap<u64, tokio::sync::oneshot::Sender<()>>,
     next_clone: u64,
+    /// Projects' host-kept settings and folder scans (see [`setup`]).
+    pub(crate) setup: setup::SetupState,
+    /// Threads imported from other tools' conversations.
+    pub(crate) imported: Vec<conversations::Imported>,
 }
 
 impl WorkspacesState {
     /// The state, with what the data folder keeps.
     pub(crate) fn open(dir: &Path) -> Self {
-        Self { access: access::load(&dir.join(access::FILE)), ..Self::default() }
+        Self {
+            access: access::load(&dir.join(access::FILE)),
+            setup: setup::SetupState::open(dir),
+            imported: conversations::load(&dir.join(conversations::FILE)),
+            ..Self::default()
+        }
     }
 
     pub(crate) fn git_snapshot(&self) -> Vec<(WorkspaceRoot, GitSummary)> {
@@ -169,11 +180,19 @@ impl Orchestrator {
                         .map_err(|e| format!("Couldn’t read the folder: {e}"))
                 }))
             }
-            WorkspaceCommand::Clone { source, parent, name } => self.start_clone(source, parent, name),
+            WorkspaceCommand::Clone { source, parent, name, files } => self.start_clone(source, parent, name, files),
             WorkspaceCommand::CancelClone { clone } => self.cancel_clone(clone).into(),
             WorkspaceCommand::WriteFile { root, path, contents, overwrite } => self.blocking(root, move |dir| {
                 save::write_text(&dir, &path, &contents, overwrite).map(|path| WorkspaceReply::Saved { path })
             }),
+            WorkspaceCommand::SetSetup { project, settings } => self.set_project_setup(project, *settings).into(),
+            WorkspaceCommand::SetDefaults { defaults } => self.set_project_defaults(*defaults).into(),
+            WorkspaceCommand::Rescan { project } => self.rescan_command(project),
+            WorkspaceCommand::CreateRepo { forge, name, public, parent } => self.create_repo(forge, name, public, parent),
+            WorkspaceCommand::RemoteRepos { forge, query } => self.remote_repos(forge, query),
+            WorkspaceCommand::IgnoredFiles { project } => self.ignored_files(project),
+            WorkspaceCommand::FindSessions { t3_database } => self.find_sessions(t3_database),
+            WorkspaceCommand::ImportSessions { sessions } => self.import_sessions(sessions),
         }
     }
 
@@ -285,8 +304,12 @@ impl Orchestrator {
         self.emit(Event::ProjectConfigChanged { project, config: Box::new(config) });
         if archived {
             self.unwatch_project(project);
+            self.forget_setup(project, false);
         } else {
             self.watch_project(project);
+            if !self.workspaces.setup.is_watching(project) {
+                self.setup_project(project);
+            }
         }
         Ok(Reply::Done)
     }
@@ -310,6 +333,7 @@ impl Orchestrator {
     /// from a checked-in `orbit.toml` or T3 Code's `t3.json`.
     pub(crate) fn project_added(&mut self, id: ProjectId) {
         self.watch_project(id);
+        self.setup_project(id);
         let Some(project) = self.store.project(id).cloned() else { return };
         if self.store.project_config(id).is_some() {
             return;
@@ -349,6 +373,7 @@ impl Orchestrator {
             .collect();
         for id in ids {
             self.watch_project(id);
+            self.setup_project(id);
         }
     }
 
@@ -564,6 +589,7 @@ impl Orchestrator {
         self.files.mark_stale(folder);
         self.workspaces.by_folder.insert(folder.to_owned(), summary);
         self.replay_git_status(folder);
+        self.maybe_auto_pull(folder, status);
     }
 
     /// Sends the folder's last status to each of its roots that has not
@@ -582,12 +608,14 @@ impl Orchestrator {
     pub(crate) fn project_removed(&mut self, id: ProjectId) {
         self.unwatch_project(id);
         self.forget_project_access(id);
+        self.forget_setup(id, true);
         self.workspaces.git.remove(&WorkspaceRoot::Project(id));
     }
 
     /// A thread went away.
     pub(crate) fn thread_removed(&mut self, id: ThreadId) {
         self.stop_thread_runs(id);
+        self.forget_imported(id);
         self.workspaces.git.remove(&WorkspaceRoot::Thread(id));
     }
 }

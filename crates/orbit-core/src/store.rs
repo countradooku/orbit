@@ -648,6 +648,8 @@ impl Store {
             // The definitions are files the engine reads.
             workflows: Vec::new(),
             workflow_runs: self.workflow_runs.snapshot(),
+            // So is each project's setup (`engine/workspaces/setup.rs`).
+            ..Default::default()
         }
     }
 

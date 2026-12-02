@@ -16,6 +16,7 @@
 //! taken as set up: no guide, no checklist.
 
 pub mod checklist;
+pub mod conversations;
 mod flow;
 mod import;
 pub mod sample;

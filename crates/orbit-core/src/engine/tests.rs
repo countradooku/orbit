@@ -21,6 +21,7 @@ mod review;
 mod side;
 mod status;
 mod teams;
+mod project_setup;
 mod workspaces;
 mod worktrees;
 mod usage;

@@ -61,7 +61,7 @@ fn clone_events(h: &mut Harness, id: u64, limit: Duration) -> Vec<CloneState> {
 }
 
 fn start_clone(h: &Harness, source: &str, parent: &Path, name: &str) -> u64 {
-    let command = WorkspaceCommand::Clone { source: source.into(), parent: parent.display().to_string(), name: name.into() };
+    let command = WorkspaceCommand::Clone { source: source.into(), parent: parent.display().to_string(), name: name.into(), files: Vec::new() };
     match workspace(h, command) {
         Ok(WorkspaceReply::CloneStarted(id)) => id,
         other => panic!("{other:?}"),
@@ -143,10 +143,10 @@ fn a_clone_reports_progress_and_becomes_a_project() {
     assert!(workspace(&h, WorkspaceCommand::CancelClone { clone: id }).is_err(), "nothing left to cancel");
 
     // The same folder again: refused before anything runs.
-    let again = WorkspaceCommand::Clone { source: file_url(origin.path()), parent: parent.path().display().to_string(), name: "copy".into() };
+    let again = WorkspaceCommand::Clone { source: file_url(origin.path()), parent: parent.path().display().to_string(), name: "copy".into(), files: Vec::new() };
     assert!(workspace(&h, again).unwrap_err().contains("already"));
     // Not something git can clone.
-    let bad = WorkspaceCommand::Clone { source: "not a repo".into(), parent: parent.path().display().to_string(), name: String::new() };
+    let bad = WorkspaceCommand::Clone { source: "not a repo".into(), parent: parent.path().display().to_string(), name: String::new(), files: Vec::new() };
     assert!(workspace(&h, bad).is_err());
 }
 
