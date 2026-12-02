@@ -1,0 +1,10 @@
+{
+  "name": "Orbit",
+  "id": "dev.orbit.mobile",
+  "version": "0.1.0",
+  "build": 1,
+  "rust": ".",
+  "root": "App",
+  "schemes": ["orbit"],
+  "appearance": "system"
+}

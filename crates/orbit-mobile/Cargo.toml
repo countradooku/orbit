@@ -1,25 +1,10 @@
 [package]
 name = "orbit-mobile"
-description = "Orbit's client core for the native iOS and Android apps: one host connection, pairing, an encrypted on-device cache and UI-shaped snapshots, exposed through UniFFI."
+description = "Orbit's client core for the mobile app (apps/mobile, Native Shell): one host connection, pairing, an encrypted on-device cache and UI-shaped snapshots, as a plain Rust library."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-
-[lib]
-# `lib` for tests and the bindings generator, `staticlib` for the iOS
-# XCFramework, `cdylib` for Android's `.so` per ABI.
-crate-type = ["lib", "staticlib", "cdylib"]
-
-[[bin]]
-# Generates the Swift and Kotlin bindings from the built library
-# (`scripts/mobile/build-core.sh`); never shipped.
-name = "uniffi-bindgen"
-path = "src/bin/uniffi-bindgen.rs"
-required-features = ["bindgen"]
-
-[features]
-bindgen = ["uniffi/cli"]
 
 [dependencies]
 # Only the client side: no engine, no GPUI.
@@ -31,11 +16,10 @@ log = { workspace = true }
 serde = { workspace = true }
 serde_json = "1"
 getrandom = "0.3"
-uniffi = "0.29"
 thiserror = "2"
 # The on-device cache: SQLite (built from source, so every platform has the
 # same version) with each value sealed by ChaCha20-Poly1305 under a key the
-# app keeps in the Keychain or the Android Keystore.
+# app keeps in its private storage (docs/MOBILE.md, "The encrypted cache").
 rusqlite = { version = "0.37", features = ["bundled"] }
 chacha20poly1305 = "0.10"
 

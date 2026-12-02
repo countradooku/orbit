@@ -336,7 +336,7 @@ async fn connection(
         Auth::Devices(share) => match share.admit(&presented) {
             Some(guard) => Some(guard),
             None => {
-                let reason = "This device isn’t paired with that computer, or it was removed there. Pair it again.".into();
+                let reason = crate::share::NOT_PAIRED.into();
                 let _ = writer.send(link.message(&ServerMsg::Goodbye { reason })).await;
                 return Err("unknown device".into());
             }
@@ -540,6 +540,14 @@ async fn pair_request(
     writer: &mut impl LinkTx,
 ) -> Result<(), String> {
     let request: ControlRequest = serde_json::from_slice(first).map_err(|e| e.to_string())?;
+    if request.op == "unpair" {
+        // A paired device leaving: its token proves which one.
+        let result = match share.unpair(&request.token) {
+            Some(device) => PairResult { device, ..Default::default() },
+            None => PairResult { error: crate::share::NOT_PAIRED.into(), ..Default::default() },
+        };
+        return writer.send(json(&result)).await;
+    }
     if request.op != "pair" {
         let refused = PairChallenge { error: "Only pairing is open on this address.".into(), ..Default::default() };
         return writer.send(json(&refused)).await;

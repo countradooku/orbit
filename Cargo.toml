@@ -61,12 +61,3 @@ inherits = "release"
 strip = false
 debug = 1
 
-# The mobile core's libraries (`scripts/mobile/build-core.sh`): optimised
-# like a release, but panics unwind so UniFFI turns them into errors instead
-# of killing the app, and symbols stay for the app's own linker to strip.
-[profile.mobile]
-inherits = "release"
-lto = "thin"
-codegen-units = 16
-panic = "unwind"
-strip = "debuginfo"

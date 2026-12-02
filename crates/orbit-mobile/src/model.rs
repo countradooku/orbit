@@ -1,55 +1,80 @@
-//! The UI-shaped values the apps see: a few coarse records, not the
+//! The UI-shaped values the app sees: a few coarse records, not the
 //! protocol's hundred types. Everything here is built from `orbit-proto`
-//! values by the core; Swift and Kotlin never decode the wire format.
+//! values by the core; the app never decodes the wire format.
 //!
 //! Ids cross the boundary as `u64` (the protocol's raw ids), so they are
-//! stable across snapshots and the apps can key lists by them.
+//! stable across snapshots and the app can key lists by them.
 
 use orbit_proto::{
-    Item, ItemBody, ItemStatus, LiveStatus, NoticeLevel, Project, StepState, Thread, ThreadLive, ToolKind,
+    Item, ItemBody, ItemStatus, Lifecycle, LiveStatus, NoticeLevel, Project, ProviderKind, StepState, Thread, ThreadLive,
+    ToolKind,
 };
 use serde::{Deserialize, Serialize};
 
-/// Why a core call failed, in words the app can show. Flat: each case
-/// reaches Swift and Kotlin with its message as the text to show.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
-#[uniffi(flat_error)]
-pub enum MobileError {
+/// What kind of failure a [`MobileError`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MobileErrorKind {
     /// The address, code or link can't be used.
-    #[error("{message}")]
-    Invalid { message: String },
+    Invalid,
     /// No host by that id.
-    #[error("No paired host has that id.")]
     UnknownHost,
     /// Not connected, or the host refused or failed the request.
-    #[error("{message}")]
-    Host { message: String },
+    Host,
     /// The on-device cache.
-    #[error("{message}")]
-    Storage { message: String },
-    /// A blocking method was called from inside an observer callback.
-    #[error("Call this from another thread, not from an observer callback.")]
+    Storage,
+    /// A blocking method was called from the core's own thread.
     WrongThread,
 }
 
+/// Why a core call failed: its kind and the words the app shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MobileError {
+    pub kind: MobileErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for MobileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for MobileError {}
+
 impl MobileError {
+    pub(crate) fn new(kind: MobileErrorKind, message: impl Into<String>) -> Self {
+        MobileError { kind, message: message.into() }
+    }
+
     pub(crate) fn host(message: impl Into<String>) -> Self {
-        MobileError::Host { message: message.into() }
+        Self::new(MobileErrorKind::Host, message)
     }
 
     pub(crate) fn invalid(message: impl Into<String>) -> Self {
-        MobileError::Invalid { message: message.into() }
+        Self::new(MobileErrorKind::Invalid, message)
+    }
+
+    pub(crate) fn storage(message: impl Into<String>) -> Self {
+        Self::new(MobileErrorKind::Storage, message)
+    }
+
+    pub(crate) fn unknown_host() -> Self {
+        Self::new(MobileErrorKind::UnknownHost, "No paired host has that id.")
+    }
+
+    pub(crate) fn wrong_thread() -> Self {
+        Self::new(MobileErrorKind::WrongThread, "Call this from the app’s own threads, not from the core’s.")
     }
 }
 
 impl From<crate::cache::CacheError> for MobileError {
     fn from(err: crate::cache::CacheError) -> Self {
-        MobileError::Storage { message: err.to_string() }
+        Self::storage(err.to_string())
     }
 }
 
 /// A host this device is paired with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostInfo {
     /// Local id, random, stable while paired.
     pub id: String,
@@ -69,7 +94,8 @@ pub(crate) struct HostRecord {
     pub token: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionPhase {
     /// No host selected, or suspended (the app is in the background).
     Offline,
@@ -79,16 +105,21 @@ pub enum ConnectionPhase {
     Disconnected,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionState {
     pub host_id: Option<String>,
     pub phase: ConnectionPhase,
     /// Why it is disconnected; empty otherwise.
     pub reason: String,
+    /// What the reason amounts to.
+    pub problem: crate::hosts::ConnectionProblem,
+    /// What to do about it, in words; empty when nothing is wrong.
+    pub fix: String,
 }
 
 /// Where a thread sits in the list, most urgent first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ThreadSection {
     /// An approval, a question or a failure the user has not seen.
     NeedsYou,
@@ -103,7 +134,7 @@ pub enum ThreadSection {
 }
 
 /// The status glyph, the same vocabulary as the desktop sidebar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThreadGlyph {
     Permission,
     NeedsYou,
@@ -134,7 +165,8 @@ impl From<LiveStatus> for ThreadGlyph {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectRow {
     pub id: u64,
     pub name: String,
@@ -147,7 +179,8 @@ impl From<&Project> for ProjectRow {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadRow {
     pub id: u64,
     pub project: Option<u64>,
@@ -165,6 +198,9 @@ pub struct ThreadRow {
     pub updated_ms: u64,
     /// The thread it was forked from, or a subagent's parent.
     pub parent: Option<u64>,
+    /// Snoozed until this time (Unix ms).
+    #[serde(default)]
+    pub snoozed_until: Option<u64>,
 }
 
 impl ThreadRow {
@@ -201,6 +237,7 @@ impl ThreadRow {
             queued: thread.queued,
             updated_ms: thread.updated_ms,
             parent: thread.parent.map(|p| p.0),
+            snoozed_until: if snoozed { thread.snoozed_until } else { None },
         })
     }
 }
@@ -210,7 +247,8 @@ pub fn sort_rows(rows: &mut [ThreadRow]) {
     rows.sort_by(|a, b| a.section.cmp(&b.section).then(b.updated_ms.cmp(&a.updated_ms)).then(b.id.cmp(&a.id)));
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadList {
     pub projects: Vec<ProjectRow>,
     /// In display order (see [`ThreadSection`]).
@@ -220,7 +258,7 @@ pub struct ThreadList {
 }
 
 /// What changed in the thread list since the last diff.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadListDiff {
     /// Replace the whole list with `upserted` (and `projects`).
     pub reset: bool,
@@ -232,7 +270,8 @@ pub struct ThreadListDiff {
     pub from_cache: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RowKind {
     User,
     Assistant,
@@ -249,7 +288,8 @@ pub enum RowKind {
     Handoff,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RowStatus {
     Streaming,
     Done,
@@ -273,7 +313,7 @@ impl From<ItemStatus> for RowStatus {
 /// One timeline item, flattened for a list cell. `text` is the body as
 /// Markdown or plain output; `title` the one-line heading (a tool's
 /// command, a request's question).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineRow {
     pub id: u64,
     pub turn: u32,
@@ -285,6 +325,25 @@ pub struct TimelineRow {
     pub exit_code: Option<i32>,
     /// A request still waiting for an answer.
     pub awaiting: bool,
+    /// Superseded by a retry: the number of the attempt this row belongs
+    /// to (1 for the first). 0 for the turn's latest attempt. The app folds
+    /// a superseded attempt's rows under its first row's `fold`.
+    #[serde(default)]
+    pub attempt: u32,
+    /// On the first row of a superseded attempt: the fold's line,
+    /// "Attempt 1 failed: …". Empty otherwise.
+    #[serde(default)]
+    pub fold: String,
+    /// Drawn elsewhere or not at all (a question's own tool call, which
+    /// its request card shows; an empty reply). Kept so indexes match.
+    #[serde(default)]
+    pub hidden: bool,
+    /// A subagent's brief: what it was asked.
+    #[serde(default)]
+    pub detail: String,
+    /// The request card, for a request row.
+    #[serde(default)]
+    pub request: Option<crate::requests::RequestCard>,
 }
 
 /// Rows longer than this are cut (the full text stays on the host).
@@ -304,6 +363,28 @@ fn clip(mut text: String) -> String {
 
 impl From<&Item> for TimelineRow {
     fn from(item: &Item) -> Self {
+        TimelineRow::of(item, 0, ProviderKind::default())
+    }
+}
+
+/// What a subagent was asked: its prompt, or its description.
+fn brief(input: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(input) else { return String::new() };
+    value.get("prompt").or_else(|| value.get("description")).and_then(|v| v.as_str()).map(|t| t.trim().to_owned()).unwrap_or_default()
+}
+
+/// Tool calls a request card stands for.
+fn shown_as_request(name: &str) -> bool {
+    matches!(name, "AskUserQuestion" | "ExitPlanMode")
+}
+
+impl TimelineRow {
+    /// The row for `item` in `thread`, whose provider decides a request's
+    /// buttons.
+    pub fn of(item: &Item, thread: u64, provider: ProviderKind) -> Self {
+        let mut detail = String::new();
+        let mut request_card = None;
+        let mut hidden = false;
         let (kind, title, text, exit_code, awaiting) = match &item.body {
             ItemBody::User(message) => {
                 let files = message.attachments.len();
@@ -315,6 +396,10 @@ impl From<&Item> for TimelineRow {
             ItemBody::Tool(call) => {
                 let kind = if call.kind == ToolKind::Task { RowKind::Subagent } else { RowKind::Tool };
                 let title = if call.title.is_empty() { call.name.clone() } else { call.title.clone() };
+                if kind == RowKind::Subagent {
+                    detail = brief(&call.input);
+                }
+                hidden = shown_as_request(&call.name);
                 (kind, title, call.output.clone(), call.exit_code, false)
             }
             ItemBody::Plan { steps } => {
@@ -345,6 +430,7 @@ impl From<&Item> for TimelineRow {
                     }
                     RequestKind::Plan { plan } => ("Carry out this plan?".into(), plan.clone()),
                 };
+                request_card = Some(crate::requests::card(thread, item.id.0, request, provider, item.id.created_ms()));
                 (RowKind::Request, title, text, None, request.resolution.is_none())
             }
             ItemBody::Notice { level, text } => {
@@ -377,8 +463,15 @@ impl From<&Item> for TimelineRow {
             }
             // New session, fork, compaction and queue markers: an info notice
             // with the row's own words.
-            ItemBody::Lifecycle(lifecycle) => (RowKind::Notice, String::new(), lifecycle.label(), None, false),
+            ItemBody::Lifecycle(lifecycle) => {
+                // A badge on the message it sent, on the desktop; nothing here.
+                hidden = matches!(lifecycle, Lifecycle::FromQueue);
+                (RowKind::Notice, String::new(), lifecycle.label(), None, false)
+            }
         };
+        if matches!(kind, RowKind::Assistant | RowKind::Reasoning) && text.trim().is_empty() && item.status != ItemStatus::Streaming {
+            hidden = true;
+        }
         TimelineRow {
             id: item.id.0,
             turn: item.turn,
@@ -388,11 +481,102 @@ impl From<&Item> for TimelineRow {
             text: clip(text),
             exit_code,
             awaiting,
+            attempt: 0,
+            fold: String::new(),
+            hidden,
+            detail: clip(detail),
+            request: request_card,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+/// Where each item stands among its turn's attempts: `(attempt, fold)`
+/// per item, as [`TimelineRow::attempt`] and [`TimelineRow::fold`] say. A
+/// turn's attempts are split as the desktop splits them: each ends with
+/// its turn-end record and the notices right after it; the message that
+/// opened the turn leads it once and belongs to no attempt.
+pub fn attempts(items: &[Item]) -> Vec<(u32, String)> {
+    let mut out = vec![(0u32, String::new()); items.len()];
+    let mut by_turn: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+    for (ix, item) in items.iter().enumerate() {
+        if item.status != ItemStatus::Queued {
+            by_turn.entry(item.turn).or_default().push(ix);
+        }
+    }
+    for ixs in by_turn.values() {
+        let rest = match ixs.first() {
+            Some(&first) if matches!(&items[first].body, ItemBody::User(m) if !m.steer) => &ixs[1..],
+            _ => &ixs[..],
+        };
+        let mut groups: Vec<&[usize]> = Vec::new();
+        let (mut start, mut ended) = (0, false);
+        for (pos, &ix) in rest.iter().enumerate() {
+            match &items[ix].body {
+                ItemBody::TurnEnd(_) => ended = true,
+                ItemBody::Notice { .. } | ItemBody::Lifecycle(_) => {}
+                _ if ended => {
+                    groups.push(&rest[start..pos]);
+                    start = pos;
+                    ended = false;
+                }
+                _ => {}
+            }
+        }
+        if start < rest.len() {
+            groups.push(&rest[start..]);
+        }
+        let superseded = groups.len().saturating_sub(1);
+        for (number, group) in groups[..superseded].iter().enumerate() {
+            let number = number as u32 + 1;
+            for &ix in group.iter() {
+                out[ix].0 = number;
+            }
+            let error = group.iter().find_map(|&ix| match &items[ix].body {
+                ItemBody::Notice { level: NoticeLevel::Error, text } => Some(text.lines().next().unwrap_or("").to_owned()),
+                _ => None,
+            });
+            let stopped = group.iter().any(|&ix| matches!(&items[ix].body, ItemBody::TurnEnd(s) if s.interrupted));
+            let outcome = match (error, stopped) {
+                (Some(error), _) => format!("failed: {error}"),
+                (None, true) => "stopped".to_owned(),
+                (None, false) => "ended early".to_owned(),
+            };
+            let steps = match group.iter().filter(|&&ix| matches!(items[ix].body, ItemBody::Tool(_))).count() {
+                0 => String::new(),
+                1 => " · 1 step".to_owned(),
+                n => format!(" · {n} steps"),
+            };
+            if let Some(&first) = group.first() {
+                out[first].1 = format!("Attempt {number} {outcome}{steps}");
+            }
+        }
+    }
+    out
+}
+
+/// The rows `range` of `items`, with their attempts (`folds`, from
+/// [`attempts`]).
+pub fn rows_of(
+    items: &[Item],
+    range: std::ops::Range<usize>,
+    folds: &[(u32, String)],
+    thread: u64,
+    provider: ProviderKind,
+) -> Vec<TimelineRow> {
+    range.map(|ix| row_at(items, ix, folds, thread, provider)).collect()
+}
+
+pub fn row_at(items: &[Item], ix: usize, folds: &[(u32, String)], thread: u64, provider: ProviderKind) -> TimelineRow {
+    let mut row = TimelineRow::of(&items[ix], thread, provider);
+    if let Some((attempt, fold)) = folds.get(ix) {
+        row.attempt = *attempt;
+        row.fold = fold.clone();
+    }
+    row
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeKind {
     Inserted,
     Updated,
@@ -401,7 +585,7 @@ pub enum ChangeKind {
 
 /// One row change, applied in order. `index` is the row's position after
 /// the changes before it.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowChange {
     pub kind: ChangeKind,
     pub index: u32,
@@ -411,7 +595,7 @@ pub struct RowChange {
 
 /// What changed in one open timeline. A `reset` means: drop what is shown
 /// and read the rows again with `timeline_rows` (only the visible window).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineDiff {
     pub thread: u64,
     pub reset: bool,
@@ -481,8 +665,82 @@ mod tests {
             steps: vec![PlanStep { text: "Read".into(), state: StepState::Done }, PlanStep { text: "Write".into(), state: StepState::Pending }],
         }));
         assert_eq!(row.text, "- [x] Read\n- [ ] Write");
+        // A question's own tool call is drawn by its request card.
+        let ask = TimelineRow::from(&item(ItemBody::Tool(ToolCall {
+            call_id: "q".into(),
+            kind: ToolKind::Other,
+            name: "AskUserQuestion".into(),
+            title: String::new(),
+            input: String::new(),
+            output: String::new(),
+            output_blob: None,
+            exit_code: None,
+            files: vec![],
+        })));
+        assert!(ask.hidden);
+        let task = TimelineRow::from(&item(ItemBody::Tool(ToolCall {
+            call_id: "t".into(),
+            kind: ToolKind::Task,
+            name: "Agent".into(),
+            title: "Map the gaps".into(),
+            input: r#"{"description":"Find gaps","prompt":"List every missing row"}"#.into(),
+            output: "Reading PARITY.md".into(),
+            output_blob: None,
+            exit_code: None,
+            files: vec![],
+        })));
+        assert_eq!((task.kind, task.detail.as_str()), (RowKind::Subagent, "List every missing row"));
+        assert!(TimelineRow::from(&item(ItemBody::Assistant { text: String::new() })).hidden, "an empty reply");
         let long = "é".repeat(ROW_TEXT_LIMIT);
         let row = TimelineRow::from(&item(ItemBody::Assistant { text: long }));
         assert!(row.text.len() <= ROW_TEXT_LIMIT + '…'.len_utf8() && row.text.ends_with('…'));
+    }
+
+    #[test]
+    fn a_retry_folds_the_attempts_it_replaced() {
+        let mut next = 0;
+        let mut item = |turn: u32, body: ItemBody| {
+            next += 1;
+            Item { id: ItemId(next), turn, status: ItemStatus::Done, body }
+        };
+        let tool = |id: &str| {
+            ItemBody::Tool(ToolCall {
+                call_id: id.into(),
+                kind: ToolKind::Command,
+                name: "bash".into(),
+                title: "cargo test".into(),
+                input: String::new(),
+                output: String::new(),
+                output_blob: None,
+                exit_code: Some(1),
+                files: vec![],
+            })
+        };
+        let end = |interrupted| ItemBody::TurnEnd(TurnSummary { interrupted, ..Default::default() });
+        let message = || ItemBody::User(UserMessage { text: "Fix it".into(), attachments: vec![], steer: false });
+        let items = vec![
+            item(1, message()),
+            item(1, tool("a")),
+            item(1, end(false)),
+            item(1, ItemBody::Notice { level: NoticeLevel::Error, text: "Overloaded\nretry later".into() }),
+            // The retry: a second attempt that is stopped, then a third.
+            item(1, ItemBody::Assistant { text: "Trying again".into() }),
+            item(1, end(true)),
+            item(1, ItemBody::Assistant { text: "Done".into() }),
+            item(1, end(false)),
+            // A turn with one attempt folds nothing.
+            item(2, message()),
+            item(2, ItemBody::Assistant { text: "Sure".into() }),
+            item(2, end(false)),
+        ];
+        let folds = attempts(&items);
+        let numbers: Vec<u32> = folds.iter().map(|(n, _)| *n).collect();
+        assert_eq!(numbers, [0, 1, 1, 1, 2, 2, 0, 0, 0, 0, 0]);
+        assert_eq!(folds[1].1, "Attempt 1 failed: Overloaded · 1 step");
+        assert_eq!(folds[4].1, "Attempt 2 stopped");
+        assert!(folds.iter().enumerate().all(|(ix, (_, fold))| fold.is_empty() || ix == 1 || ix == 4));
+        let rows = rows_of(&items, 0..items.len(), &folds, 9, ProviderKind::Claude);
+        assert_eq!((rows[1].attempt, rows[1].fold.as_str()), (1, "Attempt 1 failed: Overloaded · 1 step"));
+        assert_eq!(rows[6].attempt, 0);
     }
 }
