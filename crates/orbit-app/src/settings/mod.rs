@@ -28,6 +28,7 @@ mod agents;
 mod anatomy;
 mod appearance;
 mod cards;
+mod compaction;
 mod controls;
 mod custom_models;
 mod keyboard;
