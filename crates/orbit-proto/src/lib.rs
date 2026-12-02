@@ -148,7 +148,11 @@ pub use workspace::*;
 /// Version 35: the merge of the fourteen packages that changed the wire
 /// (WP1 to WP10, WP12 to WP14, and M5's push commands
 /// `HostCommand::Push` and `HostReply::Push`), one step each from 21.
-pub const PROTOCOL_VERSION: u16 = 35;
+/// Version 45: the merge of pass 2's ten packages that changed the wire
+/// (projects, thread views, thread lifecycle and worktrees, composer,
+/// sidebar, files and viewer, verify and mark, models and app shell, pull
+/// requests and issues, remote and workflows), one step each from 35.
+pub const PROTOCOL_VERSION: u16 = 45;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";
