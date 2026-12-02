@@ -10,6 +10,7 @@
 
 pub mod add;
 pub mod browse;
+pub mod guests;
 pub mod install;
 pub mod linked;
 pub mod page;

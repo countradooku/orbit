@@ -930,6 +930,14 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
                 .on_click(move |_, window, cx| move_to_project(a.clone(), &t, window, cx)),
         );
     }
+    if !thread.side && !thread.archived {
+        let (a, t) = (app.clone(), t.clone());
+        menu = menu.item(
+            PopupMenuItem::new("Share with a guest…")
+                .icon(Lucide::Share2)
+                .on_click(move |_, window, cx| crate::hosts::guests::share_dialog(a.clone(), &t, window, cx)),
+        );
+    }
     if !thread.side && !thread.archived && !thread.status.is_busy() && thread.project.is_some() {
         let (a, t) = (app.clone(), t.clone());
         menu = menu.item(
