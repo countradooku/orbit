@@ -16,7 +16,7 @@ fn number(fresh: &Fresh<Cached>) -> u64 {
 }
 
 fn key() -> Key {
-    Key::Prs(PathBuf::from("/repo"), PrFilter::Open)
+    Key::Prs(PathBuf::from("/repo"), PrFilter::Open, PAGE)
 }
 
 #[tokio::test]
@@ -77,10 +77,10 @@ async fn a_rate_limit_serves_the_last_result_and_stops_asking() {
     let fresh = forge.cached(key(), Duration::ZERO, true, "github.com", fetch).await.unwrap();
     assert_eq!((number(&fresh), calls.load(Ordering::SeqCst)), (1, 0));
     // Another host is unaffected, and an uncached key reports the limit.
-    let other = Key::Prs(PathBuf::from("/other"), PrFilter::Open);
+    let other = Key::Prs(PathBuf::from("/other"), PrFilter::Open, PAGE);
     let err = forge.cached(other, LIST_TTL, false, "github.com", async { Ok(prs(3)) }).await.err().unwrap();
     assert!(matches!(err, ForgeError::RateLimited { reset_ms, .. } if reset_ms > now_ms()));
-    let gl = Key::Prs(PathBuf::from("/gl"), PrFilter::Open);
+    let gl = Key::Prs(PathBuf::from("/gl"), PrFilter::Open, PAGE);
     assert!(forge.cached(gl, LIST_TTL, false, "gitlab.com", async { Ok(prs(4)) }).await.is_ok());
 }
 
@@ -156,8 +156,8 @@ fn fixture(name: &str) -> String {
 #[tokio::test]
 async fn linear_is_asked_with_the_key_over_http() {
     let (url, server) = serve_once(200, fixture("linear_assigned.json")).await;
-    let linear = linear::Linear { api_key: "lin_api_KEY".into(), endpoint: format!("{url}/graphql") };
-    let issues = linear.issues("").await.unwrap();
+    let linear = linear::Linear { api_key: "lin_api_KEY".into(), endpoint: format!("{url}/graphql"), team: String::new() };
+    let issues = linear.issues(&IssueQuery::default()).await.unwrap();
     assert_eq!(issues.len(), 2);
     let request = server.await.unwrap().to_ascii_lowercase();
     assert!(request.starts_with("post /graphql"), "{request}");
@@ -165,8 +165,8 @@ async fn linear_is_asked_with_the_key_over_http() {
     assert!(request.contains("assignedissues"));
 
     let (url, server) = serve_once(400, fixture("linear_auth_error.json")).await;
-    let linear = linear::Linear { api_key: "bad".into(), endpoint: format!("{url}/graphql") };
-    let err = linear.issues("").await.err().unwrap();
+    let linear = linear::Linear { api_key: "bad".into(), endpoint: format!("{url}/graphql"), team: String::new() };
+    let err = linear.issues(&IssueQuery::default()).await.err().unwrap();
     assert!(matches!(err, ForgeError::TrackerAuth { .. }), "{err:?}");
     server.await.unwrap();
 }
@@ -189,8 +189,8 @@ async fn a_linear_key_can_be_a_1password_reference() {
 #[tokio::test]
 async fn jira_cloud_uses_basic_auth_and_the_jql_search() {
     let (url, server) = serve_once(200, fixture("jira_search.json")).await;
-    let jira = jira::Jira { site: url, email: "a@acme.com".into(), token: "TOKEN".into() };
-    let issues = jira.issues("").await.unwrap();
+    let jira = jira::Jira { site: url, email: "a@acme.com".into(), token: "TOKEN".into(), project: String::new() };
+    let issues = jira.issues(&IssueQuery::default()).await.unwrap();
     assert_eq!(issues[0].key, "PROJ-7");
     let request = server.await.unwrap();
     assert!(request.starts_with("GET /rest/api/3/search/jql?jql=assignee%20%3D%20currentUser%28%29"), "{request}");
@@ -198,7 +198,7 @@ async fn jira_cloud_uses_basic_auth_and_the_jql_search() {
     assert!(request.to_ascii_lowercase().contains(&format!("authorization: {}", basic.to_ascii_lowercase())));
 
     let (url, server) = serve_once(401, "{}".into()).await;
-    let server_dc = jira::Jira { site: url, email: String::new(), token: "PAT".into() };
+    let server_dc = jira::Jira { site: url, email: String::new(), token: "PAT".into(), project: String::new() };
     let err = server_dc.issue("OPS-1").await.err().unwrap();
     assert!(err.to_string().contains("personal access token"), "{err}");
     let request = server.await.unwrap();
@@ -219,6 +219,187 @@ async fn plain_http_is_refused_off_loopback() {
 #[ignore]
 async fn live_tls_reaches_linear() {
     let linear = linear::Linear::new("not-a-key".into());
-    let err = linear.issues("").await.err().unwrap();
+    let err = linear.issues(&IssueQuery::default()).await.err().unwrap();
     assert!(matches!(err, ForgeError::TrackerAuth { .. }), "{err:?}");
+}
+
+/// A loopback server that answers by route: the first `(method, path
+/// prefix)` that matches gives the status and body. Every request line and
+/// body is recorded, in order.
+async fn serve_routes(routes: Vec<(&'static str, &'static str, u16, String)>) -> (String, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let routes = routes.clone();
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).into_owned();
+                let line = text.lines().next().unwrap_or_default().to_owned();
+                let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
+                log.lock().unwrap().push(format!("{line} {body}").trim().to_owned());
+                let mut parts = line.split_whitespace();
+                let (method, path) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+                let (status, answer) = routes
+                    .iter()
+                    .find(|(m, p, ..)| *m == method && path.starts_with(p))
+                    .map(|(_, _, s, b)| (*s, b.clone()))
+                    .unwrap_or((404, r#"{"message":"no route"}"#.into()));
+                let response =
+                    format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), seen)
+}
+
+fn git() -> Git {
+    Git::new(crate::git::GitConfig::new(std::env::temp_dir()))
+}
+
+/// A Forgejo repository on another machine, reached through the API.
+fn routed(kind: ForgeKind, host: &str, path: &str) -> (tempfile::TempDir, Forge, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let forge = Forge::default();
+    let repo = ForgeRepo { kind, host: host.into(), path: path.into(), web_url: format!("https://{host}/{path}"), remote: "origin".into() };
+    let root = dir.path().to_owned();
+    forge.route(&root, repo);
+    (dir, forge, root)
+}
+
+fn with_token(kind: ForgeKind, host: &str, base: &str) -> ForgeConfig {
+    ForgeConfig {
+        hosts: vec![HostSettings { kind, host: host.into(), token: "TOKEN".into(), ..Default::default() }],
+        api_base: Some(base.into()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn forgejo_pull_requests_and_issues_go_through_its_api() {
+    let pr = r#"{"number":3,"title":"Faster","state":"open","merged":false,"user":{"login":"ana"},"html_url":"https://codeberg.org/o/r/pulls/3",
+        "head":{"ref":"fast","sha":"abc","repo":{"full_name":"o/r"}},"base":{"ref":"main","repo":{"full_name":"o/r"}},"mergeable":true,
+        "requested_reviewers":[{"login":"me"}],"labels":[]}"#;
+    let (base, seen) = serve_routes(vec![
+        ("GET", "/repos/o/r/pulls?", 200, format!("[{pr}]")),
+        ("GET", "/repos/o/r/pulls/3/reviews", 200, r#"[{"user":{"login":"bo"},"state":"APPROVED","body":"ok"}]"#.into()),
+        ("GET", "/repos/o/r/pulls/3/commits", 200, r#"[{"sha":"abc","commit":{"message":"Faster\n\nbody","author":{"name":"Ana"}}}]"#.into()),
+        ("GET", "/repos/o/r/pulls/3", 200, pr.into()),
+        ("POST", "/repos/o/r/pulls/3/merge", 200, String::new()),
+        ("GET", "/repos/o/r/issues/3/comments", 200, "[]".into()),
+        ("GET", "/repos/o/r/commits/abc/status", 200, r#"{"statuses":[{"context":"ci","status":"failure"}]}"#.into()),
+        ("GET", "/repos/o/r/labels", 200, r#"[{"id":7,"name":"bug"}]"#.into()),
+        ("POST", "/repos/o/r/issues", 201, r#"{"number":12,"html_url":"https://codeberg.org/o/r/issues/12"}"#.into()),
+        ("GET", "/repos/o/r/issues?", 200, "[]".into()),
+        ("GET", "/repos/o/r", 200, r#"{"allow_squash_merge":true,"allow_merge_commits":false,"allow_rebase":true}"#.into()),
+        ("GET", "/user", 200, r#"{"login":"me"}"#.into()),
+    ])
+    .await;
+    let (_dir, forge, root) = routed(ForgeKind::Gitea, "codeberg.org", "o/r");
+    let config = with_token(ForgeKind::Gitea, "codeberg.org", &base);
+    let git = git();
+
+    let info = forge.info(&config, &git, &root).await;
+    assert_eq!(info.auth, ForgeAuth::Ready { account: "me".into() });
+    let list = forge.pull_requests(&config, &git, &root, PrFilter::ReviewRequested, false).await.unwrap();
+    assert_eq!(list.items.iter().map(|p| p.number).collect::<Vec<_>>(), vec![3]);
+    let detail = forge.pull_request(&config, &git, &root, 3, false).await.unwrap().value;
+    assert_eq!((detail.head_sha.as_str(), detail.mergeable), ("abc", Mergeability::Clean));
+    assert_eq!(detail.merge_methods, vec![MergeMethod::Squash, MergeMethod::Rebase]);
+    assert_eq!(detail.checks[0].state, CheckState::Failed);
+    assert_eq!((detail.reviews[0].state, detail.commits[0].title.as_str()), (ReviewState::Approved, "Faster"));
+    let request = MergeRequest { number: 3, method: MergeMethod::Squash, head_sha: "abc".into(), delete_branch: true, ..Default::default() };
+    forge.merge(&config, &git, &root, request).await.unwrap();
+    let issue = NewIssue { title: "Crash".into(), body: "Steps".into(), labels: vec!["bug".into()], ..Default::default() };
+    let created = forge.create_issue(&config, &git, Some(&root), TrackerKind::Forgejo, issue).await.unwrap();
+    assert_eq!(created, ("#12".to_owned(), "https://codeberg.org/o/r/issues/12".to_owned()));
+    let query = IssueQuery { labels: vec!["bug".into()], assignee: "@me".into(), ..Default::default() };
+    forge.issue_list(&config, &git, Some(&root), TrackerKind::Forgejo, query, false).await.unwrap();
+
+    let seen = seen.lock().unwrap().clone();
+    let find = |part: &str| seen.iter().find(|l| l.contains(part)).cloned().unwrap_or_else(|| panic!("no {part} in {seen:#?}"));
+    let merge = find("POST /repos/o/r/pulls/3/merge");
+    assert!(merge.contains(r#""Do":"squash""#) && merge.contains(r#""head_commit_id":"abc""#), "{merge}");
+    assert!(find("POST /repos/o/r/issues ").contains(r#""labels":[7]"#));
+    let list = find("GET /repos/o/r/issues?");
+    assert!(list.contains("labels=bug") && list.contains("assigned_by=me"), "{list}");
+}
+
+#[tokio::test]
+async fn bitbucket_and_azure_need_a_token_and_read_with_one() {
+    let (_dir, forge, root) = routed(ForgeKind::Bitbucket, "bitbucket.org", "team/app");
+    let git = git();
+    let info = forge.info(&ForgeConfig::default(), &git, &root).await;
+    assert_eq!(info.auth, ForgeAuth::NeedsToken, "no token, no CLI");
+    let err = forge.pull_requests(&ForgeConfig::default(), &git, &root, PrFilter::Open, false).await.unwrap_err();
+    assert!(err.to_string().contains("Settings › Source control › Hosts"), "{err}");
+
+    let pr = r#"{"id":4,"title":"Fix","state":"OPEN","author":{"display_name":"Ana"},"source":{"branch":{"name":"fix"},"repository":{"full_name":"team/app"}},
+        "destination":{"branch":{"name":"main"},"repository":{"full_name":"team/app"}},"links":{"html":{"href":"https://bitbucket.org/team/app/pull-requests/4"}}}"#;
+    let (base, seen) = serve_routes(vec![("GET", "/repositories/team/app/pullrequests?", 200, format!(r#"{{"values":[{pr}]}}"#))]).await;
+    let config = with_token(ForgeKind::Bitbucket, "bitbucket.org", &base);
+    let list = forge.pull_requests(&config, &git, &root, PrFilter::Open, false).await.unwrap();
+    assert_eq!(list.items[0].head, "fix");
+    assert!(seen.lock().unwrap()[0].contains("state=OPEN"));
+
+    let (_dir, forge, root) = routed(ForgeKind::AzureDevOps, "dev.azure.com", "acme/web/site");
+    let (base, seen) = serve_routes(vec![(
+        "GET",
+        "/web/_apis/git/repositories/site/pullrequests",
+        200,
+        r#"{"value":[{"pullRequestId":9,"title":"Docs","status":"active","isDraft":true,"sourceRefName":"refs/heads/docs","targetRefName":"refs/heads/main","createdBy":{"displayName":"Bo"},"reviewers":[{"vote":10}]}]}"#.into(),
+    )])
+    .await;
+    let config = with_token(ForgeKind::AzureDevOps, "dev.azure.com", &base);
+    let list = forge.pull_requests(&config, &git, &root, PrFilter::Open, false).await.unwrap();
+    let pr = &list.items[0];
+    assert_eq!((pr.number, pr.state, pr.review, pr.head.as_str()), (9, PrState::Draft, ReviewDecision::Approved, "docs"));
+    assert_eq!(pr.url, "https://dev.azure.com/acme/web/_git/site/pullrequest/9");
+    assert!(seen.lock().unwrap()[0].contains("searchCriteria.status=active"));
+}
+
+#[tokio::test]
+async fn a_turned_off_host_is_not_asked() {
+    let (_dir, forge, root) = routed(ForgeKind::Gitea, "codeberg.org", "o/r");
+    let mut config = with_token(ForgeKind::Gitea, "codeberg.org", "http://127.0.0.1:9");
+    config.hosts[0].disabled = true;
+    let git = git();
+    assert_eq!(forge.info(&config, &git, &root).await.auth, ForgeAuth::Disabled);
+    let err = forge.pull_requests(&config, &git, &root, PrFilter::Open, false).await.unwrap_err();
+    assert!(matches!(err, ForgeError::Disabled { .. }), "{err:?}");
+}
+
+#[test]
+fn comments_page_back_from_the_newest() {
+    let comments: Vec<Comment> = (0..70).map(|i| Comment { body: i.to_string(), ..Default::default() }).collect();
+    let (newest, more) = comment_page(comments.clone(), 0);
+    assert_eq!((newest.first().unwrap().body.as_str(), newest.len(), more), ("40", 30, true));
+    let (older, more) = comment_page(comments.clone(), 1);
+    assert_eq!((older.first().unwrap().body.as_str(), older.len(), more), ("10", 30, true));
+    let (oldest, more) = comment_page(comments, 2);
+    assert_eq!((oldest.len(), more), (10, false));
 }

@@ -604,7 +604,8 @@ fn merges_can_drop_agent_credits() {
     // Off by default: GitHub writes its own message.
     assert!(!source_control(&w).remove_agent_credits);
     assert_eq!(w.forge(merge()), Ok(Reply::Done));
-    assert_eq!(w.count(&["api", "graphql"]), 0);
+    let message_reads = |w: &World| w.calls().iter().filter(|c| c.iter().any(|a| a.contains("viewerMergeBodyText"))).count();
+    assert_eq!(message_reads(&w), 0);
 
     let mut settings = source_control(&w);
     settings.remove_agent_credits = true;
@@ -639,10 +640,12 @@ fn ship_state_says_why_git_actions_are_off_and_hosts_can_be_rescanned() {
     assert_eq!((hosts[0].kind, hosts[0].host.as_str(), hosts[0].program.as_str()), (ForgeKind::GitHub, "github.com", "gh"));
     assert_eq!(hosts[0].repos, ["acme/widgets"]);
     assert_eq!(hosts[0].auth, ForgeAuth::Ready { account: "octo".into() });
-    // A rescan asks the CLI again rather than trusting the cache.
+    assert_eq!(hosts[0].accounts, ["octo"]);
+    // A rescan asks the CLI again rather than trusting the cache: the
+    // sign-in, and every account signed in.
     let before = w.count(&["auth", "status"]);
     w.forge(ForgeCommand::RescanHosts).unwrap();
-    assert_eq!(w.count(&["auth", "status"]), before + 1, "{:?}", w.calls());
+    assert_eq!(w.count(&["auth", "status"]), before + 2, "{:?}", w.calls());
 }
 
 #[test]
@@ -695,4 +698,213 @@ fn repositories_are_fetched_in_the_background_and_worktrees_can_start_from_the_r
     assert!(tree.join("NEWS.md").exists());
     let upstream = Process::new("git").args(["rev-parse", "--abbrev-ref", "@{upstream}"]).current_dir(&tree).output().unwrap();
     assert!(!upstream.status.success(), "the thread's branch doesn't track main");
+}
+
+const STACK_LIST: &str = r#"[{"number":7,"title":"Base","author":{"login":"alice"},"state":"OPEN","isDraft":false,"headRefName":"feature","baseRefName":"main",
+ "url":"https://github.com/acme/widgets/pull/7","statusCheckRollup":[],"labels":[],"isCrossRepository":false,"reviewRequests":[{"login":"octo"}],"assignees":[]},
+ {"number":8,"title":"On top","author":{"login":"octo"},"state":"OPEN","isDraft":false,"headRefName":"docs","baseRefName":"feature",
+ "url":"https://github.com/acme/widgets/pull/8","statusCheckRollup":[],"labels":[],"isCrossRepository":false,"reviewRequests":[],"assignees":[]}]"#;
+
+const MORE_RULES: &str = r#"{"rules":[
+  {"args":["auth","status"],"stdout":"github.com\n  ✓ Logged in to github.com account octo (keyring)\n  - Active account: true\n  ✓ Logged in to github.com account work (keyring)\n  - Active account: false\n"},
+  {"args":["auth","token","--user","work"],"stdout":"gho_WORK\n"},
+  {"args":["pr","view","7"],"stdout_file":"pr_view_7.json"},
+  {"args":["pr","list"],"stdout_file":"stack.json"},
+  {"args":["repo","view"],"stdout":"{\"squashMergeAllowed\":true}"},
+  {"args":["api","graphql"],"stdout":"{\"data\":{\"addReaction\":{},\"c0\":{\"issueCount\":12},\"c1\":{\"issueCount\":3},\"c2\":{\"issueCount\":1},\"c3\":{\"issueCount\":2},\"c4\":{\"issueCount\":0}}}"},
+  {"args":["pr","edit","8","--base","main"],"stdout":""},
+  {"args":["pr","merge"],"stdout":""},
+  {"args":["pr","update-branch"],"stdout":""},
+  {"args":["pr","create"],"stdout":"https://github.com/acme/widgets/pull/9\n"},
+  {"args":["issue","create"],"stdout":"https://github.com/acme/widgets/issues/31\n"},
+  {"args":["issue","list"],"stdout":"[]"},
+  {"args":["issue","view","5"],"stdout_file":"issue_5.json"},
+  {"args":["api","GET","repos/acme/widgets/issues/5/timeline?per_page=100"],"stdout":"[{\"event\":\"labeled\",\"actor\":{\"login\":\"bob\"},\"label\":{\"name\":\"bug\"},\"created_at\":\"2026-11-20T10:00:00Z\"},{\"event\":\"cross-referenced\",\"source\":{\"issue\":{\"number\":7,\"title\":\"Make search fast\",\"state\":\"open\",\"html_url\":\"https://github.com/acme/widgets/pull/7\",\"pull_request\":{}}}}]"},
+  {"args":["api","GET"],"stdout":"[]"},
+  {"args":["api","PATCH"],"stdout":"{}"},
+  {"args":["api","POST"],"stdout":"{}"}
+]}"#;
+
+fn more_world() -> World {
+    let w = World::new(MORE_RULES);
+    std::fs::write(w.bin.join("stack.json"), STACK_LIST).unwrap();
+    let comments: Vec<String> = (0..35)
+        .map(|i| format!(r#"{{"id":"IC_{i}","author":{{"login":"bob"}},"body":"note {i}","createdAt":"2026-11-20T10:{:02}:00Z"}}"#, i))
+        .collect();
+    let issue = format!(
+        r#"{{"number":5,"title":"Crash","state":"OPEN","author":{{"login":"bob"}},"assignees":[],"labels":[],"url":"https://github.com/acme/widgets/issues/5",
+        "updatedAt":"2026-11-21T10:00:00Z","body":"Steps","comments":[{}]}}"#,
+        comments.join(",")
+    );
+    std::fs::write(w.bin.join("issue_5.json"), issue).unwrap();
+    w
+}
+
+fn integrations(w: &World) -> IntegrationSettings {
+    match w.forge(ForgeCommand::Integrations) {
+        Ok(Reply::Forge(ForgeReply::Integrations(i))) => *i,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_chosen_account_runs_gh_with_its_token_and_a_host_can_be_turned_off() {
+    let w = more_world();
+    let mut settings = integrations(&w);
+    settings.host_mut(ForgeKind::GitHub, "github.com").account = "work".into();
+    assert_eq!(w.forge(ForgeCommand::SetIntegrations { settings: Box::new(settings.clone()) }), Ok(Reply::Done));
+    let Ok(Reply::Forge(ForgeReply::Info(info))) = w.forge(ForgeCommand::Info { project: w.project }) else { panic!() };
+    assert_eq!(info.auth, ForgeAuth::Ready { account: "work".into() });
+    w.forge(ForgeCommand::PullRequests { project: w.project, filter: PrFilter::Open, refresh: false }).unwrap();
+    let env = std::fs::read_to_string(w.bin.join("fake-forge.env")).unwrap_or_default();
+    assert!(env.lines().any(|l| l == "gho_WORK"), "gh ran with the chosen account's token: {env:?}");
+    let Ok(Reply::Forge(ForgeReply::Hosts(hosts))) = w.forge(ForgeCommand::RescanHosts) else { panic!() };
+    assert_eq!(hosts[0].accounts, ["work", "octo"], "the chosen account first");
+
+    // A saved token wins over gh's sign-in.
+    settings.host_mut(ForgeKind::GitHub, "github.com").token = "ghp_SAVED".into();
+    w.forge(ForgeCommand::SetIntegrations { settings: Box::new(settings.clone()) }).unwrap();
+    w.forge(ForgeCommand::PullRequests { project: w.project, filter: PrFilter::Merged, refresh: false }).unwrap();
+    let env = std::fs::read_to_string(w.bin.join("fake-forge.env")).unwrap();
+    assert_eq!(env.lines().last(), Some("ghp_SAVED"));
+    assert!(!format!("{settings:?}").contains("ghp_SAVED"), "tokens never reach debug output");
+
+    settings.host_mut(ForgeKind::GitHub, "github.com").disabled = true;
+    w.forge(ForgeCommand::SetIntegrations { settings: Box::new(settings) }).unwrap();
+    let Ok(Reply::Forge(ForgeReply::Info(info))) = w.forge(ForgeCommand::Info { project: w.project }) else { panic!() };
+    assert_eq!(info.auth, ForgeAuth::Disabled);
+    let err = w.forge(ForgeCommand::PullRequests { project: w.project, filter: PrFilter::Closed, refresh: false }).unwrap_err();
+    assert!(err.contains("turned off"), "{err}");
+}
+
+#[test]
+fn lists_page_count_and_stacks_merge_bottom_first() {
+    let w = more_world();
+    let Ok(Reply::Forge(ForgeReply::PullRequests(list))) =
+        w.forge(ForgeCommand::ListPullRequests { project: w.project, filter: PrFilter::Open, limit: 100, refresh: false })
+    else {
+        panic!()
+    };
+    assert!(!list.more, "two of a hundred: nothing more");
+    assert_eq!(list.items[0].requested, ["octo"]);
+    assert_eq!(w.count(&["pr", "list", "--limit", "100"]), 1, "{:?}", w.calls());
+    let Ok(Reply::Forge(ForgeReply::Counts(counts))) = w.forge(ForgeCommand::PullRequestCounts { project: w.project, refresh: false }) else {
+        panic!()
+    };
+    assert!(counts.contains(&(PrFilter::Open, 12)) && counts.contains(&(PrFilter::ReviewRequested, 1)), "{counts:?}");
+
+    let Ok(Reply::Text(text)) = w.forge(ForgeCommand::MergeStack { project: w.project, number: 8, method: MergeMethod::Squash }) else {
+        panic!()
+    };
+    assert_eq!(text, "Merged #7 and #8 into main.");
+    let order: Vec<String> = w
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with(&["pr".into(), "merge".into()]) || c.starts_with(&["pr".into(), "edit".into()]))
+        .map(|c| format!("{} {}", c[1], c[2]))
+        .collect();
+    assert_eq!(order, ["merge 7", "edit 8", "merge 8"], "bottom first, the next retargeted onto main");
+    let Ok(Reply::Text(text)) = w.forge(ForgeCommand::RebaseStack { project: w.project, number: 8 }) else { panic!() };
+    assert_eq!(text, "Rebased #7 and #8.");
+    assert_eq!(w.count(&["pr", "update-branch", "--rebase"]), 2);
+    assert!(w.forge(ForgeCommand::MergeStack { project: w.project, number: 7, method: MergeMethod::Squash }).unwrap_err().contains("isn’t stacked"));
+}
+
+#[test]
+fn review_threads_comments_and_maintainer_edits_go_through_the_api() {
+    let w = more_world();
+    let edit = |edit: PrEdit| w.forge(ForgeCommand::EditPullRequest { project: w.project, number: 7, edit });
+    assert_eq!(edit(PrEdit::Reply { thread: "PRRT_1".into(), body: "Fixed".into() }), Ok(Reply::Done));
+    assert_eq!(edit(PrEdit::Resolve { thread: "PRRT_1".into(), resolved: true }), Ok(Reply::Done));
+    assert_eq!(edit(PrEdit::EditComment { id: "PRRC_9".into(), body: "Better".into() }), Ok(Reply::Done));
+    assert_eq!(edit(PrEdit::EditComment { id: "IC_9".into(), body: "Better".into() }), Ok(Reply::Done));
+    assert_eq!(edit(PrEdit::ReactComment { id: "IC_9".into(), reaction: Reaction::Heart }), Ok(Reply::Done));
+    assert_eq!(edit(PrEdit::MaintainerEdits { allow: true }), Ok(Reply::Done));
+    let queries: Vec<String> = w.calls().into_iter().flat_map(|c| c.into_iter().filter(|a| a.starts_with("query=mutation"))).collect();
+    for name in ["addPullRequestReviewThreadReply", "resolveReviewThread", "updatePullRequestReviewComment", "updateIssueComment", "addReaction"] {
+        assert!(queries.iter().any(|q| q.contains(name)), "{name} in {queries:?}");
+    }
+    assert!(w.count(&["content=HEART"]) == 1);
+    assert_eq!(w.count(&["PATCH", "repos/acme/widgets/pulls/7"]), 1);
+    assert!(std::fs::read_to_string(w.bin.join("fake-forge.stdin")).unwrap().contains(r#"{"maintainer_can_modify":true}"#));
+    assert!(edit(PrEdit::Reply { thread: "PRRT_1".into(), body: " ".into() }).unwrap_err().contains("Write a comment"));
+}
+
+#[test]
+fn issues_are_created_filtered_paged_and_show_their_timeline() {
+    let w = more_world();
+    let new = NewIssue { title: "Flaky test".into(), body: "It fails".into(), labels: vec!["ci".into()], assignees: vec!["@me".into()], team: String::new() };
+    let created = w.forge(ForgeCommand::CreateIssue { project: Some(w.project), tracker: TrackerKind::GitHub, issue: new });
+    assert_eq!(created, Ok(Reply::Forge(ForgeReply::Created { key: "#31".into(), url: "https://github.com/acme/widgets/issues/31".into() })));
+    assert_eq!(w.count(&["issue", "create", "--title", "Flaky test", "--label", "ci", "--assignee", "@me"]), 1, "{:?}", w.calls());
+    assert!(w.forge(ForgeCommand::CreateIssue { project: Some(w.project), tracker: TrackerKind::GitHub, issue: NewIssue::default() }).is_err());
+
+    let query = IssueQuery { state: IssueStateFilter::Closed, labels: vec!["bug".into()], author: "bob".into(), limit: 100, ..Default::default() };
+    w.forge(ForgeCommand::ListIssues { project: Some(w.project), tracker: TrackerKind::GitHub, query, refresh: false }).unwrap();
+    assert_eq!(w.count(&["issue", "list", "--limit", "100", "--state", "closed", "--label", "bug", "--author", "bob"]), 1, "{:?}", w.calls());
+
+    let Ok(Reply::Forge(ForgeReply::Issue(detail))) =
+        w.forge(ForgeCommand::Issue { project: Some(w.project), tracker: TrackerKind::GitHub, key: "#5".into(), refresh: false })
+    else {
+        panic!()
+    };
+    assert_eq!((detail.comments.len(), detail.more_comments), (30, true));
+    assert_eq!(detail.comments[0].body, "note 5");
+    assert!(detail.comments[0].id == "IC_5");
+    assert_eq!(detail.events[0].kind, IssueEventKind::Labeled);
+    assert_eq!((detail.linked[0].number, detail.linked[0].state), (7, PrState::Open));
+    let Ok(Reply::Forge(ForgeReply::Comments { comments, more })) =
+        w.forge(ForgeCommand::IssueComments { project: Some(w.project), tracker: TrackerKind::GitHub, key: "#5".into(), page: 1 })
+    else {
+        panic!()
+    };
+    assert_eq!((comments.len(), more, comments[0].body.as_str()), (5, false, "note 0"));
+}
+
+#[test]
+fn another_machine_reads_pull_requests_through_this_ones_sign_in() {
+    let w = more_world();
+    let repo = ForgeRepo {
+        kind: ForgeKind::GitHub,
+        host: "github.com".into(),
+        path: "acme/widgets".into(),
+        web_url: "https://github.com/acme/widgets".into(),
+        remote: "origin".into(),
+    };
+    let routed = |command: ForgeCommand| w.engine.call(Command::ForgeOnRepo { repo: Box::new(repo.clone()), command: Box::new(command) }).recv().unwrap();
+    // The other machine's project id means nothing here: the repository does.
+    let Ok(Reply::Forge(ForgeReply::PullRequests(list))) = routed(ForgeCommand::PullRequests { project: ProjectId(999), filter: PrFilter::Open, refresh: false })
+    else {
+        panic!()
+    };
+    assert_eq!(list.items.len(), 2);
+    let config = ThreadConfig::default();
+    let refused = routed(ForgeCommand::Checkout { project: ProjectId(999), number: 7, config }).unwrap_err();
+    assert!(refused.contains("can’t be routed"), "{refused}");
+}
+
+#[test]
+fn a_pull_request_opens_as_a_draft_and_links_to_its_thread() {
+    let mut w = more_world();
+    let thread = local_thread(&w);
+    git(&w.work, &["checkout", "-q", "-b", "draft-work"]);
+    std::fs::write(w.work.join("draft.txt"), "x").unwrap();
+    git(&w.work, &["add", "-A"]);
+    git(&w.work, &["commit", "-q", "-m", "Draft"]);
+    let opened = w.forge(ForgeCommand::OpenPullRequest { thread, title: "Try it".into(), body: "Body".into(), draft: true, base: String::new() });
+    assert_eq!(opened, Ok(Reply::Text("https://github.com/acme/widgets/pull/9".into())));
+    assert_eq!(w.count(&["pr", "create", "--title", "Try it", "--head", "draft-work", "--draft"]), 1, "{:?}", w.calls());
+    w.wait("the link", |w| w.threads.get(&thread).is_some_and(|t| t.links.iter().any(|l| l.url.ends_with("/pull/9"))));
+}
+
+#[test]
+fn a_review_guide_is_read_from_its_checkout() {
+    let w = more_world();
+    let Ok(Reply::Forge(ForgeReply::Guide(stops))) = w.forge(ForgeCommand::ReviewGuide { project: w.project, number: 7 }) else { panic!() };
+    assert!(stops.is_empty(), "none written yet");
+    let dir = w._tmp.path().join("data").join("review-guides").join(format!("{}-7", w.project));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".orbit-review-guide.json"), r#"{"stops":[{"path":"search.rs","line":1,"title":"Start here","note":"The fast path."}]}"#).unwrap();
+    let Ok(Reply::Forge(ForgeReply::Guide(stops))) = w.forge(ForgeCommand::ReviewGuide { project: w.project, number: 7 }) else { panic!() };
+    assert_eq!((stops[0].path.as_str(), stops[0].title.as_str()), ("search.rs", "Start here"));
 }

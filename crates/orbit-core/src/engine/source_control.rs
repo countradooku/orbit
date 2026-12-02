@@ -24,6 +24,9 @@ use super::orchestrator::{CommandResult, Orchestrator};
 
 pub(crate) const FILE: &str = "source-control.bin";
 const V1: u8 = 1;
+/// Version 2 adds named generators, per-project overrides, merge methods
+/// and saved views; version 1 reads through `legacy::forge_files_v1`.
+const V2: u8 = 2;
 
 /// The longest wait between fetch rounds.
 const FETCH_MAX: Duration = Duration::from_secs(600);
@@ -33,7 +36,11 @@ const IDLE_FACTOR: u32 = 8;
 pub(crate) fn load(path: &Path) -> SourceControlSettings {
     let Ok(bytes) = std::fs::read(path) else { return SourceControlSettings::default() };
     match bytes.split_first() {
-        Some((&V1, rest)) => decode::<SourceControlSettings>(rest).unwrap_or_else(|e| {
+        Some((&V1, rest)) => decode::<orbit_proto::legacy::forge_files_v1::SourceControlSettings>(rest).map(Into::into).unwrap_or_else(|e| {
+            log::warn!("{}: unreadable ({e}); using the defaults", path.display());
+            SourceControlSettings::default()
+        }),
+        Some((&V2, rest)) => decode::<SourceControlSettings>(rest).unwrap_or_else(|e| {
             log::warn!("{}: unreadable ({e}); using the defaults", path.display());
             SourceControlSettings::default()
         }),
@@ -42,7 +49,7 @@ pub(crate) fn load(path: &Path) -> SourceControlSettings {
 }
 
 pub(crate) fn save(path: &Path, settings: &SourceControlSettings) -> std::io::Result<()> {
-    let mut bytes = vec![V1];
+    let mut bytes = vec![V2];
     encode_into(settings, &mut bytes);
     super::integrations::write_private(path, &bytes)
 }
@@ -209,6 +216,19 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        // Version 1, before generators and project overrides, still reads.
+        let old = orbit_proto::legacy::forge_files_v1::SourceControlSettings {
+            auto_fetch: false,
+            fetch_interval_secs: 45,
+            worktrees_from_remote: true,
+            remove_agent_credits: true,
+            text: Default::default(),
+        };
+        let mut v1 = vec![V1];
+        encode_into(&old, &mut v1);
+        std::fs::write(&path, v1).unwrap();
+        let read = load(&path);
+        assert!(!read.auto_fetch && read.fetch_interval_secs == 45 && read.remove_agent_credits && read.pr_views.is_empty());
         std::fs::write(&path, [9, 1, 2]).unwrap();
         assert_eq!(load(&path), SourceControlSettings::default());
     }

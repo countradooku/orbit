@@ -216,6 +216,9 @@ pub enum Event {
     /// The environment's project defaults changed. Ephemeral; the latest
     /// value is in the snapshot.
     ProjectDefaults(Box<ProjectDefaults>),
+    /// The threads with a watched pull request (sent when it changes and
+    /// on each watch round). Ephemeral.
+    WatchedThreads(Vec<ThreadId>),
 }
 
 impl Event {
@@ -250,6 +253,7 @@ impl Event {
                 | Event::WorkflowDefs(_)
                 | Event::ProjectSetup { .. }
                 | Event::ProjectDefaults(_)
+                | Event::WatchedThreads(_)
         )
     }
 }
@@ -547,6 +551,10 @@ pub enum Command {
     /// Telemetry export to the user's own OTLP receiver; see
     /// [`crate::TelemetryCommand`]. Replies [`Reply::Telemetry`].
     Telemetry(crate::telemetry::TelemetryCommand),
+    /// Runs a forge command against `repo` through this machine's own
+    /// sign-in, for another machine that can't reach the host (pull
+    /// request routing). Commands that need a checkout are refused.
+    ForgeOnRepo { repo: Box<crate::forge::ForgeRepo>, command: Box<ForgeCommand> },
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).

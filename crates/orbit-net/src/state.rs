@@ -333,6 +333,8 @@ pub struct ClientState {
     /// Thread preferences, tags, auto-settle choices and the arranged order
     /// (see `orbit_proto::threads`).
     pub threads_state: ThreadsState,
+    /// Threads with a watched pull request (they count as working).
+    pub watched: std::collections::HashSet<ThreadId>,
     timelines: HashMap<ThreadId, Timeline>,
     /// Timelines being fetched: the reply and the stream are separate
     /// channels, so events are held until both the reply and its mark have
@@ -742,6 +744,10 @@ impl ClientState {
             }
             Event::Threads(state) => {
                 self.threads_state = *state;
+                changes.threads_state = true;
+            }
+            Event::WatchedThreads(threads) => {
+                self.watched = threads.into_iter().collect();
                 changes.threads_state = true;
             }
             Event::ProjectSetup { project, setup } => {

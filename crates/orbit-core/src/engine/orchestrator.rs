@@ -742,6 +742,7 @@ impl Orchestrator {
     pub fn handle(&mut self, command: Command) -> Outcome {
         match command {
             Command::Forge(command) => self.forge(command),
+            Command::ForgeOnRepo { repo, command } => self.forge_on_repo(*repo, *command),
             Command::Bots(command) => self.bots_command(command),
             Command::Team(command) => self.team_command(*command),
             Command::Workspace(command) => self.workspace_command(command),
@@ -890,6 +891,10 @@ impl Orchestrator {
                 Outcome::Deferred(future) => futures_block_on(future),
             },
             Command::Forge(command) => match self.forge(command) {
+                Outcome::Ready(result) => result,
+                Outcome::Deferred(future) => futures_block_on(future),
+            },
+            Command::ForgeOnRepo { repo, command } => match self.forge_on_repo(*repo, *command) {
                 Outcome::Ready(result) => result,
                 Outcome::Deferred(future) => futures_block_on(future),
             },

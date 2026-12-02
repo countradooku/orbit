@@ -10,22 +10,36 @@ use tokio::sync::Semaphore;
 
 use super::cli::{self, Call, Output};
 use super::json::{self, arr, b, s, time, u};
-use super::{BoxFuture, ForgeError, ForgeHost, IssueTracker, MergeRequest, ReviewSubmission};
+use super::{BoxFuture, ForgeError, ForgeHost, IssueTracker, MergeRequest, OpenRequest, ReviewSubmission};
 
 const TIMEOUT: Duration = Duration::from_secs(45);
-/// Pull requests per list. One GraphQL query; enough for a working set.
-const LIST_LIMIT: &str = "50";
 
 const PR_FIELDS: &str = "number,title,author,state,isDraft,headRefName,baseRefName,url,createdAt,updatedAt,\
-statusCheckRollup,reviewDecision,additions,deletions,labels,isCrossRepository";
-const PR_DETAIL_FIELDS: &str = "body,headRefOid,mergeable,mergeStateStatus,autoMergeRequest,reviews,comments,changedFiles";
+statusCheckRollup,reviewDecision,additions,deletions,labels,isCrossRepository,reviewRequests,assignees,mergeStateStatus";
+const PR_DETAIL_FIELDS: &str =
+    "body,headRefOid,mergeable,autoMergeRequest,reviews,comments,changedFiles,maintainerCanModify,reactionGroups,commits";
 const ISSUE_FIELDS: &str = "number,title,state,author,assignees,labels,url,updatedAt";
+
+/// What the detail reads beyond `gh pr view`: review threads with their
+/// comments, the merge queue, and which checks branch protection requires.
+const DETAIL_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){\
+pullRequest(number:$number){isInMergeQueue \
+reviewThreads(first:100){nodes{id isResolved isOutdated path line originalLine diffSide \
+comments(first:50){nodes{id body createdAt viewerDidAuthor author{login} reactionGroups{content viewerHasReacted users{totalCount}}}}}} \
+commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename \
+... on CheckRun{name isRequired(pullRequestNumber:$number)} \
+... on StatusContext{context isRequired(pullRequestNumber:$number)}}}}}}}}}}";
 
 pub(crate) struct GitHub {
     pub gh: PathBuf,
     pub repo: ForgeRepo,
     pub root: PathBuf,
     pub permits: Arc<Semaphore>,
+    /// `GH_TOKEN` for the chosen account or saved token; empty uses gh's
+    /// active login.
+    pub env: Vec<(String, String)>,
+    /// The login chosen in Settings; empty for gh's active one.
+    pub account: String,
 }
 
 impl GitHub {
@@ -35,7 +49,7 @@ impl GitHub {
     }
 
     async fn run(&self, args: Vec<String>, stdin: Option<&[u8]>) -> Result<Output, ForgeError> {
-        let call = Call { name: "gh", program: &self.gh, cwd: &self.root, args, stdin, timeout: TIMEOUT };
+        let call = Call { name: "gh", program: &self.gh, cwd: &self.root, args, stdin, timeout: TIMEOUT, env: &self.env };
         let out = cli::run(&self.permits, call).await?;
         if out.ok() { Ok(out) } else { Err(classify(&out.message(), &self.repo.host)) }
     }
@@ -62,6 +76,54 @@ impl GitHub {
             args.extend(["--input".into(), "-".into()]);
         }
         self.run(args, input).await
+    }
+
+    /// A GraphQL query with `owner`, `name` and the given variables.
+    async fn graphql(&self, query: &str, vars: &[(&str, String)]) -> Result<Value, ForgeError> {
+        let (owner, name) = self.repo.path.split_once('/').unwrap_or((&self.repo.path, ""));
+        let mut args = vec!["api".to_owned(), "graphql".into(), "-f".into(), format!("query={query}")];
+        for (key, value) in [("owner", owner.to_owned()), ("name", name.to_owned())].iter().chain(vars.iter().map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>().iter())
+        {
+            let flag = if value.parse::<i64>().is_ok() { "-F" } else { "-f" };
+            args.extend([flag.to_owned(), format!("{key}={value}")]);
+        }
+        if self.repo.host != "github.com" {
+            args.extend(["--hostname".into(), self.repo.host.clone()]);
+        }
+        let out = self.run(args, None).await?;
+        let v = json::parse(&out.stdout, "GitHub's answer")?;
+        if let Some(error) = arr(&v, "errors").first() {
+            return Err(classify(&s(error, "message"), &self.repo.host));
+        }
+        Ok(v)
+    }
+
+    /// A mutation by node id.
+    async fn mutate(&self, mutation: &str, vars: &[(&str, String)]) -> Result<Value, ForgeError> {
+        let mut args = vec!["api".to_owned(), "graphql".into(), "-f".into(), format!("query={mutation}")];
+        for (key, value) in vars {
+            args.extend(["-f".to_owned(), format!("{key}={value}")]);
+        }
+        if self.repo.host != "github.com" {
+            args.extend(["--hostname".into(), self.repo.host.clone()]);
+        }
+        let out = self.run(args, None).await?;
+        let v = json::parse(&out.stdout, "GitHub's answer")?;
+        match arr(&v, "errors").first() {
+            Some(error) => Err(classify(&s(error, "message"), &self.repo.host)),
+            None => Ok(v),
+        }
+    }
+
+    /// Workflow runs of `head` waiting for a maintainer's approval.
+    async fn waiting_runs(&self, head: &str) -> Vec<String> {
+        if head.is_empty() {
+            return Vec::new();
+        }
+        let endpoint = format!("repos/{}/actions/runs?status=action_required&head_sha={head}&per_page=50", self.repo.path);
+        let Ok(out) = self.api("GET", &endpoint, None).await else { return Vec::new() };
+        let Ok(v) = json::parse(&out.stdout, "workflow runs") else { return Vec::new() };
+        arr(&v, "workflow_runs").iter().map(|r| u(r, "id").to_string()).filter(|id| id != "0").collect()
     }
 
     async fn merge_methods(&self) -> Vec<MergeMethod> {
@@ -93,16 +155,48 @@ impl ForgeHost for GitHub {
                 args: vec!["auth".into(), "status".into(), "--hostname".into(), self.repo.host.clone()],
                 stdin: None,
                 timeout: Duration::from_secs(20),
+                env: &self.env,
             };
             let out = cli::run(&self.permits, call).await?;
             let text = format!("{}\n{}", out.stdout_text(), out.stderr);
-            Ok(parse_auth(&text, &self.repo.host))
+            let auth = parse_auth(&text, &self.repo.host);
+            if self.account.is_empty() || !self.env.is_empty() {
+                return Ok(match auth {
+                    // A token from `gh auth token --user` is that account's.
+                    ForgeAuth::Ready { .. } if !self.account.is_empty() => ForgeAuth::Ready { account: self.account.clone() },
+                    other => other,
+                });
+            }
+            Ok(auth)
         })
     }
 
-    fn pull_requests(&self, filter: PrFilter) -> BoxFuture<'_, Vec<PullRequest>> {
+    fn accounts(&self) -> BoxFuture<'_, Vec<String>> {
         Box::pin(async move {
-            let mut args = self.args(&["pr", "list", "--limit", LIST_LIMIT, "--json", PR_FIELDS]);
+            // gh's own logins, whatever token this call would use.
+            let call = Call {
+                name: "gh",
+                program: &self.gh,
+                cwd: &self.root,
+                args: vec!["auth".into(), "status".into(), "--hostname".into(), self.repo.host.clone()],
+                stdin: None,
+                timeout: Duration::from_secs(20),
+                env: &[],
+            };
+            let out = cli::run(&self.permits, call).await?;
+            let mut accounts = parse_accounts(&format!("{}\n{}", out.stdout_text(), out.stderr), &self.repo.host);
+            if let Some(ix) = accounts.iter().position(|a| *a == self.account) {
+                let chosen = accounts.remove(ix);
+                accounts.insert(0, chosen);
+            }
+            Ok(accounts)
+        })
+    }
+
+    fn pull_requests(&self, filter: PrFilter, limit: u32) -> BoxFuture<'_, Vec<PullRequest>> {
+        Box::pin(async move {
+            let limit = limit.to_string();
+            let mut args = self.args(&["pr", "list", "--limit", &limit, "--json", PR_FIELDS]);
             let open_search = |q: &str| ["--state".to_owned(), "open".into(), "--search".into(), q.to_owned()];
             match filter {
                 PrFilter::Open => args.extend(["--state".into(), "open".into()]),
@@ -140,8 +234,19 @@ impl ForgeHost for GitHub {
             let fields = format!("{PR_FIELDS},{PR_DETAIL_FIELDS}");
             let n = number.to_string();
             let detail = self.json(self.args(&["pr", "view", &n, "--json", &fields]), "pull request");
-            let (detail, methods) = tokio::join!(detail, self.merge_methods());
-            Ok(parse_pr_detail(&detail?, methods))
+            let vars = [("number", n.clone())];
+            let extra = self.graphql(DETAIL_QUERY, &vars);
+            let (detail, methods, extra) = tokio::join!(detail, self.merge_methods(), extra);
+            let mut detail = parse_pr_detail(&detail?, methods);
+            // Threads and required checks are extras: a token without the
+            // scope still shows the rest.
+            if let Ok(extra) = extra {
+                apply_detail_extras(&mut detail, &extra);
+            }
+            if detail.pr.cross_repo && detail.pr.state.is_open() {
+                detail.waiting_runs = self.waiting_runs(&detail.head_sha).await;
+            }
+            Ok(detail)
         })
     }
 
@@ -288,7 +393,123 @@ impl ForgeHost for GitHub {
                     let out = self.run(self.args(&["pr", "revert", &n]), None).await?;
                     Ok(first_url(&out.stdout_text()))
                 }
+                PrEdit::EditComment { id, body } => self.edit_comment(&id, &body).await.map(|_| None),
+                PrEdit::ReactComment { id, reaction } => self.react(&id, reaction).await.map(|_| None),
+                PrEdit::Reply { thread, body } => {
+                    let m = "mutation($thread:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$thread,body:$body}){comment{id}}}";
+                    self.mutate(m, &[("thread", thread), ("body", body)]).await.map(|_| None)
+                }
+                PrEdit::Resolve { thread, resolved } => {
+                    let m = if resolved {
+                        "mutation($thread:ID!){resolveReviewThread(input:{threadId:$thread}){thread{id}}}"
+                    } else {
+                        "mutation($thread:ID!){unresolveReviewThread(input:{threadId:$thread}){thread{id}}}"
+                    };
+                    self.mutate(m, &[("thread", thread)]).await.map(|_| None)
+                }
+                PrEdit::MaintainerEdits { allow } => {
+                    let body = format!(r#"{{"maintainer_can_modify":{allow}}}"#);
+                    let endpoint = format!("repos/{}/pulls/{number}", self.repo.path);
+                    self.api("PATCH", &endpoint, Some(body.as_bytes())).await.map(|_| None)
+                }
             }
+        })
+    }
+
+    fn counts(&self) -> BoxFuture<'_, Vec<(PrFilter, u32)>> {
+        Box::pin(async move {
+            let repo = format!("repo:{} is:pr is:open", self.repo.path);
+            let lists = [
+                (PrFilter::Open, ""),
+                (PrFilter::Mine, " involves:@me"),
+                (PrFilter::ReviewRequested, " review-requested:@me"),
+                (PrFilter::Authored, " author:@me"),
+                (PrFilter::Assigned, " assignee:@me"),
+            ];
+            let mut query = String::from("query{");
+            for (ix, (_, q)) in lists.iter().enumerate() {
+                query.push_str(&format!("c{ix}:search(type:ISSUE,first:0,query:{}){{issueCount}} ", json::quote(&format!("{repo}{q}"))));
+            }
+            query.push('}');
+            let mut args = vec!["api".to_owned(), "graphql".into(), "-f".into(), format!("query={query}")];
+            if self.repo.host != "github.com" {
+                args.extend(["--hostname".into(), self.repo.host.clone()]);
+            }
+            let v = self.json(args, "counts").await?;
+            Ok(lists.iter().enumerate().map(|(ix, (f, _))| (*f, u(&v, &format!("data/c{ix}/issueCount")) as u32)).collect())
+        })
+    }
+
+    fn candidates(&self, kind: CandidateKind) -> BoxFuture<'_, Vec<PickerItem>> {
+        Box::pin(async move {
+            if kind == CandidateKind::Labels {
+                let v = self.json(self.args(&["label", "list", "--limit", "200", "--json", "name,color,description"]), "labels").await?;
+                return Ok(json::items(&v)
+                    .iter()
+                    .map(|l| PickerItem { name: s(l, "name"), detail: s(l, "description"), color: s(l, "color") })
+                    .collect());
+            }
+            // People who can be assigned can also be asked to review.
+            let out = self.api("GET", &format!("repos/{}/assignees?per_page=100", self.repo.path), None).await?;
+            let v = json::parse(&out.stdout, "people")?;
+            let mut people: Vec<PickerItem> =
+                json::items(&v).iter().map(|p| PickerItem { name: s(p, "login"), ..Default::default() }).filter(|p| !p.name.is_empty()).collect();
+            if kind == CandidateKind::Reviewers
+                && let Some((owner, _)) = self.repo.path.split_once('/')
+                && let Ok(out) = self.api("GET", &format!("orgs/{owner}/teams?per_page=100"), None).await
+                && let Ok(v) = json::parse(&out.stdout, "teams")
+            {
+                people.extend(json::items(&v).iter().map(|t| PickerItem {
+                    name: format!("{owner}/{}", s(t, "slug")),
+                    detail: s(t, "name"),
+                    color: String::new(),
+                }));
+            }
+            Ok(people)
+        })
+    }
+
+    fn approve_runs(&self, runs: Vec<String>) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            for run in runs {
+                self.api("POST", &format!("repos/{}/actions/runs/{run}/approve", self.repo.path), None).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn commit_diff(&self, sha: &str) -> BoxFuture<'_, String> {
+        let sha = sha.to_owned();
+        Box::pin(async move {
+            let mut args = vec![
+                "api".to_owned(),
+                "-H".into(),
+                "Accept: application/vnd.github.diff".into(),
+                format!("repos/{}/commits/{sha}", self.repo.path),
+            ];
+            if self.repo.host != "github.com" {
+                args.extend(["--hostname".into(), self.repo.host.clone()]);
+            }
+            Ok(self.run(args, None).await?.stdout_text())
+        })
+    }
+
+    fn retarget(&self, number: u64, base: &str) -> BoxFuture<'_, ()> {
+        let base = base.to_owned();
+        Box::pin(async move { self.run(self.args(&["pr", "edit", &number.to_string(), "--base", &base]), None).await.map(drop) })
+    }
+
+    fn open(&self, request: OpenRequest) -> BoxFuture<'_, String> {
+        Box::pin(async move {
+            let mut args = self.args(&["pr", "create", "--title", request.title.trim(), "--body-file", "-", "--head", &request.head]);
+            if !request.base.is_empty() {
+                args.extend(["--base".into(), request.base.clone()]);
+            }
+            if request.draft {
+                args.push("--draft".into());
+            }
+            let out = self.run(args, Some(request.body.as_bytes())).await?;
+            first_url(&out.stdout_text()).ok_or_else(|| ForgeError::Parse("gh didn’t print the new pull request’s address.".into()))
         })
     }
 
@@ -303,6 +524,7 @@ impl ForgeHost for GitHub {
                 PrAction::UpdateBranch => {
                     self.api("PUT", &format!("repos/{}/pulls/{number}/update-branch", self.repo.path), None).await.map(drop)
                 }
+                PrAction::RebaseBranch => self.run(self.args(&["pr", "update-branch", &n, "--rebase"]), None).await.map(drop),
                 PrAction::DeleteBranch => {
                     if head.is_empty() {
                         return Err(ForgeError::NotFound("The pull request has no branch to delete.".into()));
@@ -319,6 +541,22 @@ impl ForgeHost for GitHub {
 }
 
 impl GitHub {
+    /// Edits a comment by its node id: a review comment (`PRRC_…`) or a
+    /// conversation comment.
+    async fn edit_comment(&self, id: &str, body: &str) -> Result<(), ForgeError> {
+        let m = if id.starts_with("PRRC_") {
+            "mutation($id:ID!,$body:String!){updatePullRequestReviewComment(input:{pullRequestReviewCommentId:$id,body:$body}){pullRequestReviewComment{id}}}"
+        } else {
+            "mutation($id:ID!,$body:String!){updateIssueComment(input:{id:$id,body:$body}){issueComment{id}}}"
+        };
+        self.mutate(m, &[("id", id.to_owned()), ("body", body.to_owned())]).await.map(drop)
+    }
+
+    async fn react(&self, id: &str, reaction: Reaction) -> Result<(), ForgeError> {
+        let m = "mutation($id:ID!,$content:ReactionContent!){addReaction(input:{subjectId:$id,content:$content}){reaction{content}}}";
+        self.mutate(m, &[("id", id.to_owned()), ("content", reaction_graphql(reaction).to_owned())]).await.map(drop)
+    }
+
     /// The message body GitHub would write for this merge, and the head
     /// commit it was read at.
     async fn merge_body(&self, number: u64, method: MergeMethod) -> Option<(String, String)> {
@@ -413,17 +651,30 @@ impl IssueTracker for GitHub {
         TrackerKind::GitHub
     }
 
-    fn issues(&self, query: &str) -> BoxFuture<'_, Vec<Issue>> {
-        let query = query.trim().to_owned();
+    fn issues(&self, query: &IssueQuery) -> BoxFuture<'_, Vec<Issue>> {
+        let query = query.clone();
         Box::pin(async move {
-            let mut args = self.args(&["issue", "list", "--limit", LIST_LIMIT, "--json", ISSUE_FIELDS]);
-            if query.is_empty() {
-                args.extend(["--state".into(), "open".into()]);
-            } else {
-                args.extend(["--state".into(), "all".into(), "--search".into(), query]);
-            }
+            let limit = super::limit_or_page(query.limit).to_string();
+            let mut args = self.args(&["issue", "list", "--limit", &limit, "--json", ISSUE_FIELDS]);
+            args.extend(issue_filter_args(&query));
             let v = self.json(args, "issues").await?;
             Ok(json::items(&v).iter().map(parse_issue).collect())
+        })
+    }
+
+    fn create(&self, issue: NewIssue) -> BoxFuture<'_, (String, String)> {
+        Box::pin(async move {
+            let mut args = self.args(&["issue", "create", "--title", &issue.title, "--body-file", "-"]);
+            for label in &issue.labels {
+                args.extend(["--label".into(), label.trim().to_owned()]);
+            }
+            for person in &issue.assignees {
+                args.extend(["--assignee".into(), person.trim().to_owned()]);
+            }
+            let out = self.run(args, Some(issue.body.as_bytes())).await?;
+            let url = first_url(&out.stdout_text()).ok_or_else(|| ForgeError::Parse("gh didn’t print the new issue’s address.".into()))?;
+            let number = url.rsplit('/').next().unwrap_or_default().to_owned();
+            Ok((format!("#{number}"), url))
         })
     }
 
@@ -451,6 +702,11 @@ impl IssueTracker for GitHub {
                     let endpoint = format!("repos/{}/issues/{n}/reactions", self.repo.path);
                     return self.api("POST", &endpoint, Some(body.as_bytes())).await.map(drop);
                 }
+                IssueEdit::EditComment { id, body } => return self.edit_comment(&id, &body).await,
+                IssueEdit::ReactComment { id, reaction } => return self.react(&id, reaction).await,
+                IssueEdit::Transition { .. } | IssueEdit::InternalNote { .. } => {
+                    return Err(ForgeError::NotConfigured("GitHub issues are open or closed; close or reopen it instead.".into()));
+                }
             };
             self.run(args, None).await.map(drop)
         })
@@ -459,9 +715,21 @@ impl IssueTracker for GitHub {
     fn issue(&self, key: &str) -> BoxFuture<'_, IssueDetail> {
         let n = key.trim_start_matches('#').to_owned();
         Box::pin(async move {
-            let fields = format!("{ISSUE_FIELDS},body,comments");
-            let v = self.json(self.args(&["issue", "view", &n, "--json", &fields]), "issue").await?;
-            Ok(parse_issue_detail(&v))
+            let fields = format!("{ISSUE_FIELDS},body,comments,reactionGroups");
+            let detail = self.json(self.args(&["issue", "view", &n, "--json", &fields]), "issue");
+            let endpoint = format!("repos/{}/issues/{n}/timeline?per_page=100", self.repo.path);
+            let timeline = self.api("GET", &endpoint, None);
+            let (detail, timeline) = tokio::join!(detail, timeline);
+            let mut detail = parse_issue_detail(&detail?);
+            // The timeline is an extra: the issue shows without it.
+            if let Ok(out) = timeline
+                && let Ok(v) = json::parse(&out.stdout, "timeline")
+            {
+                let (events, linked) = parse_timeline(&v);
+                detail.events = events;
+                detail.linked = linked;
+            }
+            Ok(detail)
         })
     }
 }
@@ -521,6 +789,174 @@ pub(crate) fn parse_auth(text: &str, host: &str) -> ForgeAuth {
     }
 }
 
+/// Every account `gh auth status` lists for `host`, the active one first.
+pub(crate) fn parse_accounts(text: &str, host: &str) -> Vec<String> {
+    let mut accounts: Vec<(String, bool)> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(rest) = line.split("Logged in to ").nth(1) {
+            let (h, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+            if h == host
+                && let Some(name) = rest.strip_prefix("account ").or_else(|| rest.strip_prefix("as ")).and_then(|r| r.split_whitespace().next())
+            {
+                accounts.push((name.trim_end_matches(',').to_owned(), false));
+            }
+        } else if line.contains("Active account: true")
+            && let Some(last) = accounts.last_mut()
+        {
+            last.1 = true;
+        }
+    }
+    accounts.sort_by_key(|(_, active)| !active);
+    let mut seen = std::collections::HashSet::new();
+    accounts.into_iter().map(|(a, _)| a).filter(|a| seen.insert(a.clone())).collect()
+}
+
+/// `gh issue list` flags for a query's state, labels, people and text.
+pub(crate) fn issue_filter_args(query: &IssueQuery) -> Vec<String> {
+    let mut args = Vec::new();
+    let state = match query.state {
+        IssueStateFilter::Open => "open",
+        IssueStateFilter::Closed => "closed",
+        IssueStateFilter::All => "all",
+    };
+    // A search with no state chosen looks everywhere, as before.
+    let state = if !query.text.is_empty() && query.state == IssueStateFilter::Open && query.labels.is_empty() && query.assignee.is_empty() {
+        "all"
+    } else {
+        state
+    };
+    args.extend(["--state".to_owned(), state.to_owned()]);
+    for label in &query.labels {
+        args.extend(["--label".to_owned(), label.clone()]);
+    }
+    if !query.assignee.is_empty() {
+        args.extend(["--assignee".to_owned(), query.assignee.clone()]);
+    }
+    if !query.author.is_empty() {
+        args.extend(["--author".to_owned(), query.author.clone()]);
+    }
+    if !query.text.is_empty() {
+        args.extend(["--search".to_owned(), query.text.clone()]);
+    }
+    args
+}
+
+pub(crate) fn reaction_graphql(reaction: Reaction) -> &'static str {
+    match reaction {
+        Reaction::ThumbsUp => "THUMBS_UP",
+        Reaction::ThumbsDown => "THUMBS_DOWN",
+        Reaction::Laugh => "LAUGH",
+        Reaction::Hooray => "HOORAY",
+        Reaction::Confused => "CONFUSED",
+        Reaction::Heart => "HEART",
+        Reaction::Rocket => "ROCKET",
+        Reaction::Eyes => "EYES",
+    }
+}
+
+/// `reactionGroups` from gh's JSON or GraphQL.
+pub(crate) fn parse_reactions(groups: &[Value]) -> Vec<ReactionCount> {
+    groups
+        .iter()
+        .filter_map(|g| {
+            let reaction = Reaction::ALL.into_iter().find(|r| reaction_graphql(*r) == s(g, "content"))?;
+            let count = u(g, "users/totalCount") as u32;
+            (count > 0).then(|| ReactionCount { reaction, count, mine: b(g, "viewerHasReacted") })
+        })
+        .collect()
+}
+
+/// Review threads, the merge queue and required checks from
+/// [`DETAIL_QUERY`].
+pub(crate) fn apply_detail_extras(detail: &mut PullRequestDetail, v: &Value) {
+    let pr = "data/repository/pullRequest";
+    detail.queued = b(v, &format!("{pr}/isInMergeQueue"));
+    detail.threads = arr(v, &format!("{pr}/reviewThreads/nodes"))
+        .iter()
+        .map(|t| {
+            let line = u(t, "line") as u32;
+            let comments: Vec<Comment> = arr(t, "comments/nodes")
+                .iter()
+                .map(|c| Comment {
+                    author: s(c, "author/login"),
+                    body: s(c, "body"),
+                    created_ms: time(c, "createdAt"),
+                    path: Some(s(t, "path")),
+                    line: Some(line),
+                    id: s(c, "id"),
+                    reactions: parse_reactions(arr(c, "reactionGroups")),
+                    editable: b(c, "viewerDidAuthor"),
+                    internal: false,
+                })
+                .collect();
+            ReviewThread {
+                id: s(t, "id"),
+                path: s(t, "path"),
+                line: if line > 0 { line } else { u(t, "originalLine") as u32 },
+                old_side: s(t, "diffSide") == "LEFT",
+                resolved: b(t, "isResolved"),
+                outdated: b(t, "isOutdated"),
+                comments,
+            }
+        })
+        .collect();
+    let contexts = arr(v, &format!("{pr}/commits/nodes")).first().map(|n| arr(n, "commit/statusCheckRollup/contexts/nodes")).unwrap_or(&[]);
+    for c in contexts {
+        if !b(c, "isRequired") {
+            continue;
+        }
+        let name = if s(c, "__typename") == "StatusContext" { s(c, "context") } else { s(c, "name") };
+        for check in detail.checks.iter_mut().filter(|k| k.name == name) {
+            check.required = true;
+        }
+    }
+}
+
+/// Events and linked pull requests from an issue's REST timeline.
+pub(crate) fn parse_timeline(v: &Value) -> (Vec<IssueEvent>, Vec<LinkedPullRequest>) {
+    let mut events = Vec::new();
+    let mut linked: Vec<LinkedPullRequest> = Vec::new();
+    for e in json::items(v) {
+        let actor = s(e, "actor/login");
+        let at_ms = time(e, "created_at");
+        let (kind, subject) = match s(e, "event").as_str() {
+            "labeled" => (IssueEventKind::Labeled, s(e, "label/name")),
+            "unlabeled" => (IssueEventKind::Unlabeled, s(e, "label/name")),
+            "assigned" => (IssueEventKind::Assigned, s(e, "assignee/login")),
+            "unassigned" => (IssueEventKind::Unassigned, s(e, "assignee/login")),
+            "renamed" => (IssueEventKind::Renamed, s(e, "rename/to")),
+            "referenced" => (IssueEventKind::Referenced, s(e, "commit_id").chars().take(7).collect()),
+            "closed" => (IssueEventKind::Closed, String::new()),
+            "reopened" => (IssueEventKind::Reopened, String::new()),
+            "cross-referenced" | "connected" => {
+                let source = json::at(e, "source/issue");
+                if let Some(pr) = source.filter(|i| json::at(i, "pull_request").is_some()) {
+                    let number = u(pr, "number");
+                    if !linked.iter().any(|l| l.number == number) {
+                        let state = match (s(pr, "state").as_str(), json::at(pr, "pull_request/merged_at").is_some()) {
+                            (_, true) => PrState::Merged,
+                            ("closed", _) => PrState::Closed,
+                            _ if b(pr, "draft") => PrState::Draft,
+                            _ => PrState::Open,
+                        };
+                        linked.push(LinkedPullRequest {
+                            number,
+                            title: s(pr, "title"),
+                            url: s(pr, "html_url"),
+                            state,
+                            closes: s(e, "event") == "connected",
+                        });
+                    }
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        events.push(IssueEvent { kind, actor, subject, at_ms });
+    }
+    (events, linked)
+}
+
 pub(crate) fn parse_pr(v: &Value) -> PullRequest {
     let state = match s(v, "state").as_str() {
         "MERGED" => PrState::Merged,
@@ -551,6 +987,30 @@ pub(crate) fn parse_pr(v: &Value) -> PullRequest {
         deletions: u(v, "deletions") as u32,
         labels: arr(v, "labels").iter().map(|l| s(l, "name")).filter(|n| !n.is_empty()).collect(),
         cross_repo: b(v, "isCrossRepository"),
+        requested: arr(v, "reviewRequests")
+            .iter()
+            .map(|r| {
+                let login = s(r, "login");
+                if login.is_empty() { s(r, "slug") } else { login }
+            })
+            .filter(|n| !n.is_empty())
+            .collect(),
+        assignees: arr(v, "assignees").iter().map(|a| s(a, "login")).filter(|n| !n.is_empty()).collect(),
+        mergeable: merge_state(v, state),
+    }
+}
+
+/// Mergeability from `mergeable` and `mergeStateStatus`.
+fn merge_state(v: &Value, state: PrState) -> Mergeability {
+    match (s(v, "mergeable").as_str(), s(v, "mergeStateStatus").as_str()) {
+        _ if state == PrState::Draft => Mergeability::Draft,
+        ("CONFLICTING", _) | (_, "DIRTY") => Mergeability::Conflicting,
+        (_, "CLEAN" | "HAS_HOOKS") => Mergeability::Clean,
+        (_, "UNSTABLE") => Mergeability::Unstable,
+        (_, "BEHIND") => Mergeability::Behind,
+        (_, "BLOCKED") => Mergeability::Blocked,
+        (_, "DRAFT") => Mergeability::Draft,
+        _ => Mergeability::Unknown,
     }
 }
 
@@ -587,6 +1047,7 @@ pub(crate) fn parse_checks(rollup: &[Value]) -> (Vec<Check>, ChecksSummary) {
                 finished_ms: time(c, "completedAt"),
                 job: if status_context { String::new() } else { actions_job(&url) },
                 url,
+                required: false,
             }
         })
         .collect();
@@ -656,16 +1117,7 @@ fn merge_method(name: &str) -> Option<MergeMethod> {
 pub(crate) fn parse_pr_detail(v: &Value, merge_methods: Vec<MergeMethod>) -> PullRequestDetail {
     let pr = parse_pr(v);
     let (checks, _) = parse_checks(arr(v, "statusCheckRollup"));
-    let mergeable = match (s(v, "mergeable").as_str(), s(v, "mergeStateStatus").as_str()) {
-        _ if pr.state == PrState::Draft => Mergeability::Draft,
-        ("CONFLICTING", _) | (_, "DIRTY") => Mergeability::Conflicting,
-        (_, "CLEAN" | "HAS_HOOKS") => Mergeability::Clean,
-        (_, "UNSTABLE") => Mergeability::Unstable,
-        (_, "BEHIND") => Mergeability::Behind,
-        (_, "BLOCKED") => Mergeability::Blocked,
-        (_, "DRAFT") => Mergeability::Draft,
-        _ => Mergeability::Unknown,
-    };
+    let mergeable = merge_state(v, pr.state);
     let reviews = arr(v, "reviews")
         .iter()
         .map(|r| Review {
@@ -691,7 +1143,22 @@ pub(crate) fn parse_pr_detail(v: &Value, merge_methods: Vec<MergeMethod>) -> Pul
         reviews,
         comments: parse_comments(arr(v, "comments")),
         changed_files: u(v, "changedFiles") as u32,
+        maintainer_can_modify: b(v, "maintainerCanModify"),
+        reactions: parse_reactions(arr(v, "reactionGroups")),
+        commits: arr(v, "commits")
+            .iter()
+            .map(|c| PrCommit {
+                sha: s(c, "oid"),
+                title: s(c, "messageHeadline"),
+                author: arr(c, "authors").first().map(|a| {
+                    let login = s(a, "login");
+                    if login.is_empty() { s(a, "name") } else { login }
+                }).unwrap_or_default(),
+                committed_ms: time(c, "committedDate"),
+            })
+            .collect(),
         pr,
+        ..Default::default()
     }
 }
 
@@ -704,6 +1171,10 @@ fn parse_comments(items: &[Value]) -> Vec<Comment> {
             created_ms: time(c, "createdAt"),
             path: None,
             line: None,
+            id: s(c, "id"),
+            reactions: parse_reactions(arr(c, "reactionGroups")),
+            editable: b(c, "viewerDidAuthor"),
+            internal: false,
         })
         .collect();
     comments.sort_by_key(|c| c.created_ms);
@@ -729,7 +1200,92 @@ pub(crate) fn parse_issue(v: &Value) -> Issue {
 }
 
 pub(crate) fn parse_issue_detail(v: &Value) -> IssueDetail {
-    IssueDetail { issue: parse_issue(v), body: s(v, "body"), comments: parse_comments(arr(v, "comments")) }
+    IssueDetail {
+        issue: parse_issue(v),
+        body: s(v, "body"),
+        comments: parse_comments(arr(v, "comments")),
+        reactions: parse_reactions(arr(v, "reactionGroups")),
+        assignees: arr(v, "assignees").iter().map(|a| s(a, "login")).filter(|n| !n.is_empty()).collect(),
+        events: Vec::new(),
+        linked: Vec::new(),
+        more_comments: false,
+        transitions: Vec::new(),
+        service_desk: false,
+    }
+}
+
+/// A device sign-in under way: the code to show, and the process that
+/// finishes it.
+pub(crate) struct DeviceStart {
+    pub code: DeviceSignIn,
+    pub done: tokio::task::JoinHandle<bool>,
+}
+
+/// Runs `gh auth login --web` without a terminal: gh prints a one-time
+/// code and the address to enter it at, then waits (up to 15 minutes)
+/// for the browser.
+pub(crate) async fn device_sign_in(gh: &std::path::Path, host: &str) -> Result<DeviceStart, ForgeError> {
+    use tokio::io::AsyncBufReadExt as _;
+    let mut cmd = tokio::process::Command::new(gh);
+    cmd.args(["auth", "login", "--hostname", host, "--web", "--git-protocol", "https", "--skip-ssh-key"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("GH_BROWSER", if cfg!(windows) { "rem" } else { "true" })
+        .env("BROWSER", if cfg!(windows) { "rem" } else { "true" })
+        .env("NO_COLOR", "1")
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| ForgeError::Failed(format!("Couldn’t start gh: {e}")))?;
+    let stderr = child.stderr.take().expect("piped");
+    let stdout = child.stdout.take().expect("piped");
+    let mut lines = tokio::io::BufReader::new(stderr).lines();
+    let mut out_lines = tokio::io::BufReader::new(stdout).lines();
+    let mut seen = String::new();
+    let read = async {
+        loop {
+            let line = tokio::select! {
+                l = lines.next_line() => l,
+                l = out_lines.next_line() => l,
+            };
+            let Ok(Some(line)) = line else { return None };
+            seen.push_str(&line);
+            seen.push('\n');
+            if let Some(code) = device_code(&line) {
+                return Some(code);
+            }
+        }
+    };
+    let code = tokio::time::timeout(Duration::from_secs(30), read).await.ok().flatten();
+    let Some(code) = code else {
+        let _ = child.kill().await;
+        let message = seen.trim().to_owned();
+        return Err(ForgeError::Failed(if message.is_empty() { "gh didn’t print a sign-in code.".into() } else { message }));
+    };
+    let url = format!("https://{host}/login/device");
+    let done = tokio::spawn(async move {
+        // Keep reading so gh never blocks on a full pipe.
+        let drain = async {
+            while let Ok(Some(_)) = lines.next_line().await {}
+        };
+        let drain_out = async {
+            while let Ok(Some(_)) = out_lines.next_line().await {}
+        };
+        let wait = async { tokio::join!(drain, drain_out, child.wait()).2 };
+        matches!(tokio::time::timeout(Duration::from_secs(15 * 60), wait).await, Ok(Ok(status)) if status.success())
+    });
+    Ok(DeviceStart { code: DeviceSignIn { code, url }, done })
+}
+
+/// The one-time code in gh's "First copy your one-time code: ABCD-1234".
+pub(crate) fn device_code(line: &str) -> Option<String> {
+    let (_, rest) = line.split_once("one-time code:")?;
+    let code = rest.split_whitespace().next()?.to_owned();
+    (code.len() >= 8 && code.contains('-')).then_some(code)
 }
 
 /// `gh run view --log-failed` prints `job<TAB>step<TAB>timestamp text`.

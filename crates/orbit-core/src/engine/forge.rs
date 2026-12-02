@@ -12,7 +12,7 @@ use crossfire::BlockingTxTrait;
 use orbit_proto::*;
 
 use super::orchestrator::{CommandResult, Deferred, Internal, Orchestrator, Outcome};
-use crate::forge::{Forge, ForgeConfig, MergeRequest, ReviewSubmission, prompt};
+use crate::forge::{Forge, ForgeConfig, MergeRequest, OpenRequest, ReviewSubmission, guide, prompt};
 use crate::git::{Git, NewWorktree};
 
 /// The integration settings' file in the data folder.
@@ -35,6 +35,9 @@ pub(crate) struct ForgeState {
     pub source_control: Option<SourceControlSettings>,
     /// The automatic fetch loop runs.
     pub fetching: bool,
+    /// While a routed command is read: the folder standing for the other
+    /// machine's repository, which every project resolves to.
+    route: Option<PathBuf>,
 }
 
 /// A worktree for a thread on a given branch, prepared by fetching first.
@@ -57,6 +60,63 @@ impl Orchestrator {
             Ok(outcome) => outcome,
             Err(message) => Outcome::Ready(Err(message)),
         }
+    }
+
+    /// Runs a forge command for another machine against `repo`, through
+    /// this machine's sign-in (pull request routing). Reads and writes on
+    /// the host only: anything that needs a checkout here is refused.
+    pub(crate) fn forge_on_repo(&mut self, repo: ForgeRepo, command: ForgeCommand) -> Outcome {
+        let allowed = matches!(
+            command,
+            ForgeCommand::Info { .. }
+                | ForgeCommand::PullRequests { .. }
+                | ForgeCommand::ListPullRequests { .. }
+                | ForgeCommand::PullRequestCounts { .. }
+                | ForgeCommand::PullRequest { .. }
+                | ForgeCommand::PullRequestDiff { .. }
+                | ForgeCommand::CommitDiff { .. }
+                | ForgeCommand::CheckLog { .. }
+                | ForgeCommand::Candidates { .. }
+                | ForgeCommand::Issues { .. }
+                | ForgeCommand::ListIssues { .. }
+                | ForgeCommand::Issue { .. }
+                | ForgeCommand::IssueComments { .. }
+                | ForgeCommand::Merge { .. }
+                | ForgeCommand::DisableAutoMerge { .. }
+                | ForgeCommand::SubmitReview { .. }
+                | ForgeCommand::RerunChecks { .. }
+                | ForgeCommand::Update { .. }
+                | ForgeCommand::EditPullRequest { .. }
+                | ForgeCommand::EditIssue { .. }
+                | ForgeCommand::CreateIssue { .. }
+                | ForgeCommand::MergeStack { .. }
+                | ForgeCommand::RebaseStack { .. }
+                | ForgeCommand::ApproveWorkflows { .. }
+        );
+        if !allowed {
+            return Outcome::Ready(Err("This needs the repository on this machine; it can’t be routed.".into()));
+        }
+        let safe = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect::<String>();
+        let dir = self.store.dir().join("routed").join(safe(&repo.host)).join(safe(&repo.path));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return Outcome::Ready(Err(format!("Couldn’t prepare the routed repository: {e}")));
+        }
+        self.forge.service.route(&dir, repo);
+        self.forge.route = Some(dir);
+        let outcome = self.forge(command);
+        self.forge.route = None;
+        outcome
+    }
+
+    /// The forge settings for a project's tracker: its bound account and
+    /// team or Jira project.
+    fn tracker_config(&mut self, project: Option<ProjectId>, tracker: TrackerKind) -> ForgeConfig {
+        let mut config = self.forge_config();
+        if let Some(binding) = project.and_then(|p| self.integrations().binding(p, tracker)).cloned() {
+            config.account = binding.account;
+            config.team = binding.team;
+        }
+        config
     }
 
     fn forge_inner(&mut self, command: ForgeCommand) -> Result<Outcome, String> {
@@ -86,8 +146,18 @@ impl Orchestrator {
             }
             ForgeCommand::Merge { project, number, method, auto, delete_branch, head_sha } => {
                 let path = self.project_path(project)?;
-                let remove_credits = self.source_control().remove_agent_credits;
+                let remove_credits = self.source_control().removes_credits(Some(project));
+                let tx = self.internal_tx.clone();
                 deferred(Box::pin(async move {
+                    // The method is remembered for the repository.
+                    if let Ok(at) = service.locate(&git, &path).await {
+                        let repo = format!("{}/{}", at.repo.host, at.repo.path);
+                        let _ = on_engine(&tx, move |o| {
+                            o.remember_merge_method(&repo, method);
+                            Ok(Reply::Done)
+                        })
+                        .await;
+                    }
                     // The cached detail names the branch to delete.
                     let detail = service.pull_request(&config, &git, &path, number, false).await.ok().map(|f| f.value);
                     let request = MergeRequest {
@@ -159,6 +229,7 @@ impl Orchestrator {
             }
             ForgeCommand::Issues { project, tracker, query, refresh } => {
                 let path = project.map(|p| self.project_path(p)).transpose()?;
+                let config = self.tracker_config(project, tracker);
                 deferred(Box::pin(async move {
                     let list = service
                         .issues(&config, &git, path.as_deref(), tracker, &query, refresh)
@@ -169,6 +240,7 @@ impl Orchestrator {
             }
             ForgeCommand::Issue { project, tracker, key, refresh } => {
                 let path = project.map(|p| self.project_path(p)).transpose()?;
+                let config = self.tracker_config(project, tracker);
                 deferred(Box::pin(async move {
                     let detail =
                         service.issue(&config, &git, path.as_deref(), tracker, &key, refresh).await.map_err(|e| e.to_string())?;
@@ -177,6 +249,7 @@ impl Orchestrator {
             }
             ForgeCommand::StartFromIssue { project, tracker, key, config: thread_config, worktree } => {
                 let path = self.project_path(project)?;
+                let config = self.tracker_config(Some(project), tracker);
                 let base = self.store.project(project).and_then(|p| p.base_branch.clone());
                 let tx = self.internal_tx.clone();
                 deferred(Box::pin(async move {
@@ -244,8 +317,8 @@ impl Orchestrator {
                     input.map(Reply::Text)
                 }))
             }
-            ForgeCommand::Integrations => Ok(Outcome::Ready(Ok(Reply::Forge(ForgeReply::Integrations(self.integrations().clone()))))),
-            ForgeCommand::SetIntegrations { settings } => Ok(Outcome::Ready(self.set_integrations(settings))),
+            ForgeCommand::Integrations => Ok(Outcome::Ready(Ok(Reply::Forge(ForgeReply::Integrations(Box::new(self.integrations().clone())))))),
+            ForgeCommand::SetIntegrations { settings } => Ok(Outcome::Ready(self.set_integrations(*settings))),
             command @ (ForgeCommand::Links { .. } | ForgeCommand::Link { .. } | ForgeCommand::Unlink { .. } | ForgeCommand::Watch { .. }) => {
                 Ok(self.links_command(command))
             }
@@ -298,6 +371,7 @@ impl Orchestrator {
                 }))
             }
             ForgeCommand::EditIssue { project, tracker, key, edit } => {
+                let config = self.tracker_config(project, tracker);
                 let path = project.map(|p| self.project_path(p)).transpose()?;
                 deferred(Box::pin(async move {
                     service.edit_issue(&config, &git, path.as_deref(), tracker, &key, edit).await.map_err(|e| e.to_string())?;
@@ -307,6 +381,123 @@ impl Orchestrator {
             ForgeCommand::RescanHosts => {
                 let paths: Vec<PathBuf> = self.store.projects().iter().map(|p| PathBuf::from(&p.path)).collect();
                 deferred(Box::pin(async move { Ok(Reply::Forge(ForgeReply::Hosts(service.rescan(&config, &git, &paths).await))) }))
+            }
+            ForgeCommand::SignIn { kind, host } => deferred(Box::pin(async move {
+                let code = service.sign_in(&config, kind, &host).await.map_err(|e| e.to_string())?;
+                Ok(Reply::Forge(ForgeReply::SignIn(code)))
+            })),
+            ForgeCommand::ListPullRequests { project, filter, limit, refresh } => {
+                let path = self.project_path(project)?;
+                deferred(Box::pin(async move {
+                    let list = service.pull_request_page(&config, &git, &path, filter, limit, refresh).await.map_err(|e| e.to_string())?;
+                    Ok(Reply::Forge(ForgeReply::PullRequests(list)))
+                }))
+            }
+            ForgeCommand::PullRequestCounts { project, refresh } => {
+                let path = self.project_path(project)?;
+                deferred(Box::pin(async move {
+                    let counts = service.counts(&config, &git, &path, refresh).await.map_err(|e| e.to_string())?;
+                    Ok(Reply::Forge(ForgeReply::Counts(counts)))
+                }))
+            }
+            ForgeCommand::Candidates { project, kind } => {
+                let path = self.project_path(project)?;
+                deferred(Box::pin(async move {
+                    let items = service.candidates(&config, &git, &path, kind).await.map_err(|e| e.to_string())?;
+                    Ok(Reply::Forge(ForgeReply::Candidates(items)))
+                }))
+            }
+            ForgeCommand::MergeStack { project, number, method } => {
+                let path = self.project_path(project)?;
+                let remove_credits = self.source_control().removes_credits(Some(project));
+                deferred(Box::pin(async move {
+                    let text = service.merge_stack(&config, &git, &path, number, method, remove_credits).await.map_err(|e| e.to_string())?;
+                    Ok(Reply::Text(text))
+                }))
+            }
+            ForgeCommand::RebaseStack { project, number } => {
+                let path = self.project_path(project)?;
+                deferred(Box::pin(async move {
+                    let text = service.rebase_stack(&config, &git, &path, number).await.map_err(|e| e.to_string())?;
+                    Ok(Reply::Text(text))
+                }))
+            }
+            ForgeCommand::ApproveWorkflows { project, number } => {
+                let path = self.project_path(project)?;
+                deferred(Box::pin(async move {
+                    let count = service.approve_workflows(&config, &git, &path, number).await.map_err(|e| e.to_string())?;
+                    Ok(Reply::Text(if count == 1 { "Approved 1 workflow run.".into() } else { format!("Approved {count} workflow runs.") }))
+                }))
+            }
+            ForgeCommand::StartReviewGuide { project, number, config: thread_config } => self.start_review_guide(project, number, thread_config),
+            ForgeCommand::ReviewGuide { project, number } => {
+                self.project_path(project)?;
+                let dir = guide::checkout_dir(self.store.dir(), project, number);
+                deferred(Box::pin(async move {
+                    let stops = tokio::task::spawn_blocking(move || guide::read(&dir)).await.unwrap_or_default();
+                    Ok(Reply::Forge(ForgeReply::Guide(stops)))
+                }))
+            }
+            ForgeCommand::CommitDiff { project, sha } => {
+                let path = self.project_path(project)?;
+                deferred(Box::pin(async move {
+                    let diff = service.commit_diff(&config, &git, &path, &sha).await.map_err(|e| e.to_string())?;
+                    Ok(Reply::Diff(diff))
+                }))
+            }
+            ForgeCommand::CreateIssue { project, tracker, issue } => {
+                let config = self.tracker_config(project, tracker);
+                let path = project.map(|p| self.project_path(p)).transpose()?;
+                deferred(Box::pin(async move {
+                    let (key, url) = service.create_issue(&config, &git, path.as_deref(), tracker, issue).await.map_err(|e| e.to_string())?;
+                    Ok(Reply::Forge(ForgeReply::Created { key, url }))
+                }))
+            }
+            ForgeCommand::ListIssues { project, tracker, query, refresh } => {
+                let config = self.tracker_config(project, tracker);
+                let path = project.map(|p| self.project_path(p)).transpose()?;
+                deferred(Box::pin(async move {
+                    let list = service.issue_list(&config, &git, path.as_deref(), tracker, query, refresh).await.map_err(|e| e.to_string())?;
+                    Ok(Reply::Forge(ForgeReply::Issues(list)))
+                }))
+            }
+            ForgeCommand::IssueComments { project, tracker, key, page } => {
+                let config = self.tracker_config(project, tracker);
+                let path = project.map(|p| self.project_path(p)).transpose()?;
+                deferred(Box::pin(async move {
+                    let (comments, more) =
+                        service.issue_comments(&config, &git, path.as_deref(), tracker, &key, page).await.map_err(|e| e.to_string())?;
+                    Ok(Reply::Forge(ForgeReply::Comments { comments, more }))
+                }))
+            }
+            ForgeCommand::Teams { tracker, account } => {
+                let mut config = config;
+                config.account = account;
+                deferred(Box::pin(async move {
+                    let teams = service.teams(&config, &git, tracker).await.map_err(|e| e.to_string())?;
+                    Ok(Reply::Forge(ForgeReply::Candidates(teams)))
+                }))
+            }
+            ForgeCommand::TextModels { generator, settings } => deferred(Box::pin(async move {
+                let models = super::textapi::list_models(&settings.text, &generator).await?;
+                Ok(Reply::Forge(ForgeReply::Models(models)))
+            })),
+            ForgeCommand::Triage { report, config: thread_config } => self.triage(report, thread_config),
+            ForgeCommand::OpenPullRequest { thread, title, body, draft, base } => {
+                let repo = self.repo_for(thread)?;
+                let tx = self.internal_tx.clone();
+                deferred(Box::pin(async move {
+                    let pushed = git.push(&repo).await.map_err(|e| e.to_string())?;
+                    let request = OpenRequest { head: pushed.branch, base, title, body, draft };
+                    let url = service.open_pull_request(&config, &git, &repo, request).await.map_err(|e| e.to_string())?;
+                    let link = url.clone();
+                    let _ = on_engine(&tx, move |o| {
+                        o.link_pr_url(thread, &link, "");
+                        Ok(Reply::Done)
+                    })
+                    .await;
+                    Ok(Reply::Text(url))
+                }))
             }
             ForgeCommand::CheckoutHere { project, number, config: thread_config } => {
                 let path = self.project_path(project)?;
@@ -503,11 +694,111 @@ impl Orchestrator {
 
     pub(crate) fn forge_config(&mut self) -> ForgeConfig {
         let integrations = self.integrations().clone();
-        ForgeConfig::new(self.store.settings(), &integrations)
+        let config = ForgeConfig::new(self.store.settings(), &integrations);
+        self.forge.service.set_known_hosts(config.known_hosts());
+        config
     }
 
     fn project_path(&self, project: ProjectId) -> Result<PathBuf, String> {
+        if let Some(route) = &self.forge.route {
+            return Ok(route.clone());
+        }
         self.store.project(project).map(|p| PathBuf::from(&p.path)).ok_or_else(|| "That project no longer exists.".into())
+    }
+
+    /// Remembers the merge method last used in a repository.
+    fn remember_merge_method(&mut self, repo: &str, method: MergeMethod) {
+        let mut settings = self.source_control().clone();
+        settings.remember_merge_method(repo, method);
+        if settings != *self.source_control() {
+            let _ = self.set_source_control(settings);
+        }
+    }
+
+    /// A thread in a temporary detached checkout of a pull request's head
+    /// that writes a review guide there.
+    fn start_review_guide(&mut self, project: ProjectId, number: u64, thread_config: ThreadConfig) -> Result<Outcome, String> {
+        let path = self.project_path(project)?;
+        let dir = guide::checkout_dir(self.store.dir(), project, number);
+        let config = self.forge_config();
+        let (service, git, tx) = (self.forge.service.clone(), self.git.clone(), self.internal_tx.clone());
+        Ok(Outcome::Deferred(Box::pin(async move {
+            let detail = service.pull_request(&config, &git, &path, number, false).await.map_err(|e| e.to_string())?.value;
+            let at = service.locate(&git, &path).await.map_err(|e| e.to_string())?;
+            let pr_ref = service.pr_ref(&config, &at, number).await.map_err(|e| e.to_string())?;
+            git.git(&at.root, ["fetch", "--quiet", at.repo.remote.as_str(), pr_ref.as_str()])
+                .await
+                .map_err(|e| format!("Couldn’t fetch the pull request: {e}"))?;
+            // An older guide's checkout is replaced.
+            let dir_text = dir.display().to_string();
+            if dir.exists() {
+                let _ = git.git(&at.root, ["worktree", "remove", "--force", dir_text.as_str()]).await;
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            if let Some(parent) = dir.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("Couldn’t prepare the checkout: {e}"))?;
+            }
+            git.git(&at.root, ["worktree", "add", "--detach", dir_text.as_str(), "FETCH_HEAD"])
+                .await
+                .map_err(|e| format!("Couldn’t check the pull request out: {e}"))?;
+            let text = guide::prompt(&detail, at.repo.kind.review_sigil());
+            let title = format!("Review guide: {}{} {}", at.repo.kind.review_sigil(), number, detail.pr.title);
+            let url = detail.pr.url.clone();
+            on_engine(&tx, move |o| {
+                let Reply::Thread(id) = o.create_thread(Some(project), thread_config, false)? else {
+                    return Err("Couldn’t create the thread.".into());
+                };
+                o.update_thread(id, |t| {
+                    t.title = title;
+                    t.workspace.worktree = Some(dir_text);
+                });
+                o.link_pr_url(id, &url, "");
+                o.send(id, text, Vec::new(), false)?;
+                Ok(Reply::Thread(id))
+            })
+            .await
+        })))
+    }
+
+    /// A project-less thread in a folder holding Orbit's recent logs, a
+    /// triage playbook and (when it can be fetched) Orbit's source, asked to
+    /// turn `report` into a bug report.
+    fn triage(&mut self, report: String, thread_config: ThreadConfig) -> Result<Outcome, String> {
+        if report.trim().is_empty() {
+            return Err("Say what went wrong first.".into());
+        }
+        let dir = self.store.dir().join("triage").join(format!("{}", now_ms()));
+        let logs = self.store.dir().join("logs");
+        let git = self.git.clone();
+        let tx = self.internal_tx.clone();
+        Ok(Outcome::Deferred(Box::pin(async move {
+            let setup = dir.clone();
+            let has_logs = tokio::task::spawn_blocking(move || crate::forge::prompt::prepare_triage(&setup, &logs))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("Couldn’t prepare the triage folder: {e}"))?;
+            // Orbit's own source, shallow; triage goes on without it offline.
+            let source = dir.join("source");
+            let source_text = source.display().to_string();
+            let cloned = git
+                .git(&dir, ["clone", "--quiet", "--depth", "1", crate::forge::prompt::SOURCE_REPO, source_text.as_str()])
+                .await
+                .is_ok();
+            let text = crate::forge::prompt::triage_prompt(&report, has_logs, cloned);
+            let dir_text = dir.display().to_string();
+            on_engine(&tx, move |o| {
+                let Reply::Thread(id) = o.create_thread(None, thread_config, false)? else {
+                    return Err("Couldn’t create the thread.".into());
+                };
+                o.update_thread(id, |t| {
+                    t.title = "Triage: bug report".into();
+                    t.workspace.worktree = Some(dir_text);
+                });
+                o.send(id, text, Vec::new(), false)?;
+                Ok(Reply::Thread(id))
+            })
+            .await
+        })))
     }
 }
 
@@ -553,7 +844,7 @@ async fn checkout_plan(service: &Forge, config: &ForgeConfig, git: &Git, path: &
         let upstream = format!("{remote}/{}", pr.head);
         return Ok(Some(BranchPlan { branch: pr.head.clone(), base: Some(upstream.clone()), prepare: vec![fetch], upstream: Some(upstream), in_project: false }));
     }
-    let pr_ref = service.pr_ref(config, &at, pr.number).map_err(|e| e.to_string())?;
+    let pr_ref = service.pr_ref(config, &at, pr.number).await.map_err(|e| e.to_string())?;
     let local = format!("refs/orbit/pr/{}", pr.number);
     let fetch = vec!["fetch".into(), "--no-tags".into(), remote, format!("+{pr_ref}:{local}")];
     let prefix = if at.repo.kind == ForgeKind::GitLab { "mr" } else { "pr" };

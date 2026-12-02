@@ -86,9 +86,13 @@ impl Orchestrator {
             Some(kind) => settings.model_for(kind),
             None => Some(settings.model.trim()).filter(|m| !m.is_empty()).unwrap_or(settings.backend.default_model()).to_owned(),
         };
+        // A named generator: `<generator id>:<model>`.
+        if let Some((api, model)) = super::textapi::pick_generator(settings, &model) {
+            return Box::pin(async move { super::textapi::generate_resolved(api, &model, &prompt).await.map(Reply::Text) });
+        }
         if settings.backend != TextBackend::Agent {
             let settings = settings.clone();
-            return Box::pin(async move { super::textapi::generate(&settings, &model, &prompt).await.map(Reply::Text) });
+            return Box::pin(async move { super::textapi::generate_resolved(settings, &model, &prompt).await.map(Reply::Text) });
         }
         // The agent backend: `instance` or `instance/model`, else automatic.
         let (instance, agent_model) = match model.split_once('/') {
@@ -135,7 +139,9 @@ impl Orchestrator {
 
     /// [`Command::GenerateText`].
     pub(crate) fn generate_text(&mut self, thread: Option<ThreadId>, task: TextTask, input: String) -> Deferred {
-        let settings = self.source_control().text.clone();
+        // The thread's project may write in its own style and model.
+        let project = thread.and_then(|t| self.store.thread(t)).and_then(|t| t.project);
+        let settings = self.source_control().text_for(project);
         let prompt = match (&task, thread) {
             (TextTask::ThreadTitle, Some(thread)) => self.title_prompt(thread, &input, &settings),
             _ => styled_prompt(&task, &input, &settings),
@@ -177,7 +183,8 @@ impl Orchestrator {
         if conversation.trim().is_empty() {
             return;
         }
-        let settings = self.source_control().text.clone();
+        let project = self.store.thread(thread).and_then(|t| t.project);
+        let settings = self.source_control().text_for(project);
         if settings.backend == TextBackend::Agent && settings.own_model(TextTaskKind::ThreadTitle).is_empty() && self.text_launch(Some(thread)).is_none() {
             return;
         }
