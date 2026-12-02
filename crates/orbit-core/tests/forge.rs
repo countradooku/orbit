@@ -931,3 +931,55 @@ fn triage_starts_a_project_less_thread_with_logs_source_and_a_playbook() {
     assert!(std::fs::read_to_string(dir.join("logs").join("orbit-desktop.log")).unwrap().contains("the list failed"));
     assert!(dir.join("source").join("README.md").exists(), "the source was cloned");
 }
+
+#[test]
+fn closing_several_pull_requests_reports_each_one() {
+    let rules = r#"{"rules":[
+      {"args":["auth","status"],"stdout":"github.com\n  ✓ Logged in to github.com account octo (keyring)\n"},
+      {"args":["pr","close","7"],"stdout":""},
+      {"args":["pr","close","8"],"stderr":"GraphQL: octo does not have the correct permissions to execute `ClosePullRequest`","exit":1},
+      {"args":["pr","close","9"],"stdout":""}
+    ]}"#;
+    let w = World::new(rules);
+    let p = w.project;
+    let batch = |numbers: Vec<u64>| match w.forge(ForgeCommand::UpdateMany { project: p, numbers, action: PrAction::Close }) {
+        Ok(Reply::Forge(ForgeReply::Batch(outcome))) => outcome,
+        other => panic!("{other:?}"),
+    };
+    // A refusal in the middle doesn't stop the rest; a repeat is closed once.
+    let outcome = batch(vec![7, 8, 9, 7]);
+    assert_eq!(outcome.done, [7, 9]);
+    assert_eq!(outcome.failed.len(), 1);
+    assert_eq!(outcome.failed[0].0, 8);
+    assert!(outcome.failed[0].1.contains("permissions"), "{:?}", outcome.failed);
+    assert_eq!(outcome.title("pull request"), "Closed 2 of 3 pull requests");
+    assert_eq!(w.count(&["pr", "close", "7"]), 1, "{:?}", w.calls());
+
+    // A batch of one that fails says so in the singular.
+    let one = batch(vec![8]);
+    assert_eq!(one.title("pull request"), "Closed 0 of 1 pull request");
+    assert!(w.forge(ForgeCommand::UpdateMany { project: p, numbers: vec![], action: PrAction::Close }).is_err());
+}
+
+#[test]
+fn an_issue_links_to_an_existing_thread() {
+    let rules = r#"{"rules":[
+      {"args":["auth","status"],"stdout":"github.com\n  ✓ Logged in to github.com account octo (keyring)\n"},
+      {"args":["pr","list","--head"],"stdout":"[]"},
+      {"args":["issue","view","42"],"stdout":"{\"number\":42,\"title\":\"Search is slow\",\"state\":\"OPEN\",\"author\":{\"login\":\"dana\"},\"assignees\":[],\"labels\":[],\"url\":\"https://github.com/acme/widgets/issues/42\",\"updatedAt\":\"2026-11-21T10:00:00Z\",\"body\":\"It is.\",\"comments\":[]}"},
+      {"args":["issue","view","43"],"stderr":"GraphQL: Could not resolve to an issue or pull request with the number of 43.","exit":1}
+    ]}"#;
+    let mut w = World::new(rules);
+    let thread = local_thread(&w);
+    let project = w.project;
+    let link = |key: &str| ForgeCommand::LinkIssue { thread, project: Some(project), tracker: TrackerKind::GitHub, key: key.into() };
+    let states = links(&w, link("#42"));
+    let issue = states.iter().find(|s| s.link.kind == LinkKind::Issue).expect("the issue is linked");
+    assert_eq!((issue.link.key.as_str(), issue.link.title.as_str()), ("#42", "Search is slow"));
+    assert_eq!(issue.link.url, "https://github.com/acme/widgets/issues/42");
+    assert!(issue.link.manual);
+    w.wait("the link on the thread", |w| w.threads.get(&thread).is_some_and(|t| t.links.iter().any(|l| l.key == "#42")));
+    // Linking it again changes nothing; an unknown issue says why.
+    assert_eq!(links(&w, link("42")).iter().filter(|s| s.link.kind == LinkKind::Issue).count(), 1);
+    assert!(w.forge(link("43")).unwrap_err().contains("43"));
+}

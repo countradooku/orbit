@@ -403,3 +403,17 @@ fn comments_page_back_from_the_newest() {
     let (oldest, more) = comment_page(comments, 2);
     assert_eq!((oldest.len(), more), (10, false));
 }
+
+#[tokio::test]
+async fn a_busy_background_watch_leaves_foreground_slots_free() {
+    let forge = Forge::default();
+    // The watch polls as hard as it can: every background slot is taken.
+    let busy = forge.permits_for(true).acquire_many_owned(BACKGROUND_PROCESSES as u32).await.unwrap();
+    assert_eq!(forge.permits_for(true).available_permits(), 0);
+    // A read someone waits on still has all of its slots.
+    let foreground = forge.permits_for(false);
+    assert_eq!(foreground.available_permits(), MAX_PROCESSES);
+    let reads = tokio::time::timeout(Duration::from_millis(200), foreground.acquire_many(MAX_PROCESSES as u32)).await;
+    assert!(reads.is_ok(), "a foreground read waited on the background watch");
+    drop(busy);
+}

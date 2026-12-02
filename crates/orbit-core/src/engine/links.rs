@@ -241,7 +241,8 @@ impl Orchestrator {
             ForgeCommand::Links { thread, .. }
             | ForgeCommand::Link { thread, .. }
             | ForgeCommand::Unlink { thread, .. }
-            | ForgeCommand::Watch { thread, .. } => *thread,
+            | ForgeCommand::Watch { thread, .. }
+            | ForgeCommand::LinkIssue { thread, .. } => *thread,
             _ => return Outcome::Ready(Err("not a link command".into())),
         };
         let Some(t) = self.store.thread(thread).cloned() else {
@@ -278,6 +279,32 @@ impl Orchestrator {
                 .await?;
                 link_states(&service, &config, &git, repo.as_deref(), &tx, thread, false).await
             })),
+            ForgeCommand::LinkIssue { project, tracker, key, .. } => {
+                // The issue's repository: the project named, else the thread's.
+                let path = match project.map(|p| self.project_path(p)).transpose() {
+                    Ok(path) => path.or_else(|| repo.clone()),
+                    Err(e) => return Outcome::Ready(Err(e)),
+                };
+                Outcome::Deferred(Box::pin(async move {
+                    let detail = service.issue(&config, &git, path.as_deref(), tracker, &key, false).await.map_err(|e| e.to_string())?;
+                    if detail.issue.url.is_empty() {
+                        return Err(format!("{} has no address to link.", detail.issue.key));
+                    }
+                    let link = ThreadLink {
+                        kind: LinkKind::Issue,
+                        url: detail.issue.url.clone(),
+                        key: detail.issue.key.clone(),
+                        title: detail.issue.title.clone(),
+                        manual: true,
+                    };
+                    on_engine(&tx, move |o| {
+                        o.add_link(thread, link);
+                        Ok(Reply::Done)
+                    })
+                    .await?;
+                    link_states(&service, &config, &git, repo.as_deref(), &tx, thread, false).await
+                }))
+            }
             ForgeCommand::Unlink { url, .. } => {
                 self.update_thread(thread, |t| t.links.retain(|l| l.url != url));
                 self.set_watch(thread, &url, false);

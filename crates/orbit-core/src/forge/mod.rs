@@ -53,6 +53,10 @@ pub use time::parse_ms as parse_time;
 
 /// Host CLI processes running at once, across all repositories.
 const MAX_PROCESSES: usize = 4;
+/// Host CLI processes the background pull request watch may run at once.
+/// They come from a pool of their own, so a watch poll (a GitLab merge
+/// request read is three calls) never delays a read someone is waiting on.
+const BACKGROUND_PROCESSES: usize = 2;
 /// A refresh request is ignored for data younger than this, so a burst of
 /// focus events costs one request.
 const MIN_REFRESH: Duration = Duration::from_secs(5);
@@ -492,12 +496,18 @@ struct State {
 #[derive(Clone)]
 pub struct Forge {
     permits: Arc<Semaphore>,
+    /// The background watch's own slots, apart from `permits`.
+    background: Arc<Semaphore>,
     state: Arc<Mutex<State>>,
 }
 
 impl Default for Forge {
     fn default() -> Self {
-        Self { permits: Arc::new(Semaphore::new(MAX_PROCESSES)), state: Arc::default() }
+        Self {
+            permits: Arc::new(Semaphore::new(MAX_PROCESSES)),
+            background: Arc::new(Semaphore::new(BACKGROUND_PROCESSES)),
+            state: Arc::default(),
+        }
     }
 }
 
@@ -541,6 +551,16 @@ impl Forge {
     }
 
     async fn host(&self, config: &ForgeConfig, at: &Located) -> Result<Arc<dyn ForgeHost>, ForgeError> {
+        self.host_on(config, at, false).await
+    }
+
+    /// The process slots a call takes: the background watch's own, or the
+    /// shared ones.
+    fn permits_for(&self, background: bool) -> Arc<Semaphore> {
+        if background { self.background.clone() } else { self.permits.clone() }
+    }
+
+    async fn host_on(&self, config: &ForgeConfig, at: &Located, background: bool) -> Result<Arc<dyn ForgeHost>, ForgeError> {
         let kind = at.repo.kind;
         let settings = config.host_settings(kind, &at.repo.host).cloned().unwrap_or_default();
         if settings.disabled {
@@ -550,7 +570,7 @@ impl Forge {
             "" => None,
             t => Some(crate::secrets::resolve_async(t).await.map_err(ForgeError::NotConfigured)?),
         };
-        let (repo, root, permits) = (at.repo.clone(), at.root.clone(), self.permits.clone());
+        let (repo, root, permits) = (at.repo.clone(), at.root.clone(), self.permits_for(background));
         Ok(match kind {
             ForgeKind::GitHub => {
                 let gh = config.program(kind)?;
@@ -819,8 +839,20 @@ impl Forge {
         number: u64,
         refresh: bool,
     ) -> Result<Fresh<PullRequestDetail>, ForgeError> {
+        self.pull_request_on(config, git, path, number, refresh, false).await
+    }
+
+    async fn pull_request_on(
+        &self,
+        config: &ForgeConfig,
+        git: &Git,
+        path: &Path,
+        number: u64,
+        refresh: bool,
+        background: bool,
+    ) -> Result<Fresh<PullRequestDetail>, ForgeError> {
         let at = self.locate(git, path).await?;
-        let host = self.host(config, &at).await?;
+        let host = self.host_on(config, &at, background).await?;
         let key = Key::Pr(at.root.clone(), number);
         let ttl = match self.peek(&key) {
             Some(Cached::Pr(d)) if d.pr.state.is_open() && (d.pr.checks.pending > 0 || d.mergeable == Mergeability::Unknown) => {
@@ -836,11 +868,12 @@ impl Forge {
 
     /// A pull request read from the host now, whatever is cached (the
     /// pull request watch, which spaces its reads itself). Rate limits
-    /// still apply.
+    /// still apply. Its host calls take the background slots, so they
+    /// never hold up a read someone is waiting on.
     pub async fn pull_request_fresh(&self, config: &ForgeConfig, git: &Git, path: &Path, number: u64) -> Result<PullRequestDetail, ForgeError> {
         let at = self.locate(git, path).await?;
         self.state.lock().unwrap().cache.remove(&Key::Pr(at.root.clone(), number));
-        let fresh = self.pull_request(config, git, path, number, true).await?;
+        let fresh = self.pull_request_on(config, git, path, number, true, true).await?;
         match fresh.stale {
             // Served from before because the host refused: not news.
             Some(why) => Err(ForgeError::Offline(why)),

@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogClose};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::WindowExt as _;
@@ -194,7 +195,7 @@ pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut 
                     this.set_all_projects(all, cx)
                 })),
         );
-    let shown = view.visible_prs_in(cx);
+    let shown = view.visible_prs();
     let body = match (&view.prs.value, &view.prs.error) {
         (None, Some(error)) => {
             ui::empty_state(Icon::new(IconName::CircleAlert), format!("Couldn’t load {noun}s"), error.clone(), None, cx).into_any_element()
@@ -222,24 +223,25 @@ pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut 
         (Some(list), _) if shown.is_empty() => ui::empty_state(
             Icon::new(Lucide::ListFilter),
             format!("None of {} match", list.items.len()),
-            "The filters hide every one in this list.",
+            "The search and filters hide every one in this list.",
             Some(
                 Button::new("forge-refine-clear-empty")
                     .outline()
                     .label("Clear filters")
-                    .on_click(cx.listener(|this, _, _, cx| this.set_refine(Refine::default(), cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.clear_pr_filters(window, cx)))
                     .into_any_element(),
             ),
             cx,
         )
         .into_any_element(),
-        (Some(_), _) => uniform_list("forge-pr-rows", view.rows(cx).len(), cx.processor(ForgeView::render_pr_rows))
+        (Some(_), _) => uniform_list("forge-pr-rows", view.rows().len(), cx.processor(ForgeView::render_pr_rows))
             .track_scroll(&view.scroll)
             .flex_1()
             .into_any_element(),
     };
     let total = view.prs.value.as_ref().map_or(0, |l| l.items.len());
-    let summary = (!view.refine.is_empty() && !shown.is_empty()).then(|| {
+    let narrowed = !view.refine.is_empty() || !view.pr_search.is_empty() || view.url_target.is_some();
+    let summary = (narrowed && !shown.is_empty() && view.checked.is_empty()).then(|| {
         h_flex()
             .flex_none()
             .px_3()
@@ -253,7 +255,7 @@ pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut 
                     .xsmall()
                     .ghost()
                     .label("Clear")
-                    .on_click(cx.listener(|this, _, _, cx| this.set_refine(Refine::default(), cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.clear_pr_filters(window, cx))),
             )
     });
     let more = view.prs.value.as_ref().is_some_and(|l| l.more).then(|| {
@@ -286,6 +288,7 @@ pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut 
             .drag_over::<DraggedPr>(|style, _, _, cx| style.border_color(cx.theme().danger).text_color(cx.theme().danger))
             .on_drop(cx.listener(|this, dragged: &DraggedPr, window, cx| this.close_dropped(dragged, window, cx)))
     });
+    let batch = (!view.checked.is_empty()).then(|| batch_bar(view, cx));
     let list = v_flex()
         .size_full()
         .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, _, cx| {
@@ -297,11 +300,53 @@ pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut 
         .child(filters)
         .child(search)
         .children(summary)
+        .children(batch)
         .child(body)
         .children(more)
         .children(close_zone);
     let detail = super::detail::render(view, window, cx);
     split(view, "forge-prs", list, detail, cx)
+}
+
+/// What the ticked pull requests can do together: close them all.
+fn batch_bar(view: &ForgeView, cx: &mut Context<ForgeView>) -> Div {
+    let theme = cx.theme();
+    let count = view.checked.len();
+    let items = view.prs.value.as_ref().map(|l| l.items.as_slice()).unwrap_or(&[]);
+    // Only open ones close; one that is already closed or merged holds the button.
+    let all_open = view.checked.iter().all(|n| items.iter().any(|p| p.number == *n && p.state.is_open()));
+    h_flex()
+        .flex_none()
+        .mx_3()
+        .mb_1()
+        .px_2()
+        .py_1()
+        .gap_1()
+        .rounded(theme.radius)
+        .bg(theme.muted)
+        .text_xs()
+        .child(div().flex_1().child(format!("{count} selected")))
+        .child(
+            Button::new("forge-batch-close")
+                .xsmall()
+                .outline()
+                .icon(Icon::new(IconName::CircleX))
+                .label("Close…")
+                .loading(view.busy == Some("batch"))
+                .disabled(!all_open || view.busy.is_some())
+                .tooltip(if all_open { "Close every selected one without merging" } else { "Only open ones can be closed" })
+                .on_click(cx.listener(|this, _, window, cx| this.close_checked(window, cx))),
+        )
+        .child(
+            Button::new("forge-batch-clear")
+                .xsmall()
+                .ghost()
+                .label("Clear")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.checked.clear();
+                    cx.notify();
+                })),
+        )
 }
 
 /// The labels and authors in the list, for the filter menu.
@@ -417,8 +462,8 @@ const ROW_HEIGHT: f32 = 52.;
 
 impl ForgeView {
     /// The rows on show: section headers when grouped, else pull requests.
-    fn rows(&self, cx: &App) -> Vec<order::Row> {
-        let shown = self.visible_prs_in(cx);
+    fn rows(&self) -> Vec<order::Row> {
+        let shown = self.visible_prs();
         if self.grouped { order::grouped(&shown, &self.me()) } else { (0..shown.len()).map(order::Row::Pr).collect() }
     }
 
@@ -426,10 +471,11 @@ impl ForgeView {
         let theme = cx.theme().clone();
         let now = now_ms();
         let sigil = self.forge_kind().review_sigil();
-        let rows = self.rows(cx);
-        let shown: Vec<PullRequest> = self.visible_prs_in(cx).into_iter().cloned().collect();
+        let rows = self.rows();
+        let shown: Vec<PullRequest> = self.visible_prs().into_iter().cloned().collect();
         let all: Vec<PullRequest> = self.prs.value.as_ref().map(|l| l.items.clone()).unwrap_or_default();
         let (shift, busy) = (self.shift, self.busy.is_some());
+        let ticking = !self.checked.is_empty();
         rows[range.start.min(rows.len())..range.end.min(rows.len())]
             .iter()
             .map(|row| match row {
@@ -450,6 +496,7 @@ impl ForgeView {
                     let pr = shown[*ix].clone();
                     let number = pr.number;
                     let selected = self.selected_pr == Some(number);
+                    let ticked = self.checked.contains(&number);
                     let stacked = orbit_core::forge::stack::parent(&all, &pr).map(|p| p.number);
                     let project = if self.all_projects {
                         self.sources.get(&pr.url).and_then(|p| self.app.read(cx).state().projects.iter().find(|x| x.id == *p).map(|x| x.name.clone()))
@@ -484,10 +531,24 @@ impl ForgeView {
                                 .when(pr.state.is_open(), |el| {
                                     el.on_drag(drag, |d: &DraggedPr, _, _, cx| cx.new(|_| DraggedPrPreview(d.title.clone())))
                                 })
+                                // Cmd-click (Ctrl elsewhere) ticks it for a
+                                // change to several (one project's only);
+                                // while any is ticked, a click ticks.
                                 .on_click(cx.listener({
                                     let pr = pr.clone();
-                                    move |this, _, _, cx| this.select_listed(&pr, cx)
+                                    move |this, event: &ClickEvent, _, cx| {
+                                        let tick = !this.checked.is_empty() || event.modifiers().secondary(cx);
+                                        if tick && !this.all_projects {
+                                            this.toggle_checked(number, cx);
+                                        } else {
+                                            this.select_listed(&pr, cx);
+                                        }
+                                    }
                                 }))
+                                .when(ticking, |el| {
+                                    // Shows the state; the row's click ticks it.
+                                    el.child(div().pt_0p5().child(Checkbox::new(("forge-pr-tick", number)).checked(ticked)))
+                                })
                                 .child(div().pt_0p5().child(glyph::pull_request(("forge-pr-glyph", number), &pr, cx)))
                                 .child(
                                     v_flex()

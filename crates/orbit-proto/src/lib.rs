@@ -154,7 +154,11 @@ pub use workspace::*;
 /// requests and issues, remote and workflows), one step each from 35.
 /// The file preview package adds `FileBody::Text::not_utf8`; it leaves the
 /// number to the merge.
-pub const PROTOCOL_VERSION: u16 = 45;
+/// Version 46, the T3 pull requests and issues package: one change to
+/// several pull requests (`ForgeCommand::UpdateMany`, `ForgeReply::Batch`
+/// with `BatchOutcome`) and an issue linked to an existing thread
+/// (`ForgeCommand::LinkIssue`).
+pub const PROTOCOL_VERSION: u16 = 46;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";
