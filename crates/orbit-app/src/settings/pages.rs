@@ -138,12 +138,33 @@ pub(super) fn general(app: &Entity<crate::app_state::AppState>) -> SettingPage {
                 })
                 .keywords(["quit", "hold", "double", "press", "ctrl+q", "cmd+q", "accident"]),
             ]),
+            labs_group(),
             crate::host::settings_group(),
         ])
         .groups(crate::display::settings_groups())
         .groups(crate::url_scheme::settings_groups())
         .groups(crate::thread::browser::settings_groups())
         .group(crate::cli_install::settings_group())
+}
+
+/// Experimental features, off until switched on (T3 Code's Labs).
+fn labs_group() -> SettingGroup {
+    SettingGroup::new()
+        .title("Labs")
+        .description("Features still taking shape. Each is off until you switch it on.")
+        .items([
+            SettingItem::new("Workflows", switch(|s| s.labs.workflows, |s, v| s.labs.workflows = v, false))
+                .description("Durable runs of several steps that can ask you questions on the way, in the title bar beside Automations. Shown anyway while this host has workflows.")
+                .managed("labs.workflows")
+                .keywords(["labs", "experimental", "workflow", "pipeline"]),
+            SettingItem::new(
+                "Prompt suggestions",
+                SettingField::switch(|cx| crate::prefs::get(cx).suggest_prompts, |v, cx| crate::prefs::update(cx, |p| p.suggest_prompts = v))
+                    .default_value(false),
+            )
+            .description("After a turn, a guess at your next message shows greyed in the empty composer; Tab takes it. Each guess spends a little of the agent’s usage. The same switch as in Composer.")
+            .keywords(["labs", "experimental", "suggest", "next prompt", "autocomplete"]),
+        ])
 }
 
 pub(super) fn chat() -> SettingPage {

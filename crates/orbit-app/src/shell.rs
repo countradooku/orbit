@@ -1680,7 +1680,9 @@ impl Workspace {
                             .tooltip_with_action("Scheduled and triggered runs", &GoAutomations, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(GoAutomations), cx)),
                     )
-                    .child({
+                    // Workflows are a Labs feature: shown once switched on,
+                    // or while the host has workflows.
+                    .when(workflows_shown(&self.app, cx), |el| el.child({
                         let needs = self.app.read(cx).state().workflows_needing_you();
                         Button::new("title-workflows")
                             .ghost()
@@ -1690,7 +1692,7 @@ impl Workspace {
                             .selected(self.route == Route::Workflows)
                             .tooltip_with_action("Durable multi-step runs", &crate::workflows::GoWorkflows, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::workflows::GoWorkflows), cx))
-                    })
+                    }))
                 })
                 .when(in_settings && !in_guide, |el| {
                     el.child(
@@ -2041,6 +2043,13 @@ impl Render for Workspace {
             .children(crate::voice::floating_pill(cx))
             .children(crate::quit_key::overlay(cx))
     }
+}
+
+/// Whether the title bar offers Workflows: Settings › General › Labs ›
+/// Workflows, or the host has workflow files or runs already.
+fn workflows_shown(app: &Entity<AppState>, cx: &App) -> bool {
+    let state = app.read(cx).state();
+    settings::get(cx).labs.workflows || !state.workflows.is_empty() || !state.workflow_runs.is_empty()
 }
 
 // ── Quitting ─────────────────────────────────────────────────────────────
