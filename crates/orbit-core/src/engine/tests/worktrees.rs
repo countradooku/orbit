@@ -351,3 +351,127 @@ fn a_tested_command_runs_once_in_the_project_folder_with_its_environment() {
     assert_eq!(ok.code, Some(0));
     assert_eq!(h.engine.call(Command::Workspace(WorkspaceCommand::TryCommand { project, command: "  ".into() })).recv().unwrap(), Err("Enter a command to test.".into()));
 }
+
+/// The agent's environment from an `env` turn (see the fake agent).
+fn agent_env(h: &mut Harness, id: ThreadId, dir: &Path) -> Vec<(String, String)> {
+    let _ = std::fs::remove_file(dir.join("agent-env.txt"));
+    turn(h, id, "env");
+    std::fs::read_to_string(dir.join("agent-env.txt"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
+        .collect()
+}
+
+fn env_var<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+fn no_overlap(blocks: &[(u16, u16)]) {
+    for (i, x) in blocks.iter().enumerate() {
+        for y in &blocks[i + 1..] {
+            assert!(x.0 + x.1 <= y.0 || y.0 + y.1 <= x.0, "port blocks overlap: {blocks:?}");
+        }
+    }
+}
+
+#[test]
+fn every_thread_has_its_own_port_block_not_only_worktrees() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    let mut h = Harness::new();
+    let project = add_project(&h, repo.path());
+    h.call(Command::Workspace(WorkspaceCommand::SetConfig { project, config: Box::new(ProjectConfig { ports: 4, ..Default::default() }) }));
+
+    // Two threads in the project's checkout, and one with no project.
+    let a = create_at(&h, project, ThreadPlace::Checkout);
+    let b = create_at(&h, project, ThreadPlace::Checkout);
+    let loose = h.new_thread();
+    h.wait("ports", |h| [a, b, loose].iter().all(|id| h.thread(*id).workspace.port_base.is_some()));
+    let port = |h: &Harness, id: ThreadId| h.thread(id).workspace.port_base.unwrap();
+    let (pa, pb, pl) = (port(&h, a), port(&h, b), port(&h, loose));
+    no_overlap(&[(pa, 4), (pb, 4), (pl, 10)]);
+
+    // The agent gets them.
+    let env = agent_env(&mut h, a, repo.path());
+    assert_eq!(env_var(&env, "PORT"), Some(pa.to_string().as_str()));
+    assert_eq!(env_var(&env, "ORBIT_PORT_BASE"), Some(pa.to_string().as_str()));
+    assert_eq!(env_var(&env, "ORBIT_PORT_COUNT"), Some("4"));
+
+    // A worktree's block avoids the checkout threads' blocks.
+    let w = create_at(&h, project, ThreadPlace::NewWorktree { base: None });
+    let tree = ready_worktree(&mut h, w);
+    let pw = port(&h, w);
+    no_overlap(&[(pa, 4), (pb, 4), (pl, 10), (pw, 4)]);
+    let env = agent_env(&mut h, w, &tree);
+    assert_eq!(env_var(&env, "PORT"), Some(pw.to_string().as_str()));
+
+    // A fork gets a block of its own.
+    turn(&mut h, b, "hello");
+    let Reply::Timeline { items, .. } = h.call(Command::OpenThread { id: b }) else { panic!() };
+    let Reply::Thread(fork) = h.call(Command::ForkThread { id: b, at: items[0].id }) else { panic!() };
+    h.wait("the fork", |h| h.threads.contains_key(&fork));
+    let pf = port(&h, fork);
+    no_overlap(&[(pa, 4), (pb, 4), (pl, 10), (pw, 4), (pf, 4)]);
+}
+
+#[test]
+fn a_thread_that_leaves_its_worktree_gets_ports_of_its_own() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    let mut h = Harness::new();
+    let project = add_project(&h, repo.path());
+    let id = create_at(&h, project, ThreadPlace::NewWorktree { base: Some("no-such-branch".into()) });
+    h.wait_for("the failure", SLOW, |h| matches!(h.thread(id).status, ThreadStatus::Failed { .. }));
+    assert_eq!(h.thread(id).workspace.port_base, None, "no block while the worktree was being made");
+    h.call(Command::Workspace(WorkspaceCommand::WorkLocally { thread: id }));
+    h.wait("ports", |h| h.thread(id).workspace.port_base.is_some());
+    let env = agent_env(&mut h, id, repo.path());
+    assert_eq!(env_var(&env, "PORT").map(str::to_owned), h.thread(id).workspace.port_base.map(|p| p.to_string()));
+}
+
+#[test]
+fn worktreeinclude_files_are_copied_into_a_new_worktree_and_named() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    std::fs::write(repo.path().join(".gitignore"), ".env*\nlocal/\n").unwrap();
+    std::fs::write(repo.path().join(".worktreeinclude"), ".env*\n!.env.example\n").unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "ignore"]);
+    std::fs::write(repo.path().join(".env"), "SECRET=1\n").unwrap();
+    std::fs::write(repo.path().join(".env.example"), "SECRET=\n").unwrap();
+    std::fs::create_dir_all(repo.path().join("local")).unwrap();
+    std::fs::write(repo.path().join("local/config.json"), "{}").unwrap();
+    let mut h = Harness::new();
+    let project = add_project(&h, repo.path());
+    // The project's own shared files add to the repository's list.
+    let config = ProjectConfig { include: vec!["local/".into()], ..Default::default() };
+    h.call(Command::Workspace(WorkspaceCommand::SetConfig { project, config: Box::new(config) }));
+
+    let id = create_at(&h, project, ThreadPlace::NewWorktree { base: None });
+    let tree = ready_worktree(&mut h, id);
+    assert_eq!(std::fs::read_to_string(tree.join(".env")).unwrap(), "SECRET=1\n");
+    assert!(tree.join("local/config.json").exists());
+    assert!(!tree.join(".env.example").exists(), "negated patterns stay out");
+    h.wait("the notice", |h| {
+        h.items.values().any(|i| matches!(&i.body, ItemBody::Notice { text, .. } if text.starts_with("Copied 2 files") && text.contains(".env")))
+    });
+}
+
+#[test]
+fn a_worktrees_size_is_measured_and_other_folders_are_refused() {
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    let mut h = Harness::new();
+    let project = add_project(&h, repo.path());
+    let id = create_at(&h, project, ThreadPlace::NewWorktree { base: None });
+    let tree = ready_worktree(&mut h, id);
+    std::fs::write(tree.join("big.bin"), vec![0u8; 64 * 1024]).unwrap();
+    let size = |path: String| h.engine.call(Command::Workspace(WorkspaceCommand::WorktreeSize { path })).recv().unwrap();
+    match size(tree.display().to_string()) {
+        Ok(Reply::Workspace(WorkspaceReply::Size(bytes))) => assert!(bytes >= 64 * 1024, "{bytes}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(size(repo.path().display().to_string()).is_err(), "the project folder is no worktree");
+    assert!(size("/".into()).is_err());
+}

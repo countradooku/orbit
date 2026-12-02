@@ -240,6 +240,10 @@ struct Move {
 }
 
 const MOVE_DURATION: Duration = Duration::from_millis(220);
+
+/// How long a worktree's measured size is shown before the peek measures
+/// it again.
+const SIZE_FRESH: Duration = Duration::from_secs(60);
 /// The farthest a row travels: a jump across the whole list reads as a
 /// short glide in the right direction instead of a streak.
 const MAX_TRAVEL: f32 = 6.0;
@@ -333,6 +337,9 @@ pub struct Sidebar {
     selection: Selection,
     /// The thread whose peek is open, with its timeline held.
     peeking: Option<ThreadId>,
+    /// Worktree sizes on disk the peek measured, by folder, with when; a
+    /// folder is measured again after [`SIZE_FRESH`].
+    worktree_sizes: HashMap<String, (u64, Instant)>,
     reply: Entity<InputState>,
     /// The sidebar as an F6 region.
     focus: FocusHandle,
@@ -423,6 +430,7 @@ impl Sidebar {
             stale: false,
             selection: Selection::default(),
             peeking: None,
+            worktree_sizes: HashMap::new(),
             reply,
             focus: cx.focus_handle(),
             row_focus: HashMap::new(),
@@ -1020,6 +1028,7 @@ impl Sidebar {
                 self.app.update(cx, |app, _| app.release_timeline(old));
             }
             self.app.update(cx, |app, cx| app.retain_timeline(id, cx));
+            self.measure_worktree(id, cx);
             let placeholder = match self.app.read(cx).state().threads.get(&id) {
                 Some(t) => match t.pending.first().map(|p| &p.request.kind) {
                     Some(RequestKind::Question { .. }) => "Answer…",
@@ -1038,6 +1047,24 @@ impl Sidebar {
             self.app.update(cx, |app, _| app.release_timeline(id));
         }
         cx.notify();
+    }
+
+    /// Measures the peeked thread's worktree on disk, off the engine thread,
+    /// unless it was measured a moment ago.
+    fn measure_worktree(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        let Some(path) = self.app.read(cx).state().threads.get(&id).and_then(|t| t.workspace.worktree.clone()) else { return };
+        if self.worktree_sizes.get(&path).is_some_and(|(_, at)| at.elapsed() < SIZE_FRESH) {
+            return;
+        }
+        let task = self.app.update(cx, |app, cx| app.call(Command::Workspace(WorkspaceCommand::WorktreeSize { path: path.clone() }), cx));
+        cx.spawn(async move |this, cx| {
+            let Ok(Reply::Workspace(WorkspaceReply::Size(bytes))) = task.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                this.worktree_sizes.insert(path, (bytes, Instant::now()));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn send_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1065,7 +1092,8 @@ impl Sidebar {
         let Some(thread) = state.threads.get(&id) else { return div().into_any_element() };
         let (status, color) = status_line(thread, state, theme, now_ms());
         // At rest the status line names the model already.
-        let details: Vec<_> = peek_details(thread, state).into_iter().filter(|(_, text, _)| *text != status).collect();
+        let size = thread.workspace.worktree.as_ref().and_then(|p| self.worktree_sizes.get(p)).map(|(bytes, _)| *bytes);
+        let details: Vec<_> = peek_details(thread, state, size).into_iter().filter(|(_, text, _)| *text != status).collect();
         let latest = state.timeline(id).and_then(|timeline| {
             timeline.items().iter().rev().find_map(|item| match &item.body {
                 ItemBody::Assistant { text } if !text.trim().is_empty() => Some(tail(text, 6, 480)),
@@ -1606,21 +1634,26 @@ impl Sidebar {
     }
 }
 
-/// The peek's facts about a thread: its model, branch and worktree, pull
-/// requests and issues, agents in its terminals and in the background, and
-/// the last error (marked `true`).
-fn peek_details(thread: &Thread, state: &orbit_net::state::ClientState) -> Vec<(Lucide, String, bool)> {
+/// The peek's facts about a thread: its model, branch and worktree (with
+/// its size on disk, once measured), its ports, pull requests and issues,
+/// agents in its terminals and in the background, and the last error
+/// (marked `true`).
+fn peek_details(thread: &Thread, state: &orbit_net::state::ClientState, worktree_bytes: Option<u64>) -> Vec<(Lucide, String, bool)> {
     let mut out = vec![(Lucide::Sparkle, ui::model_label(&thread.config, &state.providers), false)];
+    let size = worktree_bytes.map(|b| format!(" · {}", crate::format::bytes(b))).unwrap_or_default();
     if let Some(branch) = &thread.workspace.branch {
         let project = thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p));
         let line = match (&thread.workspace.worktree, project) {
-            (Some(path), _) => format!("{branch} · worktree {}", short_path(path)),
+            (Some(path), _) => format!("{branch} · worktree {}{size}", short_path(path)),
             (None, Some(_)) => format!("{branch} · project folder"),
             (None, None) => branch.clone(),
         };
         out.push((Lucide::GitBranch, line, false));
     } else if let Some(path) = &thread.workspace.worktree {
-        out.push((Lucide::FolderTree, short_path(path), false));
+        out.push((Lucide::FolderTree, format!("{}{size}", short_path(path)), false));
+    }
+    if let Some(port) = thread.workspace.port_base {
+        out.push((Lucide::Plug, format!("Port {port}"), false));
     }
     for link in &thread.links {
         let icon = match link.kind {
@@ -2063,5 +2096,21 @@ mod tests {
     fn peeks_show_the_end_of_a_reply() {
         assert_eq!(tail("a\n\nb\nc\nd", 2, 100), "c\nd");
         assert_eq!(tail("abcdef", 1, 3), "…cdef");
+    }
+
+    #[test]
+    fn peeks_name_a_worktrees_size_once_measured_and_every_threads_port() {
+        let state = orbit_net::state::ClientState::default();
+        let thread = Thread {
+            workspace: Workspace { branch: Some("orbit/x".into()), worktree: Some("/w/x".into()), port_base: Some(41_010) },
+            ..Default::default()
+        };
+        let texts = |bytes| super::peek_details(&thread, &state, bytes).into_iter().map(|(_, t, _)| t).collect::<Vec<_>>();
+        assert!(texts(None).contains(&"orbit/x · worktree /w/x".to_owned()), "{:?}", texts(None));
+        assert!(texts(Some(2_500_000)).contains(&"orbit/x · worktree /w/x · 2.5 MB".to_owned()), "{:?}", texts(Some(2_500_000)));
+        assert!(texts(None).contains(&"Port 41010".to_owned()));
+        // A thread in the project's checkout has its own ports too.
+        let local = Thread { workspace: Workspace { port_base: Some(41_020), ..Default::default() }, ..Default::default() };
+        assert!(super::peek_details(&local, &state, None).iter().any(|(_, t, _)| t == "Port 41020"));
     }
 }

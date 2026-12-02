@@ -36,7 +36,14 @@ pub enum Internal {
     /// A snooze timer fired.
     SnoozeEnded { thread: ThreadId, until: u64 },
     /// A thread's worktree finished setting up (or failed to).
-    WorktreeReady { thread: ThreadId, result: Result<Workspace, String>, setup_log: Option<String> },
+    WorktreeReady {
+        thread: ThreadId,
+        result: Result<Workspace, String>,
+        setup_log: Option<String>,
+        /// Files copied in from the checkout (`.worktreeinclude` and the
+        /// project's shared files).
+        copied: Vec<String>,
+    },
     /// Review engine results (live refresh, conflicts).
     Review(super::review::ReviewInternal),
     /// A generated title for a thread still titled `seed`.
@@ -721,7 +728,7 @@ impl Orchestrator {
                     self.unload_timeline(thread);
                 }
             }
-            Internal::WorktreeReady { thread, result, setup_log } => self.worktree_ready(thread, result, setup_log),
+            Internal::WorktreeReady { thread, result, setup_log, copied } => self.worktree_ready(thread, result, setup_log, copied),
             Internal::SnoozeEnded { thread, until } => {
                 // Ignore timers for snoozes that were changed since.
                 if self.store.thread(thread).is_some_and(|t| t.snoozed_until == Some(until)) {
@@ -1003,6 +1010,8 @@ impl Orchestrator {
             return Err("A worktree needs a project: pick one first.".into());
         }
         let now = now_ms();
+        // A worktree brings its own ports.
+        let port_base = if worktree { None } else { self.new_port_block(project) };
         let thread = Thread {
             id: ThreadId::new(),
             project,
@@ -1016,6 +1025,7 @@ impl Orchestrator {
             // on, so a switch behind its back can be pointed out.
             workspace: Workspace {
                 branch: project_record.as_ref().filter(|_| !worktree).and_then(|p| super::git_actions::head_branch(Path::new(&p.path))),
+                port_base,
                 ..Default::default()
             },
             ..Default::default()
@@ -1174,6 +1184,7 @@ impl Orchestrator {
             project: source.project,
             title: format!("{} (fork)", display_title(&source)),
             config: source.config.clone(),
+            workspace: Workspace { port_base: self.new_port_block(source.project), ..Default::default() },
             created_ms: now,
             updated_ms: now,
             parent: Some(id),
@@ -1354,13 +1365,13 @@ impl Orchestrator {
         if self.runtimes.get(&thread_id).is_some_and(|r| r.session.is_some()) {
             return Ok(());
         }
+        self.ensure_ports(thread_id);
         let thread = self.store.thread(thread_id).cloned().ok_or("That thread no longer exists.")?;
         let cwd = self.workspace_dir(&thread);
         let launch = self.launch_of(&self.instance_of(&thread.config));
         let (binary, args, mut env) = (launch.binary, launch.args, launch.env);
         if let Some(port) = thread.workspace.port_base {
-            env.push(("PORT".to_owned(), port.to_string()));
-            env.push(("ORBIT_PORT_BASE".to_owned(), port.to_string()));
+            env.extend(self.port_env(thread.project, port));
         }
         // Lets `orbit` and `orbit mcp` inside the agent find this engine and
         // know which thread they act for (never the access token).

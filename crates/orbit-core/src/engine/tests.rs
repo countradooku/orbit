@@ -161,6 +161,13 @@ fn fake_launcher() -> Launcher {
                                 });
                                 finish(&emit);
                             }
+                            "env" => {
+                                // What the session was started with, as NAME=value lines.
+                                let lines: String = spec.env.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+                                std::fs::write(spec.cwd.join("agent-env.txt"), lines).unwrap();
+                                emit(AgentEvent::BlockDone { block: block.clone(), kind: BlockKind::Text, text: "env".into() });
+                                finish(&emit);
+                            }
                             "crash" => {
                                 emit(AgentEvent::Exited { error: Some("boom".into()) });
                                 return;
