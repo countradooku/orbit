@@ -23,6 +23,8 @@ pub(super) fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
         .description("The agent CLIs Orbit runs. Each one switched on is offered in the model picker.")
         .resettable(false)
         .groups(groups)
+        .group(super::agent_prefs::models_group(app, cx))
+        .groups(super::agent_prefs::tools_groups(app))
         .group(more_group(app, missing))
 }
 

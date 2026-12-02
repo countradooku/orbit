@@ -19,10 +19,10 @@ use super::{get, update};
 
 // ── Pages ────────────────────────────────────────────────────────────────
 
-pub(super) fn general() -> SettingPage {
+pub(super) fn general(app: &Entity<crate::app_state::AppState>) -> SettingPage {
     SettingPage::new(nav::GENERAL)
         .groups([
-            SettingGroup::new().title("New threads").item(
+            SettingGroup::new().title("New threads").items(super::agent_prefs::new_thread_items(app)).item(
                 SettingItem::new(
                     "Access",
                     choice(
@@ -83,7 +83,8 @@ pub(super) fn general() -> SettingPage {
                 )
                 .managed("activity")
                 .keywords(["battery", "power", "performance", "polling", "profile", "energy"]),
-            ]),
+            ])
+            .items(super::agent_prefs::power_items(app)),
             SettingGroup::new().title("Confirmations").items([
                 SettingItem::new(
                     "Confirm before deleting a thread",

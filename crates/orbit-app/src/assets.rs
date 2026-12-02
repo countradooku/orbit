@@ -65,6 +65,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     ExternalLink, Table,
     // Thread views: the right panel, viewed images, details.
     PanelRight, Images, GripVertical, Accessibility,
+    // Hosts: what a host is drawn as (Settings › Hosts › Icon).
+    Square, PcCase,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

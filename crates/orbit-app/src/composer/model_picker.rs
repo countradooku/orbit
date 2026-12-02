@@ -86,13 +86,14 @@ impl ModelPicker {
         &self,
         config: &ThreadConfig,
         app: &Entity<AppState>,
+        listed: Vec<ProviderInfo>,
         _: &mut Window,
         cx: &mut Context<Composer>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let state = app.read(cx).state();
         let (name, extras) = model_summary(config, &state.providers, crate::settings::get(cx).chat.effort);
-        let providers: Rc<Vec<ProviderInfo>> = Rc::new(state.providers.clone());
+        let providers: Rc<Vec<ProviderInfo>> = Rc::new(listed);
         let favourites: Rc<Vec<FavouriteModel>> = Rc::new(crate::prefs::get(cx).favourite_models.clone());
         let config = config.clone();
         let this = cx.weak_entity();
@@ -152,6 +153,16 @@ struct MenuView {
 }
 
 impl Composer {
+    /// The agents and models the picker lists: agents switched off for the
+    /// thread's project left out, and each agent's models in the order
+    /// Settings › Agents › Models in the picker gives, without the hidden
+    /// ones. The thread's own agent and model always stay.
+    pub(super) fn picker_providers(&self, cx: &App) -> Vec<ProviderInfo> {
+        let state = self.app.read(cx).state();
+        let project = self.thread_id().and_then(|t| state.threads.get(&t)).and_then(|t| t.project).or(self.project);
+        shown_providers(&state.providers, &state.agent_prefs.prefs, project, &self.config)
+    }
+
     fn focus_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
@@ -159,7 +170,7 @@ impl Composer {
     /// Opens the picker on the current agent, with the current model
     /// highlighted and an empty search, focused.
     pub(super) fn open_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let providers = self.app.read(cx).state().providers.clone();
+        let providers = self.picker_providers(cx);
         let rail = providers
             .iter()
             .find(|p| p.serves(&self.config))
@@ -179,7 +190,7 @@ impl Composer {
     /// Highlights the current model when it is among the rows shown, else
     /// the first row.
     fn highlight_current(&mut self, cx: &mut Context<Self>) {
-        let providers = self.app.read(cx).state().providers.clone();
+        let providers = self.picker_providers(cx);
         let favourites = crate::prefs::get(cx).favourite_models.clone();
         let query = self.model_picker.search.read(cx).value().trim().to_owned();
         let rows = rows(&providers, &favourites, &query, &self.model_picker.rail, &self.config, self.model_picker.show_older);
@@ -191,7 +202,7 @@ impl Composer {
     /// Picks the highlighted model of the rows shown.
     fn pick_selected_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.model_picker.search.read(cx).value().trim().to_owned();
-        let providers = self.app.read(cx).state().providers.clone();
+        let providers = self.picker_providers(cx);
         let favourites = crate::prefs::get(cx).favourite_models.clone();
         let rows = rows(&providers, &favourites, &query, &self.model_picker.rail, &self.config, self.model_picker.show_older);
         if let Some((provider, model)) = rows.get(self.model_picker.selected) {
@@ -222,7 +233,7 @@ impl Composer {
         let query = self.model_picker.search.read(cx).value().trim().to_owned();
         let favourites = crate::prefs::get(cx).favourite_models.clone();
         let picker = &self.model_picker;
-        let count = rows(&self.app.read(cx).state().providers, &favourites, &query, &picker.rail, &self.config, picker.show_older).len();
+        let count = rows(&self.picker_providers(cx), &favourites, &query, &picker.rail, &self.config, picker.show_older).len();
         if count > 0 {
             let next = (self.model_picker.selected as isize + delta).rem_euclid(count as isize) as usize;
             self.model_picker.selected = next;
@@ -233,7 +244,7 @@ impl Composer {
 
     /// Steps the rail: the starred models, then each agent.
     fn step_rail(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let rails = rails(&self.app.read(cx).state().providers);
+        let rails = rails(&self.picker_providers(cx));
         let at = rails.iter().position(|r| *r == self.model_picker.rail).unwrap_or(0) as isize;
         self.set_rail(rails[(at + delta).rem_euclid(rails.len() as isize) as usize].clone(), cx);
     }
@@ -256,7 +267,7 @@ impl Composer {
         let query = self.model_picker.search.read(cx).value().trim().to_owned();
         let favourites = crate::prefs::get(cx).favourite_models.clone();
         let picker = &self.model_picker;
-        let count = rows(&self.app.read(cx).state().providers, &favourites, &query, &picker.rail, &self.config, picker.show_older).len();
+        let count = rows(&self.picker_providers(cx), &favourites, &query, &picker.rail, &self.config, picker.show_older).len();
         if ix < count {
             self.model_picker.selected = ix;
             self.pick_selected_model(window, cx);
@@ -284,7 +295,7 @@ impl Composer {
     /// Moves the reasoning effort `delta` steps along the choices as the
     /// picker shows them; `wrap` goes round, else it stops at the ends.
     pub(super) fn step_effort(&mut self, delta: isize, wrap: bool, cx: &mut Context<Self>) {
-        let providers = self.app.read(cx).state().providers.clone();
+        let providers = self.picker_providers(cx);
         let Some(model) = selected_model(&self.config, &providers) else { return };
         let Some((option, choices)) = effort_option(model) else { return };
         let current = chosen(&self.config, option);
@@ -331,6 +342,19 @@ fn step(at: Option<usize>, len: usize, delta: isize, wrap: bool) -> Option<usize
         (None, false) => ((len - 1) / 2 + delta).clamp(0, len - 1),
     };
     (Some(next as usize) != at).then_some(next as usize)
+}
+
+/// [`Composer::picker_providers`] for given preferences.
+fn shown_providers(providers: &[ProviderInfo], prefs: &AgentPrefs, project: Option<ProjectId>, config: &ThreadConfig) -> Vec<ProviderInfo> {
+    providers
+        .iter()
+        .filter(|p| p.serves(config) || prefs.provider_enabled(project, p.instance_id()))
+        .map(|p| {
+            let mut models = crate::settings::agent_prefs::arranged_models(p, prefs);
+            models.retain(|m| !crate::settings::agent_prefs::model_hidden(prefs, p.instance_id(), &m.slug) || is_current(config, p, m));
+            ProviderInfo { models, ..p.clone() }
+        })
+        .collect()
 }
 
 /// The rail's entries: the starred models, then each agent once.
@@ -887,7 +911,8 @@ mod tests {
 
     use orbit_proto::ThreadConfig;
 
-    use super::{Rail, filtered, older_count, rails, rows, step};
+    use super::{Rail, filtered, older_count, rails, rows, shown_providers, step};
+    use orbit_proto::{AgentPrefs, ProjectId};
     use crate::prefs::FavouriteModel;
 
     fn model(slug: &str, name: &str) -> ModelInfo {
@@ -899,6 +924,27 @@ mod tests {
             ProviderInfo { kind: ProviderKind::Claude, models: vec![model("opus", "Opus 5.5"), model("haiku", "Haiku 5.5")], ..Default::default() },
             ProviderInfo { kind: ProviderKind::Codex, models: vec![model("gpt-6", "GPT-6 Astra")], ..Default::default() },
         ]
+    }
+
+    #[test]
+    fn hidden_models_and_agents_off_for_the_project_leave_the_picker() {
+        let providers = providers();
+        let project = ProjectId(4);
+        let mut prefs = AgentPrefs::default();
+        let claude = providers[0].instance_id().to_owned();
+        let first = providers[0].models[0].slug.clone();
+        let second = providers[0].models[1].slug.clone();
+        prefs.model_prefs_mut(&claude).hidden = vec![first.clone()];
+        prefs.model_prefs_mut(&claude).order = vec![second.clone()];
+        prefs.project_mut(project).disabled_providers = vec![providers[1].instance_id().to_owned()];
+        let on_codex = ThreadConfig { provider: providers[1].kind, ..Default::default() };
+        let shown = shown_providers(&providers, &prefs, Some(project), &ThreadConfig { model: second.clone(), ..Default::default() });
+        assert_eq!(shown.len(), 1, "the agent switched off here is left out");
+        assert_eq!(shown[0].models.iter().map(|m| m.slug.clone()).collect::<Vec<_>>(), std::slice::from_ref(&second));
+        let in_use = shown_providers(&providers, &prefs, Some(project), &ThreadConfig { model: first.clone(), ..Default::default() });
+        assert!(in_use[0].models.iter().any(|m| m.slug == first), "the model in use stays");
+        assert_eq!(shown_providers(&providers, &prefs, Some(project), &on_codex).len(), 2, "the thread's own agent stays");
+        assert_eq!(shown_providers(&providers, &prefs, None, &on_codex).len(), 2);
     }
 
     #[test]

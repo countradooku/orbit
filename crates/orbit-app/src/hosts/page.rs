@@ -34,7 +34,8 @@ pub fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
                 SettingItem::new("Computers", SettingField::render(move |_, window, cx| hosts_list(&list_app, window, cx)))
                     .layout(Axis::Vertical)
                     .keywords(["remote", "ssh", "wsl", "server", "orbitd", "connection"]),
-            ),
+            )
+            .item(crate::settings::agent_prefs::host_icon_item(app)),
         SettingGroup::new().title("Load balancing").item(
             SettingItem::new("How often each computer is picked", SettingField::render({
                 let app = app.clone();
