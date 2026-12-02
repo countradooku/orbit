@@ -208,6 +208,24 @@ fn glances_count_and_are_throttled() {
     assert_eq!((glance.waiting, glance.running), (1, 3));
     assert_eq!(glance.threads[0].thread, 3, "the one that needs you first");
     assert_eq!(glance.threads[0].phase, LivePhase::NeedsYou);
+
+    // Usage limits ride along, in steps of ten percent.
+    let window = |used: f32| QuotaWindowState {
+        window: QuotaWindow { window: "five_hour".into(), utilization: Some(used), resets_ms: 99_000, rejected: false },
+        label: "5-hour".into(),
+        span_ms: 0,
+        burn_per_hour: None,
+        runs_out_ms: None,
+    };
+    let mut board = QuotaBoard::default();
+    board.accounts.push(AccountQuota { name: "Claude".into(), windows: vec![window(0.42)], ..AccountQuota::default() });
+    let quota = |board: &QuotaBoard| Update::Events(vec![Envelope { seq: 0, event: Event::Quota(Box::new(board.clone())) }]);
+    let out = w.apply(vec![quota(&board)], 100_000);
+    let glance = out.iter().find_map(|n| if let Notice::Glance(g) = n { Some(g.clone()) } else { None }).unwrap();
+    assert_eq!(glance.limits, vec![GlanceLimit { label: "Claude · 5-hour".into(), used_percent: 40, resets_ms: Some(99_000) }]);
+    // A small move inside the step sends nothing.
+    board.accounts[0].windows = vec![window(0.44)];
+    assert!(!w.apply(vec![quota(&board)], 300_000).iter().any(|n| matches!(n, Notice::Glance(_))));
 }
 
 fn target(to: Target) -> PushTarget {

@@ -28,7 +28,7 @@ use std::path::Path;
 
 use orbit_proto::*;
 use orbit_relay::api::{PushKind, PushRequest, Target};
-use orbit_relay::payload::{self, Alert, AlertAction, AlertKind, AnswerReply, Glance, GlanceThread, LivePhase, LiveState, Notice};
+use orbit_relay::payload::{self, Alert, AlertAction, AlertKind, AnswerReply, Glance, GlanceLimit, GlanceThread, LivePhase, LiveState, Notice};
 use orbit_relay::seal::PushKey;
 use serde::{Deserialize, Serialize};
 
@@ -243,8 +243,9 @@ pub fn decision_for(request: &AgentRequest, reply: &AnswerReply) -> Result<Decis
     })
 }
 
-/// What a glance shows: waiting, running, and the threads listed.
-type GlanceKey = (u32, u32, Vec<(u64, LivePhase)>);
+/// What a glance shows: waiting, running, the threads listed, and each
+/// account's tightest limit (label, percent used in steps of 10).
+type GlanceKey = (u32, u32, Vec<(u64, LivePhase)>, Vec<(String, u8)>);
 
 /// A running turn, as the watcher follows it.
 #[derive(Clone, Debug, Default)]
@@ -476,7 +477,19 @@ impl Watcher {
         }
         threads.sort_by_key(|t| (t.0, t.1, t.2));
         threads.truncate(payload::GLANCE_THREADS);
-        (waiting, running, threads.into_iter().map(|(_, _, id, phase)| (id, phase)).collect())
+        let limits = self
+            .state
+            .quota
+            .accounts
+            .iter()
+            .filter_map(|a| {
+                let w = a.tightest()?;
+                let percent = (w.used() * 10.0).round().clamp(0.0, 10.0) as u8 * 10;
+                Some((format!("{} · {}", a.name, w.label), percent))
+            })
+            .take(3)
+            .collect();
+        (waiting, running, threads.into_iter().map(|(_, _, id, phase)| (id, phase)).collect(), limits)
     }
 
     fn glance(&mut self, now: u64, out: &mut Vec<Notice>) {
@@ -502,7 +515,23 @@ impl Watcher {
             waiting: current.0,
             running: current.1,
             threads,
-            limits: Vec::new(),
+            limits: current
+                .3
+                .iter()
+                .map(|(label, used_percent)| GlanceLimit {
+                    label: label.clone(),
+                    used_percent: *used_percent,
+                    resets_ms: self
+                        .state
+                        .quota
+                        .accounts
+                        .iter()
+                        .find(|a| label.starts_with(&a.name))
+                        .and_then(|a| a.tightest())
+                        .map(|w| w.window.resets_ms)
+                        .filter(|r| *r > 0),
+                })
+                .collect(),
             at_ms: now,
         }));
         self.glance_sent = Some(current);
