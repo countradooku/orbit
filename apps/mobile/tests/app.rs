@@ -711,3 +711,54 @@ fn a_hardware_keyboard_drives_the_app_with_the_desktop_keys_and_lists_them() {
     app.press("Done").unwrap();
     app.wait_until("the list closed", WAIT, |s| !s.shows("id:shortcuts")).unwrap();
 }
+
+/// Every node of the accessibility tree (its type is the driver's own).
+macro_rules! accessibility_nodes {
+    ($app:expr) => {{
+        let mut nodes = Vec::new();
+        let mut stack: Vec<_> = $app.screen().accessibility(None).unwrap().into_iter().collect();
+        while let Some(node) = stack.pop() {
+            stack.extend(node.children.iter().cloned());
+            nodes.push(node);
+        }
+        nodes
+    }};
+}
+
+#[test]
+fn screen_readers_hear_named_buttons_and_large_text_and_dark_mode_keep_working() {
+    use nsh_core::AccessibilityRole;
+    let host = Host::start();
+    let quiet = thread(&host.engine, "Quiet one");
+    host.finish(quiet);
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    for tab in ["Threads", "Computers", "More", "Inbox"] {
+        app.press(tab).unwrap();
+        if tab == "Threads" {
+            wait(&mut app, "Active · 1");
+        }
+        let unnamed: Vec<_> = accessibility_nodes!(app)
+            .into_iter()
+            .filter(|n| n.role == Some(AccessibilityRole::Button) && n.name.trim().is_empty())
+            .collect();
+        assert!(unnamed.is_empty(), "{tab}: buttons without a name: {unnamed:#?}");
+    }
+
+    // The thread's row reads its title, then its state.
+    app.press("Threads").unwrap();
+    wait(&mut app, "Active · 1");
+    let row = accessibility_nodes!(app).into_iter().find(|n| n.label.as_deref() == Some("Quiet one")).expect("the row");
+    assert_eq!(row.role, Some(AccessibilityRole::Button));
+    assert!(row.description.as_deref().is_some_and(|d| !d.is_empty()), "{row:#?}");
+
+    // The largest accessibility text size and dark mode: the same screens.
+    app.set_environment("largest text, dark", |e| {
+        e.font_scale = 3.1;
+        e.color_scheme = nsh_core::platform::ColorScheme::Dark;
+    })
+    .unwrap();
+    wait(&mut app, "Active · 1");
+    app.press("label:Quiet one").unwrap();
+    wait(&mut app, "Hello from Quiet one");
+}

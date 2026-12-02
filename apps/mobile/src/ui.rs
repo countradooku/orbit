@@ -132,7 +132,7 @@ pub fn section_title(content: impl Into<SharedString>) -> impl IntoElement {
 pub fn header(title: impl IntoReactive<SharedString>, back: Option<Box<dyn Fn()>>) -> impl IntoElement {
     let back = back.map(std::rc::Rc::from);
     view()
-        .h(px(48.0))
+        .min_h(px(48.0))
         .flex_row()
         .items_center()
         .gap_2()

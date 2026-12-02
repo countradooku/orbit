@@ -243,12 +243,29 @@ fn thread_row(row: ThreadRow) -> impl IntoElement {
     };
     let glyph = glyph_color(row.glyph);
     let row_actions = actions(&row);
+    // VoiceOver's and TalkBack's actions on the row: the same as its More.
+    let spoken_actions: Vec<nsh_core::AccessibilityActionDef> = row_actions
+        .iter()
+        .map(|(label, _, _)| nsh_core::AccessibilityActionDef { name: (*label).into(), label: Some((*label).into()) })
+        .collect();
+    let by_name = row_actions.clone();
+    let description = {
+        let status = status.clone();
+        move || if unread { format!("{}, unread", status()) } else { status() }
+    };
     view()
         .test_id("thread-row")
         .child(
             view()
                 .role(AccessibilityRole::Button)
                 .label(title.clone())
+                .accessibility_description(description)
+                .accessibility_actions(spoken_actions)
+                .on_accessibility_action(move |name: &str| {
+                    if let Some((_, action, undo_label)) = by_name.iter().find(|(label, _, _)| *label == name) {
+                        store.act(id, *action, undo_label.clone());
+                    }
+                })
                 .flex_row()
                 .items_center()
                 .gap_3()

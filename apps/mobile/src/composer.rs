@@ -68,11 +68,11 @@ pub fn composer_bar(thread: u64) -> impl IntoElement {
         draft.attached.set(Vec::new());
         draft.preview.set(false);
     };
-    view()
+    // Floating chrome: glass on iOS, a surface container on Android.
+    crate::look::floating(view())
         .test_id("composer")
         .border_t_1()
         .border_color(move || theme().border)
-        .bg(move || theme().background)
         .px_3()
         .pt_2()
         .pb_safe_area()

@@ -26,6 +26,7 @@ pub mod lifecycle;
 pub mod offline;
 pub mod layout;
 pub mod shortcuts;
+pub mod look;
 
 use nsh_base::{nav_page, nav_stack, theme};
 use nsh_core::element::desktop::window as app_window;
@@ -61,6 +62,7 @@ fn tab_title(tab: Tab) -> &'static str {
 /// The root: pairing until a host is paired, then the host's screens.
 #[component]
 pub fn App() -> impl IntoElement {
+    crate::look::apply();
     // Before anything else can panic: reports stay on the phone.
     orbit_mobile::install_crash_reporter(&crate::store::data_folder(), crate::lifecycle::app_facts());
     let store = Store::open();
@@ -215,6 +217,7 @@ fn thread_tools(id: u64) -> impl IntoElement {
     let store = Store::get();
     view()
         .flex_row()
+        .flex_wrap()
         .gap_1()
         .px_2()
         .border_b_1()
@@ -365,15 +368,17 @@ fn banner() -> impl IntoElement {
 }
 
 fn snackbar(message: impl Fn() -> String + 'static, undo: Option<Box<dyn Fn()>>) -> impl IntoElement {
-    view()
-        .test_id("snackbar")
-        .flex_row()
+    // iOS: Liquid Glass over the content; elsewhere the inverse surface
+    // Material's snackbar uses.
+    let glass = crate::look::look_for(os()) == crate::look::Look::Hig;
+    let bar = view().test_id("snackbar").accessibility_live_region(|| nsh_core::LiveRegion::Polite);
+    let bar = if glass { crate::look::floating(bar) } else { bar.bg(move || theme().foreground) };
+    bar.flex_row()
         .items_center()
         .gap_2()
         .px_4()
         .py_3()
         .rounded(move || theme().radius)
-        .bg(move || theme().foreground)
-        .child(text(message).flex_1().text_size(px(14.0)).text_color(move || theme().background))
+        .child(text(message).flex_1().text_size(px(14.0)).text_color(move || if glass { theme().foreground } else { theme().background }))
         .child(undo.map(|undo| text_button("Undo", undo)))
 }
