@@ -1519,7 +1519,9 @@ impl ThreadView {
 
     fn render_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let thread = self.thread(cx)?.clone();
-        let banner = banners::banner(&thread.status, self.stop_requested.map(|at| at.elapsed()))?;
+        let Some(banner) = banners::banner(&thread.status, self.stop_requested.map(|at| at.elapsed())) else {
+            return self.render_cache_chip(&thread, cx);
+        };
         if self.dismissed.as_deref() == Some(banner.key().as_str()) {
             return None;
         }
@@ -1530,6 +1532,24 @@ impl ThreadView {
 }
 
 impl ThreadView {
+    /// Compact or Keep, when a big Claude conversation's prompt cache went
+    /// cold (see [`banners::cache_expired`]).
+    fn render_cache_chip(&self, thread: &Thread, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let last_end = {
+            let state = self.app.read(cx).state();
+            let timeline = state.timeline(self.id)?;
+            timeline.items().iter().rev().find(|i| matches!(i.body, ItemBody::TurnEnd(_))).map(|i| i.id)
+        };
+        let idle = !thread.status.is_busy() && thread.queued == 0;
+        let tokens =
+            banners::cache_expired(thread.config.provider, idle, last_end.map(|id| id.created_ms()), now_ms(), thread.usage.context_tokens)?;
+        let key = format!("cache-{}", last_end?.0);
+        if self.dismissed.as_deref() == Some(key.as_str()) {
+            return None;
+        }
+        Some(banners::render_cache_chip(key, tokens, cx))
+    }
+
     /// The empty thread's heading names where the agent will work.
     fn empty_copy(&self, cx: &App) -> (String, &'static str) {
         let state = self.app.read(cx).state();

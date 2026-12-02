@@ -55,6 +55,65 @@ pub fn banner(status: &ThreadStatus, stop_waited: Option<Duration>) -> Option<Ba
     }
 }
 
+/// How long Claude keeps a conversation's prompt cache after its last use.
+pub const PROMPT_CACHE_TTL_MS: u64 = 5 * 60 * 1000;
+
+/// Context below this is cheap to read again: no chip.
+pub const CACHE_CHIP_MIN_TOKENS: u64 = 20_000;
+
+/// The tokens the next message reads again without the cache, when the
+/// chip should ask whether to compact first: a Claude thread, idle, whose
+/// last turn ended longer ago than the cache lives, with a big context.
+pub fn cache_expired(provider: ProviderKind, idle: bool, last_end_ms: Option<u64>, now: u64, context_tokens: u64) -> Option<u64> {
+    let ended = last_end_ms?;
+    (provider == ProviderKind::Claude
+        && idle
+        && now.saturating_sub(ended) > PROMPT_CACHE_TTL_MS
+        && context_tokens >= CACHE_CHIP_MIN_TOKENS)
+        .then_some(context_tokens)
+}
+
+/// The chip: what the next message costs, Compact (sends `/compact`) or
+/// Keep (dismisses it until the next turn). Never compacts by itself.
+pub fn render_cache_chip(key: String, tokens: u64, cx: &mut Context<ThreadView>) -> AnyElement {
+    let theme = cx.theme().clone();
+    let dismiss = key.clone();
+    crate::composer::Banner::new(SharedString::from(format!("thread-banner-{key}")), Icon::new(Lucide::Clock), theme.muted_foreground)
+        .title("The prompt cache has expired")
+        .detail(format!(
+            "Your next message reads the whole conversation again, about {} tokens. Compacting first makes it smaller.",
+            format::tokens(tokens)
+        ))
+        .action(
+            h_flex()
+                .gap_1()
+                .child(
+                    Button::new("cache-keep")
+                        .small()
+                        .ghost()
+                        .label("Keep")
+                        .tooltip("Send the next message with the conversation as it is")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dismissed = Some(dismiss.clone());
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("cache-compact")
+                        .small()
+                        .outline()
+                        .icon(Lucide::ListCollapse)
+                        .label("Compact")
+                        .tooltip("Summarize the conversation now (/compact)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let thread = this.id;
+                            this.app.read(cx).send(Command::Send { thread, text: "/compact".into(), attachments: Vec::new(), steer: false });
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
 /// `offer` holds extra actions for a usage limit: continuing on another
 /// account (`crate::usage::failover`). `snoozed`: the thread is snoozed.
 pub fn render(banner: &Banner, offer: Option<AnyElement>, snoozed: bool, cx: &mut Context<ThreadView>) -> AnyElement {
@@ -209,6 +268,19 @@ mod tests {
         assert_eq!(banner(&ThreadStatus::RateLimited { resets_ms: 9 }, None), Some(Banner::Limit(9)));
         assert_eq!(banner(&ThreadStatus::Failed { message: "boom".into() }, None), Some(Banner::Failed("boom".into())));
         assert_eq!(banner(&ThreadStatus::Idle, Some(Duration::from_secs(9))), None, "a stopped turn needs no banner");
+    }
+
+    #[test]
+    fn the_cache_chip_asks_only_when_a_big_claude_context_went_cold() {
+        use super::{PROMPT_CACHE_TTL_MS, cache_expired};
+        let ended = 1_000_000;
+        let cold = ended + PROMPT_CACHE_TTL_MS + 1;
+        assert_eq!(cache_expired(ProviderKind::Claude, true, Some(ended), cold, 80_000), Some(80_000));
+        assert_eq!(cache_expired(ProviderKind::Claude, true, Some(ended), ended + 60_000, 80_000), None, "still warm");
+        assert_eq!(cache_expired(ProviderKind::Claude, true, Some(ended), cold, 5_000), None, "cheap to read again");
+        assert_eq!(cache_expired(ProviderKind::Claude, false, Some(ended), cold, 80_000), None, "a turn runs");
+        assert_eq!(cache_expired(ProviderKind::Codex, true, Some(ended), cold, 80_000), None, "Claude's cache only");
+        assert_eq!(cache_expired(ProviderKind::Claude, true, None, cold, 80_000), None, "no turn yet");
     }
 
     #[test]
