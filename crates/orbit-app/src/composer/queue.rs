@@ -13,7 +13,7 @@
 //!   the header says so and Resume sends it.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Escape as InputEscape, InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Escape as InputEscape, InputEvent, InputToken, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -132,9 +132,20 @@ impl Composer {
     }
 
     fn start_queue_edit(&mut self, item: ItemId, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Mentions and skills show as chips, as they did when written; the
+        // space after a chip that ends the message (trimmed by the send) is
+        // put back, so typing goes on after it.
+        let skills: Vec<String> = self
+            .app
+            .read(cx)
+            .state()
+            .provider_for(&self.config)
+            .map(|p| super::menu::skill_menu_commands(p).into_iter().map(|c| c.name).collect())
+            .unwrap_or_default();
+        let content = super::tokens::chip_content(text, &skills);
         let input = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true);
-            state.set_value(text.to_owned(), window, cx);
+            state.set_value(content, window, cx);
             state
         });
         crate::voice::register_field(crate::voice::Field::textarea(&input), cx);
@@ -262,7 +273,13 @@ impl RenderOnce for QueuePanel {
                             esc.update(cx, |c, cx| c.cancel_queue_edit(window, cx));
                             cx.stop_propagation();
                         })
-                        .child(Textarea::new(input).appearance(false))
+                        .child(Textarea::new(input).appearance(false).token({
+                            let muted = theme.muted_foreground;
+                            move |token, _, _| {
+                                let icon = super::chip_icon(token.token().id());
+                                InputToken::new(token).icon(icon.text_color(muted))
+                            }
+                        }))
                         .child(
                             h_flex()
                                 .gap_1()

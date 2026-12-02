@@ -225,6 +225,32 @@ struct Completion {
     searching: bool,
 }
 
+/// What opens over or above the composer's box. One at a time: a shortcut
+/// that opens one (Mod+Shift+M, Mod+S) closes the others first, so an
+/// `@` or `/` list never stays open under the model picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Popup {
+    Completion,
+    ModelPicker,
+    Stash,
+}
+
+impl Popup {
+    const ALL: [Popup; 3] = [Popup::Completion, Popup::ModelPicker, Popup::Stash];
+
+    /// The popups that close when `self` opens.
+    fn others(self) -> impl Iterator<Item = Popup> {
+        Self::ALL.into_iter().filter(move |p| *p != self)
+    }
+}
+
+/// Closes the completion list the way Escape does: the word's trigger is
+/// remembered, so the next keystroke in it doesn't open the list again.
+/// Returns that trigger's start, for `Composer::dismissed`.
+fn dismiss_completion(completion: &mut Option<Completion>) -> Option<usize> {
+    completion.take().map(|c| c.trigger.range.start)
+}
+
 pub struct Composer {
     app: Entity<AppState>,
     target: DraftTarget,
@@ -279,6 +305,9 @@ pub struct Composer {
     /// dashed (`chips.rs`).
     unresolved_chips: std::collections::HashSet<SharedString>,
     recall: Recall,
+    /// Up went past the oldest prompt loaded and earlier turns are being
+    /// paged in for it.
+    recall_paging: bool,
     /// The last draft handed to the host.
     saved: Draft,
     save_task: Option<Task<()>>,
@@ -387,10 +416,10 @@ impl Composer {
             cx.notify();
         });
         let draft_sub = cx.subscribe_in(&app, window, |this, _, event: &AppEvent, window, cx| {
-            if let AppEvent::Draft(target) = event
-                && *target == this.target
-            {
-                this.adopt_remote_draft(window, cx);
+            match event {
+                AppEvent::Draft(target) if *target == this.target => this.adopt_remote_draft(window, cx),
+                AppEvent::Earlier(thread) if this.target == DraftTarget::Thread(*thread) => this.continue_recall(window, cx),
+                _ => {}
             }
         });
         let key_sub = cx.observe_global::<settings::SettingsModel>(|this, cx| {
@@ -432,6 +461,7 @@ impl Composer {
             files: Vec::new(),
             unresolved_chips: Default::default(),
             recall: Recall::default(),
+            recall_paging: false,
             saved: Draft::default(),
             save_task: None,
             queue_edit: None,
@@ -1050,6 +1080,60 @@ impl Composer {
         if let Some(prompt) = self.recall.older(move || entries).map(str::to_owned) {
             self.show_recalled(&prompt, window, cx);
             cx.stop_propagation();
+        } else if self.page_older_prompts(cx) {
+            // Past the oldest prompt loaded: the walk goes on once the
+            // earlier turns are in (`continue_recall`).
+            cx.stop_propagation();
+        }
+    }
+
+    /// Asks for a page of earlier turns, for prompts older than the ones
+    /// loaded (a thread opens on its newest turns). Returns whether there
+    /// are earlier turns to wait for.
+    fn page_older_prompts(&mut self, cx: &mut Context<Self>) -> bool {
+        let DraftTarget::Thread(thread) = self.target else { return false };
+        let state = self.app.read(cx).state();
+        if state.timeline(thread).and_then(|t| t.earlier()).is_none() {
+            return false;
+        }
+        if self.recall_paging {
+            return true;
+        }
+        self.recall_paging = true;
+        // The thread view may be paging already; its page serves us too.
+        if !state.paging_earlier(thread) {
+            let task = self.app.update(cx, |app, cx| app.load_earlier(thread, Reach::Page, cx));
+            cx.spawn(async move |this, cx| {
+                if task.await.is_err() {
+                    let _ = this.update(cx, |this, _| this.recall_paging = false);
+                }
+            })
+            .detach();
+        }
+        true
+    }
+
+    /// Earlier turns came in while Up was waiting for them: step back to
+    /// the next older prompt, unless something was typed meanwhile or the
+    /// composer was left. A page with no prompts asks for the next one.
+    fn continue_recall(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.recall_paging) || !self.input_focused(window, cx) {
+            return;
+        }
+        let text = self.input.read(cx).value();
+        let walking = self.recall.is_showing(&text);
+        if !walking && !text.trim().is_empty() {
+            return;
+        }
+        let entries = self.history_entries(cx);
+        if walking {
+            self.recall.take_older(entries.clone());
+        }
+        match self.recall.older(move || entries).map(str::to_owned) {
+            Some(prompt) => self.show_recalled(&prompt, window, cx),
+            None => {
+                self.page_older_prompts(cx);
+            }
         }
     }
 
@@ -1261,8 +1345,8 @@ impl Composer {
             cx.stop_propagation();
             return;
         }
-        if let Some(completion) = self.completion.take() {
-            self.dismissed = Some(completion.trigger.range.start);
+        if let Some(start) = dismiss_completion(&mut self.completion) {
+            self.dismissed = Some(start);
             cx.stop_propagation();
             cx.notify();
         } else if self.stash_open {
@@ -1301,6 +1385,22 @@ impl Composer {
 
     fn on_open_model_picker(&mut self, _: &OpenModelPicker, window: &mut Window, cx: &mut Context<Self>) {
         self.open_model_picker(window, cx);
+    }
+
+    /// Closes every popup but `opening`, before it opens.
+    fn close_popups_for(&mut self, opening: Popup, cx: &mut Context<Self>) {
+        for popup in opening.others() {
+            match popup {
+                Popup::Completion => {
+                    if let Some(start) = dismiss_completion(&mut self.completion) {
+                        self.dismissed = Some(start);
+                    }
+                }
+                Popup::ModelPicker => self.model_picker.open = false,
+                Popup::Stash => self.stash_open = false,
+            }
+        }
+        cx.notify();
     }
 
     fn drop_thread(&mut self, dragged: &DraggedThread, window: &mut Window, cx: &mut Context<Self>) {
@@ -1751,6 +1851,20 @@ impl Composer {
             .child(self.render_access(cx))
     }
 
+    /// Takes an attachment off the draft.
+    fn remove_attachment(&mut self, hash: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.attachments.retain(|a| a.hash != hash);
+        self.schedule_draft_save(cx);
+        self.refocus_after_removal(window, cx);
+        cx.notify();
+    }
+
+    /// The Remove button that had focus is gone with its attachment: the
+    /// caret goes back to the message, so typing goes on where it was.
+    fn refocus_after_removal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     fn render_attachments(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if self.attachments.is_empty() && self.pending.is_empty() {
             return None;
@@ -1761,10 +1875,8 @@ impl Composer {
             let hash = attachment.hash.clone();
             let remove = cx.listener({
                 let hash = hash.clone();
-                move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                    this.attachments.retain(|a| a.hash != hash);
-                    this.schedule_draft_save(cx);
-                    cx.notify();
+                move |this: &mut Self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>| {
+                    this.remove_attachment(&hash, window, cx)
                 }
             });
             // Pictures are tiles; click one to see it whole.
@@ -1842,7 +1954,10 @@ impl Composer {
                         .title(AttachmentTitle::new(pending.name.clone()))
                         .description(AttachmentDescription::new(pending.stage.label())),
                 )
-                .on_remove(cx.listener(move |this, _, _, cx| this.remove_pending(id, cx)));
+                .on_remove(cx.listener(move |this, _, window, cx| {
+                    this.remove_pending(id, cx);
+                    this.refocus_after_removal(window, cx);
+                }));
             if failed {
                 chip = chip
                     .tooltip(pending.stage.label())
@@ -2011,6 +2126,29 @@ fn show_image(image: Arc<Image>, title: SharedString, window: &mut Window, cx: &
     });
 }
 
+/// Where the completion list floats: over what is above the box (banners,
+/// the end of the timeline) instead of pushing it up, and painted after the
+/// rest of the window, so the shell's floating mini player (drawn after the
+/// page it floats over) never covers the suggestions. It takes the pointer
+/// too: a click on a suggestion never reaches what is beneath it.
+fn completion_layer(list: impl IntoElement) -> Deferred {
+    deferred(div().absolute().left_0().right_0().bottom(relative(1.)).occlude().child(list)).with_priority(1)
+}
+
+/// The icon an inline chip shows, by its token id: a skill, a model, a
+/// folder or a file.
+fn chip_icon(id: &str) -> Icon {
+    if id.starts_with("skill:") {
+        Icon::new(Lucide::Sparkles)
+    } else if id.starts_with("model:") {
+        Icon::new(Lucide::Bot)
+    } else if id.ends_with('/') {
+        Icon::new(IconName::Folder)
+    } else {
+        Icon::new(IconName::File)
+    }
+}
+
 /// A file or folder mention as an inline token: the text the agent reads
 /// (`@src/main.rs`) shown as a labelled chip.
 fn mention_token(path: &str, text: &str) -> InlineToken {
@@ -2048,11 +2186,7 @@ impl Render for Composer {
             self.config.provider == ProviderKind::Claude && orbit_core::provider::claude::catalog::has_ultrathink_keyword(&self.input.read(cx).value());
         let pill = self.model_picker.render_pill(&self.config, &self.app, listed, ultrathink_typed, window, cx);
         let composer_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
-        // The completion list floats over what is above the box (banners,
-        // the end of the timeline) instead of pushing it up.
-        let completion = self.render_completion(cx).map(|list| {
-            div().absolute().left_0().right_0().bottom(relative(1.)).child(list)
-        });
+        let completion = self.render_completion(cx).map(completion_layer);
         let surface = v_flex()
             .id("composer-box")
             .w_full()
@@ -2091,15 +2225,7 @@ impl Render for Composer {
                                 .border_color(token_warning)
                                 .text_color(token_muted);
                         }
-                        let icon = if id.starts_with("skill:") {
-                            Icon::new(Lucide::Sparkles)
-                        } else if id.starts_with("model:") {
-                            Icon::new(Lucide::Bot)
-                        } else if id.ends_with('/') {
-                            Icon::new(IconName::Folder)
-                        } else {
-                            Icon::new(IconName::File)
-                        };
+                        let icon = chip_icon(id);
                         // Not found in this draft (a pasted chip): dashed.
                         InputToken::new(token)
                             .icon(icon.text_color(token_muted))
@@ -2193,5 +2319,175 @@ impl Render for Composer {
             .children(self.render_stash(cx))
             .child(div().relative().w_full().child(surface).children(completion))
             .child(self.render_context_bar(cx))
+    }
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use super::{Completion, Popup, dismiss_completion};
+    use crate::composer::trigger::{Trigger, TriggerKind};
+
+    #[test]
+    fn opening_one_popup_closes_the_others() {
+        let others: Vec<Popup> = Popup::ModelPicker.others().collect();
+        assert_eq!(others, vec![Popup::Completion, Popup::Stash], "the model picker closes an open @ or / list");
+        let others: Vec<Popup> = Popup::Stash.others().collect();
+        assert_eq!(others, vec![Popup::Completion, Popup::ModelPicker]);
+    }
+
+    #[test]
+    fn a_closed_list_stays_closed_in_its_word() {
+        let trigger = Trigger { kind: TriggerKind::Mention, range: 6..9, query: "sr".into() };
+        let mut completion = Some(Completion { trigger, items: Vec::new(), selected: 0, searching: false });
+        assert_eq!(dismiss_completion(&mut completion), Some(6), "the trigger's start is remembered");
+        assert!(completion.is_none());
+        assert_eq!(dismiss_completion(&mut completion), None, "nothing open, nothing remembered");
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    //! Home's composer in a window, on an engine of its own.
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        Action as _, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
+        Render, Styled as _, TestAppContext, Window, WindowHandle, WindowOptions, div,
+    };
+    use orbit_core::{EngineHandle, EngineOptions};
+    use orbit_net::Backend;
+    use orbit_net::remote::{HostEntry, HostsFile};
+    use orbit_proto::*;
+
+    use super::{Composer, OpenModelPicker};
+    use crate::app_state::{AppState, Connection};
+
+    struct Host {
+        composer: Entity<Composer>,
+        elsewhere: FocusHandle,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(div().track_focus(&self.elsewhere).size_4()).child(self.composer.clone())
+        }
+    }
+
+    fn open(cx: &mut TestAppContext, dir: &std::path::Path) -> (WindowHandle<Host>, Entity<Composer>) {
+        // The engine answers on threads of its own.
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let engine = EngineHandle::start(EngineOptions { data_dir: dir.join("engine"), probe_providers: false }).unwrap();
+        let first = Connection { entry: HostEntry::local(), backend: Backend::Local(engine), host: None, link: None, fallback: None };
+        let data_dir = dir.join("client");
+        let app = cx.new(|cx| AppState::new(first, HostsFile::default(), data_dir, cx));
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let composer = cx.new(|cx| Composer::new(app.clone(), ThreadConfig::default(), window, cx));
+                cx.new(|cx| Host { composer, elsewhere: cx.focus_handle() })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        let composer = window.update(cx, |host, _, _| host.composer.clone()).unwrap();
+        (window, composer)
+    }
+
+    #[gpui_kit::test]
+    fn the_model_picker_shortcut_closes_an_open_suggestion_list(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (window, composer) = open(cx, dir.path());
+        cx.update_window(window.into(), |_, window, cx| {
+            Composer::focus(&composer, window, cx);
+            window.input("/", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(composer.read_with(cx, |c, _| c.has_menu()), "the / list is open");
+        cx.update_window(window.into(), |_, window, cx| window.dispatch_action(OpenModelPicker.boxed_clone(), cx)).unwrap();
+        cx.run_until_parked();
+        composer.read_with(cx, |c, _| {
+            assert!(c.model_picker.open, "the picker opened");
+            assert!(c.completion.is_none(), "the / list closed first");
+            assert_eq!(c.dismissed, Some(0), "and stays closed in its word");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn removing_an_attachment_gives_the_message_its_caret_back(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (window, composer) = open(cx, dir.path());
+        let attachment = Attachment { name: "notes.txt".into(), mime: "text/plain".into(), hash: "ab12".into(), size: 4 };
+        composer.update(cx, |c, _| c.attachments.push(attachment));
+        // The Remove button had focus (the click gave it).
+        window.update(cx, |host, window, cx| host.elsewhere.focus(window, cx)).unwrap();
+        cx.update_window(window.into(), |_, window, cx| composer.update(cx, |c, cx| c.remove_attachment("ab12", window, cx)))
+            .unwrap();
+        let focused = cx.update_window(window.into(), |_, window, cx| composer.read(cx).input_focused(window, cx)).unwrap();
+        assert!(focused, "typing goes on in the message");
+        assert!(composer.read_with(cx, |c, _| c.attachments.is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    //! The completion list against the shell's floating mini player: the
+    //! player is drawn after the page, right where a bottom-anchored
+    //! composer's list opens.
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui_kit::test::{TestSupportExt as _, TestWindowExt as _};
+    use gpui_kit::{
+        AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+        StatefulInteractiveElement as _, Styled as _, TestAppContext, Window, WindowOptions, div, px, relative,
+    };
+
+    struct Host {
+        clicks: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (menu, player) = (self.clicks.clone(), self.clicks.clone());
+            let list = div().id("menu").h(px(160.)).w_full().on_click(move |_, _, _| menu.borrow_mut().push("menu")).test_support();
+            div()
+                .size_full()
+                .relative()
+                // The composer, at the bottom, with its list open above it.
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(80.))
+                        .child(div().relative().size_full().child(super::completion_layer(list))),
+                )
+                // The mini player, drawn after the page, over that corner.
+                .child(
+                    div()
+                        .id("player")
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .w(relative(1.))
+                        .h(px(400.))
+                        .occlude()
+                        .on_click(move |_, _, _| player.borrow_mut().push("player")),
+                )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_completion_list_is_over_the_mini_player(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let clicks: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+        let window = cx.update(|cx| {
+            let clicks = clicks.clone();
+            cx.open_window(WindowOptions::default(), move |_, cx| cx.new(|_| Host { clicks })).unwrap()
+        });
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| window.click("menu", cx)).unwrap();
+        assert_eq!(*clicks.borrow(), vec!["menu"], "the suggestion under the pointer takes the click");
     }
 }
