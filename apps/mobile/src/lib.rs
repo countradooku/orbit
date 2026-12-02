@@ -15,6 +15,7 @@ pub mod pair;
 pub mod request;
 pub mod review;
 pub mod store;
+pub mod terminal;
 pub mod thread;
 pub mod threads;
 pub mod ui;
@@ -114,6 +115,8 @@ fn main_view() -> impl IntoElement {
                         Route::Pair => pair_page(),
                         Route::Settings(id) => settings_page(id),
                         Route::Review(id) => review_page(id),
+                        Route::Terminals(id) => simple_page("Terminals", crate::terminal::terminals_view(id).into_element()),
+                        Route::Terminal(term) => simple_page("Terminal", crate::terminal::terminal_view(term).into_element()),
                     };
                     // The user went back natively: drop this page and those above.
                     page.on_dismiss(move || store.truncate(index.get_untracked()))
@@ -168,6 +171,11 @@ fn thread_tools(id: u64) -> impl IntoElement {
         .border_b_1()
         .border_color(move || theme().border)
         .child(text_button("Changes", move || store.push(Route::Review(id))))
+        .child(text_button("Terminal", move || store.push(Route::Terminals(id))))
+}
+
+fn simple_page(title: &'static str, content: AnyElement) -> NavPage {
+    nav_page().title(title).hides_bottom_bar_when_pushed(true).header(back_header(title)).child(content)
 }
 
 fn review_page(id: u64) -> NavPage {

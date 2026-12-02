@@ -7400,6 +7400,7 @@ dependencies = [
 name = "orbit-mobile"
 version = "0.1.0"
 dependencies = [
+ "alacritty_terminal",
  "chacha20poly1305 0.10.1",
  "crossfire",
  "getrandom 0.3.4",

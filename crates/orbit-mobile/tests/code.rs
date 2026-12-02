@@ -302,3 +302,33 @@ fn a_diff_reads_by_window_reverts_a_hunk_and_a_file_and_sends_comments() {
     assert_eq!(summary.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["a.txt"]);
     assert_eq!(std::fs::read_to_string(repo.path().join("b.txt")).unwrap(), "bee\n");
 }
+
+/// Everything a terminal printed so far, from the code stream.
+fn terminal_output(updates: &[CodeUpdate], term: u64) -> Vec<u8> {
+    updates
+        .iter()
+        .filter_map(|u| match u {
+            CodeUpdate::TerminalOutput { term: t, data } if *t == term => Some(data.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_terminal_opens_on_the_host_takes_input_and_shows_its_output_on_the_grid() {
+    let phone = Phone::start();
+    let folder = tempfile::tempdir().unwrap();
+    let term = block_on(phone.core.open_terminal(folder.path().display().to_string(), 60, 10)).unwrap();
+    assert!(block_on(phone.core.terminals()).unwrap().iter().any(|t| t.id == term && t.running));
+    phone.core.terminal_input(term, b"echo hi-$((40+2))\r".to_vec());
+    phone.heard.wait("the echo", |u| String::from_utf8_lossy(&terminal_output(u, term)).contains("hi-42"));
+    let mut grid = VtGrid::new(60, 10, 1000);
+    grid.feed(&terminal_output(&phone.heard.updates.lock().unwrap(), term));
+    assert!((0..grid.line_count()).any(|i| grid.line_text(i) == "hi-42"), "{:?}", (0..grid.line_count()).map(|i| grid.line_text(i)).collect::<Vec<_>>());
+    phone.core.resize_terminal(term, 80, 20);
+    phone.core.close_terminal(term);
+    phone.heard.wait("the terminal's end", |u| u.iter().any(|u| matches!(u, CodeUpdate::TerminalExited { term: t, .. } if *t == term)));
+}

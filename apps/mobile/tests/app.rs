@@ -430,3 +430,28 @@ fn changes_show_the_diff_take_comments_and_revert_a_file() {
     wait(&mut app, "No changes.");
     assert_eq!(std::fs::read_to_string(repo.path().join("a.txt")).unwrap(), "one\ntwo\nthree\n");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_terminal_opens_in_the_threads_folder_and_runs_what_is_typed() {
+    let host = Host::start();
+    let repo = tempfile::tempdir().unwrap();
+    let id = project_thread(&host, repo.path(), "Shell work");
+    host.finish(id);
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    open_thread(&mut app, "Shell work");
+    app.press("Terminal").unwrap();
+    wait(&mut app, "No terminals are open.");
+    app.press("New terminal").unwrap();
+    wait(&mut app, "Watch only");
+    app.type_text("label:Terminal", "echo hi-$((40+2)) && pwd\n").unwrap();
+    wait(&mut app, "hi-42");
+    // The key bar sends what a phone's keyboard can't.
+    app.press("^C").unwrap();
+    // Back on the list, it is there.
+    app.press("Back").unwrap();
+    wait(&mut app, "New terminal");
+    app.wait_until("the terminal listed", WAIT, |s| s.texts().iter().any(|t| t.contains(" · /") || t.contains("Shell ·") || t.contains("sh ·")))
+        .unwrap_or_else(|e| panic!("{e}"));
+}

@@ -39,6 +39,10 @@ pub enum Route {
     Settings(u64),
     /// A thread's changes, for review.
     Review(u64),
+    /// The host's terminals, from a thread.
+    Terminals(u64),
+    /// One terminal, live.
+    Terminal(u64),
 }
 
 /// The open thread's timeline as the app holds it: the rows the core sent,
@@ -88,6 +92,12 @@ pub struct Store {
     pub composer: Signal<Option<ComposerState>>,
     /// Threads whose files changed on the host since their diff was read.
     pub stale_diffs: Signal<Vec<u64>>,
+    /// The terminal shown, and its output not drawn yet.
+    pub attached_terminal: Signal<Option<u64>>,
+    pub terminal_output: Signal<Vec<u8>>,
+    pub terminal_ended: Signal<bool>,
+    /// Bumped when terminals open, end or change program.
+    pub terminals_changed: Signal<u64>,
 }
 
 impl Store {
@@ -123,6 +133,10 @@ impl Store {
             undo: signal(None),
             composer: signal(None),
             stale_diffs: signal(Vec::new()),
+            attached_terminal: signal(None),
+            terminal_output: signal(Vec::new()),
+            terminal_ended: signal(false),
+            terminals_changed: signal(0),
         };
         match open_core() {
             Ok(core) => {
@@ -314,6 +328,20 @@ impl Store {
         });
     }
 
+    /// Shows terminal `term`: its output goes to `terminal_output`.
+    pub fn attach_terminal(&self, term: u64) {
+        self.attached_terminal.set(Some(term));
+        self.terminal_output.set(Vec::new());
+        self.terminal_ended.set(false);
+    }
+
+    pub fn detach_terminal(&self, term: u64) {
+        if self.attached_terminal.get_untracked() == Some(term) {
+            self.attached_terminal.set(None);
+            self.terminal_output.set(Vec::new());
+        }
+    }
+
     fn apply_code(&self, update: CodeUpdate) {
         match update {
             CodeUpdate::Composer(state) if self.timeline.with_untracked(|t| t.thread == Some(state.thread)) => {
@@ -325,6 +353,16 @@ impl Store {
             {
                 self.stale_diffs.update(|s| s.push(thread));
             }
+            CodeUpdate::TerminalOutput { term, mut data } if self.attached_terminal.get_untracked() == Some(term) => {
+                self.terminal_output.update(|out| out.append(&mut data));
+            }
+            CodeUpdate::TerminalExited { term, .. } => {
+                if self.attached_terminal.get_untracked() == Some(term) {
+                    self.terminal_ended.set(true);
+                }
+                self.terminals_changed.update(|n| *n += 1);
+            }
+            CodeUpdate::Terminals => self.terminals_changed.update(|n| *n += 1),
             _ => {}
         }
     }
