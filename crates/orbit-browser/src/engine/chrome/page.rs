@@ -186,6 +186,9 @@ impl Shared {
     fn mouse_button(&self, kind: &str, button: MouseButton, position: Point<Pixels>, modifiers: Modifiers, clicks: usize) {
         let pressed = buttons_after(kind, self.pressed.get(), button);
         self.pressed.set(pressed);
+        if self.recorder.borrow().is_some() {
+            self.note_pointer(Some(self.css_point(position)), pressed != 0);
+        }
         if kind == "mousePressed"
             && let Some(target) = self.target.borrow().as_ref()
         {
@@ -208,6 +211,9 @@ impl Shared {
 
     fn mouse_moved(&self, position: Point<Pixels>, modifiers: Modifiers) {
         let (x, y) = self.css_point(position);
+        if self.recorder.borrow().is_some() {
+            self.note_pointer(Some((x, y)), self.pressed.get() != 0);
+        }
         self.notify(
             "Input.dispatchMouseEvent",
             json!({

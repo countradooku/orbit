@@ -423,6 +423,9 @@ pub fn capture_chip(capture: &Capture) -> ContextChip {
         Capture::Screenshot(shot) => {
             ContextChip::PageScreenshot { url: shot.url().map(Url::to_string), png: shot.png().into() }
         }
+        Capture::Recording(recording) => {
+            ContextChip::PageRecording { url: recording.url().map(Url::to_string), gif: recording.gif().into() }
+        }
     }
 }
 

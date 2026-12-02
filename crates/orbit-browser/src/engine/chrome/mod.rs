@@ -127,6 +127,12 @@ pub(crate) struct Shared {
     viewport: Cell<crate::Viewport>,
     /// The colour scheme the page is told the system uses.
     appearance: Cell<crate::Appearance>,
+    /// A screen recording being made.
+    recorder: RefCell<Option<crate::recording::Recorder>>,
+    /// Where the pointer is over the page (CSS pixels), while it is.
+    pointer: Cell<Option<(f32, f32)>>,
+    /// Frame pixels per CSS pixel, as of the last frame shown.
+    frame_scale: Cell<f32>,
 }
 
 impl Engine {
@@ -171,6 +177,9 @@ impl Engine {
             zoom: Cell::new(1.),
             viewport: Cell::new(crate::Viewport::Fill),
             appearance: Cell::new(crate::Appearance::System),
+            recorder: RefCell::default(),
+            pointer: Cell::new(None),
+            frame_scale: Cell::new(scale),
         });
         let input = cx.new(|_| page::PageInput::new(Rc::downgrade(&shared)));
         *shared.input.borrow_mut() = Some(input);
@@ -211,6 +220,22 @@ impl Engine {
     pub(crate) fn toggle_devtools(&self, cx: &mut App) -> Option<bool> {
         self.shared.open_devtools(cx);
         None
+    }
+
+    /// Starts recording what the page shows, with the pointer, or stops and
+    /// encodes the recording off the UI thread.
+    pub(crate) fn set_recording(&self, recording: bool, cx: &mut App) {
+        if recording {
+            if self.shared.recorder.borrow().is_none() {
+                *self.shared.recorder.borrow_mut() = Some(crate::recording::Recorder::new(Instant::now()));
+                report(&self.shared.events, EngineEvent::RecordingChanged(true));
+                // The page as it is now is the first frame.
+                self.shared.send("Page.stopScreencast", json!({}));
+                self.shared.send("Page.startScreencast", screencast_params());
+            }
+        } else {
+            self.shared.stop_recording(cx);
+        }
     }
 
     /// Mutes or unmutes the page's sound (its media elements and Web Audio).
@@ -621,6 +646,33 @@ impl Shared {
         .detach();
     }
 
+    /// The pointer moved over the page or pressed, in CSS pixels: a
+    /// recording draws it. (One that reached its length stops with the
+    /// next frame.)
+    pub(crate) fn note_pointer(&self, position: Option<(f32, f32)>, pressed: bool) {
+        self.pointer.set(position);
+        let scale = self.frame_scale.get();
+        if let Some(recorder) = self.recorder.borrow_mut().as_mut() {
+            let pointer = position.map(|(x, y)| crate::recording::Pointer { x: x * scale, y: y * scale, pressed });
+            recorder.set_pointer(pointer, Instant::now());
+        }
+    }
+
+    /// Ends the recording, if one is being made, and reports it once encoded.
+    fn stop_recording(&self, cx: &mut App) {
+        let Some(recorder) = self.recorder.borrow_mut().take() else { return };
+        report(&self.events, EngineEvent::RecordingChanged(false));
+        let events = self.events.clone();
+        let stopped = Instant::now();
+        let encoding = cx.background_spawn(async move { recorder.finish(stopped) });
+        cx.spawn(async move |_| {
+            if let Some(recording) = encoding.await {
+                report(&events, EngineEvent::Captured(crate::Capture::Recording(recording)));
+            }
+        })
+        .detach();
+    }
+
     /// Opens Chrome's developer tools for this page, as a page of their own
     /// that this browser owns, and reports it.
     fn open_devtools(&self, cx: &mut App) {
@@ -675,6 +727,19 @@ impl Shared {
         }
         self.shown.set(self.shown.get() + 1);
         let shown = Instant::now();
+        if frame.metadata.css_width > 0. {
+            self.frame_scale.set(frame.width as f32 / frame.metadata.css_width);
+        }
+        let full = match self.recorder.borrow_mut().as_mut() {
+            Some(recorder) => {
+                recorder.push_frame(&frame.bgra, frame.width, frame.height, shown);
+                recorder.is_full(shown)
+            }
+            None => false,
+        };
+        if full {
+            self.stop_recording(cx);
+        }
         self.stats.borrow_mut().record(&frame, shown);
         self.texture.borrow_mut().upload(frame, window);
     }

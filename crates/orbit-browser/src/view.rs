@@ -26,7 +26,7 @@ use crate::engines::{ActiveEngine, engine_choice};
 use crate::{
     Appearance, Back, Capture, CaptureMode, CaptureRegion, ClearData, CloseFind, DEVICES, FIND_CONTEXT, FindInPage,
     FocusAddress, Forward, HardReload, KEY_CONTEXT, OpenInSystemBrowser, PageLayout, PickElement, Reload, ResetPageZoom,
-    Stop, ToggleDevTools, Viewport, ZoomInPage, ZoomOutPage, probe, step_zoom, zoom_label,
+    Stop, ToggleDevTools, ToggleRecording, Viewport, ZoomInPage, ZoomOutPage, probe, step_zoom, zoom_label,
 };
 
 /// How often an unreachable local server is asked again.
@@ -184,6 +184,10 @@ pub struct BrowserView {
     /// Whether the page plays sound, and whether Orbit mutes it.
     audible: bool,
     muted: bool,
+    /// When the screen recording being made started.
+    recording_since: Option<std::time::Instant>,
+    /// Repaints the recording's elapsed time each second.
+    _recording_clock: Task<()>,
     _engine_events: Task<()>,
     probe: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -245,6 +249,8 @@ impl BrowserView {
             favicon: None,
             audible: false,
             muted: false,
+            recording_since: None,
+            _recording_clock: Task::ready(()),
             _engine_events: Task::ready(()),
             probe: Task::ready(()),
             _subscriptions: subscriptions,
@@ -484,6 +490,22 @@ impl BrowserView {
         if let Some(url) = &self.url {
             cx.open_url(url.as_str());
         }
+    }
+
+    /// Whether a screen recording is being made.
+    pub fn is_recording(&self) -> bool {
+        self.recording_since.is_some()
+    }
+
+    /// Starts recording the page with the pointer drawn (Chrome), or stops:
+    /// the recording arrives as [`BrowserEvent::Captured`], an animated GIF
+    /// of at most [`crate::recording::MAX_LENGTH`].
+    pub fn toggle_recording(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = &self.engine else { return };
+        if !engine.captures() || !self.engine_ready {
+            return;
+        }
+        engine.set_recording(self.recording_since.is_none(), cx);
     }
 
     /// The page's icon, for a tab.
@@ -798,6 +820,8 @@ impl BrowserView {
         self.can_go_back = false;
         self.can_go_forward = false;
         self.devtools_open = false;
+        self.recording_since = None;
+        self._recording_clock = Task::ready(());
         self.find_open = false;
         self.found = None;
         if self.capture_mode != CaptureMode::None {
@@ -904,6 +928,22 @@ impl BrowserView {
             EngineEvent::FaviconChanged(bytes) => {
                 self.favicon = bytes.and_then(crate::favicon::image);
                 cx.emit(BrowserEvent::AudioChanged);
+                cx.notify();
+            }
+            EngineEvent::RecordingChanged(recording) => {
+                self.recording_since = recording.then(std::time::Instant::now);
+                self._recording_clock = if recording {
+                    cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor().timer(Duration::from_secs(1)).await;
+                            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                } else {
+                    Task::ready(())
+                };
                 cx.notify();
             }
             EngineEvent::AudibleChanged(audible) => {
@@ -1083,6 +1123,23 @@ impl BrowserView {
                         this.toggle_capture_mode(CaptureMode::Region, window, cx)
                     })),
             )
+            .child(match self.recording_since {
+                Some(since) => Button::new("browser-record")
+                    .ghost()
+                    .small()
+                    .icon(IconName::CircleStop)
+                    .label(elapsed_label(since.elapsed()))
+                    .text_color(theme.danger)
+                    .tooltip_with_action("Stop recording and attach it", &ToggleRecording, Some(KEY_CONTEXT))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx))),
+                None => Button::new("browser-record")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Video)
+                    .disabled(!(page_shown && captures))
+                    .tooltip_with_action(chrome_only("Record the page"), &ToggleRecording, Some(KEY_CONTEXT))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx))),
+            })
             .when(self.zoom != 1., |toolbar| {
                 toolbar.child(
                     Button::new("browser-zoom")
@@ -1739,6 +1796,7 @@ impl Render for BrowserView {
             .on_action(cx.listener(|this, _: &Forward, _, cx| this.forward(cx)))
             .on_action(cx.listener(|this, _: &Reload, window, cx| this.reload(window, cx)))
             .on_action(cx.listener(|this, _: &HardReload, window, cx| this.hard_reload(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleRecording, _, cx| this.toggle_recording(cx)))
             .when(self.freeform_drag.is_some(), |view| {
                 view.on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                     if event.pressed_button == Some(MouseButton::Left) {
@@ -1775,6 +1833,12 @@ impl Render for BrowserView {
             .when(self.find_open, |view| view.child(self.render_find_bar(cx)))
             .child(div().relative().flex_1().min_h_0().w_full().child(self.render_content(cx)))
     }
+}
+
+/// A recording's elapsed time, as `0:07`.
+fn elapsed_label(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
 /// Recently opened addresses the empty page lists at most.
@@ -1898,6 +1962,12 @@ type ViewEdit = Box<dyn Fn(&mut BrowserView, &mut Context<BrowserView>)>;
 mod tests {
     use super::{BrowserView, FreeformDrag, FreeformEdge, Viewport, freeform_size};
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions, point, px};
+
+    #[test]
+    fn recording_time_reads_as_minutes_and_seconds() {
+        assert_eq!(super::elapsed_label(std::time::Duration::from_secs(7)), "0:07");
+        assert_eq!(super::elapsed_label(std::time::Duration::from_secs(61)), "1:01");
+    }
 
     #[test]
     fn recent_addresses_read_as_host_and_path() {

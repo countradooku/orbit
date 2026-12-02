@@ -84,6 +84,8 @@ pub(crate) enum EngineEvent {
     FaviconChanged(Option<Vec<u8>>),
     /// The page started or stopped playing sound (muted by Orbit counts as playing).
     AudibleChanged(bool),
+    /// A screen recording started or stopped (also by itself, at its length limit).
+    RecordingChanged(bool),
 }
 
 /// Why a navigation failed, in terms the empty state can explain.
@@ -324,6 +326,16 @@ impl Engine {
     /// Ends a find: the selected match is let go.
     pub(crate) fn stop_finding(&self, cx: &mut App) {
         each!(self, engine => engine.stop_finding(cx))
+    }
+
+    /// Starts or stops recording the page (Chrome); a stopped recording
+    /// arrives as [`EngineEvent::Captured`].
+    pub(crate) fn set_recording(&self, recording: bool, cx: &mut App) {
+        #[cfg(unix)]
+        if let Engine::Chrome(engine) = self {
+            engine.set_recording(recording, cx);
+        }
+        let _ = (recording, cx);
     }
 
     pub(crate) fn capture_view(&self, cx: &mut App) {

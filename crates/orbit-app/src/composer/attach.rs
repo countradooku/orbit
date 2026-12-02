@@ -47,6 +47,8 @@ pub enum ContextChip {
     PageElement { url: Option<String>, selector: String, text: String, html: String, crop: Option<Arc<[u8]>> },
     /// A screenshot of the preview or of a region of it: an image.
     PageScreenshot { url: Option<String>, png: Arc<[u8]> },
+    /// A screen recording of the preview, with the pointer: an animated GIF.
+    PageRecording { url: Option<String>, gif: Arc<[u8]> },
 }
 
 /// What a context attachment is, from its mime's `orbit-context` parameter.
@@ -312,6 +314,11 @@ impl Composer {
             ContextChip::PageScreenshot { url, png } => {
                 let name = format!("screenshot-{}.png", page_stem(url.as_deref()));
                 self.store_png(name, &png, cx);
+            }
+            ContextChip::PageRecording { url, gif } => {
+                let name = format!("recording-{}.gif", page_stem(url.as_deref()));
+                let thumbnail = Arc::new(Image::from_bytes(ImageFormat::Gif, gif.to_vec()));
+                self.store_bytes(name, "image/gif".into(), gif.to_vec(), Some(thumbnail), cx);
             }
         }
     }
