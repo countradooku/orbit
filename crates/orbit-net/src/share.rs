@@ -62,6 +62,8 @@ pub struct DeviceRecord {
     pub token_sha256: String,
     pub paired_ms: u64,
     pub last_seen_ms: u64,
+    /// May read and triage threads only (`Command::allowed_read_only`).
+    pub read_only: bool,
 }
 
 impl ShareFile {
@@ -409,8 +411,16 @@ mod serve {
         next_request: u64,
         listener: Option<tokio::sync::oneshot::Sender<()>>,
         error: Option<String>,
-        /// Live connections per device, closed on revoke.
-        connected: HashMap<String, (usize, tokio::sync::watch::Sender<bool>)>,
+        /// Live connections per device: how many, closed on revoke, and
+        /// whether they may only read and triage.
+        connected: HashMap<String, Connected>,
+    }
+
+    /// A device's live connections.
+    struct Connected {
+        count: usize,
+        revoked: tokio::sync::watch::Sender<bool>,
+        read_only: tokio::sync::watch::Sender<bool>,
     }
 
     /// A paired device's connection; dropping it marks the device gone.
@@ -419,12 +429,15 @@ mod serve {
         device: String,
         /// Becomes `true` (or closes) when the device is revoked.
         pub revoked: tokio::sync::watch::Receiver<bool>,
+        /// Whether the device may only read and triage; changes while it is
+        /// connected (its connections then reconnect).
+        pub read_only: tokio::sync::watch::Receiver<bool>,
     }
 
     impl Drop for DeviceGuard {
         fn drop(&mut self) {
             let mut inner = self.share.lock();
-            if let Some((count, _)) = inner.connected.get_mut(&self.device) {
+            if let Some(Connected { count, .. }) = inner.connected.get_mut(&self.device) {
                 *count -= 1;
                 if *count == 0 {
                     inner.connected.remove(&self.device);
@@ -501,6 +514,7 @@ mod serve {
                         paired_ms: d.paired_ms,
                         last_seen_ms: d.last_seen_ms,
                         connected: inner.connected.contains_key(&d.id),
+                        read_only: d.read_only,
                     })
                     .collect(),
                 key: self.key.public_hex(),
@@ -548,8 +562,17 @@ mod serve {
                 ShareCommand::Revoke { device } => {
                     let mut inner = self.lock();
                     inner.file.devices.retain(|d| d.id != device);
-                    if let Some((_, revoked)) = inner.connected.remove(&device) {
-                        let _ = revoked.send(true);
+                    if let Some(connected) = inner.connected.remove(&device) {
+                        let _ = connected.revoked.send(true);
+                    }
+                    self.save(&inner);
+                }
+                ShareCommand::SetReadOnly { device, read_only } => {
+                    let mut inner = self.lock();
+                    let record = inner.file.devices.iter_mut().find(|d| d.id == device).ok_or("That device isn’t paired.")?;
+                    record.read_only = read_only;
+                    if let Some(connected) = inner.connected.get(&device) {
+                        connected.read_only.send_replace(read_only);
                     }
                     self.save(&inner);
                 }
@@ -620,15 +643,20 @@ mod serve {
         /// connection.
         pub fn admit(self: &Arc<Self>, token: &str) -> Option<DeviceGuard> {
             let mut inner = self.lock();
-            let id = inner.file.device_for(token)?.id.clone();
+            let record = inner.file.device_for(token)?;
+            let (id, read_only) = (record.id.clone(), record.read_only);
             if let Some(device) = inner.file.devices.iter_mut().find(|d| d.id == id) {
                 device.last_seen_ms = now_ms();
             }
             self.save(&inner);
-            let entry = inner.connected.entry(id.clone()).or_insert_with(|| (0, tokio::sync::watch::channel(false).0));
-            entry.0 += 1;
-            let revoked = entry.1.subscribe();
-            Some(DeviceGuard { share: self.clone(), device: id, revoked })
+            let entry = inner.connected.entry(id.clone()).or_insert_with(|| Connected {
+                count: 0,
+                revoked: tokio::sync::watch::channel(false).0,
+                read_only: tokio::sync::watch::channel(read_only).0,
+            });
+            entry.count += 1;
+            let (revoked, read_only) = (entry.revoked.subscribe(), entry.read_only.subscribe());
+            Some(DeviceGuard { share: self.clone(), device: id, revoked, read_only })
         }
 
         /// A device asked to be forgotten, proving it with its own token:
@@ -638,8 +666,8 @@ mod serve {
             let mut inner = self.lock();
             let id = inner.file.device_for(token)?.id.clone();
             inner.file.devices.retain(|d| d.id != id);
-            if let Some((_, revoked)) = inner.connected.remove(&id) {
-                let _ = revoked.send(true);
+            if let Some(connected) = inner.connected.remove(&id) {
+                let _ = connected.revoked.send(true);
             }
             self.save(&inner);
             Some(id)
@@ -694,6 +722,7 @@ mod serve {
                 token_sha256: sha256_hex(token.as_bytes()),
                 paired_ms: now,
                 last_seen_ms: now,
+                read_only: false,
             });
             self.save(&inner);
             Ok(PairResult { token, device: device_id, error: String::new() })

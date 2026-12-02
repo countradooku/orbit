@@ -12,6 +12,7 @@
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::clipboard::Clipboard;
 use crate::settings::kit::{SettingField, SettingGroup, SettingItem};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
@@ -349,6 +350,7 @@ fn devices(disabled: bool, cx: &mut App) -> AnyElement {
                 }
             };
             let id = device.id.clone();
+            let access_id = device.id.clone();
             h_flex()
                 .w_full()
                 .gap_3()
@@ -356,6 +358,26 @@ fn devices(disabled: bool, cx: &mut App) -> AnyElement {
                 .child(super::dot(if device.connected { super::Tone::Good } else { super::Tone::Idle }, cx))
                 .child(div().flex_1().min_w_0().truncate().child(device.name.clone()))
                 .child(div().text_color(theme.muted_foreground).child(seen))
+                // Read only: it follows threads and settles, snoozes or wakes
+                // them; anything else is refused here.
+                .child(
+                    div()
+                        .id(SharedString::from(format!("share-read-only-tip-{}", device.id)))
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(
+                                "It can follow threads and settle, snooze or wake them, but not send, change or delete anything.",
+                            )
+                            .build(window, cx)
+                        })
+                        .child(
+                            Checkbox::new(SharedString::from(format!("share-read-only-{}", device.id)))
+                                .checked(device.read_only)
+                                .label("Read only")
+                                .on_click(move |on: &bool, _, cx| {
+                                    send(ShareCommand::SetReadOnly { device: access_id.clone(), read_only: *on }, cx)
+                                }),
+                        ),
+                )
                 .child(
                     Button::new(SharedString::from(format!("share-revoke-{}", device.id)))
                         .ghost()

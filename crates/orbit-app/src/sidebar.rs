@@ -989,6 +989,9 @@ impl Sidebar {
 
     /// F2 or a double-click on the title: the title becomes a field.
     fn start_rename(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app.read(cx).read_only() {
+            return;
+        }
         let Some(title) = self.app.read(cx).state().threads.get(&id).map(|t| t.title.clone()) else { return };
         let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
         let sub = cx.subscribe_in(&input, window, move |this, input, event: &InputEvent, window, cx| match event {
@@ -1423,6 +1426,8 @@ impl Sidebar {
         let any_read = selected.iter().any(|t| !t.unread && t.turns > 0);
         let any_pinned = selected.iter().any(|t| t.pinned);
         let any_titled = selected.iter().any(|t| t.turns > 0);
+        // Read only on this host: triage stays (settle, snooze, read marks).
+        let read_only = self.app.read(cx).read_only();
         let action = |id: &'static str, icon: Icon, label: &'static str| Button::new(id).ghost().xsmall().icon(icon).tooltip(label);
         v_flex()
             .flex_none()
@@ -1502,16 +1507,16 @@ impl Sidebar {
                         )),
                     )
                     .child(
-                        action("bulk-unpin", Icon::new(Lucide::PinOff), "Unpin").disabled(!any_pinned).on_click(cx.listener(
+                        action("bulk-unpin", Icon::new(Lucide::PinOff), "Unpin").disabled(!any_pinned || read_only).on_click(cx.listener(
                             |this, _, window, cx| this.bulk_undoable(ThreadPatch { pinned: Some(false), ..Default::default() }, "Unpinned", window, cx),
                         )),
                     )
                     .child(
                         action("bulk-titles", Icon::new(Lucide::Sparkles), "Regenerate titles")
-                            .disabled(!any_titled)
+                            .disabled(!any_titled || read_only)
                             .on_click(cx.listener(|this, _, window, cx| this.bulk_regenerate_titles(window, cx))),
                     )
-                    .child(action("bulk-archive", Icon::new(Lucide::Archive), "Archive").on_click(cx.listener(|this, _, window, cx| {
+                    .child(action("bulk-archive", Icon::new(Lucide::Archive), "Archive").disabled(read_only).on_click(cx.listener(|this, _, window, cx| {
                         let threads = this.selected_threads(cx);
                         thread_menu::archive(&this.app, threads, window, cx);
                         this.selection = Selection::default();
@@ -1520,6 +1525,7 @@ impl Sidebar {
                     .child(div().flex_1())
                     .child(
                         action("bulk-delete", Icon::new(Lucide::Trash), "Delete…")
+                            .disabled(read_only)
                             .on_click(cx.listener(|this, _, window, cx| this.bulk_delete(window, cx))),
                     ),
             )

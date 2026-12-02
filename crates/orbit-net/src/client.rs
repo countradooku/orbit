@@ -378,8 +378,9 @@ async fn run(
                                         Err(e) => break format!("Connection lost: {e}"),
                                     };
                                     match link.message(&data) {
-                                        Ok(ServerMsg::Welcome { snapshot, .. }) => {
+                                        Ok(ServerMsg::Welcome { snapshot, read_only, .. }) => {
                                             welcomed = true;
+                                            let _ = updates.send(Update::ReadOnly(read_only));
                                             if let Some(snapshot) = snapshot {
                                                 epoch = snapshot.epoch;
                                                 since = snapshot.seq;

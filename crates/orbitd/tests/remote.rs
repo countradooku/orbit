@@ -626,6 +626,23 @@ fn a_device_pairs_connects_and_is_revoked() {
     // Another computer's key: refused before the token is sent.
     refused(&orbit_net::noise::with_key(plain, &"11".repeat(32)), &token, "isn’t the one this device paired with");
 
+    // Read-only: the device reconnects knowing it, may still read and
+    // triage threads, and anything else is refused at the host.
+    let device = share(&mut desk, ShareCommand::Status).devices[0].id.clone();
+    let status = share(&mut desk, ShareCommand::SetReadOnly { device: device.clone(), read_only: true });
+    assert!(status.devices[0].read_only);
+    laptop.until("the device to hear it is read-only", |s| s.read_only && s.connection == Some(ConnectionStatus::Connected));
+    let thread = *laptop.state.threads.keys().next().expect("the laptop's thread");
+    let settle = ThreadPatch { settled: Some(true), ..Default::default() };
+    assert!(laptop.call(Command::UpdateThread { id: thread, patch: settle }).is_ok(), "triage is allowed");
+    assert!(laptop.call(Command::OpenThread { id: thread }).is_ok(), "reading is allowed");
+    let pin = ThreadPatch { pinned: Some(true), ..Default::default() };
+    assert_eq!(laptop.call(Command::UpdateThread { id: thread, patch: pin }).unwrap_err(), READ_ONLY_REFUSAL);
+    assert!(laptop.call(Command::DeleteThread { id: thread }).is_err());
+    desk.until("the thread to stay", |s| s.threads.contains_key(&thread));
+    share(&mut desk, ShareCommand::SetReadOnly { device, read_only: false });
+    laptop.until("full access again", |s| !s.read_only && s.connection == Some(ConnectionStatus::Connected));
+
     // Revoked: its connection is closed at once, and it can't come back.
     let device = share(&mut desk, ShareCommand::Status).devices[0].id.clone();
     assert!(share(&mut desk, ShareCommand::Status).devices[0].connected);

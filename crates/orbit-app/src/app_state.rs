@@ -356,7 +356,7 @@ impl AppState {
     /// snooze, wake, mark read): anything else it would refuse, so menus and
     /// drags leave it out.
     pub fn read_only(&self) -> bool {
-        false
+        self.active.state.read_only
     }
 
     // ── Hosts ────────────────────────────────────────────────────────────

@@ -176,6 +176,10 @@ pub enum ShareCommand {
     Confirm { request: u64, accept: bool },
     /// Forgets a paired device and closes its connections.
     Revoke { device: String },
+    /// Lets a paired device read and triage threads only (settle, snooze,
+    /// wake, mark read), or everything again. Its connections reconnect
+    /// with the new access.
+    SetReadOnly { device: String, read_only: bool },
 }
 
 /// Whether this computer is shared, and with whom.
@@ -239,6 +243,8 @@ pub struct PairedDevice {
     pub last_seen_ms: u64,
     /// Connected now.
     pub connected: bool,
+    /// Reads and triages threads only ([`ShareCommand::SetReadOnly`]).
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]

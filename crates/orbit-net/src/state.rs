@@ -274,6 +274,9 @@ const KEEP_WORKFLOW_RUNS: usize = 200;
 #[derive(Default)]
 pub struct ClientState {
     pub connection: Option<ConnectionStatus>,
+    /// The host lets this connection read and triage threads only
+    /// (`orbit_proto::Command::allowed_read_only`).
+    pub read_only: bool,
     pub projects: Vec<Project>,
     pub threads: HashMap<ThreadId, Thread>,
     pub providers: Vec<ProviderInfo>,
@@ -615,6 +618,10 @@ impl ClientState {
                 }
                 Update::Status(status) => {
                     self.connection = Some(status);
+                    changes.connection = true;
+                }
+                Update::ReadOnly(read_only) => {
+                    self.read_only = read_only;
                     changes.connection = true;
                 }
                 Update::Events(envs) => {
@@ -1065,6 +1072,16 @@ mod tests {
         let changes = state.apply(events(vec![Event::SettingsChanged(Box::new(settings.clone()))]));
         assert!(changes.settings && changes.affects_shell());
         assert_eq!(state.settings.composer.submit, SubmitKey::ModEnter);
+    }
+
+    #[test]
+    fn a_read_only_connection_is_known_until_the_host_says_otherwise() {
+        let mut state = ClientState::default();
+        assert!(!state.read_only);
+        let changes = state.apply(vec![Update::ReadOnly(true)]);
+        assert!(state.read_only && changes.connection);
+        state.apply(vec![Update::ReadOnly(false)]);
+        assert!(!state.read_only);
     }
 
     #[test]

@@ -344,8 +344,13 @@ async fn connection(
     };
     let from_device = device.is_some();
     let mut revoked = device.as_ref().map(|d| d.revoked.clone());
+    // A device may be let read and triage only; when that changes, it
+    // reconnects to hear so.
+    let mut access = device.as_ref().map(|d| d.read_only.clone());
+    let read_only = access.as_mut().is_some_and(|a| *a.borrow_and_update());
     let sub = engine.subscribe(epoch, since).await.map_err(|_| "engine stopped")?;
-    writer.send(link.message(&ServerMsg::Welcome { version: PROTOCOL_VERSION, snapshot: sub.snapshot.map(Box::new) })).await?;
+    let welcome = ServerMsg::Welcome { version: PROTOCOL_VERSION, snapshot: sub.snapshot.map(Box::new), read_only };
+    writer.send(link.message(&welcome)).await?;
     if !sub.replay.is_empty() {
         for chunk in sub.replay.chunks(crate::MAX_BATCH) {
             for bytes in link.events(chunk.to_vec()) {
@@ -369,6 +374,11 @@ async fn connection(
             while let Some(Ok(data)) = reader.recv().await {
                 let Ok(ClientMsg::Call { id, command }) = calls.client(&data) else { continue };
                 let tx = reply_tx.clone();
+                if read_only && !command.allowed_read_only() {
+                    let result = Err(READ_ONLY_REFUSAL.to_owned());
+                    let _ = crossfire::BlockingTxTrait::send(&tx, (ServerMsg::Reply { id, result }, None));
+                    continue;
+                }
                 if let (Some(control), Command::Host(host)) = (&control, &command) {
                     let answered = match host {
                         // Sharing is managed at the computer itself.
@@ -430,6 +440,10 @@ async fn connection(
 
     let result = loop {
         tokio::select! {
+            _ = access_changed(&mut access) => {
+                let _ = writer.send(link.message(&ServerMsg::Goodbye { reason: "resync".into() })).await;
+                break Ok(());
+            }
             _ = revoked_or_never(&mut revoked) => {
                 let reason = "This device’s access was removed on that computer.".into();
                 let _ = writer.send(link.message(&ServerMsg::Goodbye { reason })).await;
@@ -513,6 +527,19 @@ async fn connection(
     writer.close().await;
     drop(device);
     result
+}
+
+/// Resolves once a paired device's access changes; never for a token
+/// client.
+async fn access_changed(access: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match access {
+        Some(rx) => {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending().await,
+    }
 }
 
 /// Resolves once a paired device is revoked; never for a token client.
