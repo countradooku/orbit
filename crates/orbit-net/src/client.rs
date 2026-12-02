@@ -31,6 +31,9 @@ enum Outgoing {
     Call { command: Box<Command>, reply: TxOneshot<Result<Reply, String>> },
     /// Stop waiting out the backoff and try now.
     Reconnect,
+    /// Drop the connection and connect again now, asking where (a better
+    /// route, see [`crate::routes`]). Replays from the last event.
+    Rebind,
     Close,
 }
 
@@ -102,6 +105,17 @@ impl RemoteClient {
     /// "Reconnect" button). Does nothing while connected.
     pub fn reconnect_now(&self) {
         let _ = self.outgoing.send(Outgoing::Reconnect);
+    }
+
+    /// Connects again now, even while connected, asking the resolver where:
+    /// another route became the best one. `false` once the client closed.
+    pub fn rebind(&self) -> bool {
+        self.outgoing.send(Outgoing::Rebind).is_ok()
+    }
+
+    /// Whether the client still runs (not closed).
+    pub fn is_open(&self) -> bool {
+        !self.outgoing.is_disconnected()
     }
 }
 
@@ -410,6 +424,11 @@ async fn run(
                                         }
                                     }
                                     Ok(Outgoing::Reconnect) => {}
+                                    // Quietly, as a resync: no error to show.
+                                    Ok(Outgoing::Rebind) => {
+                                        writer.close().await;
+                                        break "resync".to_owned();
+                                    }
                                     Ok(Outgoing::Close) | Err(_) => {
                                         writer.close().await;
                                         return;
@@ -435,7 +454,7 @@ async fn run(
                     _ = &mut deadline => break,
                     out = outgoing.recv() => match out {
                         Ok(Outgoing::Call { reply, .. }) => reply.send(Err("Not connected to the host.".into())),
-                        Ok(Outgoing::Reconnect) => {
+                        Ok(Outgoing::Reconnect | Outgoing::Rebind) => {
                             backoff = Duration::from_millis(250);
                             break;
                         }

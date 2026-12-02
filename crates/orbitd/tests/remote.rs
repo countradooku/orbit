@@ -580,6 +580,30 @@ fn a_device_pairs_connects_and_is_revoked() {
     run_turn(&mut laptop, "from the laptop");
     // It may not manage sharing.
     assert!(laptop.call(Command::Host(HostCommand::Share(ShareCommand::NewCode))).is_err());
+
+    // Saved with ordered routes: a dead one first (the home network, while
+    // away), then the address that works. The client takes the first that
+    // answers, and moving to another route keeps the state.
+    {
+        let client_data = tempfile::tempdir().unwrap();
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut entry = orbit_net::remote::HostEntry::url(&url, &token);
+        entry.routes = vec![format!("ws://127.0.0.1:{dead}/"), orbit_net::noise::split_key(&url).0.to_owned()];
+        let mut file = orbit_net::remote::HostsFile::default();
+        file.upsert(entry.clone());
+        file.save(client_data.path()).unwrap();
+        let client = orbit_net::routes::connect(entry, client_data.path().to_owned(), Tools::default()).unwrap();
+        let mover = client.clone();
+        let mut routed = App::open(client);
+        run_turn(&mut routed, "over the second route");
+        let threads = routed.state.threads.len();
+        assert!(mover.rebind());
+        routed.until("the move to start", |s| s.connection != Some(ConnectionStatus::Connected));
+        routed.until("back after moving", |s| s.connection == Some(ConnectionStatus::Connected));
+        assert_eq!(routed.state.threads.len(), threads, "nothing lost");
+        assert!(routed.call(Command::Host(HostCommand::Ping)).is_ok());
+        routed.close();
+    }
     let refused = |url: &str, token: &str, why: &str| {
         let stranger = Backend::Remote(RemoteClient::connect(url.to_owned(), token.to_owned()).unwrap());
         let mut feed = stranger.feed();

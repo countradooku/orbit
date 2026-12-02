@@ -3,7 +3,7 @@
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use crate::settings::kit::{SettingField, SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -71,7 +71,11 @@ fn hosts_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElemen
                     text
                 }
                 HostKind::Wsl { distro } => distro.clone(),
-                HostKind::Url { url, .. } => url.clone(),
+                HostKind::Url { url, .. } => {
+                    let routes = orbit_net::routes::candidates(&entry);
+                    let plain = |r: &String| orbit_net::noise::split_key(r).0.to_owned();
+                    if entry.routes.is_empty() { plain(url) } else { routes.iter().map(plain).collect::<Vec<_>>().join(" → ") }
+                }
             };
             let detail = if address.is_empty() || address == label { entry.kind_label().to_owned() } else { format!("{} · {address}", entry.kind_label()) };
             let version = match &summary.phase {
@@ -79,8 +83,9 @@ fn hosts_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElemen
                 _ => None,
             };
             let id = SharedString::from(entry.id.clone());
-            let (switch_id, rename_id, remove_id) = (id.clone(), entry.id.clone(), entry.id.clone());
-            let (rename_app, remove_app) = (app.clone(), app.clone());
+            let (switch_id, rename_id, remove_id, routes_id) = (id.clone(), entry.id.clone(), entry.id.clone(), entry.id.clone());
+            let (rename_app, remove_app, routes_app) = (app.clone(), app.clone(), app.clone());
+            let direct = matches!(entry.kind, HostKind::Url { .. }) && !ephemeral;
             let name = label;
             let removable = !entry.is_local() && !ephemeral;
             h_flex()
@@ -115,6 +120,16 @@ fn hosts_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElemen
                             super::switch_to(switch_id.clone(), window, cx);
                         },
                     ))
+                })
+                .when(direct, |el| {
+                    el.child(
+                        Button::new(SharedString::from(format!("host-routes-{id}")))
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(Lucide::Route))
+                            .tooltip("Routes")
+                            .on_click(move |_, window, cx| edit_routes(&routes_app, &routes_id, window, cx)),
+                    )
                 })
                 .when(!ephemeral, |el| {
                     el.child(
@@ -173,6 +188,55 @@ fn rename(app: &Entity<AppState>, id: &str, window: &mut Window, cx: &mut App) {
                 let name = input.read(cx).value().to_string();
                 app.update(cx, |app, cx| app.rename_host(&id, &name, cx));
                 true
+            })
+    });
+}
+
+/// A direct host's ways to be reached, one per line, best first.
+fn edit_routes(app: &Entity<AppState>, id: &str, window: &mut Window, cx: &mut App) {
+    let Some(entry) = app.read(cx).hosts().get(id).cloned() else { return };
+    let text = orbit_net::routes::candidates(&entry).iter().map(|r| orbit_net::noise::split_key(r).0.to_owned()).collect::<Vec<_>>().join("\n");
+    let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8).placeholder("ws://192.168.1.20:7840/\nws://100.101.102.103:7840/\nssh:me@studio").default_value(text));
+    input.update(cx, |i, cx| i.focus(window, cx));
+    let error = cx.new(|_| None::<String>);
+    let (app, id) = (app.clone(), id.to_owned());
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let (app, id, input, error) = (app.clone(), id.clone(), input.clone(), error.clone());
+        let shown = error.read(cx).clone();
+        let theme = cx.theme().clone();
+        dialog
+            .title(format!("Routes to “{}”", entry.label()))
+            .w(px(480.))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(div().font_family(theme.mono_font_family.clone()).child(Textarea::new(&input)))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(
+                        "One per line, best first: ws://address:port/ (its local network, Tailscale or VPN address) or \
+                         ssh:user@host. Orbit uses the first that answers and moves when the network changes. Every \
+                         address keeps this computer’s key.",
+                    ))
+                    .when_some(shown, |el, message| el.child(div().text_xs().text_color(theme.danger).child(message))),
+            )
+            .footer(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(DialogClose::new().child(Button::new("routes-cancel").outline().label("Cancel")))
+                    .child(DialogAction::new().child(Button::new("routes-save").primary().label("Save"))),
+            )
+            .on_ok(move |_, _, cx| match orbit_net::routes::parse(&input.read(cx).value()) {
+                Ok(routes) => {
+                    app.update(cx, |app, cx| app.set_routes(&id, routes, cx));
+                    true
+                }
+                Err(message) => {
+                    error.update(cx, |e, cx| {
+                        *e = Some(message);
+                        cx.notify();
+                    });
+                    false
+                }
             })
     });
 }

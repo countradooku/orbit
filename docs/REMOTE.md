@@ -220,6 +220,31 @@ revocable. What it does not: someone who can run programs as the user on
 either computer (they can read the key file or the saved token). There is no
 forward-secrecy gap: every connection has fresh ephemeral keys.
 
+## Routes: one computer, several ways in
+
+A paired computer can be reached more than one way: its local network
+address at home, its Tailscale address elsewhere, a VPN's, and SSH as the
+last resort. Settings › Hosts › the host's **Routes** button lists them, one
+per line, best first (`ws://address:port/` or `ssh:user@host`); they are
+kept in that host's entry in `hosts.json` (`routes`).
+
+* Before each connection the WebSocket routes are probed at once (a TCP
+  connect, 1.5 s); the first in the user's order that answers is used. SSH
+  can't be probed cheaply and counts as answering. If nothing answers, the
+  first route is tried so its error is shown.
+* Every WebSocket route pins the host's key; an SSH route runs
+  `ssh <target> ~/.orbit/bin/orbitd --local --stdio`, as an SSH host does.
+* **Network changes.** A watcher looks at this computer's addresses every
+  5 s. When they change (another Wi-Fi, a VPN, Tailscale up or down) it
+  probes again and moves the connection when another route is now best;
+  on a fallback route it also re-checks the better ones every minute, so
+  coming home moves back to the local network. Moving is a quiet reconnect
+  that replays from the last event (`RemoteClient::rebind`).
+
+Tests: `crates/orbit-net/src/routes.rs` (order, parsing, the key on every
+route, the SSH relay, probing) and `crates/orbitd/tests/remote.rs` (a dead
+first route skipped, a move that loses nothing).
+
 ## Status and reconnecting
 
 The switcher shows the shown host's state at the sidebar's foot: connected

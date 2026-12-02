@@ -37,7 +37,7 @@ use orbit_net::host::{HostLink, LocalHost};
 use orbit_net::remote::hosts::LOCAL_ID;
 use orbit_net::remote::{HostEntry, HostKind, HostsFile, LinkPhase, RemoteLink, Tools};
 use orbit_net::state::{ClientState, ItemChange};
-use orbit_net::{Backend, ConnectionStatus, RemoteClient};
+use orbit_net::{Backend, ConnectionStatus};
 use orbit_proto::*;
 
 use crate::host::HostNotice;
@@ -107,7 +107,8 @@ pub fn connect(entry: &HostEntry, data_dir: &Path, tools: &Tools) -> std::io::Re
                 Connection { host: chosen.host, fallback: chosen.fallback, ..only(chosen.backend) }
             }
         }
-        HostKind::Url { url, token } => only(Backend::Remote(RemoteClient::connect(url.clone(), token.clone())?)),
+        // Over its best route, moving when the network changes.
+        HostKind::Url { .. } => only(Backend::Remote(orbit_net::routes::connect(entry.clone(), data_dir.to_owned(), tools.clone())?)),
         HostKind::Ssh { .. } | HostKind::Wsl { .. } => {
             let link = RemoteLink::new(entry.clone(), tools.clone());
             Connection { link: Some(link.clone()), ..only(Backend::Remote(link.connect()?)) }
@@ -423,6 +424,23 @@ impl AppState {
         for session in std::iter::once(&mut self.active).chain(&mut self.parked) {
             if session.entry.id == id {
                 session.entry.name = name.clone();
+            }
+        }
+        self.save_hosts();
+        cx.notify();
+    }
+
+    /// Sets a direct host's ordered routes and moves its connection to the
+    /// best one now (see `orbit_net::routes`).
+    pub fn set_routes(&mut self, id: &str, routes: Vec<String>, cx: &mut Context<Self>) {
+        let Some(entry) = self.hosts.hosts.iter_mut().find(|h| h.id == id) else { return };
+        entry.routes = routes.clone();
+        for session in std::iter::once(&mut self.active).chain(&mut self.parked) {
+            if session.entry.id == id {
+                session.entry.routes = routes.clone();
+                if let Backend::Remote(client) = &session.backend {
+                    client.rebind();
+                }
             }
         }
         self.save_hosts();

@@ -29,6 +29,10 @@ pub struct HostEntry {
     /// The host's data folder when not its default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub data: String,
+    /// A direct host's ways to be reached, in order (`ws://…`, `ssh:…`);
+    /// empty: its address alone. See [`crate::routes`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,7 +58,7 @@ pub enum HostKind {
 
 impl HostEntry {
     pub fn local() -> Self {
-        Self { id: LOCAL_ID.into(), name: String::new(), kind: HostKind::Local, orbitd: String::new(), data: String::new() }
+        Self { id: LOCAL_ID.into(), name: String::new(), kind: HostKind::Local, orbitd: String::new(), data: String::new(), routes: Vec::new() }
     }
 
     pub fn ssh(target: &str, port: Option<u16>, identity: &str) -> Self {
@@ -69,6 +73,7 @@ impl HostEntry {
             kind: HostKind::Ssh { target, port, identity: identity.trim().to_owned() },
             orbitd: String::new(),
             data: String::new(),
+            routes: Vec::new(),
         }
     }
 
@@ -80,6 +85,7 @@ impl HostEntry {
             kind: HostKind::Wsl { distro },
             orbitd: String::new(),
             data: String::new(),
+            routes: Vec::new(),
         }
     }
 
@@ -91,6 +97,7 @@ impl HostEntry {
             kind: HostKind::Url { url, token: token.trim().to_owned() },
             orbitd: String::new(),
             data: String::new(),
+            routes: Vec::new(),
         }
     }
 
