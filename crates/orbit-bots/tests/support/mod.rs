@@ -292,6 +292,7 @@ pub fn launcher() -> Launcher {
                         reason: String::new(),
                     }),
                     "pick" => Some(RequestKind::Question {
+                        header: String::new(),
                         question: "Which colour?".into(),
                         options: vec![
                             QuestionOption::new("Red", "Warm"),
@@ -303,7 +304,7 @@ pub fn launcher() -> Launcher {
                     _ => None,
                 };
                 if let Some(kind) = request {
-                    emit(AgentEvent::Request { provider_ref: format!("r{turn}"), kind });
+                    emit(AgentEvent::Request { provider_ref: format!("r{turn}"), kind, choices: Vec::new() });
                     loop {
                         match rx.recv().await {
                             Ok(SessionInput::Resolve { decision, .. }) => {

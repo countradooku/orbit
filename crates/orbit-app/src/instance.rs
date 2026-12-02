@@ -52,6 +52,20 @@ pub struct Instance {
     endpoint_file: PathBuf,
     /// Launches handed over by later processes.
     pub launches: UnboundedReceiver<Launch>,
+    /// Adds a launch of this process's own: macOS hands `orbit://` links to
+    /// the running app (`on_open_urls`), not to a second process.
+    sender: UnboundedSender<Launch>,
+}
+
+impl Instance {
+    /// Queues `urls` (links the platform asked this app to open) like a
+    /// launch with them as its arguments.
+    pub fn url_opener(&self) -> impl FnMut(Vec<String>) + 'static {
+        let sender = self.sender.clone();
+        move |urls| {
+            let _ = sender.unbounded_send(Launch { args: urls, cwd: String::new() });
+        }
+    }
 }
 
 impl Drop for Instance {
@@ -83,7 +97,7 @@ pub fn this_launch() -> Launch {
 
 /// Becomes the data folder's Orbit, or hands `launch` to the one running.
 pub fn claim(data_dir: &Path, launch: &Launch) -> io::Result<Claim> {
-    std::fs::create_dir_all(data_dir)?;
+    orbit_core::private_fs::create_dir_all(data_dir)?;
     let lock = OpenOptions::new().create(true).truncate(false).write(true).open(data_dir.join(LOCK_FILE))?;
     if lock.try_lock().is_err() {
         forward(data_dir, launch)?;
@@ -91,12 +105,12 @@ pub fn claim(data_dir: &Path, launch: &Launch) -> io::Result<Claim> {
     }
     let (tx, rx) = unbounded();
     let token = token();
-    let endpoint = listen(data_dir, token.clone(), tx)?;
+    let endpoint = listen(data_dir, token.clone(), tx.clone())?;
     let endpoint_file = data_dir.join(ENDPOINT_FILE);
     let tmp = endpoint_file.with_extension("tmp");
     std::fs::write(&tmp, format!("{endpoint}\n{token}\n{}\n", std::process::id()))?;
     std::fs::rename(&tmp, &endpoint_file)?;
-    Ok(Claim::Primary(Instance { _lock: lock, endpoint_file, launches: rx }))
+    Ok(Claim::Primary(Instance { _lock: lock, endpoint_file, launches: rx, sender: tx }))
 }
 
 /// 128 random bits from the standard library's per-process random keys.
@@ -271,6 +285,77 @@ pub enum Intent {
     Thread(String),
     /// Add (or select) a project folder: `orbit <folder>`.
     Folder(PathBuf),
+    /// Pair with a shared computer: `orbit://pair?host=…&code=…` (the link
+    /// Settings › Hosts › Share shows).
+    Pair { url: String, code: String },
+    /// Start a thread with a prompt filled in (never sent):
+    /// `orbit://new?prompt=…`, see [`PromptLink`]. An unreadable link says
+    /// why.
+    NewThread(Result<PromptLink, &'static str>),
+}
+
+/// The longest prompt a link opens.
+pub const PROMPT_LINK_MAX: usize = 16_000;
+
+/// A prompt to start a thread with, as a link someone can share:
+/// `orbit://new?prompt=…`, optionally with `project=` (a project's name or
+/// folder), `agent=` (a provider instance, `claude`, `codex`…) and
+/// `model=`. Opening it fills Home's composer and picks the project and
+/// model when this Orbit has them; it never sends.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PromptLink {
+    pub prompt: String,
+    pub project: Option<String>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    /// The link's prompt had invisible characters (zero-width spaces,
+    /// direction marks, tags), which were taken out: the reader is told.
+    pub had_hidden: bool,
+}
+
+impl PromptLink {
+    /// The link, its values percent-encoded.
+    pub fn to_url(&self) -> String {
+        let mut url = orbit_browser::Url::parse("orbit://new").expect("a valid base");
+        {
+            let mut query = url.query_pairs_mut();
+            for (key, value) in [("project", &self.project), ("agent", &self.agent), ("model", &self.model)] {
+                if let Some(value) = value.as_deref().filter(|v| !v.is_empty()) {
+                    query.append_pair(key, value);
+                }
+            }
+            query.append_pair("prompt", &self.prompt);
+        }
+        url.to_string()
+    }
+
+    /// Reads `orbit://new?…`; `None` when `text` is not such a link.
+    pub fn parse(text: &str) -> Option<Result<PromptLink, &'static str>> {
+        let url = orbit_browser::Url::parse(text.trim()).ok()?;
+        if url.scheme() != "orbit" || url.host_str() != Some("new") {
+            return None;
+        }
+        let value = |key: &str| url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let Some(prompt) = url.query_pairs().find(|(k, _)| k == "prompt").map(|(_, v)| v.into_owned()) else {
+            return Some(Err("This link has no prompt."));
+        };
+        if prompt.chars().count() > PROMPT_LINK_MAX {
+            return Some(Err("This prompt is too long to open from a link."));
+        }
+        // What a person can't see before sending is taken out.
+        let visible: String = prompt.chars().filter(|c| !is_invisible(*c)).collect();
+        let had_hidden = visible.len() != prompt.len();
+        if !visible.chars().any(|c| !c.is_whitespace() && !c.is_control()) {
+            return Some(Err("This link’s prompt has nothing readable in it, so Orbit didn’t open it."));
+        }
+        Some(Ok(PromptLink { prompt: visible, project: value("project"), agent: value("agent"), model: value("model"), had_hidden }))
+    }
+}
+
+/// Characters that take no room: zero-width spaces and joiners, direction
+/// marks, the byte-order mark, tags.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}')
 }
 
 /// Reads a launch's arguments. Unknown flags are ignored.
@@ -278,7 +363,11 @@ pub fn intents(launch: &Launch) -> Vec<Intent> {
     let mut out = Vec::new();
     let mut args = launch.args.iter();
     while let Some(arg) = args.next() {
-        if let Some(rest) = arg.strip_prefix("orbit://thread/") {
+        if let Some((url, code)) = crate::hosts::share::parse_pair_link(arg) {
+            out.push(Intent::Pair { url, code });
+        } else if let Some(link) = PromptLink::parse(arg) {
+            out.push(Intent::NewThread(link));
+        } else if let Some(rest) = arg.strip_prefix("orbit://thread/") {
             out.push(Intent::Thread(rest.trim_end_matches('/').to_owned()));
         } else if arg == "--thread" {
             if let Some(id) = args.next() {
@@ -322,6 +411,16 @@ mod tests {
     }
 
     #[test]
+    fn links_the_platform_opens_arrive_as_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let Claim::Primary(mut instance) = claim(dir.path(), &Launch::default()).unwrap() else { panic!() };
+        let mut open = instance.url_opener();
+        open(vec!["orbit://thread/thr_4".into()]);
+        let got = futures::executor::block_on(futures::StreamExt::next(&mut instance.launches)).unwrap();
+        assert_eq!(intents(&got), vec![Intent::Thread("thr_4".into())]);
+    }
+
+    #[test]
     fn arguments_become_intents() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("repo")).unwrap();
@@ -330,5 +429,36 @@ mod tests {
             cwd: dir.path().display().to_string(),
         };
         assert_eq!(intents(&launch), vec![Intent::Folder(dir.path().join("repo")), Intent::Thread("thr_9".into())]);
+        let link = crate::hosts::share::pair_link("ws://10.0.0.2:7840/", "ABCD-EFGH");
+        let launch = Launch { args: vec![link], cwd: String::new() };
+        assert_eq!(intents(&launch), vec![Intent::Pair { url: "ws://10.0.0.2:7840/".into(), code: "ABCD-EFGH".into() }]);
+    }
+
+    #[test]
+    fn prompt_links_round_trip_and_refuse_what_cant_be_read() {
+        let link = PromptLink {
+            prompt: "Fix the login redirect & add a test\nthen run `cargo test` — 100%".into(),
+            project: Some("storefront web".into()),
+            agent: Some("claude".into()),
+            model: Some("opus".into()),
+            had_hidden: false,
+        };
+        let url = link.to_url();
+        assert!(url.starts_with("orbit://new?project=storefront+web&agent=claude&model=opus&prompt="), "{url}");
+        assert_eq!(PromptLink::parse(&url), Some(Ok(link)));
+        let plain = PromptLink { prompt: "Hello".into(), ..Default::default() };
+        assert_eq!(plain.to_url(), "orbit://new?prompt=Hello");
+        let launch = Launch { args: vec![plain.to_url()], cwd: String::new() };
+        assert_eq!(intents(&launch), vec![Intent::NewThread(Ok(plain))]);
+        // Not a prompt link, or one that can't be opened.
+        assert_eq!(PromptLink::parse("orbit://thread/thr_1"), None);
+        assert_eq!(PromptLink::parse("https://new?prompt=x"), None);
+        assert!(matches!(PromptLink::parse("orbit://new?project=x"), Some(Err(_))));
+        assert!(matches!(PromptLink::parse("orbit://new?prompt=%E2%80%8B%E2%80%8B%20"), Some(Err(_))), "only invisible characters");
+        // Hidden characters are taken out, and said so.
+        let hidden = PromptLink::parse("orbit://new?prompt=ru%E2%80%8Bn%20it%F3%A0%80%81").unwrap().unwrap();
+        assert_eq!((hidden.prompt.as_str(), hidden.had_hidden), ("run it", true));
+        let long = PromptLink { prompt: "a".repeat(PROMPT_LINK_MAX + 1), ..Default::default() };
+        assert!(matches!(PromptLink::parse(&long.to_url()), Some(Err(_))));
     }
 }

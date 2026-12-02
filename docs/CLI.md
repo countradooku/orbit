@@ -65,11 +65,13 @@ and `orbit agent-context` for a short guide written for agents.
 | `generate title\|commit\|pr\|custom <input>` | One-shot text from an agent | |
 | `terminal run [--thread T \| --cwd D] [--detach] <command…>`, `terminal read <id>`, `terminal list` | Run commands in engine terminals | |
 | `pr list\|show\|merge\|checkout\|fix-checks` | Pull requests on GitHub or GitLab | `list_pull_requests`, `get_pull_request` |
+| `pr links\|link\|unlink\|watch` | A thread's linked pull requests and issues; watching one wakes the agent when it needs it | `list_thread_links`, `link_pull_request`, `unlink_pull_request`, `watch_pull_request` |
 | `issue list\|show\|start` | Issues on GitHub, GitLab, Linear or Jira; start a thread from one | `list_issues`, `get_issue` |
 | `ship [thread]` | Where a thread's work stands (uncommitted → merged) | `ship_status` |
 | `automation list\|show\|create\|run\|pause\|resume\|delete\|history` | Scheduled and event-triggered agent runs (see `orbit help automation create`) | `list_automations`, `get_automation`, `create_automation`, `run_automation`, `pause_automation`, `resume_automation`, `delete_automation`, `automation_history` |
 | `search <query>` | Full-text search across threads | `search` |
 | `bot status`, `bot pair <code> [--reject]`, `bot unpair <platform> <user>`, `bot allow <platform> <user> [--name N]` | Chat bots: connections, and who may drive Orbit from Telegram, Slack or Discord (see [BOTS.md](BOTS.md)). Pairing is refused inside an agent's thread | |
+| `pair [--no-wait]` | Pair another device with this computer: a pairing link and its QR code from Settings › Hosts › Share this computer (which must be on), for one device, for ten minutes; then, in a terminal, asks to allow the device once both screens show the same six digits. Refused inside an agent's thread | |
 | `team start <prompt> [--here] [--max-workers N] [--max-failures N] [--max-cost $]` | Start a thread as a team's architect | |
 | `team spawn <brief> [--title] [--depends-on w1,w2] [--scope paths] [--provider] [--model]` | Spawn a worker on your team | `team_spawn_worker` |
 | `team message <to> <text> [--kind] [--urgent]` | Mail a teammate, delivered between its turns | `team_message` |
@@ -172,6 +174,43 @@ in front recently, or on `orbit usage refresh`.
 one record per finished turn, backfilled once from the timelines). Cost is
 what the agents report. The failover policy, alerts and pins live in
 `<data>/usage.bin`, outside the logged settings.
+
+## Links
+
+`orbit-desktop <link>` (or a second launch with one, which hands it to the
+running window) opens these. `orbit://` is not registered with the OS yet,
+so links are opened by passing them to `orbit-desktop`.
+
+| Link | Opens |
+| --- | --- |
+| `orbit://thread/<id>` | That thread (the palette's Copy thread link) |
+| `orbit://pair?host=…&code=…` | Add host, filled in (Settings › Hosts › Share) |
+| `orbit://new?prompt=…[&project=…][&agent=…][&model=…]` | A prompt link: Home, its composer filled in |
+
+A prompt link never sends and never changes the access level: it only fills
+Home's composer for you to read and send. The palette's **Copy prompt link**
+makes one from the open composer's draft (**with project and model** adds
+the open project's name, the agent instance and the model; a project's own
+submenu adds that project). By hand, percent-encode the values:
+
+```text
+orbit://new?prompt=Fix%20the%20failing%20test
+orbit://new?project=storefront&agent=claude&model=opus&prompt=Review%20the%20checkout%20flow
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `prompt` | The draft, up to 16,000 characters. Required. |
+| `project` | A project's name (any case), folder (`~/` allowed) or folder name. Without it, Home's current project stays. |
+| `agent` | A provider instance id (`claude-work`), a runtime (`claude`, `codex`) or an agent's name. |
+| `model` | A model's id or name for that agent (else for the project's usual agent). |
+
+What the link names but this Orbit doesn't have is said in a notice. An
+unknown agent or model leaves the usual one; an unknown project leaves the
+draft without a project (a scratch folder) until you pick one, rather than
+in whichever project happened to be open. Invisible characters
+(zero-width spaces, direction marks, tag characters) are taken out of the
+prompt, with a notice; a prompt with nothing visible isn't opened.
 
 ## Design
 

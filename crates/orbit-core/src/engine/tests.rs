@@ -9,11 +9,18 @@ use super::*;
 use crate::provider::{AgentEvent, BlockKind, SessionHandle, SessionInput, SessionSpec, TurnOutcome};
 
 mod automations;
+mod git_actions;
+mod history;
 mod host;
+mod maintenance;
+mod providers;
+mod restart;
 mod review;
+mod side;
 mod status;
 mod teams;
 mod workspaces;
+mod worktrees;
 mod usage;
 
 /// A fake agent whose behavior is chosen by the prompt text:
@@ -45,6 +52,7 @@ fn fake_launcher() -> Launcher {
                                         cwd: ".".into(),
                                         reason: String::new(),
                                     },
+                                    choices: Vec::new(),
                                 });
                                 // Wait for the answer.
                                 while let Ok(msg) = rx.recv().await {
@@ -56,10 +64,101 @@ fn fake_launcher() -> Launcher {
                                 }
                                 finish(&emit);
                             }
+                            // An approval with the provider's own answers.
+                            "ask-choices" => {
+                                emit(AgentEvent::Request {
+                                    provider_ref: "req-c".into(),
+                                    kind: RequestKind::Command { command: "npm test".into(), cwd: ".".into(), reason: String::new() },
+                                    choices: vec![
+                                        RequestChoice::new("once", "Yes", ChoiceKind::Allow),
+                                        RequestChoice::new("forever", "Always allow npm test", ChoiceKind::AllowAlways),
+                                        RequestChoice::new("no", "No", ChoiceKind::Deny),
+                                    ],
+                                });
+                                while let Ok(msg) = rx.recv().await {
+                                    if let SessionInput::Resolve { decision, .. } = msg {
+                                        let text = format!("decision: {decision:?}");
+                                        emit(AgentEvent::BlockDone { block: block.clone(), kind: BlockKind::Text, text });
+                                        break;
+                                    }
+                                }
+                                finish(&emit);
+                            }
+                            // A subagent asks while it runs (`subagent-ask`), or
+                            // after its turn ended and it went on in the
+                            // background (`background-ask`).
+                            t @ ("subagent-ask" | "background-ask") => {
+                                let call = ToolCall {
+                                    call_id: format!("task-{turn}"),
+                                    kind: ToolKind::Task,
+                                    name: "Task".into(),
+                                    title: "Run the tests".into(),
+                                    input: String::new(),
+                                    output: String::new(),
+                                    output_blob: None,
+                                    exit_code: None,
+                                    files: Vec::new(),
+                                };
+                                emit(AgentEvent::ToolStarted(call));
+                                if t == "background-ask" {
+                                    emit(AgentEvent::ToolBackgrounded { call_id: format!("task-{turn}") });
+                                    finish(&emit);
+                                }
+                                emit(AgentEvent::Request {
+                                    provider_ref: format!("sub-{turn}"),
+                                    kind: RequestKind::Command { command: "cargo test".into(), cwd: ".".into(), reason: "From the subagent".into() },
+                                    choices: Vec::new(),
+                                });
+                                while let Ok(msg) = rx.recv().await {
+                                    if let SessionInput::Resolve { decision, .. } = msg {
+                                        emit(AgentEvent::ToolFinished {
+                                            call_id: format!("task-{turn}"),
+                                            output: format!("subagent got {decision:?}"),
+                                            is_error: false,
+                                            exit_code: None,
+                                            files: Vec::new(),
+                                        });
+                                        break;
+                                    }
+                                }
+                                if t == "subagent-ask" {
+                                    finish(&emit);
+                                }
+                            }
+                            "compact" => {
+                                emit(AgentEvent::Compacting(true));
+                                emit(AgentEvent::Compacting(false));
+                                emit(AgentEvent::BlockDone { block: block.clone(), kind: BlockKind::Text, text: "compacted".into() });
+                                finish(&emit);
+                            }
                             "write" => {
                                 std::fs::write(spec.cwd.join("written-by-agent.txt"), "hello
 ").unwrap();
                                 emit(AgentEvent::BlockDone { block: block.clone(), kind: BlockKind::Text, text: "wrote it".into() });
+                                finish(&emit);
+                            }
+                            t if t.starts_with("open-pr ") => {
+                                // Runs `gh pr create`, which prints the new address.
+                                let url = t.trim_start_matches("open-pr ").to_owned();
+                                let call = ToolCall {
+                                    call_id: format!("call-{turn}"),
+                                    kind: ToolKind::Command,
+                                    name: "Bash".into(),
+                                    title: "gh pr create --fill".into(),
+                                    input: r#"{"command":"gh pr create --fill"}"#.into(),
+                                    output: String::new(),
+                                    output_blob: None,
+                                    exit_code: None,
+                                    files: Vec::new(),
+                                };
+                                emit(AgentEvent::ToolStarted(call));
+                                emit(AgentEvent::ToolFinished {
+                                    call_id: format!("call-{turn}"),
+                                    output: format!("Creating pull request for topic into main\n\n{url}\n"),
+                                    is_error: false,
+                                    exit_code: Some(0),
+                                    files: Vec::new(),
+                                });
                                 finish(&emit);
                             }
                             "crash" => {
@@ -159,6 +258,9 @@ struct Harness {
     threads: std::collections::HashMap<ThreadId, Thread>,
     items: std::collections::HashMap<ItemId, Item>,
     settings: Settings,
+    live: std::collections::HashMap<ThreadId, ThreadLive>,
+    /// Every live-status event, in order.
+    lives: Vec<(ThreadId, ThreadLive)>,
     _dir: Option<tempfile::TempDir>,
 }
 
@@ -184,6 +286,8 @@ impl Harness {
             threads: snapshot.threads.into_iter().map(|t| (t.id, t)).collect(),
             items: Default::default(),
             settings: *snapshot.settings,
+            live: snapshot.live.into_iter().collect(),
+            lives: Vec::new(),
             _dir: None,
         }
     }
@@ -232,8 +336,20 @@ impl Harness {
                 self.items.remove(&item);
             }
             Event::SettingsChanged(settings) => self.settings = *settings,
+            Event::ThreadLive { thread, live } => {
+                self.live.insert(thread, (*live).clone());
+                self.lives.push((thread, *live));
+            }
+            Event::ThreadRemoved(id) => {
+                self.threads.remove(&id);
+            }
             _ => {}
         }
+    }
+
+    /// Whether the thread's queue waits for Resume.
+    fn queue_held(&self, id: ThreadId) -> bool {
+        self.live.get(&id).is_some_and(|l| l.queue_held)
     }
 
     /// The latest state of a thread; a default until its first event lands.
@@ -282,10 +398,54 @@ fn messages_sent_during_a_turn_queue_and_run_next() {
     h.wait("slow turn to start", |h| h.thread(id).status == ThreadStatus::Running);
     h.send(id, "second");
     h.wait("message to queue", |h| h.thread(id).queued == 1);
+    // Stop holds what was queued behind the stopped turn until Resume.
     h.call(Command::Interrupt { thread: id });
+    h.wait("stopped turn to end, queue held", |h| {
+        h.thread(id).status == ThreadStatus::Idle && h.thread(id).queued == 1 && h.queue_held(id)
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    while let Ok(env) = h.events.try_recv() {
+        h.apply(env.event);
+    }
+    assert_eq!(h.thread(id).turns, 1, "the held message did not start on its own");
+    h.call(Command::ResumeQueue { thread: id });
     h.wait("queued turn to finish", |h| h.thread(id).turns == 2 && h.thread(id).status == ThreadStatus::Idle);
     assert_eq!(h.thread(id).queued, 0);
+    assert!(!h.queue_held(id));
     assert_eq!(h.texts(2), vec!["user: second", "agent: echo: second"]);
+}
+
+#[test]
+fn a_held_queue_lets_new_messages_and_send_now_through() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "slow");
+    h.wait("slow turn to start", |h| h.thread(id).status == ThreadStatus::Running);
+    h.send(id, "first queued");
+    h.send(id, "second queued");
+    h.wait("two queued", |h| h.thread(id).queued == 2);
+    h.call(Command::Interrupt { thread: id });
+    h.wait("held", |h| h.thread(id).status == ThreadStatus::Idle && h.queue_held(id));
+    // A new message is the user acting now: it runs, the held two wait.
+    h.send(id, "fresh");
+    h.wait("fresh turn ran", |h| h.thread(id).turns == 2 && h.thread(id).status == ThreadStatus::Idle);
+    assert_eq!(h.thread(id).queued, 2);
+    assert!(h.queue_held(id));
+    // Send now takes one out of the hold; removing the last releases it.
+    let mut queued: Vec<ItemId> = h.items.values().filter(|i| i.status == ItemStatus::Queued).map(|i| i.id).collect();
+    queued.sort();
+    h.call(Command::SteerQueued { thread: id, item: queued[0] });
+    h.wait("sent now", |h| h.thread(id).turns == 3 && h.thread(id).status == ThreadStatus::Idle);
+    assert!(h.queue_held(id), "one message still waits");
+    h.call(Command::EditQueued { thread: id, item: queued[1], text: String::new() });
+    h.wait("hold released", |h| h.thread(id).queued == 0 && !h.queue_held(id));
+    // Nothing held: Resume is harmless, and a Stop with an empty queue holds nothing.
+    h.call(Command::ResumeQueue { thread: id });
+    h.send(id, "slow");
+    h.wait("slow again", |h| h.thread(id).status == ThreadStatus::Running);
+    h.call(Command::Interrupt { thread: id });
+    h.wait("stopped", |h| h.thread(id).status == ThreadStatus::Idle);
+    assert!(!h.queue_held(id));
 }
 
 #[test]
@@ -306,6 +466,116 @@ fn approvals_reach_the_inbox_and_the_answer_reaches_the_agent() {
         _ => None,
     });
     assert_eq!(request.unwrap().resolution, Some(Decision::Allow));
+}
+
+#[test]
+fn the_providers_own_choices_reach_the_card_and_a_choice_reaches_the_agent() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "ask-choices");
+    h.wait("request", |h| h.thread(id).status == ThreadStatus::Waiting);
+    let request = h.thread(id).pending[0].request.clone();
+    let labels: Vec<&str> = request.choices.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(labels, ["Yes", "Always allow npm test", "No"]);
+    let decision = Decision::Choose { id: "forever".into() };
+    assert_eq!(decision.kind(&request), ChoiceKind::AllowAlways);
+    let unknown = Command::Resolve { thread: id, request: request.id, decision: Decision::Choose { id: "made-up".into() } };
+    assert!(h.engine.call(unknown).recv().unwrap().is_err(), "a choice the agent didn't offer is refused");
+    assert_eq!(h.thread(id).pending.len(), 1, "and the request still waits");
+    h.call(Command::Resolve { thread: id, request: request.id, decision: decision.clone() });
+    h.wait("turn to finish", |h| h.thread(id).status == ThreadStatus::Idle && h.thread(id).turns == 1);
+    assert_eq!(h.texts(1).last().unwrap(), "agent: decision: Choose { id: \"forever\" }");
+    let settled = h.items.values().find_map(|i| match &i.body {
+        ItemBody::Request(r) => Some(r.clone()),
+        _ => None,
+    });
+    assert_eq!(settled.unwrap().resolution, Some(decision), "the card records the choice, with the choices kept");
+}
+
+#[test]
+fn always_allow_for_claude_code_without_its_suggestion_is_for_the_session() {
+    for (provider, expected) in [(ProviderKind::Claude, Decision::AllowForSession), (ProviderKind::Codex, Decision::AllowAlways)] {
+        let mut h = Harness::new();
+        let config = ThreadConfig { provider, ..Default::default() };
+        let Reply::Thread(id) = h.call(Command::CreateThread { project: None, config, worktree: false }) else { panic!() };
+        h.send(id, "ask");
+        h.wait("request", |h| h.thread(id).status == ThreadStatus::Waiting);
+        let request = h.thread(id).pending[0].request.clone();
+        assert!(request.choices.is_empty(), "the agent suggested nothing");
+        h.call(Command::Resolve { thread: id, request: request.id, decision: Decision::AllowAlways });
+        h.wait("turn to finish", |h| h.thread(id).status == ThreadStatus::Idle && h.thread(id).turns == 1);
+        assert_eq!(h.texts(1).last().unwrap(), &format!("agent: decision: {expected:?}"), "{provider:?}");
+        let settled = h.items.values().find_map(|i| match &i.body {
+            ItemBody::Request(r) => Some(r.clone()),
+            _ => None,
+        });
+        assert_eq!(settled.unwrap().resolution, Some(expected), "{provider:?}: the timeline says what it was");
+    }
+}
+
+#[test]
+fn a_guarded_request_turns_a_lasting_choice_into_the_providers_allow_once() {
+    let mut h = Harness::new();
+    let guard = GuardSettings { enabled: true, rules: vec![GuardRule::new("npm test", "Runs the tests")] };
+    h.call(Command::Guard(Some(guard)));
+    let id = h.new_thread();
+    h.send(id, "ask-choices");
+    h.wait("request", |h| h.thread(id).status == ThreadStatus::Waiting);
+    let request = h.thread(id).pending[0].request.id;
+    h.call(Command::Resolve { thread: id, request, decision: Decision::Choose { id: "forever".into() } });
+    h.wait("turn to finish", |h| h.thread(id).status == ThreadStatus::Idle && h.thread(id).turns == 1);
+    assert_eq!(h.texts(1).last().unwrap(), "agent: decision: Choose { id: \"once\" }");
+}
+
+/// Row 559: a subagent's approval is the parent thread's: it waits on it,
+/// lists it, and the answer goes back through the parent's session; the
+/// same holds for a subagent that went on in the background after its turn
+/// ended.
+#[test]
+fn a_subagents_approval_reaches_the_parent_thread() {
+    for prompt in ["subagent-ask", "background-ask"] {
+        let mut h = Harness::new();
+        let id = h.new_thread();
+        h.send(id, prompt);
+        h.wait("the subagent's request", |h| !h.thread(id).pending.is_empty());
+        let thread = h.thread(id);
+        assert_eq!(thread.status, ThreadStatus::Waiting, "{prompt}: the parent waits on its subagent's approval");
+        assert!(matches!(&thread.pending[0].request.kind, RequestKind::Command { reason, .. } if reason == "From the subagent"));
+        let task_running = h.items.values().any(|i| matches!(&i.body, ItemBody::Tool(c) if c.kind == ToolKind::Task) && i.status == ItemStatus::Streaming);
+        assert!(task_running, "{prompt}: the subagent card still runs");
+        h.call(Command::Resolve { thread: id, request: thread.pending[0].request.id, decision: Decision::Allow });
+        h.wait("the subagent to finish", |h| {
+            h.items.values().any(|i| matches!(&i.body, ItemBody::Tool(c) if c.kind == ToolKind::Task && c.output == "subagent got Allow"))
+        });
+        h.wait("the parent to settle", |h| h.thread(id).pending.is_empty() && h.thread(id).status == ThreadStatus::Idle);
+    }
+}
+
+#[test]
+fn compacting_is_a_live_state_of_the_turn() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "compact");
+    h.wait("turn", |h| h.thread(id).turns == 1 && h.thread(id).status == ThreadStatus::Idle);
+    let states: Vec<bool> = h.lives.iter().filter(|(t, _)| *t == id).map(|(_, l)| l.compacting).collect();
+    let on = states.iter().position(|c| *c).expect("compacting was published");
+    assert!(states[on..].contains(&false), "and cleared: {states:?}");
+    assert!(!states.last().unwrap(), "{states:?}");
+}
+
+#[test]
+fn cancelling_auto_resume_stops_waiting_and_keeps_the_queue() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "limited once");
+    h.wait("the limit", |h| matches!(h.thread(id).status, ThreadStatus::RateLimited { .. }));
+    h.send(id, "then this");
+    h.wait("the message to queue", |h| h.thread(id).queued == 1);
+    h.call(Command::CancelAutoResume { thread: id });
+    h.wait("idle", |h| h.thread(id).status == ThreadStatus::Idle);
+    assert_eq!(h.thread(id).queued, 1, "the queue waits for you");
+    let refused = h.engine.call(Command::CancelAutoResume { thread: id }).recv().unwrap();
+    assert!(refused.is_err(), "nothing to cancel any more");
 }
 
 #[test]
@@ -360,12 +630,48 @@ fn editing_an_earlier_message_replaces_the_rest_of_the_thread() {
         .find(|i| matches!(&i.body, ItemBody::User(m) if m.text == "second"))
         .unwrap()
         .id;
-    h.call(Command::EditAndResend { thread: id, item: second, text: "rewritten".into() });
+    h.call(Command::EditAndResend { thread: id, item: second, text: "rewritten".into(), attachments: Vec::new() });
     h.wait("replacement turn", |h| {
         h.thread(id).status == ThreadStatus::Idle && h.texts(2).contains(&"agent: echo: rewritten".to_string())
     });
     assert_eq!(h.texts(2), vec!["user: rewritten", "agent: echo: rewritten"]);
     assert_eq!(h.texts(1), vec!["user: first", "agent: echo: first"]);
+}
+
+#[test]
+fn editing_a_message_keeps_its_attachments_and_an_archived_thread_refuses_before_removing_anything() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    let Reply::Blob(file) = h.call(Command::PutBlob { name: "notes.txt".into(), mime: "text/plain".into(), data: b"hello".to_vec() })
+    else {
+        panic!()
+    };
+    h.call(Command::Send { thread: id, text: "read this".into(), attachments: vec![file.clone()], steer: false });
+    h.wait("turn 1", |h| h.thread(id).turns == 1 && h.thread(id).status == ThreadStatus::Idle);
+    let first = h.items.values().find(|i| matches!(&i.body, ItemBody::User(_))).unwrap().id;
+    h.call(Command::EditAndResend { thread: id, item: first, text: "read this, carefully".into(), attachments: vec![file.clone()] });
+    h.wait("replacement turn", |h| h.thread(id).status == ThreadStatus::Idle && h.texts(1).len() == 2 && h.texts(1)[0] == "user: read this, carefully");
+    let sent = h.items.values().find_map(|i| match &i.body {
+        ItemBody::User(m) => Some(m.clone()),
+        _ => None,
+    });
+    assert_eq!(sent.unwrap().attachments, vec![file.clone()], "the attachment went with the edit");
+
+    // Archived: refused, and the thread is left as it was.
+    h.call(Command::UpdateThread { id, patch: ThreadPatch { archived: Some(true), ..Default::default() } });
+    let before = h.items.len();
+    let edited = h.items.values().find(|i| matches!(&i.body, ItemBody::User(_))).unwrap().id;
+    let refused = h
+        .engine
+        .call(Command::EditAndResend { thread: id, item: edited, text: "again".into(), attachments: vec![file] })
+        .recv()
+        .unwrap();
+    assert!(refused.unwrap_err().contains("archived"));
+    h.wait("the archive", |h| h.thread(id).archived);
+    while let Ok(env) = h.events.try_recv() {
+        h.apply(env.event);
+    }
+    assert_eq!(h.items.len(), before, "nothing was removed");
 }
 
 #[test]
@@ -600,7 +906,9 @@ fn a_worktree_thread_queues_until_its_worktree_is_ready() {
     assert!(!repo.path().join("written-by-agent.txt").exists(), "the main checkout is untouched");
     assert!(h.thread(id).workspace.branch.as_deref().is_some_and(|b| b.starts_with("orbit/")));
 
-    h.call(Command::DeleteThread { id });
+    // The agent's file is uncommitted: only the delete dialog's explicit
+    // choice takes it (the policy alone would keep the worktree).
+    h.call(Command::DeleteThreadWith { id, worktree: true });
     let deadline = Instant::now() + Duration::from_secs(20);
     while std::path::Path::new(&worktree).exists() {
         assert!(Instant::now() < deadline, "worktree was not removed");
@@ -609,7 +917,7 @@ fn a_worktree_thread_queues_until_its_worktree_is_ready() {
 }
 
 #[test]
-fn a_restart_closes_unanswerable_requests_and_sends_queued_messages() {
+fn a_restart_closes_unanswerable_requests_and_holds_queued_messages() {
     let dir = tempfile::tempdir().unwrap();
     let id;
     {
@@ -622,7 +930,11 @@ fn a_restart_closes_unanswerable_requests_and_sends_queued_messages() {
         h.engine.shutdown();
     }
     let mut h = Harness::open(dir.path().to_owned());
-    // The request is closed (its session is gone) and the queued message runs.
+    // The request is closed (its session is gone) and the queued message
+    // waits for the user to resume it.
+    h.wait("queue held after the restart", |h| h.thread(id).pending.is_empty() && h.queue_held(id));
+    assert_eq!(h.thread(id).queued, 1);
+    h.call(Command::ResumeQueue { thread: id });
     h.wait("queued message ran", |h| {
         h.thread(id).pending.is_empty() && h.thread(id).queued == 0 && h.thread(id).status == ThreadStatus::Idle && h.thread(id).turns == 2
     });
@@ -653,6 +965,7 @@ fn a_restart_keeps_the_queue_of_a_rate_limited_thread_until_the_reset() {
     }
     assert!(matches!(h.thread(id).status, ThreadStatus::RateLimited { .. }), "{:?}", h.thread(id).status);
     assert_eq!(h.thread(id).queued, 1, "the queue waits for the reset");
+    assert!(!h.queue_held(id), "and sends after it, with nothing to resume");
     assert_eq!(h.thread(id).turns, 1);
     // When the limit lifts (here: Retry now), the limited turn runs, then the queue.
     h.call(Command::Retry { thread: id });
@@ -790,6 +1103,49 @@ fn clear_starts_a_fresh_session_in_the_same_thread() {
     assert_eq!(h.thread(id).turns, 1, "no turn was started");
     h.send(id, "after");
     h.wait("the next message starts a new session", |h| h.thread(id).session.is_some() && h.thread(id).turns == 2);
+}
+
+#[test]
+fn restarting_the_agent_keeps_the_conversation_and_resumes_it() {
+    let specs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_with(dir.path().to_owned(), scripted_launcher(|p| format!("echo: {p}"), specs.clone()));
+    let id = h.new_thread();
+    h.send(id, "hello");
+    h.wait("turn", |h| h.thread(id).turns == 1 && h.thread(id).status == ThreadStatus::Idle);
+    let session = h.thread(id).session.clone();
+    assert!(session.is_some());
+    h.call(Command::RestartSession { thread: id });
+    h.wait("the restart notice", |h| {
+        h.items.values().any(|i| matches!(&i.body, ItemBody::Notice { text, .. } if text.starts_with("Restarted the agent")))
+    });
+    assert_eq!(h.thread(id).session, session, "the session id is kept");
+    assert_eq!(specs.lock().unwrap().iter().filter(|s| s.thread == id).count(), 1, "nothing starts until the next message");
+    h.send(id, "after");
+    h.wait("the next turn", |h| h.thread(id).turns == 2 && h.thread(id).status == ThreadStatus::Idle);
+    let specs = specs.lock().unwrap();
+    let ours: Vec<&SessionSpec> = specs.iter().filter(|s| s.thread == id).collect();
+    assert_eq!(ours.len(), 2, "a new process");
+    assert_eq!(ours[1].resume, session, "which resumes the same conversation");
+}
+
+#[test]
+fn restarting_during_a_turn_stops_it_first() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "stuck");
+    h.wait("turn to start", |h| h.thread(id).status == ThreadStatus::Running);
+    // Let the agent's first events land, as Force stop's test does.
+    std::thread::sleep(Duration::from_millis(50));
+    h.call(Command::RestartSession { thread: id });
+    h.wait("stopped", |h| h.thread(id).status == ThreadStatus::Idle && !h.turn_ends(1).is_empty());
+    assert!(h.turn_ends(1)[0].interrupted);
+    h.send(id, "after");
+    h.wait("next turn", |h| h.thread(id).turns == 2 && h.thread(id).status == ThreadStatus::Idle);
+    // Archived threads have nothing to restart.
+    h.call(Command::UpdateThread { id, patch: ThreadPatch { archived: Some(true), ..Default::default() } });
+    let refused = h.engine.call(Command::RestartSession { thread: id }).recv().unwrap();
+    assert!(refused.unwrap_err().contains("archived"));
 }
 
 #[test]
@@ -949,8 +1305,11 @@ fn queued_messages_reorder_and_send_ahead() {
         h.thread(id).queued == 2
             && h.items.values().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == "first" && m.steer) && i.status == ItemStatus::Done)
     });
-    // The rest run in the new order once the turn ends.
+    // The rest run in the new order once the turn is stopped and the held
+    // queue resumed.
     h.call(Command::Interrupt { thread: id });
+    h.wait("queue held", |h| h.thread(id).status == ThreadStatus::Idle && h.queue_held(id));
+    h.call(Command::ResumeQueue { thread: id });
     h.wait("queue drained", |h| h.thread(id).queued == 0 && h.thread(id).turns == 3 && h.thread(id).status == ThreadStatus::Idle);
     assert_eq!(h.texts(2), vec!["user: third", "agent: echo: third"]);
     assert_eq!(h.texts(3), vec!["user: second", "agent: echo: second"]);

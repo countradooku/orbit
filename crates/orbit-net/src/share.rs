@@ -124,6 +124,38 @@ pub fn verify_digits(code: &str, client_nonce: &str, host_nonce: &str) -> String
     format!("{:03} {:03}", n / 1000, n % 1000)
 }
 
+/// The address a paired device should use, from the host's sharing status:
+/// the one listened on or, listening on every network, the first address
+/// (Tailscale's first). `ws://ip:port/`.
+pub fn pair_host(status: &orbit_proto::ShareStatus) -> Option<String> {
+    let listen: std::net::SocketAddr = status.listen.trim().parse().ok()?;
+    let ip = if listen.ip().is_unspecified() {
+        let mut addresses: Vec<_> = status.addresses.iter().collect();
+        addresses.sort_by_key(|a| !a.encrypted);
+        addresses.first()?.ip.parse().ok()?
+    } else {
+        listen.ip()
+    };
+    // SocketAddr brackets an IPv6 address.
+    Some(format!("ws://{}/", std::net::SocketAddr::new(ip, listen.port())))
+}
+
+/// The pairing link another device opens (or pastes into Add host):
+/// `orbit://pair?host=<address>&code=<code>`, both percent-encoded.
+pub fn pair_link(host: &str, code: &str) -> String {
+    fn encode(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for byte in text.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(byte as char),
+                _ => out.push_str(&format!("%{byte:02X}")),
+            }
+        }
+        out
+    }
+    format!("orbit://pair?host={}&code={}", encode(host), encode(code))
+}
+
 /// The host's first answer to a pairing request.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]

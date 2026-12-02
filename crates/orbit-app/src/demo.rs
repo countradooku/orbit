@@ -11,7 +11,7 @@ use orbit_proto::*;
 fn request(kind: RequestKind, minutes_ago: u64) -> PendingRequest {
     PendingRequest {
         item: ItemId::new(),
-        request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None },
+        request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None, choices: Vec::new() },
         created_ms: now_ms().saturating_sub(minutes_ago * 60_000),
     }
 }
@@ -40,6 +40,7 @@ fn requests(title: &str) -> Vec<PendingRequest> {
         )],
         "Choose a cache for the tokenizer" => vec![request(
             RequestKind::Question {
+                header: String::new(),
                 question: "Which cache should the tokenizer use for repeated inputs?".into(),
                 options: vec!["No cache".into(), "LRU with 1,024 entries (Recommended)".into(), "Unbounded hash map".into()],
                 multi_select: false,
@@ -48,11 +49,18 @@ fn requests(title: &str) -> Vec<PendingRequest> {
         )],
         "Add Playwright tests for checkout" => vec![request(
             RequestKind::Question {
+                header: String::new(),
                 question: "Which browsers should the checkout tests cover?".into(),
                 options: vec!["Chromium".into(), "Firefox".into(), "WebKit".into()],
                 multi_select: true,
             },
             3,
+        )],
+        // A side chat of the seed's main thread (`examples/seed.rs`).
+        "Does the benchmark cover CRLF input?" => vec![command(
+            "unix2dos -n benches/data/large.txt /tmp/large-crlf.txt && cargo bench --bench tokenize -- crlf",
+            "Run the benchmark on a copy with CRLF line endings",
+            1,
         )],
         "Plan the settings page split" => vec![request(
             RequestKind::Plan {

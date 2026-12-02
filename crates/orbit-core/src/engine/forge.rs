@@ -12,7 +12,7 @@ use crossfire::BlockingTxTrait;
 use orbit_proto::*;
 
 use super::orchestrator::{CommandResult, Deferred, Internal, Orchestrator, Outcome};
-use crate::forge::{Forge, ForgeConfig, MergeRequest, prompt};
+use crate::forge::{Forge, ForgeConfig, MergeRequest, ReviewSubmission, prompt};
 use crate::git::{Git, NewWorktree};
 
 /// The integration settings' file in the data folder.
@@ -26,6 +26,10 @@ pub(crate) struct ForgeState {
     pub service: Forge,
     /// Loaded on first use.
     integrations: Option<IntegrationSettings>,
+    /// Git actions in progress, per thread (`engine/git_actions.rs`).
+    pub git: super::git_actions::GitActivity,
+    /// Watched pull requests (`engine/links.rs`).
+    pub links: super::links::LinksState,
 }
 
 /// A worktree for a thread on a given branch, prepared by fetching first.
@@ -108,7 +112,14 @@ impl Orchestrator {
                     let pr = fresh.value.pr;
                     let plan = checkout_plan(&service, &config, &git, &path, &pr).await?;
                     let title = format!("{}{} {}", sigil(&service, &git, &path).await, pr.number, pr.title);
-                    on_engine(&tx, move |o| o.thread_on_branch(project, thread_config, plan, title, None)).await
+                    on_engine(&tx, move |o| {
+                        let reply = o.thread_on_branch(project, thread_config, plan, title, None)?;
+                        if let Reply::Thread(id) = reply {
+                            o.link_pr_url(id, &pr.url, &pr.title);
+                        }
+                        Ok(reply)
+                    })
+                    .await
                 }))
             }
             ForgeCommand::FixChecks { project, number, thread, config: thread_config } => {
@@ -127,10 +138,14 @@ impl Orchestrator {
                     let title = format!("{}{} {}", forge.review_sigil(), pr.number, pr.title);
                     on_engine(&tx, move |o| {
                         let target = thread.filter(|t| o.store.thread(*t).is_some_and(|t| !t.archived));
-                        match target {
+                        let reply = match target {
                             Some(id) => o.send(id, text, Vec::new(), false).map(|_| Reply::Thread(id)),
                             None => o.thread_on_branch(project, thread_config, plan, title, Some(text)),
+                        }?;
+                        if let Reply::Thread(id) = reply {
+                            o.link_pr_url(id, &pr.url, &pr.title);
                         }
+                        Ok(reply)
                     })
                     .await
                 }))
@@ -168,9 +183,24 @@ impl Orchestrator {
                         upstream: None,
                         in_project: false,
                     });
-                    on_engine(&tx, move |o| match plan {
-                        Some(plan) => o.thread_on_branch(project, thread_config, Some(plan), title, Some(text)),
-                        None => o.new_forge_thread(project, thread_config, None, title, Some(text)),
+                    let link = ThreadLink {
+                        kind: LinkKind::Issue,
+                        url: detail.issue.url.clone(),
+                        key: detail.issue.key.clone(),
+                        title: detail.issue.title.clone(),
+                        manual: true,
+                    };
+                    on_engine(&tx, move |o| {
+                        let reply = match plan {
+                            Some(plan) => o.thread_on_branch(project, thread_config, Some(plan), title, Some(text)),
+                            None => o.new_forge_thread(project, thread_config, None, title, Some(text)),
+                        }?;
+                        if let Reply::Thread(id) = reply
+                            && !link.url.is_empty()
+                        {
+                            o.add_link(id, link);
+                        }
+                        Ok(reply)
                     })
                     .await
                 }))
@@ -181,8 +211,16 @@ impl Orchestrator {
                     return Ok(Outcome::Ready(Ok(Reply::Forge(ForgeReply::Ship(Box::default())))));
                 };
                 let default = t.project.and_then(|p| self.store.project(p)).and_then(|p| p.base_branch.clone());
+                let tx = self.internal_tx.clone();
                 deferred(Box::pin(async move {
                     let state = ship_state(&service, &config, &git, &repo, default.as_deref(), refresh).await;
+                    if let Some(pr) = state.pr.clone() {
+                        let _ = on_engine(&tx, move |o| {
+                            o.adopt_branch_pr(thread, &pr);
+                            Ok(Reply::Done)
+                        })
+                        .await;
+                    }
                     Ok(Reply::Forge(ForgeReply::Ship(Box::new(state))))
                 }))
             }
@@ -201,27 +239,103 @@ impl Orchestrator {
             }
             ForgeCommand::Integrations => Ok(Outcome::Ready(Ok(Reply::Forge(ForgeReply::Integrations(self.integrations().clone()))))),
             ForgeCommand::SetIntegrations { settings } => Ok(Outcome::Ready(self.set_integrations(settings))),
+            command @ (ForgeCommand::Links { .. } | ForgeCommand::Link { .. } | ForgeCommand::Unlink { .. } | ForgeCommand::Watch { .. }) => {
+                Ok(self.links_command(command))
+            }
+            ForgeCommand::PullRequestDiff { project, number } => {
+                let path = self.project_path(project)?;
+                deferred(Box::pin(async move {
+                    service.pull_request_diff(&config, &git, &path, number).await.map(Reply::Diff).map_err(|e| e.to_string())
+                }))
+            }
+            ForgeCommand::SubmitReview { project, number, event, body, comments, head_sha } => {
+                let path = self.project_path(project)?;
+                if body.trim().is_empty() && comments.is_empty() && event != ReviewEvent::Approve {
+                    return Err("Write a comment first.".into());
+                }
+                deferred(Box::pin(async move {
+                    let review = ReviewSubmission { event, body, comments, head_sha };
+                    service.submit_review(&config, &git, &path, number, review).await.map_err(|e| e.to_string())?;
+                    Ok(Reply::Done)
+                }))
+            }
+            ForgeCommand::CheckLog { project, check } => {
+                let path = self.project_path(project)?;
+                deferred(Box::pin(async move {
+                    service.check_log(&config, &git, &path, &check).await.map(Reply::Text).map_err(|e| e.to_string())
+                }))
+            }
+            ForgeCommand::RerunChecks { project, number, failed_only } => {
+                let path = self.project_path(project)?;
+                deferred(Box::pin(async move {
+                    service.rerun_checks(&config, &git, &path, number, failed_only).await.map_err(|e| e.to_string())?;
+                    Ok(Reply::Done)
+                }))
+            }
+            ForgeCommand::Update { project, number, action } => {
+                let path = self.project_path(project)?;
+                deferred(Box::pin(async move {
+                    service.update(&config, &git, &path, number, action).await.map_err(|e| e.to_string())?;
+                    Ok(Reply::Done)
+                }))
+            }
+            ForgeCommand::CheckoutHere { project, number, config: thread_config } => {
+                let path = self.project_path(project)?;
+                let tx = self.internal_tx.clone();
+                deferred(Box::pin(async move {
+                    let pr = service.pull_request(&config, &git, &path, number, false).await.map_err(|e| e.to_string())?.value.pr;
+                    let branch = checkout_here(&service, &config, &git, &path, &pr).await?;
+                    let title = format!("{}{} {}", sigil(&service, &git, &path).await, pr.number, pr.title);
+                    let plan = BranchPlan { branch, base: None, prepare: Vec::new(), upstream: None, in_project: true };
+                    let (url, pr_title) = (pr.url.clone(), pr.title.clone());
+                    on_engine(&tx, move |o| {
+                        let reply = o.thread_on_branch(project, thread_config, Some(plan), title, None)?;
+                        if let Reply::Thread(id) = reply {
+                            o.link_pr_url(id, &url, &pr_title);
+                        }
+                        Ok(reply)
+                    })
+                    .await
+                }))
+            }
         }
     }
 
     /// `Commit` with push, `Push` and `CreatePullRequest`, with the repository's
     /// cached host data dropped once the push lands.
     pub(crate) fn forge_after_push(&mut self, command: Command) -> Outcome {
-        let thread = match &command {
-            Command::Commit { thread, .. } | Command::Push { thread } | Command::CreatePullRequest { thread, .. } => *thread,
+        let (thread, step) = match &command {
+            Command::Commit { thread, .. } => (*thread, GitStep::Commit),
+            Command::Push { thread } => (*thread, GitStep::Push),
+            Command::CreatePullRequest { thread, .. } => (*thread, GitStep::PullRequest),
             _ => return self.git_command(command),
         };
         let repo = self.repo_for(thread).ok();
         let service = self.forge.service.clone();
+        let activity = self.track_git(thread, step);
+        let tx = self.internal_tx.clone();
         match self.git_command(command) {
             Outcome::Deferred(future) => Outcome::Deferred(Box::pin(async move {
                 let result = future.await;
+                activity.finish(thread, &result);
                 if let Some(repo) = repo {
                     service.invalidate_path(&repo);
                 }
+                // A pull request Orbit opened is the thread's.
+                if let Ok(Reply::PullRequest { url }) = &result {
+                    let url = url.clone();
+                    let _ = on_engine(&tx, move |o| {
+                        o.link_pr_url(thread, &url, "");
+                        Ok(Reply::Done)
+                    })
+                    .await;
+                }
                 result
             })),
-            ready => ready,
+            Outcome::Ready(result) => {
+                activity.finish(thread, &result);
+                Outcome::Ready(result)
+            }
         }
     }
 
@@ -371,7 +485,7 @@ pub(crate) fn pushes(command: &Command) -> bool {
 }
 
 /// Runs `work` on the engine thread and waits for its result.
-async fn on_engine(
+pub(crate) async fn on_engine(
     tx: &crossfire::MTx<crossfire::mpsc::List<Internal>>,
     work: impl FnOnce(&mut Orchestrator) -> CommandResult + Send + 'static,
 ) -> CommandResult {
@@ -412,6 +526,45 @@ async fn checkout_plan(service: &Forge, config: &ForgeConfig, git: &Git, path: &
     let fetch = vec!["fetch".into(), "--no-tags".into(), remote, format!("+{pr_ref}:{local}")];
     let prefix = if at.repo.kind == ForgeKind::GitLab { "mr" } else { "pr" };
     Ok(Some(BranchPlan { branch: format!("{prefix}/{}", pr.number), base: Some(local), prepare: vec![fetch], upstream: None, in_project: false }))
+}
+
+/// Checks a pull request's branch out in the project folder itself and
+/// returns the local branch: the branch (tracking the remote) when it lives
+/// in this repository, else `pr/<n>` at its head. Refused while the folder
+/// has uncommitted changes, which `git switch` would carry over.
+async fn checkout_here(service: &Forge, config: &ForgeConfig, git: &Git, path: &Path, pr: &PullRequest) -> Result<String, String> {
+    let status = git.status(path).await.map_err(|e| e.to_string())?;
+    if !status.files.is_empty() {
+        return Err(format!(
+            "The project folder has {} uncommitted change{}; commit or stash them first, or open the {} in a worktree.",
+            status.files.len(),
+            if status.files.len() == 1 { "" } else { "s" },
+            if service.locate(git, path).await.is_ok_and(|l| l.repo.kind == ForgeKind::GitLab) { "merge request" } else { "pull request" },
+        ));
+    }
+    let Some(plan) = checkout_plan(service, config, git, path, pr).await? else {
+        return Err("Couldn’t tell where the branch is.".into());
+    };
+    if plan.in_project {
+        return Ok(plan.branch);
+    }
+    for args in &plan.prepare {
+        git.git(path, args).await.map_err(|e| format!("Couldn’t fetch the branch: {e}"))?;
+    }
+    let exists = git.git(path, ["rev-parse", "--verify", "-q", &format!("refs/heads/{}", plan.branch)]).await.is_ok();
+    if exists {
+        git.switch_branch(path, &plan.branch, false, None).await.map_err(|e| e.to_string())?;
+        if let Some(upstream) = &plan.upstream {
+            // Bring a stale local copy up to the pull request's head.
+            let _ = git.git(path, ["merge", "--ff-only", "-q", upstream.as_str()]).await;
+        }
+    } else {
+        git.switch_branch(path, &plan.branch, true, plan.base.as_deref()).await.map_err(|e| e.to_string())?;
+        if let Some(upstream) = &plan.upstream {
+            let _ = git.git(path, ["branch", "--set-upstream-to", upstream.as_str()]).await;
+        }
+    }
+    Ok(plan.branch)
 }
 
 // ── Ship state ───────────────────────────────────────────────────────────

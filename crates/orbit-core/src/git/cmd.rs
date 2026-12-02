@@ -97,9 +97,71 @@ impl Git {
         opts: Opts<'_>,
     ) -> Result<Output> {
         let _permit = self.inner.permits.acquire().await.expect("semaphore is never closed");
+        let mut child = self.spawn(name, program, cwd, &argv, &opts)?;
+        let stdin = child.stdin.take();
+        let feed = async {
+            if let (Some(mut pipe), Some(data)) = (stdin, opts.stdin) {
+                // A failed write means the process exited early; its exit
+                // status and stderr tell why.
+                let _ = pipe.write_all(data).await;
+            }
+        };
+        let (_, out) = tokio::join!(feed, child.wait_with_output());
+        let out = out?;
+        Ok(Output { code: out.status.code(), stdout: out.stdout, stderr: out.stderr })
+    }
+
+    /// Runs git like [`Self::git_output`], handing every line it prints
+    /// (stdout or stderr, progress counters split at carriage returns) to
+    /// `on_line` as it comes.
+    pub(crate) async fn git_lines<I, S>(&self, cwd: &Path, argv: I, on_line: &mut (dyn FnMut(&str) + Send)) -> Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        use tokio::io::AsyncReadExt as _;
+        let git = self.inner.git.clone().ok_or(GitError::NotInstalled("git"))?;
+        let argv = args(argv);
+        let _permit = self.inner.permits.acquire().await.expect("semaphore is never closed");
+        let mut child = self.spawn("git", &git, cwd, &argv, &Opts::default())?;
+        let (mut out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let (mut out_line, mut err_line) = (Vec::new(), Vec::new());
+        let (mut out_done, mut err_done) = (false, false);
+        let mut buf = [0u8; 4096];
+        let mut buf2 = [0u8; 4096];
+        while !(out_done && err_done) {
+            let (n, from_err) = tokio::select! {
+                n = out.read(&mut buf), if !out_done => (n?, false),
+                n = err.read(&mut buf2), if !err_done => (n?, true),
+            };
+            let (chunk, line, all, done) = if from_err {
+                (&buf2[..n], &mut err_line, &mut stderr, &mut err_done)
+            } else {
+                (&buf[..n], &mut out_line, &mut stdout, &mut out_done)
+            };
+            if n == 0 {
+                *done = true;
+                emit_line(line, on_line);
+                continue;
+            }
+            all.extend_from_slice(chunk);
+            for &b in chunk {
+                if b == b'\n' || b == b'\r' {
+                    emit_line(line, on_line);
+                } else {
+                    line.push(b);
+                }
+            }
+        }
+        let status = child.wait().await?;
+        Ok(Output { code: status.code(), stdout, stderr })
+    }
+
+    fn spawn(&self, name: &'static str, program: &Path, cwd: &Path, argv: &[OsString], opts: &Opts<'_>) -> Result<tokio::process::Child> {
         self.inner.spawned.fetch_add(1, Ordering::Relaxed);
         let mut cmd = tokio::process::Command::new(program);
-        cmd.args(&argv)
+        cmd.args(argv)
             .current_dir(cwd)
             .stdin(if opts.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
@@ -129,25 +191,24 @@ impl Git {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = cmd.spawn().map_err(|e| {
+        cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 GitError::NotInstalled(name)
             } else {
                 GitError::Io(e)
             }
-        })?;
-        let stdin = child.stdin.take();
-        let feed = async {
-            if let (Some(mut pipe), Some(data)) = (stdin, opts.stdin) {
-                // A failed write means the process exited early; its exit
-                // status and stderr tell why.
-                let _ = pipe.write_all(data).await;
-            }
-        };
-        let (_, out) = tokio::join!(feed, child.wait_with_output());
-        let out = out?;
-        Ok(Output { code: out.status.code(), stdout: out.stdout, stderr: out.stderr })
+        })
     }
+}
+
+/// Hands a finished line to `on_line` (when it has text) and clears it.
+fn emit_line(line: &mut Vec<u8>, on_line: &mut (dyn FnMut(&str) + Send)) {
+    let text = String::from_utf8_lossy(line);
+    let text = text.trim();
+    if !text.is_empty() {
+        on_line(text);
+    }
+    line.clear();
 }
 
 pub(crate) fn failed(program: &str, argv: &[OsString], out: &Output) -> GitError {

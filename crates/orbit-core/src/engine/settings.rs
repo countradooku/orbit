@@ -50,12 +50,27 @@ impl Orchestrator {
                     self.probe_instance(&effective);
                 }
             }
+            // Switched off: out of the provider list (and so the model
+            // picker), keeping its custom models and secrets.
+            let off: Vec<String> = new_i
+                .iter()
+                .filter(|i| !i.enabled && !old_i.iter().any(|o| o.id == i.id && !o.enabled))
+                .map(|i| i.id.clone())
+                .collect();
+            for id in off {
+                if crate::provider::presets::find(new_i, &id).is_none() {
+                    self.set_provider(ProviderInfo { instance: id, ..Default::default() });
+                }
+            }
             let gone: Vec<String> = old_i.iter().filter(|o| !new_i.iter().any(|n| n.id == o.id)).map(|o| o.id.clone()).collect();
             for id in gone {
                 // A removed override of a preset goes back to the preset.
                 match crate::provider::presets::find(new_i, &id) {
                     Some(preset) => self.probe_instance(&preset),
-                    None => self.set_provider(ProviderInfo { instance: id, ..Default::default() }),
+                    None => {
+                        self.forget_instance_extras(&id);
+                        self.set_provider(ProviderInfo { instance: id, ..Default::default() })
+                    }
                 }
             }
         }

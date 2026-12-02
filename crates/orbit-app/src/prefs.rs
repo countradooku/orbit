@@ -32,6 +32,104 @@ pub struct ShellPrefs {
     /// Dictation: the model, the microphone, the shortcut's mode (Settings ›
     /// Voice). This computer's, like the microphone it names.
     pub voice: crate::voice::VoicePrefs,
+    /// Keys the user gave project run targets (the script editor).
+    pub target_keys: Vec<TargetKey>,
+    /// Linux: the display server the next launch connects to
+    /// (`crate::display`); `ORBIT_DISPLAY` overrides it for one run.
+    pub display_server: crate::display::DisplayServer,
+    /// Where the window was, to open there next time (`crate::display`).
+    pub window: Option<WindowPlace>,
+    /// Ask before quitting while agents work.
+    pub confirm_quit: bool,
+    /// What the command palette picked lately and for which queries, to
+    /// rank by (`crate::palette`).
+    pub palette: crate::palette::PaletteMemory,
+    /// Models starred in the composer's model picker, in the order starred.
+    pub favourite_models: Vec<FavouriteModel>,
+    /// The projects the sidebar shows, by id (0: threads without a
+    /// project); empty shows them all.
+    pub sidebar_projects: Vec<u64>,
+    /// Font families (Settings › Appearance › Text). Kept per computer:
+    /// the fonts installed differ from one to the next.
+    pub fonts: FontPrefs,
+    /// Projects pinned to the top of the sidebar and the pickers, by id,
+    /// in the order pinned. This computer's choice, like the sidebar's
+    /// filter.
+    pub pinned_projects: Vec<u64>,
+    /// Code blocks in replies wrap long lines (Settings › Chat); off, they
+    /// keep each line whole and scroll sideways. A reply's own toggle
+    /// overrides it while the thread is open.
+    pub wrap_code: bool,
+    /// A release build offered to open `orbit://` links already
+    /// (`crate::url_scheme`): it does so once.
+    pub url_scheme_offered: bool,
+    /// What renders the preview browser's pages (`crate::thread::browser`):
+    /// it depends on what is installed here.
+    pub preview_engine: crate::thread::browser::PreviewEngine,
+}
+
+impl ShellPrefs {
+    pub fn is_pinned(&self, project: u64) -> bool {
+        self.pinned_projects.contains(&project)
+    }
+
+    /// Pins or unpins a project; a pinned one goes last among the pins.
+    pub fn set_pinned(&mut self, project: u64, pinned: bool) {
+        self.pinned_projects.retain(|p| *p != project);
+        if pinned {
+            self.pinned_projects.push(project);
+        }
+    }
+
+    /// Where a project sorts: pinned ones first, in the order pinned, then
+    /// the rest as they were.
+    pub fn pin_rank(&self, project: u64) -> usize {
+        self.pinned_projects.iter().position(|p| *p == project).unwrap_or(usize::MAX)
+    }
+}
+
+/// Font families by role; an empty name means the theme's own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FontPrefs {
+    /// Interface text.
+    pub interface: String,
+    /// Code, diffs and command output.
+    pub code: String,
+    /// Terminals; empty follows the code font.
+    pub terminal: String,
+}
+
+/// A starred model: a provider instance's id and the model's slug.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FavouriteModel {
+    pub instance: String,
+    pub model: String,
+}
+
+/// The window's last size, position and state. The position is not used
+/// where the platform places windows itself (Wayland).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowPlace {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+    #[serde(default)]
+    pub fullscreen: bool,
+    /// Whether `x` and `y` are a place the window really was: a window only
+    /// ever seen on Wayland, which reports no position, has none.
+    #[serde(default)]
+    pub positioned: bool,
+}
+
+/// A run target's own key: `keys` as GPUI writes them (`ctrl-shift-d`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetKey {
+    pub project: u64,
+    pub target: String,
+    pub keys: String,
 }
 
 impl Default for ShellPrefs {
@@ -43,11 +141,23 @@ impl Default for ShellPrefs {
             editor: String::new(),
             editor_command: String::new(),
             voice: crate::voice::VoicePrefs::default(),
+            target_keys: Vec::new(),
+            display_server: Default::default(),
+            window: None,
+            confirm_quit: true,
+            palette: crate::palette::PaletteMemory::default(),
+            favourite_models: Vec::new(),
+            sidebar_projects: Vec::new(),
+            fonts: FontPrefs::default(),
+            pinned_projects: Vec::new(),
+            wrap_code: true,
+            url_scheme_offered: false,
+            preview_engine: Default::default(),
         }
     }
 }
 
-struct Prefs {
+pub(crate) struct Prefs {
     path: PathBuf,
     current: ShellPrefs,
 }
@@ -89,16 +199,37 @@ pub fn update(cx: &mut App, edit: impl FnOnce(&mut ShellPrefs)) {
     cx.refresh_windows();
 }
 
+/// Reads the preferences before the application exists (the display
+/// server is chosen before it starts).
+pub fn read_from(data_dir: &Path) -> ShellPrefs {
+    read(&data_dir.join(FILE_NAME))
+}
+
 fn read(path: &Path) -> ShellPrefs {
     std::fs::read_to_string(path).ok().and_then(|text| sonic_rs::from_str(&text).ok()).unwrap_or_default()
 }
 
+/// Writes the preferences now, on this thread, for when the process is
+/// about to end (a quit, a restart that reads them at once) and a
+/// background save could be cut off.
+pub fn save_now(cx: &App) {
+    let Some(prefs) = cx.try_global::<Prefs>() else { return };
+    // Its own temporary file: a background save may be writing the other.
+    if let Err(err) = write_via(&prefs.path, &prefs.current, "now.tmp") {
+        log::warn!("couldn’t save {}: {err}", prefs.path.display());
+    }
+}
+
 fn write(path: &Path, prefs: &ShellPrefs) -> std::io::Result<()> {
+    write_via(path, prefs, "tmp")
+}
+
+fn write_via(path: &Path, prefs: &ShellPrefs, tmp_extension: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let text = sonic_rs::to_string_pretty(prefs).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(tmp_extension);
     std::fs::write(&tmp, text)?;
     std::fs::rename(tmp, path)
 }
@@ -117,6 +248,12 @@ mod tests {
             group_by_project: true,
             toggled_sections: vec!["Settled".into()],
             editor: "zed".into(),
+            display_server: crate::display::DisplayServer::X11,
+            window: Some(super::WindowPlace { x: 10., y: 20., width: 900., height: 700., maximized: true, fullscreen: false, positioned: true }),
+            confirm_quit: false,
+            favourite_models: vec![super::FavouriteModel { instance: "claude".into(), model: "opus".into() }],
+            fonts: super::FontPrefs { interface: "Inter".into(), code: String::new(), terminal: "Iosevka".into() },
+            pinned_projects: vec![42, 7],
             ..ShellPrefs::default()
         };
         write(&path, &prefs).unwrap();
@@ -126,5 +263,19 @@ mod tests {
         assert_eq!(read(&path), ShellPrefs { sounds: false, ..ShellPrefs::default() });
         std::fs::write(&path, "garbage").unwrap();
         assert_eq!(read(&path), ShellPrefs::default());
+    }
+
+    #[test]
+    fn pinned_projects_sort_first_in_the_order_pinned() {
+        let mut prefs = ShellPrefs::default();
+        prefs.set_pinned(5, true);
+        prefs.set_pinned(2, true);
+        prefs.set_pinned(5, true);
+        assert_eq!(prefs.pinned_projects, vec![2, 5], "pinning again moves it last");
+        let mut ids = vec![1, 2, 3, 5];
+        ids.sort_by_key(|id| prefs.pin_rank(*id));
+        assert_eq!(ids, vec![2, 5, 1, 3], "the rest keep their order");
+        prefs.set_pinned(2, false);
+        assert!(!prefs.is_pinned(2) && prefs.is_pinned(5));
     }
 }

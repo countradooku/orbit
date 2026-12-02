@@ -48,6 +48,7 @@ fn fake_launcher(seen: Seen) -> Launcher {
                 let kind = match text.as_str() {
                     "ask" => Some(RequestKind::Command { command: "cargo test".into(), cwd: ".".into(), reason: String::new() }),
                     "question" => Some(RequestKind::Question {
+                        header: String::new(),
                         question: "Which database?".into(),
                         options: vec!["SQLite".into(), "Postgres".into()],
                         multi_select: false,
@@ -55,7 +56,7 @@ fn fake_launcher(seen: Seen) -> Launcher {
                     _ => None,
                 };
                 if let Some(kind) = kind {
-                    emit(AgentEvent::Request { provider_ref: "r1".into(), kind });
+                    emit(AgentEvent::Request { provider_ref: "r1".into(), kind, choices: Vec::new() });
                     while let Ok(msg) = rx.recv().await {
                         if let SessionInput::Resolve { decision, .. } = msg {
                             emit(AgentEvent::BlockDone { block: "b".into(), kind: BlockKind::Text, text: format!("decision: {decision:?}") });

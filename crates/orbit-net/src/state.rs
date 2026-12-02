@@ -13,18 +13,57 @@ use orbit_proto::*;
 use crate::{ConnectionStatus, Update};
 
 /// The items of one open thread, in order, with an id index.
+///
+/// A long thread is loaded a page of whole turns at a time, newest first
+/// (`Command::OpenThreadTail`, `Command::ReadEarlier`): until its first
+/// turn is in, [`Timeline::earlier`] names the oldest turn held, and
+/// updates to items of older turns are left for the page that brings them.
 #[derive(Default, Debug)]
 pub struct Timeline {
     items: Vec<Item>,
     index: HashMap<ItemId, usize>,
     /// Bumped on every change; views use it to skip work.
     revision: u64,
+    /// The oldest turn held, while older ones are still on the host.
+    earlier: Option<u32>,
 }
 
 impl Timeline {
     pub fn new(items: Vec<Item>) -> Self {
         let index = items.iter().enumerate().map(|(ix, item)| (item.id, ix)).collect();
-        Self { items, index, revision: 1 }
+        Self { items, index, revision: 1, earlier: None }
+    }
+
+    /// The oldest turn held, when older turns are still on the host.
+    pub fn earlier(&self) -> Option<u32> {
+        self.earlier
+    }
+
+    /// Whether `event` is about an item of a turn not loaded yet: an update
+    /// to an item it does not hold. A new item is never older than what is
+    /// held: it joins the running turn or the queue after it.
+    fn is_earlier(&self, event: &Event) -> bool {
+        let Some(floor) = self.earlier else { return false };
+        match event {
+            Event::ItemUpserted { item, .. } => item.turn < floor && !self.index.contains_key(&item.id),
+            Event::ItemDelta { item, .. } | Event::ItemRemoved { item, .. } => !self.index.contains_key(item),
+            _ => false,
+        }
+    }
+
+    /// Adds a page of earlier turns; returns how many items it added.
+    fn prepend(&mut self, page: Vec<Item>, earlier: Option<u32>) -> usize {
+        let fresh: Vec<Item> = page.into_iter().filter(|i| !self.index.contains_key(&i.id)).collect();
+        let added = fresh.len();
+        let mut items = fresh;
+        items.append(&mut self.items);
+        // Both halves are in id order; a stable sort of the two runs merges them.
+        items.sort_by_key(|i| i.id);
+        self.items = items;
+        self.reindex(0);
+        self.earlier = earlier;
+        self.revision += 1;
+        added
     }
 
     pub fn items(&self) -> &[Item] {
@@ -43,9 +82,13 @@ impl Timeline {
         self.revision
     }
 
-    fn upsert(&mut self, item: Item) -> ItemChange {
+    fn upsert(&mut self, item: Item) -> Option<ItemChange> {
+        if self.earlier.is_some_and(|floor| item.turn < floor) && !self.index.contains_key(&item.id) {
+            // Its turn is not loaded; the page that loads it has it.
+            return None;
+        }
         self.revision += 1;
-        match self.index.get(&item.id) {
+        Some(match self.index.get(&item.id) {
             Some(&ix) => {
                 self.items[ix] = item;
                 ItemChange::Updated(ix)
@@ -62,7 +105,7 @@ impl Timeline {
                 }
                 ItemChange::Inserted(ix)
             }
-        }
+        })
     }
 
     fn remove(&mut self, id: ItemId) -> Option<usize> {
@@ -130,6 +173,8 @@ pub struct Changes {
     pub sleeping_terminals: Vec<(TermId, bool)>,
     /// Timelines that finished loading in this batch.
     pub loaded: Vec<ThreadId>,
+    /// Timelines that gained a page of earlier turns in this batch.
+    pub earlier: Vec<ThreadId>,
     /// Composers whose saved draft changed.
     pub drafts: HashSet<DraftTarget>,
     /// Terminals whose agent started, changed or ended.
@@ -174,6 +219,7 @@ impl Changes {
             && self.exited_terminals.is_empty()
             && self.sleeping_terminals.is_empty()
             && self.loaded.is_empty()
+            && self.earlier.is_empty()
             && self.drafts.is_empty()
             && self.terminal_agents.is_empty()
             && !self.automations
@@ -244,6 +290,9 @@ pub struct ClientState {
     pub races: HashMap<RaceId, Race>,
     /// Projects' configurations; a project without one uses the defaults.
     pub project_configs: HashMap<ProjectId, ProjectConfig>,
+    /// Projects' own access levels for new threads; a project not here
+    /// follows Settings › Agents.
+    pub project_access: HashMap<ProjectId, Access>,
     /// The latest git status of each watched checkout.
     pub git: HashMap<WorkspaceRoot, GitSummary>,
     /// Run targets by thread and name, running or ended.
@@ -252,16 +301,24 @@ pub struct ClientState {
     pub quota: QuotaBoard,
     /// Installed plugins, their contributions and the catalogs.
     pub plugins: PluginsState,
+    /// Provider instances' custom models, secret names and update checks,
+    /// once read (`ProvidersCommand::State`) or broadcast.
+    pub provider_extras: Option<ProvidersState>,
     timelines: HashMap<ThreadId, Timeline>,
     /// Timelines being fetched: the reply and the stream are separate
     /// channels, so events are held until both the reply and its mark have
     /// arrived, then the ones after the mark are applied.
     fetching: HashMap<ThreadId, Fetch>,
+    /// Pages of earlier turns being fetched, held like `fetching` but only
+    /// for events about turns not loaded yet (see `try_prepend`).
+    paging: HashMap<ThreadId, Fetch>,
 }
 
 #[derive(Default)]
 struct Fetch {
-    reply: Option<(Vec<Item>, u64)>,
+    /// The items, their mark and the oldest turn they hold when older
+    /// turns are still on the host.
+    reply: Option<(Vec<Item>, u64, Option<u32>)>,
     /// Events for the thread (and marks) in stream order.
     buffer: Vec<Event>,
 }
@@ -286,8 +343,63 @@ impl ClientState {
     /// installed (its mark had already arrived on the stream).
     pub fn finish_fetch(&mut self, thread: ThreadId, items: Vec<Item>, mark: u64) -> bool {
         let Some(fetch) = self.fetching.get_mut(&thread) else { return false };
-        fetch.reply = Some((items, mark));
+        fetch.reply = Some((items, mark, None));
         self.try_install(thread)
+    }
+
+    /// The `OpenThreadTail` reply arrived: like [`Self::finish_fetch`], for
+    /// a timeline whose earlier turns stay on the host until paged in.
+    pub fn finish_fetch_page(&mut self, thread: ThreadId, page: TimelinePage) -> bool {
+        let Some(fetch) = self.fetching.get_mut(&thread) else { return false };
+        fetch.reply = Some((page.items, page.mark, page.earlier.then_some(page.first_turn)));
+        self.try_install(thread)
+    }
+
+    /// A page of `thread`'s earlier turns is on its way (its reply or its
+    /// mark has not arrived yet).
+    pub fn paging_earlier(&self, thread: ThreadId) -> bool {
+        self.paging.contains_key(&thread)
+    }
+
+    /// Starts holding events about `thread`'s turns not loaded yet: call
+    /// before sending `ReadEarlier`.
+    pub fn begin_earlier(&mut self, thread: ThreadId) {
+        self.paging.insert(thread, Fetch::default());
+    }
+
+    /// The `ReadEarlier` reply arrived. Returns true when the page is now
+    /// in the timeline (its mark had already arrived on the stream).
+    pub fn finish_earlier(&mut self, thread: ThreadId, page: TimelinePage) -> bool {
+        let Some(fetch) = self.paging.get_mut(&thread) else { return false };
+        fetch.reply = Some((page.items, page.mark, page.earlier.then_some(page.first_turn)));
+        let mut ignored = Changes::default();
+        self.try_prepend(thread, &mut ignored)
+    }
+
+    /// Stops a page fetch (it failed, or the view went away).
+    pub fn cancel_earlier(&mut self, thread: ThreadId) {
+        self.paging.remove(&thread);
+    }
+
+    /// Adds a fetched page once both its reply and its mark are in: held
+    /// events up to the mark are already in the page and are dropped; the
+    /// rest are applied in order, now that their turns are loaded.
+    fn try_prepend(&mut self, thread: ThreadId, changes: &mut Changes) -> bool {
+        let Some(fetch) = self.paging.get(&thread) else { return false };
+        let Some((_, mark, _)) = &fetch.reply else { return false };
+        let mark = *mark;
+        let Some(pos) = fetch.buffer.iter().position(|e| matches!(e, Event::TimelineMark { mark: m, .. } if *m == mark))
+        else {
+            return false;
+        };
+        let mut fetch = self.paging.remove(&thread).unwrap();
+        let (items, _, earlier) = fetch.reply.take().unwrap();
+        let Some(timeline) = self.timelines.get_mut(&thread) else { return false };
+        timeline.prepend(items, earlier);
+        for event in fetch.buffer.drain(pos + 1..) {
+            self.apply_event(event, changes);
+        }
+        true
     }
 
     /// Installs a fetched timeline once both its reply and its mark are in:
@@ -295,7 +407,7 @@ impl ClientState {
     /// rest are applied in order.
     fn try_install(&mut self, thread: ThreadId) -> bool {
         let Some(fetch) = self.fetching.get(&thread) else { return false };
-        let Some((_, mark)) = &fetch.reply else { return false };
+        let Some((_, mark, _)) = &fetch.reply else { return false };
         let mark = *mark;
         let Some(pos) = fetch
             .buffer
@@ -305,8 +417,10 @@ impl ClientState {
             return false;
         };
         let mut fetch = self.fetching.remove(&thread).unwrap();
-        let (items, _) = fetch.reply.take().unwrap();
-        self.timelines.insert(thread, Timeline::new(items));
+        let (items, _, earlier) = fetch.reply.take().unwrap();
+        let mut timeline = Timeline::new(items);
+        timeline.earlier = earlier;
+        self.timelines.insert(thread, timeline);
         let mut ignored = Changes::default();
         for event in fetch.buffer.drain(pos + 1..) {
             self.apply_event(event, &mut ignored);
@@ -317,11 +431,13 @@ impl ClientState {
     /// Stops a fetch (the view went away first).
     pub fn cancel_fetch(&mut self, thread: ThreadId) {
         self.fetching.remove(&thread);
+        self.paging.remove(&thread);
     }
 
     /// Forgets a timeline the UI no longer shows.
     pub fn drop_timeline(&mut self, thread: ThreadId) {
         self.timelines.remove(&thread);
+        self.paging.remove(&thread);
     }
 
     pub fn open_timelines(&self) -> impl Iterator<Item = ThreadId> + '_ {
@@ -344,6 +460,27 @@ impl ClientState {
             Some(config) => std::borrow::Cow::Borrowed(config),
             None => std::borrow::Cow::Owned(ProjectConfig::default()),
         }
+    }
+
+    /// What a new thread in `project` starts with: its project's agent and
+    /// access level, else the last used agent at Settings › Agents' level
+    /// (see [`orbit_proto::new_thread_config`]).
+    pub fn new_thread_config(&self, project: Option<ProjectId>) -> ThreadConfig {
+        orbit_proto::new_thread_config(
+            &self.defaults,
+            project.and_then(|p| self.project_configs.get(&p)),
+            project.and_then(|p| self.project_access.get(&p).copied()),
+            self.settings.agents.default_access,
+        )
+    }
+
+    /// Whether a new thread in `project` starts on its own worktree.
+    pub fn new_thread_on_worktree(&self, project: Option<ProjectId>) -> bool {
+        orbit_proto::new_thread_on_worktree(
+            project.and_then(|p| self.project_configs.get(&p)),
+            project.is_some(),
+            self.settings.workspace.worktree_by_default,
+        )
     }
 
     /// Projects not archived, in sidebar order.
@@ -420,6 +557,7 @@ impl ClientState {
                     self.teams = snapshot.teams.teams.into_iter().map(|t| (t.id, t)).collect();
                     self.races = snapshot.teams.races.into_iter().map(|r| (r.id, r)).collect();
                     self.project_configs = snapshot.project_configs.into_iter().collect();
+                    self.project_access = snapshot.project_access.into_iter().collect();
                     self.git = snapshot.git.into_iter().collect();
                     self.runs = snapshot.runs.into_iter().map(|r| ((r.thread, r.target.clone()), r)).collect();
                     self.quota = *snapshot.quota;
@@ -427,6 +565,7 @@ impl ClientState {
                     self.live_usage.clear();
                     // Open timelines may be stale; the UI refetches them.
                     self.timelines.clear();
+                    self.paging.clear();
                     changes = Changes { reset: true, ..Changes::default() };
                 }
                 Update::Status(status) => {
@@ -458,6 +597,19 @@ impl ClientState {
             }
             return;
         }
+        // Hold what concerns turns a page being fetched may bring, and the
+        // marks, until it arrives; see `try_prepend`.
+        if let Some(thread) = timeline_thread(&event)
+            && self.paging.contains_key(&thread)
+            && (matches!(event, Event::TimelineMark { .. })
+                || self.timelines.get(&thread).is_some_and(|t| t.is_earlier(&event)))
+        {
+            self.paging.get_mut(&thread).unwrap().buffer.push(event);
+            if self.try_prepend(thread, changes) {
+                changes.earlier.push(thread);
+            }
+            return;
+        }
         match event {
             Event::ProjectUpserted(project) => {
                 match self.projects.iter_mut().find(|p| p.id == project.id) {
@@ -470,11 +622,19 @@ impl ClientState {
             Event::ProjectRemoved(id) => {
                 self.projects.retain(|p| p.id != id);
                 self.project_configs.remove(&id);
+                self.project_access.remove(&id);
                 self.git.remove(&WorkspaceRoot::Project(id));
                 changes.projects = true;
             }
             Event::ProjectConfigChanged { project, config } => {
                 self.project_configs.insert(project, *config);
+                changes.project_configs = true;
+            }
+            Event::ProjectAccess { project, access } => {
+                match access {
+                    Some(level) => self.project_access.insert(project, level),
+                    None => self.project_access.remove(&project),
+                };
                 changes.project_configs = true;
             }
             Event::GitStatus { root, status } => {
@@ -497,14 +657,14 @@ impl ClientState {
                 self.runs.retain(|(thread, _), _| *thread != id);
                 self.git.remove(&WorkspaceRoot::Thread(id));
                 self.timelines.remove(&id);
+                self.paging.remove(&id);
                 self.live_usage.remove(&id);
                 self.live.remove(&id);
                 self.drafts.remove(&DraftTarget::Thread(id));
                 changes.removed_threads.insert(id);
             }
             Event::ItemUpserted { thread, item } => {
-                if let Some(timeline) = self.timelines.get_mut(&thread) {
-                    let change = timeline.upsert(*item);
+                if let Some(change) = self.timelines.get_mut(&thread).and_then(|t| t.upsert(*item)) {
                     changes.timelines.entry(thread).or_default().push(change);
                 }
             }
@@ -602,6 +762,10 @@ impl ClientState {
                 }
             }
             Event::PluginNotice { plugin, title, body } => changes.plugin_notices.push((plugin, title, body)),
+            Event::ProvidersState(state) => {
+                self.provider_extras = Some(*state);
+                changes.providers = true;
+            }
             Event::DraftSaved { target, draft } => {
                 if draft.is_empty() {
                     self.drafts.remove(&target);
@@ -725,7 +889,7 @@ mod tests {
         let mut state = ClientState::default();
         let thread = Thread { id: ThreadId::new(), status: ThreadStatus::Running, ..Default::default() };
         let id = thread.id;
-        let quiet = ThreadLive { liveness: Liveness::Quiet { since_ms: 1, tool: None }, last_signal_ms: 1, terminals: vec![] };
+        let quiet = ThreadLive { liveness: Liveness::Quiet { since_ms: 1, tool: None }, last_signal_ms: 1, ..Default::default() };
         let changes = state.apply(vec![Update::Events(vec![
             Envelope { seq: 1, event: Event::ThreadUpserted(Box::new(thread.clone())) },
             Envelope { seq: 0, event: Event::ThreadLive { thread: id, live: Box::new(quiet) } },
@@ -779,6 +943,33 @@ mod tests {
     }
 
     #[test]
+    fn new_threads_follow_their_projects_defaults() {
+        let mut state = ClientState::default();
+        let project = ProjectId(3);
+        let mut settings = Settings::default();
+        settings.agents.default_access = Access::Readonly;
+        settings.workspace.worktree_by_default = false;
+        let snapshot = Snapshot {
+            settings: Box::new(settings),
+            defaults: ThreadConfig { model: "last".into(), ..Default::default() },
+            project_access: vec![(project, Access::AutoEdit)],
+            ..Default::default()
+        };
+        state.apply(vec![Update::Reset(Box::new(snapshot))]);
+        assert_eq!(state.new_thread_config(None).access, Access::Readonly);
+        assert_eq!(state.new_thread_config(Some(project)).access, Access::AutoEdit);
+        let own = ThreadConfig { model: "own".into(), ..Default::default() };
+        let config = ProjectConfig { default_config: Some(own), worktree_by_default: Some(true), ..Default::default() };
+        let changes = state.apply(events(vec![Event::ProjectConfigChanged { project, config: Box::new(config) }]));
+        assert!(changes.project_configs);
+        assert_eq!(state.new_thread_config(Some(project)).model, "own");
+        assert!(state.new_thread_on_worktree(Some(project)) && !state.new_thread_on_worktree(None));
+        let changes = state.apply(events(vec![Event::ProjectAccess { project, access: None }]));
+        assert!(changes.project_configs && changes.affects_shell());
+        assert_eq!(state.new_thread_config(Some(project)).access, Access::Readonly, "back to the setting");
+    }
+
+    #[test]
     fn a_fetch_loses_nothing_and_doubles_nothing_in_either_order() {
         let thread = ThreadId::new();
         let first = item("Hel");
@@ -806,5 +997,88 @@ mod tests {
         assert_eq!(changes.loaded, vec![thread]);
         state.apply(events(vec![delta("!")]));
         assert_eq!(snapshot_text(&state), "Hello, world!");
+    }
+
+    fn turn_item(turn: u32, text: &str) -> Item {
+        Item { id: ItemId::new(), turn, status: ItemStatus::Done, body: ItemBody::Assistant { text: text.into() } }
+    }
+
+    fn page(items: Vec<Item>, mark: u64, first_turn: u32, earlier: bool) -> TimelinePage {
+        TimelinePage { items, mark, first_turn, earlier }
+    }
+
+    fn texts(state: &ClientState, thread: ThreadId) -> Vec<String> {
+        state
+            .timeline(thread)
+            .unwrap()
+            .items()
+            .iter()
+            .map(|i| match &i.body {
+                ItemBody::Assistant { text } => text.clone(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_tail_page_leaves_older_turns_to_the_page_that_brings_them() {
+        let thread = ThreadId::new();
+        let (old, recent) = (turn_item(1, "old"), turn_item(2, "recent"));
+        let mut state = ClientState::default();
+        state.begin_fetch(thread);
+        state.apply(events(vec![Event::TimelineMark { thread, mark: 1 }]));
+        assert!(state.finish_fetch_page(thread, page(vec![recent.clone()], 1, 2, true)));
+        assert_eq!(state.timeline(thread).unwrap().earlier(), Some(2));
+        // An update to turn 1, not loaded, is not mistaken for a new item.
+        let changes = state.apply(events(vec![Event::ItemUpserted {
+            thread,
+            item: Box::new(Item { body: ItemBody::Assistant { text: "old, edited".into() }, ..old.clone() }),
+        }]));
+        assert!(changes.timelines.is_empty());
+        assert_eq!(texts(&state, thread), vec!["recent"]);
+        // A new item of the running turn is.
+        let new = turn_item(3, "new");
+        state.apply(events(vec![Event::ItemUpserted { thread, item: Box::new(new) }]));
+        assert_eq!(texts(&state, thread), vec!["recent", "new"]);
+    }
+
+    #[test]
+    fn an_earlier_page_slots_in_before_and_keeps_updates_made_while_it_travelled() {
+        let thread = ThreadId::new();
+        let (one, two, three) = (turn_item(1, "one"), turn_item(2, "two"), turn_item(3, "three"));
+        let edited = |item: &Item, text: &str| Event::ItemUpserted {
+            thread,
+            item: Box::new(Item { body: ItemBody::Assistant { text: text.into() }, ..item.clone() }),
+        };
+        for reply_first in [false, true] {
+            let mut state = ClientState::default();
+            state.begin_fetch(thread);
+            state.apply(events(vec![Event::TimelineMark { thread, mark: 1 }]));
+            state.finish_fetch_page(thread, page(vec![three.clone()], 1, 3, true));
+
+            state.begin_earlier(thread);
+            let reply = page(vec![one.clone(), Item { body: ItemBody::Assistant { text: "two v2".into() }, ..two.clone() }], 9, 1, false);
+            if reply_first {
+                assert!(!state.finish_earlier(thread, reply.clone()), "it waits for its mark");
+                assert!(state.paging_earlier(thread), "still on its way");
+            }
+            // "two v2" was read into the page; "two v3" came after it.
+            let changes = state.apply(events(vec![
+                edited(&two, "two v2"),
+                Event::TimelineMark { thread, mark: 9 },
+                edited(&two, "two v3"),
+                edited(&three, "three v2"),
+            ]));
+            if !reply_first {
+                assert_eq!(texts(&state, thread), vec!["three v2"], "held until the page is in");
+                assert!(changes.earlier.is_empty());
+                assert!(state.finish_earlier(thread, reply));
+            } else {
+                assert_eq!(changes.earlier, vec![thread]);
+            }
+            assert_eq!(texts(&state, thread), vec!["one", "two v3", "three v2"]);
+            assert_eq!(state.timeline(thread).unwrap().earlier(), None, "the first turn is in");
+            assert!(!state.paging_earlier(thread));
+        }
     }
 }

@@ -5,9 +5,9 @@
 //! Fast composition surface, so GPUI overlays draw above the page: the view
 //! itself on macOS, an X11 child window that GPUI cuts its overlays out of
 //! (or blends them over, with a compositing manager) on Linux. WebKitGTK
-//! cannot embed into a Wayland surface, so on Linux the application must run
-//! on X11 or XWayland; on a Wayland window creation fails and the view shows
-//! the error.
+//! cannot embed into a Wayland surface, so on Linux the page is embedded only
+//! when the application runs on X11 or XWayland; on Wayland the view never
+//! creates an engine ([`crate::embeds_pages`]) and explains instead.
 //!
 //! Wry reports page loads and title changes but neither load failures nor
 //! history, so the view probes local servers itself and keeps Back and

@@ -40,6 +40,14 @@ memchr = "2"
 parking_lot = "0.12"
 similar = { version = "2", features = ["inline"] }
 
+# The preview decodes a JPEG per Chrome frame: unoptimised, that takes ~40 ms
+# and debug builds scroll pages at a few frames a second.
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.base64]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "fat"

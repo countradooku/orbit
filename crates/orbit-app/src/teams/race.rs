@@ -287,8 +287,7 @@ pub fn start_race(
             Ok(_) => {}
             Err(message) => {
                 use gpui_kit::component::WindowExt as _;
-                use gpui_kit::component::notification::Notification;
-                window.push_notification(Notification::error(message), cx);
+                window.push_notification(crate::notify::error(message), cx);
             }
         });
     })

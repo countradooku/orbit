@@ -17,8 +17,8 @@ use crate::provider::{
     AgentEvent, BlockKind, EventSender, PromptAttachment, SessionHandle, SessionInput, SessionSpec,
     TurnOutcome,
 };
-use crate::git::{BranchCleanup, Git, NewWorktree, RemoveWorktree, TreeId, WorktreeExtras};
-use crate::store::Store;
+use crate::git::{Git, TreeId};
+use crate::store::{PagePolicy, Store, Timeline};
 use crate::terminal::{ExitSender, OutputSender, TermSize, Terminals};
 
 /// Results of background work, applied on the engine thread.
@@ -54,9 +54,6 @@ pub type Launcher = Box<dyn FnMut(ProviderKind, SessionSpec, EventSender) -> Ses
 const TITLE_CHARS: usize = 72;
 /// Streaming items are persisted at most this often.
 const STREAM_PERSIST: Duration = Duration::from_secs(2);
-/// An idle agent process is stopped after this long; the thread resumes its
-/// session on the next message.
-const IDLE_RELEASE: Duration = Duration::from_secs(15 * 60);
 
 pub(crate) struct ActiveTurn {
     pub(crate) number: u32,
@@ -111,6 +108,12 @@ pub(crate) struct Runtime {
     pub(crate) last_active: Option<Instant>,
     /// Context from the previous provider, sent with the next prompt.
     pub(crate) handoff: Option<String>,
+    /// Tool calls still working in the background after their turn ended
+    /// (background subagents), by call id.
+    pub(crate) background: HashMap<String, ItemId>,
+    /// The queue waits for [`Command::ResumeQueue`]: the user stopped the
+    /// turn ahead of it, or the host restarted with messages queued.
+    pub(crate) queue_held: bool,
 }
 
 pub struct Orchestrator {
@@ -152,6 +155,13 @@ pub struct Orchestrator {
     pub(crate) host: super::host::HostState,
     /// Installed plugins and their hooks (`engine/plugins.rs`).
     pub(crate) plugins: super::plugins::PluginRuntime,
+    /// Idle sessions and checkpoint pruning (`engine/maintenance.rs`).
+    pub(crate) maintenance: super::maintenance::MaintenanceState,
+    /// The sleep inhibitor held while agents work (`engine/awake.rs`).
+    pub(crate) awake: super::awake::AwakeState,
+    /// Custom models, secrets, the ACP registry and update checks
+    /// (`engine/providers.rs`).
+    pub(crate) providers_extra: super::providers::ProvidersExtra,
     /// Whether provider instances are probed when settings or plugins change
     /// them or a client asks. Always, except in this crate's unit tests
     /// unless they ask: a probe runs the machine's real agent CLI, and its
@@ -159,6 +169,9 @@ pub struct Orchestrator {
     /// would depend on whether (and how fast) Claude Code answers where they
     /// run.
     pub(crate) probes: bool,
+    /// Stands in for the clock when [`Self::recover`] dates cut-off turns,
+    /// in tests.
+    pub(crate) restart_clock: Option<u64>,
 }
 
 pub type CommandResult = Result<Reply, String>;
@@ -205,6 +218,8 @@ impl Orchestrator {
         let teams = crate::teams::TeamsState::load(store.dir());
         let providers = Self::initial_providers(store.settings());
         let plugins = super::plugins::PluginRuntime::open(store.dir());
+        let providers_extra = super::providers::ProvidersExtra::open(store.dir());
+        let workspaces = super::workspaces::WorkspacesState::open(store.dir());
         let mut orchestrator = Self {
             store,
             bus: Bus::new(),
@@ -230,11 +245,15 @@ impl Orchestrator {
             guard: Default::default(),
             bots: Default::default(),
             teams,
-            workspaces: Default::default(),
+            workspaces,
             usage: Default::default(),
             host: Default::default(),
             plugins,
+            maintenance: Default::default(),
+            awake: Default::default(),
+            providers_extra,
             probes,
+            restart_clock: None,
         };
         orchestrator.plugins_start();
         orchestrator
@@ -460,14 +479,23 @@ impl Orchestrator {
         self.status_terminal_closed(term);
         self.cli.exited(term, code);
         self.run_exited(term, code);
+        self.providers_terminal_exited(term);
         self.emit(Event::TerminalExited { term, code });
     }
 
-    /// Reconciles state a crash or quit left behind: requests the agent can
-    /// no longer receive are closed, queued messages are sent (unless the
-    /// thread waits for a usage limit to reset), and snooze and quota timers
-    /// are re-armed. Call once after startup.
+    /// Reconciles state a crash or quit left behind: a turn it cut off is
+    /// continued when Settings › Sessions allows it and the turn was active
+    /// within the last hour (`engine/resume.rs`), and that thread's queue
+    /// then sends after the continued turn as usual; requests the agent can
+    /// no longer receive are closed; any other queue is held until the user
+    /// resumes it (or, on a thread waiting for a usage limit, sent after the
+    /// reset); and snooze and quota timers are re-armed. Call once after
+    /// startup.
     pub fn recover(&mut self) {
+        self.ensure_watch_loop();
+        // Before the queues below, so a continued turn runs first.
+        let continued = self.resume_cut_off();
+        self.drop_unused_side_chats();
         let threads: Vec<Thread> = self.store.threads().cloned().collect();
         for thread in threads {
             let id = thread.id;
@@ -500,13 +528,25 @@ impl Orchestrator {
                 // A thread waiting out a usage limit keeps its queue until
                 // the reset (re-armed below), which retries the limited turn
                 // and then sends the queue; sending now would only hit the
-                // limit again.
-                if !matches!(thread.status, ThreadStatus::RateLimited { .. }) {
-                    self.start_next_queued(id);
+                // limit again. A thread whose cut-off turn was continued
+                // sends its queue after that turn, as it would have without
+                // the restart. Any other queue waits for the user to resume
+                // it: it was written for a turn the restart cut short.
+                let limited = matches!(thread.status, ThreadStatus::RateLimited { .. });
+                if count > 0 && !limited && !continued.contains(&id) {
+                    if let Some(runtime) = self.runtimes.get_mut(&id) {
+                        runtime.queue_held = true;
+                    }
+                    let held = match count {
+                        1 => "Orbit restarted with a message queued. It waits until you resume the queue.".to_owned(),
+                        n => format!("Orbit restarted with {n} messages queued. They wait until you resume the queue."),
+                    };
+                    self.notice(id, NoticeLevel::Info, held);
+                    self.publish_live(id);
                 }
             }
             if !self.open.contains(&id) && self.runtimes.get(&id).is_none_or(|r| r.turn.is_none()) {
-                self.store.unload_timeline(id);
+                self.unload_timeline(id);
             }
         }
         self.rearm_quota_resets();
@@ -530,6 +570,7 @@ impl Orchestrator {
             runs: self.workspaces.runs_snapshot(),
             quota: Box::new(self.usage_board()),
             plugins: Box::new(self.plugins.host.state()),
+            project_access: self.project_access_snapshot(),
             ..self.store.snapshot(self.providers.clone())
         }
     }
@@ -608,16 +649,9 @@ impl Orchestrator {
         self.usage_tick();
         self.host_tick();
         self.plugins_tick();
-        let now = Instant::now();
-        for runtime in self.runtimes.values_mut() {
-            let idle = runtime.turn.is_none() && !runtime.checkpointing && runtime.held_prompt.is_none();
-            if runtime.session.is_some() && idle && runtime.last_active.is_some_and(|t| now - t > IDLE_RELEASE) {
-                // The thread keeps its session id; the next message resumes it.
-                if let Some(session) = runtime.session.take() {
-                    session.send(SessionInput::Shutdown);
-                }
-            }
-        }
+        self.maintenance_tick(Instant::now());
+        self.awake_tick(Instant::now());
+        self.providers_tick();
         if self.last_persist.elapsed() >= STREAM_PERSIST && !self.dirty.is_empty() {
             for (thread, id) in std::mem::take(&mut self.dirty) {
                 if let Some(item) = self.item(thread, id) {
@@ -684,33 +718,10 @@ impl Orchestrator {
                 self.usage_after_checkpoint(thread);
                 self.start_next_queued(thread);
                 if !self.open.contains(&thread) && self.runtimes.get(&thread).is_none_or(|r| r.turn.is_none()) {
-                    self.store.unload_timeline(thread);
+                    self.unload_timeline(thread);
                 }
             }
-            Internal::WorktreeReady { thread, result, setup_log } => {
-                if self.store.thread(thread).is_none() {
-                    return; // deleted while it was being set up
-                }
-                match result {
-                    Ok(workspace) => {
-                        self.update_thread(thread, |t| {
-                            t.workspace = workspace;
-                            t.status = ThreadStatus::Idle;
-                        });
-                        if let Some(log) = setup_log {
-                            self.notice(thread, NoticeLevel::Warning, format!("The setup script failed:\n{log}"));
-                        }
-                        self.start_next_queued(thread);
-                        if self.open.contains(&thread) {
-                            self.watch_workspace(thread);
-                        }
-                    }
-                    Err(message) => {
-                        self.notice(thread, NoticeLevel::Error, message.clone());
-                        self.update_thread(thread, |t| t.status = ThreadStatus::Failed { message });
-                    }
-                }
-            }
+            Internal::WorktreeReady { thread, result, setup_log } => self.worktree_ready(thread, result, setup_log),
             Internal::SnoozeEnded { thread, until } => {
                 // Ignore timers for snoozes that were changed since.
                 if self.store.thread(thread).is_some_and(|t| t.snoozed_until == Some(until)) {
@@ -744,6 +755,9 @@ impl Orchestrator {
             Command::Team(command) => self.team_command(*command),
             Command::Workspace(command) => self.workspace_command(command),
             Command::Plugin(command) => self.plugin_command(*command),
+            Command::Maintenance(command) => self.maintenance_command(command),
+            Command::Git(command) => self.git_action(command),
+            Command::Providers(command) => self.providers_command(command),
             Command::Host(HostCommand::ListDir { path }) => Outcome::Deferred(Box::pin(async move {
                 tokio::task::spawn_blocking(move || super::host::list_host_dir(&path))
                     .await
@@ -782,8 +796,9 @@ impl Orchestrator {
                 Ok(Reply::Done)
             }
             Command::RemoveProject { id } => {
+                // Side chats go with their parents, not a second time.
                 let threads: Vec<ThreadId> =
-                    self.store.threads().filter(|t| t.project == Some(id)).map(|t| t.id).collect();
+                    self.store.threads().filter(|t| t.project == Some(id) && !t.side).map(|t| t.id).collect();
                 for thread in threads {
                     self.delete_thread(thread)?;
                 }
@@ -792,26 +807,41 @@ impl Orchestrator {
                 Ok(Reply::Done)
             }
             Command::CreateThread { project, config, worktree } => self.create_thread(project, config, worktree),
+            Command::CreateThreadAt { project, config, place } => self.create_thread_at(project, config, place),
+            Command::DeleteThreadWith { id, worktree } => {
+                use super::workspaces::worktrees::WorktreeFate;
+                self.delete_thread_with(id, if worktree { WorktreeFate::Remove } else { WorktreeFate::Keep })
+            }
             Command::UpdateThread { id, patch } => self.patch_thread(id, patch),
             Command::DeleteThread { id } => self.delete_thread(id),
             Command::ForkThread { id, at } => self.fork_thread(id, at),
             Command::OpenThread { id } => self.open_thread(id),
+            Command::OpenThreadTail { id } => self.open_thread_tail(id),
+            Command::ReadEarlier { id, before, reach } => self.read_earlier(id, before, reach),
             Command::CloseThread { id } => {
                 self.open.remove(&id);
                 self.unwatch_workspace(id);
                 let busy = self.runtimes.get(&id).is_some_and(|r| r.turn.is_some());
                 if !busy {
                     self.flush_thread(id);
-                    self.store.unload_timeline(id);
+                    self.unload_timeline(id);
                 }
                 Ok(Reply::Done)
             }
             Command::Send { thread, text, attachments, steer } => self.send(thread, text, attachments, steer),
             Command::EditQueued { thread, item, text } => self.edit_queued(thread, item, text),
-            Command::EditAndResend { thread, item, text } => self.edit_and_resend(thread, item, text),
-            Command::Interrupt { thread } => self.interrupt(thread),
-            Command::ForceStop { thread } => self.force_stop(thread),
+            Command::EditAndResend { thread, item, text, attachments } => self.edit_and_resend(thread, item, text, attachments),
+            Command::Interrupt { thread } => {
+                self.hold_queue(thread);
+                self.interrupt(thread)
+            }
+            Command::ForceStop { thread } => {
+                self.hold_queue(thread);
+                self.force_stop(thread)
+            }
+            Command::ResumeQueue { thread } => self.resume_queue(thread),
             Command::Retry { thread } => self.retry(thread),
+            Command::CancelAutoResume { thread } => self.cancel_auto_resume(thread),
             Command::ReadBlob { hash } => futures_block_on(self.read_blob(hash)),
             Command::Resolve { thread, request, decision } => self.resolve_guarded(thread, request, decision),
             Command::Search { query, limit } => {
@@ -841,6 +871,7 @@ impl Orchestrator {
             Command::ExportThread { thread } => futures_block_on(self.export_thread(thread)),
             Command::UpdateSettings { settings } => self.update_settings(*settings),
             Command::NewSession { thread } => self.new_session(thread),
+            Command::RestartSession { thread } => self.restart_session(thread),
             // Needs the engine's runtime free; only `handle` runs it.
             Command::GenerateText { .. } => Err("Text generation runs asynchronously.".into()),
             Command::Team(command) => match self.team_command(*command) {
@@ -892,6 +923,39 @@ impl Orchestrator {
             Command::Plugin(command) => match self.plugin_command(*command) {
                 Outcome::Ready(result) => result,
                 Outcome::Deferred(future) => futures_block_on(future),
+            },
+            Command::Maintenance(command) => match self.maintenance_command(command) {
+                Outcome::Ready(result) => result,
+                Outcome::Deferred(future) => futures_block_on(future),
+            },
+            Command::Git(command) => match self.git_action(command) {
+                Outcome::Ready(result) => result,
+                Outcome::Deferred(future) => futures_block_on(future),
+            },
+            Command::BeginThread(begin) => self.begin_thread(*begin),
+            Command::StartSideChat { parent, text, attachments } => self.start_side_chat(parent, text, attachments),
+            Command::RegenerateTitle { thread } => self.regenerate_title(thread),
+            Command::OpenSideChat { parent } => self.open_side_chat(parent),
+            Command::CloseSideChat { thread } => self.close_side_chat(thread),
+            Command::TurnPrompts { thread } => self.turn_prompts(thread),
+            // Its slow work finishes on the engine thread, which blocking
+            // here would hold: it runs in a task as `handle` would run it,
+            // and what it finds arrives as `Event::ProvidersState`. With no
+            // runtime to run it, it is dropped, which releases what it
+            // reserved (see `engine/providers.rs`).
+            Command::Providers(command) => match self.providers_command(command) {
+                Outcome::Ready(result) => result,
+                Outcome::Deferred(work) => match tokio::runtime::Handle::try_current() {
+                    Ok(runtime) => {
+                        runtime.spawn(async move {
+                            if let Err(e) = work.await {
+                                log::info!("providers: {e}");
+                            }
+                        });
+                        Ok(Reply::Done)
+                    }
+                    Err(_) => Err("This runs asynchronously.".into()),
+                },
             },
         }
     }
@@ -948,6 +1012,12 @@ impl Orchestrator {
             updated_ms: now,
             // Messages queue until the worktree is ready.
             status: if worktree { ThreadStatus::Starting } else { ThreadStatus::Idle },
+            // A thread in the project folder remembers the branch it began
+            // on, so a switch behind its back can be pointed out.
+            workspace: Workspace {
+                branch: project_record.as_ref().filter(|_| !worktree).and_then(|p| super::git_actions::head_branch(Path::new(&p.path))),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let id = thread.id;
@@ -968,49 +1038,9 @@ impl Orchestrator {
 
     /// Like [`Self::create_worktree`], branching from `base` (`None`: the
     /// main checkout's HEAD).
+    /// The setup script then runs in a terminal (`workspaces/worktrees.rs`).
     pub(crate) fn create_worktree_from(&mut self, thread: ThreadId, project: Project, base: Option<String>) {
-        let (git, tx) = (self.git.clone(), self.internal_tx.clone());
-        let branch = worktree_branch(thread);
-        let config = self.project_config(project.id);
-        let extras = WorktreeExtras {
-            env: config.env.iter().map(|v| (v.name.clone(), v.value.clone())).collect(),
-            include: config.include.clone(),
-            ports: (config.ports > 0).then_some(config.ports),
-        };
-        tokio::spawn(async move {
-            let mut log = String::new();
-            let mut on_output = |_: crate::git::OutputStream, line: &str| {
-                if log.len() < 16 * 1024 {
-                    log.push_str(line);
-                    log.push('\n');
-                }
-            };
-            let spec = NewWorktree {
-                project_root: PathBuf::from(&project.path),
-                thread,
-                branch,
-                base,
-                path: None,
-                setup: project.scripts.setup.clone(),
-            };
-            let result = git.create_worktree_with(spec, extras, &mut on_output).await;
-            let (result, setup_log) = match result {
-                Ok(info) => {
-                    let failed = info.setup.as_ref().is_some_and(|s| s.code != Some(0));
-                    let setup_log = info.setup.as_ref().map(|s| s.tail.clone()).filter(|_| failed);
-                    (
-                        Ok(Workspace {
-                            branch: Some(info.record.branch.clone()),
-                            worktree: Some(info.record.path.display().to_string()),
-                            port_base: Some(info.record.port_base),
-                        }),
-                        setup_log,
-                    )
-                }
-                Err(err) => (Err(format!("Couldn’t create the worktree: {err}")), None),
-            };
-            let _ = tx.send(Internal::WorktreeReady { thread, result, setup_log });
-        });
+        self.spawn_worktree(thread, project, worktree_branch(thread), base, None);
     }
 
     pub(crate) fn patch_thread(&mut self, id: ThreadId, patch: ThreadPatch) -> CommandResult {
@@ -1051,6 +1081,14 @@ impl Orchestrator {
                 t.woke = false;
             }
         });
+        // Settling or archiving may let the worktree go (cleanup policies).
+        if patch.settled == Some(true) || patch.archived == Some(true) {
+            self.worktree_policy_check(id);
+        }
+        // Side chats are archived and brought back with their thread.
+        if let Some(archived) = patch.archived {
+            self.archive_side_chats(id, archived);
+        }
         if let Some(Some(until)) = patch.snooze_until {
             let wait = Duration::from_millis(until.saturating_sub(now_ms()));
             let tx = self.internal_tx.clone();
@@ -1063,25 +1101,37 @@ impl Orchestrator {
             // Another instance ends the session and hands the conversation
             // off; the same one applies the change live.
             self.apply_config_change(id, &previous, &config);
+            self.restrict_side_chats(id, &config);
             self.emit(Event::DefaultsChanged(Box::new(config)));
         }
         Ok(Reply::Done)
     }
 
     pub(crate) fn delete_thread(&mut self, id: ThreadId) -> CommandResult {
-        if let Some(thread) = self.store.thread(id)
-            && let Some(path) = thread.workspace.worktree.clone()
-        {
-            let teardown = thread.project.and_then(|p| self.store.project(p)).and_then(|p| p.scripts.teardown.clone());
-            let env = thread.project.map(|p| self.project_config(p).env).unwrap_or_default();
-            let env = env.into_iter().map(|v| (v.name, v.value)).collect();
-            let git = self.git.clone();
-            tokio::spawn(async move {
-                let opts = RemoveWorktree { teardown, branch: BranchCleanup::DeleteIfMerged, force: true, env };
-                if let Err(err) = git.remove_worktree(Path::new(&path), opts, &mut |_, _| {}).await {
-                    log::warn!("removing worktree {path}: {err}");
-                }
-            });
+        self.delete_thread_with(id, super::workspaces::worktrees::WorktreeFate::Policy)
+    }
+
+    pub(crate) fn delete_thread_with(&mut self, id: ThreadId, worktree: super::workspaces::worktrees::WorktreeFate) -> CommandResult {
+        // Its side chats go with it; they share its folder, which they
+        // never decide the fate of.
+        for side in self.side_chats(id) {
+            self.delete_thread_with(side, super::workspaces::worktrees::WorktreeFate::Keep)?;
+        }
+        // Automations that continue it would only skip from now on.
+        let continuing: Vec<AutomationId> = self
+            .store
+            .automations()
+            .iter()
+            .filter(|a| a.spec.target == RunTarget::Thread(id))
+            .map(|a| a.id)
+            .collect();
+        for automation in continuing {
+            let _ = self.automation_command(AutomationCommand::Delete { id: automation });
+        }
+        // Its terminals go with it (they outlive its views, not the thread).
+        self.host_thread_deleted(id);
+        if let Some(thread) = self.store.thread(id).cloned() {
+            self.dispose_worktree(&thread, worktree);
         }
         if let Some(repo) = self.store.thread(id).and_then(|t| self.repo_of(t)) {
             let git = self.git.clone();
@@ -1146,17 +1196,55 @@ impl Orchestrator {
     }
 
     pub(crate) fn open_thread(&mut self, id: ThreadId) -> CommandResult {
+        let (items, mark) = self.open_timeline(id, |timeline| timeline.items().to_vec())?;
+        Ok(Reply::Timeline { items, mark })
+    }
+
+    /// Opens a thread with only its newest page of turns; the reader pages
+    /// earlier ones in with [`Command::ReadEarlier`] as they scroll up.
+    pub(crate) fn open_thread_tail(&mut self, id: ThreadId) -> CommandResult {
+        let (page, mark) =
+            self.open_timeline(id, |timeline| timeline.page(None, Reach::Page, PagePolicy::DEFAULT))?;
+        Ok(Reply::TimelinePage(TimelinePage { items: page.items, mark, first_turn: page.first_turn, earlier: page.earlier }))
+    }
+
+    /// Marks `id` open (deltas stream to it, its workspace is watched, it
+    /// is read) and returns what `read` takes from its timeline, with the
+    /// mark that orders it against the stream.
+    fn open_timeline<T>(&mut self, id: ThreadId, read: impl FnOnce(&Timeline) -> T) -> Result<(T, u64), String> {
         if self.store.thread(id).is_none() {
             return Err("That thread no longer exists.".into());
         }
         self.open.insert(id);
         self.watch_workspace(id);
-        let items = self.store.load_timeline(id).map_err(|e| e.to_string())?.items().to_vec();
-        // Everything emitted before this mark is in `items`.
+        let read = read(self.store.load_timeline(id).map_err(|e| e.to_string())?);
+        // Everything emitted before this mark is in what was read.
         let mark = next_raw_id();
         self.emit(Event::TimelineMark { thread: id, mark });
         self.update_thread(id, |t| t.unread = false);
-        Ok(Reply::Timeline { items, mark })
+        Ok((read, mark))
+    }
+
+    /// Earlier turns of a thread, before turn `before`. Like
+    /// [`Command::ReadTimeline`] it has no side effects: a timeline nobody
+    /// shows is unloaded again right away.
+    pub(crate) fn read_earlier(&mut self, id: ThreadId, before: u32, reach: Reach) -> CommandResult {
+        if self.store.thread(id).is_none() {
+            return Err("That thread no longer exists.".into());
+        }
+        let was_loaded = self.store.timeline(id).is_some();
+        let page = self
+            .store
+            .load_timeline(id)
+            .map_err(|e| e.to_string())?
+            .page(Some(before), reach, PagePolicy::DEFAULT);
+        let mark = next_raw_id();
+        self.emit(Event::TimelineMark { thread: id, mark });
+        let busy = self.runtimes.get(&id).is_some_and(|r| r.turn.is_some());
+        if !was_loaded && !busy && !self.open.contains(&id) {
+            self.unload_timeline(id);
+        }
+        Ok(Reply::TimelinePage(TimelinePage { items: page.items, mark, first_turn: page.first_turn, earlier: page.earlier }))
     }
 
     pub(crate) fn flush_thread(&mut self, id: ThreadId) {
@@ -1180,14 +1268,23 @@ impl Orchestrator {
         if thread.archived {
             return Err("This thread is archived. Unarchive it to continue.".into());
         }
+        if let Some(result) = self.intercept_side(thread_id, &text, &attachments) {
+            return result;
+        }
         if let Some(result) = self.intercept_clear(thread_id, &text, &attachments) {
             return result;
         }
+        if thread.side {
+            self.catch_up_side_chat(thread_id);
+        }
         self.store.load_timeline(thread_id).map_err(|e| e.to_string())?;
         let in_turn = self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some());
+        // A worktree folder that went away is made again first.
+        let restoring = !in_turn && self.restore_worktree_if_missing(&thread);
         // Between a turn's end and its snapshot nothing can be steered; new
         // messages queue behind the snapshot instead.
         let busy = in_turn
+            || restoring
             || self.runtimes.get(&thread_id).is_some_and(|r| r.checkpointing)
             || thread.status == ThreadStatus::Starting;
         let rate_limited = matches!(thread.status, ThreadStatus::RateLimited { .. });
@@ -1360,7 +1457,11 @@ impl Orchestrator {
         // A turn already runs (a failover resent the limited one), or the
         // thread waits for its usage limit: the queue keeps until then.
         let limited = matches!(self.store.thread(thread_id).map(|t| &t.status), Some(ThreadStatus::RateLimited { .. }));
-        if limited || self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some()) {
+        // A worktree being made (or set up) holds the queue until it's ready.
+        let starting = self.store.thread(thread_id).is_some_and(|t| t.status == ThreadStatus::Starting);
+        // A Stop or a restart holds it until the user resumes it.
+        let held = self.runtimes.get(&thread_id).is_some_and(|r| r.queue_held);
+        if limited || starting || held || self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some()) {
             return;
         }
         let Some(next) = self.runtimes.get_mut(&thread_id).and_then(|r| r.queue.pop_front()) else { return };
@@ -1371,6 +1472,8 @@ impl Orchestrator {
     }
 
     pub(crate) fn edit_queued(&mut self, thread: ThreadId, item_id: ItemId, text: String) -> CommandResult {
+        // A held queue waits on an idle thread whose timeline may be unloaded.
+        self.store.load_timeline(thread).map_err(|e| e.to_string())?;
         let item = self.item(thread, item_id).ok_or("That message no longer exists.")?;
         if item.status != ItemStatus::Queued {
             return Err("That message was already sent.".into());
@@ -1381,17 +1484,36 @@ impl Orchestrator {
             }
             self.update_thread(thread, |t| t.queued = t.queued.saturating_sub(1));
             self.emit(Event::ItemRemoved { thread, item: item_id });
+            self.release_empty_hold(thread);
         } else if let ItemBody::User(mut message) = item.body {
             message.text = text;
             self.put_item(thread, Item { body: ItemBody::User(message), ..item });
         }
+        self.release_idle_timeline(thread);
         Ok(Reply::Done)
     }
 
-    pub(crate) fn edit_and_resend(&mut self, thread_id: ThreadId, item_id: ItemId, text: String) -> CommandResult {
+    pub(crate) fn edit_and_resend(
+        &mut self,
+        thread_id: ThreadId,
+        item_id: ItemId,
+        text: String,
+        attachments: Vec<Attachment>,
+    ) -> CommandResult {
         if self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some()) {
             return Err("Stop the current turn before editing an earlier message.".into());
         }
+        // Everything `send` would refuse is refused before anything is
+        // removed: a refused edit leaves the thread as it was.
+        let thread = self.store.thread(thread_id).cloned().ok_or("That thread no longer exists.")?;
+        if thread.archived {
+            return Err("This thread is archived. Unarchive it to continue.".into());
+        }
+        if text.trim().is_empty() && attachments.is_empty() {
+            return Err("Write a message first.".into());
+        }
+        validate_message(&text, &attachments)?;
+        self.plugin_prompt_gate(thread_id, &text)?;
         let (target_turn, removed, cursor) = {
             let timeline = self.store.load_timeline(thread_id).map_err(|e| e.to_string())?;
             let ix = timeline.items().iter().position(|i| i.id == item_id).ok_or("That message no longer exists.")?;
@@ -1424,7 +1546,7 @@ impl Orchestrator {
                 t.session = None;
             }
         });
-        self.send(thread_id, text, Vec::new(), false)
+        self.send(thread_id, text, attachments, false)
     }
 
     pub(crate) fn interrupt(&mut self, thread: ThreadId) -> CommandResult {
@@ -1452,6 +1574,25 @@ impl Orchestrator {
             .thread(thread)
             .and_then(|t| t.pending.iter().find(|p| p.request.id == request).cloned())
             .ok_or("That request was already answered.")?;
+        // A provider reads a choice it doesn't know as its own default (Claude
+        // Code allows), so only the request's own choices are passed on.
+        if let Decision::Choose { id } = &decision
+            && pending.request.choice(id).is_none()
+        {
+            return Err("That answer isn’t one the agent offered.".into());
+        }
+        // Claude Code keeps a rule past the session only as it suggested it
+        // (one of its own choices); Orbit never writes its settings files.
+        // Without such a choice, "Always allow" is an allow for the session,
+        // and the timeline says so.
+        let claude = self.store.thread(thread).is_some_and(|t| t.config.provider == ProviderKind::Claude);
+        let decision = match decision {
+            Decision::AllowAlways if claude && !pending.request.choices.iter().any(|c| c.kind == ChoiceKind::AllowAlways) => {
+                log::info!("{thread}: Always allow for Claude Code without its suggestion; allowed for this session");
+                Decision::AllowForSession
+            }
+            d => d,
+        };
         let provider_ref = pending.request.provider_ref.clone();
         let delivered = self
             .runtimes
@@ -1594,7 +1735,7 @@ impl Orchestrator {
         }
         if !self.open.contains(&thread_id) && self.runtimes.get(&thread_id).is_none_or(|r| r.turn.is_none()) {
             self.flush_thread(thread_id);
-            self.store.unload_timeline(thread_id);
+            self.unload_timeline(thread_id);
         }
     }
 
@@ -1734,11 +1875,41 @@ impl Orchestrator {
                     }
                 }
                 item.status = if is_error { ItemStatus::Failed } else { ItemStatus::Done };
+                let call = match &item.body {
+                    ItemBody::Tool(call) if !is_error => Some(call.clone()),
+                    _ => None,
+                };
                 self.put_item(thread_id, item);
+                if let Some(call) = call {
+                    self.link_from_tool(thread_id, &call);
+                }
+                if self.runtimes.get_mut(&thread_id).is_some_and(|r| r.background.remove(&call_id).is_some()) {
+                    self.publish_live(thread_id);
+                }
                 if let Some(turn) = self.runtimes.get_mut(&thread_id).and_then(|r| r.turn.as_mut()) {
                     for file in files {
                         merge_file_change(&mut turn.files, file);
                     }
+                }
+            }
+            AgentEvent::ToolBackgrounded { call_id } => {
+                // Move the call out of its turn, so the turn's end doesn't
+                // settle it, while it stays findable for its result.
+                let Some(runtime) = self.runtimes.get_mut(&thread_id) else { return };
+                let Some(id) = runtime.turn.as_mut().and_then(|t| t.tools.remove(&call_id)) else { return };
+                runtime.background.insert(call_id, id);
+                self.publish_live(thread_id);
+            }
+            AgentEvent::ToolStopped { call_id } => {
+                let Some(id) = self.runtimes.get_mut(&thread_id).and_then(|r| r.background.remove(&call_id)) else {
+                    return;
+                };
+                self.publish_live(thread_id);
+                if let Some(mut item) = self.item(thread_id, id)
+                    && item.status == ItemStatus::Streaming
+                {
+                    item.status = ItemStatus::Cancelled;
+                    self.put_item(thread_id, item);
                 }
             }
             AgentEvent::Plan(steps) => {
@@ -1753,11 +1924,11 @@ impl Orchestrator {
                     t.plan = Some(id);
                 }
             }
-            AgentEvent::Request { provider_ref, kind } => {
+            AgentEvent::Request { provider_ref, kind, choices } => {
                 let turn = self.active_turn_number(thread_id).unwrap_or_else(|| {
                     self.store.thread(thread_id).map(|t| t.turns).unwrap_or(0)
                 });
-                let request = AgentRequest { id: RequestId::new(), provider_ref: provider_ref.clone(), kind, resolution: None };
+                let request = AgentRequest { id: RequestId::new(), provider_ref: provider_ref.clone(), kind, resolution: None, choices };
                 let item = Item { id: ItemId::new(), turn, status: ItemStatus::Streaming, body: ItemBody::Request(request.clone()) };
                 let pending = PendingRequest { item: item.id, request: request.clone(), created_ms: now_ms() };
                 if let Some(t) = self.runtimes.get_mut(&thread_id).and_then(|r| r.turn.as_mut()) {
@@ -1806,6 +1977,8 @@ impl Orchestrator {
                 }
             }
             AgentEvent::Notice { level, text } => self.notice(thread_id, level, text),
+            // Live state only (`status_on_agent`).
+            AgentEvent::Compacting(_) => {}
             AgentEvent::Checkpoint { provider_message } => {
                 if let Some(t) = self.runtimes.get_mut(&thread_id).and_then(|r| r.turn.as_mut()) {
                     t.cursor = Some(provider_message);
@@ -1818,8 +1991,24 @@ impl Orchestrator {
             }
             AgentEvent::TitleChanged(title) => self.update_thread(thread_id, |t| t.title = title),
             AgentEvent::Exited { error } => {
-                if let Some(runtime) = self.runtimes.get_mut(&thread_id) {
-                    runtime.session = None;
+                let background: Vec<ItemId> = match self.runtimes.get_mut(&thread_id) {
+                    Some(runtime) => {
+                        runtime.session = None;
+                        runtime.background.drain().map(|(_, id)| id).collect()
+                    }
+                    None => Vec::new(),
+                };
+                // Background work dies with its session.
+                if !background.is_empty() {
+                    self.publish_live(thread_id);
+                }
+                for id in background {
+                    if let Some(mut item) = self.item(thread_id, id)
+                        && item.status == ItemStatus::Streaming
+                    {
+                        item.status = ItemStatus::Cancelled;
+                        self.put_item(thread_id, item);
+                    }
                 }
                 let busy = self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some());
                 if busy {
@@ -1833,12 +2022,27 @@ impl Orchestrator {
         }
     }
 
+    /// Releases a thread's timeline unless work still streams into it: a
+    /// reload settles streaming items of idle threads as cancelled, which
+    /// would wrongly stop background subagents.
+    pub(crate) fn unload_timeline(&mut self, thread: ThreadId) {
+        if self.runtimes.get(&thread).is_some_and(|r| !r.background.is_empty()) {
+            return;
+        }
+        self.store.unload_timeline(thread);
+    }
+
     pub(crate) fn active_turn_number(&self, thread: ThreadId) -> Option<u32> {
         self.runtimes.get(&thread)?.turn.as_ref().map(|t| t.number)
     }
 
     pub(crate) fn tool_item(&self, thread: ThreadId, call_id: &str) -> Option<ItemId> {
-        self.runtimes.get(&thread)?.turn.as_ref()?.tools.get(call_id).copied()
+        let runtime = self.runtimes.get(&thread)?;
+        runtime
+            .turn
+            .as_ref()
+            .and_then(|t| t.tools.get(call_id).copied())
+            .or_else(|| runtime.background.get(call_id).copied())
     }
 
     /// The timeline item for a streamed block, created on first use.
@@ -1865,7 +2069,8 @@ impl Orchestrator {
     /// blocking pool, so a search never stalls streaming.
     pub(crate) fn search(&mut self, query: String, limit: usize) -> Deferred {
         let needle = query.trim().to_lowercase();
-        let mut threads: Vec<(ThreadId, u64)> = self.store.threads().map(|t| (t.id, t.updated_ms)).collect();
+        // Side chats are part of their parent's view, not results of their own.
+        let mut threads: Vec<(ThreadId, u64)> = self.store.threads().filter(|t| !t.side).map(|t| (t.id, t.updated_ms)).collect();
         threads.sort_by_key(|(_, updated)| std::cmp::Reverse(*updated));
         let mut loaded: HashMap<ThreadId, Vec<(ItemId, String)>> = HashMap::new();
         for (id, _) in &threads {

@@ -34,6 +34,62 @@ published next to the manifests; see [PLUGINS.md](PLUGINS.md)). Keep `orbit-rele
 the CI secret store; never commit it. Rotating the key means shipping one
 release signed with the old key whose binary trusts the new one.
 
+## macOS: Developer ID signing and notarization
+
+A downloaded app opens from Finder only if it is signed with a Developer ID
+Application identity, notarized by Apple and has the ticket stapled. Ad-hoc
+signing (`Signature=adhoc`, `TeamIdentifier=not set`) runs on the machine
+that built it and nowhere else. A tag release therefore refuses to publish a
+macOS archive that is not notarized.
+
+Repository secrets for `.github/workflows/release.yml`:
+
+| Secret | What |
+|---|---|
+| `MACOS_CERTIFICATE` | base64 of the Developer ID Application certificate and key, exported as `.p12` |
+| `MACOS_CERTIFICATE_PASSWORD` | the `.p12` password |
+| `MACOS_SIGN_IDENTITY` | `Developer ID Application: <Name> (<TEAMID>)` |
+| `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD` | the Apple ID, team and an app-specific password for `notarytool` |
+
+`scripts/bundle.sh --notarize` then:
+
+1. signs `orbit`, `orbitd` and `orbit-hook`, then `Orbit.app` itself, each
+   with the hardened runtime and a secure timestamp (the app also gets the
+   audio-input entitlement dictation needs);
+2. submits a zip of the signed app with `xcrun notarytool submit --wait`,
+   printing Apple's log if it is rejected;
+3. staples the ticket to `Orbit.app` (`xcrun stapler staple`) and makes the
+   final zip from the stapled app.
+
+Locally, `xcrun notarytool store-credentials orbit-notary` once, then:
+
+```sh
+MACOS_SIGN_IDENTITY="Developer ID Application: …" MACOS_NOTARY_PROFILE=orbit-notary \
+  scripts/bundle.sh --notarize
+```
+
+`scripts/verify-bundle.sh <zip> --notarized` (run by the workflow on every
+archive) unpacks the final zip into a fresh folder and requires every
+executable, `orbit-hook` included; a Developer ID signature with a team
+identifier and the hardened runtime on the app and each executable; a stapled
+ticket; and `spctl --assess` to accept the app with a download's quarantine
+flag set.
+
+### Before the first public release: test the real download
+
+Automated checks can't stand in for one human pass of the path a user takes.
+For each macOS architecture, on a Mac account that has never run Orbit:
+
+1. Download the release candidate's zip **with a browser** (so it gets the
+   quarantine attribute) from the draft release or workflow artifacts.
+2. Double-click it in Finder, move `Orbit.app` to Applications, and open it
+   from Finder with Gatekeeper on (System Settings › Privacy & Security ›
+   "App Store and identified developers").
+3. Confirm the main window appears with no "can't be opened" or "damaged"
+   dialog, that `codesign -dvv /Applications/Orbit.app` shows
+   `Authority=Developer ID Application` and your team identifier, and that a
+   terminal in Orbit reports agent status (the `orbit-hook` helper works).
+
 ## Channels
 
 | Channel | Gets | Version |
@@ -92,8 +148,9 @@ against the SHA-256 and the signature, both made with the offline key.
 
 1. Bump `version` in the root `Cargo.toml`, commit, tag `vX.Y.Z`, push the
    tag. `.github/workflows/release.yml` builds the bundles on every OS
-   (`scripts/bundle.ps1`, `scripts/bundle.sh`) and attaches them to a GitHub
-   release. Set `ORBIT_COMMIT` in CI if the checkout has no git history; About
+   (`scripts/bundle.ps1`, `scripts/bundle.sh`; macOS signed, notarized and
+   stapled as above), checks each finished archive with
+   `scripts/verify-bundle.sh`, and attaches them to a GitHub release. Set `ORBIT_COMMIT` in CI if the checkout has no git history; About
    and crash reports show it.
 2. Sign each bundle with the release key and the trusted comment above:
 

@@ -3,7 +3,8 @@
 //! **First run** ([`flow`]) is a full-window guide shown once, on a fresh
 //! data folder: welcome, the agents Orbit found (with exact install and
 //! sign-in steps for missing ones), appearance with a live preview, the
-//! first project (a folder or a clone), and an optional first task. It can
+//! first project (repositories Claude Code, Codex and Pi worked in, a
+//! folder, or a clone; see [`import`]), and an optional first task. It can
 //! be skipped at any step and run again from Settings › About.
 //!
 //! **The checklist** ([`checklist`]) sits on Home until every step is done
@@ -16,6 +17,7 @@
 
 pub mod checklist;
 mod flow;
+mod import;
 pub mod sample;
 pub mod teach;
 
@@ -265,9 +267,9 @@ pub fn register_actions<E: InteractiveElement>(el: E) -> E {
 }
 
 /// Settings › About › Help: the guide again, diagnostics, About.
-pub fn help_settings_group() -> gpui_kit::component::setting::SettingGroup {
+pub fn help_settings_group() -> crate::settings::kit::SettingGroup {
     use gpui_kit::component::button::Button;
-    use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem};
+    use crate::settings::kit::{SettingField, SettingGroup, SettingItem};
     use gpui_kit::component::Sizable as _;
 
     fn command(id: &'static str, label: &'static str, action: fn() -> Box<dyn Action>) -> SettingField<SharedString> {

@@ -12,9 +12,10 @@ use crate::actions::*;
 use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::composer::{Composer, ComposerEvent};
+use crate::project::picker::{NewThreadFrom, Place, PickerEvent, WorkspacePicker};
 use crate::shell::{Route, Workspace};
 use crate::thread::display_title;
-use crate::ui::{Attention, StatusGlyph};
+use crate::ui::StatusGlyph;
 use crate::format;
 
 pub struct HomeView {
@@ -25,44 +26,52 @@ pub struct HomeView {
     picked: Option<Option<ProjectId>>,
     config_touched: bool,
     sending: bool,
-    /// Start the next thread on a new worktree. Follows Settings ›
-    /// Workspace until the user picks in the composer.
-    worktree: bool,
-    worktree_touched: bool,
+    /// Where the next thread works: the checkout, a new worktree or a
+    /// previous one. Follows the project and Settings › Workspace until the
+    /// user picks under the composer.
+    picker: Entity<WorkspacePicker>,
+    /// A prompt link that came before the host's first snapshot: opened
+    /// once projects and agents are known.
+    pending_link: Option<crate::instance::PromptLink>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl HomeView {
     pub fn new(app: Entity<AppState>, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let defaults = new_thread_config(&app, cx);
+        let defaults = crate::project::new_thread_config(&app, None, cx);
         let composer = cx.new(|cx| Composer::new(app.clone(), defaults, window, cx));
+        let picker = cx.new(|cx| WorkspacePicker::new(app.clone(), window, cx));
         let subs = vec![
+            cx.subscribe_in(&picker, window, |this, _, event: &PickerEvent, window, cx| match event {
+                PickerEvent::Changed => this.sync_context(window, cx),
+            }),
             cx.subscribe_in(&composer, window, |this, _, event: &ComposerEvent, window, cx| match event {
-                ComposerEvent::Submit { text, attachments, .. } => this.start(text.clone(), attachments.clone(), window, cx),
+                ComposerEvent::Submit { text, attachments, background, .. } => {
+                    this.start(text.clone(), attachments.clone(), *background, window, cx)
+                }
                 ComposerEvent::ConfigChanged(config) => {
                     this.config_touched = true;
                     let config = config.clone();
                     this.app.update(cx, |app, _| app.send(Command::SetDefaults { config }));
                 }
-                ComposerEvent::WorktreeChosen(worktree) => {
-                    this.worktree = *worktree;
-                    this.worktree_touched = true;
-                    this.sync_context(cx);
-                }
                 ComposerEvent::Stop => {}
             }),
-            cx.observe(&app, |this, app, cx| {
+            cx.observe_in(&app, window, |this, app, window, cx| {
+                if this.pending_link.is_some() && Self::state_arrived(&app, cx) {
+                    let link = this.pending_link.take().expect("checked");
+                    this.open_prompt_link(link, window, cx);
+                }
                 // Adopt the last used settings until the user changes them here.
                 if !this.config_touched {
                     let project = this.project(cx);
-                    let defaults = project_config(&app, project, cx);
+                    let defaults = crate::project::new_thread_config(&app, project, cx);
                     this.composer.update(cx, |c, cx| c.set_config(defaults, cx));
                 }
-                this.sync_context(cx);
+                this.sync_context(window, cx);
                 cx.notify();
             }),
-            cx.observe_global::<crate::settings::SettingsModel>(|this, cx| {
-                this.sync_context(cx);
+            cx.observe_global_in::<crate::settings::SettingsModel>(window, |this, window, cx| {
+                this.sync_context(window, cx);
                 cx.notify();
             }),
         ];
@@ -73,42 +82,89 @@ impl HomeView {
             picked: None,
             config_touched: false,
             sending: false,
-            worktree: crate::settings::get(cx).workspace.worktree_by_default,
-            worktree_touched: false,
+            picker,
+            pending_link: None,
             _subscriptions: subs,
         };
-        home.sync_context(cx);
+        home.sync_context(window, cx);
         home
     }
 
-    pub fn select_project(&mut self, project: Option<ProjectId>, cx: &mut Context<Self>) {
+    pub fn select_project(&mut self, project: Option<ProjectId>, window: &mut Window, cx: &mut Context<Self>) {
         self.picked = Some(project);
         // A project's own agent, unless the user picked one here.
         if !self.config_touched {
-            let config = project_config(&self.app, project, cx);
+            let config = crate::project::new_thread_config(&self.app, project, cx);
             self.composer.update(cx, |c, cx| c.set_config(config, cx));
         }
-        self.sync_context(cx);
+        self.sync_context(window, cx);
         cx.notify();
     }
 
-    fn sync_context(&mut self, cx: &mut Context<Self>) {
-        let project = self.project(cx);
-        if !self.worktree_touched {
-            let own = project.and_then(|p| self.app.read(cx).state().project_configs.get(&p).and_then(|c| c.worktree_by_default));
-            self.worktree = own.unwrap_or(crate::settings::get(cx).workspace.worktree_by_default);
+    /// Fills the composer from a prompt link: its prompt above what was
+    /// typed, and the project, agent and model it names when this Orbit has
+    /// them (what it can't match is said). Never sends; the access level is
+    /// the project's own.
+    pub fn open_prompt_link(&mut self, link: crate::instance::PromptLink, window: &mut Window, cx: &mut Context<Self>) {
+        if !Self::state_arrived(&self.app, cx) {
+            self.pending_link = Some(link);
+            return;
         }
+        let state = self.app.read(cx).state();
+        let usual = crate::project::new_thread_config(&self.app, self.project(cx), cx);
+        let resolved = crate::project::prompt_link::resolve(&link, &state.projects, &state.providers, &usual);
+        if let Some(project) = resolved.project {
+            self.select_project(project, window, cx);
+        }
+        if let Some((provider, instance, model)) = resolved.agent {
+            let base = crate::project::new_thread_config(&self.app, self.project(cx), cx);
+            let config = ThreadConfig { provider, instance, model, options: Vec::new(), ..base };
+            self.config_touched = true;
+            self.composer.update(cx, |c, cx| c.set_config(config, cx));
+        }
+        Composer::restore(&self.composer.clone(), &link.prompt, Vec::new(), window, cx);
+        Composer::focus(&self.composer.clone(), window, cx);
+        if !resolved.notes.is_empty() {
+            use gpui_kit::component::notification::Notification;
+            window.push_notification(Notification::info(resolved.notes.join("\n")).title("Opened the prompt link"), cx);
+        }
+        cx.notify();
+    }
+
+    /// Whether the host's state is here: its projects and agents (every
+    /// snapshot lists the agents).
+    fn state_arrived(app: &Entity<AppState>, cx: &App) -> bool {
+        let app = app.read(cx);
+        app.has_snapshot() || !app.state().providers.is_empty()
+    }
+
+    /// Sets the next thread up from `thread` ([`NewThreadFrom`]): in its
+    /// worktree, or in a new one branching from its branch.
+    pub fn start_from(&mut self, action: &NewThreadFrom, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.app.read(cx).state().threads.get(&ThreadId(action.thread)).cloned() else { return };
+        self.select_project(thread.project, window, cx);
+        let (place, base) = crate::project::picker::place_from(&thread, action.same_worktree);
+        self.picker.update(cx, |picker, cx| picker.choose(place, base, window, cx));
+    }
+
+    fn sync_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.project(cx);
+        // A project's own choice, else Settings › Workspace's.
+        let default_worktree = crate::project::worktree_by_default(&self.app, project, cx);
         let state = self.app.read(cx).state();
         let project = project.and_then(|id| state.projects.iter().find(|p| p.id == id));
         let context = Some(project.map(|_| "Current checkout".to_owned()).unwrap_or_else(|| "Scratch folder".into()));
-        let branch = project.and_then(|p| p.base_branch.clone());
+        let project_id = project.map(|p| p.id);
+        let base_branch = project.and_then(|p| p.base_branch.clone());
+        self.picker.update(cx, |picker, cx| picker.set_project(project_id, default_worktree, window, cx));
+        // The picker names a worktree's branch itself.
+        let branch = base_branch.filter(|_| !self.picker.read(cx).shows_branch());
         // Worktrees need a project; the choice only shows when one is picked.
-        let choice = project.map(|_| self.worktree);
-        let mentions = project.map(|p| p.id);
+        let picker = project_id.map(|_| AnyView::from(self.picker.clone()));
         self.composer.update(cx, |c, cx| {
             c.set_context(context, branch, cx);
-            c.set_worktree_choice(choice, cx);
-            c.set_project(mentions, cx);
+            c.set_workspace_picker(picker, cx);
+            c.set_project(project_id, cx);
         });
     }
 
@@ -145,8 +201,13 @@ impl HomeView {
             .or_else(|| state.projects.first().map(|p| p.id))
     }
 
-    fn start(&mut self, text: String, attachments: Vec<Attachment>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Starts a thread with the message. `background` (Ctrl+Enter on the
+    /// draft) stays here with a fresh draft, the same agent and workspace
+    /// choices, and says where the thread went.
+    fn start(&mut self, text: String, attachments: Vec<Attachment>, background: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.sending {
+            // The previous one is still being created: keep this message.
+            Composer::restore(&self.composer.clone(), &text, attachments, window, cx);
             return;
         }
         let project = self.project(cx);
@@ -174,8 +235,11 @@ impl HomeView {
             return;
         }
         self.sending = true;
-        let worktree = self.worktree && project.is_some();
-        let create = app.update(cx, |app, cx| app.call(Command::CreateThread { project, config, worktree }, cx));
+        // The thread and its first message in one step: a message that
+        // can't be sent leaves no empty thread behind.
+        let place = self.picker.read(cx).thread_place();
+        let begin = ThreadBegin { project, config, place, text: text.clone(), attachments: attachments.clone() };
+        let create = app.update(cx, |app, cx| app.call(Command::BeginThread(Box::new(begin)), cx));
         cx.spawn_in(window, async move |this, cx| {
             let result = create.await;
             let thread = match result {
@@ -187,7 +251,7 @@ impl HomeView {
                         // Put the whole message back, attachments too.
                         Composer::restore(&this.composer.clone(), &text, attachments, window, cx);
                         window.push_notification(
-                            gpui_kit::component::notification::Notification::error(message).title("Couldn’t start the thread"),
+                            crate::notify::error(message).title("Couldn’t start the thread"),
                             cx,
                         );
                     });
@@ -196,35 +260,23 @@ impl HomeView {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.sending = false;
-                this.app.update(cx, |app, cx| {
-                    app.run(Command::Send { thread, text, attachments, steer: false }, window, cx)
-                });
-                let _ = this.workspace.update(cx, |ws, cx| ws.navigate(Route::Thread(thread), window, cx));
+                // A previous worktree was for this thread; the next follows
+                // the defaults again.
+                if matches!(this.picker.read(cx).place(), Place::Existing { .. }) {
+                    this.picker.update(cx, |picker, cx| picker.reset(cx));
+                    this.sync_context(window, cx);
+                }
+                // BeginThread sent the message with the thread.
+                if background {
+                    let title = text.lines().next().unwrap_or_default().chars().take(60).collect::<String>();
+                    crate::composer::started_in_background(thread, title, this.workspace.clone(), window, cx);
+                } else {
+                    let _ = this.workspace.update(cx, |ws, cx| ws.navigate(Route::Thread(thread), window, cx));
+                }
             });
         })
         .detach();
     }
-}
-
-/// The project's own agent for new threads (Settings › Projects), else the
-/// last used.
-fn project_config(app: &Entity<AppState>, project: Option<ProjectId>, cx: &App) -> ThreadConfig {
-    let own = project.and_then(|p| app.read(cx).state().project_configs.get(&p).and_then(|c| c.default_config.clone()));
-    match own {
-        Some(mut config) => {
-            config.access = config.access.for_new_thread();
-            config
-        }
-        None => new_thread_config(app, cx),
-    }
-}
-
-/// The last used model and options, with the access level from settings: a
-/// new thread starts at the chosen default, never at full access.
-fn new_thread_config(app: &Entity<AppState>, cx: &App) -> ThreadConfig {
-    let mut config = app.read(cx).state().defaults.clone();
-    config.access = crate::settings::get(cx).agents.default_access.for_new_thread();
-    config
 }
 
 impl Render for HomeView {
@@ -236,12 +288,16 @@ impl Render for HomeView {
             .and_then(|id| state.projects.iter().find(|p| p.id == id))
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "No project".into());
-        let projects: Vec<(ProjectId, String)> = state.active_projects().map(|p| (p.id, p.name.clone())).collect();
-        let mut recent: Vec<&Thread> = state.threads.values().filter(|t| !t.archived).collect();
+        let mut projects: Vec<(ProjectId, String)> = state.active_projects().map(|p| (p.id, p.name.clone())).collect();
+        // Pinned projects first.
+        let prefs = crate::prefs::get(cx);
+        projects.sort_by_key(|(id, _)| prefs.pin_rank(id.0));
+        let mut recent: Vec<&Thread> = state.threads.values().filter(|t| !t.archived && !t.side).collect();
         recent.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
         let recent: Vec<Thread> = recent.into_iter().take(5).cloned().collect();
         let this = cx.weak_entity();
         let now = now_ms();
+        let app = self.app.clone();
         let picker = Button::new("home-project")
             .ghost()
             .small()
@@ -252,20 +308,24 @@ impl Render for HomeView {
                 for (id, name) in &projects {
                     let (this, id) = (this.clone(), *id);
                     menu = menu.item(PopupMenuItem::new(name.clone()).checked(project_id == Some(id)).on_click(
-                        move |_, _, cx| {
-                            let _ = this.update(cx, |this, cx| this.select_project(Some(id), cx));
+                        move |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| this.select_project(Some(id), window, cx));
                         },
                     ));
                 }
                 let none = this.clone();
                 menu.item(PopupMenuItem::new("No project (scratch folder)").checked(project_id.is_none()).on_click(
-                    move |_, _, cx| {
-                        let _ = none.update(cx, |this, cx| this.select_project(None, cx));
+                    move |_, window, cx| {
+                        let _ = none.update(cx, |this, cx| this.select_project(None, window, cx));
                     },
                 ))
                 .separator()
                 .item(PopupMenuItem::new("Add project…").icon(Lucide::FolderPlus).on_click(|_, window, cx| {
                     window.dispatch_action(Box::new(AddProject), cx)
+                }))
+                .item(PopupMenuItem::new("New project…").icon(Lucide::FolderGit2).on_click({
+                    let app = app.clone();
+                    move |_, window, cx| crate::project::new_project::open(app.clone(), window, cx)
                 }))
             });
         // Where the thread runs: shown once there is more than one host.
@@ -326,8 +386,19 @@ impl Render for HomeView {
                         v_flex()
                             .items_center()
                             .gap_2()
-                            .child(Icon::new(Lucide::Orbit).large().text_color(theme.primary))
-                            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("What should we build?"))
+                            // The mark on a tinted tile: the one bit of color on the page.
+                            .child(
+                                h_flex()
+                                    .size_12()
+                                    .mb_1()
+                                    .justify_center()
+                                    .rounded(theme.radius_lg)
+                                    .bg(theme.primary.opacity(0.12))
+                                    .border_1()
+                                    .border_color(theme.primary.opacity(0.3))
+                                    .child(Icon::new(Lucide::Orbit).large().text_color(theme.primary)),
+                            )
+                            .child(div().text_3xl().font_weight(FontWeight::SEMIBOLD).child("What should we build?"))
                             .child(
                                 h_flex()
                                     .gap_1()
@@ -352,8 +423,16 @@ impl Render for HomeView {
                         el.child(
                             v_flex()
                                 .mt_6()
+                                .gap_1()
+                                .child(crate::ui::section_label("Recent", cx).px_1())
+                                .child(
+                                v_flex()
+                                .p_1()
                                 .gap_0p5()
-                                .child(crate::ui::section_label("Recent", cx).px_2())
+                                .rounded(theme.radius_lg)
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.group_box)
                                 .children(recent.iter().map(|thread| {
                                     let id = thread.id;
                                     let project = thread
@@ -363,16 +442,17 @@ impl Render for HomeView {
                                     h_flex()
                                         .id(("recent", id.0))
                                         .h_9()
-                                        .px_2()
-                                        .gap_2()
+                                        .px_2p5()
+                                        .gap_2p5()
                                         .rounded(theme.radius)
                                         .text_sm()
                                         .cursor_default()
-                                        .hover(|s| s.bg(theme.muted))
+                                        .hover(|s| s.bg(theme.secondary_hover))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let _ = this.workspace.update(cx, |ws, cx| ws.navigate(Route::Thread(id), window, cx));
                                         }))
-                                        .child(StatusGlyph::attention(("recent-glyph", id.0), Attention::of(thread)))
+                                        // The sidebar row's glyph: a failure already seen is no longer news.
+                                        .child(StatusGlyph::new(("recent-glyph", id.0), thread, state))
                                         .child(div().flex_1().min_w_0().truncate().child(display_title(thread).to_owned()))
                                         .when_some(project, |el, p| {
                                             el.child(div().text_xs().text_color(theme.muted_foreground).child(p))
@@ -386,6 +466,7 @@ impl Render for HomeView {
                                                 .child(format::relative_time(thread.updated_ms, now)),
                                         )
                                 })),
+                                ),
                         )
                     }),
             )

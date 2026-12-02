@@ -9,6 +9,7 @@
 //! user's key bindings.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -64,7 +65,9 @@ pub struct WindowMemory {
 }
 
 /// Threads whose views stay alive for instant switching (tiles always do).
-/// Older views are dropped and their timelines released.
+/// Older views are dropped and their timelines released; their terminals
+/// keep running in the engine and come back, with their scrollback and
+/// layout, when the thread is shown again (`thread::terminal`).
 const LIVE_VIEWS: usize = 6;
 
 /// Marks a thread's toast, so opening the thread closes it.
@@ -78,6 +81,8 @@ pub struct Workspace {
     app: Entity<AppState>,
     route: Route,
     history: Vec<ThreadId>,
+    /// Back and forward (`crate::nav_history`).
+    nav: crate::nav_history::NavHistory<Route>,
     sidebar: Entity<Sidebar>,
     sidebar_open: bool,
     split: Entity<ResizableState>,
@@ -105,7 +110,8 @@ pub struct Workspace {
     /// (`ORBIT_DEBUG_ROUTE` = `latest`, `inbox`, `fleet`, `terminal`,
     /// `plugin-panel:<plugin>:<panel>`, `plugin-review:<plugin>`,
     /// `plugin-log:<plugin>`, `plugin-settings:<plugin>`,
-    /// `tiles`, `shortcuts`, `palette`), for screenshots and visual checks.
+    /// `tiles`, `shortcuts`, `palette`, `quit`, `delete`), for screenshots
+    /// and visual checks.
     debug_route: Option<String>,
     tracker: notify::Tracker,
     burst: Vec<Note>,
@@ -116,6 +122,8 @@ pub struct Workspace {
     /// Where closing settings returns to.
     before_settings: Route,
     settings_focus: FocusHandle,
+    /// Where focus last was in each F6 region.
+    region_memory: crate::regions::Memory,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -147,10 +155,16 @@ impl Workspace {
                     // Limits are read while a window is in front.
                     crate::usage::front(&this.app, cx);
                 }
+                let waiting = if window.is_window_active() { 0 } else { InboxView::waiting(this.app.read(cx).state()) };
+                crate::badge::show(waiting, window);
                 if window.is_window_active()
                     && let Some(report) = keymap::reload_if_changed(cx)
                 {
                     this.show_keymap_report(&report, true, window, cx);
+                }
+                // ...and their own theme files.
+                if window.is_window_active() {
+                    crate::theme::reload_custom_if_changed(cx);
                 }
             }),
             // Follow deletions: never leave the user on a thread that is gone.
@@ -190,10 +204,20 @@ impl Workspace {
         // file are shown once the window is up.
         let report = keymap::reload(cx);
         cx.defer_in(window, move |this, window, cx| this.show_keymap_report(&report, false, window, cx));
+        // A window that opens with nothing focused (the home page) still
+        // takes the workspace's keys, F6 among them.
+        let focus = cx.focus_handle();
+        let initial = focus.clone();
+        window.defer(cx, move |window, cx| {
+            if window.focused(cx).is_none() {
+                initial.focus(window, cx);
+            }
+        });
         Self {
             app,
             route: Route::Home,
             history: Vec::new(),
+            nav: Default::default(),
             sidebar,
             sidebar_open: true,
             split,
@@ -212,7 +236,7 @@ impl Workspace {
             tile_recency: Vec::new(),
             maximized: false,
             tile_focus: HashMap::new(),
-            focus: cx.focus_handle(),
+            focus,
             debug_route: if cfg!(debug_assertions) { std::env::var("ORBIT_DEBUG_ROUTE").ok() } else { None },
             tracker: notify::Tracker::default(),
             burst: Vec::new(),
@@ -221,6 +245,7 @@ impl Workspace {
             title_count: 0,
             before_settings: Route::Home,
             settings_focus: cx.focus_handle(),
+            region_memory: Default::default(),
             _subscriptions: subs,
         }
     }
@@ -342,6 +367,28 @@ impl Workspace {
                     self.toggle_terminal(&ToggleTerminal, window, cx);
                 }
             }
+            // The latest thread (its ORBIT_DEBUG_THREAD steps open
+            // terminals), then every other thread, so its view is dropped,
+            // then the latest again: its terminals come back.
+            "evict" => {
+                let Some(first) = recent.first().copied() else { return };
+                let others: Vec<ThreadId> = state.threads.keys().copied().filter(|t| *t != first).collect();
+                self.navigate(Route::Thread(first), window, cx);
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        for id in &others {
+                            this.navigate(Route::Thread(*id), window, cx);
+                        }
+                        let dropped = this.view(first).is_none();
+                        log::info!("debug evict: the first thread's view was dropped: {dropped}");
+                        // Steps would open more terminals in the views to come.
+                        crate::thread::terminal::DEBUG_STEPS_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+                        this.navigate(Route::Thread(first), window, cx);
+                    });
+                })
+                .detach();
+            }
             "tiles" => {
                 if let Some(first) = recent.first() {
                     self.navigate(Route::Thread(*first), window, cx);
@@ -352,6 +399,50 @@ impl Workspace {
             }
             "shortcuts" => window.defer(cx, shortcuts::open),
             "settings" => self.navigate(Route::Settings, window, cx),
+            // An error toast with details, and the quit confirmation.
+            "error-toast" => {
+                if let Some(id) = recent.first() {
+                    self.navigate(Route::Thread(*id), window, cx);
+                }
+                let message = "git push was rejected: the remote has commits this branch doesn’t.\n\
+                    To github.com:acme/storefront-web.git\n ! [rejected]        topic -> topic (fetch first)\n\
+                    error: failed to push some refs to 'github.com:acme/storefront-web.git'\n\
+                    hint: Updates were rejected because the remote contains work that you do not have locally.";
+                window.push_notification(crate::notify::error(message).title("Couldn’t push"), cx);
+            }
+            // The delete confirmation, on the thread with the most side
+            // chats (and automations), else the latest.
+            "delete" => {
+                let extras = |id: &ThreadId| {
+                    let e = crate::project::worktrees::delete_extras(state, &[*id]);
+                    e.side_chats.len() + e.automations.len()
+                };
+                let target = recent.iter().rev().max_by_key(|id| extras(id)).and_then(|id| state.threads.get(id)).cloned();
+                if let Some(thread) = target {
+                    let app = self.app.clone();
+                    window.defer(cx, move |window, cx| crate::project::worktrees::confirm_delete(app, &thread, window, cx));
+                }
+            }
+            // The confirmation as it reads with a running turn and one
+            // waiting for an answer (seeded threads are idle after a start).
+            "quit" => {
+                let stopping = match agents_quitting_stops(cx) {
+                    real if !real.is_empty() => real,
+                    _ => recent
+                        .iter()
+                        .take(2)
+                        .zip([Stops::Running, Stops::Waiting])
+                        .filter_map(|(id, state)| {
+                            let thread = thread_title_of(&self.app, *id, cx)?;
+                            Some(Stopping { title: thread, state })
+                        })
+                        .collect(),
+                };
+                window.defer(cx, move |window, cx| {
+                    allow_quit_reset(cx);
+                    ask_quit(window, cx, stopping);
+                })
+            }
             "usage" | "usage-spend" => self.navigate(Route::Usage, window, cx),
             // A thread waiting for its usage limit: the banner and its offer.
             "limited" => {
@@ -371,7 +462,39 @@ impl Workspace {
                 let this = cx.entity();
                 window.defer(cx, move |window, cx| palette::open(this, "", window, cx));
             }
+            // A thread in a new worktree of the first project, with a
+            // message waiting: the setup card and the setup tab.
+            "new-worktree" => {
+                let Some(project) = state.projects.first().map(|p| p.id) else { return };
+                let config = state.defaults.clone();
+                let place = ThreadPlace::NewWorktree { base: None };
+                let task = self.app.update(cx, |app, cx| app.call(Command::CreateThreadAt { project, config, place }, cx));
+                cx.spawn_in(window, async move |this, cx| {
+                    let Ok(Reply::Thread(id)) = task.await else { return };
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let text = "Add a health check endpoint".to_owned();
+                        this.app.update(cx, |app, cx| app.run(Command::Send { thread: id, text, attachments: Vec::new(), steer: false }, window, cx));
+                        this.navigate(Route::Thread(id), window, cx);
+                    });
+                })
+                .detach();
+            }
             _ => {}
+        }
+        // Debug builds: keys to press once the screen is up, a moment
+        // apart (`ORBIT_DEBUG_KEYS="f6 f6 tab"`), for focus screenshots.
+        #[cfg(debug_assertions)]
+        if let Ok(keys) = std::env::var("ORBIT_DEBUG_KEYS") {
+            // `Keystroke::parse` wants static text; a debug run leaks a few bytes.
+            let keys: Vec<&'static str> = keys.split_whitespace().map(|k| &*Box::leak(k.to_owned().into_boxed_str())).collect();
+            cx.spawn_in(window, async move |_, cx| {
+                for key in keys {
+                    cx.background_executor().timer(std::time::Duration::from_millis(700)).await;
+                    let Ok(stroke) = Keystroke::parse(key) else { continue };
+                    let _ = cx.update(|window, cx| window.dispatch_keystroke(stroke, cx));
+                }
+            })
+            .detach();
         }
     }
 
@@ -410,8 +533,15 @@ impl Workspace {
         let active = window.is_window_active();
         let visible = self.visible_threads();
         let state = self.app.read(cx).state();
-        let notes = self.tracker.observe(state.threads.values(), &prefs, |id| active && visible.contains(&id));
+        // A side chat is on screen when its thread is; only its requests
+        // notify (its answers show in the thread's panel).
+        let notes = self.tracker.observe(state.threads.values(), &prefs, |id| {
+            active && visible.contains(&crate::inbox::destination(state, id).0)
+        });
+        let notes = side_chat_notes(notes, state);
         let waiting = InboxView::waiting(state);
+        // The dock or taskbar shows the count while the window is behind.
+        crate::badge::show(if active { 0 } else { waiting }, window);
         if waiting != self.title_count {
             self.title_count = waiting;
             window.set_window_title(&match waiting {
@@ -439,24 +569,31 @@ impl Workspace {
         self.burst_since = None;
         let active = window.is_window_active();
         let visible = self.visible_threads();
-        let notes: Vec<Note> =
-            std::mem::take(&mut self.burst).into_iter().filter(|n| !(active && visible.contains(&n.thread))).collect();
+        let state = self.app.read(cx).state();
+        let notes: Vec<Note> = std::mem::take(&mut self.burst)
+            .into_iter()
+            .filter(|n| !(active && visible.contains(&crate::inbox::destination(state, n.thread).0)))
+            .collect();
         let Some(summary) = notify::summarize(&notes) else { return };
+        // A side chat's note opens its thread with the side panel on it.
+        let open = summary.open.map(|id| crate::inbox::destination(state, id));
         let note = match summary.kind {
             NoteKind::NeedsYou => Notification::warning(summary.body.clone()),
-            NoteKind::Failed => Notification::error(summary.body.clone()),
+            NoteKind::Failed => crate::notify::error(summary.body.clone()),
             NoteKind::Finished => Notification::success(summary.body.clone()),
         }
         .title(summary.title.clone());
-        let note = match summary.open {
-            Some(id) => note.id1::<ThreadNote>(("thread-note", id.0)),
+        let note = match open {
+            Some((id, _)) => note.id1::<ThreadNote>(("thread-note", id.0)),
             None => note.id::<BurstNote>(),
         };
         let weak = cx.weak_entity();
-        let open = summary.open;
         let note = note.on_click(move |_, window, cx| {
             window.activate_window();
-            let route = open.map_or(Route::Inbox, Route::Thread);
+            if let Some((id, Some(side))) = open {
+                crate::thread::side::show_chat(id, side, cx);
+            }
+            let route = open.map_or(Route::Inbox, |(id, _)| Route::Thread(id));
             let _ = weak.update(cx, |ws, cx| ws.navigate(route, window, cx));
         });
         if active {
@@ -539,6 +676,12 @@ impl Workspace {
     }
 
     pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+        self.nav.visit(&self.route, &route);
+        // A theme previewed in Settings never outlives it.
+        if self.route == Route::Settings && route != Route::Settings {
+            settings::themes::forget_pointer(cx);
+            crate::theme::end_preview(cx);
+        }
         if let Route::Thread(id) = route {
             // In tiles, a thread already tiled takes focus; another one takes
             // the focused tile's place.
@@ -568,6 +711,7 @@ impl Workspace {
         if route == Route::Settings && self.route != Route::Settings {
             self.before_settings = self.route.clone();
             settings::measure_storage(cx);
+            crate::project::worktrees::refresh_preview(cx);
             self.settings_focus.focus(window, cx);
         } else if route != Route::Settings && self.route == Route::Settings {
             self.focus.focus(window, cx);
@@ -640,7 +784,10 @@ impl Workspace {
         while self.threads.len() > keep {
             match self.threads.iter().position(|(t, _)| !self.tiles.contains(t) && *t != id) {
                 Some(ix) => {
-                    self.threads.remove(ix);
+                    let (_, view) = self.threads.remove(ix);
+                    // Now, so a view made for it before this one is released
+                    // (in this same update) finds its terminals.
+                    view.update(cx, |v, cx| v.detach_terminals(cx));
                 }
                 None => break,
             }
@@ -706,7 +853,7 @@ impl Workspace {
                     }
                 }
                 Ok(_) => {}
-                Err(message) => window.push_notification(Notification::error(message), cx),
+                Err(message) => window.push_notification(crate::notify::error(message), cx),
             });
         })
         .detach();
@@ -755,7 +902,7 @@ impl Workspace {
                             _ => {}
                         },
                         Ok(_) => {}
-                        Err(message) => window.push_notification(Notification::error(message), cx),
+                        Err(message) => window.push_notification(crate::notify::error(message), cx),
                     });
                 })
                 .detach();
@@ -763,7 +910,7 @@ impl Workspace {
         }
     }
 
-    fn current_thread_view(&self) -> Option<&Entity<ThreadView>> {
+    pub(crate) fn current_thread_view(&self) -> Option<&Entity<ThreadView>> {
         match self.route {
             Route::Thread(id) => self.view(id),
             _ => None,
@@ -911,10 +1058,12 @@ impl Workspace {
                     let id = text.parse::<ThreadId>().ok().filter(|id| self.app.read(cx).state().threads.contains_key(id));
                     match id {
                         Some(id) => self.navigate(Route::Thread(id), window, cx),
-                        None => window.push_notification(Notification::error(format!("There is no thread “{text}”.")), cx),
+                        None => window.push_notification(crate::notify::error(format!("There is no thread “{text}”.")), cx),
                     }
                 }
                 Intent::Folder(path) => self.add_project_path(path.display().to_string(), window, cx),
+                Intent::Pair { url, code } => crate::hosts::add::open_pairing(url, code, window, cx),
+                Intent::NewThread(link) => crate::project::prompt_link::open(self, link, window, cx),
             }
         }
     }
@@ -927,7 +1076,31 @@ impl Workspace {
 
     fn new_thread_in(&mut self, action: &NewThreadIn, window: &mut Window, cx: &mut Context<Self>) {
         let project = ProjectId(action.project);
-        self.home.update(cx, |home, cx| home.select_project(Some(project), cx));
+        self.home.update(cx, |home, cx| home.select_project(Some(project), window, cx));
+        self.navigate(Route::Home, window, cx);
+    }
+
+    /// Back (`back`) or forward through the places visited.
+    fn travel(&mut self, _: &dyn Action, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.app.read(cx).state();
+        let exists = |route: &Route| match route {
+            Route::Thread(id) => state.threads.get(id).is_some_and(|t| !t.archived),
+            _ => true,
+        };
+        let current = self.route.clone();
+        let to = if back { self.nav.back(&current, exists) } else { self.nav.forward(&current, exists) };
+        if let Some(route) = to {
+            self.navigate(route, window, cx);
+        }
+    }
+
+    /// Whether there is somewhere to go back and forward to.
+    pub fn can_travel(&self) -> (bool, bool) {
+        (self.nav.can_go_back(), self.nav.can_go_forward())
+    }
+
+    fn new_thread_from(&mut self, action: &crate::project::picker::NewThreadFrom, window: &mut Window, cx: &mut Context<Self>) {
+        self.home.update(cx, |home, cx| home.start_from(action, window, cx));
         self.navigate(Route::Home, window, cx);
     }
 
@@ -978,8 +1151,24 @@ impl Workspace {
         palette::open(cx.entity(), ">", window, cx);
     }
 
+    fn change_theme(&mut self, _: &ChangeTheme, window: &mut Window, cx: &mut Context<Self>) {
+        palette::open_themes(cx.entity(), window, cx);
+    }
+
+    fn cycle_appearance(&mut self, _: &CycleAppearance, window: &mut Window, cx: &mut Context<Self>) {
+        palette::cycle_appearance(window, cx);
+    }
+
+    fn toggle_theme_editor(&mut self, _: &ToggleThemeEditor, window: &mut Window, cx: &mut Context<Self>) {
+        settings::themes::toggle_editor(window, cx);
+    }
+
     fn search_messages(&mut self, _: &SearchMessages, window: &mut Window, cx: &mut Context<Self>) {
         palette::open(cx.entity(), "#", window, cx);
+    }
+
+    fn search_contents(&mut self, _: &SearchContents, window: &mut Window, cx: &mut Context<Self>) {
+        palette::open(cx.entity(), "%", window, cx);
     }
 
     fn show_shortcuts(&mut self, _: &ShowShortcuts, window: &mut Window, cx: &mut Context<Self>) {
@@ -996,7 +1185,7 @@ impl Workspace {
         match keymap::ensure_file(&path) {
             Ok(()) => cx.open_with_system(&path),
             Err(err) => window.push_notification(
-                Notification::error(format!("Couldn’t create {}: {err}", path.display())).title("Key bindings"),
+                crate::notify::error(format!("Couldn’t create {}: {err}", path.display())).title("Key bindings"),
                 cx,
             ),
         }
@@ -1008,6 +1197,11 @@ impl Workspace {
 
     fn close_settings(&mut self, _: &CloseSettings, window: &mut Window, cx: &mut Context<Self>) {
         if self.route == Route::Settings {
+            // Escape while the pointer previews a theme card puts the
+            // stored theme back and stays.
+            if settings::themes::escape_preview(cx) {
+                return;
+            }
             let back = self.before_settings.clone();
             self.navigate(back, window, cx);
         } else {
@@ -1059,18 +1253,18 @@ impl Workspace {
 
     /// Adds a folder as a project (or finds it, if it is one) and starts a
     /// thread there.
-    fn add_project_path(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn add_project_path(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.app.update(cx, |app, cx| app.call(Command::AddProject { path }, cx));
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(Reply::Project(id)) => {
-                    this.home.update(cx, |home, cx| home.select_project(Some(id), cx));
+                    this.home.update(cx, |home, cx| home.select_project(Some(id), window, cx));
                     this.navigate(Route::Home, window, cx);
                 }
                 Ok(_) => {}
                 Err(message) => {
-                    window.push_notification(Notification::error(message).title("Couldn’t add the project"), cx)
+                    window.push_notification(crate::notify::error(message).title("Couldn’t add the project"), cx)
                 }
             });
         })
@@ -1094,6 +1288,54 @@ impl Workspace {
             Some(view) => ThreadView::focus_composer(&view.clone(), window, cx),
             None => HomeView::focus_composer(&self.home.clone(), window, cx),
         }
+    }
+
+    /// F6 and Shift+F6: the next or previous region on screen.
+    fn cycle_region(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.region_targets(cx);
+        crate::regions::cycle(&targets, forward, &mut self.region_memory, window, cx);
+    }
+
+    /// Moves focus into `region` (the palette's focus commands), showing the
+    /// sidebar first when it is hidden. A region not on screen is ignored.
+    pub(crate) fn focus_region(&mut self, region: crate::regions::Region, window: &mut Window, cx: &mut Context<Self>) {
+        if region == crate::regions::Region::Sidebar && !self.sidebar_open {
+            self.toggle_sidebar(&ToggleSidebar, window, cx);
+        }
+        if let Some(target) = self.region_targets(cx).into_iter().find(|t| t.region == region) {
+            let enter = target.enter.clone();
+            window.defer(cx, move |window, cx| enter(window, cx));
+        }
+    }
+
+    /// The pull requests and issues page.
+    pub(crate) fn forge(&self) -> &Entity<ForgeView> {
+        &self.forge
+    }
+
+    /// The regions on screen, in F6 order.
+    fn region_targets(&self, cx: &App) -> Vec<crate::regions::Target> {
+        use crate::regions::{Region, Target};
+        let mut targets = Vec::new();
+        if self.sidebar_open && self.route != Route::Settings {
+            targets.push(Sidebar::region(&self.sidebar, cx));
+        }
+        match (&self.route, self.current_thread_view()) {
+            (Route::Thread(_), Some(view)) => targets.extend(ThreadView::regions(view, cx)),
+            (Route::Home, _) => {
+                // The home page is one region around its composer: focus
+                // anywhere outside the sidebar (listed first) is in it.
+                let home = self.home.clone();
+                targets.push(Target::new(Region::Composer, self.focus.clone(), move |window, cx| {
+                    HomeView::focus_composer(&home, window, cx)
+                }));
+            }
+            (Route::Inbox, _) => targets.push(Target::container(Region::Main, self.inbox.focus_handle(cx))),
+            (Route::Forge, _) => targets.push(Target::container(Region::Main, self.forge.focus_handle(cx))),
+            (Route::Usage, _) => targets.push(Target::container(Region::Main, self.usage.focus_handle(cx))),
+            _ => {}
+        }
+        targets
     }
 
     fn patch_current(&mut self, patch: impl FnOnce(&Thread) -> ThreadPatch, window: &mut Window, cx: &mut Context<Self>) {
@@ -1159,12 +1401,16 @@ impl Workspace {
     fn next_attention(&mut self, _: &NextAttention, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.app.read(cx).state();
         let (cards, _) = crate::inbox::triage(state);
-        let needs: Vec<ThreadId> = cards
+        // A side chat's request opens as its thread, with the side panel on it.
+        let needs: Vec<(ThreadId, Option<ThreadId>)> = cards
             .into_iter()
             .filter(|id| state.threads.get(id).is_some_and(|t| Attention::of(t) == Attention::Waiting))
+            .map(|id| crate::inbox::destination(state, id))
             .collect();
+        // A thread on screen with its side chat both waiting counts as the
+        // later one, so the next press moves on.
         let current = match self.route {
-            Route::Thread(id) => needs.iter().position(|t| *t == id),
+            Route::Thread(id) => needs.iter().rposition(|(t, _)| *t == id),
             _ => None,
         };
         let next = match current {
@@ -1172,13 +1418,38 @@ impl Workspace {
             None => needs.first().copied(),
         };
         match next {
-            Some(id) => self.navigate(Route::Thread(id), window, cx),
+            Some((id, side)) => {
+                if let Some(side) = side {
+                    crate::thread::side::show_chat(id, side, cx);
+                }
+                self.navigate(Route::Thread(id), window, cx)
+            }
             None => window.push_notification(Notification::info("Nothing needs you right now.").id::<BurstNote>(), cx),
         }
     }
 
-    fn quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
-        cx.quit();
+    fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        quit(window, cx);
+    }
+
+    /// Opens the thread's folder (its worktree, or its project) in the
+    /// preferred editor.
+    fn open_in_editor(&mut self, _: &OpenInEditor, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.app.read(cx).state();
+        let folder = self.current_thread(cx).and_then(|thread| {
+            thread
+                .workspace
+                .worktree
+                .clone()
+                .or_else(|| thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p)).map(|p| p.path.clone()))
+        });
+        match folder {
+            Some(folder) => crate::files::editor::open_folder(std::path::Path::new(&folder), cx),
+            None => window.push_notification(
+                Notification::info("Open a thread in a project to open its folder in your editor.").id::<BurstNote>(),
+                cx,
+            ),
+        }
     }
 
     // ── Rendering ────────────────────────────────────────────────────────
@@ -1191,19 +1462,31 @@ impl Workspace {
         let needs_you = InboxView::waiting(state);
         let working = state.threads.values().filter(|t| !t.archived && Attention::of(t) == Attention::Working).count();
         let rings = crate::usage::rings::title_bar(&self.app, cx);
-        TitleBar::new().child(
+        // Where Orbit draws the window controls (client-side decorations, as
+        // on Wayland) its close button quits through the same question.
+        TitleBar::new().on_close_window(|_, window, cx| close_window(window, cx)).child(
             h_flex()
                 .w_full()
                 .pr_2()
                 .gap_3()
                 .child(
                     h_flex()
-                        .gap_1p5()
+                        .gap_2()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(Icon::new(Lucide::Orbit).small().text_color(theme.primary))
+                        .child(
+                            h_flex()
+                                .size_6()
+                                .justify_center()
+                                .rounded(theme.radius)
+                                .bg(theme.primary.opacity(0.14))
+                                .border_1()
+                                .border_color(theme.primary.opacity(0.32))
+                                .child(Icon::new(Lucide::Orbit).small().text_color(theme.primary)),
+                        )
                         .child("Orbit"),
                 )
+                .when(!in_guide, |el| el.child(div().h_4().w(px(1.)).bg(theme.title_bar_border)))
                 .when(!in_settings && !in_guide, |el| {
                     el.child(
                         Button::new("title-forge")
@@ -1356,6 +1639,31 @@ impl Focusable for Workspace {
     }
 }
 
+/// The work area as one rounded panel floating on the shell's color, set off
+/// from the title bar and sidebar around it by a gutter and its own hairline.
+/// `leading` adds the gutter on the leading edge, for when nothing sits there.
+fn work_panel(content: impl IntoElement, leading: bool, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .size_full()
+        .min_w_0()
+        .pr_1p5()
+        .pb_1p5()
+        .when(leading, |el| el.pl_1p5())
+        .bg(theme.sidebar)
+        .child(
+            div()
+                .size_full()
+                .min_w_0()
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .overflow_hidden()
+                .child(content),
+        )
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_shown_threads(window, cx);
@@ -1373,7 +1681,12 @@ impl Render for Workspace {
                 .on_action(|_: &gpui_kit::component::input::Escape, window, cx| {
                     window.dispatch_action(Box::new(CloseSettings), cx)
                 })
-                .child(settings::page(self.app.clone(), window, cx))
+                // `/` and mod+F: the focus is here, above the page's own elements.
+                .on_action(|_: &crate::actions::FocusSettingsSearch, window, cx| settings::focus_search(window, cx))
+                .child({
+                    let page = settings::page(self.app.clone(), window, cx).into_any_element();
+                    work_panel(page, true, cx)
+                })
                 .into_any_element()
         } else {
             let main = self.render_main(window, cx);
@@ -1387,12 +1700,23 @@ impl Render for Workspace {
             } else {
                 main
             };
+            let panel = work_panel(main, !self.sidebar_open, cx);
             div()
                 .flex_1()
                 .min_h_0()
+                .bg(theme.sidebar)
                 .child(
                     h_resizable("shell")
                         .with_state(&self.split)
+                        // The panel's gap and hairline already mark this edge;
+                        // the divider shows only while it is being used.
+                        .with_handle_appearance({
+                            let divider = gpui_kit::component::resize_handle_appearance();
+                            std::rc::Rc::new(move |handle, window, cx| match handle.state() {
+                                gpui_kit::base::ResizeHandleState::Idle => None,
+                                _ => divider(handle, window, cx),
+                            })
+                        })
                         .child(
                             resizable_panel()
                                 .size(px(272.))
@@ -1400,7 +1724,7 @@ impl Render for Workspace {
                                 .visible(self.sidebar_open)
                                 .child(self.sidebar.clone()),
                         )
-                        .child(resizable_panel().child(div().size_full().min_w_0().child(main))),
+                        .child(resizable_panel().child(panel)),
                 )
                 .into_any_element()
         };
@@ -1412,6 +1736,44 @@ impl Render for Workspace {
             .text_color(theme.foreground)
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::new_thread_in))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                this.sidebar.update(cx, |sidebar, cx| sidebar.modifiers_changed(event.modifiers, cx))
+            }))
+            .on_action(cx.listener(|this, action: &GoBack, window, cx| this.travel(action, true, window, cx)))
+            .on_action(cx.listener(|this, action: &GoForward, window, cx| this.travel(action, false, window, cx)))
+            .on_action(cx.listener(|this, _: &UndoLast, window, cx| {
+                if !crate::undo::undo_last(&this.app, window, cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewThreadHere, window, cx| match this.current_thread(cx).and_then(|t| t.project) {
+                Some(project) => this.new_thread_in(&NewThreadIn { project: project.0 }, window, cx),
+                None => this.navigate(Route::Home, window, cx),
+            }))
+            .on_action(cx.listener(|this, _: &NewThreadWithoutProject, window, cx| {
+                this.home.update(cx, |home, cx| home.select_project(None, window, cx));
+                this.navigate(Route::Home, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SearchInFiles, window, cx| {
+                let thread = this.current_thread(cx);
+                let view = this.current_thread_view().cloned();
+                let app = this.app.clone();
+                // In the open thread's viewer; otherwise in the editor.
+                let open: crate::search_files::OpenMatch = Rc::new(move |path, line, window, cx| match &view {
+                    Some(view) => view.update(cx, |view, cx| view.open_file(path, Some(line), window, cx)),
+                    None => {
+                        let state = app.read(cx).state();
+                        let root = state.threads.values().filter(|t| !t.side).max_by_key(|t| t.updated_ms).and_then(|t| t.project);
+                        let root = root.or_else(|| state.projects.first().map(|p| p.id));
+                        if let Some(project) = root.and_then(|p| state.projects.iter().find(|x| x.id == p)) {
+                            let file = std::path::Path::new(&project.path).join(path);
+                            crate::files::editor::open_file(&file, Some(line), cx);
+                        }
+                    }
+                });
+                crate::search_files::open(this.app.clone(), thread, open, window, cx);
+            }))
+            .on_action(cx.listener(Self::new_thread_from))
             .on_action(cx.listener(Self::go_inbox))
             .on_action(cx.listener(Self::go_fleet))
             .on_action(cx.listener(Self::go_pull_requests))
@@ -1424,6 +1786,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::run_command))
             .on_action(cx.listener(Self::search_messages))
+            .on_action(cx.listener(Self::change_theme))
+            .on_action(cx.listener(Self::cycle_appearance))
+            .on_action(cx.listener(Self::toggle_theme_editor))
+            .on_action(cx.listener(Self::search_contents))
             .on_action(cx.listener(Self::show_shortcuts))
             .on_action(cx.listener(Self::reload_keybindings))
             .on_action(cx.listener(Self::open_keybindings))
@@ -1436,6 +1802,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::add_project))
             .on_action(cx.listener(Self::stop_turn))
             .on_action(cx.listener(Self::focus_composer))
+            .on_action(cx.listener(|this, _: &FocusNextRegion, window, cx| this.cycle_region(true, window, cx)))
+            .on_action(cx.listener(|this, _: &FocusPreviousRegion, window, cx| this.cycle_region(false, window, cx)))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::next_thread))
             .on_action(cx.listener(Self::previous_thread))
@@ -1455,6 +1823,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FocusTileUp, window, cx| this.focus_tile_toward(Direction::Up, window, cx)))
             .on_action(cx.listener(|this, _: &FocusTileDown, window, cx| this.focus_tile_toward(Direction::Down, window, cx)))
             .on_action(cx.listener(Self::quit))
+            .on_action(cx.listener(Self::open_in_editor))
             .on_action(cx.listener(Self::run_plugin_command))
             .on_action(cx.listener(Self::open_plugin_panel))
             .on_action(cx.listener(Self::insert_snippet))
@@ -1477,5 +1846,281 @@ impl Render for Workspace {
             .child(self.render_title_bar(cx))
             .child(body)
             .children(crate::voice::floating_pill(cx))
+    }
+}
+
+// ── Quitting ─────────────────────────────────────────────────────────────
+
+/// A quit the user confirmed (or a restart): the next one goes through.
+#[derive(Default)]
+struct QuitAllowed(bool);
+
+impl Global for QuitAllowed {}
+
+/// Lets the next quit through without asking.
+pub fn allow_quit(cx: &mut App) {
+    cx.set_global(QuitAllowed(true));
+}
+
+/// Notes about side chats, as the Inbox shows them: only a request
+/// notifies, titled "Side chat · <its thread>"; an answer or a failure
+/// stays in the thread's side panel.
+fn side_chat_notes(notes: Vec<Note>, state: &orbit_net::state::ClientState) -> Vec<Note> {
+    notes
+        .into_iter()
+        .filter_map(|mut note| {
+            let Some(thread) = state.threads.get(&note.thread).filter(|t| t.side) else { return Some(note) };
+            if note.kind != NoteKind::NeedsYou {
+                return None;
+            }
+            let (kind, title) = crate::inbox::card_title(state, thread);
+            note.title = format!("{} · {title}", kind.unwrap_or("Side chat"));
+            Some(note)
+        })
+        .collect()
+}
+
+/// What an agent that quitting stops is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stops {
+    /// A turn runs: a restart may continue it (Settings › General ›
+    /// Sessions).
+    Running,
+    /// It waits for the user's answer, which the restart drops.
+    Waiting,
+    /// Its worktree is being made; its message stays queued.
+    SettingUp,
+}
+
+/// An agent quitting would stop: its thread's title and what it does.
+#[derive(Clone, Debug, PartialEq)]
+struct Stopping {
+    title: String,
+    state: Stops,
+}
+
+impl Stopping {
+    fn of(thread: &Thread, state: &orbit_net::state::ClientState) -> Option<Self> {
+        let stops = match thread.status {
+            ThreadStatus::Running => Stops::Running,
+            ThreadStatus::Waiting => Stops::Waiting,
+            ThreadStatus::Starting => Stops::SettingUp,
+            _ => return None,
+        };
+        let (kind, title) = crate::inbox::card_title(state, thread);
+        let title = match kind {
+            Some(kind) => format!("{kind} · {title}"),
+            None => title,
+        };
+        Some(Self { title, state: stops })
+    }
+}
+
+/// The agents quitting would stop, most recently active first: those in
+/// this window's own engine, or in a background host set to stop with the
+/// window. Agents on another computer, or in a host that keeps them
+/// running, carry on.
+fn agents_quitting_stops(cx: &App) -> Vec<Stopping> {
+    let Some(app) = cx.try_global::<settings::SettingsModel>().map(|m| m.app().clone()) else { return Vec::new() };
+    let app = app.read(cx);
+    if !app.active_entry().is_local() {
+        return Vec::new();
+    }
+    let stops = app.runs_in_process() || crate::host::policy(cx) == KeepRunning::Never;
+    if !stops {
+        return Vec::new();
+    }
+    let state = app.state();
+    let mut threads: Vec<&Thread> = state.threads.values().filter(|t| t.status.is_busy()).collect();
+    threads.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
+    threads.into_iter().filter_map(|t| Stopping::of(t, state)).collect()
+}
+
+/// Whether quitting now would ask first (Settings › General ›
+/// Confirmations).
+pub fn quit_needs_asking(cx: &App) -> bool {
+    prefs::get(cx).confirm_quit
+        && !cx.try_global::<QuitAllowed>().is_some_and(|q| q.0)
+        && !agents_quitting_stops(cx).is_empty()
+}
+
+/// Quits, asking first while agents would stop.
+pub fn quit(window: &mut Window, cx: &mut App) {
+    if !quit_needs_asking(cx) {
+        cx.quit();
+        return;
+    }
+    let stopping = agents_quitting_stops(cx);
+    ask_quit(window, cx, stopping);
+}
+
+/// The close button of the title bar Orbit draws (client-side
+/// decorations, as on Wayland). gpui-kit's default removes the window
+/// without asking the platform, which skips `on_window_should_close`:
+/// closing quits, so it asks first the same way.
+pub fn close_window(window: &mut Window, cx: &mut App) {
+    if quit_needs_asking(cx) {
+        quit(window, cx);
+    } else {
+        window.remove_window();
+    }
+}
+
+/// A thread's title, for the debug confirmation.
+fn thread_title_of(app: &Entity<AppState>, id: ThreadId, cx: &App) -> Option<String> {
+    app.read(cx).state().threads.get(&id).map(|t| crate::thread::display_title(t).to_owned())
+}
+
+/// Debug builds: a screen shows the confirmation whatever runs.
+fn allow_quit_reset(cx: &mut App) {
+    cx.set_global(QuitAllowed(false));
+}
+
+/// Agents the quit confirmation names; the rest are counted.
+const QUIT_LISTED: usize = 4;
+
+/// The confirmation's title and what happens to each kind of work: only a
+/// running turn may continue after the restart, and only when Settings ›
+/// General › Sessions says so. Nothing is promised to a thread that waits
+/// for an answer: the restart drops the request.
+fn quit_wording(stopping: &[Stopping], resumes: bool) -> (String, Vec<String>) {
+    let title = match stopping.len() {
+        1 => "Quit while an agent works?".to_owned(),
+        n => format!("Quit while {n} agents work?"),
+    };
+    let count = |state: Stops| stopping.iter().filter(|s| s.state == state).count();
+    let mut lines = Vec::new();
+    match (count(Stops::Running), resumes) {
+        (0, _) => {}
+        (1, true) => lines.push(
+            "The running turn stops. It continues if Orbit starts again within an hour, as Settings › General › Sessions allows."
+                .to_owned(),
+        ),
+        (_, true) => lines.push(
+            "Running turns stop. They continue if Orbit starts again within an hour, as Settings › General › Sessions allows."
+                .to_owned(),
+        ),
+        (1, false) => lines.push(
+            "The running turn stops and isn’t continued after the restart: Settings › General › Sessions has that off."
+                .to_owned(),
+        ),
+        (_, false) => lines.push(
+            "Running turns stop and aren’t continued after the restart: Settings › General › Sessions has that off."
+                .to_owned(),
+        ),
+    }
+    match count(Stops::Waiting) {
+        0 => {}
+        1 => lines.push("The question or approval waiting for you is dropped. Send that thread a message to continue.".to_owned()),
+        _ => lines.push("Questions and approvals waiting for you are dropped. Send each thread a message to continue.".to_owned()),
+    }
+    match count(Stops::SettingUp) {
+        0 => {}
+        1 => lines.push("The thread still setting up keeps its message queued until you resume it.".to_owned()),
+        _ => lines.push("Threads still setting up keep their messages queued until you resume them.".to_owned()),
+    }
+    (title, lines)
+}
+
+/// The confirmation, naming the agents that would stop.
+fn ask_quit(window: &mut Window, cx: &mut App, stopping: Vec<Stopping>) {
+    let resumes = settings::get(cx).sessions.resume_after_restart;
+    let (title, lines) = quit_wording(&stopping, resumes);
+    let more = stopping.len().saturating_sub(QUIT_LISTED);
+    window.open_alert_dialog(cx, move |alert, _, cx| {
+        let theme = cx.theme().clone();
+        let rows = stopping.iter().take(QUIT_LISTED).map(|s| {
+            let state = match s.state {
+                Stops::Running => "working",
+                Stops::Waiting => "waiting for you",
+                Stops::SettingUp => "setting up",
+            };
+            h_flex()
+                .gap_3()
+                .child(div().flex_1().min_w_0().truncate().text_color(theme.foreground).child(s.title.clone()))
+                .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(state))
+        });
+        let body = v_flex()
+            .gap_3()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .pl_3()
+                    .border_l_2()
+                    .border_color(theme.border)
+                    .text_sm()
+                    .children(rows)
+                    .when(more > 0, |el| {
+                        el.child(div().text_xs().text_color(theme.muted_foreground).child(format!("and {more} more")))
+                    }),
+            )
+            .children(lines.iter().map(|line| div().child(line.clone())));
+        alert.title(title.clone()).description(body).footer(
+            gpui_kit::component::dialog::DialogFooter::new()
+                .child(Button::new("quit-cancel").outline().label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                .child(Button::new("quit-confirm").danger().label("Quit").on_click(|_, window, cx| {
+                    window.close_dialog(cx);
+                    allow_quit(cx);
+                    cx.quit();
+                })),
+        )
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use orbit_net::state::ClientState;
+    use orbit_proto::{Thread, ThreadId};
+
+    use super::{Note, NoteKind, Stopping, Stops, quit_wording, side_chat_notes};
+
+    #[test]
+    fn a_side_chat_notifies_only_its_requests_as_its_threads_side_chat() {
+        let mut state = ClientState::default();
+        let parent = Thread { id: ThreadId::new(), title: "Fix the parser".into(), ..Default::default() };
+        let side = Thread { id: ThreadId::new(), title: "Why so slow?".into(), side: true, parent: Some(parent.id), ..Default::default() };
+        for t in [&parent, &side] {
+            state.threads.insert(t.id, t.clone());
+        }
+        let note = |thread: &Thread, kind| Note { thread: thread.id, kind, title: thread.title.clone(), detail: String::new() };
+        let notes = side_chat_notes(
+            vec![
+                note(&side, NoteKind::NeedsYou),
+                note(&side, NoteKind::Finished),
+                note(&side, NoteKind::Failed),
+                note(&parent, NoteKind::Finished),
+            ],
+            &state,
+        );
+        let kept: Vec<(ThreadId, NoteKind, &str)> = notes.iter().map(|n| (n.thread, n.kind, n.title.as_str())).collect();
+        assert_eq!(
+            kept,
+            vec![(side.id, NoteKind::NeedsYou, "Side chat · Fix the parser"), (parent.id, NoteKind::Finished, "Fix the parser")]
+        );
+    }
+
+    fn agent(state: Stops) -> Stopping {
+        Stopping { title: "A thread".into(), state }
+    }
+
+    #[test]
+    fn the_quit_confirmation_promises_only_what_a_restart_does() {
+        let (title, lines) = quit_wording(&[agent(Stops::Running)], true);
+        assert_eq!(title, "Quit while an agent works?");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("continues if Orbit starts again within an hour"), "{lines:?}");
+        assert!(lines[0].contains("Settings › General › Sessions"));
+
+        let (_, off) = quit_wording(&[agent(Stops::Running)], false);
+        assert!(off[0].contains("isn’t continued"), "{off:?}");
+
+        // A thread waiting for an answer is never told it continues.
+        let (title, waiting) = quit_wording(&[agent(Stops::Waiting), agent(Stops::Waiting)], true);
+        assert_eq!(title, "Quit while 2 agents work?");
+        assert_eq!(waiting.len(), 1);
+        assert!(waiting[0].contains("dropped") && !waiting[0].contains("continues if"), "{waiting:?}");
+
+        let (_, mixed) = quit_wording(&[agent(Stops::Running), agent(Stops::Waiting), agent(Stops::SettingUp)], true);
+        assert_eq!(mixed.len(), 3, "{mixed:?}");
     }
 }

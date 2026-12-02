@@ -14,6 +14,7 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::questionnaire::*;
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use orbit_proto::*;
@@ -25,6 +26,8 @@ use crate::assets::Lucide;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Question {
     pub request: RequestId,
+    /// A short label for the question ("Layout"); empty when none.
+    pub header: String,
     pub text: String,
     pub options: Vec<QuestionOption>,
     pub multi: bool,
@@ -43,19 +46,40 @@ pub fn pending(thread: &Thread) -> Vec<Question> {
         .pending
         .iter()
         .filter_map(|p| match &p.request.kind {
-            RequestKind::Question { question, options, multi_select } => {
+            RequestKind::Question { header, question, options, multi_select } => {
                 let mut unique: Vec<QuestionOption> = Vec::with_capacity(options.len());
                 for option in options {
                     let label = option.label.trim();
                     if !label.is_empty() && !unique.iter().any(|o| o.label == label) {
-                        unique.push(QuestionOption::new(label, option.description.trim()));
+                        unique.push(QuestionOption {
+                            label: label.to_owned(),
+                            description: option.description.trim().to_owned(),
+                            preview: option.preview.trim_end().to_owned(),
+                        });
                     }
                 }
-                Some(Question { request: p.request.id, text: question.clone(), options: unique, multi: *multi_select })
+                Some(Question {
+                    request: p.request.id,
+                    header: header.trim().to_owned(),
+                    text: question.clone(),
+                    options: unique,
+                    multi: *multi_select,
+                })
             }
             _ => None,
         })
         .collect()
+}
+
+/// The option whose preview shows: the chosen one with a preview, else
+/// the first that has one.
+pub fn previewed<'a>(question: &'a Question, chosen: &[SharedString]) -> Option<&'a QuestionOption> {
+    let with_preview = |o: &&QuestionOption| !o.preview.trim().is_empty();
+    chosen
+        .iter()
+        .rev()
+        .find_map(|c| question.options.iter().filter(with_preview).find(|o| o.label == c.as_ref()))
+        .or_else(|| question.options.iter().find(with_preview))
 }
 
 /// The answer the agent receives: chosen labels one per line (the protocol's
@@ -152,13 +176,47 @@ impl Questions {
         let mut questionnaire = Questionnaire::new(state).small();
         for q in &self.questions {
             let name = q.name();
+            let chosen: Vec<SharedString> = state.read(cx).answer(&name).map(|a| a.choices().to_vec()).unwrap_or_default();
+            let preview = previewed(q, &chosen).map(|o| {
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Preview · {}", o.label)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("question-preview-{}", q.request.0)))
+                            .max_h(rems(16.))
+                            .overflow_y_scroll()
+                            .text_sm()
+                            .child(TextView::markdown(SharedString::from(format!("preview-{}-{}", q.request.0, o.label)), o.preview.clone())),
+                    )
+            });
             questionnaire = questionnaire.child(
                 QuestionnaireItem::new(state, name.clone())
+                    .when(!q.header.is_empty(), |el| {
+                        el.child(
+                            div().flex().child(
+                                div()
+                                    .px_1p5()
+                                    .rounded(theme.radius)
+                                    .bg(theme.warning.opacity(0.12))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.warning)
+                                    .child(q.header.clone()),
+                            ),
+                        )
+                    })
                     .child(QuestionnaireTitle::new(state, name.clone()))
                     .child(QuestionnaireChoices::new(state, name.clone()).children(
                         // Label and description come from the definition.
                         q.options.iter().map(|o| QuestionnaireChoice::new(state, name.clone(), o.label.clone())),
                     ))
+                    .children(preview)
                     .child(QuestionnaireInput::new(state, name.clone()))
                     .child(QuestionnaireError::new(state, name)),
             );
@@ -187,7 +245,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 
 #[cfg(test)]
 mod tests {
-    use super::{answer_text, pending};
+    use super::{Question, answer_text, pending, previewed};
     use gpui_kit::SharedString;
     use orbit_proto::*;
 
@@ -203,13 +261,14 @@ mod tests {
     fn pending_questions_drop_blank_and_repeated_options() {
         let request = |kind| PendingRequest {
             item: ItemId(1),
-            request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None },
+            request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None, choices: Vec::new() },
             created_ms: 0,
         };
         let thread = Thread {
             pending: vec![
                 request(RequestKind::Command { command: "ls".into(), cwd: String::new(), reason: String::new() }),
                 request(RequestKind::Question {
+                    header: String::new(),
                     question: "Which?".into(),
                     options: vec![
                         QuestionOption::new("A", " The first "),
@@ -226,5 +285,23 @@ mod tests {
         assert_eq!(questions.len(), 1);
         assert_eq!(questions[0].options, vec![QuestionOption::new("A", "The first"), QuestionOption::new("B", "")]);
         assert!(questions[0].multi);
+    }
+
+    #[test]
+    fn the_preview_follows_the_choice() {
+        let q = Question {
+            request: RequestId(1),
+            header: "Layout".into(),
+            text: "Which?".into(),
+            options: vec![
+                QuestionOption::new("Plain", ""),
+                QuestionOption { label: "Sidebar".into(), description: String::new(), preview: "| a |".into() },
+                QuestionOption { label: "Tabs".into(), description: String::new(), preview: "[ a | b ]".into() },
+            ],
+            multi: false,
+        };
+        assert_eq!(previewed(&q, &[]).unwrap().label, "Sidebar", "the first with a preview");
+        assert_eq!(previewed(&q, &["Tabs".into()]).unwrap().label, "Tabs");
+        assert_eq!(previewed(&q, &["Plain".into()]).unwrap().label, "Sidebar", "a choice without one keeps the first");
     }
 }

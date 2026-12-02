@@ -1,5 +1,6 @@
 //! Attachments and context: files, images, large pastes, and context chips
-//! (another thread, a terminal selection, a review comment).
+//! (another thread, a terminal selection, a review comment, an element
+//! picked in the preview).
 //!
 //! Everything the agent should read travels as an ordinary attachment: a
 //! blob on the host, stored once by content hash, which the agent opens on
@@ -8,6 +9,11 @@
 //! composer can show them for what they are. Files and folders of the
 //! workspace are not copied at all: they become `@` mentions the agent reads
 //! from the workspace itself.
+//!
+//! Each attachment on its way shows its own progress (reading, preparing a
+//! photo, storing) and, when it fails, why, with Retry and Remove.
+//! Pictures are prepared first (`images`): HEIC becomes JPEG and large
+//! photos are scaled down.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +22,7 @@ use gpui_kit::component::input::InlineToken;
 use gpui_kit::*;
 use orbit_proto::*;
 
-use super::{Composer, mention_token, trigger};
+use super::{Composer, images, mention_token, trigger};
 
 /// Pastes this large become a text attachment ("Insert as text" puts them
 /// back); Ctrl+Shift+V always pastes inline.
@@ -34,6 +40,13 @@ pub enum ContextChip {
     TerminalSelection { text: String, cwd: Option<String> },
     /// A comment on a line of a diff (review's "Add to composer").
     ReviewComment { path: String, line: Option<u32>, quote: String, comment: String },
+    /// A pull request or issue (the thread's links, `@` in the composer).
+    Link(ThreadLink),
+    /// An element picked in the preview (Chrome): how to find it, its text
+    /// and markup, and a picture of it, attached beside it as an image.
+    PageElement { url: Option<String>, selector: String, text: String, html: String, crop: Option<Arc<[u8]>> },
+    /// A screenshot of the preview or of a region of it: an image.
+    PageScreenshot { url: Option<String>, png: Arc<[u8]> },
 }
 
 /// What a context attachment is, from its mime's `orbit-context` parameter.
@@ -43,6 +56,10 @@ pub enum ContextKind {
     Terminal,
     Comment,
     Paste,
+    PullRequest,
+    Issue,
+    /// An element picked in the preview.
+    Element,
 }
 
 impl ContextKind {
@@ -52,6 +69,9 @@ impl ContextKind {
             ContextKind::Terminal => "Terminal selection",
             ContextKind::Comment => "Review comment",
             ContextKind::Paste => "Pasted text",
+            ContextKind::PullRequest => "Pull request",
+            ContextKind::Issue => "Issue",
+            ContextKind::Element => "Page element",
         }
     }
 
@@ -61,6 +81,9 @@ impl ContextKind {
             ContextKind::Terminal => "The selected terminal output, for the agent to read",
             ContextKind::Comment => "Your comment on the diff, with the lines it is about",
             ContextKind::Paste => "A long paste, sent as a file",
+            ContextKind::PullRequest => "The pull request’s address and title; the agent can read it with gh",
+            ContextKind::Issue => "The issue’s address and title, for the agent to read",
+            ContextKind::Element => "An element picked in the preview: its selector and markup, for the agent to read",
         }
     }
 
@@ -70,6 +93,9 @@ impl ContextKind {
             ContextKind::Terminal => "text/markdown; orbit-context=terminal",
             ContextKind::Comment => "text/markdown; orbit-context=comment",
             ContextKind::Paste => "text/plain; orbit-context=paste",
+            ContextKind::PullRequest => "text/markdown; orbit-context=pr",
+            ContextKind::Issue => "text/markdown; orbit-context=issue",
+            ContextKind::Element => "text/markdown; orbit-context=element",
         }
     }
 }
@@ -81,6 +107,9 @@ pub fn context_kind(mime: &str) -> Option<ContextKind> {
         "terminal" => ContextKind::Terminal,
         "comment" => ContextKind::Comment,
         "paste" => ContextKind::Paste,
+        "pr" => ContextKind::PullRequest,
+        "issue" => ContextKind::Issue,
+        "element" => ContextKind::Element,
         _ => return None,
     })
 }
@@ -97,6 +126,8 @@ pub fn mime_for(name: &str) -> &'static str {
     let ext = name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
     match ext.as_str() {
         "png" => "image/png",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
@@ -137,6 +168,104 @@ fn comment_digest(path: &str, line: Option<u32>, quote: &str, comment: &str) -> 
     out
 }
 
+/// An attachment on its way: read, prepared and stored on the host.
+pub(super) struct Pending {
+    pub(super) id: u64,
+    pub(super) name: String,
+    pub(super) stage: Stage,
+    /// How to try again after a failure.
+    retry: Retry,
+}
+
+impl Pending {
+    /// Debug builds: an attachment shown on its way, for screenshots.
+    pub(super) fn debug(id: u64, name: String, stage: Stage) -> Self {
+        Self { id, name, stage, retry: Retry::Bytes { mime: "text/plain".into(), data: Arc::default(), thumbnail: None } }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Stage {
+    Reading,
+    /// A photo being converted or scaled.
+    Preparing,
+    Storing,
+    Failed(SharedString),
+}
+
+impl Stage {
+    pub(super) fn label(&self) -> SharedString {
+        match self {
+            Stage::Reading => "Reading…".into(),
+            Stage::Preparing => "Preparing the photo…".into(),
+            Stage::Storing => "Storing…".into(),
+            Stage::Failed(why) => why.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Retry {
+    Path(PathBuf),
+    Bytes { mime: String, data: Arc<Vec<u8>>, thumbnail: Option<Arc<Image>> },
+    Thread(ThreadId),
+}
+
+/// A pull request or issue as the agent reads it.
+fn link_digest(link: &ThreadLink) -> String {
+    let what = match link.kind {
+        LinkKind::PullRequest => "Pull request",
+        LinkKind::Issue => "Issue",
+    };
+    format!("{what} {}: {}\n{}\n", link.key, link.title, link.url)
+}
+
+/// An element picked in the preview as the agent reads it.
+fn element_digest(url: Option<&str>, selector: &str, text: &str, html: &str, cropped: bool) -> String {
+    let page = url.map(|u| format!(" on {u}")).unwrap_or_default();
+    let mut out = format!("Element picked in the preview{page}:\n\nSelector: `{selector}`\n");
+    let text = text.trim();
+    if !text.is_empty() {
+        out.push_str(&format!("Text: {}\n", text.replace('\n', " ")));
+    }
+    let fence = if html.contains("```") { "````" } else { "```" };
+    out.push_str(&format!("\n{fence}html\n{}\n{fence}\n", html.trim_end()));
+    if cropped {
+        out.push_str("\nA picture of it is attached.\n");
+    }
+    out
+}
+
+/// The title a context chip shows for an attachment named `name`: a picked
+/// element by its selector, without the file's extension.
+pub fn context_title(name: &str, kind: ContextKind) -> &str {
+    match kind {
+        ContextKind::Element => name.strip_suffix(".md").unwrap_or(name),
+        _ => name,
+    }
+}
+
+/// What a picked element's chip is called: its selector, short.
+fn element_name(selector: &str) -> String {
+    const MAX: usize = 60;
+    let selector = selector.trim();
+    if selector.chars().count() <= MAX {
+        return selector.to_owned();
+    }
+    // The end is the element itself; keep it.
+    let tail: String = selector.chars().rev().take(MAX - 1).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("…{tail}")
+}
+
+/// A picture's file name from the page it shows: `localhost-3000`.
+fn page_stem(url: Option<&str>) -> String {
+    let host = url
+        .and_then(|u| orbit_browser::Url::parse(u).ok())
+        .map(|u| orbit_browser::host_label(&u))
+        .unwrap_or_else(|| "preview".into());
+    file_stem(&host)
+}
+
 fn file_stem(path: &str) -> String {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     name.chars().map(|c| if c.is_alphanumeric() || c == '.' || c == '-' { c } else { '-' }).collect()
@@ -149,22 +278,8 @@ impl Composer {
         match chip {
             ContextChip::Path(path) => self.insert_mention(&path, window, cx),
             ContextChip::Thread { id, title } => {
-                self.attaching += 1;
-                let task = self.app.update(cx, |app, cx| app.call(Command::ExportThread { thread: id }, cx));
-                cx.spawn(async move |this, cx| {
-                    let result = task.await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.attaching -= 1;
-                        match result {
-                            Ok(Reply::Blob(attachment)) => this.push_attachment(attachment, cx),
-                            Ok(_) => {}
-                            Err(err) => this.attach_error = Some(format!("Couldn’t add “{title}”: {err}").into()),
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
-                cx.notify();
+                let pending = self.begin_pending(title, Retry::Thread(id), Stage::Storing);
+                self.export_thread(pending, id, cx);
             }
             ContextChip::TerminalSelection { text, cwd } => {
                 let body = terminal_digest(&text, cwd.as_deref());
@@ -178,7 +293,33 @@ impl Composer {
                 };
                 self.store_bytes(name, ContextKind::Comment.mime().into(), body.into_bytes(), None, cx);
             }
+            ContextChip::Link(link) => {
+                let kind = match link.kind {
+                    LinkKind::PullRequest => ContextKind::PullRequest,
+                    LinkKind::Issue => ContextKind::Issue,
+                };
+                let name = format!("{} {}", link.key, link.title);
+                self.store_bytes(name, kind.mime().into(), link_digest(&link).into_bytes(), None, cx);
+            }
+            ContextChip::PageElement { url, selector, text, html, crop } => {
+                let body = element_digest(url.as_deref(), &selector, &text, &html, crop.is_some());
+                let name = element_name(&selector);
+                self.store_bytes(format!("{name}.md"), ContextKind::Element.mime().into(), body.into_bytes(), None, cx);
+                if let Some(png) = crop {
+                    self.store_png(format!("{name}.png"), &png, cx);
+                }
+            }
+            ContextChip::PageScreenshot { url, png } => {
+                let name = format!("screenshot-{}.png", page_stem(url.as_deref()));
+                self.store_png(name, &png, cx);
+            }
         }
+    }
+
+    /// A PNG from the preview, attached as an image with its thumbnail.
+    fn store_png(&mut self, name: String, png: &[u8], cx: &mut Context<Self>) {
+        let thumbnail = Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec()));
+        self.store_bytes(name, "image/png".into(), png.to_vec(), Some(thumbnail), cx);
     }
 
     /// Inserts `@path` at the caret as a token.
@@ -257,55 +398,115 @@ impl Composer {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let mime = mime_for(&name).to_owned();
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            if let Err(err) = validate_attachment(&name, &mime, size) {
+            // Photos are checked once prepared: scaling usually brings them
+            // under the image limit.
+            let limit_mime = if is_image_mime(&mime) { "application/octet-stream" } else { mime.as_str() };
+            if let Err(err) = validate_attachment(&name, limit_mime, size) {
                 self.attach_error = Some(err.into());
                 cx.notify();
                 continue;
             }
-            self.attaching += 1;
-            cx.notify();
-            let read = cx.background_spawn(async move { std::fs::read(&path) });
-            cx.spawn(async move |this, cx| {
-                let data = read.await;
-                let _ = this.update(cx, |this, cx| {
-                    this.attaching -= 1;
-                    match data {
-                        Ok(data) => {
-                            let thumbnail =
-                                image_format(&mime).map(|format| Arc::new(Image::from_bytes(format, data.clone())));
-                            this.store_bytes(name, mime, data, thumbnail, cx);
-                        }
-                        Err(err) => this.attach_error = Some(format!("Couldn’t read “{name}”: {err}").into()),
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
+            if self.attachments.len() + self.attaching() >= MAX_ATTACHMENTS {
+                self.attach_error = Some(format!("A message can carry up to {MAX_ATTACHMENTS} attachments.").into());
+                cx.notify();
+                return;
+            }
+            let pending = self.begin_pending(name, Retry::Path(path.clone()), Stage::Reading);
+            self.read_path(pending, path, cx);
         }
+    }
+
+    fn read_path(&mut self, pending: u64, path: PathBuf, cx: &mut Context<Self>) {
+        let read = cx.background_spawn(async move { std::fs::read(&path) });
+        cx.spawn(async move |this, cx| {
+            let data = read.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(name) = this.pending_name(pending) else { return };
+                match data {
+                    Ok(data) => {
+                        let mime = mime_for(&name).to_owned();
+                        this.prepare_and_store(pending, name, mime, data, cx);
+                    }
+                    Err(err) => this.fail_pending(pending, format!("Couldn’t read “{name}”: {err}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Pictures are converted and scaled off the UI thread, then stored;
+    /// anything else is stored as it is.
+    fn prepare_and_store(&mut self, pending: u64, name: String, mime: String, data: Vec<u8>, cx: &mut Context<Self>) {
+        if image_format(&mime).is_none() && !images::is_heic(&name, &mime) {
+            self.store_pending(pending, name, mime, data, None, cx);
+            return;
+        }
+        self.set_stage(pending, Stage::Preparing, cx);
+        let prepared = cx.background_spawn(async move {
+            let prepared = images::prepare(name, mime, data);
+            let thumbnail =
+                image_format(&prepared.mime).map(|format| Arc::new(Image::from_bytes(format, prepared.data.clone())));
+            (prepared, thumbnail)
+        });
+        cx.spawn(async move |this, cx| {
+            let (prepared, thumbnail) = prepared.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.pending_name(pending).is_none() {
+                    return; // removed meanwhile
+                }
+                if let Some(note) = prepared.note {
+                    this.attach_error = Some(note.into());
+                }
+                this.store_pending(pending, prepared.name, prepared.mime, prepared.data, thumbnail, cx);
+            });
+        })
+        .detach();
     }
 
     /// Stores bytes in the blob store (once per content) and attaches them.
     fn store_bytes(&mut self, name: String, mime: String, data: Vec<u8>, thumbnail: Option<Arc<Image>>, cx: &mut Context<Self>) {
-        if self.attachments.len() + self.attaching >= MAX_ATTACHMENTS {
+        if self.attachments.len() + self.attaching() >= MAX_ATTACHMENTS {
             self.attach_error = Some(format!("A message can carry up to {MAX_ATTACHMENTS} attachments.").into());
             cx.notify();
             return;
         }
+        let retry = Retry::Bytes { mime: mime.clone(), data: Arc::new(data.clone()), thumbnail: thumbnail.clone() };
+        let pending = self.begin_pending(name.clone(), retry, Stage::Storing);
+        self.store_pending(pending, name, mime, data, thumbnail, cx);
+    }
+
+    fn store_pending(
+        &mut self,
+        pending: u64,
+        name: String,
+        mime: String,
+        data: Vec<u8>,
+        thumbnail: Option<Arc<Image>>,
+        cx: &mut Context<Self>,
+    ) {
         if let Err(err) = validate_attachment(&name, &mime, data.len() as u64) {
+            self.remove_pending(pending, cx);
             self.attach_error = Some(err.into());
             cx.notify();
             return;
         }
-        self.attach_error = None;
-        self.attaching += 1;
+        // What a retry stores: these bytes, prepared already.
+        if let Some(p) = self.pending.iter_mut().find(|p| p.id == pending) {
+            p.name = name.clone();
+            p.retry = Retry::Bytes { mime: mime.clone(), data: Arc::new(data.clone()), thumbnail: thumbnail.clone() };
+        }
+        self.set_stage(pending, Stage::Storing, cx);
         let pasted = (context_kind(&mime) == Some(ContextKind::Paste)).then(|| String::from_utf8_lossy(&data).into_owned());
         let task = self.app.update(cx, |app, cx| app.call(Command::PutBlob { name, mime, data }, cx));
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.attaching -= 1;
+                if this.pending_name(pending).is_none() {
+                    return; // removed meanwhile
+                }
                 match result {
                     Ok(Reply::Blob(attachment)) => {
+                        this.remove_pending(pending, cx);
                         if let Some(thumbnail) = thumbnail {
                             this.thumbnails.insert(attachment.hash.clone(), thumbnail);
                         }
@@ -314,14 +515,89 @@ impl Composer {
                         }
                         this.push_attachment(attachment, cx);
                     }
-                    Ok(_) => {}
-                    Err(err) => this.attach_error = Some(err.into()),
+                    Ok(_) => this.remove_pending(pending, cx),
+                    Err(err) => this.fail_pending(pending, err, cx),
                 }
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
+    }
+
+    fn export_thread(&mut self, pending: u64, thread: ThreadId, cx: &mut Context<Self>) {
+        let task = self.app.update(cx, |app, cx| app.call(Command::ExportThread { thread }, cx));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(title) = this.pending_name(pending) else { return };
+                match result {
+                    Ok(Reply::Blob(attachment)) => {
+                        this.remove_pending(pending, cx);
+                        this.push_attachment(attachment, cx);
+                    }
+                    Ok(_) => this.remove_pending(pending, cx),
+                    Err(err) => this.fail_pending(pending, format!("Couldn’t add “{title}”: {err}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ── Attachments on their way ─────────────────────────────────────────
+
+    /// Attachments still on their way (failed ones excluded).
+    pub(super) fn attaching(&self) -> usize {
+        self.pending.iter().filter(|p| !matches!(p.stage, Stage::Failed(_))).count()
+    }
+
+    fn begin_pending(&mut self, name: String, retry: Retry, stage: Stage) -> u64 {
+        self.next_pending += 1;
+        let id = self.next_pending;
+        self.pending.push(Pending { id, name, stage, retry });
+        self.attach_error = None;
+        id
+    }
+
+    fn pending_name(&self, id: u64) -> Option<String> {
+        self.pending.iter().find(|p| p.id == id).map(|p| p.name.clone())
+    }
+
+    fn set_stage(&mut self, id: u64, stage: Stage, cx: &mut Context<Self>) {
+        if let Some(p) = self.pending.iter_mut().find(|p| p.id == id) {
+            p.stage = stage;
+            cx.notify();
+        }
+    }
+
+    fn fail_pending(&mut self, id: u64, why: String, cx: &mut Context<Self>) {
+        self.set_stage(id, Stage::Failed(why.into()), cx);
+    }
+
+    pub(super) fn remove_pending(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.pending.retain(|p| p.id != id);
+        cx.notify();
+    }
+
+    /// Tries a failed attachment again from where it failed.
+    pub(super) fn retry_pending(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(p) = self.pending.iter().find(|p| p.id == id) else { return };
+        let (name, retry) = (p.name.clone(), p.retry.clone());
+        match retry {
+            Retry::Path(path) => {
+                self.set_stage(id, Stage::Reading, cx);
+                self.read_path(id, path, cx);
+            }
+            Retry::Bytes { mime, data, thumbnail } => {
+                self.store_pending(id, name, mime, Arc::unwrap_or_clone(data), thumbnail, cx)
+            }
+            Retry::Thread(thread) => {
+                self.set_stage(id, Stage::Storing, cx);
+                self.export_thread(id, thread, cx);
+            }
+        }
     }
 
     fn push_attachment(&mut self, attachment: Attachment, cx: &mut Context<Self>) {
@@ -339,6 +615,13 @@ impl Composer {
         for entry in item.entries() {
             match entry {
                 ClipboardEntry::Image(image) => {
+                    handled = true;
+                    if self.attachments.len() + self.attaching() >= MAX_ATTACHMENTS {
+                        self.attach_error =
+                            Some(format!("A message can carry up to {MAX_ATTACHMENTS} attachments.").into());
+                        cx.notify();
+                        continue;
+                    }
                     let (ext, mime) = match image.format {
                         ImageFormat::Png => ("png", "image/png"),
                         ImageFormat::Jpeg => ("jpg", "image/jpeg"),
@@ -346,10 +629,11 @@ impl Composer {
                         ImageFormat::Gif => ("gif", "image/gif"),
                         _ => ("png", "image/png"),
                     };
-                    let n = self.attachments.len() + self.attaching + 1;
-                    let thumbnail = Arc::new(Image::from_bytes(image.format, image.bytes.clone()));
-                    self.store_bytes(format!("pasted-image-{n}.{ext}"), mime.into(), image.bytes.clone(), Some(thumbnail), cx);
-                    handled = true;
+                    let n = self.attachments.len() + self.pending.len() + 1;
+                    let name = format!("pasted-image-{n}.{ext}");
+                    let retry = Retry::Bytes { mime: mime.into(), data: Arc::new(image.bytes.clone()), thumbnail: None };
+                    let pending = self.begin_pending(name.clone(), retry, Stage::Preparing);
+                    self.prepare_and_store(pending, name, mime.into(), image.bytes.clone(), cx);
                 }
                 ClipboardEntry::ExternalPaths(paths) => {
                     self.attach_paths(paths.paths().to_vec(), cx);
@@ -411,7 +695,10 @@ fn dunce_like(path: &Path) -> PathBuf {
 mod tests {
     use std::path::Path;
 
-    use super::{ContextKind, comment_digest, context_kind, file_stem, mime_for, relative_to, size_label, terminal_digest};
+    use super::{
+        ContextKind, comment_digest, context_kind, context_title, element_digest, element_name, file_stem, link_digest, mime_for,
+        page_stem, relative_to, size_label, terminal_digest,
+    };
 
     #[test]
     fn context_kinds_ride_in_the_mime() {
@@ -429,6 +716,39 @@ mod tests {
         let c = comment_digest("src/a.rs", Some(12), "let x = 1;", "Use a constant.");
         assert_eq!(c, "Review comment on `src/a.rs`, line 12:\n\n```\nlet x = 1;\n```\n\nUse a constant.\n");
         assert_eq!(file_stem("src/my file.rs"), "my-file.rs");
+        let pr = orbit_proto::ThreadLink {
+            kind: orbit_proto::LinkKind::PullRequest,
+            url: "https://github.com/o/r/pull/12".into(),
+            key: "#12".into(),
+            title: "Fix the login redirect".into(),
+            manual: false,
+        };
+        assert_eq!(link_digest(&pr), "Pull request #12: Fix the login redirect\nhttps://github.com/o/r/pull/12\n");
+        for kind in [ContextKind::PullRequest, ContextKind::Issue, ContextKind::Element] {
+            assert_eq!(context_kind(kind.mime()), Some(kind));
+        }
+    }
+
+    #[test]
+    fn picked_elements_read_well_and_have_short_names() {
+        let digest = element_digest(Some("http://localhost:3000/"), "#go", " Go\nnow ", "<button id=\"go\">Go</button>", true);
+        assert_eq!(
+            digest,
+            "Element picked in the preview on http://localhost:3000/:\n\nSelector: `#go`\nText: Go now\n\n```html\n<button id=\"go\">Go</button>\n```\n\nA picture of it is attached.\n"
+        );
+        let bare = element_digest(None, "div > p", "", "<p>```</p>", false);
+        assert!(bare.starts_with("Element picked in the preview:\n"));
+        assert!(bare.contains("````html"), "a fence inside the markup gets a longer one");
+        assert!(!bare.contains("Text:") && !bare.contains("picture"));
+        assert_eq!(element_name("#go"), "#go");
+        let long = format!("main > {} > button.primary", "div".repeat(30));
+        let name = element_name(&long);
+        assert_eq!(name.chars().count(), 60);
+        assert!(name.starts_with('…') && name.ends_with("button.primary"));
+        assert_eq!(page_stem(Some("http://localhost:3000/app")), "localhost-3000");
+        assert_eq!(page_stem(None), "preview");
+        assert_eq!(context_title("#go.md", ContextKind::Element), "#go");
+        assert_eq!(context_title("terminal-selection.md", ContextKind::Terminal), "terminal-selection.md");
     }
 
     #[test]

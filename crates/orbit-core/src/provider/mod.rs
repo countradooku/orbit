@@ -23,6 +23,8 @@ pub mod opencode;
 pub mod pi;
 pub mod presets;
 pub mod process;
+pub mod registry;
+pub mod updates;
 
 /// Everything an adapter needs to start or resume a session.
 #[derive(Clone, Debug)]
@@ -314,10 +316,19 @@ pub enum AgentEvent {
     /// Streamed tool output (long-running commands).
     ToolOutput { call_id: String, text: String },
     ToolFinished { call_id: String, output: String, is_error: bool, exit_code: Option<i32>, files: Vec<FileChange> },
+    /// The call returned at once but its work goes on in the background (a
+    /// background subagent). It stays running past the end of its turn
+    /// until [`Self::ToolFinished`] or [`Self::ToolStopped`] arrives for it,
+    /// or the session exits.
+    ToolBackgrounded { call_id: String },
+    /// A background call was stopped before it finished.
+    ToolStopped { call_id: String },
     /// The agent's todo list or plan steps.
     Plan(Vec<PlanStep>),
     /// The agent needs the user. Answer with [`SessionInput::Resolve`].
-    Request { provider_ref: String, kind: RequestKind },
+    /// `choices` are the answers the provider offers of its own (empty when
+    /// it offers none); see [`AgentRequest::choices`].
+    Request { provider_ref: String, kind: RequestKind, choices: Vec<RequestChoice> },
     /// The runtime withdrew a request (it was cancelled or timed out).
     RequestWithdrawn { provider_ref: String },
     /// Running usage of the current turn (context fill updates as it streams).
@@ -325,6 +336,10 @@ pub enum AgentEvent {
     /// Account quota state; `utilization` is 0.0–1.0 of the current window.
     Quota { window: String, utilization: Option<f32>, resets_ms: u64, rejected: bool },
     Notice { level: NoticeLevel, text: String },
+    /// The runtime started (`true`) or finished (`false`) compacting the
+    /// conversation to free context; the thread shows "Compacting…" until
+    /// it is done or the turn ends.
+    Compacting(bool),
     /// The provider message id at the end of this turn: the rollback cursor.
     Checkpoint { provider_message: String },
     TurnFinished { outcome: TurnOutcome, usage: Usage, duration_ms: u64 },
@@ -359,6 +374,76 @@ pub fn start(kind: ProviderKind, spec: SessionSpec, events: EventSender) -> Sess
         ProviderKind::Acp => acp::start(spec, events),
         ProviderKind::OpenCode => opencode::start(spec, events),
         ProviderKind::Pi => pi::start(spec, events),
+    }
+}
+
+/// How a runtime compacts its conversation when the user asks (`/compact`
+/// in the composer). The engine sends the command as the user typed it, as
+/// any prompt; what happens to it is the adapter's business.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compaction {
+    /// It has no way to (Pi), or it takes `/compact` as plain text.
+    Unsupported,
+    /// The agent reads the command itself, and text after it says what to
+    /// keep: Claude Code, and ACP agents that list `compact`.
+    Typed,
+    /// The adapter turns the command into the runtime's own call (Codex's
+    /// `thread/compact/start`, OpenCode's `summarize`), which takes no
+    /// instructions.
+    Call,
+}
+
+/// How an instance of `kind` that lists `commands` compacts.
+pub fn compaction(kind: ProviderKind, commands: &[SlashCommand]) -> Compaction {
+    match kind {
+        ProviderKind::Claude => Compaction::Typed,
+        ProviderKind::Acp if commands.iter().any(|c| c.name.eq_ignore_ascii_case("compact")) => Compaction::Typed,
+        ProviderKind::Codex | ProviderKind::OpenCode => Compaction::Call,
+        ProviderKind::Acp | ProviderKind::Pi => Compaction::Unsupported,
+    }
+}
+
+/// For adapters whose runtime compacts through a call: whether a prompt is
+/// the `/compact` command, and the text after it (which that call can't
+/// take). A prompt with attachments is a message, not the command.
+pub fn compact_command<'a>(text: &'a str, attachments: &[PromptAttachment]) -> Option<&'a str> {
+    if !attachments.is_empty() {
+        return None;
+    }
+    let rest = text.trim_start().strip_prefix("/compact")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// The notice for instructions after `/compact` that the runtime's call
+/// can't take.
+pub(crate) fn compact_instructions_dropped(agent: &str) -> String {
+    format!("{agent} compacts without instructions, so the text after /compact wasn’t used.")
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_command_itself_compacts() {
+        assert_eq!(compact_command("/compact", &[]), Some(""));
+        assert_eq!(compact_command("  /compact  keep the tests \n", &[]), Some("keep the tests"));
+        assert_eq!(compact_command("/compactify", &[]), None);
+        assert_eq!(compact_command("please /compact", &[]), None);
+        let attachment = Attachment { name: "a.png".into(), mime: "image/png".into(), hash: String::new(), size: 1 };
+        let file = PromptAttachment { attachment, path: PathBuf::from("/tmp/a.png") };
+        assert_eq!(compact_command("/compact", &[file]), None, "a message with a file is a message");
+    }
+
+    #[test]
+    fn every_runtime_but_pi_compacts_one_way_or_another() {
+        let listed = [SlashCommand { name: "compact".into(), description: String::new(), argument_hint: String::new() }];
+        assert_eq!(compaction(ProviderKind::Claude, &[]), Compaction::Typed);
+        assert_eq!(compaction(ProviderKind::Acp, &listed), Compaction::Typed);
+        assert_eq!(compaction(ProviderKind::Acp, &[]), Compaction::Unsupported);
+        assert_eq!(compaction(ProviderKind::Codex, &[]), Compaction::Call);
+        assert_eq!(compaction(ProviderKind::OpenCode, &listed), Compaction::Call);
+        assert_eq!(compaction(ProviderKind::Pi, &listed), Compaction::Unsupported);
     }
 }
 

@@ -33,6 +33,14 @@ fn output_until(h: &mut Harness, term: TermId, needle: &str, within: Duration) -
     let mut seen = Vec::new();
     while Instant::now() < deadline {
         match h.events.try_recv() {
+            // Every terminal's query is answered, not only `term`'s: ConPTY
+            // holds a shell back until it has its answer, so a sibling
+            // started meanwhile would otherwise never print.
+            Ok(Envelope { event: Event::TerminalOutput { term: t, data }, .. })
+                if t != term && memchr::memmem::find(&data, b"\x1b[6n").is_some() =>
+            {
+                h.call(Command::TerminalInput { term: t, data: b"\x1b[1;1R".to_vec() });
+            }
             Ok(Envelope { event: Event::TerminalOutput { term: t, data }, .. }) if t == term => {
                 if memchr::memmem::find(&data, b"\x1b[6n").is_some() {
                     h.call(Command::TerminalInput { term, data: b"\x1b[1;1R".to_vec() });
@@ -197,4 +205,118 @@ fn a_sleeping_terminal_keeps_its_scrollback_and_wakes_on_input() {
         }
     }
     assert_eq!(activity(&h).sleeping_terminals, 0);
+}
+
+fn terminal_reply(reply: Reply) -> (TermSession, Vec<u8>) {
+    match reply {
+        Reply::Host(HostReply::Terminal { session, scrollback }) => (session, scrollback),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn sessions(h: &Harness) -> Vec<TermSession> {
+    match host(h, HostCommand::Terminals) {
+        Reply::Host(HostReply::Terminals(list)) => list,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Waits for the exits of all `terms` to be reported, in any order.
+fn exits_of(h: &mut Harness, terms: &[TermId], within: Duration) {
+    let mut waiting = terms.to_vec();
+    let deadline = Instant::now() + within;
+    while !waiting.is_empty() {
+        assert!(Instant::now() < deadline, "no exit for {waiting:?}");
+        match h.events.try_recv() {
+            Ok(Envelope { event: Event::TerminalExited { term, .. }, .. }) if waiting.contains(&term) => {
+                waiting.retain(|t| *t != term)
+            }
+            Ok(env) => h.apply(env.event),
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+#[test]
+fn a_thread_has_several_terminals_and_each_reattaches_by_id() {
+    let mut h = Harness::new();
+    let thread = h.new_thread();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().display().to_string();
+    let new = |h: &Harness| {
+        terminal_reply(host(h, HostCommand::NewTerminal { thread, cwd: cwd.clone(), cols: 90, rows: 20 }))
+    };
+
+    // Two terminals side by side, both the thread's.
+    let (left, scrollback) = new(&h);
+    assert!(scrollback.is_empty());
+    let (right, _) = new(&h);
+    assert_ne!(left.term, right.term);
+    assert_eq!((left.thread, right.thread), (Some(thread), Some(thread)));
+    for term in [left.term, right.term] {
+        host(&h, HostCommand::TerminalReady { term });
+    }
+    type_line(&h, left.term, "echo orbit-left");
+    output_until(&mut h, left.term, "orbit-left", Duration::from_secs(20)).expect("left output");
+    type_line(&h, right.term, "echo orbit-right");
+    output_until(&mut h, right.term, "orbit-right", Duration::from_secs(20)).expect("right output");
+    let mut listed: Vec<(TermId, Option<ThreadId>)> = sessions(&h).iter().map(|s| (s.term, s.thread)).collect();
+    listed.sort();
+    assert_eq!(listed, vec![(left.term, Some(thread)), (right.term, Some(thread))]);
+
+    // The view went away and comes back: each terminal by its id, with its
+    // own scrollback only.
+    let (again, scrollback) =
+        terminal_reply(host(&h, HostCommand::ReattachTerminal { term: left.term, cols: 80, rows: 24, wake: true }));
+    assert_eq!(again.term, left.term);
+    let text = String::from_utf8_lossy(&scrollback);
+    assert!(text.contains("orbit-left") && !text.contains("orbit-right"), "scrollback: {text}");
+    host(&h, HostCommand::TerminalReady { term: left.term });
+
+    // A closed terminal can't be re-attached.
+    h.call(Command::CloseTerminal { term: right.term });
+    exits_of(&mut h, &[right.term], Duration::from_secs(10));
+    let closed = h.engine.call(Command::Host(HostCommand::ReattachTerminal { term: right.term, cols: 80, rows: 24, wake: true }));
+    assert!(closed.recv().unwrap().is_err());
+    assert_eq!(sessions(&h).iter().map(|s| s.term).collect::<Vec<_>>(), vec![left.term]);
+
+    // A thread that no longer exists gets none.
+    let gone = h.engine.call(Command::Host(HostCommand::NewTerminal { thread: ThreadId(u64::MAX), cwd, cols: 80, rows: 24 }));
+    assert!(gone.recv().unwrap().is_err());
+    h.call(Command::CloseTerminal { term: left.term });
+}
+
+#[test]
+fn deleting_a_thread_closes_its_terminals_awake_or_asleep() {
+    let mut h = Harness::new();
+    let thread = h.new_thread();
+    let other = h.new_thread();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().display().to_string();
+    let open = |h: &Harness, thread| {
+        let (session, _) =
+            terminal_reply(host(h, HostCommand::NewTerminal { thread, cwd: cwd.clone(), cols: 80, rows: 24 }));
+        host(h, HostCommand::TerminalReady { term: session.term });
+        session.term
+    };
+    let awake = open(&h, thread);
+    let asleep = open(&h, thread);
+    let kept = open(&h, other);
+    type_line(&h, asleep, "echo orbit-sleepy");
+    output_until(&mut h, asleep, "orbit-sleepy", Duration::from_secs(20)).expect("output");
+    host(&h, HostCommand::SleepTerminal { term: asleep });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while activity(&h).sleeping_terminals == 0 {
+        assert!(Instant::now() < deadline, "never fell asleep");
+        while let Ok(env) = h.events.try_recv() {
+            h.apply(env.event);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    h.call(Command::DeleteThread { id: thread });
+    exits_of(&mut h, &[asleep, awake], Duration::from_secs(10));
+    // Another thread's terminal keeps running.
+    assert_eq!(sessions(&h).iter().map(|s| s.term).collect::<Vec<_>>(), vec![kept]);
+    h.call(Command::CloseTerminal { term: kept });
 }

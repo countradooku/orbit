@@ -5,9 +5,11 @@
 //!   running turns, terminals whose shell runs a command, an automation
 //!   due soon. `orbitd --local` asks for it to decide when to exit.
 //! * **Re-attach.** Every interactive terminal (opened for a screen, not a
-//!   CLI command) is a session here. A screen that comes back, after the app
-//!   restarted, attaches to its thread's terminal and replays the
-//!   scrollback ring (`terminal::Scrollback`, kept by `engine/cli.rs` for
+//!   CLI command) is a session here; a thread may have several (splits and
+//!   tabs, [`HostCommand::NewTerminal`]). A screen that comes back, after
+//!   the app restarted or after its thread view was dropped, attaches to
+//!   its thread's terminal (or to one by id, [`HostCommand::ReattachTerminal`])
+//!   and replays the scrollback ring (`terminal::Scrollback`, kept by `engine/cli.rs` for
 //!   every terminal). Output after the reply is held until the screen says
 //!   it drew the scrollback, so nothing is lost or drawn twice.
 //! * **Sleep.** A terminal with no input or output for [`SLEEP_AFTER`],
@@ -150,6 +152,16 @@ impl Orchestrator {
                 ids.sort();
                 Ok(Reply::Host(HostReply::Terminals(ids.into_iter().map(|t| self.term_session(t)).collect())))
             }
+            HostCommand::NewTerminal { thread, cwd, cols, rows } => {
+                self.new_terminal(thread, &cwd, TermSize::new(cols.max(2), rows.max(1)))
+            }
+            HostCommand::ReattachTerminal { term, cols, rows, wake } => {
+                if !self.host.sessions.contains_key(&term) {
+                    return Err("That terminal is closed.".into());
+                }
+                self.attach_existing(term, TermSize::new(cols.max(2), rows.max(1)), wake)?;
+                Ok(self.attach_reply(term))
+            }
         }
     }
 
@@ -181,6 +193,7 @@ impl Orchestrator {
             next_automation_ms: self.store.automations().iter().filter_map(|a| a.next_run_ms()).min(),
             protocol: PROTOCOL_VERSION,
             started_ms: self.host.started_ms,
+            keeping_awake: self.keeping_awake(),
             ..Default::default()
         }
     }
@@ -285,13 +298,7 @@ impl Orchestrator {
         let existing = self.host.sessions.keys().copied().filter(|t| self.session_thread(*t) == Some(thread)).max();
         let term = match existing {
             Some(term) => {
-                match self.host.sessions.get_mut(&term).map(|s| &mut s.state) {
-                    Some(Sleep::Awake) => self.resize_for_attach(term, size),
-                    _ if wake => self.wake_terminal(term, size)?,
-                    // Asleep: it wakes at this screen's size.
-                    Some(Sleep::Asleep { size: stored, .. }) => *stored = size,
-                    _ => {}
-                }
+                self.attach_existing(term, size, wake)?;
                 term
             }
             None => {
@@ -300,12 +307,53 @@ impl Orchestrator {
                 term
             }
         };
+        Ok(self.attach_reply(term))
+    }
+
+    /// Another terminal for `thread`, beside the ones it has.
+    fn new_terminal(&mut self, thread: ThreadId, cwd: &str, size: TermSize) -> CommandResult {
+        if self.store.thread(thread).is_none() {
+            return Err("That thread no longer exists.".into());
+        }
+        let term = self.open_terminal_as(None, cwd, size)?;
+        self.bind_terminal(term, Some(thread))?;
+        Ok(self.attach_reply(term))
+    }
+
+    /// A screen of `size` takes an existing session over: an awake one is
+    /// resized, a sleeping one wakes (with `wake`) or will wake at it.
+    fn attach_existing(&mut self, term: TermId, size: TermSize, wake: bool) -> Result<(), String> {
+        match self.host.sessions.get_mut(&term).map(|s| &mut s.state) {
+            Some(Sleep::Awake) => self.resize_for_attach(term, size),
+            _ if wake => self.wake_terminal(term, size)?,
+            // Asleep: it wakes at this screen's size.
+            Some(Sleep::Asleep { size: stored, .. }) => *stored = size,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The reply to an attach: the session and its scrollback. Output from
+    /// now on is held until the screen says it drew the scrollback.
+    fn attach_reply(&mut self, term: TermId) -> Reply {
         let total = self.output_total(term);
         let scrollback = self.cli.terminals.get(&term).map(|r| r.tail.replay()).unwrap_or_default();
         if let Some(session) = self.host.sessions.get_mut(&term) {
             session.held = Some((total, Instant::now()));
         }
-        Ok(Reply::Host(HostReply::Terminal { session: self.term_session(term), scrollback }))
+        Reply::Host(HostReply::Terminal { session: self.term_session(term), scrollback })
+    }
+
+    /// A thread was deleted: its terminals close with it, awake or asleep.
+    pub(crate) fn host_thread_deleted(&mut self, thread: ThreadId) {
+        let mut terms: Vec<TermId> =
+            self.host.sessions.keys().copied().filter(|t| self.session_thread(*t) == Some(thread)).collect();
+        terms.sort();
+        for term in terms {
+            self.host_terminal_closed(term);
+            self.terminals.close(term);
+            self.status_terminal_closed(term);
+        }
     }
 
     /// A screen of `size` takes the terminal over. A program drawing the

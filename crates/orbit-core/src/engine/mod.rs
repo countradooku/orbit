@@ -7,6 +7,7 @@
 //! any thread, including the UI thread, without blocking.
 
 mod automations;
+mod awake;
 mod bots;
 mod bus;
 pub use bots::{BotCall, BotLink};
@@ -15,15 +16,21 @@ mod drafts;
 mod files;
 mod cli;
 mod forge;
+mod git_actions;
 mod guard;
 mod host;
 mod integrations;
+mod links;
+mod maintenance;
 mod orchestrator;
 mod plugins;
+mod providers;
+mod resume;
 mod review;
 mod queue;
 mod sessions;
 mod settings;
+mod side;
 mod status;
 mod teams;
 mod textgen;

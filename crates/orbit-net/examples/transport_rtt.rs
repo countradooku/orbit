@@ -100,8 +100,7 @@ fn local() -> Vec<Duration> {
         })
     });
     rx.recv().unwrap();
-    let samples = rt().block_on(async move { ping(tokio::net::UnixStream::connect(&dir).await.unwrap()).await });
-    samples
+    rt().block_on(async move { ping(tokio::net::UnixStream::connect(&dir).await.unwrap()).await })
 }
 
 fn main() {

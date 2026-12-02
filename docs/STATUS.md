@@ -190,4 +190,6 @@ program without a state.
   OSC 7501 when the agent emits it, and on heuristics otherwise.
 - **Packaging.** `orbit-hook` must ship next to the Orbit executable. `orbitd`
   finds it only when both are installed in the same folder. Without it, hooks are
-  not injected and everything else still works.
+  not injected and everything else still works. The release bundles include it
+  (`Orbit.app/Contents/MacOS/`, the Linux release folder, `orbit-hook.exe` on
+  Windows), and `scripts/verify-bundle.sh` fails a build whose archive lacks it.

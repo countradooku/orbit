@@ -554,6 +554,9 @@ pub struct CommandApprovalParams {
     pub reason: Option<String>,
     #[serde(default)]
     pub network_approval_context: Option<NetworkContext>,
+    /// The command prefix Codex offers to allow from now on.
+    #[serde(default)]
+    pub proposed_execpolicy_amendment: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]

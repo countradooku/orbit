@@ -92,6 +92,57 @@ Two ordering bugs surfaced while fixing this, and are fixed with tests:
   events ahead of them. With `RemoteClient::order_replies` (the app and the
   CLI turn it on), a reply resolves only after those events are applied.
 
+### After the T3 parity work (Linux)
+
+Measured 2026-12-01 on one Linux machine, release builds, median of three
+runs each: `4e3180e`, before the parity work (log schema 5, protocol 14),
+against `dfc9569`, after it (schema 6, protocol 19). Numbers from this
+machine are not comparable with the Windows table above; the two columns
+are.
+
+| Benchmark | Before | After |
+| --- | ---: | ---: |
+| Link: one streamed token | 9.21 M/s | 9.27 M/s |
+| Link: streamed tokens, 512 per frame | 31.2 M/s | 31.0 M/s |
+| Link: `Done` reply encode+decode | 13.6 ns | 13.5 ns |
+| Engine streaming to UI feed | 2.28 M deltas/s | 2.40 M deltas/s |
+| UI state apply | 23.6 M deltas/s | 22.3 M deltas/s |
+| Cold start with 1,000 threads | 0.31 ms | 0.31 ms |
+| Open a 3,000-item thread | 0.40 ms (0.38–0.63) | 0.44 ms (0.36–0.61) |
+| In-process command round trip p50 | 0.80 µs | 0.81 µs |
+| WebSocket round trip p50 | 22.6 µs | 22.6 µs |
+| Unix socket round trip p50 | 18.2 µs | 18.4 µs |
+| Unix socket streaming | 4.81 M deltas/s | 4.94 M deltas/s |
+
+Everything is within a few percent. Opening the 3,000-item thread swings
+between about 0.36 and 0.63 ms from run to run at both commits, so its row
+gives the range: three runs before, twelve after.
+
+### Long threads: history paging (Linux)
+
+Measured 2026-12-01 on the Linux machine above (AMD Ryzen 9 7950X), release
+build of `orbit-bench`, six runs while other builds ran on the machine (the
+range is given). The thread has 13,000 items in 3,250 turns (your message,
+two commands and a reply each; 6.2 MB on disk), opened through the
+background host's socket as the app opens it, from disk each time.
+
+| Measure | Result |
+| --- | ---: |
+| Open it whole (`OpenThread`, what the app did before paging): 13,000 items, 6.1 MB on the wire | 11–34 ms |
+| Open its newest page (`OpenThreadTail`): 40 items (ten of your turns), 19 KB on the wire | 3.8–7.9 ms |
+| Load earlier turns, one page (`ReadEarlier`) | 0.20–0.75 ms |
+| Load every earlier turn (find in thread, Copy as Markdown) | 7–14 ms |
+
+Most of what is left of the newest page's time is the host reading the
+whole log into memory (it keeps the open thread's items to append to and
+compact); a page is then cut from it backwards by item. In the app (debug
+build, `ORBIT_TIMELINE_PERF=<file>`), laying out the rows of the newest page
+takes 5 ms; laying out all 13,000 items, which opening did before, takes
+674 ms. Reproduce the app numbers with
+`cargo run -p orbit-core --example seed_long -- <data copy>`, then
+`ORBIT_DATA=<data copy> ORBIT_DEBUG_ROUTE=latest ORBIT_TIMELINE_PERF=<log>`
+(and `ORBIT_DEBUG_THREAD=find:Round` to read every turn).
+
 ## Review sheet (release build, 165 Hz display)
 
 Reproduce: `cargo run -p orbit-core --example seed_review -- <data> <work> --big`, then start Orbit with `ORBIT_DATA=<data>` and `ORBIT_REVIEW_PERF=<log>`, open "Stream the parser" and press Ctrl+R. The log gets load times and frame-time percentiles per 300 frames.

@@ -9,7 +9,7 @@ use orbit_proto::*;
 
 use super::fake_launcher;
 use crate::engine::{EventRx, Internal, Orchestrator};
-use crate::provider::{AgentEvent, BlockKind};
+use crate::provider::{AgentEvent, BlockKind, TurnOutcome};
 use crate::status::hook::HookMessage;
 use crate::status::term::{HookCall, TermWatch};
 use crate::status::{ClockWatch, silence_threshold};
@@ -102,6 +102,7 @@ fn a_silent_turn_shows_no_output_instead_of_working() {
         r.tick_after(threshold + Duration::from_secs(1)).await;
         let live = r.live(id).expect("a live update");
         assert!(matches!(live.liveness, Liveness::Quiet { tool: None, .. }), "{live:?}");
+        assert!(live.turn_started_ms > 0 && live.turn_started_ms <= live.last_signal_ms, "the working time counts from it");
         let thread = r.o.store.thread(id).unwrap().clone();
         assert_eq!(LiveStatus::of(&thread, Some(&live)), LiveStatus::Quiet);
         // The snapshot carries it to clients that connect now.
@@ -233,8 +234,8 @@ fn an_exit_outside_a_turn_settles_requests_left_behind() {
         r.send(id, "hello").await;
         assert_eq!(r.status(id), ThreadStatus::Idle);
         // A request outside any turn (a background wake-up), then a crash.
-        let kind = RequestKind::Question { question: "Continue?".into(), options: vec![], multi_select: false };
-        r.agent_tx.send((id, AgentEvent::Request { provider_ref: "q1".into(), kind })).unwrap();
+        let kind = RequestKind::Question { header: String::new(), question: "Continue?".into(), options: vec![], multi_select: false };
+        r.agent_tx.send((id, AgentEvent::Request { provider_ref: "q1".into(), kind, choices: Vec::new() })).unwrap();
         r.pump().await;
         assert_eq!(r.status(id), ThreadStatus::Waiting);
         r.agent_tx.send((id, AgentEvent::Exited { error: None })).unwrap();
@@ -242,6 +243,74 @@ fn an_exit_outside_a_turn_settles_requests_left_behind() {
         let thread = r.o.store.thread(id).unwrap();
         assert_eq!(thread.status, ThreadStatus::Idle, "not waiting on an agent that is gone");
         assert!(thread.pending.is_empty());
+    });
+}
+
+fn task(call_id: &str) -> ToolCall {
+    ToolCall {
+        call_id: call_id.into(),
+        kind: ToolKind::Task,
+        name: "Agent".into(),
+        title: "Map the gaps".into(),
+        input: String::new(),
+        output: String::new(),
+        output_blob: None,
+        exit_code: None,
+        files: vec![],
+    }
+}
+
+#[test]
+fn a_background_subagent_keeps_running_after_its_turn_until_it_reports() {
+    run(async || {
+        let mut r = Rig::new();
+        let id = r.thread();
+        r.send(id, "hang").await;
+        for call_id in ["bg1", "bg2"] {
+            r.agent_tx.send((id, AgentEvent::ToolStarted(task(call_id)))).unwrap();
+            r.agent_tx.send((id, AgentEvent::ToolBackgrounded { call_id: call_id.into() })).unwrap();
+        }
+        r.agent_tx
+            .send((id, AgentEvent::TurnFinished { outcome: TurnOutcome::Completed, usage: Usage::default(), duration_ms: 1 }))
+            .unwrap();
+        r.pump().await;
+        // The thread's live status counts them, so an idle thread with
+        // agents at work doesn't look finished.
+        let live = r.live(id).expect("live status with background agents");
+        assert_eq!(live.background, 2);
+        let thread = r.o.store.thread(id).unwrap().clone();
+        assert_eq!(thread.status, ThreadStatus::Idle);
+        assert_eq!(LiveStatus::of(&thread, Some(&live)), LiveStatus::Working);
+        assert!(r.o.live_snapshot().iter().any(|(t, l)| *t == id && l.background == 2), "a fresh client sees them");
+        let bg1 = r.o.tool_item(id, "bg1").expect("still tracked after its turn");
+        let bg2 = r.o.tool_item(id, "bg2").unwrap();
+        assert_eq!(r.o.item(id, bg1).unwrap().status, ItemStatus::Streaming, "not done when only launched");
+        // Its steps still arrive, then the notification finishes it with the summary.
+        r.agent_tx.send((id, AgentEvent::ToolOutput { call_id: "bg1".into(), text: "Grep: todo\n".into() })).unwrap();
+        r.agent_tx
+            .send((
+                id,
+                AgentEvent::ToolFinished {
+                    call_id: "bg1".into(),
+                    output: "Found 3 gaps.".into(),
+                    is_error: false,
+                    exit_code: None,
+                    files: vec![],
+                },
+            ))
+            .unwrap();
+        r.pump().await;
+        let done = r.o.item(id, bg1).unwrap();
+        assert_eq!(done.status, ItemStatus::Done);
+        let ItemBody::Tool(call) = &done.body else { panic!() };
+        assert_eq!(call.output, "Found 3 gaps.");
+        assert!(r.o.tool_item(id, "bg1").is_none(), "forgotten once finished");
+        assert_eq!(r.live(id).unwrap().background, 1);
+        // The other one dies with its session: stopped, never done.
+        r.agent_tx.send((id, AgentEvent::Exited { error: None })).unwrap();
+        r.pump().await;
+        assert_eq!(r.o.item(id, bg2).unwrap().status, ItemStatus::Cancelled);
+        assert_eq!(r.live(id).map_or(0, |l| l.background), 0, "none left once the session ends");
     });
 }
 
@@ -340,5 +409,63 @@ fn terminals_bind_to_the_thread_working_in_their_folder() {
         };
         assert_eq!(r.o.status.terminals[&term].thread, Some(a));
         r.o.handle_command(Command::CloseTerminal { term }).unwrap();
+    });
+}
+
+fn has_session(r: &Rig, id: ThreadId) -> bool {
+    r.o.runtimes.get(&id).is_some_and(|rt| rt.session.is_some())
+}
+
+#[test]
+fn idle_sessions_are_released_unless_something_still_needs_them() {
+    run(async || {
+        let mut r = Rig::new();
+        let idle = r.thread();
+        r.send(idle, "first").await;
+        let asking = r.thread();
+        r.send(asking, "second").await;
+        let background = r.thread();
+        r.send(background, "hang").await;
+        r.agent_tx.send((background, AgentEvent::ToolStarted(task("bg")))).unwrap();
+        r.agent_tx.send((background, AgentEvent::ToolBackgrounded { call_id: "bg".into() })).unwrap();
+        r.agent_tx
+            .send((background, AgentEvent::TurnFinished { outcome: TurnOutcome::Completed, usage: Usage::default(), duration_ms: 1 }))
+            .unwrap();
+        r.pump().await;
+        // A request left open outside a turn (raised by background work).
+        let request = AgentRequest {
+            choices: Vec::new(),
+            id: RequestId(77),
+            provider_ref: "r".into(),
+            kind: RequestKind::Tool { name: "Bash".into(), input: String::new() },
+            resolution: None,
+        };
+        r.o.update_thread(asking, |t| t.pending.push(PendingRequest { item: ItemId(77), request, created_ms: 0 }));
+        for id in [idle, asking, background] {
+            assert!(has_session(&r, id), "{id} has its session after its turn");
+            assert!(r.o.runtimes[&id].turn.is_none());
+        }
+
+        let now = Instant::now();
+        r.o.release_idle_sessions(now + Duration::from_secs(14 * 60));
+        assert!(has_session(&r, idle), "not idle for long enough yet");
+        r.o.release_idle_sessions(now + Duration::from_secs(16 * 60));
+        assert!(!has_session(&r, idle), "released after 15 idle minutes");
+        assert!(r.o.store.thread(idle).unwrap().session.is_some(), "the session id stays, to resume");
+        assert!(has_session(&r, asking), "a request waits for the user");
+        assert!(has_session(&r, background), "a background subagent still works");
+
+        // 0 never releases.
+        let mut settings = r.o.store.settings().clone();
+        settings.sessions.idle_minutes = 0;
+        r.o.handle_command(Command::UpdateSettings { settings: Box::new(settings) }).unwrap();
+        r.o.update_thread(asking, |t| t.pending.clear());
+        r.o.release_idle_sessions(now + Duration::from_secs(24 * 60 * 60));
+        assert!(has_session(&r, asking));
+
+        // The next message starts a session again.
+        r.send(idle, "again").await;
+        assert!(has_session(&r, idle));
+        assert_eq!(r.o.store.thread(idle).unwrap().turns, 2);
     });
 }

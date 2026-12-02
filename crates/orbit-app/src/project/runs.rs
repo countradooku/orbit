@@ -45,7 +45,7 @@ pub struct StopTarget {
 gpui_kit::actions!(
     project,
     [
-        /// Runs the project's first target, or stops it while it runs.
+        /// Runs the target run last (else the first), or stops it while it runs.
         RunDefaultTarget,
     ]
 );
@@ -102,16 +102,41 @@ pub fn stop(app: &Entity<AppState>, thread: ThreadId, target: String, window: &m
     app.update(cx, |app, cx| app.run(command, window, cx));
 }
 
-/// The thread header's Run control, when the thread's project has targets:
-/// the first target's Run (or Stop while it runs), and every target in its
-/// menu.
-pub fn header_control(app: &Entity<AppState>, thread: ThreadId, cx: &App) -> Option<AnyElement> {
+/// The thread header's Run control: the first target's Run (or Stop while
+/// it runs), and every target in its menu, with Add and Edit; for a
+/// project with no targets yet, "Add run target…".
+/// The target the header's Run button and its key act on: the one run
+/// last in this thread, else the first.
+pub fn primary_target<T>(targets: &[(ProjectTarget, Option<T>)], started_ms: impl Fn(&T) -> u64) -> Option<usize> {
+    if targets.is_empty() {
+        return None;
+    }
+    let last = targets.iter().enumerate().filter_map(|(ix, (_, run))| run.as_ref().map(|r| (ix, started_ms(r)))).max_by_key(|(_, at)| *at);
+    Some(last.map_or(0, |(ix, _)| ix))
+}
+
+/// The header's run control: the primary target's Run (or Stop) and a menu
+/// of every target. `compact` (a narrow header) shows icons only.
+pub fn header_control(app: &Entity<AppState>, thread: ThreadId, compact: bool, cx: &App) -> Option<AnyElement> {
     let state = app.read(cx).state();
+    let project = state.threads.get(&thread).and_then(|t| t.project)?;
     let targets = state.targets_of(thread);
-    let (first, first_run) = targets.first().map(|(t, r)| (t.clone(), r.cloned()))?;
+    let primary = primary_target(&targets, |r| r.started_ms);
+    let Some((first, first_run)) = primary.and_then(|ix| targets.get(ix)).map(|(t, r)| (t.clone(), r.cloned())) else {
+        let app = app.clone();
+        return Some(
+            Button::new(("run-target-add", thread.0))
+                .ghost()
+                .small()
+                .icon(IconName::Plus)
+                .when(!compact, |b| b.label("Add run target…"))
+                .tooltip("A command you run while working here: a dev server, the tests, the linter")
+                .on_click(move |_, window, cx| super::scripts::open_editor(&app, project, None, window, cx))
+                .into_any_element(),
+        );
+    };
     let running = targets.iter().filter(|(_, r)| r.is_some_and(|r| r.status.is_running())).count();
     let first_running = first_run.as_ref().is_some_and(|r| r.status.is_running());
-    let project = state.threads.get(&thread).and_then(|t| t.project);
     let menu_targets: Vec<(ProjectTarget, Option<TargetRun>)> = targets.iter().map(|(t, r)| (t.clone(), r.cloned())).collect();
     let (run_app, menu_app) = (app.clone(), app.clone());
     let name = first.name.clone();
@@ -120,7 +145,7 @@ pub fn header_control(app: &Entity<AppState>, thread: ThreadId, cx: &App) -> Opt
         .ghost()
         .small()
         .icon(if first_running { Icon::new(IconName::Square) } else { Icon::new(IconName::Play) })
-        .label(label)
+        .when(!compact, |b| b.label(label))
         .tooltip_with_action(
             if first_running { format!("Stop {}", first.name) } else { format!("Run {}", first.name) },
             &RunDefaultTarget,
@@ -139,7 +164,7 @@ pub fn header_control(app: &Entity<AppState>, thread: ThreadId, cx: &App) -> Opt
             .small()
             .button(button)
             .menu_accessibility_label("Run targets")
-            .dropdown_menu(move |menu, _, cx| target_menu(menu, &menu_app, thread, project, &menu_targets, cx))
+            .dropdown_menu(move |menu, window, cx| target_menu(menu, &menu_app, thread, project, &menu_targets, window, cx))
             .into_any_element(),
     )
 }
@@ -148,22 +173,29 @@ fn target_menu(
     mut menu: PopupMenu,
     app: &Entity<AppState>,
     thread: ThreadId,
-    project: Option<ProjectId>,
+    project: ProjectId,
     targets: &[(ProjectTarget, Option<TargetRun>)],
-    _: &App,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     for (target, last) in targets {
         let running = last.as_ref().is_some_and(|r| r.status.is_running());
         let state = last.as_ref().map(status_label).unwrap_or_else(|| "Not run yet".into());
         let label = format!("{} · {state}", target.name);
         let (app, name) = (app.clone(), target.name.clone());
-        menu = menu.item(PopupMenuItem::new(label).icon(kind_icon(target.kind)).on_click(move |_, window, cx| {
-            if running {
-                stop(&app, thread, name.clone(), window, cx);
-            } else {
-                run(&app, thread, name.clone(), window, cx);
-            }
-        }));
+        menu = menu.item(
+            PopupMenuItem::new(label)
+                .icon(kind_icon(target.kind))
+                // Shows the target's own key, if it has one.
+                .action(Box::new(super::scripts::RunProjectTarget { project: project.0, name: target.name.clone() }))
+                .on_click(move |_, window, cx| {
+                    if running {
+                        stop(&app, thread, name.clone(), window, cx);
+                    } else {
+                        run(&app, thread, name.clone(), window, cx);
+                    }
+                }),
+        );
     }
     let running: Vec<String> = targets.iter().filter(|(_, r)| r.as_ref().is_some_and(|r| r.status.is_running())).map(|(t, _)| t.name.clone()).collect();
     if !running.is_empty() {
@@ -175,10 +207,24 @@ fn target_menu(
             }));
         }
     }
-    menu = menu.separator();
-    menu.item(PopupMenuItem::new("Edit targets…").icon(IconName::Settings2).on_click(move |_, window, cx| {
-        crate::project::settings::open(project, window, cx);
-    }))
+    let (add_app, edit_app) = (app.clone(), app.clone());
+    let editable: Vec<ProjectTarget> = targets.iter().map(|(t, _)| t.clone()).collect();
+    menu.separator()
+        .item(PopupMenuItem::new("Add run target…").icon(IconName::Plus).on_click(move |_, window, cx| {
+            super::scripts::open_editor(&add_app, project, None, window, cx);
+        }))
+        .submenu_with_icon(Some(Icon::new(Lucide::Pencil)), "Edit", window, cx, move |mut menu, _, _| {
+            for target in &editable {
+                let (app, target) = (edit_app.clone(), target.clone());
+                menu = menu.item(PopupMenuItem::new(format!("{}…", target.name)).icon(kind_icon(target.kind)).on_click(move |_, window, cx| {
+                    super::scripts::open_editor(&app, project, Some(target.clone()), window, cx);
+                }));
+            }
+            menu
+        })
+        .item(PopupMenuItem::new("Project settings…").icon(IconName::Settings2).on_click(move |_, window, cx| {
+            crate::project::settings::open(Some(project), window, cx);
+        }))
 }
 
 /// Palette rows for the current thread: `Run Dev`, `Stop Dev`…
@@ -204,8 +250,13 @@ pub enum RunDockEvent {
     Urls(Vec<orbit_browser::Url>),
     /// Show this address in the preview browser.
     Preview(orbit_browser::Url),
-    /// The user closed the shell's tab.
+    /// The user hid the terminals' tab.
     CloseShell,
+    /// The user opened a file path a target printed (Ctrl+click); `cwd` is
+    /// the folder it runs in (empty: the thread's).
+    OpenPath { path: String, line: Option<u32>, column: Option<u32>, cwd: String },
+    /// The dock opened by itself, on a run that started.
+    Opened,
 }
 
 /// Which tab the dock shows.
@@ -259,6 +310,11 @@ impl RunDock {
         };
         // Targets already running show when the dock opens.
         dock.sync(false, window, cx);
+        // A worktree's setup the thread waits for shows at once.
+        let setup_running = dock.run_of(SETUP_TARGET, cx).is_some_and(|r| r.status.is_running());
+        if setup_running {
+            dock.reveal(SETUP_TARGET, cx);
+        }
         dock
     }
 
@@ -300,9 +356,24 @@ impl RunDock {
         stop(&self.app, self.thread, name.to_owned(), window, cx);
     }
 
-    /// The header key: run the first target, or stop it while it runs.
+    /// Shows a run's tab, opening the dock (the setup card's Show output).
+    pub fn reveal(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.tabs.iter().any(|t| t.name == name) {
+            self.active = Active::Run(name.to_owned());
+            self.hidden = false;
+            self.sync_chrome(cx);
+            cx.emit(RunDockEvent::Opened);
+            cx.notify();
+        }
+    }
+
+    /// The header key: run the primary target (the one run last), or stop
+    /// it while it runs.
     pub fn toggle_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let first = self.app.read(cx).state().targets_of(self.thread).into_iter().next().map(|(t, r)| (t.name, r.is_some_and(|r| r.status.is_running())));
+        let targets = self.app.read(cx).state().targets_of(self.thread);
+        let first = primary_target(&targets, |r| r.started_ms)
+            .and_then(|ix| targets.into_iter().nth(ix))
+            .map(|(t, r)| (t.name, r.is_some_and(|r| r.status.is_running())));
         match first {
             Some((name, true)) => self.stop(&name, window, cx),
             Some((name, false)) => self.run(&name, window, cx),
@@ -350,6 +421,7 @@ impl RunDock {
         if let Some(name) = opened {
             self.active = Active::Run(name);
             self.hidden = false;
+            cx.emit(RunDockEvent::Opened);
         }
         self.sync_chrome(cx);
         cx.notify();
@@ -417,6 +489,10 @@ impl RunDock {
                     self.app.update(cx, |app, _| app.send(Command::ResizeTerminal { term, cols: *cols, rows: *rows }));
                 }
             }
+            TerminalEvent::OpenPath { path, line, column } => {
+                // Targets run in the thread's folder.
+                cx.emit(RunDockEvent::OpenPath { path: path.clone(), line: *line, column: *column, cwd: String::new() });
+            }
             _ => {}
         }
     }
@@ -446,26 +522,18 @@ impl RunDock {
 
     fn render_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let Active::Run(name) = &self.active else {
-            let ended = self.shell.as_ref().is_some_and(|s| s.read(cx).ended());
-            let shell = self.shell.clone();
+            // The terminals' own commands, and hiding them.
             return h_flex()
                 .gap_1()
-                .when_some(shell.filter(|_| ended), |el, shell| {
-                    el.child(
-                        Button::new("dock-restart-shell")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .label("Restart")
-                            .on_click(move |_, window, cx| shell.update(cx, |s, cx| s.restart(window, cx))),
-                    )
-                })
-                .child(Button::new("dock-close-shell")
-                .ghost()
-                .xsmall()
-                .icon(IconName::Close)
-                .tooltip("Close terminal (Ctrl+`)")
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(RunDockEvent::CloseShell))))
+                .when_some(self.shell.as_ref(), |el, shell| el.child(TerminalPanel::toolbar(shell, cx)))
+                .child(
+                    Button::new("dock-close-shell")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(Lucide::PanelBottomClose))
+                        .tooltip_with_action("Hide terminal", &crate::actions::ToggleTerminal, None)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(RunDockEvent::CloseShell))),
+                )
                 .into_any_element();
         };
         let run = self.run_of(name, cx);
@@ -517,7 +585,7 @@ impl RunDock {
 }
 
 /// `ESC [ row ; col R`: a terminal's answer to a cursor-position query.
-fn is_cursor_report(data: &[u8]) -> bool {
+pub(crate) fn is_cursor_report(data: &[u8]) -> bool {
     let Some(body) = data.strip_prefix(b"\x1b[").and_then(|b| b.strip_suffix(b"R")) else { return false };
     !body.is_empty() && body.iter().all(|b| b.is_ascii_digit() || *b == b';')
 }
@@ -614,8 +682,20 @@ impl Render for RunDock {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_cursor_report, status_label};
-    use orbit_proto::{TargetRun, TargetStatus, ThreadId};
+    use super::{is_cursor_report, primary_target, status_label};
+    use orbit_proto::{ProjectTarget, TargetKind, TargetRun, TargetStatus, ThreadId};
+
+    #[test]
+    fn the_primary_target_is_the_one_run_last() {
+        let target = |name: &str| ProjectTarget { name: name.into(), command: String::new(), kind: TargetKind::default(), url: String::new() };
+        let none: Vec<(ProjectTarget, Option<u64>)> = Vec::new();
+        assert_eq!(primary_target(&none, |at| *at), None);
+        // Nothing run yet: the first.
+        assert_eq!(primary_target(&[(target("Dev"), None), (target("Test"), None)], |at| *at), Some(0));
+        // Test ran after Dev.
+        assert_eq!(primary_target(&[(target("Dev"), Some(10)), (target("Test"), Some(20)), (target("Lint"), None)], |at| *at), Some(1));
+        assert_eq!(primary_target(&[(target("Dev"), Some(30)), (target("Test"), Some(20))], |at| *at), Some(0));
+    }
 
     #[test]
     fn cursor_reports_are_recognized() {

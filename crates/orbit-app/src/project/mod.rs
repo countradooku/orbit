@@ -5,11 +5,25 @@
 //!   ports, environment, import from the repository, archive and remove.
 //! * [`runs`] runs a project's targets in a thread's workspace: the header's
 //!   Run control, the palette's rows and the terminal dock's tabs.
+//! * [`scripts`] is the run target editor (with Test and a key of its
+//!   own) and binds the targets' keys.
+//! * [`picker`] is where a new thread works (checkout, new worktree from a
+//!   base, a previous worktree), under Home's composer.
+//! * [`worktrees`] says what deleting a thread does to its worktree, and
+//!   previews and runs the worktree cleanup policies.
+//! * [`new_project`] makes a project from scratch: a folder, git init.
+//! * [`prompt_link`] copies a draft as `orbit://new?prompt=…` and opens
+//!   such links in Home's composer.
 //! * [`GitBadge`] is a checkout's branch, ahead/behind, changes and
 //!   conflicts, as the sidebar and the thread header show them.
 
+pub mod new_project;
+pub mod picker;
+pub mod prompt_link;
 pub mod runs;
+pub mod scripts;
 pub mod settings;
+pub mod worktrees;
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
@@ -25,6 +39,56 @@ pub use runs::{RunDock, RunDockEvent};
 /// Binds the projects' keys.
 pub fn init(cx: &mut App) {
     runs::init(cx);
+    scripts::init(cx);
+    worktrees::init(cx);
+}
+
+/// Folders dropped on the sidebar become projects (each opens Home on it);
+/// files are left alone.
+pub fn add_dropped_folders(
+    app: &Entity<crate::app_state::AppState>,
+    workspace: &WeakEntity<crate::shell::Workspace>,
+    paths: &[std::path::PathBuf],
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::notification::Notification;
+    if !app.read(cx).active_entry().is_local() {
+        let message = "Projects on another computer are added from its own folders: use Add project….";
+        window.push_notification(Notification::info(message).title("Folders from this computer can’t be added there"), cx);
+        return;
+    }
+    let folders: Vec<String> = paths.iter().filter(|p| p.is_dir()).map(|p| p.display().to_string()).collect();
+    if folders.is_empty() {
+        window.push_notification(Notification::info("Drop a folder to add it as a project."), cx);
+        return;
+    }
+    for folder in folders {
+        let _ = workspace.update(cx, |workspace, cx| workspace.add_project_path(folder, window, cx));
+    }
+}
+
+/// What a new thread in `project` starts with: the project's agent and
+/// access level, else the last used agent at Settings › Agents' level, never
+/// Full ([`orbit_proto::new_thread_config`]). Reads this window's settings,
+/// which apply before the host echoes them.
+pub fn new_thread_config(app: &Entity<crate::app_state::AppState>, project: Option<ProjectId>, cx: &App) -> ThreadConfig {
+    let state = app.read(cx).state();
+    orbit_proto::new_thread_config(
+        &state.defaults,
+        project.and_then(|p| state.project_configs.get(&p)),
+        project.and_then(|p| state.project_access.get(&p).copied()),
+        crate::settings::get(cx).agents.default_access,
+    )
+}
+
+/// Whether new threads in `project` start on their own worktree: the
+/// project's choice, else Settings › Workspace's.
+pub fn worktree_by_default(app: &Entity<crate::app_state::AppState>, project: Option<ProjectId>, cx: &App) -> bool {
+    let state = app.read(cx).state();
+    let own = project.and_then(|p| state.project_configs.get(&p));
+    orbit_proto::new_thread_on_worktree(own, true, crate::settings::get(cx).workspace.worktree_by_default)
 }
 
 /// A checkout's git status in one line: branch, commits ahead and behind,
@@ -151,11 +215,12 @@ impl RenderOnce for GitBadge {
 /// The project's mark: its icon (an emoji or letters) when set, else the
 /// monogram of its name.
 pub fn mark(project: &Project, config: &ProjectConfig) -> AnyElement {
-    if config.icon.trim().is_empty() {
-        return crate::ui::Monogram::new(project.name.clone(), project.id.0).into_any_element();
-    }
     let icon = config.icon.clone();
     let letters = icon.chars().all(|c| c.is_alphanumeric());
+    // An emoji the system can't draw would leave a blank square.
+    if icon.trim().is_empty() || (!letters && !crate::emoji::drawable()) {
+        return crate::ui::Monogram::new(project.name.clone(), project.id.0).into_any_element();
+    }
     h_flex()
         .flex_none()
         .size_5()
@@ -166,17 +231,34 @@ pub fn mark(project: &Project, config: &ProjectConfig) -> AnyElement {
         .into_any_element()
 }
 
-/// A project's menu (its sidebar row): new thread, settings, open it in
-/// the user's tools, archive.
+/// Pins a project to the top of the sidebar and the pickers, or unpins it
+/// (this computer's choice).
+pub fn set_pinned(project: ProjectId, pinned: bool, cx: &mut App) {
+    crate::prefs::update(cx, |p| p.set_pinned(project.0, pinned));
+}
+
+/// "Pin project" or "Unpin project", for menus and the palette.
+pub fn pin_label(project: ProjectId, cx: &App) -> &'static str {
+    if crate::prefs::get(cx).is_pinned(project.0) { "Unpin project" } else { "Pin project" }
+}
+
+/// A project's menu (its sidebar row): new thread, settings, pin, open it
+/// in the user's tools.
 pub fn project_menu(menu: PopupMenu, project: &Project, cx: &App) -> PopupMenu {
     let (id, path) = (project.id, std::path::PathBuf::from(&project.path));
     let (editor_path, reveal_path, terminal_path) = (path.clone(), path.clone(), path);
+    let pinned = crate::prefs::get(cx).is_pinned(id.0);
     menu.item(PopupMenuItem::new("New thread").icon(Lucide::SquarePen).on_click(move |_, window, cx| {
         window.dispatch_action(Box::new(crate::sidebar::NewThreadIn { project: id.0 }), cx)
     }))
     .item(PopupMenuItem::new("Project settings…").icon(IconName::Settings2).on_click(move |_, window, cx| {
         settings::open(Some(id), window, cx)
     }))
+    .item(
+        PopupMenuItem::new(pin_label(id, cx))
+            .icon(if pinned { Lucide::PinOff } else { Lucide::Pin })
+            .on_click(move |_, _, cx| set_pinned(id, !pinned, cx)),
+    )
     .separator()
     .item(
         PopupMenuItem::new(crate::files::editor::open_label(cx))

@@ -2,7 +2,7 @@
 
 Every user-facing T3 Code feature from `docs/research/t3code.md` §1, one row each, with Orbit's status verified by reading Orbit's code. T3's known bugs (§5 and the per-section lists) are in section F at the end.
 
-**Snapshot.** Orbit's code was read on 2026-11-25 between 03:05 and 03:30, while other work was landing (`sidebar.rs`, `thread_menu.rs`, `orchestrator.rs`, `model.rs` and `wire.rs` changed during the read). Line numbers are from that snapshot and may drift by a few lines.
+**Snapshot.** Rows were last verified against Orbit's code on 2026-11-30: every P0 and P1 row the 2026-11-25 audit had open, the P2 areas that landed since (automations, preview browser, voice, CLI and MCP, issues and forge hosts, usage, SSH and WSL hosts, plugins, updates and diagnostics, onboarding, minimap, files panel), and section F.14. Rows changed that day carry the evidence in their last text column. Line numbers in locations are from that day and drift.
 
 **Path prefixes.** Orbit: `app/` = `crates/orbit-app/src/`, `core/` = `crates/orbit-core/src/`, `proto/` = `crates/orbit-proto/src/`, `net/` = `crates/orbit-net/src/`, `term/` = `crates/orbit-terminal/src/`, `orbitd/` = `crates/orbitd/`. T3 (repo-relative): `web/` = `apps/web/src/`, `srv/` = `apps/server/src/`, `desk/` = `apps/desktop/src/`, `ct/` = `packages/contracts/src/`, `sh/` = `packages/shared/src/`, `doc/` = `docs/user/`. `#nnnn` is a T3 GitHub issue.
 
@@ -12,100 +12,28 @@ Every user-facing T3 Code feature from `docs/research/t3code.md` §1, one row ea
 
 ## Summary
 
-623 feature rows (section E's 10 design-only rows are not counted).
+The table is computed from the rows by `scripts/parity-summary.sh` (run it after changing a row; `--check` fails when it is stale).
+
+<!-- summary:start -->
+623 feature rows (sections A to D).
 
 | Status | Rows | P0 | P1 | P2 |
 |---|---:|---:|---:|---:|
-| Done | 84 | 42 | 31 | 11 |
-| Partial | 129 | 11 | 82 | 36 |
-| Missing | 397 | 4 | 87 | 306 |
+| Done | 301 | 57 | 198 | 46 |
+| Partial | 66 | 0 | 2 | 64 |
+| Missing | 243 | 0 | 0 | 243 |
 | N/A | 13 | 0 | 0 | 13 |
 | **Total** | **623** | **57** | **200** | **366** |
+<!-- summary:end -->
 
-Where the gaps are:
+Where the gaps are (2026-11-30):
 
-* **P0 is mostly there.** 42 of 57 P0 rows are done: projects, threads, streaming, tools, approvals, plan mode, steer and queue, Stop, model and access, context meter, review scopes, Inbox. The 4 missing P0 rows are **drafts that survive a restart**, **saved settings**, **OS notifications**, and **failure notifications**. The 11 partial P0 rows are worktrees (library done, engine refuses), message search (engine done, no UI), base-branch diff, revert files (engine done, no UI), checkpoint pinning, question answers (no free text or multi-select), edit-from-here, scroll anchoring, error retry, row states and diff rendering.
-* **P1 is where the work is**: 82 partial and 87 missing. Most partial P1 rows are engine features with no UI yet: fork, restore, commit and PR, branches, terminal, worktrees, provider instances, search.
-* **Whole areas are missing**: pull requests and issues, text generation, terminal UI, notifications, usage page, keybinding config, additional providers (ACP, OpenCode, Pi, Cursor), preview browser, workflows, schedules, voice, SnapShot, MCP server and CLI. All except notifications, terminal and providers are P2.
-* **Section F.14 lists 13 Orbit defects** found while verifying, including checkpoint trees that `git gc` can delete, work lost on restart (queue, streaming items, pending requests, snooze timers), and no data-folder lock.
+* **P0: six rows are still partial.** Workspace selector without "previous worktree" (285), message search that neither highlights nor jumps to the message (320), no "Setting up" or guest-request row state (323), no "Scroll to end" pill (357), edit-from-here that drops attachments (367), and questions without option previews or a header (561).
+* **P1 is where the work is**, mostly UI on top of engine features that exist: worktree and script tooling, sidebar search, filter, badges and hover card, undo, timeline paging and attachments, composer chips and banners, approval decisions, the terminal drawer, git actions and PR pages, palette modes, and the settings pages, fonts and window state.
+* **Rows the 2026-11-30 audit found short of Done** although they were thought finished: 119, 120, 153, 179, 270, 332 (projects and sidebar), 372, 477, 543, 549 (timeline, composer, approvals), 631, 690, 769, 814, 923 (terminal, PRs, editor, palette, deep links). Each row says what is missing.
+* **Section F.14's defects are all fixed**, the last two (checkpoint pruning and the idle-session policy) on 2026-11-30.
 
-## Build order
-
-Ten work packages, each sized for one engineer. **WP1 runs first and alone**: it freezes the protocol additions everyone else needs and splits `orchestrator.rs` (1,500 lines) into per-area engine modules, so that **WP2–WP9 can then run in parallel without editing the same files**. WP10 runs last.
-
-Shared touchpoints are owned by one package each: `proto/*` by WP1 (later additions go through the WP1 owner); `app/main.rs` and `app/actions.rs` by WP7 (other packages export an `init(cx)` and define their own actions in their own files); `app/assets/orbit-theme.json` by WP8. Cross-package dependencies are listed per package.
-
-### WP1 — Engine foundation and state correctness (first, sequential)
-
-Fixes the defects in F.14 and unblocks every other package.
-
-* Split `core/engine/orchestrator.rs` into `core/engine/{threads,turns,agent,timers,search}.rs`, plus empty owned modules for later packages: `workspaces.rs` (WP2), `review.rs` (WP3), `forge.rs` (WP4), `files.rs` (WP6), `sessions.rs` (WP9).
-* Data-folder lock (single engine per store). Restart reconciliation: rebuild the run queue from Queued items, settle `Streaming` items as Cancelled, clear or mark stale pending requests with a notice, re-arm snooze timers. Reject `Send` on archived threads.
-* Pin turn checkpoints with `checkpoint()` refs and prune them; check `turn.interrupted` before releasing a held prompt; bounded baseline wait with "started without a baseline" notice.
-* Fix the timeline-open race (sequence the `OpenThread` reply with the feed).
-* Atomic `CreateThread { initial_message }`. Host-side storage for drafts and settings (commands and events), `ReadBlob` for large tool output.
-* Freeze the protocol additions other packages need: thread links (PRs, issues), tags, auto-settle policy, side-chat and subagent parentage, new item kinds (subagent, compaction, handoff, fork, session reset, worktree setup), context-chip type for messages, file search, worktree options on `CreateThread`.
-* Engine timers for auto-settle.
-
-Files: `proto/model.rs`, `proto/wire.rs`, `core/engine/orchestrator.rs` → `core/engine/*.rs`, `core/engine/mod.rs`, `core/store.rs`, `net/state.rs`, `app/app_state.rs`, `crates/orbit-core/src/engine/tests.rs`.
-
-### WP2 — Workspaces: worktrees, project scripts, terminal, editors
-
-Worktree per thread (selector, base-branch picker, "new thread in this worktree", recreate missing, cleanup policies, location, ports, `.worktreeinclude`), live VCS status and `WorkspaceChanged`, conflict detection, thread branch display, project scripts (model, editor dialog, Run button, setup before the agent starts, teardown), project settings panel (name, icon, scripts, remove with confirmation), terminal drawer (tabs, splits, keys, Add to chat, file links, scrollback persistence), open in editor and file manager.
-
-Files: `core/engine/workspaces.rs`, `core/git/worktree.rs`, `core/git/watch.rs`, `core/git/conflicts.rs`, `core/git/status.rs`, `core/terminal.rs`, `term/*`, `app/home.rs`, new `app/workspace_bar.rs`, new `app/terminal_panel.rs`, new `app/project_settings.rs`, new `app/editor.rs`.
-
-### WP3 — Review and checkpoints
-
-Every diff scope in the UI (any turn, base ref with remote toggle, single commit, single tool call), file tree, wrap, whitespace, hide tests, collapse all, scroll restore, live refresh, per-hunk revert, review comments sent to the agent, whole-file comments, file actions, "Revert files too" and undo restore, multi-repo patches, diff size handling.
-
-Files: `app/review.rs` → `app/review/*.rs`, `core/engine/review.rs`, `core/git/diff.rs`, `core/git/checkpoint.rs`, `proto/diff.rs`.
-Depends on: WP2 for `WorkspaceChanged` (live refresh); WP6's chip API for comments.
-
-### WP4 — Source control and forge
-
-Git actions control (commit, push, commit-push-PR, pull, publish, default-branch confirm, progress), commit dialog, PR creation linked to the thread (including agent-run `gh pr create`), PR list, detail tabs, checks, merge and review, PR watch with back-off, work on a PR, linked items, issues page and Linear, more hosts (GitLab, Forgejo, Azure, Bitbucket), commit, PR and branch-name generation with writing styles.
-
-Files: `core/engine/forge.rs`, `core/git/remote.rs`, new `core/forge/*.rs`, new `app/git_actions.rs`, new `app/pull_requests.rs`, new `app/issues.rs`.
-Depends on: WP9's one-shot text-generation API.
-
-### WP5 — Timeline
-
-Scroll-to-end pill and anchoring tests, find in thread, minimap, visit watermark, assistant hover bar (fork, reply, timestamp), cite selection, code-block actions, file links, image viewer, live elapsed counter, item inspector with full output, open diff from a tool row, subagent rows and transcript dialog, lifecycle rows (fork, handoff, compaction, new session), error Retry, usage-limit recovery banner, branch-changed banner, worktree setup card, full question panel (custom answer, multi-select, several questions), approval buttons with feedback, plan card menu, edit-from-here with "revert files too".
-
-Files: `app/thread/mod.rs`, `app/thread/rows.rs`, new `app/thread/{find,minimap,inspector,subagent,banners}.rs`.
-
-### WP6 — Composer
-
-Persisted drafts, `@` file mentions (with `core/engine/files.rs` search), `@` thread and model mentions, `$` skills, `/` command menu (with `/clear`, `/compact`, `/model`, `/side`), context chips, paste handling (images, large paste as file on request), drag and drop, attachment strip with thumbnails and retry, limits, send-key setting, queued-message panel (edit, send now, move to front), prompt history, stash, model picker favourites and search, effort keys, rich-text editing, voice input (last).
-
-Files: `app/composer.rs` → `app/composer/{mod,mentions,slash,paste,drafts,history,queue,model_picker}.rs`, `core/engine/files.rs`.
-Touchpoint: one line in `app/thread/mod.rs` (WP5) to mount the queue panel.
-
-### WP7 — Shell, navigation and attention
-
-Sidebar: multi-select and bulk actions, project filter, search, drag and drop, hover card, richer row states, PR and terminal badges, persisted shelves and width. Thread menu additions, custom snooze dialog, undo toasts. Palette modes, groups and actions. User keybindings file with live reload, `mod` on macOS, fixed keys (F2, arrows, Shift+F10), quit confirmation, next and previous in sidebar order. OS notifications (input, completion, failure) with suppression, sounds and taskbar badge. Window state, single-instance deep links, app menu.
-
-Files: `app/shell.rs`, `app/sidebar.rs`, `app/thread_menu.rs`, `app/palette.rs`, `app/actions.rs`, `app/inbox.rs`, `app/fleet.rs`, `app/main.rs`, new `app/keymap.rs`, new `app/notify.rs`.
-
-### WP8 — Settings, appearance, usage and limits
-
-Saved preferences, settings pages (General, Appearance, Chat, Diffs, Threads, Providers, Archive, Maintenance, About), confirmations, chat width, fonts and zoom, themes and theme editor, colour-blind diff palette, translations, usage page and price overrides, limits panel, storage maintenance and diagnostics.
-
-Files: `app/settings.rs` → `app/settings/*.rs`, `app/theme.rs`, `app/assets/orbit-theme.json`, `app/ui.rs`, `app/format.rs`, new `app/usage.rs`, new `core/usage.rs`.
-
-### WP9 — Providers and sessions
-
-ACP driver and registry (then Grok, Kiro, fx, Antigravity flavours), OpenCode, Pi, Cursor; provider instances (binary, args, env, config dir, custom models), several accounts, idle-session policy, provider switch with a portable handoff, `/clear` as a fresh session, compaction controls, emitting subagent, compaction and handoff items, one-shot text generation API, provider update checks, MCP sign-in, login-shell PATH capture.
-
-Files: `core/provider/**`, `core/engine/sessions.rs`, new `core/provider/{acp,opencode,pi,cursor}/`, new `core/provider/oneshot.rs`.
-
-### WP10 — Remote, automation and extended surfaces (last)
-
-Host management UI (pairing link or QR, several hosts, SSH and WSL one-click hosts, authorised clients, revoke), background service, MCP server and `orbit` CLI, scheduled tasks, workflows, preview browser, SnapShot, voice back end, update flow.
-
-Files: `net/client.rs`, `net/server.rs`, `net/lib.rs`, `orbitd/src/main.rs`, new `crates/orbit-cli/`, new `core/automation/*.rs`, new `core/mcp/*.rs`, new `app/hosts.rs`, new `app/preview/*.rs`.
-Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
+The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity-prompt.md); each package updates its own rows here when it lands.
 
 ---
 
@@ -116,8 +44,8 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
 | Project record persisted on the host (id, name, path, order) | ct/project.ts, srv/project/ProjectService.ts | Done | proto/model.rs:14, core/engine/orchestrator.rs:617, core/store.rs:1 | Small meta log, not an event store that reached 33 GB (#28903). | P0 |
-| Per-project default model | ct/project.ts (`defaultModelSelection`) | Missing | | A project default wins over "last used", shown in the composer so it never surprises. | P1 |
-| Per-project default workspace mode (local or worktree) | ct/project.ts (`defaultThreadEnvMode`) | Missing | | One setting, honoured by every entry point (home, palette, prompt link, schedule). | P1 |
+| Per-project default model | ct/project.ts (`defaultModelSelection`) | Done | proto/workspace.rs (`new_thread_config`), app/project/mod.rs (`new_thread_config`), app/project/settings.rs (`agent_field`), app/home.rs, app/palette/commands.rs, app/forge/mod.rs, app/automations/mod.rs, bots/hub.rs, cli/exec.rs, cli/forge.rs, cli/automation.rs | Settings › Projects › New threads › Agent and model: a menu of each installed agent’s models, Last used, or the last used model with its options, with a reset. One rule (`orbit_proto::new_thread_config`) gives every new thread in a project its agent: Home, the palette’s new worktree thread, issues and pull requests (also `orbit pr checkout`, `pr fix-checks` and `issue start`), new automations and recipes (also `orbit automation create`), chat bots and `orbit new`. Side chats keep their parent’s agent; an automation keeps the agent it was saved with. | P1 |
+| Per-project default workspace mode (local or worktree) | ct/project.ts (`defaultThreadEnvMode`) | Done | proto/workspace.rs (`new_thread_on_worktree`), app/project/mod.rs (`worktree_by_default`), app/project/settings.rs, app/home.rs, app/forge/mod.rs | Settings › Projects › New threads › Start on a worktree (As in Settings › Workspace, Always, Never). Home’s workspace picker and starting from an issue follow it; the palette has its own New thread in a new worktree. Automations keep the place they were saved with (their own target). | P1 |
 | Logical project grouping by repository identity (repository / repository_path / separate) | client-runtime/state/projectGrouping.ts, web/sidebarProjectGrouping.ts | Missing | | Worktrees and clones of one repo fold under one project automatically. | P2 |
 | Per-checkout grouping override | web/components/settings/ProjectSettingsPanel.tsx:90-145 | Missing | | Override lives on the checkout row, no separate settings maze. | P2 |
 | Checked-in project file (icon, workspace mode, submodules, ignoreRepositories, worktreeLayout, sparse patterns, scripts) | ct/t3ProjectFile.ts, srv/project/T3ProjectFileLoader.ts | Missing | | Read an `orbit.toml`, and also read `t3.json` so teams can switch without rewriting config. | P2 |
@@ -138,9 +66,9 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Open WSL folder | web/components/CommandPalette.tsx | Done | app/hosts/add.rs, app/hosts/browse.rs | Add host › WSL, then Add project browses the distro's folders. | P1 |
 | Unarchive a project from the palette | web/components/CommandPalette.tsx | Missing | | | P2 |
 | Add project to another machine (clone there, copy up to 200 ignored files) | web/components/AddProjectToMachineDialog.tsx, web/lib/addProjectToMachine.ts:25-28 | Missing | | | P2 |
-| Drop a folder on the sidebar to add it | web/components/sidebar/SidebarFolderDrop.tsx | Missing | | | P1 |
+| Drop a folder on the sidebar to add it | web/components/sidebar/SidebarFolderDrop.tsx | Done | app/sidebar.rs:1201, app/project/mod.rs:43 | Dropping folders anywhere on the sidebar adds each as a project and opens Home on it; files are ignored with a notice, and a remote host says to use Add project… instead. | P1 |
 | Dropped files on the sidebar rejected with guidance | web/components/sidebar/SidebarFolderDrop.tsx | Missing | | Offer to attach to the hovered thread instead of only refusing. | P2 |
-| Welcome-page import: scan Claude Code / Codex / Pi history for active repos | web/components/onboarding/WelcomePage.tsx, srv/project/AgentSessionScanner.ts:85-92 | Missing | | Import is the top migration path (#330, #207 import existing sessions). | P1 |
+| Welcome-page import: scan Claude Code / Codex / Pi history for active repos | web/components/onboarding/WelcomePage.tsx, srv/project/AgentSessionScanner.ts:85-92 | Done | app/onboarding/import.rs:34, core/engine/workspaces/history.rs:52 | The first-run project step lists repositories Claude Code, Codex and Pi worked in during the last month (read-only `FindRepos`; worktrees count as their main checkout, known projects left out), with agents and age; nothing is preselected, Add adds the picked ones. | P1 |
 | Import review: pre-checked candidates, Select all / none, clones grouped, 200 messages per conversation | srv/project/AgentSessionImporter.ts, doc/welcome-page.md | Missing | | Keep full history by reference to the provider's own files instead of truncating to 200 messages. | P2 |
 | Reopen the welcome page from Settings / About | web/components/onboarding/FirstRunGate.tsx | Done | app/onboarding/mod.rs, app/onboarding/flow.rs | First run detects agents (exact install and sign-in steps), theme with a live preview, a project by folder or clone, and a first task; Settings › About › Run setup again; an activation checklist on Home. | P2 |
 | Native fork of imported Claude sessions (history worker) | srv/claudeHistoryWorker.ts | Missing | | | P2 |
@@ -150,14 +78,14 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Project settings panel (name with reset to default) | web/components/settings/ProjectSettingsPanel.tsx | Partial | proto/wire.rs:129 (`UpdateProject`), core/engine/orchestrator.rs:548 | Engine command exists; no UI. | P1 |
-| Remove a project (entries and threads; files never touched) | srv/project/ProjectService.ts:777 | Partial | core/engine/orchestrator.rs:555 | Engine deletes every thread with no UI and no confirmation; T3 refuses without `force`. Target: confirm with the thread count, offer archive instead. | P1 |
+| Project settings panel (name with reset to default) | web/components/settings/ProjectSettingsPanel.tsx | Done | app/project/settings.rs | Settings › Projects edits the name (its row reset puts back the folder’s name), icon, base branch, the New threads section (worktree, agent and model, access, each with a reset), scripts, run targets, files, ports and environment. | P1 |
+| Remove a project (entries and threads; files never touched) | srv/project/ProjectService.ts:777 | Done | app/project/settings.rs:272, core/engine/orchestrator.rs:787 | "Remove project…" states the thread count, says files are untouched, offers "Archive instead". | P1 |
 | Remove one checkout / remove the project on every machine | web/components/settings/ProjectSettingsPanel.tsx | Missing | | | P2 |
 | Settings scope sentence ("Applying settings for {project} on {env}", Mixed, Reset all) | web/components/settings/SettingsScopeSentence.tsx, SettingInheritance.tsx | Missing | | | P2 |
 | Project icon override (Lucide, emoji, monogram, custom image) | web/components/settings/ProjectIconPickerDialog.tsx | Missing | | | P2 |
 | Project icon auto-detection (favicon candidates, `<link rel=icon>`) | srv/project/ProjectFaviconResolver.ts:41-80 | Missing | | Detected once on add and on file-watch change, not per render. | P2 |
 | Two-letter monogram fallback with palette colour | web/components/ProjectMonogram.tsx | Missing | | | P2 |
-| Pin a project (sorts first in pickers and sidebar) | web/components/ProjectPinButton.tsx | Missing | | | P2 |
+| Pin a project (sorts first in pickers and sidebar) | web/components/ProjectPinButton.tsx | Done | app/prefs.rs (`pinned_projects`), app/sidebar.rs, app/palette/commands.rs | Pin or Unpin project from the project’s menu or the palette; pinned projects come first in the sidebar, Home’s picker and the palette, with a pin in the row’s last slot. Kept per computer. | P2 |
 | Manual project order | client settings `sidebarProjectSortOrder=manual` | Partial | proto/model.rs:14 (`order`) | Field exists, no reorder UI. Manual order broke in T3 (#27062); keep it in the host record. | P2 |
 | Archive a project (hidden from pickers, data kept) | ct/project.ts (`archivedAt`) | Missing | | | P2 |
 | Multi-repo projects (repos one or two levels down) | doc/multi-repo-projects.md, web/components/settings/ProjectRepositoriesSettings.tsx | Missing | | #1453 (33 reactions); one review across repos. | P2 |
@@ -169,17 +97,17 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Script model (name, command, icon) | ct/project.ts:26-48 | Partial | proto/model.rs:28 (`ProjectScripts { setup, teardown, run }`) | Model only; no icon, no UI. | P1 |
-| Run a script automatically on worktree creation | ct/project.ts (`runOnWorktreeCreate`) | Partial | core/git/worktree.rs:175 | Setup script runs inside `create_worktree`, which the engine never calls. | P1 |
-| "Wait for it to finish before the agent starts" | web/components/projectScriptEditor.tsx | Missing | | The held-prompt mechanism (core/engine/orchestrator.rs:933) can gate on setup too. | P1 |
+| Script model (name, command, icon) | ct/project.ts:26-48 | Done | proto/workspace.rs:107, app/project/scripts.rs:86 | Run targets have a name, command, kind (its icon: dev server, tests, lint, build, other) and an address; the key is per computer (`ShellPrefs::target_keys`), since `ProjectConfig` is logged. | P1 |
+| Run a script automatically on worktree creation | ct/project.ts (`runOnWorktreeCreate`) | Done | core/engine/orchestrator.rs:959, core/git/worktree.rs:281 | Creating a worktree thread runs the project's Setup script; failure is posted as a warning. | P1 |
+| "Wait for it to finish before the agent starts" | web/components/projectScriptEditor.tsx | Done | core/engine/orchestrator.rs:953, core/engine/orchestrator.rs:693 | Thread stays Starting through setup; messages queue and start on WorktreeReady. Always on. | P1 |
 | Run on settle / stop on settle | ct/project.ts (`runOnSettle`, `stopOnSettle`) | Missing | | | P2 |
 | Preview URL per script, open preview automatically | ct/project.ts (`previewUrl`, `autoOpenPreview`) | Missing | | Use the worktree's own port block so URLs never collide. | P2 |
 | Import scripts from the checked-in project file | web/components/settings/ProjectActionsSettings.tsx | Missing | | | P2 |
 | Environment-level default script list with per-project override and reset | web/components/settings/useProjectScriptSettings.ts | Missing | | | P2 |
-| Top-bar "Run {name}" button with dropdown, add, edit, delete | web/components/ProjectScriptsControl.tsx | Missing | | | P1 |
-| Script editor dialog (name, icon, command with Test, keybinding, validation messages) | web/components/projectScriptEditor.tsx | Missing | | | P1 |
+| Top-bar "Run {name}" button with dropdown, add, edit, delete | web/components/ProjectScriptsControl.tsx | Done | app/project/runs.rs (`header_control`, `primary_target`), app/thread/header.rs | "Run {target}" for the target run last in the thread (else the first), and its key, with a dropdown: each target with its state, Restart, Add run target…, Edit ▸ (the editor, which also deletes) and Project settings…; a project with no targets shows "Add run target…" (Orbit says "run target" where T3 says "action"). Icons only in a narrow header. | P1 |
+| Script editor dialog (name, icon, command with Test, keybinding, validation messages) | web/components/projectScriptEditor.tsx | Done | app/project/scripts.rs:86, core/engine/workspaces/try_command.rs:33 | Name, icon, command with Test (runs it once in the project folder with its env and a free PORT; shows output and exit code, or stops a server after 8 s and shows what it printed), address, a recorded per-target key with clash checks, and validation under each field. | P1 |
 | Per-script keybinding (`script.<id>.run`) | sh/keybindings.ts | Missing | | | P2 |
-| Setup runner in a terminal with completion sentinel and 400-char line cap | srv/project/ProjectSetupScriptRunner.ts:138-183 | Partial | core/git/worktree.rs:11 (line-by-line output, 8 KiB tail) | Runs outside a terminal; target: run in the thread's terminal tab with exit code, no sentinel parsing. | P1 |
+| Setup runner in a terminal with completion sentinel and 400-char line cap | srv/project/ProjectSetupScriptRunner.ts:138-183 | Done | core/engine/workspaces/worktrees.rs:259, app/project/runs.rs:298 | Setup runs as the "Worktree setup" run in an engine-owned terminal; the thread's dock opens on its tab, the exit code shows there (and as a notice when it fails), and it can be re-run or skipped. No sentinel parsing. | P1 |
 | Scripts refused for a worktree an agent requested below Full access | srv/project/WorktreeSetupTracker.ts | Missing | | | P2 |
 | Teardown script on worktree removal | ct/t3ProjectFile.ts (`worktreeLayout.remove`) | Partial | core/git/worktree.rs:265 | Library only. | P2 |
 
@@ -189,26 +117,26 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 |---|---|---|---|---|---|
 | New thread (`mod+n`) | web/components/Sidebar.logic.ts:816-852, sh/keybindings.ts:113-116 | Done | app/actions.rs:28, app/shell.rs:145, app/home.rs:82 | No picker step: one key, then type; picker is inline in the header. T3 view transitions lagged seconds (#440). | P0 |
 | Project picker when several projects are open | web/components/Sidebar.logic.ts:816 | Done | app/home.rs:135 | Defaults to the most recently used project (app/home.rs:68). | P0 |
-| New thread in the current project (`chat.newLocal`) | sh/keybindings.ts | Partial | app/sidebar.rs:281 (project row button), app/palette.rs:91 | Reachable by mouse and palette, no key. | P1 |
+| New thread in the current project (`chat.newLocal`) | sh/keybindings.ts | Done | app/actions.rs (NewThreadHere), app/shell.rs, app/sidebar.rs (project header +) | `mod-shift-n` starts a thread in the open thread's project (Home otherwise); the project header's + (on hover), its menu and the palette too. | P1 |
 | New thread without a project (scratch) | sh/keybindings.ts (`chat.newWithoutProject`) | Done | app/home.rs:151, core/engine/orchestrator.rs:871 | | P1 |
 | New thread inherits the last used model, options, mode and access | web/components/Sidebar.logic.ts | Done | core/engine/orchestrator.rs:669, app/home.rs:45 | Fixes #6508 by design: defaults are host state. | P0 |
-| Draft promoted to a real thread without losing the view | web/routes/_chat.draft.$draftId.tsx | Partial | app/home.rs:82-117 | Text is restored on failure, attachments are not. T3's #27443 (69 comments, empty thread view) cannot happen: the thread is created before the first send. | P1 |
-| Drafts persisted per thread (text, attachments, model, context) across restarts | web/composerDraftStore.ts:119 | Missing | app/shell.rs:33 (only 6 live views keep composer state) | Persist on the host atomically; switching through 7 threads loses a draft today. Losing a prompt is a top complaint (Crystal #183). | P0 |
+| Draft promoted to a real thread without losing the view | web/routes/_chat.draft.$draftId.tsx | Done | app/home.rs (start), core/engine/side.rs (begin_thread) | One `Command::BeginThread` makes the thread and sends its first message; a failure puts text and attachments back in the composer and leaves no thread. T3's #27443 (empty thread view) cannot happen. | P1 |
+| Drafts persisted per thread (text, attachments, model, context) across restarts | web/composerDraftStore.ts:119 | Done | core/engine/drafts.rs:19, app/composer/drafts.rs:25, app/home.rs:45 | Text and attachments (context refs too) are kept on the host as DraftSaved, saved 400 ms after an edit and on blur, restored on open; the model rides on the thread config or SetDefaults. | P0 |
 | "Unsent draft" rows in the sidebar | web/components/sidebar/SidebarDraftBlock.tsx | Missing | | | P2 |
 | Discard draft with Undo (restores text and attachments) | web/components/sidebar/SidebarThreadUndoNotice.tsx | Missing | | | P2 |
 | Draft menu: copy path / branch, project settings, discard | web/components/threadActionMenu.logic.ts:35-93 | Missing | | | P2 |
 | Home opens a draft in the most recent project | web/routes/_chat.index.tsx | Done | app/home.rs:68 | | P1 |
-| Background send (`mod+enter` on a draft starts it and opens a fresh draft) | sh/keybindings.ts (`composer.sendBackground`) | Missing | | Keeps workspace mode and base branch for the next draft. | P1 |
+| Background send (`mod+enter` on a draft starts it and opens a fresh draft) | sh/keybindings.ts (`composer.sendBackground`) | Done | app/composer/send.rs:49, app/home.rs:162 | Ctrl+Enter on Home's draft (when Enter is the send key) and Ctrl+Alt+Enter with any send key start the thread without opening it; the draft clears and keeps the agent, workspace choice and base branch; a note opens the thread. A Ctrl-click on Send does the same. | P1 |
 | Multi-model fan-out (one thread and one worktree per selected model) | web/components/chat/useMultipleModelSend.ts | Missing | | Add a side-by-side diff comparison of the results (best-of-N request). | P2 |
-| Thread and first run created atomically | ct/orchestrationV2.ts:3312-3357 | Partial | app/home.rs:90-111 | Two calls (`CreateThread`, then `Send`); a failed send leaves an empty thread. Target: `CreateThread { initial_message }`. | P1 |
+| Thread and first run created atomically | ct/orchestrationV2.ts:3312-3357 | Done | core/engine/side.rs (begin_thread), proto/wire.rs (ThreadBegin), app/home.rs | `Command::BeginThread { project, config, place, text, attachments }`: validated first, and a message that can't be sent removes the thread (worktree and all). Engine test `a_thread_begins_with_its_first_message_or_not_at_all`. | P1 |
 | Scratch threads get their own folder | srv/project/ManagedProjectFolders.ts:135-160 | Done | core/engine/orchestrator.rs:878 | | P1 |
 | Scratch threads hide branch, diff and worktree controls | web/components/threadActionMenu.logic.ts | Partial | core/engine/orchestrator.rs:175 | Review still offered and fails with a message. | P2 |
 | Scratch folder kept when the thread is deleted | srv/project/ManagedProjectFolders.ts | Partial | core/engine/orchestrator.rs:729 | Kept only because nothing deletes it; no way to find or clean it. | P2 |
 | "Turn into project" (promote scratch folder in place, moves sibling threads) | srv/project/ScratchThreadPromotion.ts | Missing | | | P2 |
-| Prompt links `/new?prompt=&repo=&provider=&model=&pr=` (never auto-send) | sh/promptLinks.ts, doc/prompt-links.md | Missing | | `orbit://new?...` deep link through the single-instance handler. | P2 |
-| Prompt-link sanitising (8,000 chars, invisible and tag characters stripped with warning) | sh/promptLinks.ts | Missing | | | P2 |
+| Prompt links `/new?prompt=&repo=&provider=&model=&pr=` (never auto-send) | sh/promptLinks.ts, doc/prompt-links.md | Partial | app/instance.rs (`PromptLink`), app/project/prompt_link.rs, app/home.rs (`open_prompt_link`), docs/CLI.md (Links) | `orbit://new?prompt=…&project=…&agent=…&model=…` through the single-instance handler (`orbit-desktop <link>`): fills Home’s composer, picks the project (by name or folder), agent and model this Orbit has, says what it doesn’t, strips invisible characters, never sends or changes access. Copy prompt link in the palette. No `pr=` (a link names a project, not a GitHub repository), and `orbit://` isn’t registered with the OS (row on deep links). | P2 |
+| Prompt-link sanitising (8,000 chars, invisible and tag characters stripped with warning) | sh/promptLinks.ts | Done | app/instance.rs (`PromptLink::parse`), app/project/prompt_link.rs (`resolve`) | Zero-width, direction-mark, BOM and tag characters are stripped and a notice says so; a prompt with nothing visible or over 16,000 characters (Orbit’s limit, not 8,000) isn’t opened. | P2 |
 | Thread link with `?prompt=` fills that composer, asks before replacing a draft | web/components/promptLinks/* | Missing | | | P2 |
-| Copy prompt link (palette and per message, optionally with repo and model) | web/components/CommandPalette.tsx | Missing | | | P2 |
+| Copy prompt link (palette and per message, optionally with repo and model) | web/components/CommandPalette.tsx | Partial | app/project/prompt_link.rs (`copy_from_draft`), app/palette/commands.rs | The palette copies the open composer’s draft as a link, alone, with the project and model, or from a project’s submenu. No per-message Copy prompt link in the timeline. | P2 |
 | Hosted-app "where to open" chooser for prompt links | web/components/promptLinks/* | N/A | | Only exists for T3's hosted web app. | P2 |
 | Copy thread reference (`mod+shift+c`, copies the PR URL when one is open) | web/components/Sidebar.tsx:2910-2914 | Partial | app/thread_menu.rs:165 (Copy thread ID) | | P2 |
 | Pasted thread link becomes a thread chip | web/components/composerInlineTokenPaste.ts | Missing | | | P2 |
@@ -225,15 +153,15 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Inline rename by double-click or F2 | doc/keybindings.md | Missing | | | P2 |
 | Thread-title instructions per environment or project | Settings → Threads → Text generation | Missing | | | P2 |
 | Title links resolve issue and PR refs | srv/textGeneration/ThreadTitleLinks.ts | Missing | | | P2 |
-| Fork from this response | web/components/chat/TimelineAssistantRows.tsx:126-170 | Partial | core/engine/orchestrator.rs:752 | Engine resumes the provider's own history at the fork point; no button. #1404 (34 reactions). | P1 |
+| Fork from this response | web/components/chat/TimelineAssistantRows.tsx:126-170 | Done | app/thread/rows.rs:828, core/engine/orchestrator.rs:1113 | "Fork from here" on replies (button and menu); ForkThread resumes provider history at that point. | P1 |
 | Fork strategies: native fork or portable context handoff | ct/orchestrationV2.ts:226-250 | Partial | core/provider/claude.rs:313-315, core/provider/codex/session.rs:891 | Native only. | P2 |
 | Merge a fork back into its parent | ct/orchestrationV2.ts:3759-3776 | Missing | | | P2 |
 | Fork while the source is still running | ct/orchestrationV2.ts (`canForkWhileSourceRunning`) | Missing | | | P2 |
-| Side chats (`/side`, `/btw`): hidden thread in a side panel with its own composer | web/components/chat/useSideChat.ts, doc/thread-sidebar.md | Missing | | Inherit the parent's access level (T3 #28110, #29966 ignored it). | P1 |
+| Side chats (`/side`, `/btw`): hidden thread in a side panel with its own composer | web/components/chat/useSideChat.ts, doc/thread-sidebar.md | Done | core/engine/side.rs, app/thread/side.rs, app/composer/menu.rs, app/inbox.rs | `/side` or `/btw` (slash menu, or typed) starts a hidden child thread (`Thread::side`) that resumes the parent's latest finished turn in a new session, in the same folder, with the same agent, model, **access level** and mode (engine test `a_side_chat_inherits_the_parents_access_and_stays_out_of_lists`; T3 #28110, #29966); `/side` with no question opens an empty one to ask in (`Command::OpenSideChat`). Shown in a panel at the thread's right with its own composer; left out of the sidebar, Fleet, palette, search and notifications. Its approvals and questions are Inbox cards titled "Side chat · <thread>" that count toward the badge and Next thread that needs you, and open as the thread with the panel on that chat (2026-12-01, `inbox::tests::a_side_chat_card_names_its_thread_and_opens_it`). | P1 |
 | Link a side chat into the parent ("Add to chat", @-mention) | web/components/chat/useSideChat.ts | Missing | | | P2 |
-| Unused side chat deleted on close; parent archive or delete cascades | doc/thread-sidebar.md | Missing | | | P2 |
+| Unused side chat deleted on close; parent archive or delete cascades | doc/thread-sidebar.md | Done | core/engine/side.rs (`close_side_chat`, `archive_side_chats`, `restrict_side_chats`), core/engine/orchestrator.rs (`patch_thread`, `delete_thread_with`), app/thread/side.rs | Closing the panel on a side chat nothing was said in deletes it (`Command::CloseSideChat`), and one a crash left behind goes at the next start; archiving the parent archives its side chats and unarchiving brings them back; deleting it deletes them. A parent's lowered access or plan mode reaches its side chats; what it is granted later does not. Engine tests in core/engine/tests/side.rs (2026-12-01). | P2 |
 | Open subagent, side and linked threads in a side panel or main view (`sideThreadOpenTarget`) | web/routes/_chat.linked.*.tsx | Missing | | | P2 |
-| Provider switch mid-thread with a budgeted portable handoff | doc/portable-handoffs.md | Missing | | Changing the provider in the composer today sends `Configure` to the old provider's live session (core/engine/orchestrator.rs:720); needs a real handoff. | P1 |
+| Provider switch mid-thread with a budgeted portable handoff | doc/portable-handoffs.md | Done | core/engine/sessions.rs:153, app/thread/rows.rs:540 | Switching instance ends the session and prepends a 6,000-token handoff; the timeline shows a handoff notice. | P1 |
 
 ### Threads: lifecycle (pin, settle, snooze, archive, delete, unread)
 
@@ -253,44 +181,44 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Settling closes idle terminals and runs on-settle scripts | doc/thread-sidebar.md | Missing | | | P2 |
 | Offline settle queued as "Pending / Waiting to sync" | web/components/Sidebar.logic.ts | Missing | | | P2 |
 | Older settled threads paged (50 per page, retry) | web/components/Sidebar.tsx | Done | app/sidebar.rs:69, :505 | Thread records are tiny and the list is virtualised, so no paging is needed; T3 froze for a minute at 13k threads (#25823). | P2 |
-| Snooze presets (1 h, 3 h, this evening, tomorrow 09:00, Monday 09:00) | web/components/Sidebar.snooze.ts | Partial | app/thread_menu.rs:24, core/engine/orchestrator.rs:707-719 | Wake timer is an in-memory sleep, not re-armed after restart: a snoozed thread never wakes by itself after Orbit restarts. | P1 |
+| Snooze presets (1 h, 3 h, this evening, tomorrow 09:00, Monday 09:00) | web/components/Sidebar.snooze.ts | Done | app/thread_menu.rs:24, core/engine/status.rs:244 | 1 h, 3 h, this evening, tomorrow 09:00, Monday 09:00; timers re-armed at start and caught up after sleep. | P1 |
 | Past "today" presets hidden; stale pick reported | web/components/Sidebar.snooze.ts | Partial | app/thread_menu.rs:36, core/engine/orchestrator.rs:708 | A past time is silently ignored instead of reported. | P2 |
 | Editable snooze presets (Settings → Threads → Snooze options) | web/components/settings/SnoozePresetsSettings.tsx | Missing | | | P2 |
-| Custom snooze (date/time or duration dialog) | web/components/CustomSnoozeDialog.tsx | Missing | | | P1 |
+| Custom snooze (date/time or duration dialog) | web/components/CustomSnoozeDialog.tsx | Done | app/thread_menu.rs (custom_snooze) | "Custom…" in the thread menu and the bulk bar: a length ("2h 30m", "90m", "3d") or a date and time picker, with a live "Wakes Tue 14:30 · in 2h 30m" line. | P1 |
 | Snoozed thread keeps running, hidden in the Snoozed shelf | web/components/Sidebar.snooze.ts | Done | app/sidebar.rs:58 | | P1 |
 | Early wake on approval, question, failure or user message | doc/thread-sidebar.md | Done | core/engine/orchestrator.rs:1336, :1173, :838 | | P1 |
 | "Woke" badge, cleared when seen | web/components/ThreadStatusIndicators.tsx | Done | app/sidebar.rs:325, core/engine/orchestrator.rs:695 | | P2 |
 | Wake now | thread action menu | Done | app/thread_menu.rs:134 | | P2 |
 | Snooze until the usage limit resets | doc/thread-sidebar.md | Done | app/thread_menu.rs:150 | | P2 |
 | Archive and unarchive | `thread.archive` | Done | app/thread_menu.rs:180, app/sidebar.rs:151 | | P1 |
-| Archived threads refuse new messages (from users, agents and schedules) | doc/thread-sidebar.md | Missing | core/engine/orchestrator.rs:811 | `Send` does not check `archived`; same class as T3 #41220 (messages accepted on archived threads start live turns). | P1 |
+| Archived threads refuse new messages (from users, agents and schedules) | doc/thread-sidebar.md | Done | core/engine/orchestrator.rs:1183, core/engine/timeline.rs:19, app/composer/mod.rs:812 | send/retry reject archived threads; schedules skip them; composer says "This thread is archived". (edit_and_resend deletes later items before the check: see 367.) | P1 |
 | Optional archive confirmation | ct/settings.ts (`confirmThreadArchive`) | Missing | | Undo toast instead of a confirm. | P2 |
-| Archived threads list (Unarchive / Delete) | web/components/settings/ArchivedThreadsPanel.tsx | Partial | app/palette.rs:38 | Archived threads are reachable only through the palette. | P2 |
+| Archived threads list (Unarchive / Delete) | web/components/settings/ArchivedThreadsPanel.tsx | Partial | app/palette/commands.rs | Archived threads are reachable only through the palette. | P2 |
 | Delete with confirmation; history really deleted | web/hooks/useThreadActions.ts:538-640 | Done | app/thread_menu.rs:86, core/engine/orchestrator.rs:729, core/store.rs:452 | Log, unreferenced blobs and checkpoint refs go; T3 V2 kept every event (#17845, 20 comments). | P1 |
-| Delete the thread's worktree too when nothing else uses it | web/hooks/useThreadActions.ts:595-609 | Missing | | One dialog with a checkbox; Cancel cancels everything (T3's second dialog's Cancel did not). | P1 |
+| Delete the thread's worktree too when nothing else uses it | web/hooks/useThreadActions.ts:595-609 | Done | core/engine/orchestrator.rs:1020, app/project/worktrees.rs:34 | Deleting follows the "With its thread" policy and never removes a worktree another thread works in, nor (by the policy) one with uncommitted changes; the delete dialog says what happens to the worktree (and its uncommitted files) with a checkbox to keep or remove it, unticked when removing would lose changes, and Cancel cancels everything. | P1 |
 | After delete, go to the newest active thread in the project | web/components/Sidebar.logic.ts:1336-1380 | Partial | app/shell.rs:65-72 | Goes to Home. | P2 |
-| Deleting a thread deletes its side chats and the schedules that post into it | web/hooks/useThreadActions.ts | Missing | | | P2 |
-| Undo toast for unpin, settle, snooze, archive, discard (5 s) and `mod+z` | web/components/sidebar/SidebarThreadUndoNotice.tsx | Missing | | | P1 |
+| Deleting a thread deletes its side chats and the schedules that post into it | web/hooks/useThreadActions.ts | Done | core/engine/orchestrator.rs (`delete_thread_with`), app/project/worktrees.rs (`delete_extras`), app/sidebar.rs (`bulk_delete`) | Deleting a thread deletes its side chats and the automations that continue it (`RunTarget::Thread`), which would only skip from then on; the delete confirmation names each side chat and automation, the bulk one counts them (2026-12-01, engine test `deleting_a_thread_removes_the_automations_that_continue_it`). | P2 |
+| Undo toast for unpin, settle, snooze, archive, discard (5 s) and `mod+z` | web/components/sidebar/SidebarThreadUndoNotice.tsx | Done | app/undo.rs, app/thread_menu.rs, app/sidebar.rs, app/inbox.rs | Settle, snooze, archive, unpin and a discarded draft leave an undo notice from the sidebar (row, bulk bar), the thread menu and the Inbox; `mod-z` outside text undoes the latest. Its 5 s count only while the window is in front (GPUI Kit's own autohide keeps counting in the background). | P1 |
 | Unread / read watermark | web/uiStateStore.ts | Done | core/engine/orchestrator.rs:796, :1179, app/app_state.rs:141 | | P0 |
 | Mark unread (only after a finished run, while idle) | `thread.mark-unread` | Done | app/thread_menu.rs:159 | | P2 |
 | "Done" dot for finished and unseen | web/components/Sidebar.logic.ts:769-792 | Done | app/ui.rs:91 | | P0 |
 | Thread tags and "hide tagged threads" (also mutes their notifications) | ct/threadTags.ts | Missing | | Give tags a UI; T3's are server-only and unreachable. | P2 |
-| PR for the thread's branch linked automatically; Link / Unlink | web/components/pullRequest/linkedThreads.ts | Missing | | | P1 |
+| PR for the thread's branch linked automatically; Link / Unlink | web/components/pullRequest/linkedThreads.ts | Done | core/engine/links.rs, app/forge/links.rs | The branch's pull request is found when the ship state or links are read; an open one wins over a merged one and a newer one replaces the old, so a reused branch never stays tied to a merged pull request (#4970). Link by number or address and Unlink (hand-made links) from the header's link panel (`ForgeCommand::Link` / `Unlink`). | P1 |
 | Linked issues badge | web/components/ThreadStatusIndicators.tsx | Missing | | | P2 |
 
 ### Worktrees per thread
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Workspace selector: current checkout / new worktree / previous worktree | web/components/BranchToolbarEnvModeSelector.tsx | Partial | core/git/worktree.rs:175, core/engine/orchestrator.rs:655 | Library is complete (ports, `.worktreeinclude`, setup), but `CreateThread { worktree: true }` returns "Worktrees are not available in this build" and Home always sends `false` (app/home.rs:90). | P0 |
+| Workspace selector: current checkout / new worktree / previous worktree | web/components/BranchToolbarEnvModeSelector.tsx | Done | app/project/picker.rs:247, core/engine/workspaces/worktrees.rs:122 | Home's composer picks Current checkout, New worktree (from a searchable base branch) or Previous worktree ▸ (the project's live worktrees with branch, age and uncommitted changes); `CreateThreadAt` starts the thread there. | P0 |
 | Workspace / branch / previous-worktree shortcuts (`mod+shift+x/g/l`) | sh/keybindings.ts | Missing | | | P2 |
-| "New thread in this worktree" / "New thread on {branch}" | web/components/BranchToolbar.tsx | Missing | | | P1 |
-| Searchable base-branch picker with lazy ref loading | web/components/WorktreeBaseBranchPicker.tsx | Partial | core/engine/orchestrator.rs:280, core/git/status.rs:127 | `Branches` command exists; no UI. | P1 |
+| "New thread in this worktree" / "New thread on {branch}" | web/components/BranchToolbar.tsx | Done | app/thread_menu.rs:111, app/shell.rs:952 | In the thread menu and the palette (`NewThreadFrom`): a thread sharing the worktree, or a new worktree whose branch starts from the thread's branch. | P1 |
+| Searchable base-branch picker with lazy ref loading | web/components/WorktreeBaseBranchPicker.tsx | Done | app/project/picker.rs:196 | Choosing New worktree loads the project's branches once (a spinner meanwhile) into a searchable select beside the choice; empty follows the project's base branch. | P1 |
 | Multi-repo worktree picker (checklist, remembered per project) | web/components/WorktreeRepositoriesControl.tsx | Missing | | | P2 |
 | Approval of checked-in worktree commands (exact text, revoke, 10 min timeout) | web/components/WorktreeLayoutApprovalDialogHost.tsx, srv/workspace/LayoutCommandApprovals.ts | Missing | | | P2 |
 | Branch naming: static prefix / model-chosen / custom instructions | web/components/settings/BranchNamingSettings.tsx | Missing | | No hard-coded prefix (#272). | P2 |
-| Missing worktree folder recreated on the next turn, setup re-run | srv/workspace/restoreMissingWorktree.ts | Missing | | Covers #19124 (thread cannot start after merge removed its worktree) and #24154. | P1 |
-| Cleanup policies (inactive days, after settle, after merge, unchanged and settled, with thread) | srv/storageCleanup.ts | Partial | core/git/worktree.rs:265 | Removal deletes the branch the worktree has now (#17813); no policies yet. Users reclaimed 500 GB from T3 worktrees. | P1 |
+| Missing worktree folder recreated on the next turn, setup re-run | srv/workspace/restoreMissingWorktree.ts | Done | core/engine/workspaces/worktrees.rs:318 | A message to a thread whose worktree folder is gone makes it again on its branch first (the setup card says so), runs setup again, then sends. | P1 |
+| Cleanup policies (inactive days, after settle, after merge, unchanged and settled, with thread) | srv/storageCleanup.ts | Done | core/engine/workspaces/worktrees.rs:69, core/engine/maintenance.rs:76, app/project/worktrees.rs:205 | All five, applied on settle, archive, delete, the maintenance sweep and `CleanWorktrees`; never uncommitted changes, a running or open thread's worktree, or one another kept thread uses. Settings › Maintenance › Worktree cleanup sets them and previews "Would remove N worktrees, X GB" with Clean up now. | P1 |
 | Worktree location setting | web/components/settings/WorktreesSettings.tsx | Partial | core/git/mod.rs:178 | Configurable in code, no UI (Codex #10599). | P2 |
 | Submodules mode and sparse patterns | ct/t3ProjectFile.ts | Missing | | | P2 |
 | Fast APFS checkout (macOS, Labs) | ct/settings.ts (`fastWorktreeCheckout`) | Missing | | | P2 |
@@ -303,7 +231,7 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Shelf open / closed state persisted | web/components/Sidebar.logic.ts:201-213 | Partial | app/sidebar.rs:97-98 | In memory only. | P2 |
 | Empty states ("No projects yet / Add project") | web/components/Sidebar.tsx | Done | app/sidebar.rs:480 | | P1 |
 | Server-stored manual order for active and pinned threads | `thread.active.reorder` | Missing | | | P2 |
-| New threads land on top; activity does not reorder | client-runtime/state/thread-sort | Partial | app/sidebar.rs:152 | Orbit sorts by last activity; moves are animated but still reorder under the pointer. | P1 |
+| New threads land on top; activity does not reorder | client-runtime/state/thread-sort | Done | app/sidebar.rs (rebuild) | Rows are ordered by creation, so new threads land on top and activity never reorders them; they still glide between sections as their state changes, and nothing moves while the pointer is over the list. | P1 |
 | Project and thread sort-order settings | web/components/settings/SettingsPanels.tsx:147,935 | Missing | | | P2 |
 | Drag to reorder within a section | web/components/Sidebar.drag.ts | Missing | | | P2 |
 | Drag across sections applies pin / unpin / settle / wake with a verb badge | web/components/Sidebar.logic.ts:256-565 | Missing | | | P2 |
@@ -314,27 +242,27 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Closed project folder shows count and urgency dot | web/components/Sidebar.logic.ts:1032-1100 | Partial | app/sidebar.rs:279 | Count only. | P2 |
 | New thread from a project folder header | web/components/sidebar/SidebarProjectFolderHeader.tsx | Done | app/sidebar.rs:281 | | P2 |
 | Multiline rows option | ct/settings.ts (`boringSidebarMultilineRows`) | Missing | | | P2 |
-| Project filter (multi-select, search, persisted) | web/components/Sidebar.tsx:1032,3140-3300 | Missing | | | P1 |
+| Project filter (multi-select, search, persisted) | web/components/Sidebar.tsx:1032,3140-3300 | Done | app/sidebar.rs (render_project_filter), app/prefs.rs (sidebar_projects) | A filter popover in the Threads header: projects (and "No project") as checkboxes with a search field and Show all; remembered in shell prefs. The thread menu's "Show only this project" sets it in one step. | P1 |
 | "Filter by {project}" from a thread's menu | web/components/threadActionMenu.logic.ts | Missing | | | P2 |
-| Sidebar search over titles, branches, PRs, projects (fuzzy) | web/components/Sidebar.logic.ts:1142-1185 | Partial | app/palette.rs:85 | Palette matches titles and project names only. | P1 |
-| Message search ("In messages" group, field hint, highlighted ranges) | web/components/ThreadSearchMatch.tsx, `searchThreads` | Partial | core/engine/orchestrator.rs:1430, proto/wire.rs:168 | Engine full-text search with excerpts runs off the engine thread; nothing in the UI calls it. | P0 |
-| Palette ranks recent and frequent threads and remembers the last pick per query | web/components/CommandPalette.logic.ts | Partial | app/palette.rs:39 | Sorted by recency only. | P2 |
-| Project content search dialog | web/components/search/ProjectContentSearchDialog.tsx | Missing | | | P1 |
-| Row status states (approval, question, guest request, setting up, working, waiting, failed, limited, ready) | web/components/Sidebar.logic.ts:919-1030 | Partial | app/ui.rs:19-53 | Six states; approval and question share "Needs you"; no "Setting up". Waiting never looks like working (Emdash #531). | P0 |
-| A failed row returns to ready once opened | web/components/Sidebar.logic.ts | Missing | | Failed stays until the next turn (compare T3 #40483, failed after limit reset). | P1 |
+| Sidebar search over titles, branches, PRs, projects (fuzzy) | web/components/Sidebar.logic.ts:1142-1185 | Done | app/sidebar.rs (search_score) | Fuzzy over titles, branches, pull request and issue keys and titles, and project names; every term must match something, a title match counts most. | P1 |
+| Message search ("In messages" group, field hint, highlighted ranges) | web/components/ThreadSearchMatch.tsx, `searchThreads` | Done | core/engine/orchestrator.rs:1918, app/palette/mod.rs (`message_groups`), app/thread/jump.rs | Palette `#` mode: hits grouped under their thread, the matched ranges highlighted in each excerpt, the count in the footer. Opening a hit jumps to that message: the find bar opens on the query with the match inside that item current and in view. | P0 |
+| Palette ranks recent and frequent threads and remembers the last pick per query | web/components/CommandPalette.logic.ts | Done | app/palette/rank.rs (`PaletteMemory`), app/prefs.rs | Threads rank by match, attention, how lately they were opened in the window and changed, and how often and lately they were picked here (frecency kept in shell.json). The row last picked for a query comes first when it is typed again. | P2 |
+| Project content search dialog | web/components/search/ProjectContentSearchDialog.tsx | Done | app/search_files.rs, core/engine/workspaces/contents.rs (WorkspaceCommand::SearchContents, shared with the palette) | `mod-shift-h` or the Threads header button: plain-text search in the open thread's folder (or the latest project), ignored and binary files left out, lines grouped by file with matches highlighted; Up/Down and Enter open the line in the thread's viewer (the editor without a thread). | P1 |
+| Row status states (approval, question, guest request, setting up, working, waiting, failed, limited, ready) | web/components/Sidebar.logic.ts:919-1030 | Done | app/ui.rs (Glyph::SettingUp), proto/status.rs (LiveStatus::SettingUp), app/sidebar.rs | Approval, question, failed, limited, setting up (hammer; "Making the worktree…" / "Running the setup script…"), working (with a ticking time), quiet, unverified, unread, settled and ready. Background subagents keep an idle thread working. Deliberately different: no guest-request state (Orbit has no guests). Waiting never looks like working (Emdash #531). | P0 |
+| A failed row returns to ready once opened | web/components/Sidebar.logic.ts | Done | proto/status.rs (LiveStatus::of), app/sidebar.rs, app/inbox.rs, app/home.rs | A failure is news until the thread is opened: then the row is ready ("Ready · the last turn failed"), leaves Needs you and the Inbox, and the thread's banner still offers Retry. Home's recent list draws the sidebar row's glyph (`StatusGlyph::new`), so a failure already seen is no longer red there either (2026-12-01). | P1 |
 | Seen and idle rows recede | web/components/sidebar/SidebarThreadRow.tsx | Partial | app/sidebar.rs:319-320 | Settled rows dim, unread rows are bold. | P2 |
-| Trailing PR badge, terminal-running mark, linked issues | web/components/sidebar/SidebarThreadRow.tsx:821-872 | Missing | | | P1 |
+| Trailing PR badge, terminal-running mark, linked issues | web/components/sidebar/SidebarThreadRow.tsx:821-872 | Done | app/sidebar.rs (thread rows) | The row's last line ends with the pull request key, the linked issue (or their count), a terminal mark while agents run in its terminals, and the number of background subagents (`ThreadLive::background`). | P1 |
 | Status written into the window title for screen readers | ct/settings.ts (`screenReaderWindowTitle`) | Missing | | | P2 |
-| Hover card (PRs, project, branch mismatch, model, worktree path, last error) | web/components/ThreadHoverCard.tsx | Missing | | | P1 |
-| Thread action menu (rename, pin, settle, snooze, wake, mark unread, copy, archive, delete…) | web/components/threadActionMenu.logic.ts | Partial | app/thread_menu.rs:105 | One definition for sidebar and header. Missing: find in thread, new thread on branch, regenerate title, custom snooze, filter by project, turn into project, auto-settle, project settings. "Copy path" is hidden when there is no path (T3 showed it and failed). | P1 |
+| Hover card (PRs, project, branch mismatch, model, worktree path, last error) | web/components/ThreadHoverCard.tsx | Done | app/sidebar.rs (peek_details) | The peek (which also answers, approves and replies) lists the model, branch and worktree path, pull requests and issues, terminal agents, background agents and the last error. | P1 |
+| Thread action menu (rename, pin, settle, snooze, wake, mark unread, copy, archive, delete…) | web/components/threadActionMenu.logic.ts | Done | app/thread_menu.rs | One definition for the sidebar (right-click, Shift+F10) and the header: open beside, new thread in this worktree / on its branch, show side chat, rename, regenerate title, pin/unpin, settle/bring back, wake, snooze presets and Custom…, mark unread, show only this project, copy ID/path/branch, discard draft, archive, delete. Deliberately left out: turn into project, auto-settle, project settings (in the project menu). "Copy path" is hidden when there is no path (T3 showed it and failed). | P1 |
 | Read-only connections disable mutating items (triage allowed) | web/components/threadActionMenu.logic.ts | Missing | | | P2 |
-| Multi-select (Ctrl-click toggle, Shift-click range) | web/threadSelectionStore.ts | Missing | | Re-anchor when the anchor is deselected (T3 bug at threadSelectionStore.ts:42). | P1 |
-| Bulk actions (settle, snooze, mark unread, regenerate titles, unpin, delete with count confirm) | web/components/Sidebar.tsx:2395-2460 | Missing | | | P1 |
+| Multi-select (Ctrl-click toggle, Shift-click range) | web/threadSelectionStore.ts | Done | app/sidebar.rs:194, app/sidebar.rs:539 | Shift-click range, Mod+Shift-click toggle. | P1 |
+| Bulk actions (settle, snooze, mark unread, regenerate titles, unpin, delete with count confirm) | web/components/Sidebar.tsx:2395-2460 | Done | app/sidebar.rs (render_selection_bar) | Bulk bar: open side by side, settle, snooze (presets and Custom…), mark read, mark unread, unpin, regenerate titles, archive, delete with count; settle, snooze, unpin and archive leave one undo notice. | P1 |
 | Toggle sidebar (`mod+b`) | sh/keybindings.ts:59 | Done | app/actions.rs:33, app/shell.rs:167 | | P1 |
-| Previous / next thread | sh/keybindings.ts (`thread.previous/next`) | Partial | app/actions.rs:38-39, app/shell.rs:226 | Bound to Ctrl+Tab; walks project order, not the sidebar's section order, so "next" jumps unpredictably. | P1 |
+| Previous / next thread | sh/keybindings.ts (`thread.previous/next`) | Done | app/shell.rs:1125, app/actions.rs:133 | cycle_thread walks the sidebar's visible order; Ctrl+Tab and Mod+Shift+] / [. | P1 |
 | Jump to visible thread `mod+1..9` with hold hints | sh/keybindings.ts:129-139 | Missing | | | P2 |
 | Resizable width, persisted, clamped, reset | web/components/threadSidebarWidth.ts | Partial | app/shell.rs:396-397 | Resizable 208–440 px, not persisted. | P2 |
-| Sidebar chrome (back / forward, home, settings, PRs, issues, usage) | web/components/sidebar/SidebarChrome.tsx | Partial | app/sidebar.rs:424-527 | New thread, search, Inbox, Fleet, Settings. | P1 |
+| Sidebar chrome (back / forward, home, settings, PRs, issues, usage) | web/components/sidebar/SidebarChrome.tsx | Done | app/sidebar.rs (render), app/nav_history.rs, app/shell.rs | Back and forward (alt-left/right, mod-[/]), search, palette, new thread, Inbox, Fleet, the project filter and search in files; Pull requests, Automations and Usage are in the title bar, Settings in the footer. | P1 |
 | Reopen closed view (`mod+shift+t`, stack of 20) | web/closedViewStore.ts:77,92 | Missing | | | P2 |
 
 ### Outside agents (MCP and CLI)
@@ -353,33 +281,33 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
 | Virtualised message list | web/components/chat/MessagesTimeline.tsx | Done | app/thread/mod.rs:376 | Opening a 3,000-item thread takes 2.5 ms (docs/BENCHMARKS.md); T3 long threads load slowly (#26018) and replay quadratically (#4596). | P0 |
-| Load earlier turns (history paging, retry) | web/components/chat/MessagesTimeline.tsx | Partial | core/store.rs:341 | The whole thread log loads on open. Fine for thousands of items; add paging from disk past a size cap (T3 #20427: 2.4 s to reach the top of 13k items). | P1 |
-| Follow output at the bottom, "Scroll to end" pill when scrolled up | web/components/chat/useTimelineFollow.ts, TimelineOverlays.tsx | Partial | app/thread/mod.rs:239, :376 | Tail-follow from the message scroller; no verified pill. Scroll anchoring is T3's most regressed area (#20366, #12372, #30515). | P0 |
-| Scroll position restored per visit | web/components/chat/useTimelinePositionRestore.ts | Partial | app/shell.rs:33 | Kept while one of 6 live views; lost after eviction. | P1 |
-| Expanding a disclosure keeps the scroll anchored | web/components/chat/timelineScrollAnchoring.ts | Partial | app/thread/mod.rs:244 | Row is remeasured; anchoring not verified. | P1 |
-| Timeline minimap (user-message ticks, previous / next turn) | web/components/chat/TimelineMinimap.tsx | Missing | | | P2 |
-| Find in thread (`mod+f`, next / previous, highlights) | web/components/chat/ThreadFindBar.tsx | Missing | | Search the in-memory timeline locally; no server round trip for an open thread. | P1 |
+| Load earlier turns (history paging, retry) | web/components/chat/MessagesTimeline.tsx | Done | core/store.rs (`Timeline::page`), core/engine/orchestrator.rs (`open_thread_tail`, `read_earlier`), net/state.rs, app/thread/history.rs | A thread opens with its newest whole turns (about ten of your turns, at most 500 items or 1 MiB: `Command::OpenThreadTail`); a "Loading earlier turns…" row at the top pages the next turns in when it scrolls into view (`Command::ReadEarlier`) and keeps the reader's place, and a failed page says why with Try again. Find in thread, a palette hit in an earlier turn, the remembered reading position and Copy as Markdown read as far back as they need first. Pages are whole turns, so a queued message never splits from its turn; updates to turns not loaded yet wait for the page that brings them. A 13,000-item thread opens in 4–8 ms instead of 11–34 ms (docs/BENCHMARKS.md); the host still reads the whole log into memory (a backwards reader from disk would need a new frame layout), and the page is cut from it. Tests: core/store.rs, core/engine/tests/history.rs, net/state.rs. | P1 |
+| Follow output at the bottom, "Scroll to end" pill when scrolled up | web/components/chat/useTimelineFollow.ts, TimelineOverlays.tsx | Done | app/thread/tail.rs | Tail-follow from the message scroller; a "Scroll to end · Working · N queued" pill appears more than a screen above the end (measured from drawn rows), comes in over 150ms, still under reduced motion. | P0 |
+| Scroll position restored per visit | web/components/chat/useTimelinePositionRestore.ts | Done | app/thread/tail.rs | Kept while one of 6 live views; past that, the position (item at the top and offset) is remembered when the view is dropped and restored when the thread opens again (in memory, 200 threads). | P1 |
+| Expanding a disclosure keeps the scroll anchored | web/components/chat/timelineScrollAnchoring.ts | Done | app/thread/tail.rs (`anchoring` test) | Opening a row re-measures only that row; a UI test proves the row being read stays at the top when a row above or the row itself grows. | P1 |
+| Timeline minimap (user-message ticks, previous / next turn) | web/components/chat/TimelineMinimap.tsx | Done | app/thread/minimap.rs, app/thread/mod.rs:197 | Turn rail with a mark per user message (hover preview, click to jump); Alt+Up/Down step between messages. | P2 |
+| Find in thread (`mod+f`, next / previous, highlights) | web/components/chat/ThreadFindBar.tsx | Done | app/thread/find.rs:1, app/thread/mod.rs:78 | mod+f find bar over the timeline (smart case), Enter/Shift+Enter and F3 step, matches highlighted. | P1 |
 | Visit watermark (where new activity starts) | web/components/chat/ThreadVisitWatermark.tsx | Missing | | | P2 |
 | Message author label (You, Agent, Automation, guest) | web/components/chat/TimelineUserMessageRow.tsx | Partial | app/thread/rows.rs:113 | All user rows look like "you". | P2 |
 | Long messages collapse ("Show full message") | web/components/chat/TimelineUserMessageRow.tsx | Missing | | | P2 |
-| Attachment preview and download in a sent message | web/components/chat/TimelineUserMessageRow.tsx | Partial | app/thread/rows.rs:137 | File names only. | P1 |
+| Attachment preview and download in a sent message | web/components/chat/TimelineUserMessageRow.tsx | Done | app/thread/attachments.rs | Images are 64px thumbnails that open a zoomable viewer (Fit to 300%); files open a text preview; both have Save as…. | P1 |
 | Copy a sent prompt | web/components/chat/TimelineUserMessageRow.tsx | Done | app/thread/rows.rs:160 | | P1 |
-| Edit from here (rewind and resend) | web/components/chat/useTimelineRewind.ts | Partial | app/thread/rows.rs:167, :616, core/engine/orchestrator.rs:996 | Rewinds the provider's own history at the cursor. Edits in a dialog, drops attachments, and offers no "revert files too". | P0 |
+| Edit from here (rewind and resend) | web/components/chat/useTimelineRewind.ts | Done | app/thread/message_edit.rs, core/engine/orchestrator.rs (`edit_and_resend`) | Edits in place in the timeline with the message's attachments (each can be dropped) and "Restore files too"; EditAndResend carries attachments and refuses an archived thread or an empty message before removing anything. | P0 |
 | Steer badges ("waiting to be read", "Steered the active turn", "promoted from queue") | web/components/chat/TimelineUserMessageRow.tsx | Partial | app/thread/rows.rs:134, :158 | Single "Steered" label and ring. | P2 |
 | "Sent by T3 Code" marker on system-sent messages | web/components/chat/TimelineUserMessageRow.tsx | Missing | | | P2 |
-| Inline context chips in sent messages (terminal excerpt, review comment, preview crop, PR, thread, file) | web/components/chat/UserMessageContextChips.tsx | Partial | app/composer/attach.rs (`ContextChip`) | Review comments ("Add to composer") and terminal selections (context menu, Ctrl+Shift+L) become chips in the composer; no preview crops. | P1 |
+| Inline context chips in sent messages (terminal excerpt, review comment, preview crop, PR, thread, file) | web/components/chat/UserMessageContextChips.tsx | Done | app/thread/attachments.rs, app/composer/attach.rs (`ContextChip`, `context_title`) | Thread, terminal selection, review comment, paste, pull request, issue and picked page element chips render in the sent message; a pull request or issue chip names it (`#128 Fix the doubled shipping fee`) and opens it in the browser while the thread links it, the others open a preview. Preview screenshots and element crops are image thumbnails beside them. Files are `@` mentions in the text. | P1 |
 | Assistant Markdown body | web/components/ChatMarkdown.tsx | Done | app/thread/rows.rs:189, app/thread/mod.rs:166 | Streaming re-parses only the last block on a background task. | P0 |
-| Assistant hover bar (status badge, copy, fork, reply, timestamp) | web/components/chat/TimelineAssistantRows.tsx | Partial | app/thread/rows.rs:195 | Copy only. | P1 |
+| Assistant hover bar (status badge, copy, fork, reply, timestamp) | web/components/chat/TimelineAssistantRows.tsx | Done | app/thread/rows.rs (`render_assistant`) | Copy, Reply, Fork and the time on the turn's last reply only, plus an interrupted/failed status badge (shown alone on earlier replies that were cut short). | P1 |
 | Day-aware timestamps (locale, 12 h / 24 h, full-time tooltip) | ct/settings.ts:67 | Missing | | | P2 |
 | "(empty response)" label | web/components/chat/TimelineAssistantRows.tsx | Partial | app/thread/rows.rs:52 | Empty replies are hidden, not labelled. | P2 |
 | "Cut off by a steer" label | web/components/chat/TimelineAssistantRows.tsx | Missing | | | P2 |
 | Cite a selection into the composer (quote chip with comment, links back) | web/components/chat/AssistantSelectionToolbar.tsx | Missing | | | P2 |
-| Code blocks: language label, copy, wrap toggle | web/components/MarkdownCodeBlock.tsx | Partial | app/thread/rows.rs:189 | Highlighted by the Markdown view (tree-sitter); copy and wrap controls not verified. | P1 |
+| Code blocks: language label, copy, wrap toggle | web/components/MarkdownCodeBlock.tsx | Done | app/thread/rows.rs (`code_block_actions`, `unwrapped_code`), app/settings/pages.rs (Chat), app/prefs.rs (`wrap_code`) | Language label, copy and Paste in terminal for shell blocks (the commands are put at the thread terminal's prompt without Enter, several lines as one bracketed paste, so the user reads them and presses Enter), and a wrap toggle: off, each line stays whole and the block scrolls sideways (trackpad, or Shift and the wheel) with its buttons held in the corner. The default is Settings › Chat › Wrap long lines in code blocks (this computer's). Different from T3: the toggle switches every code block of that reply, not one block, because GPUI Kit styles code blocks per text view. | P1 |
 | Run a code block in the terminal | web/components/MarkdownCodeBlock.tsx | Missing | | | P2 |
 | Math (KaTeX) | web/components/ChatMarkdown.tsx | Missing | | #1784. | P2 |
 | Mermaid diagrams | web/components/ChatMarkdown.tsx | Missing | | | P2 |
 | Tables, details, toggling task lists, heading anchors | web/components/ChatMarkdown.tsx | Partial | app/thread/rows.rs:189 | Tables render; task lists are read-only. | P2 |
-| File links open in an in-app viewer (read-only outside the workspace, "not found on {machine}") | web/components/ChatMarkdown.tsx | Missing | | | P1 |
+| File links open in an in-app viewer (read-only outside the workspace, "not found on {machine}") | web/components/ChatMarkdown.tsx | Done | app/thread/file_links.rs, app/files/viewer.rs | Links to files in the thread's folder (relative, absolute or file://, with #L42 or :42) open the in-app viewer at the line; files outside open with the system. | P1 |
 | Thread links as chips; context menu on external links | web/components/MarkdownThreadLink.tsx | Missing | | | P2 |
 | PR links can be linked or unlinked from the thread | web/components/ChatMarkdown.tsx | Missing | | | P2 |
 | Inline images, audio, media gallery | web/components/chat/markdownImageGallery.ts | Missing | | | P2 |
@@ -387,7 +315,7 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Skill names rendered specially | web/components/SkillInlineText.tsx | Missing | | | P2 |
 | Per-block RTL detection | web/components/ChatMarkdown.tsx | Missing | | | P2 |
 | Image and video viewer (zoom, previous / next, save, copy path) | web/components/chat/ExpandedImageDialog.tsx | Missing | | | P2 |
-| Live elapsed counter while the agent works | web/components/AgentElapsed.tsx | Partial | app/thread/rows.rs:356 | Duration appears only when the turn ends. | P1 |
+| Live elapsed counter while the agent works | web/components/AgentElapsed.tsx | Done | app/thread/rows.rs:578, app/thread/mod.rs:585 | Working row shows live elapsed time (1 s tick only while a turn runs), subagents running and "Waiting for you". | P1 |
 
 ### Chat timeline: work log, tools, reasoning, subagents
 
@@ -396,36 +324,36 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Consecutive tool calls grouped with summary, per-tool icon, failure count | web/components/chat/TimelineWorkGroupRows.tsx | Done | app/thread/rows.rs:247-287, :394 | | P0 |
 | Tool card appears while its input streams | (T3 ignores `input_json_delta`, §5.12) | Done | core/provider/claude/parser.rs:9-11, core/engine/orchestrator.rs:1233 | Long Write/Edit inputs are visible as they stream; T3 shows them only when done. | P1 |
 | Images the agent viewed stay visible in a collapsed group | row kind `viewed-images` | Missing | | | P2 |
-| Live labels ("Working…", "Compacting…", "Setting up worktree…") | web/components/chat/WorkLog.tsx | Partial | app/thread/rows.rs:256 | "Working · n steps" only. | P1 |
+| Live labels ("Working…", "Compacting…", "Setting up worktree…") | web/components/chat/WorkLog.tsx | Done | app/thread/rows.rs (`Row::Working`), app/thread/worklog.rs, core/engine/status.rs | "Working", the step under way as a shimmering line, "Compacting the conversation…" from ThreadLive::compacting (Claude Code, Codex and OpenCode), and the setup card. | P1 |
 | Tool-call visibility setting (show all, hide successful, hide all, zen) | ct/settings.ts:363 | Missing | | | P2 |
 | Reasoning row ("Thinking" live, "Thought" when done) | web/components/chat/MessagesTimeline.logic.ts | Done | app/thread/rows.rs:200-246 | | P1 |
 | Subagent count replaces "Thinking" while waiting on children | web/components/chat/MessagesTimeline.logic.ts:572 | Missing | | | P2 |
 | Finished turn's work folds away | web/components/chat/MessagesTimeline.logic.ts:598-615 | Done | app/thread/rows.rs:251-254 | Only the work log folds; the answer is never folded (T3 #8879, #41320 hid the answer). | P1 |
 | Superseded retry attempts fold | row kind `attempt-fold` | Missing | | | P2 |
-| Item inspector: tool input and output | web/components/chat/V2ItemInspector.tsx | Partial | app/thread/rows.rs:470 | Output expands inline; input JSON is not shown. | P1 |
-| Full command output fetched on demand ("Earlier output not shown") | web/components/chat/CommandOutputPanel.tsx | Partial | core/engine/orchestrator.rs:1286-1296 | Output past 64 KiB is stored as a blob but cannot be opened. | P1 |
+| Item inspector: tool input and output | web/components/chat/V2ItemInspector.tsx | Done | app/thread/inspector.rs:1, app/thread/rows.rs:984 | Inspect opens a side sheet: input parsed into fields, output in a searchable read-only editor that follows live. | P1 |
+| Full command output fetched on demand ("Earlier output not shown") | web/components/chat/CommandOutputPanel.tsx | Done | app/thread/inspector.rs:162, core/engine/orchestrator.rs:762 | "Showing the end" offers "Load full output" (Command::ReadBlob). | P1 |
 | Search results and tool-output images in the inspector | web/components/chat/V2ItemInspector.tsx | Missing | | | P2 |
-| "Open diff" from a file-change item | web/components/chat/V2ItemInspector.tsx | Missing | | | P1 |
+| "Open diff" from a file-change item | web/components/chat/V2ItemInspector.tsx | Done | app/thread/rows.rs:1058, app/thread/inspector.rs:306 | File-changing steps have "Open diff" (step diff, with "Open in review"). | P1 |
 | Command execution: command, streamed output, exit code, failure | web/components/chat/ShellCommandBlock.tsx | Done | app/thread/rows.rs:408-488, core/engine/orchestrator.rs:1277 | | P0 |
 | Background command monitor that wakes the agent on completion | ct/orchestrationV2.ts (`completionWake`) | Partial | core/engine/orchestrator.rs:1222 | Agent-started turns are tracked; no monitor UI. | P2 |
 | File change rows with +/− stats | web/components/DiffStatLabel.tsx | Done | app/thread/rows.rs:461 | | P0 |
-| Per-turn file summary that opens the diff | turn `checkpoint` items | Partial | app/thread/rows.rs:368 | Files and +/− shown in the turn footer; not clickable. | P1 |
+| Per-turn file summary that opens the diff | turn `checkpoint` items | Done | app/thread/rows.rs:1208 | Turn footer: file count, ± totals, "Review changes" opens that turn's diff. | P1 |
 | "New session" row after `/clear` | web/components/chat/V2LifecycleRow.tsx | Missing | | | P2 |
 | Context handoff rows (pending, strategy, summary) | web/components/chat/V2LifecycleRow.tsx | Missing | | | P2 |
 | Fork rows ("Conversation fork" / "Forked from") with links | web/components/chat/V2LifecycleRow.tsx | Missing | | | P2 |
 | "Created thread" and "Run interrupted" rows | web/components/chat/TimelineV2EventRow.tsx | Partial | app/thread/rows.rs:366 | "Stopped" in the turn footer. | P2 |
 | Compaction row ("before → after tokens") | web/components/chat/TimelineSystemDivider.tsx | Partial | core/provider/claude/parser.rs:864, core/provider/codex/session.rs:1204 | Notice with the "before" count only. | P2 |
 | Todo list / Tasks row | ct/orchestrationV2.ts (`todo_list`) | Done | core/provider/claude/tools.rs:223, app/thread/rows.rs:288 | No env var needed (T3 needs `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`). | P1 |
-| Subagent rows (prompt, progress, result) | web/components/chat/SubagentTooltipContent.tsx | Partial | core/provider/claude/parser.rs:734, core/provider/claude/tools.rs:156 | Shown as one Task tool card with steps as progress. Subagents as nested threads: #538 (37 reactions). | P1 |
-| Open a subagent's transcript (read-only dialog, refresh) | web/components/chat/NativeChildWorkDialog.tsx | Missing | | | P1 |
+| Subagent rows (prompt, progress, result) | web/components/chat/SubagentTooltipContent.tsx | Done | app/thread/rows.rs:1080, app/thread/inspector.rs:11 | Subagent card: title, status, step count, latest steps or result; click opens prompt and result. | P1 |
+| Open a subagent's transcript (read-only dialog, refresh) | web/components/chat/NativeChildWorkDialog.tsx | Done | app/thread/subagent.rs | The subagent card opens a read-only dialog with its brief, its steps so far (following it live, so no refresh is needed) or its report, and Inspect. | P1 |
 | Child thread parent bar ("{model} subagent: {status}", Open parent) | web/components/chat/ProviderSubagentBar.tsx | Missing | | | P2 |
 | Background work panel (commands, monitors, subagents) | web/components/chat/BackgroundWorkDetails.tsx | Missing | | | P2 |
-| Error items with Retry | web/components/chat/TimelineV2EventRow.tsx | Partial | app/thread/rows.rs:332, core/engine/orchestrator.rs:1171 | Error notice and Failed status, no Retry. | P0 |
-| Usage-limit error "Retry after {reset time}" | web/components/chat/ThreadErrorBanner.tsx | Partial | app/inbox.rs:171, app/format.rs:47 | Reset time shown in the Inbox. | P1 |
+| Error items with Retry | web/components/chat/TimelineV2EventRow.tsx | Done | app/thread/banners.rs:141, core/engine/timeline.rs:17 | Failed-turn banner with Retry (Command::Retry); the failed attempt folds above. | P0 |
+| Usage-limit error "Retry after {reset time}" | web/components/chat/ThreadErrorBanner.tsx | Done | app/thread/banners.rs:71, app/thread/mod.rs:1429 | "Usage limit reached" banner with reset time, auto-retry, Retry now, Snooze and failover offers. | P1 |
 | "Copy request for admin" on ChatGPT workspace limits | web/components/chat/ThreadErrorBanner.tsx | Missing | | | P2 |
-| Usage-limit recovery banner (Resume at reset, Resume now, Snooze until reset, Wake now, Cancel auto-resume) | web/components/UsageLimitRecoveryBanner.tsx | Partial | core/engine/orchestrator.rs:1193, :514, app/thread_menu.rs:150 | Queued messages resume at reset automatically; no banner, no Resume now, no cancel. Codex #28931 (86 reactions). | P1 |
+| Usage-limit recovery banner (Resume at reset, Resume now, Snooze until reset, Wake now, Cancel auto-resume) | web/components/UsageLimitRecoveryBanner.tsx | Done | app/thread/banners.rs, core/engine/timeline.rs (`cancel_auto_resume`) | Banner says when it resumes, with Resume now, Snooze until reset (Wake now once snoozed) and Cancel auto-resume (Command::CancelAutoResume keeps the queue). | P1 |
 | Stop, and force stop when the agent does not respond | web/components/ThreadActivityBanners.tsx, useForceStopThread.ts | Done | app/composer.rs:417, app/actions.rs:37, core/provider/claude.rs:35, :444, core/provider/codex/session.rs:22 | Interrupt, then kill after 10 s automatically; the Claude process is kept on a normal stop (T3 killed it and re-paid `--resume`, #7338). Fixes #2234, #4713. | P0 |
-| Worktree setup card (log, open terminal, cancel, work locally) | web/components/WorktreeSetupCard.tsx | Missing | | | P1 |
+| Worktree setup card (log, open terminal, cancel, work locally) | web/components/WorktreeSetupCard.tsx | Done | app/thread/setup.rs:54 | "Creating worktree…" / "Setting up worktree…" at the end of the timeline with elapsed time, Show output (the dock's setup tab), Skip setup and Work locally. | P1 |
 | Workflow opening block | web/components/WorkflowOpeningBlock.tsx | Missing | | | P2 |
 | Secret request card (masked, save securely, decline) | web/components/SecretRequestCard.tsx | Missing | | | P2 |
 | Link request card (pair a machine) | web/components/LinkRequestCard.tsx | Missing | | | P2 |
@@ -443,60 +371,60 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Code-block editing (auto-indent, Tab, Backspace unwraps) | composer-code-block.ts | Missing | | | P2 |
 | Rich-text on / off setting | ct/settings.ts (`composerRichTextEnabled`) | Missing | | | P2 |
 | Per-block text direction | composer-text-direction.ts:41-66 | Missing | | | P2 |
-| Limits (120,000 chars, 100 attachments, image size caps) with over-length validation | ct/chatAttachment.ts:13-17 | Missing | | Validate before storing blobs. | P1 |
-| `@` file and folder mentions (fuzzy host-side search) as chips | web/components/chat/useComposerMenuItems.ts | Missing | | Index from the watcher, not a scan per keystroke. | P1 |
+| Limits (120,000 chars, 100 attachments, image size caps) with over-length validation | ct/chatAttachment.ts:13-17 | Done | proto/model.rs:759, app/composer/attach.rs:260, core/engine/orchestrator.rs:1181 | 120,000 chars, 100 attachments, 10 MB image, 50 MB file, 80 MB total checked in app and engine; reason by the disabled Send. | P1 |
+| `@` file and folder mentions (fuzzy host-side search) as chips | web/components/chat/useComposerMenuItems.ts | Done | app/composer/trigger.rs:43, core/engine/files.rs:202 | `@` fuzzy host-side file/folder search over an index, plus threads; inline token chips. | P1 |
 | `@` thread mentions (agent reads the thread on demand) | web/composerThreadImport.ts | Missing | | Users cannot @-reference another agent's results in Cursor. | P2 |
 | `@` machine mentions | web/components/chat/useComposerMenuItems.ts | Missing | | | P2 |
 | `@model` mentions for delegation | web/composerModelMentions.ts | Missing | | | P2 |
 | `#` PR mentions (newest first, number filter, debounced search) | web/components/chat/useComposerMenuItems.ts:153-200 | Missing | | | P2 |
-| `$` skill mentions with ranking | web/providerSkillSearch.ts:13-70 | Missing | | | P1 |
-| `/` command and skill menu | web/components/chat/useComposerMenuItems.ts:256-330 | Partial | core/provider/claude/parser.rs:885, core/provider/codex/session.rs:835, proto/model.rs:516 | Commands and skills are collected from the provider; no menu. Must stay fast with hundreds of skills (#28489). | P1 |
-| Context chips (terminal excerpt, review comment, preview annotation, picked element, PR, file, image, thread, citation) | web/components/composerContextPresentation.tsx | Missing | | | P1 |
+| `$` skill mentions with ranking | web/providerSkillSearch.ts:13-70 | Done | app/composer/trigger.rs:45, app/composer/menu.rs:76 | `$` ranked skill list; `$name` for Codex, `/name` for Claude. | P1 |
+| `/` command and skill menu | web/components/chat/useComposerMenuItems.ts:256-330 | Done | app/composer/trigger.rs:46, app/composer/menu.rs:40 | `/` menu: built-ins, provider commands and skills, plugin commands; fuzzy ranked. | P1 |
+| Context chips (terminal excerpt, review comment, preview annotation, picked element, PR, file, image, thread, citation) | web/components/composerContextPresentation.tsx | Partial | app/composer/attach.rs:32, app/composer/menu.rs:138, app/thread/browser.rs (`capture_chip`) | Terminal excerpt, review comment, file (`@`), image, thread, pull request and issue chips, and from the preview (Chrome engine) a picked element (its selector chip, a digest with the page, text and trimmed HTML, and a crop as an image) and a screenshot of the view or a dragged region. Each is a context attachment the agent reads. Citations are missing. | P1 |
 | Chips cut and pasted between drafts, re-fetched on paste, dashed when unresolved | web/components/composerInlineTokenPaste.ts | Missing | | | P2 |
-| Large paste (32 KiB or more) becomes a text attachment | web/components/chat/ChatComposer.tsx:1187 | Missing | | Offer, do not force (Codex #25144, 88 reactions against auto-conversion). | P1 |
+| Large paste (32 KiB or more) becomes a text attachment | web/components/chat/ChatComposer.tsx:1187 | Done | app/composer/attach.rs:23, app/composer/attach.rs:358 | Paste ≥ 32 KiB becomes a text attachment; mod+shift+v pastes inline; chip can put it back inline. | P1 |
 | Paste as text (`mod+shift+v`) | web/lib/desktopPasteAsText.ts | Missing | | | P2 |
-| Image paste (GIF, HEIC, JPEG, PNG, WebP; HEIC converted, large photos resized) | web/components/chat/useComposerAttachmentIntake.ts | Missing | app/composer.rs:440 | Paste falls through to plain text only. | P1 |
+| Image paste (GIF, HEIC, JPEG, PNG, WebP; HEIC converted, large photos resized) | web/components/chat/useComposerAttachmentIntake.ts | Done | app/composer/attach.rs:537, app/composer/images.rs:1 | Pasted, dropped and picked pictures are prepared off the UI thread: HEIC becomes JPEG through the system's converter (sips, heif-convert or ImageMagick; without one it goes as a plain file with a note), photos over 2048 px are scaled down (JPEG, PNG when transparent); GIFs pass untouched. | P1 |
 | Typing anywhere redirects into the composer | web/usePasteToFocusComposer.ts | Missing | | | P2 |
-| Drag and drop files and folders from the OS | web/folderDrop.ts | Missing | | | P1 |
+| Drag and drop files and folders from the OS | web/folderDrop.ts | Done | app/composer/mod.rs:1388, app/composer/attach.rs:228 | OS drop onto the composer: workspace paths become chips, images and outside files attach. | P1 |
 | Drag threads from the sidebar as context | web/threadContextDrop.logic.ts | Missing | | | P2 |
-| Attachment strip (thumbnails, progress, retry, remove) | web/components/ComposerAttachmentStrip.tsx | Partial | app/composer.rs:352 | Chips with remove and "Storing n…". | P1 |
+| Attachment strip (thumbnails, progress, retry, remove) | web/components/ComposerAttachmentStrip.tsx | Done | app/composer/mod.rs:1257, app/composer/attach.rs:509 | Pictures are 64 px tiles with Remove; a click shows the picture whole. Each attachment on its way says what is happening (reading, preparing the photo, storing); a failed one says why, with Retry and Remove. | P1 |
 | Uploads start immediately; Send waits for them | web/components/useComposerAttachmentIntake.ts | Done | app/composer.rs:113, :132, core/store.rs:431 | Stored once by BLAKE3 hash, never inlined as base64 (T3 #26591: images were 46% of the DB). | P1 |
 
 ### Composer: commands, sending, queue, drafts
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| `/model` opens the model picker | web/components/chat/ChatComposer.tsx:2090-2140 | Missing | | | P2 |
+| `/model` opens the model picker | web/components/chat/ChatComposer.tsx:2090-2140 | Done | app/composer/menu.rs:48 | /model opens the picker, as Ctrl+Shift+M does. | P2 |
 | `/side`, `/btw` side questions | web/components/chat/useSideChat.ts | Missing | | Visible error when unavailable (T3 leaves the trigger text silently). | P2 |
-| `/clear`: fresh provider session in the same thread, history stays visible | web/components/chat/useComposerMenuItems.ts | Missing | | Never resume the pre-clear session (#24152); hide the provider's raw `/clear`. | P1 |
-| Provider `/compact` | provider-core/server/snapshotProbe.ts:61 | Partial | core/provider/claude/parser.rs:864 | Typed text passes through to the provider; no menu entry, no availability check. Manual compact: Codex #11325 (158 reactions). | P1 |
+| `/clear`: fresh provider session in the same thread, history stays visible | web/components/chat/useComposerMenuItems.ts | Done | app/composer/menu.rs:36, core/engine/sessions.rs:220 | /clear (new, reset) runs Command::NewSession; history stays, a notice is posted. | P1 |
+| Provider `/compact` | provider-core/server/snapshotProbe.ts:61 | Done | core/provider/mod.rs (`compaction`, `compact_command`), core/provider/codex/session.rs (`start_compaction`), core/provider/opencode.rs (`start_compaction`), app/composer/menu.rs (`Builtin::Compact`), core/provider/claude/parser.rs, app/thread/rows.rs, tests/codex.rs, tests/opencode.rs | /compact is in a thread’s slash menu for every agent that compacts (`provider::compaction`): Claude Code and ACP agents that list it read the command, with what to keep after it (`/compact `); Codex and OpenCode compact through their own call, which the adapter makes when the message is `/compact`: Codex’s `thread/compact/start`, run as a turn of its own, and OpenCode’s `summarize` with the thread’s model (or OpenCode’s default), beside the event loop, its summary not shown as a reply. The thread shows “Compacting…” at once and until it ends; a running turn is never steered with it (it runs next), and text after the command that the call can’t take is said to be unused. Pi has no way to. | P1 |
 | Codex `/goal` and `/feedback` | srv/provider/CodexProvider.ts:1162-1173 | Missing | | | P2 |
 | `/usage-limits` opens the limits panel | sh/usageLimits.ts:854 | Partial | app/usage/mod.rs | Ctrl+U and the palette open the Usage page; no slash command. | P2 |
 | ACP agents' own commands with input hints | packages/provider-acp | Missing | | | P2 |
 | Provider commands only at the start; mid-turn commands wait for the turn | composerSlashCommandSearch.ts:15-30 | Missing | | | P2 |
-| Send-key setting (Enter / Mod+Enter for multiline / Mod+Enter) | ct/settings.ts (`sendShortcut`) | Missing | app/composer.rs:49 | Enter always sends. Claude #89673 (167 reactions). | P1 |
+| Send-key setting (Enter / Mod+Enter for multiline / Mod+Enter) | ct/settings.ts (`sendShortcut`) | Done | app/settings/pages.rs (`composer`), app/composer/send.rs:49 | Enter, Mod+Enter, or Mod+Enter for several lines (Enter sends a one-line message; once it has several lines Enter starts another): in Settings › Composer and the Send button's right-click menu. | P1 |
 | Opposite follow-up while running (`composer.sendAlternate`) | sh/keybindings.ts:94-110 | Done | app/composer.rs:108, :412 | Enter queues and Ctrl+Enter steers, and the composer says so before you press (app/composer.rs:414). | P0 |
-| Send in background / send and open a new thread (`mod+alt+enter`) | sh/keybindings.ts | Missing | | | P2 |
-| Follow-up behaviour setting (steer or queue) | ct/settings.ts:539 | Partial | app/composer.rs:108 | Fixed to queue by default, which avoids T3's surprising steer default on Claude (§1 B bugs); no setting. | P1 |
-| Primary button adapts (Interrupt / Queue / Steer / Update queued / Resume) | web/components/ComposerPrimaryActions.tsx | Partial | app/composer.rs:417-429 | Stop when empty and running; otherwise Send. | P1 |
-| Queued messages stored on the host and shown at the end | web/components/QueuedRunsControl.tsx | Done | core/engine/orchestrator.rs:847, app/thread/mod.rs:312 | The run queue is in memory: after a restart the Queued items stay but never send (see bugs). | P0 |
-| Queued: Send now (promote to steer) | web/components/QueuedRunsControl.tsx | Missing | | | P1 |
-| Queued: Edit in the composer (Save / Cancel) | web/queuedMessageEdit.ts | Partial | core/engine/orchestrator.rs:978 | Engine supports text edits; UI only removes. Codex #44781 (editing a queued follow-up errors). | P1 |
+| Send in background / send and open a new thread (`mod+alt+enter`) | sh/keybindings.ts | Partial | app/composer/mod.rs:969, app/composer/send.rs:302 | Ctrl+Alt+Enter (and Ctrl+Enter with Enter as the send key) on Home's draft starts the thread in the background with a fresh draft. Send and open a new thread from a thread is missing. | P2 |
+| Follow-up behaviour setting (steer or queue) | ct/settings.ts:539 | Done | app/settings/pages.rs (`composer`), app/composer/mod.rs:100 | Queue (default) or Steer; the alternate key does the other. | P1 |
+| Primary button adapts (Interrupt / Queue / Steer / Update queued / Resume) | web/components/ComposerPrimaryActions.tsx | Done | app/composer/send.rs:89, app/composer/send.rs:208 | The icon says what a click does: send, queue, steer, start in the background, resume a held queue, deny with feedback, save a queued edit; it changes while Ctrl is held (Ctrl-click does the other). Stop is red, says Stopping… until the turn ends, and stays beside Send while you type. | P1 |
+| Queued messages stored on the host and shown at the end | web/components/QueuedRunsControl.tsx | Done | core/engine/orchestrator.rs:517, app/composer/queue.rs:202 | Queued items live in the thread's log; after a restart they are rebuilt and held until Resume, unless the thread's cut-off turn was continued (then they send after it) or it waits for a usage limit (then they send after the reset). Two show, "Show n more" opens the rest. | P0 |
+| Queued: Send now (promote to steer) | web/components/QueuedRunsControl.tsx | Done | app/composer/queue.rs:312, core/engine/queue.rs:50 | "Send now" per queued row (Command::SteerQueued). | P1 |
+| Queued: Edit in the composer (Save / Cancel) | web/queuedMessageEdit.ts | Done | app/composer/queue.rs:131, core/engine/orchestrator.rs:1376 | Click or Alt+Up edits a queued message in place with Save / Cancel (Command::EditQueued). | P1 |
 | Queued: Remove | web/components/QueuedRunsControl.tsx | Done | app/thread/mod.rs:343-350 | | P1 |
 | Queued: Move to front | web/components/QueuedRunsControl.tsx | Missing | | | P2 |
 | Steer the oldest queued (`mod+shift+enter`), edit the latest (`alt+up`) | sh/keybindings.ts | Missing | | | P2 |
-| Stop or restart holds the queue until Resume | web/useComposerResume.ts, ComposerHeldSendBanner.tsx | Partial | core/engine/orchestrator.rs:1184 | After Stop the queue continues automatically; after a restart it is lost. T3 #18805 (queued stuck after Stop). | P1 |
+| Stop or restart holds the queue until Resume | web/useComposerResume.ts, ComposerHeldSendBanner.tsx | Done | core/engine/queue.rs:98, core/engine/orchestrator.rs:517, app/composer/queue.rs:237 | Stop (app, chat bot, Force stop) and a restart hold what was queued (a restart that continues the cut-off turn doesn't); the queue says so with Resume, and Resume is the primary button with nothing typed (Command::ResumeQueue). A new message, Send now and Remove still work; T3 #18805 (stuck after Stop) cannot happen: the held state is visible and resumable. | P1 |
 | Prompt stash (`mod+s`, 20 entries with attachments) | web/promptStashStore.ts:11-17 | Missing | | | P2 |
-| Prompt history recall (Up / Down in an empty composer) | web/composerPromptHistory.ts | Missing | | | P1 |
+| Prompt history recall (Up / Down in an empty composer) | web/composerPromptHistory.ts | Done | app/composer/history.rs:1, app/composer/mod.rs:665 | Up/Down in an empty composer walks earlier prompts. | P1 |
 | Suggested next prompt (ghost text, Tab accepts) | web/usePromptSuggestion.ts | Missing | | | P2 |
 | Voice input: mic button and shortcut (auto, hold, toggle), 5 min, Esc cancels | web/speech, web/components/ComposerSpeechButton.tsx | Done | app/voice/mod.rs, app/voice/dictation.rs, voice/control.rs | Ctrl+M (Ctrl+Shift+M steers an agent by name); pill with waveform, timer, live words, Cancel and Done; warns 30 s before the cap; silence auto-stop. See docs/VOICE.md. | P2 |
 | Voice: transcript at the caret or over the selection; Send while recording waits | web/components/VoiceInputPill.tsx | Done | voice/insert.rs, app/voice/mod.rs | Spacing and capitalisation fit where it lands; Send or Enter stops, waits for the final pass, then sends. | P2 |
 | Voice: local models (Parakeet, Whisper…) with VAD, or cloud / Apple Speech | srv/speech, speech/catalog.json | Done | voice/whisper.rs, voice/model.rs, voice/vad.rs, voice/catalog.rs, app/voice/models.rs | Whisper on candle, in-process and pure Rust (tiny to large-v3 turbo, q8_0); earshot VAD; pinned, verified, resumable downloads. No cloud by design. | P2 |
 | Voice options (language, translate, dictionaries, filler removal, LLM cleanup, live preview, microphone priority) | web/speech/postProcessing.ts | Partial | app/voice/settings.rs, voice/postprocess.rs, voice/prompt.rs | Language, translate, vocabulary with heard-as replacements and project terms, fillers, punctuation, live preview, microphone picker with level test, GPU, unload timer. No LLM cleanup (no cloud); one picked microphone, not a priority list. | P2 |
 | Voice in other text fields | web/useTextFieldSpeech.tsx | Done | app/voice/mod.rs | Home prompt, palette, inbox reply, review comments and dialogs, issue search, shortcut filter, settings text fields; same shortcut. | P2 |
-| Provider status banner (signed out, broken, unsupported version, Refresh) | web/components/ProviderStatusBanner.tsx | Partial | app/composer.rs:191, app/settings.rs:74 | Status appears in the model menu and Settings, not as a banner where you type. | P1 |
+| Provider status banner (signed out, broken, unsupported version, Refresh) | web/components/ProviderStatusBanner.tsx | Done | app/composer/banner.rs:185 | A banner on the composer's top edge when the agent is missing, not installed, signed out or failing its check: what is wrong, Pick another agent, Settings and Check again (Command::RefreshProviders). | P1 |
 | Server update and auto-balance banners | web/components/useSystemComposerBanners.tsx | Missing | | | P2 |
-| Usage-limit banner with account reveal and "Manage usage" | web/components/ComposerUsageLimits.tsx | Partial | app/shell.rs:270-325 | Quota shown in the title bar. | P1 |
+| Usage-limit banner with account reveal and "Manage usage" | web/components/ComposerUsageLimits.tsx | Done | app/composer/banner.rs:238 | At 90 % of the tightest window, or refused, a banner on the composer: share used, plan, reset time, the account hidden until Show account, Manage usage (the provider's page), Usage (Orbit's page) and Dismiss until it changes. A thread waiting out its limit keeps its own banner instead. | P1 |
 | Fresh-session and project-clone banners | web/components/ComposerBannerStack.tsx | Missing | | | P2 |
 
 ### Models, providers, options
@@ -508,10 +436,10 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Cursor driver | `@cursor/sdk` | Partial | core/provider/presets.rs (`cursor-agent acp`) | Native, through Cursor's ACP mode and the ACP adapter; T3's V2 `@cursor/sdk` worker needs Node, so SDK-only rewind and snapshots are not available. | P2 |
 | OpenCode driver (HTTP + SSE) | `@opencode-ai/sdk` | Done | core/provider/opencode.rs, tests/opencode.rs | One `opencode serve` per session on a random loopback port and password; Build / Plan are OpenCode's own agents (#42213); access levels are session permission rules; Stop waits for idle. v2 (`/api/*`) not yet. | P1 |
 | Pi driver (`pi --mode rpc`) | provider-pi/server/rpc.ts | Done | core/provider/pi.rs, tests/pi.rs | Native steering, live model and thinking level, resume by session file; Pi has no approvals, so the thread says so once. | P1 |
-| ACP driver and ACP Registry (any ACP agent, v2 with v1 fallback) | packages/provider-acp*, effect-acp | Partial | core/provider/acp.rs, core/provider/acp/, tests/acp.rs | ACP v1 with resume/load, sign-in, config options, plan mode; cancel ends the turn only when the agent acknowledges (T3 §3c bug 1). No v2 and no registry download yet. | P1 |
+| ACP driver and ACP Registry (any ACP agent, v2 with v1 fallback) | packages/provider-acp*, effect-acp | Partial | core/provider/acp.rs, core/provider/acp/, tests/acp.rs, core/provider/registry.rs, core/engine/providers.rs, app/settings/providers.rs | ACP v1 with resume/load, sign-in, config options, plan mode; cancel ends the turn only when the agent acknowledges (T3 §3c bug 1). The registry (`ProvidersCommand::Registry`) is read through the engine and kept for offline use (tolerant per agent: unpinned or plain-http entries are skipped); Add makes an ACP instance pinned to the registry's version, run with npx or uvx, or the agent's own program when it is installed; Update moves it to the newer version (engine tests in core/engine/tests/providers.rs). Settings › Agents › More agents › ACP registry browses (with a filter) and adds; each added agent gets its own card with Update to x.y.z when the registry has a newer version (app/settings/cards.rs). Orbit doesn't download program archives (binary-only agents say "Install … first"). ACP version 2 is deliberately not spoken yet: it is a draft (every page of its spec is under `/protocol/v2/draft/`) that redesigns the turn (a turn ends with a `state_update` instead of the prompt's answer, messages carry ids, `tool_call`, `session/load`, `set_mode` and `set_model` are gone, sign-in is `auth/login`), and no agent ships it. Orbit asks for version 1 and reads the answer by its shape, so agents that report 2 with version 1's fields (T3 notes Antigravity) work, and an agent that answers only in version 2's shape is stopped, and shown on its card, with a clear message instead of a broken session (tests/acp.rs). | P1 |
 | Grok, fx, Kiro, Antigravity (ACP flavours, Antigravity managed install and sign-in) | provider-grok/server/acpSupport.ts, provider/acp/Antigravity* | Partial | core/provider/presets.rs | Presets for Gemini CLI, Qwen Code, Grok, Kiro, Cursor, Goose and Antigravity appear when installed; flavour quirks (Grok `_meta`, Antigravity eager sign-in and managed install, Kiro steer) not yet. | P2 |
 | Muse Code driver | `@muse-code/sdk` | Missing | | | P2 |
-| Provider instances (name, accent, env with secret refs, enabled, binary path, launch args, config dir, custom models) | ct/providerInstance.ts:74-100 | Partial | proto/settings.rs (`ProviderInstance`), core/engine/sessions.rs, app/composer.rs | Instances in settings with binary, args, config dir, env and enabled; per-runtime settings apply to every instance; probed in parallel; picked in the model popover. No editor UI, accent, secret refs or custom models yet. | P1 |
+| Provider instances (name, accent, env with secret refs, enabled, binary path, launch args, config dir, custom models) | ct/providerInstance.ts:74-100 | Done | proto/settings.rs (`ProviderInstance`), proto/provider.rs, core/engine/sessions.rs, core/engine/providers.rs, app/composer.rs, app/settings/cards.rs, app/settings/agent_editor.rs | Instances in settings with binary, args, config dir, env and enabled; per-runtime settings apply to every instance; probed in parallel; picked in the model popover. Custom models and secret variables per instance (`ProvidersCommand::SetCustomModels`, `SetSecret`) live in `<data>/providers.bin`, outside the logged settings: custom models join the instance's models in the picker; secret values go to the system keychain (a 0600 file without one) and reach only the agent's environment, never the log, events or replies, and go when the instance is removed. Settings › Agents has a card per instance with an editor (name, program, arguments, environment, secrets, custom models, config folder), an enable switch for every instance (built-in ones too: switched off, it leaves the model picker at once and keeps its extras), Remove with a confirmation for agents added here, a way back to the defaults for a changed preset, and Add custom agent. Deliberately no accent colour: it would need a new field in the logged settings, and names tell instances apart. | P1 |
 | Several accounts per provider (extra `CODEX_HOME` / `CLAUDE_CONFIG_DIR`) | doc/providers-*.md | Done | proto/settings.rs, core/engine/sessions.rs | Claude #18435 (1,462 reactions). An instance's config dir becomes `CLAUDE_CONFIG_DIR` / `CODEX_HOME`; switching ends the old process first, so no writer-lock clash (#8259, #30630), and hands the context off. | P1 |
 | Model selection with generic option descriptors | ct/modelSelection.ts | Done | proto/model.rs:64-178 | Options not reported by the new model are ignored, so a model switch never sends invalid flags. | P0 |
 | Claude options from the CLI catalog (effort, thinking, fast mode, context window) | srv/provider/ClaudeModelCatalog.ts:65-108 | Done | core/provider/claude/catalog.rs:1 | Nothing hard-coded. | P0 |
@@ -519,15 +447,15 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Provider default model | ct/model.ts:144 | Done | app/ui.rs:156 | | P1 |
 | Model slug aliases | ct/model.ts | Missing | | | P2 |
 | Model picker grouped by provider | web/components/ProviderModelPicker.tsx | Done | app/composer.rs:175 | | P0 |
-| Model picker favourites, search, stars, "New" badges | web/components/ModelPickerSidebar.tsx | Missing | | | P2 |
+| Model picker favourites, search, stars, "New" badges | web/components/ModelPickerSidebar.tsx | Partial | app/composer/model_picker.rs:415 | A rail of agents plus ★ starred models (kept per computer in shell.json); search spans every agent; stars on each row; a fixed-height list. No "New" badges. | P2 |
 | "Show more" older models, Unavailable state, "Set up {provider}" | web/components/ModelPickerContent.tsx | Partial | app/composer.rs:191 | "Not installed" note only. | P2 |
 | Unavailable saved model kept with "(Unavailable)" | web/modelSelection.ts | Partial | app/ui.rs:166 | Shows the raw slug, no marker. | P2 |
 | Account switching inside one config dir | web/components/ProviderModelPicker.tsx | Missing | | | P2 |
-| Model picker keys (`mod+shift+m`, jump 1–9, previous / next provider) | sh/keybindings.ts | Missing | | | P2 |
-| Effort control and increase / decrease effort keys | web/components/TraitsPicker.tsx | Partial | app/composer.rs:244 | Dropdown, no keys. | P1 |
+| Model picker keys (`mod+shift+m`, jump 1–9, previous / next provider) | sh/keybindings.ts | Partial | app/composer/model_picker.rs:553 | Ctrl+Shift+M opens it on the current model, ↑↓ move a visible highlight, Enter picks, Ctrl+Shift+↑↓ step along the agents. No 1–9 jumps. | P2 |
+| Effort control and increase / decrease effort keys | web/components/TraitsPicker.tsx | Done | app/composer/model_picker.rs:252, app/composer/mod.rs:116 | Segmented effort control; Ctrl+Alt+] and Ctrl+Alt+[ step it up and down, Ctrl+Shift+E round; the keys show by the control; from Claude’s Default they step from the middle level. | P1 |
 | Boolean and select options (Fast, Thinking, context window) | web/components/TraitsPicker.tsx | Done | app/composer.rs:223-296 | | P1 |
 | Fast / Ultrafast speed badge | web/components/TraitsSpeed.tsx | Partial | app/composer.rs:277 | Toggle visible, no badge elsewhere. | P2 |
-| Custom models (slug, name, capabilities) | web/customModelEditor.logic.ts | Missing | | | P2 |
+| Custom models (slug, name, capabilities) | web/customModelEditor.logic.ts | Partial | core/engine/providers.rs, proto/provider.rs (`CustomModel`) | Slug, name and context window per instance (`ProvidersCommand::SetCustomModels`), listed in the model picker after the agent's own models and kept across probes and restarts. Settings › Agents › (agent) › Custom models edits any instance's (one id per line; name and context window only through the command). No per-model option descriptors (a custom model shows no effort control). | P2 |
 | Context usage shown once reported | web/components/ThreadDetailsUsage.tsx | Done | app/ui.rs:100, app/thread/mod.rs:256, app/fleet.rs:94 | Always visible in header, composer and Fleet; T3 hid it by default (#9352, 45 reactions; Codex #23794). | P0 |
 | Claude auto-compact threshold and idle-compaction mode | ct/settings.ts (`compactIdleThreads`) | Missing | | | P2 |
 | "Update all" providers | web/components/ProviderUpdatesAction.tsx | Missing | | | P2 |
@@ -540,29 +468,29 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 |---|---|---|---|---|---|
 | Access levels per thread | ct/providerPolicy.ts:25-43 | Done | proto/model.rs:144, app/composer.rs:325, core/provider/claude.rs:126, core/provider/codex/map.rs:186 | Readonly / Ask / Auto-edit / Full; new threads default to Ask, never Full (T3 defaults to full-access). | P0 |
 | "Auto" mode (provider auto-review) | ct/providerPolicy.ts | Missing | | | P2 |
-| Default access from settings, with per-project override | Settings → Threads | Partial | core/engine/orchestrator.rs:669 | Default is the last used value. | P1 |
+| Default access from settings, with per-project override | Settings → Threads | Done | app/settings/pages.rs (`general`), app/project/settings.rs (Access), core/engine/workspaces/access.rs, proto/workspace.rs (`WorkspaceCommand::SetAccess`) | Settings › General sets the access new threads start with; Settings › Projects › New threads › Access overrides it per project (or follows it), never Full, with a reset. The project’s level is kept engine-side in `<data>/project-access.bin` beside the logged ProjectConfig (ephemeral `Event::ProjectAccess`, the snapshot’s `project_access`), and every entry point applies it through `new_thread_config`; chat bots keep their own (lower) level. | P1 |
 | Managed policy caps the allowed modes | srv/policy/ManagedPolicy.ts | Missing | | | P2 |
 | Per-provider mode fallbacks | doc/permission-modes.md | Partial | app/composer.rs:300 | Plan is hidden when the provider reports no plan mode. | P2 |
 | Access mapped to Codex approval policy and sandbox, Claude permission mode | srv/orchestration-v2/Adapters/ClaudeAdapterV2.ts:3706 | Done | core/provider/claude.rs:126, core/provider/codex/map.rs:186 | Elicitations always reach the user (map.rs:186). | P0 |
 | Access shortcut (`mod+shift+a`) | sh/keybindings.ts | Missing | | | P2 |
 | Plan mode toggle in the composer | ct/providerPolicy.ts:45 | Done | app/composer.rs:307 | T3's web composer always sends `default` (§5.12), so plan mode is unreachable there. | P0 |
-| Proposed plan card (Markdown, Plan badge, expand) | web/components/ProposedPlanCard.tsx | Partial | app/thread/rows.rs:508, :288 | Plan request card with the plan text, and a steps row. | P1 |
+| Proposed plan card (Markdown, Plan badge, expand) | web/components/ProposedPlanCard.tsx | Done | app/thread/approvals.rs (`render_plan`) | Markdown under a Plan badge, clipped until Expand plan; Keep planning… takes feedback; once answered it folds to a line that opens again. | P1 |
 | Plan card menu (copy, download Markdown, save to workspace) | web/proposedPlan.ts | Missing | | | P2 |
 | Implement the plan | (missing in T3) | Done | app/thread/rows.rs:550-559, core/provider/codex/session.rs:604, core/provider/claude/parser.rs:1254 | "Start building" / "Keep planning". T3 has no implement button. | P0 |
 | Approval kinds (command, file read, file change, MCP elicitation, permissions) | ct/providerPolicy.ts:49-78 | Done | proto/model.rs:422, core/provider/codex/session.rs:623-688 | | P0 |
-| Decisions (accept, accept for session, always, decline, cancel) | ct/providerPolicy.ts | Partial | proto/model.rs:438 | Allow, Allow for session, Deny with feedback; no "always" or "cancel". "For session" is scoped to the command or file, never the whole tool (T3 §3b bug 5). | P1 |
-| Provider-supplied option labels, warnings, "More" menu | web/components/ComposerPendingApprovalActions.tsx:28-40 | Partial | app/thread/rows.rs:561-577 | Fixed buttons. | P1 |
-| Deny with feedback; typing a reply while an approval is pending declines with that text | web/components/chat/ChatComposer.tsx | Partial | proto/model.rs:442, app/thread/rows.rs:567 | Feedback field exists in the protocol; UI always sends an empty one. | P1 |
+| Decisions (accept, accept for session, always, decline, cancel) | ct/providerPolicy.ts | Done | proto/model.rs (`Decision`), core/provider/* | Allow, Allow for session, Always allow (AllowAlways), Deny with feedback, Deny and stop (Cancel) and a provider choice (Choose), mapped in Claude Code, Codex, ACP, OpenCode and Pi. Claude Code's "always" is only ever one of its own permission suggestions, applied exactly as suggested; Orbit never writes Claude's settings files, so the card offers no generic Always allow for it, and an AllowAlways without a suggestion is an allow for the session (recorded as such, core/engine/orchestrator.rs `resolve`). | P1 |
+| Provider-supplied option labels, warnings, "More" menu | web/components/ComposerPendingApprovalActions.tsx:28-40 | Done | app/thread/approvals.rs, core/provider/claude/parser.rs (`permission_choices`), codex/session.rs, acp/map.rs | The provider's own answers (Claude Code's suggestions, Codex's execpolicy prefix, ACP options) fill AgentRequest::choices: deny, session and allow show, the rest go to More; buttons are disabled while an answer is sent. Without them Orbit's own answers show, with no Always allow for Claude Code (`offers_always`). | P1 |
+| Deny with feedback; typing a reply while an approval is pending declines with that text | web/components/chat/ChatComposer.tsx | Done | app/thread/approvals.rs, app/composer/mod.rs (`deny_with_feedback`) | "Deny with feedback…" opens a field in the card; sending from the composer while an approval waits denies it with those words (the alternate send key still sends the message). | P1 |
 | Explanation when a Full-access thread still asks | ct/providerPolicy.ts (`fullAccessOverride`) | Missing | | | P2 |
-| "Waiting for approval"; "Interrupt or restart the run to respond" when the process is gone | web/components/TimelinePendingApprovalRow.tsx | Partial | core/engine/orchestrator.rs:1061 | Error toast on a dead session; the card stays. | P1 |
+| "Waiting for approval"; "Interrupt or restart the run to respond" when the process is gone | web/components/TimelinePendingApprovalRow.tsx | Done | app/thread/rows.rs:578, core/engine/status.rs:63 | "Waiting for you" / "Needs approval"; a dead process closes requests with a notice saying to send a message to continue. | P1 |
 | File-edit approval shows the change | (T3 #42390 does not) | Done | app/thread/rows.rs:502 | Diff preview in the card. | P0 |
-| Subagent and child approvals surface in the parent | web/components/ChildThreadApprovals.tsx | Partial | core/provider/claude/parser.rs:18 | Claude subagent and background approvals appear in the thread (never auto-denied); no "from {child}" label. #15082 (21 comments). | P1 |
+| Subagent and child approvals surface in the parent | web/components/ChildThreadApprovals.tsx | Done | core/engine/tests.rs (`a_subagents_approval_reaches_the_parent_thread`) | A subagent's approval, running or in the background, waits in the parent thread and the answer goes back through its session (engine test); no "from {child}" label. | P1 |
 | Thread banner "Open approval / Open question" | web/components/ThreadActivityBanners.tsx | Done | app/inbox.rs:117-153, app/shell.rs:300 | Inbox answers commands, edits and tools inline from any screen; title-bar "n need you". | P0 |
-| User-input questions: header, options with descriptions and previews, multi-select, custom answer, required | ct/orchestrationV2.ts:1569 | Partial | proto/model.rs (`QuestionOption`), app/thread/questions.rs | Question panel: numbered choices with the agent's descriptions (Claude, Codex, OpenCode), multi-select, own words, Skip. Option previews are not shown. | P0 |
-| Several questions with previous / next | web/components/ComposerPendingUserInputPanel.tsx | Partial | core/provider/claude/parser.rs:15 | Parser handles several questions; UI shows one card. | P1 |
+| User-input questions: header, options with descriptions and previews, multi-select, custom answer, required | ct/orchestrationV2.ts:1569 | Done | proto/model.rs (`QuestionOption::preview`), app/thread/questions.rs | Header (Claude Code, Codex, OpenCode, Pi), descriptions, option previews (Claude Code's preview/markdown) shown for the chosen option, multi-select, own words and Skip; Inbox cards show the header and the first preview. | P0 |
+| Several questions with previous / next | web/components/ComposerPendingUserInputPanel.tsx | Done | app/thread/questions.rs:1 | Questionnaire panel: "2 of 3", Previous/Next, Submit, number keys, multi-select, free text, Skip. | P1 |
 | Dismiss a question without answering | web/pendingUserInput.ts | Missing | | | P2 |
 | Per-question attachments | web/questionAttachments.ts | Missing | | | P2 |
-| Answer questions from the Inbox | (Orbit Inbox) | Partial | app/inbox.rs:146 | "Answer in thread" for questions and plans. | P1 |
+| Answer questions from the Inbox | (Orbit Inbox) | Done | app/inbox.rs:134 | Inbox cards answer questions inline (numbers, multi-select, `r` reply, plan approve/keep planning). | P1 |
 | MCP Apps rendered in chat (sandboxed) | web/components/chat/McpAppFrame.tsx | Missing | | | P2 |
 | HTML renders (visual replies via `html_preview` / `html_render`) | srv/htmlRender/HtmlRender.ts | Missing | | | P2 |
 | T3 MCP tools for the agent (`send_to_user`, `send_attachments`, `request_secret`) | srv/mcp/toolkits/* | Missing | | Never export the host token to the agent's whole process tree (T3 §3c). | P2 |
@@ -579,7 +507,7 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Scope: Latest turn | web/components/DiffPanel.tsx | Done | app/review.rs:43, core/engine/orchestrator.rs:219 | | P0 |
 | Scope: any earlier turn (Turn ▸ submenu) | web/components/DiffPanel.tsx:983-1060 | Done | app/review/mod.rs (`render_turn_picker`), proto/wire.rs (`DiffScope::SinceTurn`) | Every turn labelled with its prompt, plus "Include later turns" (a turn and everything since, Emdash #1635). Follows the latest turn until another is picked. | P1 |
 | Scope: one local commit (merge commits against first parent) | review/ReviewService.ts | Missing | | | P2 |
-| Scope: one tool call's diff, opened from the timeline | web/components/chat/useRightPanelActions.ts:312 | Missing | | | P1 |
+| Scope: one tool call's diff, opened from the timeline | web/components/chat/useRightPanelActions.ts:312 | Done | app/thread/edits.rs:1, app/thread/inspector.rs:296, app/thread/rows.rs:1065 | Edit rows show the call's own diff inline; the step inspector shows the diff for exactly that step's files, with "Open in review". | P1 |
 | Scope persisted per thread | web/diffPanelStore.ts | Missing | | Keep it with the thread on the host; T3 leaks entries for archived threads (§1 C bugs). | P2 |
 | Whole-thread diff | `getFullThreadDiff` | Done | app/review.rs:44, core/engine/orchestrator.rs:223 | | P0 |
 | One patch per tracked repository (multi-repo) | ct/checkpointDiff.ts | Missing | | | P2 |
@@ -589,33 +517,33 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Split / unified toggle | web/components/DiffPanel.tsx | Done | app/review.rs:141 | | P0 |
 | Line wrap toggle | web/components/DiffPanel.tsx | Done | app/review/mod.rs (View menu, Alt+Z) | | P1 |
 | Hide whitespace toggle | web/components/DiffPanel.tsx | Missing | | | P2 |
-| Hide test files | sh/changedFileKind | Done | app/review/model.rs (`is_test_file`) | Conventions across languages, unit-tested. | P2 |
+| Hide test files | sh/changedFileKind | Done | app/review/model.rs (`is_test_file`), app/review/mod.rs | Conventions across languages, unit-tested. When it hides files the summary says "N test files hidden" with Show, and a change of only tests says so instead of "No files match the filter.". | P2 |
 | File tree (folders, +/− stats, reveal file) | web/components/diffs/DiffFileTree.tsx | Done | app/review/mod.rs (`render_tree_panel`), app/review/model.rs | Filterable, keyboard-driven (arrows; Alt+Up/Down walk files from the diff), single-child folders merged, status letter, counts, reviewed and overlap marks; clicking a diff line selects its file. | P1 |
 | Refresh and throttled live refresh | web/components/DiffPanel.tsx (`useLiveRefresh`) | Done | core/engine/review.rs, app/review/mod.rs (`refresh_live`) | One watcher per repository shared by open threads; a change costs one `git status`; the sheet reloads at most every 400 ms, skips identical patches and keeps the line under the pointer. | P1 |
 | Collapse / expand all files | web/components/DiffPanel.tsx | Done | app/review/mod.rs (View menu) | Reviewed files collapse on their own. | P2 |
 | Scroll position restored per scope | web/components/diffs/useCodeViewScrollRestore.ts | Missing | | | P2 |
-| Highlighted rendering, lazy large files, expandable context | web/components/DiffWorkerPoolProvider.tsx, StyledDiffCodeView.tsx | Done | app/review/mod.rs, core/git/diff.rs | One `git diff` for all files, parsed off the UI thread; tree-sitter highlighting (12 languages); one virtualized list with expandable context. 802 files / 49,609 changed lines: fetch and parse 290 ms, shown in 3 ms; wheel scrolling p99 13.6 ms, no frame over 18 ms (docs/BENCHMARKS.md). | P0 |
+| Highlighted rendering, lazy large files, expandable context | web/components/DiffWorkerPoolProvider.tsx, StyledDiffCodeView.tsx | Done | app/review/mod.rs, core/git/diff.rs | One `git diff` for all files, parsed off the UI thread; tree-sitter highlighting (12 languages); one virtualized list with expandable context. 802 files / 49,609 changed lines: fetch and parse 290 ms, shown in 3 ms; wheel scrolling p99 13.6 ms, no frame over 18 ms (docs/BENCHMARKS.md). Lock files, generated files and diffs over 1,500 lines start collapsed with the reason in their header; "Show all lines" reads a file whole so every unchanged gap unfolds in place. No pinned file headers (gpui-kit's diff has no sticky headers). | P0 |
 | Review comments sent to the agent (select lines, comment, chips with next message) | web/reviewCommentContext.ts, web/components/diffs/AnnotatableCodeView.tsx | Done | app/review/mod.rs (`send_comments`), app/review/model.rs (`comments_message`) | Comments stay with the thread across sheet opens and go as one follow-up with `path:line`, the quoted diff and the note (queued if the agent is busy). Not yet chips in the composer (WP6). | P1 |
 | Whole-file comments | `buildFileReviewComment` | Done | app/review/mod.rs (file menu) | | P2 |
-| File actions (open in preview or editor, reveal, open with, copy path) | web/diffFileActions.ts | Partial | app/review/mod.rs (`file_menu`) | Open with the system, show in folder, copy path, revert file, comment; no editor picker yet (WP2). | P1 |
+| File actions (open in preview or editor, reveal, open with, copy path) | web/diffFileActions.ts | Done | app/review/mod.rs (`file_menu`), app/files/editor.rs (`open_file_in`) | Open in the preferred editor at the first changed line, "Open with" each installed editor or the default app, show in folder, copy path, show all lines, revert file, comment. | P1 |
 | Commit links open in the diff pane | web/components/DiffPanel.tsx | Missing | | | P2 |
 | Settings → Diffs (default layout, ignore whitespace, collapsed files, proactive panels, open PRs in app) | web/components/settings/SettingsPanels.tsx:1709-1850 | Missing | | | P2 |
-| Diff colour scheme (red-green or colour-blind safe) | ct/settings.ts (`diffColorScheme`) | Done | app/review/mod.rs (`palette`) | Blue/orange from theme tokens for lines, word changes, tree and counts; signs keep +/− shapes. Saved in Settings › Workspace › Review with wrap and hide tests. | P1 |
+| Diff colour scheme (red-green or colour-blind safe) | ct/settings.ts (`diffColorScheme`) | Done | app/review/mod.rs (`palette`), app/settings/pages.rs (`diffs`) | Blue/orange from theme tokens for lines, word changes, tree and counts; signs keep +/− shapes. A switch in Settings › Diffs (and in the review's menu), with split, collapse files, wrap and hide tests; it works in every theme. | P1 |
 
 ### Checkpoints, revert, restore
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Snapshot before the first turn and after every turn, without touching the user's index or HEAD | srv/orchestration-v2/CheckpointService.ts:35-41 | Partial | core/engine/orchestrator.rs:933-947, :1144-1164, core/git/checkpoint.rs:83 | Persistent private index: rehashes only what changed, no temp object dirs, no timeout loop (#26227, #3646, #21328). But the engine stores bare tree ids from `snapshot()`, not pinned `checkpoint()` refs, so `git gc` may delete them (see bugs). | P0 |
+| Snapshot before the first turn and after every turn, without touching the user's index or HEAD | srv/orchestration-v2/CheckpointService.ts:35-41 | Done | core/engine/orchestrator.rs:1331, core/git/checkpoint.rs:50 | Baseline and every turn end use git.checkpoint(): private per-thread index, pinned at refs/orbit/checkpoints/<thread>/<n>. | P0 |
 | Large untracked files left out of snapshots | (T3 #38102 filled a 96 GB disk) | Done | core/git/checkpoint.rs:221, core/git/mod.rs:170 | 50 MB cap per new untracked file. | P0 |
 | Nested repositories snapshotted as their own scopes | CheckpointService.ts:292 | Missing | | | P2 |
 | Diff size limit with `[truncated]` marker | vcs/VcsDriver.ts:43 | Missing | | Stream and virtualise instead of truncating at 10 MB. | P2 |
 | Revert and keep changes (rewind the chat only) | web/components/chat/ChatOverlayHosts.tsx:220-300 | Done | core/engine/orchestrator.rs:996 | Same as Edit from here. | P0 |
-| Revert files too (restore files from a turn's checkpoint) | web/components/chat/useTimelineRewind.ts | Partial | app/review/dialogs.rs (`confirm_restore`, `edit_message`) | Review sheet: "Restore to before turn N…" names every file that changes. The thread view's Edit uses `edit_message` ("Restore files to before turn N too"); turn-end "Undo turn…" uses `confirm_restore`. Works outside worktrees. | P0 |
+| Revert files too (restore files from a turn's checkpoint) | web/components/chat/useTimelineRewind.ts | Done | app/review/dialogs.rs:261, app/thread/rows.rs:1279 | Review "Restore to before turn N…", timeline "Undo turn…" and Edit's "Restore files too" all send RestoreCheckpoint. | P0 |
 | Revert repositories too (multi-repo, all-or-nothing) | CheckpointService.ts:821-900 | Missing | | | P2 |
 | Undo a restore | (not in T3) | Done | core/engine/review.rs (`UndoRestore`), app/review/dialogs.rs | Undo in the notification and the sheet's menu; undoing again swaps back. | P1 |
-| Branch-changed banner with "Restore branch" | web/components/chat/ThreadActivityBanners.tsx:300-350 | Missing | | | P1 |
-| Checkpoint refs deleted when no longer needed | `deleteCheckpointRefs` | Partial | core/engine/orchestrator.rs:729-737, core/git/checkpoint.rs:93, :131 | Removed on thread delete; `prune` and `prune_orphans` exist but nothing calls them. | P1 |
+| Branch-changed banner with "Restore branch" | web/components/chat/ThreadActivityBanners.tsx:300-350 | Done | app/review/branch.rs, core/engine/git_actions.rs | Above the composer and in the review when the checkout's branch differs from the thread's (or HEAD is detached): "Switch back", or "Keep new branch" to make it the thread's. Threads in the project folder remember the branch they began on. | P1 |
+| Checkpoint refs deleted when no longer needed | `deleteCheckpointRefs` | Done | core/engine/maintenance.rs, core/git/checkpoint.rs:93, :131 | Removed on thread delete; settled or archived threads are pruned to their baseline and newest checkpoints after Settings › Maintenance's age (default 30 days); "Prune now" also drops refs of threads that no longer exist. | P1 |
 
 ### Terminal
 
@@ -623,16 +551,16 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 |---|---|---|---|---|---|
 | PTY on the host with default shell resolution (pwsh, powershell, cmd; `$SHELL`) | srv/terminal/Manager.ts:100-140 | Done | core/terminal.rs:126, :176 | ConPTY with a Job Object; the whole tree dies on close. | P1 |
 | Shell override | `T3CODE_TERMINAL_SHELL` | Partial | core/terminal.rs:92 | `Shell` parameter exists; always `None` from the engine. | P2 |
-| Terminal renderer | web/terminal/ghostty/* (libghostty-vt WASM on Canvas 2D) | Partial | term/lib.rs:1, term/view.rs:121 | Native `alacritty_terminal` view exists and is tested, but no Orbit screen mounts it. | P1 |
-| Per-thread terminal drawer with groups and splits | web/components/ThreadTerminalDrawer.tsx | Missing | | No hard limit of 4 per group (§1 C bugs). | P1 |
-| Terminal keys (toggle, split, split vertical, new, close) | sh/keybindings.ts:67-75 | Missing | | | P1 |
-| Focused terminal keeps Ctrl chords, Escape and Ctrl+W | sh/keybindings.ts:410 | Partial | term/keys.rs:1 | Encoder is complete; app key contexts not wired. T3 #6362 (Escape never reached nvim), #731 (Ctrl+W on Windows). | P1 |
+| Terminal renderer | web/terminal/ghostty/* (libghostty-vt WASM on Canvas 2D) | Done | term/view.rs, app/thread/terminal.rs:23, app/project/runs.rs:24 | TerminalView is mounted by the thread's terminal panel (mod+j) and by the run dock. | P1 |
+| Per-thread terminal drawer with groups and splits | web/components/ThreadTerminalDrawer.tsx | Done | app/thread/terminal.rs:582, :788, :1118 | Tabs of terminals split side by side or stacked (a split the other way re-arranges the tab), with a list naming them once there are two; panes are resizable. No hard limit of 4: a pane splits while it stays at least 40 columns wide or 10 rows high (§1 C bugs). Also in the run dock's Terminal tab. | P1 |
+| Terminal keys (toggle, split, split vertical, new, close) | sh/keybindings.ts:67-75 | Done | app/thread/terminal.rs:80 | Toggle Ctrl+` (keeps the terminals running), split right Cmd+D / Ctrl+Alt+R, split down Cmd+Shift+D / Ctrl+Alt+D, new Cmd+T / Ctrl+Shift+T, close Cmd+W / Ctrl+Shift+W, next and previous Cmd+Alt+] / [ (Ctrl+Alt+] / [), find Cmd+F / Ctrl+Shift+F; all rebindable in keybindings.json and shown on the toolbar's tooltips. | P1 |
+| Focused terminal keeps Ctrl chords, Escape and Ctrl+W | sh/keybindings.ts:410 | Done | term/lib.rs:116, :128, app/thread/terminal.rs:80, :1515 | Every Ctrl, Alt and Ctrl+Alt chord, Escape, the function, editing and arrow keys reach the shell, also when the app binds them without a context; a test resolves every one of them through the whole keymap. The app keeps Cmd chords (macOS), Ctrl+Shift chords, Ctrl+Tab, Ctrl+` and Ctrl with digits, = and -. T3 #6362, #731 avoided. | P1 |
 | Tab label from the foreground process | srv/terminal/Manager.ts:395-410 | Partial | term/view.rs:198 | OSC title available; no process lookup (T3 polls the process table every second). | P2 |
-| Terminals keep running across thread switches | web/components/PersistentThreadTerminals.tsx | Partial | core/terminal.rs:1 | Engine-owned processes; no UI. | P1 |
+| Terminals keep running across thread switches | web/components/PersistentThreadTerminals.tsx | Done | core/engine/host.rs:155, app/thread/terminal.rs:633, :1387, app/shell.rs:670 | PTYs live in the engine. A view dropped past LIVE_VIEWS detaches: its tabs and splits are remembered, and the next view re-attaches every terminal by id with its scrollback (HostCommand::ReattachTerminal). Terminals close only when the user closes them or the thread is deleted. | P1 |
 | Scrollback saved to disk and replayed after restart (5,000 lines / 8 MiB) | srv/terminal/Manager.ts:1208-1240 | Missing | | | P2 |
-| Context menu: Add to chat, Copy, Paste, Select all, Jump to latest | web/components/ThreadTerminalDrawer.tsx:414-441 | Partial | term/view.rs:447-485 | Copy, paste, clear, select all; no "Add to chat". | P1 |
+| Context menu: Add to chat, Copy, Paste, Select all, Jump to latest | web/components/ThreadTerminalDrawer.tsx:414-441 | Done | app/thread/terminal.rs:476 | Copy, Paste, Add selection to composer, Select all, Find, Jump to latest, Clear, Split right / down, Close. Scrolled back, a "Jump to latest" button floats over the output. | P1 |
 | Scroll keys (Shift+PgUp / PgDn, jump to start / end) | web/components/ThreadTerminalDrawer.tsx | Done | term/lib.rs:80-85 | | P2 |
-| Link detection (URLs, `file:line:col`, TypeScript errors, wrapped paths) | web/terminal-links.ts | Partial | term/links.rs:1, term/view.rs:623 | URLs only. | P1 |
+| Link detection (URLs, `file:line:col`, TypeScript errors, wrapped paths) | web/terminal-links.ts | Done | term/links.rs:39, :83, app/thread/terminal.rs:1412 | URLs and file paths with a position (`a.rs:12:5`, TypeScript `a.ts(12,5)`, Maven `Foo.java:[3,1]`, Python `"file", line N`), also across wrapped rows. Ctrl+click (Cmd+click) opens a path in the thread's folder in the file viewer at its line, and one outside it in the editor at line and column. Prose, host:port and Git remotes stay text. | P1 |
 | Read-only observers with paste disabled | srv/terminal/OutputProtocol.ts | Missing | | | P2 |
 | Answers device-attribute and cursor queries | (T3 #6058: fish stalled 10 s) | Done | term/lib.rs:17-20, core/terminal.rs:19-22 | | P1 |
 | Layout-aware input (AltGr, dead keys, IME) | (T3 #13046: `@` on German layout) | Done | term/keys.rs:1-6 | | P1 |
@@ -641,33 +569,33 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Live VCS status | srv/vcs/VcsStatusBroadcaster.ts | Partial | core/git/status.rs:44, core/git/watch.rs:105, proto/wire.rs:65 | Status, a debounced watcher and a `WorkspaceChanged` event all exist; nothing connects them. No 30 s polling (T3 #40051: 15–17 git processes per thread every 30 s). | P1 |
+| Live VCS status | srv/vcs/VcsStatusBroadcaster.ts | Done | core/engine/workspaces.rs:12, core/engine/review.rs:120, app/sidebar.rs:925, app/thread/mod.rs:1293 | Debounced watchers drive Event::GitStatus per root, shown as a GitBadge in the sidebar and thread header; no polling. | P1 |
 | Automatic `git fetch` every 30 s | ct/settings.ts:1110 | Missing | | Back off when idle, on battery, or when the window is hidden. | P2 |
-| Branch selector (search, badges, start from remote, create and switch) | web/components/BranchPicker.tsx | Partial | core/engine/orchestrator.rs:280, core/git/status.rs:127 | `Branches` command only. Codex users asked to "put the branch selection BACK" (#49532). | P1 |
-| Current branch shown on the thread | web/components/BranchToolbar.tsx | Partial | app/thread/mod.rs:256 | Header renders `workspace.branch`, but nothing sets it outside worktrees, so it never shows. Stale labels: T3 #11078. | P1 |
+| Branch selector (search, badges, start from remote, create and switch) | web/components/BranchPicker.tsx | Done | app/forge/branches.rs, core/engine/git_actions.rs, core/git/status.rs | The header's branch opens a searchable list (current and default first, then by last commit; local, then remote): switch, start a tracking branch from a remote one, or create from what is typed. A branch checked out elsewhere says where instead of failing. Codex users asked to "put the branch selection BACK" (#49532). | P1 |
+| Current branch shown on the thread | web/components/BranchToolbar.tsx | Done | app/thread/mod.rs:1293, app/project/mod.rs:42 | The header badge takes the branch from the live GitSummary (or "(head)"), for local threads too. | P1 |
 | Copy branch name | web/components/BranchToolbar.tsx | Done | app/thread_menu.rs:174 | | P2 |
 | "Start new worktrees from remote by default" | web/components/settings/WorktreesSettings.tsx | Missing | | | P2 |
-| Git actions control (Commit / Commit & push / Commit, push & PR / Push & create PR / Pull / Sync / Publish / Init) | web/components/GitActionsControl.tsx | Partial | core/engine/orchestrator.rs:265-279, core/git/remote.rs:26-74 | Commit, push and `gh pr create` in the engine; no UI. Deterministic buttons, not agent steps (Cursor `/worktree` complaint). | P1 |
+| Git actions control (Commit / Commit & push / Commit, push & PR / Push & create PR / Pull / Sync / Publish / Init) | web/components/GitActionsControl.tsx | Done | app/forge/ship_pill.rs, core/engine/git_actions.rs, core/git/remote.rs | The ship pill's click is the next step; its menu has Commit, Push, Pull, Sync (rebase then push), Publish branch and Create pull request, each enabled only when it can run, and Create repository (git init) in a folder without one. Deterministic buttons, not agent steps (Cursor `/worktree` complaint). | P1 |
 | Disabled-action hints (behind upstream, no origin, detached HEAD) | web/components/GitActionsControl.logic.ts | Missing | | | P2 |
-| Commit dialog (file checklist, optional message, commit on a new branch) | web/components/GitActionsControl.tsx | Missing | | | P1 |
-| Confirmation when acting on the default branch, with "check out a feature branch" | web/components/GitActionsControl.tsx | Missing | | | P1 |
-| Progress phases (branch, commit, push, PR) with output and timer | srv/git/GitWorkflowService.ts | Missing | | | P2 |
+| Commit dialog (file checklist, optional message, commit on a new branch) | web/components/GitActionsControl.tsx | Done | app/review/commit.rs, core/engine/git_actions.rs | Files to include (all or some), a message written for you when left empty (or regenerated), "Commit on a new branch" with a name from the thread's title, and Push after committing. | P1 |
+| Confirmation when acting on the default branch, with "check out a feature branch" | web/components/GitActionsControl.tsx | Done | app/review/commit.rs (`confirm_default`), app/forge/ship_pill.rs (`perform`) | Committing or pushing straight onto the default branch asks first; the commit dialog starts with a feature branch checked there, and the question offers "Commit on <branch>" instead. | P1 |
+| Progress phases (branch, commit, push, PR) with output and timer | srv/git/GitWorkflowService.ts | Done | app/forge/activity.rs, core/engine/git_actions.rs (`GitCommand::Progress`) | The ship pill shows the step, the seconds it has run and git's last output line, then a check (or what failed, with the whole message in a notification). Polled only while an action runs. | P2 |
 | Publish repository wizard (provider, repo, visibility, protocol) | web/components/GitActionsControl.tsx:558-990 | Missing | | | P2 |
 | Pull | `vcs.pull` | Missing | | | P2 |
-| Created PRs linked to the thread, including ones the agent opens with `gh pr create` | srv/git/linkCreatedPullRequest.ts | Missing | | | P1 |
+| Created PRs linked to the thread, including ones the agent opens with `gh pr create` | srv/git/linkCreatedPullRequest.ts | Done | core/engine/links.rs (`link_from_tool`), core/forge/links.rs | Pull requests Orbit opens, checks out or fixes are linked, and so are ones the agent opens with `gh pr create` or `glab mr create` (the address they print; replay fixtures in core/tests/fixtures/forge). | P1 |
 
 ### Source-control hosts and auth
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| GitHub (token, `GH_TOKEN`, `gh` auth, account per host) | packages/source-control-github | Partial | core/git/remote.rs:74 | Uses the user's own `gh` for PR creation; no OAuth app (Conductor's broad scopes complaint). | P1 |
+| GitHub (token, `GH_TOKEN`, `gh` auth, account per host) | packages/source-control-github | Done | core/forge/github.rs:75, core/forge/mod.rs:330, app/forge/mod.rs:792 | All GitHub work goes through the user's own gh (GH_TOKEN works); per-host sign-in check with install/sign-in fixes on the PR page. | P1 |
 | GitHub App device-flow sign-in | source-control-github/server/GitHubAppSignIn.ts | Missing | | | P2 |
-| GitLab (`glab`) | packages/source-control-gitlab | Missing | | Detect WinGet installs (#10942). | P2 |
+| GitLab (`glab`) | packages/source-control-gitlab | Done | core/forge/gitlab.rs:56, core/forge/mod.rs:335, app/settings/pages.rs (`integrations`) | GitLab over glab: MRs, pipelines, merge, issues; glab program in Settings › Integrations. | P2 |
 | Forgejo / Gitea (`fj`, `tea`) | packages/source-control-forgejo | Missing | | | P2 |
 | Azure DevOps (`az devops`) | packages/source-control-azure | Missing | | | P2 |
 | Bitbucket (token or Atlassian email + API token) | packages/source-control-bitbucket | Missing | | | P2 |
 | Cursor Origin, GitCafe, TanStack Source | sourceControl/sourceControlDefinitions.ts | Missing | | | P2 |
-| Rescan host detection | sourceControl/SourceControlDiscovery.ts | Missing | | | P2 |
+| Rescan host detection | sourceControl/SourceControlDiscovery.ts | Partial | app/forge/mod.rs:772, core/forge/mod.rs:194 | Check again / Refresh re-detect the CLI and sign-in; remote re-read only after a 5-minute cache; no list of detected hosts or rescan button. | P2 |
 | Remove agent credits when merging | ct/settings.ts (`removeAgentCreditsOnMerge`) | Missing | | | P2 |
 | PR routing across environments (Read PRs / Read and act) | web/components/settings/PullRequestRoutingSettings.tsx | Missing | | | P2 |
 
@@ -675,39 +603,39 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| PR list with filters (involvement, state, draft, review, checks, labels, authors, scope) | web/components/pullRequest/PullRequestsPage.tsx | Missing | | Fetch on demand with conditional requests; T3 re-fetched every PR on focus and burned GraphQL quota (#13496). | P1 |
+| PR list with filters (involvement, state, draft, review, checks, labels, authors, scope) | web/components/pullRequest/PullRequestsPage.tsx | Done | app/forge/list.rs (`Refine`), core/forge/github.rs, core/forge/gitlab.rs | State tabs (open, merged, closed) and who is involved (everyone, involving me, review requested, created by me, assigned to me) on the host; draft, review, checks, labels and authors narrow the fetched list without new requests. Fetch on demand with conditional requests; T3 re-fetched every PR on focus and burned GraphQL quota (#13496). | P1 |
 | Saved views for PR lists | web/pullRequestSavedViews.ts | Missing | | Store on the host so they sync (T3's are browser-only). | P2 |
 | Quick actions on Shift, drag-to-close, stack badges | web/components/pullRequest/PullRequestsPage.tsx | Missing | | | P2 |
 | Summary tab (edit title and body, tick checkboxes) | PullRequestSummaryTab.tsx | Missing | | | P2 |
 | Activity tab (comments, reactions, resolve threads, reply) | PullRequestTimelineTab.tsx | Missing | | | P2 |
-| Code tab (draft line comments, Submit review, viewed marks) | PullRequestCodeTab.tsx, filesViewedStore.ts | Missing | | | P1 |
-| Checks (logs, rerun) | PullRequestDetailPanel.tsx | Missing | | | P1 |
-| Merge (merge, squash, rebase, fast-forward), ready / draft, close / reopen, delete branch, update branch | ct/pullRequest.ts:59-80 | Missing | | | P1 |
+| Code tab (draft line comments, Submit review, viewed marks) | PullRequestCodeTab.tsx, filesViewedStore.ts | Done | app/forge/code.rs, app/forge/viewed.rs, core/forge/github.rs (`submit_review`) | The whole diff with word highlights; line or range comments drafted from the + beside a line; Submit review (comment, approve, request changes) pinned to the loaded head commit. Viewed marks fold the file and are kept on this computer (`<data>/viewed.json`, app/forge/viewed.rs) by pull request, head commit and path; marks older than 30 days are dropped, and on a new head commit a file whose change reads the same keeps its mark while any other starts unviewed, as on GitHub (2026-12-01). | P1 |
+| Checks (logs, rerun) | PullRequestDetailPanel.tsx | Done | app/forge/detail.rs (`render_checks`), core/forge/github.rs (`job_log`, `rerun`) | A check that ran as a job opens its log under its row (the failing part when it failed); Rerun failed or every check from the Checks header. | P1 |
+| Merge (merge, squash, rebase, fast-forward), ready / draft, close / reopen, delete branch, update branch | ct/pullRequest.ts:59-80 | Done | app/forge/detail.rs (`render_actions`, `render_more`), core/forge/github.rs, core/forge/gitlab.rs | Merge, squash or rebase (as the repository allows) or auto-merge; ready / draft, close / reopen (asks first), update branch (a button when behind) and delete branch after a merge or close. No fast-forward choice: neither gh nor glab offers one per merge (GitLab's is a project setting). | P1 |
 | Auto-merge, revert, approve fork workflows | ct/pullRequest.ts | Missing | | | P2 |
 | Request reviewers, labels, reactions | ct/pullRequest.ts | Missing | | | P2 |
 | Merge pinned to the loaded head commit ("Load new commits") | PullRequestDetailPanel.tsx | Missing | | | P2 |
 | Merge stack / Rebase stack | PullRequestDetailPanel.tsx | Missing | | | P2 |
-| Work on a PR (check out locally or in a worktree, thread with the PR attached) | srv/git/GitManager.ts (`preparePullRequestThread`) | Missing | | Reuse a worktree that already has the branch (#42402). | P1 |
-| Linked items panel, "Link pull request", agent tools to link and watch | web/components/LinkPullRequestDialog.tsx, ThreadPullRequestsPanel.tsx | Missing | | A reused branch must not stay tied to an old merged PR (#4970). | P1 |
-| PR watch: wake the agent on failed checks, approvals, comments, conflicts | srv/pullRequest/PullRequestWatchService.ts | Missing | | ETag requests with back-off; T3's sweep leaked 1.7 GB per hour (#25172). | P1 |
+| Work on a PR (check out locally or in a worktree, thread with the PR attached) | srv/git/GitManager.ts (`preparePullRequestThread`) | Done | app/forge/detail.rs, core/engine/forge.rs (`CheckoutHere`) | "Open in a thread" checks the branch out on its own worktree (or reuses the thread or worktree that has it, #42402) or in the project folder itself (refused with uncommitted changes); the thread has the pull request linked. | P1 |
+| Linked items panel, "Link pull request", agent tools to link and watch | web/components/LinkPullRequestDialog.tsx, ThreadPullRequestsPanel.tsx | Done | app/forge/links.rs, core/engine/links.rs, cli/src/forge.rs | The header's link button lists the thread's pull requests and issues with state, checks and review; link by number or address, unlink, watch, open, copy. Agents use `orbit pr links|link|unlink|watch` (MCP tools `link_pull_request`, `watch_pull_request`…). A reused branch never stays tied to an old merged PR (#4970). | P1 |
+| PR watch: wake the agent on failed checks, approvals, comments, conflicts | srv/pullRequest/PullRequestWatchService.ts | Done | core/engine/links.rs (`ensure_watch_loop`, `wake_message`) | A watched pull request is read on a back-off (one minute after a change, doubling to fifteen); failing checks (with their logs), requested changes, comments and conflicts wake the agent; approvals, merges and closes leave a notice. The watch list survives restarts. T3's sweep leaked 1.7 GB per hour (#25172). | P1 |
 | Review guide (agent writes ordered stops in a temporary checkout) | srv/pullRequest/PullRequestReviewGuideService.ts | Missing | | | P2 |
 
 ### Issues and triage
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Issues page (GitHub, GitLab, Azure DevOps, Forgejo, Linear; filters, search, load more, saved views) | web/components/issue/IssuesPage.tsx | Missing | | | P2 |
-| Issue detail (comment, edit, labels, assignees, reactions, state) | srv/issue/IssueService.ts | Missing | | | P2 |
-| Link an issue to a thread; start a thread from an issue | srv/issue/IssueService.ts | Missing | | Vibe Kanban #1677 (issues import). | P2 |
-| Linear accounts with per-project team binding | packages/issue-tracker-linear | Missing | | Free, not paywalled (Superset complaint). | P2 |
+| Issues page (GitHub, GitLab, Azure DevOps, Forgejo, Linear; filters, search, load more, saved views) | web/components/issue/IssuesPage.tsx | Partial | app/forge/issues.rs:27, core/forge/mod.rs:354 | Issues tab (GitHub, GitLab, Linear, Jira) with search; no Azure/Forgejo, filters, paging or saved views. | P2 |
+| Issue detail (comment, edit, labels, assignees, reactions, state) | srv/issue/IssueService.ts | Partial | app/forge/issues.rs:146 | Read-only issue detail; no comment, edit, labels, assignees, state or reactions. | P2 |
+| Link an issue to a thread; start a thread from an issue | srv/issue/IssueService.ts | Done | core/engine/forge.rs:156, app/forge/issues.rs:205, app/forge/links.rs | "Start a thread" from an issue (optionally on a worktree with an issue branch; `orbit issue start`) keeps the issue linked to the thread; issues can also be linked by address from the link panel. | P2 |
+| Linear accounts with per-project team binding | packages/issue-tracker-linear | Partial | core/forge/linear.rs:1, app/settings/pages.rs (`integrations`) | One Linear API key (assigned issues + search); one account, no per-project team. | P2 |
 | Triage an issue (project-less thread with a playbook and the app's own source) | srv/triage/TriageService.ts:19-100 | Missing | | Orbit version: a thread on Orbit's own source and logs that drafts a bug report. | P2 |
 
 ### Text generation
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Commit message generation | provider-core/server/textGeneration.ts:122-145 | Partial | core/engine/textgen.rs (`Command::GenerateText`) | Engine API: no tools, hooks, slash commands or MCP servers (#41799, #40529); the review sheet does not call it yet. | P1 |
-| PR title and body generation (from the thread's work and checks) | provider-core/server/textGeneration.ts | Partial | core/engine/textgen.rs (`TextTask::PullRequest`) | Engine API; not wired to the pull request form yet. | P1 |
+| Commit message generation | provider-core/server/textGeneration.ts:122-145 | Done | core/engine/textgen.rs, app/review/dialogs.rs:46 | The commit dialog generates the message (TextTask::CommitMessage), with Regenerate. | P1 |
+| PR title and body generation (from the thread's work and checks) | provider-core/server/textGeneration.ts | Done | core/engine/textgen.rs, app/review/dialogs.rs:180 | The create-PR dialog generates title and body (TextTask::PullRequest) unless edited, with Regenerate. | P1 |
 | Branch name generation | provider-core/server/textGeneration.ts | Missing | | | P2 |
 | Backends: coding agent, or OpenAI / Anthropic / OpenRouter / OpenAI-compatible (Ollama, LM Studio) | srv/textGeneration/textGeneratorDrivers.ts | Missing | | | P2 |
 | Per-task model picker with Test | Settings → Text generation | Missing | | | P2 |
@@ -717,18 +645,18 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Preview panel with tabs, back / forward / refresh, URL bar, search engine | web/components/preview/PreviewView.tsx | Partial | crates/orbit-browser, app/thread/browser.rs | One page per thread beside the conversation (Ctrl+Shift+B), back / forward / reload, address bar, dev tools, open in system browser. No tabs or search engine. Off unless opened; hidden pages are released after five minutes. T3's idle preview used 228% GPU (#14730) and 11 GB (#37987). | P2 |
+| Preview panel with tabs, back / forward / refresh, URL bar, search engine | web/components/preview/PreviewView.tsx | Partial | crates/orbit-browser (engine/chrome/), app/thread/browser.rs | One page per thread beside the conversation (Ctrl+Shift+B), back / forward / reload, address bar, open in system browser. On Linux the installed Chrome renders it headless over the DevTools pipe (Wayland and X11), each page at its window’s device scale, following it live to a monitor of another scale (a virtual screen per scale, no restart or reload), WebKitGTK without it; macOS and Windows use their web view unless Chrome is chosen (Settings › General › Preview). Dev tools with the system web views only. No tabs or search engine. Off unless opened; hidden pages are released after five minutes. T3's idle preview used 228% GPU (#14730) and 11 GB (#37987). | P2 |
 | Find on page, zoom, device presets, colour-scheme emulation | web/components/preview/PreviewFindBar.tsx | Missing | | | P2 |
 | Empty state with discovered local servers and recent URLs; stop a dev server | web/components/preview/PreviewEmptyState.tsx | Partial | app/thread/browser.rs | Addresses the agent's replies, commands and the thread's terminal print are offered on the empty page and as "Open preview localhost:3000" in the header. No stop. | P2 |
 | Floating mini-player, picture-in-picture, pop-out window | web/components/ThreadPreviewMiniPlayer.tsx | Missing | | | P2 |
-| Element picking and annotation sent to chat | desk/preview/PickPreload.ts | Missing | | | P2 |
-| Screenshot and screen recording with cursor overlay | desk/preview/RecordingInput.ts | Missing | | | P2 |
+| Element picking and annotation sent to chat | desk/preview/PickPreload.ts | Done | crates/orbit-browser/src/engine/chrome/capture.rs, crates/orbit-browser/src/view.rs, app/thread/browser.rs | Chrome engine: the toolbar's Pick element highlights what is under the pointer (Chrome's own inspect overlay, with its size label); a click adds a chip with the selector, the trimmed outer HTML and a crop to the composer, where the note is the message itself. The system web views say it needs Chrome. Chrome pages also: downloads go to Downloads under a name no file there has (headless Chrome would write over one), named in the notice; a page Chrome opens for a middle-click or a link without an opener follows the new-window rule and is closed; keys held when the page loses the keyboard are released (crates/orbit-browser/src/engine/chrome/downloads.rs, mod.rs `new_page`, live test in live_tests.rs). | P2 |
+| Screenshot and screen recording with cursor overlay | desk/preview/RecordingInput.ts | Partial | crates/orbit-browser/src/engine/chrome/capture.rs, crates/orbit-browser/src/engine/chrome/page.rs | Chrome engine: Add screenshot captures a dragged region or (a click) the whole view as a PNG at the device scale, attached to the composer. No recording. | P2 |
 | Agent browser automation (MCP tools, tab ownership, cursor overlay) | ct/previewAutomation.ts:20-50 | Missing | | | P2 |
 | Port discovery attributed to threads | srv/preview/PortScanner.ts | Partial | app/thread/browser.rs | The worktree's reserved port (core/git/worktree.rs) is offered with the addresses seen in the thread; no port scanning. | P2 |
 | Remote localhost tunnel and port forwarding | desk/preview/LoopbackTunnel.ts, srv/preview/PreviewTunnel.ts | Missing | | | P2 |
 | Browser profiles, cookie import, passkeys | desk/preview/BrowserImport/ | Missing | | | P2 |
 | Default browser on macOS | doc/default-browser.md | Missing | | | P2 |
-| Headless server browser streamed as a screencast | srv/preview/ServerBrowser.ts | Missing | | | P2 |
+| Headless server browser streamed as a screencast | srv/preview/ServerBrowser.ts | Partial | crates/orbit-browser/src/engine/chrome/ | The preview itself is a headless Chrome screencast (frames decoded off the UI thread, input sent back), on this computer; not streamed from a remote host. | P2 |
 
 ### SnapShot (window capture into a draft)
 
@@ -745,7 +673,7 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
 | Durable scripted workflows (journaled steps, resume after restart, hot reload) | srv/workflows/WorkflowEngine.ts | Missing | | | P2 |
-| Triggers (every, daily, webhook, new issues and PRs) | srv/workflows/triggers.ts | Missing | | | P2 |
+| Triggers (every, daily, webhook, new issues and PRs) | srv/workflows/triggers.ts | Partial | core/automations/mod.rs:56, proto/automation.rs:58 | Automations start on schedules or events (labeled issues, failed checks, review requests, pushes, chained finishes); no webhook, no scripted workflows. | P2 |
 | Agent steps in hidden threads, typed returns, retry / pause / cancel cascade | srv/workflows/workflowAgent.ts | Missing | | | P2 |
 | Workflows page (Needs you / Running / All, run feed, editor, answer / resume / cancel) | web/components/workflows/* | Missing | | Workflow questions go to the Inbox like any other request. | P2 |
 | Workflow CLI | srv/cli/ | Missing | | | P2 |
@@ -754,21 +682,21 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Scheduled prompt on a project with model, mode and workspace strategy | ct/scheduledTask.ts | Missing | | Branch from the configured base, not always `main` (#16183). | P2 |
-| Schedules: interval, time of day with weekdays, once, webhook | srv/scheduling/Scheduler.ts | Missing | | | P2 |
-| Thread modes: new thread each run, continue a thread, fresh session in a thread | ct/scheduledTask.ts | Missing | | | P2 |
+| Scheduled prompt on a project with model, mode and workspace strategy | ct/scheduledTask.ts | Done | app/automations/editor.rs:681, core/engine/automations.rs:510 | Automations page: prompt, project, provider, model, effort, mode, access; runs in a worktree, the project folder, a PR branch or one thread. | P2 |
+| Schedules: interval, time of day with weekdays, once, webhook | srv/scheduling/Scheduler.ts | Partial | core/automations/schedule.rs:1, app/automations/builder.rs:10 | Hourly to monthly, interval, cron and RRULE in any time zone; no one-off or webhook schedule. | P2 |
+| Thread modes: new thread each run, continue a thread, fresh session in a thread | ct/scheduledTask.ts | Partial | proto/automation.rs:41, app/automations/editor.rs:37 | New thread per run or one thread; no fresh session inside a thread. | P2 |
 | Webhook options (HMAC check, filters, `{{body.x}}` templates, dedupe, coalesce, delivery log, token rotation) | srv/scheduledTasks/* | Missing | | | P2 |
 | Relay holds webhook deliveries while the environment is offline | ct/scheduledTask.ts | N/A | | Depends on T3 Connect's hosted relay. | P2 |
-| Run now, enable / pause, last and next run status | web/components/settings/ScheduledTasksSettings.tsx | Missing | | | P2 |
+| Run now, enable / pause, last and next run status | web/components/settings/ScheduledTasksSettings.tsx | Done | app/automations/mod.rs:338, app/automations/history.rs:1 | Pause switch, last outcome, next run; detail has Run now, Resume, next 5 runs, history linked to threads. | P2 |
 
 ### Open in editor
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Open in editor or file manager (Cursor, VS Code, Zed, JetBrains IDEs, …) | ct/editor.ts | Partial | app/settings.rs:123 | Only "Show in Explorer" for the data folder. | P1 |
-| Open at `file:line:col` (goto, line-column, direct-path styles) | ct/editor.ts | Missing | | | P1 |
+| Open in editor or file manager (Cursor, VS Code, Zed, JetBrains IDEs, …) | ct/editor.ts | Done | app/files/editor.rs:43, app/files/mod.rs:654, app/project/mod.rs:182 | Detects VS Code, Cursor, Windsurf, Zed, Sublime, JetBrains, system default and a custom command; Settings "Open files in". | P1 |
+| Open at `file:line:col` (goto, line-column, direct-path styles) | ct/editor.ts | Done | app/files/editor.rs:377 | `--goto file:line:column` (VS Code and forks), `file:line:column` (Zed, Sublime), `--line --column` (JetBrains), an ssh:// address for Zed over SSH; a custom command's `{column}` is filled in. The file viewer and terminal links send the column. | P1 |
 | Remote editors through URL schemes (`vscode://`, `cursor://`, `jetbrains://`) | ct/editor.ts | Missing | | | P2 |
-| Preferred editor remembered; "Open with ▸" installed editors; `mod+o` opens the favourite | web/editorPreferences.ts | Missing | | | P1 |
+| Preferred editor remembered; "Open with ▸" installed editors; `mod+o` opens the favourite | web/editorPreferences.ts | Done | app/files/editor.rs (`open_with_menu`, `open_folder_with`), app/thread/header.rs (`open_control`), app/palette/commands.rs (`editor_commands`), app/shell.rs (`open_in_editor`) | The thread header’s open control opens the thread’s worktree or project in the preferred editor (`mod+o`, also in the palette); its menu lists the installed editors (the one in use checked), a terminal and the file manager, and an editor picked there (or as the palette’s Open in <editor>) becomes the preferred one (`ShellPrefs::editor`). Files open with ▸ in review. | P1 |
 
 ## D. Settings, keybindings, app shell, remote, desktop
 
@@ -776,80 +704,80 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| User keybindings file (`{key, command, when}`) | srv/config.ts:162, ct/keybindings.ts | Missing | app/actions.rs:26-43 | Bindings are hard-coded. | P1 |
+| User keybindings file (`{key, command, when}`) | srv/config.ts:162, ct/keybindings.ts | Done | app/keymap.rs:1, app/actions.rs:41, app/palette/commands.rs | <data>/keybindings.json with {key, command, when}, `-` removal and null; reloads on focus; palette "Edit keybindings…". | P1 |
 | Defaults backfilled on start; file watched and applied live | srv/keybindings.ts:97-115,470-610 | Missing | | Never drop all new defaults because one rule is invalid; show config errors (T3 hides them, §1 D bugs). | P2 |
-| `mod` token (Cmd on macOS, Ctrl elsewhere), layout-aware matching | sh/keybindings.ts:26-210 | Partial | app/actions.rs:28-41 | All bindings say `ctrl-`, so macOS gets Ctrl instead of Cmd. | P1 |
+| `mod` token (Cmd on macOS, Ctrl elsewhere), layout-aware matching | sh/keybindings.ts:26-210 | Done | app/actions.rs:6, app/actions.rs:120 | Defaults use `mod-`, mapped to cmd on macOS and ctrl elsewhere; layout matching is GPUI's. | P1 |
 | `when` clauses with context keys | sh/keybindings.ts:211-363 | Partial | app/actions.rs:34, :37, :40 | GPUI key contexts (`Workspace`). Reject unknown identifiers instead of treating them as false (T3 typo bug). | P2 |
 | Project-script commands (`script.<id>.run`) | ct/keybindings.ts:37-125 | Missing | | | P2 |
-| Settings → Keybindings (record, edit `when`, Unassign, Reset, conflict warnings) | web/components/settings/KeybindingsSettings.tsx | Missing | | Flag overlapping conditions, not only identical ones (T3 bug). | P2 |
-| Fixed keys: F2 rename, Shift+F10 / Menu key for the thread menu, arrow-key sidebar navigation | doc/keybindings.md | Missing | | | P1 |
-| Quit confirmation (hold or double-press Ctrl+Q) | desk/window/QuitHold.ts, web/components/QuitHoldOverlay.tsx | Missing | app/actions.rs:41 | Ctrl+Q quits at once, even with agents running. #10697 asks for a confirm while agents run. | P1 |
-| F6 cycles focus between sidebar, conversation, composer and panels | doc/keyboard-focus.md | Missing | | | P2 |
+| Settings → Keybindings (record, edit `when`, Unassign, Reset, conflict warnings) | web/components/settings/KeybindingsSettings.tsx | Partial | app/settings/keyboard.rs, app/keymap.rs (`rebind`, `add_binding`, `reset_binding`, `reset_command`) | Settings › Keyboard lists every command with its live keys and a search box. Click keys to record new ones (keys are taken before any binding runs; Escape keeps the old), Add binding picks a command and records keys, keys the file gave a command have their own reset beside them (back to the default they replaced, or removed when added), a command changed in other ways too (keys removed, several changed) also resets as a whole from its row, and the same keys in the same context say "Conflicts with …". Edits add and remove rules in keybindings.json as text (comments stay) and the keymap reloads at once. No `when` editing or Unassign in the page yet (the file takes both). | P2 |
+| Fixed keys: F2 rename, Shift+F10 / Menu key for the thread menu, arrow-key sidebar navigation | doc/keybindings.md | Done | app/actions.rs, app/sidebar.rs | F2 (or a double-click on the title) renames a focused row in place; Shift+F10 and the Menu key open its menu under it; Up and Down move between rows (F6 enters the list). | P1 |
+| Quit confirmation (hold or double-press Ctrl+Q) | desk/window/QuitHold.ts, web/components/QuitHoldOverlay.tsx | Done | app/shell.rs (`quit`), app/main.rs, app/settings/pages.rs (`general`) | Ctrl+Q (and the window's close button, which quits) asks "Quit while 2 agents work?" only when quitting would stop them: agents of an in-process engine or a background host set to stop with the window; agents the host keeps running never ask (#10697). The dialog names the agents that stop (working, waiting for you, setting up) and promises only what a restart does: running turns continue within an hour only when Settings › General › Sessions allows it, a question or approval waiting for the user is dropped (2026-12-01, `shell::tests::the_quit_confirmation_promises_only_what_a_restart_does`). A switch in Settings › General › Confirmations (`ShellPrefs::confirm_quit`). | P1 |
+| F6 cycles focus between sidebar, conversation, composer and panels | doc/keyboard-focus.md | Done | app/regions.rs, app/thread/focus.rs, app/sidebar.rs (`Sidebar::region`), app/shell.rs (`cycle_region`), app/actions.rs | F6 and Shift+F6 cycle the sidebar, timeline, composer and each open panel (files, dock, preview browser), skipping hidden ones; each area remembers its last focused control. Sidebar rows, section and project headers, timeline tool rows, folds and subagent cards are Tab stops with one 2px inset focus ring (`ui::focusable_row`); Enter or Space opens or expands them. | P2 |
 | Command palette (`mod+k`) | sh/keybindings.ts | Done | app/actions.rs:29-30 | | P0 |
-| New thread variants (`mod+n`, `mod+shift+n` in project, `mod+alt+n` without project) | sh/keybindings.ts:113-116 | Partial | app/actions.rs:28 | `Ctrl+N` only. | P1 |
+| New thread variants (`mod+n`, `mod+shift+n` in project, `mod+alt+n` without project) | sh/keybindings.ts:113-116 | Done | app/actions.rs, app/shell.rs, app/settings/keyboard.rs, app/shortcuts.rs | `mod+n` New thread, `mod+shift+n` New thread in this project, `mod+alt+n` New thread without a project: in the palette, on the Keyboard page and in the shortcuts sheet (the keymap test checks they don’t clash). | P1 |
 | Stop the turn | `thread.stop` (unbound in T3) | Done | app/actions.rs:37 | `Ctrl+.` by default. | P0 |
 | Review / diff toggle | `diff.toggle` (`mod+d`) | Done | app/actions.rs:34 | `Ctrl+R`. | P0 |
 | Focus composer | | Done | app/actions.rs:40 | `Ctrl+L`. | P1 |
 | Back / forward (`mod+[`, `mod+]`) | sh/keybindings.ts | Missing | | | P2 |
 | Right panel and thread panel toggles, new tab, close tab | sh/keybindings.ts | Missing | | | P2 |
-| Go to file (`mod+p`) | `filePicker.toggle` | Missing | | | P1 |
-| Search project contents (`mod+shift+f`) | `projectSearch.toggle` | Missing | app/actions.rs:32 | Ctrl+Shift+F is taken by Fleet. | P1 |
+| Go to file (`mod+p`) | `filePicker.toggle` | Done | app/files/mod.rs:57, app/palette/commands.rs | QuickOpen on mod+p, and "Open file…" in the palette. | P1 |
+| Search project contents (`mod+shift+f`) | `projectSearch.toggle` | Done | app/actions.rs (`SearchContents`), app/palette/mod.rs (`content_groups`), core/engine/workspaces/contents.rs | mod+shift+f (and `%` in the palette) searches the text of the thread’s workspace or a project: gitignore-aware, smart case, lines grouped by file with the matches highlighted; opening one shows the file at that line. Fleet moved to mod+alt+f. | P1 |
 | Usage page (`mod+u`) and its keys (c / t / l, periods) | sh/keybindings.ts | Partial | app/usage/mod.rs | `mod+u` opens it; periods are a segmented control. | P2 |
-| Theme picker, appearance cycle, theme editor keys | sh/keybindings.ts | Missing | | | P2 |
+| Theme picker, appearance cycle, theme editor keys | sh/keybindings.ts | Done | app/actions.rs (`ChangeTheme`, `CycleAppearance`, `ToggleThemeEditor`), app/palette/mod.rs (`open_themes`, `cycle_appearance`), app/settings/themes/mod.rs (`toggle_editor`) | The same keys as T3: mod+alt+a opens the palette on its theme list (one row per theme file with an orb per variant, a Current tag, a search that also lists the variants it finds, the highlighted row previewed in every window; a pick follows the cards' rule and never changes the color scheme), mod+alt+shift+a cycles System → Light → Dark with a short notice, mod+alt+shift+t opens or closes the theme editor on the theme showing (also from inside the editor, asking first when there are unsaved changes). All three are rebindable and listed in Settings › Keyboard and the shortcuts sheet. | P2 |
 | Composer keys (stash, steer queued, edit queued, send in background, send and new thread) | sh/keybindings.ts:94-110 | Missing | | | P2 |
 | Model picker, host, effort, access, workspace, branch, previous-worktree keys | sh/keybindings.ts | Missing | | | P2 |
 | Copy PR number, open favourite editor | sh/keybindings.ts | Missing | | | P2 |
 | Thread keys (copy reference, settle, pin, undo, jump 1–9) | sh/keybindings.ts:129-139 | Missing | | | P2 |
-| Previous / next thread (`mod+shift+[ / ]`) | sh/keybindings.ts | Partial | app/actions.rs:38-39 | Ctrl+Tab / Ctrl+Shift+Tab; docs/DESIGN.md says Ctrl+Shift+[ / ]. | P1 |
+| Previous / next thread (`mod+shift+[ / ]`) | sh/keybindings.ts | Done | app/actions.rs:133, app/palette/commands.rs | mod+shift+] / [ bound to NextThread / PreviousThread (Ctrl+Tab too). | P1 |
 
 ### Command palette
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Palette with commands, threads and projects | web/components/CommandPalette.tsx | Done | app/palette.rs:25-112 | Built once per open from the client state; T3 missed its caches on every keystroke (#42338). | P0 |
-| Modes: root, Go to file, Search contents; Esc back to root; `>` for actions only; number keys pick | web/components/CommandPalette.logic.ts:811-846 | Missing | | | P1 |
-| Groups: Recent threads, Settings items, submenus (Projects, Environments, Sources, Theme, Forwarded ports, Options) | web/components/CommandPalette.logic.ts:811-830 | Partial | app/palette.rs:82-93 | Commands, Threads, New thread in. | P1 |
-| Thread and project actions (find in thread, copy prompt link, copy reference, link PR, linked items, pin project, project settings, unarchive) | web/components/CommandPalette.tsx:1356-1880 | Missing | app/palette.rs:30-37 | Six commands today. | P1 |
-| Restart agent session (with confirm) | web/components/CommandPalette.tsx | Missing | | Restart resumes with the same session id, so context is kept (#2256). | P1 |
-| Navigation actions (PRs, issues, workflows, usage, settings, focus areas) | web/components/CommandPalette.tsx | Partial | app/palette.rs:31-36 | Inbox, Fleet, Settings, toggle sidebar. | P1 |
-| Project actions (New project, Add project, Open WSL folder, connect environment) | web/components/CommandPalette.tsx | Partial | app/palette.rs:34 | Add project only. | P1 |
-| Settings search results in the palette | web/settingsSearch.ts | Missing | | | P2 |
+| Palette with commands, threads and projects | web/components/CommandPalette.tsx | Done | app/palette/mod.rs, app/palette/commands.rs | Built from the client state on each render; T3 missed its caches on every keystroke (#42338). A footer of key hints; matched letters highlighted, and a row found by a keyword, its project or its branch says so. | P0 |
+| Modes: root, Go to file, Search contents; Esc back to root; `>` for actions only; number keys pick | web/components/CommandPalette.logic.ts:811-846 | Done | app/palette/mod.rs (`Mode`) | Root, `>` commands, `#` messages, `@` go to file, `%` search contents; Escape clears back to the root, then closes. Number keys do not pick: digits are query text (T3 does not either). | P1 |
+| Groups: Recent threads, Settings items, submenus (Projects, Environments, Sources, Theme, Forwarded ports, Options) | web/components/CommandPalette.logic.ts:811-830 | Done | app/palette/mod.rs (`home_groups`, `search_groups`), app/palette/commands.rs (`page_groups`) | Needs you, Recent threads, Commands, Search; when typing also Settings and Projects. Submenus Change theme, New thread in…, Projects (and each project’s actions), with a back button, Backspace and Escape. Environments, Sources, Forwarded ports and Options have no Orbit counterpart (hosts are under Add host / Hosts). | P1 |
+| Thread and project actions (find in thread, copy prompt link, copy reference, link PR, linked items, pin project, project settings, unarchive) | web/components/CommandPalette.tsx:1356-1880 | Done | app/palette/commands.rs (`thread_commands`, `project_commands`), app/project/prompt_link.rs, app/prefs.rs (`pinned_projects`) | Find in thread, copy reference (the linked pull request’s link, else `orbit://thread/<id>`), Copy prompt link (also with project and model, and from a project’s submenu: `orbit://new?prompt=…`), link a pull request, linked items, project settings, unarchive (and archive, pin, rename), Pin or Unpin project (this computer’s choice: pinned projects come first in the sidebar, Home’s picker and the palette), project submenu. | P1 |
+| Restart agent session (with confirm) | web/components/CommandPalette.tsx | Done | core/engine/sessions.rs (`restart_session`), app/palette/commands.rs (`confirm_restart`) | `Command::RestartSession` ends the agent process but keeps the session id, so the next message resumes the same conversation; a running turn ends as stopped. The palette asks first. | P1 |
+| Navigation actions (PRs, issues, workflows, usage, settings, focus areas) | web/components/CommandPalette.tsx | Done | app/palette/commands.rs (`all`), app/shell.rs (`focus_region`) | Inbox, Fleet, Pull requests, Issues, Automations, Usage, Settings, Hosts, Plugins, files; Focus the sidebar / composer / terminal. | P1 |
+| Project actions (New project, Add project, Open WSL folder, connect environment) | web/components/CommandPalette.tsx | Done | app/palette/commands.rs, app/project/new_project.rs, core/engine/workspaces/access.rs (`new_project`) | New project (a name and a parent folder, `git init`, added and opened in Home; when git init fails, the folder it made goes again if still empty, and the message says so), Add project, Projects submenu (new thread, new worktree thread, go to file, search contents, PRs, issues, settings, copy prompt link, pin, open in editor and the other installed editors, show in file manager), Add host for WSL and remote environments. | P1 |
+| Settings search results in the palette | web/settingsSearch.ts | Done | app/palette/settings.rs, app/settings/search.rs | The palette lists Settings rows, sections and pages from the index Settings builds of its own pages (refreshed when the palette opens), ranked as Settings' search ranks them, with the place ("Settings › Appearance › Text") or the keyword that matched; opening one opens Settings at the row, scrolled to and ringed. | P2 |
 
 ### Settings
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Settings persisted (per device and per host) | ct/settings.ts:416-623, :1393-1647 | Missing | app/settings.rs:15, app/main.rs:57 | Preferences live in a global that is reset on every launch, so even the appearance choice is lost. Write files atomically (T3 #4750 bricked on a torn write). | P0 |
-| Settings pages (General, Appearance, Chat, Diffs, Threads, Projects, Keybindings, Providers, Source control, Worktrees, Environments, Maintenance, About, Archive…) | web/components/settings/SettingsSidebarNav.tsx:95-123 | Partial | app/settings.rs:25-148 | One dialog: Appearance, Agents, Data, Remote host. | P1 |
+| Settings persisted (per device and per host) | ct/settings.ts:416-623, :1393-1647 | Done | app/settings/mod.rs:95, core/engine/settings.rs:16, core/store.rs:528, app/prefs.rs:96 | Host settings go to the engine (UpdateSettings, logged as SettingsChanged); per-device prefs go to shell.json atomically. | P0 |
+| Settings pages (General, Appearance, Chat, Diffs, Threads, Projects, Keybindings, Providers, Source control, Worktrees, Environments, Maintenance, About, Archive…) | web/components/settings/SettingsSidebarNav.tsx:95-123 | Done | app/settings/ (nav.rs, anatomy.rs, view.rs, pages.rs, appearance.rs, keyboard.rs, maintenance.rs, agents.rs) | 20 pages keyed by name in five groups (Preferences, Agents, Code, Connections, More), each with its own icon: General, Appearance, Chat, Composer, Voice, Notifications, Keyboard, Agents, Usage, Projects, Workspace & Git, Diffs, Hosts, Integrations, Bots, Plugins, Maintenance, Data & Privacy, Updates, About. Orbit's own renderer: a 56rem page, sections as a heading over a rounded card, hairline rows (control on the right, under the text below 32rem), a reset per row when the value differs from its default, Reset all per page, and a collapsible Advanced area. Archived threads live in the sidebar's shelves, not a page. | P1 |
 | Environment / project scope picker with inheritance and reset per row | web/components/settings/SettingsScopeContext.tsx | Missing | | | P2 |
 | Managed policy (admin JSON, locks, CLI check) | srv/policy/ManagedPolicy.ts, doc/managed-policy.md | Missing | | Refuse unknown keys with a readable error instead of refusing to start. | P2 |
 | Language and timestamp format | ct/settings.ts | Missing | | | P2 |
-| Confirmations (archive, delete, unpin, terminal close, quit) | ct/settings.ts | Partial | app/thread_menu.rs:86 | Delete always confirms; no other confirmations or settings. | P2 |
-| Chat width and HTML preview width | ct/settings.ts (`chatWidth`) | Missing | app/thread/rows.rs:28 | Fixed 52 rem column. Codex #16669. | P2 |
-| Font sizes and families (interface, prompt, code, terminal), smoothing, word wrap | web/appearanceFonts.ts | Partial | app/theme.rs:38 | One base size scales everything, no UI. Claude #48237 (font size). | P1 |
+| Confirmations (archive, delete, unpin, terminal close, quit) | ct/settings.ts | Partial | app/settings/pages.rs (`general`), app/shell.rs | Settings › General › Confirmations: before deleting a thread (logged setting) and before quitting while agents work (this computer's). Archive and unpin are reversible (undo notice) and never ask; closing a terminal never asks. | P2 |
+| Chat width and HTML preview width | ct/settings.ts (`chatWidth`) | Partial | app/settings/pages.rs (`chat`), app/settings/mod.rs (`chat_column`) | Settings › Chat › Chat width: a slider over Narrow, Comfortable, Wide and Full width with the name on its badge; threads, the inbox and Home follow at once. The built-in preview has no width setting of its own. Codex #16669. | P2 |
+| Font sizes and families (interface, prompt, code, terminal), smoothing, word wrap | web/appearanceFonts.ts | Done | app/settings/appearance.rs, app/theme.rs (`apply`), app/prefs.rs (`FontPrefs`), term/lib.rs (`TerminalFont`) | Settings › Appearance › Text: interface, code and terminal each get a searchable picker of the installed families (kept per computer in shell.json) beside a size slider with a value badge (interface 75–150 %, code and terminal 10–20 px; the terminal follows the code size until set), with live code, diff and terminal samples under the rows. The composer uses the interface font and size on purpose (one zoom axis), and GPUI always renders with the platform's smoothing, so neither has a setting; diff wrap is in Settings › Diffs. Claude #48237. | P1 |
 | Contrast, glass opacity, panel animation duration | ct/settings.ts | Missing | | Honour reduced motion; no blur effects (T3 flicker reports #7766). | P2 |
 | Response streaming mode (per turn or per paragraph) | ct/settings.ts (`responseStreamingMode`) | Missing | | Token streaming costs one row re-render, so the paragraph mode is not needed for performance. | P2 |
-| Keep the computer awake while agents work | ct/settings.ts (`keepAwakeWhileAgentsWork`) | Missing | | | P1 |
-| Continue threads after an update or restart | ct/settings.ts (`continueThreadsAfterServerUpdate`) | Missing | core/store.rs:213 | Busy threads become Idle on start; nothing resumes them. | P1 |
+| Keep the computer awake while agents work | ct/settings.ts (`keepAwakeWhileAgentsWork`) | Done | core/engine/awake.rs, core/keep_awake.rs, app/settings/pages.rs (`general`) | The engine (it owns the agents, in the background host too) holds the platform's sleep inhibitor while any turn or background subagent runs: systemd-inhibit (logind) on Linux, caffeinate on macOS, SetThreadExecutionState on Windows; each ends with the process, so a crash never leaves the computer awake. Released a minute after the last turn, at once when the setting goes off; `HostActivity::keeping_awake` reports it. Settings › General › Sessions. | P1 |
+| Continue threads after an update or restart | ct/settings.ts (`continueThreadsAfterServerUpdate`) | Done | core/engine/resume.rs, core/store.rs (`take_cut_off`), app/settings/pages.rs (`general`) | Threads whose turn was running when the engine stopped (a restart, an update, a crash) get a timeline notice and, when the turn was active within the last hour (the later of the thread's `updated_ms` and its newest item), a message asking the agent to continue in the same session, checking before it repeats anything that changes state; that thread's queue then sends after the continued turn. Off, or cut off over an hour ago: nothing is sent, the notice says why ("Orbit restarted 5 hours after this turn was cut off…") and the queue waits for Resume. A continuation cut off again is not continued twice; archived, settled and snoozed threads are left alone. Engine tests in core/engine/tests/restart.rs. | P1 |
 | Background activity profile (balanced, performance, battery saver) | ct/settings.ts (`backgroundActivityProfile`) | Missing | | Orbit has no polling loops, so idle cost is near zero; a profile only needs to gate fetch and PR watch. | P2 |
 | Storage cleanup policy (worktrees, logs, browser artifacts) | ct/settings.ts (`storageCleanup`) | Missing | | | P2 |
 | New-project defaults (base directory, ghq layout, workspace mode, start from origin) | ct/settings.ts | Missing | | | P2 |
-| Providers page (instances, env, binary, custom models, update checks) | web/components/settings/ProvidersSettings.tsx | Partial | app/settings.rs:57-105 | Status, version, account, model count and "Check again". | P1 |
+| Providers page (instances, env, binary, custom models, update checks) | web/components/settings/ProvidersSettings.tsx | Done | app/settings/agents.rs, app/settings/cards.rs, app/settings/agent_editor.rs, app/settings/providers.rs, core/engine/providers.rs, core/provider/updates.rs | One card per agent (built-in runtimes, ACP presets found here, registry and custom agents): status dot and word (Ready, Signed out, Not found, Checking, Not working, Off), version, account and model count, Update to x.y.z, an enable switch, and folded Program, Environment, Secret variables, Custom models and Config folder rows that say what differs while folded; each row is in Settings search. Update checks: each installed agent's latest release from npm (or the ACP registry for agents added from it), cached in `<data>/agent-versions.json`, checked when a probe finds an agent and hourly when due, every 6 hours on success, backing off from 15 minutes to a day on failure, the last answer kept offline. "Update to x.y.z" runs the CLI's own updater (`claude update`, `opencode upgrade`, else brew, bun, pnpm, volta or npm, guessed from where it is installed) in a terminal shown in a dialog, never in the background, and checks the agent again when it ends; a registry agent is moved to the new version. The client asks for `ProvidersState` on every connection. More agents: the ACP registry, a custom ACP agent, the presets not installed, Check for new versions (on by default: npm and the ACP registry about once an hour; off, the engine reads them only for Check again, kept in `<data>/providers.bin`, `ProvidersCommand::SetUpdateChecks`, engine test `switched_off_update_checks_reach_the_network_only_when_asked`) and Check again. | P1 |
 | Labs toggles (guest sharing, linked environments, workflows, prompt suggestions) | ct/settings.ts | Missing | | | P2 |
 | Usage settings (retention, price overrides, aliases, model filter) | ct/settings.ts | Missing | | | P2 |
 | Desktop settings (exposure mode, Tailscale serve, update channel, WSL backend and distro) | desk/settings/DesktopAppSettings.ts:98-112 | Missing | | | P2 |
-| Window size, position and maximised state remembered | desk/window/DesktopWindow.ts | Missing | app/main.rs:66-71 | Window opens centred at 1280×820 every time. | P1 |
-| Settings search | web/settingsSearch.ts | Missing | | | P2 |
+| Window size, position and maximised state remembered | desk/window/DesktopWindow.ts | Done | app/display.rs, app/hosts/mod.rs, app/main.rs | Size, position and maximised or full-screen state are saved (`ShellPrefs::window`, 400 ms after the window stops moving) and restored at launch; a position off every screen is centred. Wayland places windows itself, so there the size and state come back and the position is the compositor's. | P1 |
+| Settings search | web/settingsSearch.ts | Done | app/settings/search.rs, app/settings/view.rs | `/` or Ctrl+F (Cmd+F) focuses the box. Every page, section and row is indexed from the pages themselves; a query matches word by word over title, page, section and keywords, ranked exact title, then prefix, then substring, then all words. Results list the place; ↑↓, Enter and Escape work, "No settings found" when nothing does. Enter opens the page, unfolds an Advanced area if needed, scrolls the row into view and rings it twice (no ring under reduced motion). | P2 |
 
 ### Appearance, themes, i18n
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Appearance: system / light / dark | web/themePalette.ts:47-52 | Done | app/settings.rs:36-55, app/theme.rs:45, app/shell.rs:59 | Follows system changes live; the choice is not saved (see Settings). | P1 |
-| Built-in themes (t3-chat, grove, ocean, ember, iris) | sh/themePalettes.ts | Missing | app/assets/orbit-theme.json | One light and one dark theme. | P2 |
-| Separate theme for the light and dark halves | web/themePalette.ts | Missing | | | P2 |
-| Theme editor (69 roles, vivid generation, picker, sanitised custom CSS, JSON import / export) | web/components/settings/ThemeEditorPanel.tsx | Missing | | Claude #79305 (custom themes). | P2 |
-| Import VS Code themes, search Open VSX | web/vscodeThemeImport.ts, openVsxThemes.ts | Missing | | | P2 |
+| Appearance: system / light / dark | web/themePalette.ts:47-52 | Done | app/settings/themes/mod.rs (`SchemeTiles`), app/settings/themes/orb.rs (`miniature`), app/theme.rs (`apply`) | Settings › Appearance › Color scheme: three tiles, each a miniature of Orbit drawn in the themes in use (System split light and dark), the picked one ringed and tinted, a separate neutral ring for keyboard focus. Saved with the host's settings; follows system changes live; mod+alt+shift+a cycles it. | P1 |
+| Built-in themes (t3-chat, grove, ocean, ember, iris) | sh/themePalettes.ts | Done | app/assets/orbit-theme.json, app/assets/themes/, app/settings/themes/family.rs | A different set on purpose: Orbit's own light and dark pair plus GPUI Kit's collection (Ayu, Catppuccin, Everforest, Flexoki, Gruvbox, Solarized, Tokyo Night and more, about 30 themes), shown as one card per theme file with an orb per variant, light ones first (Catppuccin's Latte, Frappe, Macchiato and Mocha on one card, Tokyo Night's Night, Storm and Moon on another; this computer's files and each plugin's themes are a card each). T3's five palettes are not copied. | P2 |
+| Separate theme for the light and dark halves | web/themePalette.ts | Done | app/settings/themes/mod.rs (`use_variant`, `use_family`) | Clicking a theme card uses it for both modes (the variant of each mode already in use, else the first); clicking one of its orbs uses that variant for its own mode only, so light and dark can come from different families. A pick for one mode, in the cards or the palette, never changes the color scheme: when the window shows the other mode a short notice says so ("Catppuccin Mocha is your dark theme.") with Use dark now. The orb in use for each mode carries a ring and a sun or moon badge; each orb's name is its tooltip and accessible label. Escape puts the stored theme back after a hover preview, also while the pointer only rests on a card. | P2 |
+| Theme editor (69 roles, vivid generation, picker, sanitised custom CSS, JSON import / export) | web/components/settings/ThemeEditorPanel.tsx | Done | app/settings/themes/editor.rs, app/settings/themes/contrast.rs, app/settings/themes/roles.rs, app/settings/themes/custom.rs, app/theme.rs (`preview`, `load_custom`) | A sheet beside Settings that shows its theme live in every window. Simple: a background and an accent, every other role solved in OKLCH for WCAG contrast (7:1 body text, 4.5:1 the rest; unit-tested). Advanced: every role of the GPUI Kit theme file (about 130) by family, with a filter and a picker. Inspect lists the roles of a part clicked in a sample of Orbit's parts (GPUI does not record which role painted a pixel, so not on the live window). Custom themes are GPUI Kit theme files in the client's data folder, kept per computer and reloaded when changed; cards offer Duplicate, Edit, Export and Remove. Escape, Cancel, the close button and mod+alt+shift+t close it at once when nothing changed, else ask "Discard changes to “…”?" (Discard / Keep editing). Custom CSS has no counterpart in a native app. Claude #79305 (custom themes). | P2 |
+| Import VS Code themes, search Open VSX | web/vscodeThemeImport.ts, openVsxThemes.ts | Partial | app/settings/themes/vscode.rs, app/settings/themes/custom.rs (`import`) | Import… takes VS Code color themes (comments and trailing commas allowed) and GPUI Kit theme files: workbench colors map to GPUI Kit roles, translucent ones are laid over their surface, text that would not read is solved instead, and the rest is derived from the page and accent (tested on a hand-written fixture). Missing: searching Open VSX. | P2 |
 | Host-published themes with background image; `theme set / clear / show` CLI | srv/environmentTheme.ts | Missing | | | P2 |
 | Effort display style, environment identification artwork | ct/settings.ts | Missing | | | P2 |
 | Math rendering toggle; keep composer context strip visible | ct/settings.ts | Missing | | | P2 |
@@ -859,12 +787,12 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| OS notification when a thread needs input or finishes (click opens the thread) | web/components/ThreadNotificationCoordinator.tsx:55-120 | Missing | | Promised by docs/DESIGN.md. #780 (64 reactions). | P0 |
-| Notification when a turn fails | (missing on T3 desktop, §1 D bugs) | Missing | | T3 desktop has only input and completion kinds. | P0 |
+| OS notification when a thread needs input or finishes (click opens the thread) | web/components/ThreadNotificationCoordinator.tsx:55-120 | Done | app/notify.rs:61, app/shell.rs:406 | Needs-you and finished transitions post system notifications in the background; clicking opens the thread (Inbox for a burst). | P0 |
+| Notification when a turn fails | (missing on T3 desktop, §1 D bugs) | Done | app/notify.rs:90, app/shell.rs:449 | Failed and rate-limited turns post an error notification, gated by Notifications › Failed. | P0 |
 | Notification sounds (completion, input) | web/threadNotifications.ts | Missing | | | P2 |
-| In-app toasts for thread events, closed when the thread is opened | web/components/ThreadNotificationCoordinator.tsx | Missing | app/app_state.rs:162 | Toasts exist for command errors only. | P1 |
-| Suppression (archived, snoozed, hidden tags, first sighting) and de-duplication per request | web/components/ThreadNotificationCoordinator.logic.ts | Missing | | | P1 |
-| Dock / taskbar badge with the pending count, cleared on focus | `desktop:set-notification-badge` | Partial | app/shell.rs:300-315, app/sidebar.rs:450 | In-window "n need you" pill and Inbox badge only. | P1 |
+| In-app toasts for thread events, closed when the thread is opened | web/components/ThreadNotificationCoordinator.tsx | Done | app/notify.rs:1, app/shell.rs:435 | Needs-you, failed and finished show as in-app toasts in front (OS notifications behind); opening the thread removes its toast. | P1 |
+| Suppression (archived, snoozed, hidden tags, first sighting) and de-duplication per request | web/components/ThreadNotificationCoordinator.logic.ts | Done | app/notify.rs:60 | Skips archived, snoozed, on-screen threads and first sightings; once per RequestId; bursts coalesce. No tags in Orbit. | P1 |
+| Dock / taskbar badge with the pending count, cleared on focus | `desktop:set-notification-badge` | Done | app/badge.rs, app/shell.rs (`observe_attention`) | The number of threads that need you on the dock or taskbar icon while the window is behind, cleared when it comes to the front. Linux: the LauncherEntry D-Bus signal (KDE Plasma, Ubuntu Dock, Dash to Dock, Plank). macOS: the dock tile's badge label (`NSDockTile`). Windows: an overlay icon on the taskbar button (`ITaskbarList3::SetOverlayIcon`), a red disc with the count (9+), drawn by Orbit (test: badge.rs). The macOS and Windows code is not compiled or run here (no such targets installed). | P1 |
 | Mobile push, Live Activities, widgets | srv/relay/AgentAwarenessRelay.ts | N/A | | Mobile app over T3 Connect. | P2 |
 
 ### Usage and limits
@@ -886,11 +814,11 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Require approval for new devices (Connect device codes) | web/components/settings/ConnectDeviceApprovalSettings.tsx | N/A | | Part of T3 Connect. | P2 |
 | Connection troubleshooting | web/components/ConnectionDiagnosisDetails.tsx | Done | app/hosts/panel.rs, net/remote/mod.rs (`diagnose`) | SSH's stderr becomes the fix: install orbitd, accept a host key or sign in once in a terminal (the exact command), ssh-add, or wait for the network. See [REMOTE.md](REMOTE.md). | P2 |
 | Direct connection to a remote host with a token | srv/auth/*, web/routes/pair.tsx | Done | app/hosts/add.rs | Add host › Direct: an address with a token or a pairing code. ORBIT_HOST still works for one run. | P1 |
-| One-time pairing link or QR, `pair` CLI | web/routes/pair.tsx | Partial | net/share.rs, app/hosts/share.rs | A short code (ten minutes, one device) and matching six digits on both screens; no QR or CLI yet. | P1 |
+| One-time pairing link or QR, `pair` CLI | web/routes/pair.tsx | Done | net/share.rs, app/hosts/share.rs, app/hosts/add.rs, app/instance.rs, cli/pair.rs | A short code (ten minutes, one device) and matching six digits on both screens, plus a pairing link (`orbit://pair?host=…&code=…`) with Copy and a QR code beside it: pasted into Add host, or opened with Orbit (now registered for `orbit://`), it fills in the address and the code. `orbit pair` prints the same link and a QR code in the terminal, waits for the device and asks there to allow it once the digits match; it is refused inside an agent's thread and is no MCP tool (tests: cli/tests/pair.rs). | P1 |
 | Authorised clients with revoke; scoped tokens | web/components/settings/AuthorizedClientsSettings.tsx | Done | net/share.rs | Paired devices with last seen, revoked one by one (connections closed at once); tokens kept as digests; devices can't manage sharing. No expiry. | P2 |
 | Reconnect without losing events | client-runtime connection layer | Done | net/client.rs:66-172, core/engine/bus.rs:1-17 | Replays from the last sequence; never a blank state. T3 flaps on lossy links (#3054, #2366). | P1 |
 | Several hosts in one window | client-runtime | Done | app/app_state.rs, app/hosts/* | One host shown at a time, the others connected in the background with what waits on you; switching is instant (see [REMOTE.md](REMOTE.md)). | P1 |
-| Saved machines with ordered routes (LAN, Tailscale, VPN, SSH), re-probed on network change | web/components/settings/ConnectionsSettings.tsx | Missing | | | P2 |
+| Saved machines with ordered routes (LAN, Tailscale, VPN, SSH), re-probed on network change | web/components/settings/ConnectionsSettings.tsx | Partial | net/remote/hosts.rs:1, app/hosts/page.rs | Saved hosts (SSH, WSL, URL) persist in hosts.json; no ordered routes per machine, no re-probe on network change. | P2 |
 | SSH hosts (install runtime, port-forward, reuse ControlMaster) | desk/ssh/DesktopSshEnvironment.ts | Done | net/remote/*, orbitd --stdio | The system ssh (config, agent, ProxyJump), `orbitd --local --stdio` (no ports), install with scp, hosts from ~/.ssh/config. No port forwarding yet. | P1 |
 | WSL backend (run in a distro, install automatically, WSL-only mode) | desk/wsl/* | Done | net/remote/wsl.rs | A distro is a host (`wsl.exe -d`), installed to like an SSH host; Linux paths, folders browsed through its engine. | P1 |
 | Load balancing across machines | web/components/settings/LoadBalancingSettings.tsx | Missing | | | P2 |
@@ -898,7 +826,7 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | Linked environments (delegation between machines, read-only linked threads) | srv/peer/* | Missing | | | P2 |
 | Guest links (share one thread with a browser guest) | srv/guest/GuestShareService.ts | N/A | | Served through T3 Connect's hosted address. | P2 |
 | Secrets (1Password via `op`, secret references in credential fields) | srv/secrets/* | Missing | | | P2 |
-| Background service (systemd, launchd, Windows service) | srv/serviceLauncher.ts | Missing | | One owner per data folder (T3 #22820 service vs local backend confusion). | P2 |
+| Background service (systemd, launchd, Windows service) | srv/serviceLauncher.ts | Partial | app/host.rs:161 | A detached per-user background host keeps agents running after the window closes ("Keep agents running"); not registered as a system service or login item. | P2 |
 | Devices panel (iOS Simulator, Android Emulator streaming) | srv/device/* | Missing | | | P2 |
 | Protocol mismatch notice | web/components/ServerUpdateAction.tsx | Done | net/server.rs:94-96, proto/lib.rs:33 | Refused with a readable reason. | P2 |
 
@@ -912,7 +840,7 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 | User OTLP export (traces, metrics, logs, Test) | web/components/settings/TelemetryExportSettings.tsx | Missing | | Opt-in, local endpoint only. | P2 |
 | One update flow for providers, hosts and the app (progress, retry, Later) | web/components/ServerUpdateAction.tsx | Partial | app/update/ | The app: background download with progress, Try again, Restart to update or Later. Providers and hosts not yet. | P2 |
 | Update channels (Stable, Nightly) | desk/updates/updateChannels.ts | Done | app/update/, docs/RELEASING.md | Stable, Beta, Nightly; minisign-verified; a helper swaps files only after the old process released its lock, and rolls back a version that doesn't start. | P2 |
-| Storage maintenance (Delete now, last-run stats) | web/components/settings/StorageSettings.tsx | Partial | core/store.rs:386-452 | Logs compact and blobs are collected automatically; no UI. | P2 |
+| Storage maintenance (Delete now, last-run stats) | web/components/settings/StorageSettings.tsx | Partial | app/settings/maintenance.rs, core/engine/maintenance.rs, core/store.rs:386-452 | Settings › Maintenance: storage used (measured again on demand), checkpoint pruning with Prune now, worktree cleanup policies with a preview and Clean up now, the diagnostics bundle and the log folder. Logs compact and blobs are collected automatically. No last-run stats. | P2 |
 | Diagnostics (process tree with CPU and memory, signals, resource history, open logs, copy trace id) | web/components/settings/DiagnosticsSettings.tsx | Partial | app/diagnostics/ | Log file, crash reports offered on the next start, a redacted diagnostics zip. No process tree yet. | P2 |
 | About (version, licences, privacy) | Settings → About | Done | app/diagnostics/about.rs | Version, commit, build, renderer, system; shortcuts, What's new, docs. No licence list yet. | P2 |
 
@@ -920,12 +848,12 @@ Depends on: WP7 (palette and menu entries) and WP8 (settings pages).
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Single instance per data folder, deep links (`t3code://`) | desk/electron/ElectronProtocol.ts | Missing | | A data-folder lock prevents two engines on one store (#22983, #14115, #6097). | P1 |
-| Native app menu (About, Settings, Edit with Paste as text, View zoom, Window) | desk/window/DesktopApplicationMenu.ts | Missing | | | P2 |
+| Single instance per data folder, deep links (`t3code://`) | desk/electron/ElectronProtocol.ts | Done | app/instance.rs, app/url_scheme.rs, scripts/bundle.sh, core/store.rs:317 | Single instance per data folder (lock + socket hands args over); an `orbit://thread/…` or pairing link opened while Orbit runs reaches the running window (checked on Linux: a second launch with the link switched the window to the thread). `orbit://` is registered with the OS: on Linux a desktop entry with `MimeType=x-scheme-handler/orbit` in `$XDG_DATA_HOME/applications`, made the handler with `xdg-mime` (or `mimeapps.list`); on Windows `HKCU\Software\Classes\orbit` (the zip has no installer); a release build does it on its first start unless another app handles the scheme, and Settings › General › Links has Make Orbit open orbit:// links. macOS: `CFBundleURLTypes` in the bundle's Info.plist, links arriving through `on_open_urls`. The macOS and Windows parts are not compiled or run here (no such targets installed). | P1 |
+| Native app menu (About, Settings, Edit with Paste as text, View zoom, Window) | desk/window/DesktopApplicationMenu.ts | Partial | app/main.rs:180 | macOS only: Orbit menu (About, Check for Updates, Quit) and Help; no Settings, Edit, View zoom or Window menus. | P2 |
 | Quitting stops agents and the local engine | desk/window/DesktopWindow.ts | Done | app/main.rs:58-63, core/engine/orchestrator.rs:422 | Every session gets Shutdown; Job Objects kill descendants (core/provider/process.rs:1-12). | P1 |
-| PATH for provider CLIs (login-shell environment capture) | desk/shell/DesktopShellEnvironment.ts | Partial | core/provider/process.rs:1-12, core/provider/claude.rs:82-104 | PATH, PATHEXT and known install folders; no login-shell capture on macOS / Linux GUI launches. | P1 |
+| PATH for provider CLIs (login-shell environment capture) | desk/shell/DesktopShellEnvironment.ts | Done | core/provider/process.rs:17, core/provider/process.rs:360 | Unix captures PATH from `$SHELL -l -i`, plus known install folders; only PATH, not the rest of the login environment. | P1 |
 | Install CLI / add to PATH | desk/ipc/channels.ts | Missing | | | P2 |
-| Interface zoom | desk/window/DesktopApplicationMenu.ts | Partial | app/theme.rs:36-38 | One base size drives every rem; no zoom command. | P2 |
+| Interface zoom | desk/window/DesktopApplicationMenu.ts | Done | app/actions.rs:142, app/palette/commands.rs | Zoom in / out / actual size on mod+= / - / 0 and in the palette. | P2 |
 
 ### Mobile
 
@@ -977,8 +905,8 @@ Not T3 features, so they are not in the counts above, but the design commits to 
 | Large diffs cut at 10 MB with only a `[truncated]` marker | Partly | No truncation; also no cap, so a huge diff is held in memory. |
 | Diff-panel state leaks for archived threads | Yes | Review state is not persisted per thread. |
 | Turn fallback depends on list order | Yes | Review asks for the turn by number (app/review.rs:40-47). |
-| Hard limit of 4 terminals per split group | Not yet | No terminal UI. |
-| Terminal paste before ready drops the text | Partly | Engine input goes through a writer thread per terminal (core/terminal.rs:7-10); not mounted in the UI. |
+| Hard limit of 4 terminals per split group | Yes | No count limit: a pane splits while it stays at least 40 columns wide or 10 rows high (app/thread/terminal.rs:73). |
+| Terminal paste before ready drops the text | Yes | A pane keeps what is typed or pasted before its shell exists and sends it once attached (app/thread/terminal.rs, `pending`). |
 | PR and issue saved views do not sync | Not yet | Store them on the host. |
 | Host gaps (GitCafe line comments, Bitbucket reopen, Azure comment edit) | Not yet | |
 | A `when` typo silently makes a rule fire everywhere | Partly | GPUI key contexts are fixed in code; no user file to mistype yet. |
@@ -999,7 +927,7 @@ Not T3 features, so they are not in the counts above, but the design commits to 
 | #41148 IndexedDB read blocks thread open | Yes | No browser storage. |
 | #25823 13k threads freeze the renderer | Partly | Rows are virtualised, but the sidebar and Fleet re-sort every thread on each shell change (app/sidebar.rs:149-152, app/fleet.rs:37-52); unmeasured at 13k. |
 | #41083 O(rows × drafts) sidebar scan | Yes | No such scan. |
-| #42338 palette cache misses per keystroke | Yes | Palette items built once per open (app/palette.rs:25-58). |
+| #42338 palette cache misses per keystroke | Yes | Palette rows are built from the in-memory client state, with no request per keystroke; the engine searches (messages, files, contents) wait for a pause in typing (app/palette/search.rs). |
 | #440, #12689 multi-second transitions and typing lag | Yes | Native GPUI; a token re-renders one row (app/thread/mod.rs:133-164). |
 | #30657, #28489 skill and slash menus lag with hundreds of skills | Not yet | No menu. |
 | #42438 diff scrolls at 28 fps | Yes | 802-file, 49,609-line review: normal wheel scrolling never drops below 60 fps (p99 13.6 ms); a 3× fling has p50 7–8 ms, p95 24 ms (docs/BENCHMARKS.md). |
@@ -1030,7 +958,7 @@ Not T3 features, so they are not in the counts above, but the design commits to 
 
 | T3 bug | Avoided? | Why |
 |---|---|---|
-| #2767, #29638 tens of GB after sleep or over time | Partly | Timelines are released when no view shows them (app/app_state.rs:113-122); but every thread that ever ran keeps its provider process until Orbit quits (no idle policy), so memory grows with thread count. |
+| #2767, #29638 tens of GB after sleep or over time | Yes | Timelines are released when no view shows them (app/app_state.rs); idle agent processes are stopped after Settings › Sessions' idle time (default 15 min) and resumed by id on the next message (core/engine/maintenance.rs). |
 | #25172 PR sync sweep retained 1.7 GB/h | Not yet | No PR sync. |
 | #3143, #40581 high idle energy and GPU | Partly | No polling and no idle animation; the working spinner and "Thinking…" shimmer animate continuously while agents run (app/ui.rs:78-87, app/thread/rows.rs:221). |
 | #4773 idle VCS / provider refresh loop | Yes | No timers except a one-per-minute sidebar repaint (app/sidebar.rs:115-122). |
@@ -1063,8 +991,8 @@ Not T3 features, so they are not in the counts above, but the design commits to 
 
 | T3 bug | Avoided? | Why |
 |---|---|---|
-| #7338 Claude usage 3–5× the native app | Yes | One long-lived CLI per thread; Stop interrupts instead of killing; no idle release; no injected system prompt (core/provider/claude.rs:4-13). |
-| #2256 context lost after an hour idle | Yes | No idle release; sessions resume by id. |
+| #7338 Claude usage 3–5× the native app | Yes | One long-lived CLI per thread while in use; Stop interrupts instead of killing; no injected system prompt (core/provider/claude.rs:4-13). |
+| #2256 context lost after an hour idle | Yes | Sessions released while idle resume by id, so the context is the provider's own. |
 | #24152 resumes the pre-`/clear` session | Yes | `/clear` drops the session id, rollback cursor and pending handoff (core/engine/sessions.rs). |
 | #17467 Enter on a stale thread runs `/compact` first | Yes | Never compacts on its own. |
 | #2121, #2034 compaction and context-window maths wrong | Partly | Context comes from the provider's own usage (core/engine/orchestrator.rs:1355-1362). |
@@ -1079,7 +1007,7 @@ Not T3 features, so they are not in the counts above, but the design commits to 
 | #15353 Auto mode runs ask-rule commands | Not yet | No Auto mode. |
 | #16502, #17045 shared Codex app-server dies and breaks every thread | Yes | One supervised app-server per thread with restart and resume (core/provider/codex.rs:4-28). |
 | #8259, #30630 "already has an active writer" on instance or account switch | Yes | The old session is shut down before the new instance starts, each account with its own `CODEX_HOME`. |
-| #42123 idle release makes the next turn take 20–60 s | Yes | No idle release (the trade-off is memory, see F.4). |
+| #42123 idle release makes the next turn take 20–60 s | Partly | Idle release is a setting (Sessions › Stop idle agents after, default 15 min; 0 = never); the next turn pays the provider's resume time. |
 | #13987, #37298 sandbox and approval mapping errors | Partly | Mapping is pure and unit-tested (core/provider/codex/map.rs:1-2, :186); not checked against these cases. |
 | #42142, #41249, #41250 connection resets, capacity reconnect, stale model on retry | Partly | Restart with back-off, at most 3 per 5 minutes (core/provider/codex/session.rs:24-56). |
 | #234, #269 CLI not found on PATH (Homebrew, Windows) | Yes | PATH, PATHEXT and known install folders (core/provider/process.rs:11-12). |
@@ -1099,7 +1027,7 @@ Not T3 features, so they are not in the counts above, but the design commits to 
 | #25450 update fails while the old process lives on | Yes | The update helper waits for the data folder's instance lock before swapping files (app/update/install.rs). |
 | #192, #14393, #13738, #19735, #17090 WSL support and connection | Partly | orbitd can run in WSL by hand. |
 | #40498 duplicate `git log` per turn diff | Yes | One diff per tree pair, cached and shared (core/git/mod.rs:14-16). |
-| #731 Ctrl+W does not close the terminal | Not yet | |
+| #731 Ctrl+W does not close the terminal | Yes | Ctrl+W reaches the shell (it deletes a word); closing is Ctrl+Shift+W (Cmd+W on macOS) (app/thread/terminal.rs:80). |
 | #2115 approval stuck "Pending" | Partly | Request cards settle on answer, withdrawal and turn end (core/engine/orchestrator.rs:1067-1087, :1180). |
 | Claude adapter drops stderr on win32 and has no tree kill | Yes | stderr drained; Job Object with kill-on-close (core/provider/process.rs:4-10). |
 | Codex `.cmd` shim run through a shell; killing the wrapper orphans `codex.exe` | Yes | Shims resolved through PATHEXT; the tree is in a Job Object. |
@@ -1110,10 +1038,10 @@ Not T3 features, so they are not in the counts above, but the design commits to 
 | T3 bug | Avoided? | Why |
 |---|---|---|
 | #13046 `@` cannot be typed on a German layout | Yes | Text comes through platform input (term/keys.rs:1-6). |
-| #6362 Escape does not reach nvim; #731 Ctrl+W | Partly | Encoder sends them; app key contexts not wired yet. |
+| #6362 Escape does not reach nvim; #731 Ctrl+W | Yes | A focused terminal takes every shell key back from the app's bindings, tested through the whole keymap (term/lib.rs:116, app/thread/terminal.rs). |
 | #6058 no reply to device-attribute queries (fish stalls 10 s) | Yes | The view answers DA, DSR and colour queries (term/lib.rs:17-20). |
 | #8574 raw mouse sequences shown | Yes | Mouse reported only in modes the program requested. |
-| #19536, #16114 toolbar covers line one; selection spawns menus | Not yet | |
+| #19536, #16114 toolbar covers line one; selection spawns menus | Yes | The toolbar sits in a header above the screen; menus open only on right-click. |
 | #24154 "cwd does not exist" after cleanup removed a worktree | Not yet | Recreate the worktree before opening (WP2). |
 
 ### F.9 Git, worktrees, checkpoints (§5.7)
@@ -1121,7 +1049,7 @@ Not T3 features, so they are not in the counts above, but the design commits to 
 | T3 bug | Avoided? | Why |
 |---|---|---|
 | #26227, #3646 capture hits a 30 s timeout, retries forever, leaves temp object dirs | Yes | Persistent private index, no temp object dir, no kill-and-retry (core/git/checkpoint.rs:1-11). |
-| #38102 refs never pruned, no size guard, disk filled | Partly | 50 MB untracked-file cap (core/git/checkpoint.rs:221). The engine records bare tree ids from `snapshot()` instead of pinned `checkpoint()` refs, so there is no ref growth but `git gc` can delete old turns' trees; `prune` exists but is never called. |
+| #38102 refs never pruned, no size guard, disk filled | Yes | 50 MB untracked-file cap (core/git/checkpoint.rs:221); every checkpoint is a pinned ref, and settled or archived threads are pruned on a schedule (core/engine/maintenance.rs). |
 | #21328 racily clean worktrees rehash everything | Yes | Index stat cache persists between snapshots. |
 | #15295, #585 "Edit from here" missing after a checkpoint race | Yes | Edit is offered whenever the thread is idle, independent of checkpoints (app/thread/rows.rs:161). |
 | #17187 rollback hidden in non-git workspaces | Yes | Chat rewind needs no git. |
@@ -1155,10 +1083,10 @@ Not T3 features, so they are not in the counts above, but the design commits to 
 | #21935 child approvals stay pending after cancel | Yes | Turn end clears pending requests; withdrawals settle cards (core/engine/orchestrator.rs:1180, :1345-1354). |
 | #856 plan questions stuck after restart | No | Pending requests persist on the thread record, but after a restart there is no session to answer, so the card stays and answering fails. |
 | #14878 Claude MCP elicitation declined without a prompt | Yes | Elicitations are routed to the user (core/provider/codex/map.rs:186, core/provider/codex/session.rs:679). |
-| #28110, #29966 side chats ignore the parent's permission mode | Not yet | |
+| #28110, #29966 side chats ignore the parent's permission mode | Yes | A side chat starts with its parent's access level and mode, and follows when the parent's access is lowered or it enters plan mode (core/engine/side.rs `restrict_side_chats`; engine test `side_chats_follow_their_parents_restrictions_but_not_its_grants`). |
 | #41235 CLI thread start ignores the default mode | Not yet | |
 | #41220 messages accepted on deleted or archived threads | No | Deleted: rejected. Archived: accepted and run (core/engine/orchestrator.rs:811-853). |
-| Claude "always allow" without a suggestion allows the whole tool | Yes | Session rules are scoped to the command or file (core/provider/claude/parser.rs:14-15, :1404). |
+| Claude "always allow" without a suggestion allows the whole tool | Yes | Session rules are scoped to the command or file (core/provider/claude/parser.rs `session_rules`); without Claude's own suggestion there is no lasting rule at all, only one for the session. |
 | ACP "for session" silently degrades to once | Yes | Without an `allow_always` option the grant is kept client-side for the session (core/provider/acp/session.rs). |
 | Codex approval card pending after `serverRequest/resolved` | Yes | Handled as a withdrawal (core/provider/codex/session.rs:1105-1114). |
 
@@ -1188,18 +1116,18 @@ Not T3 features, so they are not in the counts above, but the design commits to 
 
 ### F.14 Orbit-specific defects found during this audit
 
-Not T3 bugs, but found while verifying the rows above. All belong in WP1 unless noted.
+Not T3 bugs, but found while verifying the rows above (2026-11-25). All are fixed; re-checked 2026-11-30.
 
-1. **Checkpoint trees can be garbage-collected.** The engine stores `git.snapshot()` tree ids (core/engine/orchestrator.rs:939, :1150), which are not pinned by any ref; `git gc` may drop them after the grace period, breaking older turn diffs and restores. Use `checkpoint()` (pinned refs) and call `prune`.
-2. **Restart loses work in flight.** The run queue is in memory (core/engine/orchestrator.rs:90-91), items saved as `Streaming` stay streaming, pending requests stay pending with no session, and snooze timers are not re-armed (core/engine/orchestrator.rs:712-719). Reconcile all four on start.
-3. **Stop during the baseline snapshot still sends the prompt** (core/engine/orchestrator.rs:463-478): check `turn.interrupted` before releasing `held_prompt`.
-4. ~~**Provider switch on a live session** sends `Configure` to the old provider's adapter.~~ Fixed in WP9: the session ends and the context is handed off (core/engine/sessions.rs).
-5. **No data-folder lock**: two engines can write one store.
-6. **Archived threads accept messages** (core/engine/orchestrator.rs:811).
-7. **Preferences are never saved** (app/main.rs:57, app/settings.rs:15) (WP8).
-8. **Every thread keeps its provider process until quit**: no idle policy, so memory grows with the number of threads that ever ran (WP9).
-9. **Possible timeline-open race** between the `OpenThread` reply and the event feed (net/state.rs:265-270, app/app_state.rs:124-139).
-10. **Thread branch never shown**: `workspace.branch` is only set for worktrees (WP2).
-11. **Remove project deletes every thread without confirmation** at engine level (core/engine/orchestrator.rs:555-563) (WP8 UI must confirm).
-12. **macOS gets Ctrl bindings** instead of Cmd (app/actions.rs:28-41) (WP7).
-13. **Next / previous thread follows project order**, not the sidebar's visible order (app/shell.rs:226-245) (WP7).
+1. ~~**Checkpoint trees can be garbage-collected, and refs are never pruned.**~~ Turns record pinned `git.checkpoint()` refs (core/engine/orchestrator.rs:1331, :1557). Settled or archived threads are pruned to their baseline and newest checkpoints after Settings › Maintenance's age, on a sweep a few minutes after start and every six hours, and "Prune now" (`Command::Maintenance`) also drops refs of threads that no longer exist (core/engine/maintenance.rs; tests `engine::tests::maintenance`).
+2. ~~**Restart loses work in flight.**~~ `recover()` denies stale requests with a notice, re-arms snooze and quota timers and rebuilds the queue; leftover `Streaming` items load as cancelled (core/engine/orchestrator.rs:469-518, core/store.rs:608).
+3. ~~**Stop during the baseline snapshot still sends the prompt.**~~ `interrupt` takes `held_prompt` and ends the turn first (core/engine/orchestrator.rs:1437).
+4. ~~**Provider switch on a live session** sends `Configure` to the old provider's adapter.~~ The session ends and the context is handed off (core/engine/sessions.rs).
+5. ~~**No data-folder lock.**~~ The store holds an OS lock on `<data>/lock` (core/store.rs:317-384).
+6. ~~**Archived threads accept messages.**~~ `send` and `retry` refuse them (core/engine/orchestrator.rs:1183). `edit_and_resend` still removes later items before refusing (row 367).
+7. ~~**Preferences are never saved.**~~ Host settings go to the engine (`UpdateSettings`, debounced, flushed at quit); device prefs to `shell.json`.
+8. ~~**Every thread keeps its provider process until quit.**~~ Idle agent processes stop after Settings › Sessions' idle time (default 15 min, 0 = never) and resume by id on the next message; a thread with a running turn, an open request or a background subagent is never idle (core/engine/maintenance.rs; test `idle_sessions_are_released_unless_something_still_needs_them`).
+9. ~~**Possible timeline-open race.**~~ `begin_fetch` buffers the thread's events until the reply and its `TimelineMark` both arrive (net/state.rs:256-312).
+10. ~~**Thread branch never shown.**~~ The header's git badge shows the live branch of every thread root (app/thread/mod.rs:1293).
+11. ~~**Remove project deletes every thread without confirmation.**~~ The dialog states the thread count and offers "Archive instead" (app/project/settings.rs:673); the engine command itself stays unconditional.
+12. ~~**macOS gets Ctrl bindings.**~~ `mod-` maps to `cmd-` on macOS (app/actions.rs:188).
+13. ~~**Next / previous thread follows project order.**~~ `cycle_thread` walks the sidebar's visible order (app/shell.rs:1125).

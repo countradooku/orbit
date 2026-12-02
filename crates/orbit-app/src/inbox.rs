@@ -15,6 +15,11 @@
 //!
 //! Selection follows the card, not its position, so a card arriving above
 //! the selected one never changes what the next key acts on.
+//!
+//! A side chat's approval or question gets a card too, titled "Side chat ·
+//! <its thread>": answered here like any other, it opens as its thread with
+//! the side panel on that chat. Its other news (a result, a failure) stays
+//! in the panel.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -52,12 +57,18 @@ impl Lane {
         if thread.archived || thread.snoozed_until.is_some() {
             return None;
         }
+        // A side chat only asks here; its results show in its panel.
+        if thread.side && Attention::of(thread) != Attention::Waiting {
+            return None;
+        }
         match Attention::of(thread) {
             Attention::Waiting => Some(match thread.pending.first().map(|p| RequestClass::of(&p.request.kind)) {
                 Some(RequestClass::Question) | None => Lane::Question,
                 Some(_) => Lane::Approval,
             }),
-            Attention::Failed => Some(Lane::Failed),
+            // A failure is news until the thread is opened.
+            Attention::Failed if thread.unread => Some(Lane::Failed),
+            Attention::Failed => None,
             Attention::RateLimited => Some(Lane::Quota),
             Attention::Unread => Some(Lane::Unread),
             Attention::Working | Attention::Idle => None,
@@ -95,6 +106,26 @@ pub(crate) fn merge_order(shown: &[ThreadId], fresh: &[ThreadId], frozen: bool) 
     let kept_set: HashSet<ThreadId> = kept.iter().copied().collect();
     let held = fresh.iter().copied().filter(|id| !kept_set.contains(id)).collect();
     (kept, held)
+}
+
+/// Where a card opens: its thread, or for a side chat its parent, with the
+/// side chat to show in the parent's panel.
+pub(crate) fn destination(state: &ClientState, id: ThreadId) -> (ThreadId, Option<ThreadId>) {
+    match state.threads.get(&id).filter(|t| t.side).and_then(|t| t.parent) {
+        Some(parent) => (parent, Some(id)),
+        None => (id, None),
+    }
+}
+
+/// A card's title: a side chat names the thread it belongs to.
+pub(crate) fn card_title(state: &ClientState, thread: &Thread) -> (Option<&'static str>, String) {
+    match thread.parent.filter(|_| thread.side) {
+        Some(parent) => {
+            let parent = state.threads.get(&parent).map_or("its thread", display_title);
+            (Some("Side chat"), parent.to_owned())
+        }
+        None => (None, display_title(thread).to_owned()),
+    }
 }
 
 /// The card to select after `gone` left: the one that followed it, else the
@@ -195,8 +226,6 @@ fn options(thread: &Thread, picked: Option<&BTreeSet<usize>>) -> Vec<Opt> {
 const ENTER: Duration = Duration::from_millis(160);
 const SNOOZE: Duration = Duration::from_secs(3600);
 
-/// Marks the deck's undo toasts, one per thread.
-struct UndoNote;
 
 pub struct InboxView {
     app: Entity<AppState>,
@@ -349,7 +378,11 @@ impl InboxView {
     }
 
     fn open(&self, id: ThreadId, window: &mut Window, cx: &mut App) {
-        let _ = self.workspace.update(cx, |ws, cx| ws.navigate(Route::Thread(id), window, cx));
+        let (thread, side) = destination(self.app.read(cx).state(), id);
+        if let Some(side) = side {
+            crate::thread::side::show_chat(thread, side, cx);
+        }
+        let _ = self.workspace.update(cx, |ws, cx| ws.navigate(Route::Thread(thread), window, cx));
     }
 
     fn patch(&self, id: ThreadId, patch: ThreadPatch, window: &mut Window, cx: &mut App) {
@@ -407,35 +440,15 @@ impl InboxView {
         }
     }
 
+    /// Settles with an undo notice (`crate::undo`, also `mod-z`).
     fn settle(&mut self, thread: &Thread, window: &mut Window, cx: &mut Context<Self>) {
-        let id = thread.id;
-        self.patch(id, ThreadPatch { settled: Some(true), ..Default::default() }, window, cx);
-        let message = format!("Settled “{}”", display_title(thread));
-        self.undo_toast(id, message, ThreadPatch { settled: Some(false), ..Default::default() }, window, cx);
+        let patch = ThreadPatch { settled: Some(true), ..Default::default() };
+        crate::undo::patch_with_undo(&self.app, std::slice::from_ref(thread), patch, "Settled", None, window, cx);
     }
 
+    /// Snoozes with an undo notice.
     fn snooze(&mut self, thread: &Thread, until: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let id = thread.id;
-        self.patch(id, ThreadPatch { snooze_until: Some(Some(until)), ..Default::default() }, window, cx);
-        let message = format!("Snoozed “{}” {}", display_title(thread), until_label(until));
-        self.undo_toast(id, message, ThreadPatch { snooze_until: Some(None), ..Default::default() }, window, cx);
-    }
-
-    /// A short toast with Undo, which applies `undo` to the thread.
-    fn undo_toast(&self, id: ThreadId, message: String, undo: ThreadPatch, window: &mut Window, cx: &mut Context<Self>) {
-        let app = self.app.clone();
-        let note = Notification::new()
-            .message(message)
-            .id1::<UndoNote>(("deck-undo", id.0))
-            .action(move |_, _, cx| {
-                let (app, undo) = (app.clone(), undo.clone());
-                Button::new(("undo", id.0)).small().label("Undo").on_click(cx.listener(move |note, _, window, cx| {
-                    app.update(cx, |app, cx| app.run(Command::UpdateThread { id, patch: undo.clone() }, window, cx));
-                    note.dismiss(window, cx);
-                }))
-            })
-            .autohide(true);
-        window.push_notification(note, cx);
+        crate::thread_menu::snooze(&self.app, std::slice::from_ref(thread), until, window, cx);
     }
 
     fn start_reply(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
@@ -562,7 +575,8 @@ impl InboxView {
     }
 
     fn settle_action(&mut self, _: &DeckSettle, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(thread) = self.current(cx) {
+        // A side chat has no life of its own to settle: answer or open it.
+        if let Some(thread) = self.current(cx).filter(|t| !t.side) {
             self.settle(&thread, window, cx);
         }
     }
@@ -586,17 +600,28 @@ impl InboxView {
         let opts = options(thread, picked);
         let since = pending.map(|p| p.created_ms).unwrap_or(thread.updated_ms);
 
+        let (kind, title) = card_title(state, thread);
         let header = h_flex()
             .gap_2()
             .child(StatusGlyph::new(("deck-glyph", id.0), thread, state))
             .child(
-                div()
+                h_flex()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .gap_1p5()
                     .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(display_title(thread).to_owned()),
+                    .when_some(kind, |el, kind| {
+                        el.child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .text_color(theme.muted_foreground)
+                                .child(Icon::new(Lucide::MessagesSquare).xsmall())
+                                .child(kind)
+                                .child("·"),
+                        )
+                    })
+                    .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title)),
             )
             .child(
                 h_flex()
@@ -649,7 +674,11 @@ impl InboxView {
         let replying = self.replying == Some(id);
         let arrival = self.arrived.get(&id).copied();
         let app = self.app.clone();
-        let menu_thread = thread.clone();
+        // A side chat's card offers its thread's menu: that is what it names.
+        let menu_thread = match thread.parent.filter(|_| thread.side).and_then(|p| state.threads.get(&p)) {
+            Some(parent) => parent.clone(),
+            None => thread.clone(),
+        };
         let menu_path = project.map(|p| p.path.clone());
 
         let card = v_flex()
@@ -702,13 +731,14 @@ impl InboxView {
                 )
             });
         match arrival {
-            Some((generation, _)) => card
-                .with_animation(
-                    ElementId::NamedInteger("deck-enter".into(), id.0 ^ ((generation as u64) << 48)),
-                    Animation::new(ENTER).with_easing(ease_out_quint()),
-                    |el, t| el.opacity(t).mt(rems(-0.5 * (1.0 - t))),
-                )
-                .into_any_element(),
+            Some((generation, _)) => ui::animate(
+                card,
+                ElementId::NamedInteger("deck-enter".into(), id.0 ^ ((generation as u64) << 48)),
+                Animation::new(ENTER).with_easing(ease_out_quint()),
+                1.,
+                |el, t| el.opacity(t).mt(rems(-0.5 * (1.0 - t))),
+                cx,
+            ),
             None => card.into_any_element(),
         }
     }
@@ -746,8 +776,14 @@ impl InboxView {
                     .gap_1p5()
                     .child(caption(format!("Wants to use {name}")))
                     .when(!input.trim().is_empty() && input.trim() != "{}", |el| el.child(code(clip(input, 400), 3))),
-                RequestKind::Question { question, .. } => {
-                    v_flex().child(div().text_sm().line_clamp(4).child(clip(question, 280)))
+                RequestKind::Question { header, question, options, .. } => {
+                    // The question's header, and the first option's preview.
+                    let preview = options.iter().find(|o| !o.preview.trim().is_empty());
+                    v_flex()
+                        .gap_1p5()
+                        .when(!header.is_empty(), |el| el.child(caption(header.clone())))
+                        .child(div().text_sm().line_clamp(4).child(clip(question, 280)))
+                        .when_some(preview, |el, o| el.child(muted(format!("Preview · {}", o.label))).child(code(clip(&o.preview, 400), 6)))
                 }
                 RequestKind::Plan { plan } => v_flex()
                     .gap_1p5()
@@ -798,10 +834,11 @@ impl InboxView {
         } else {
             legend = legend.child(item(caps(&DeckApprove, "a", cx), "Recommended".into()));
         }
+        let side = thread.as_ref().is_some_and(|t| t.side);
         legend
             .child(item(caps(&DeckReply, "r", cx), "Reply".into()))
             .child(item(caps(&DeckSnooze, "s", cx), "Snooze 1 h".into()))
-            .child(item(caps(&DeckSettle, "e", cx), "Settle".into()))
+            .when(!side, |el| el.child(item(caps(&DeckSettle, "e", cx), "Settle".into())))
             .child(item(caps(&DeckOpen, "enter", cx), "Open".into()))
     }
 
@@ -841,16 +878,6 @@ impl InboxView {
     }
 }
 
-/// When a snooze ends, as its toast says it: "until 14:30", "until Tue 09:00".
-fn until_label(until_ms: u64) -> String {
-    use chrono::TimeZone as _;
-    let Some(at) = chrono::Local.timestamp_millis_opt(until_ms as i64).single() else { return String::new() };
-    if at.date_naive() == chrono::Local::now().date_naive() {
-        format!("until {}", at.format("%H:%M"))
-    } else {
-        format!("until {}", at.format("%a %H:%M"))
-    }
-}
 
 /// At most `max` characters, cut at a character boundary with an ellipsis.
 pub(crate) fn clip(text: &str, max: usize) -> String {
@@ -1027,7 +1054,7 @@ impl Render for InboxView {
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeSet, Choice, clip, diff_excerpt, merge_order, next_after, options, triage};
+    use super::{BTreeSet, Choice, card_title, clip, destination, diff_excerpt, merge_order, next_after, options, triage};
     use orbit_net::state::ClientState;
     use orbit_proto::*;
 
@@ -1055,7 +1082,7 @@ mod tests {
     fn pending(kind: RequestKind, created_ms: u64) -> PendingRequest {
         PendingRequest {
             item: ItemId::new(),
-            request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None },
+            request: AgentRequest { id: RequestId::new(), provider_ref: String::new(), kind, resolution: None, choices: Vec::new() },
             created_ms,
         }
     }
@@ -1073,7 +1100,7 @@ mod tests {
         let unread = add(&|t| t.unread = true);
         let question = add(&|t| {
             t.status = ThreadStatus::Waiting;
-            t.pending = vec![pending(RequestKind::Question { question: "Which?".into(), options: vec![], multi_select: false }, 50)];
+            t.pending = vec![pending(RequestKind::Question { header: String::new(), question: "Which?".into(), options: vec![], multi_select: false }, 50)];
         });
         let old_cmd = add(&|t| {
             t.status = ThreadStatus::Waiting;
@@ -1083,7 +1110,22 @@ mod tests {
             t.status = ThreadStatus::Waiting;
             t.pending = vec![pending(RequestKind::FileChange { path: "a.rs".into(), diff: String::new() }, 90)];
         });
-        let failed = add(&|t| t.status = ThreadStatus::Failed { message: "x".into() });
+        let failed = add(&|t| {
+            t.status = ThreadStatus::Failed { message: "x".into() };
+            t.unread = true;
+        });
+        // Opened since it failed: ready again, no card.
+        let _seen_failure = add(&|t| t.status = ThreadStatus::Failed { message: "y".into() });
+        // A side chat's result stays in its panel; its request is a card.
+        let _side_result = add(&|t| {
+            t.side = true;
+            t.unread = true;
+        });
+        let side_request = add(&|t| {
+            t.side = true;
+            t.status = ThreadStatus::Waiting;
+            t.pending = vec![pending(RequestKind::Command { command: "npm test".into(), cwd: String::new(), reason: String::new() }, 30)];
+        });
         let _snoozed = add(&|t| {
             t.unread = true;
             t.snoozed_until = Some(u64::MAX);
@@ -1094,8 +1136,23 @@ mod tests {
         });
         let _idle = add(&|_| {});
         let (cards, settled_cards) = triage(&state);
-        assert_eq!(cards, vec![new_cmd, old_cmd, question, failed, unread]);
+        assert_eq!(cards, vec![new_cmd, side_request, old_cmd, question, failed, unread]);
         assert_eq!(settled_cards, vec![settled]);
+    }
+
+    #[test]
+    fn a_side_chat_card_names_its_thread_and_opens_it() {
+        let mut state = ClientState::default();
+        let parent = Thread { id: ThreadId::new(), title: "Fix the parser".into(), ..Default::default() };
+        let side = Thread { id: ThreadId::new(), title: "Why so slow?".into(), side: true, parent: Some(parent.id), ..Default::default() };
+        let fork = Thread { id: ThreadId::new(), title: "Fix the parser (fork)".into(), parent: Some(parent.id), ..Default::default() };
+        for t in [&parent, &side, &fork] {
+            state.threads.insert(t.id, t.clone());
+        }
+        assert_eq!(card_title(&state, &side), (Some("Side chat"), "Fix the parser".into()));
+        assert_eq!(card_title(&state, &fork), (None, "Fix the parser (fork)".into()), "a fork is a thread of its own");
+        assert_eq!(destination(&state, side.id), (parent.id, Some(side.id)));
+        assert_eq!(destination(&state, fork.id), (fork.id, None));
     }
 
     #[test]
@@ -1103,6 +1160,7 @@ mod tests {
         let mut t = Thread { status: ThreadStatus::Waiting, ..Default::default() };
         t.pending = vec![pending(
             RequestKind::Question {
+                header: String::new(),
                 question: "Which database?".into(),
                 options: vec!["Postgres".into(), "SQLite (Recommended)".into()],
                 multi_select: false,
@@ -1115,7 +1173,7 @@ mod tests {
         assert_eq!(opts[0].choice, Choice::Decide(Decision::Answer { text: "Postgres".into() }));
 
         t.pending = vec![pending(
-            RequestKind::Question { question: "Pick".into(), options: vec!["a".into(), "b".into()], multi_select: true },
+            RequestKind::Question { header: String::new(), question: "Pick".into(), options: vec!["a".into(), "b".into()], multi_select: true },
             0,
         )];
         let picked: BTreeSet<usize> = [1].into_iter().collect();

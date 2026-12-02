@@ -14,15 +14,10 @@ fn slot() -> Div {
     h_flex().size_4().flex_none().justify_center()
 }
 
-/// A slowly turning ring for work in progress.
+/// A slowly turning ring for work in progress; still with motion reduced.
 pub fn spinner(id: impl Into<ElementId>, color: Hsla) -> AnyElement {
-    Icon::new(IconName::LoaderCircle)
-        .xsmall()
-        .text_color(color)
-        .with_animation(id.into(), Animation::new(Duration::from_millis(900)).repeat(), |icon, t| {
-            icon.transform(Transformation::rotate(percentage(t)))
-        })
-        .into_any_element()
+    let ring = Icon::new(IconName::LoaderCircle).xsmall().text_color(color);
+    crate::ui::SpinningIcon::new(id, ring, Duration::from_millis(900)).into_any_element()
 }
 
 pub fn check(id: impl Into<ElementId>, state: CheckState, cx: &App) -> Div {

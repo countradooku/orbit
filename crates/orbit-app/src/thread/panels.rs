@@ -11,6 +11,7 @@ use super::ThreadView;
 use crate::composer::{Composer, ContextChip};
 use crate::files::{DraggedPath, FilesDock, FilesEvent, QuickOpen, ToggleFiles};
 use crate::project::runs::{RunDefaultTarget, RunTarget, StopTarget};
+use crate::project::scripts::RunProjectTarget;
 use crate::project::{RunDock, RunDockEvent};
 
 gpui_kit::actions!(
@@ -23,6 +24,8 @@ gpui_kit::actions!(
 
 pub(super) struct Panels {
     pub dock: Entity<RunDock>,
+    /// The dock as an F6 region (`focus.rs`).
+    pub dock_focus: FocusHandle,
     pub files: Entity<FilesDock>,
     files_split: Entity<ResizableState>,
     /// The split while a file is open beside the tree (wider).
@@ -33,7 +36,7 @@ impl Panels {
     pub fn new(app: &Entity<crate::app_state::AppState>, thread: ThreadId, window: &mut Window, cx: &mut Context<ThreadView>) -> Self {
         let dock = cx.new(|cx| RunDock::new(app.clone(), thread, window, cx));
         let files = cx.new(|cx| FilesDock::new(app.clone(), thread, cx));
-        Self { dock, files, files_split: cx.new(|_| ResizableState::default()), viewer_split: cx.new(|_| ResizableState::default()) }
+        Self { dock, dock_focus: cx.focus_handle(), files, files_split: cx.new(|_| ResizableState::default()), viewer_split: cx.new(|_| ResizableState::default()) }
     }
 
     /// Subscriptions that connect the panels to the thread view.
@@ -42,10 +45,11 @@ impl Panels {
             cx.subscribe_in(&self.dock, window, |this, _, event: &RunDockEvent, window, cx| match event {
                 RunDockEvent::Urls(urls) => this.offer_urls(urls.clone(), cx),
                 RunDockEvent::Preview(url) => this.open_preview(url.clone(), window, cx),
-                RunDockEvent::CloseShell => {
-                    if this.terminal.is_some() {
-                        this.toggle_terminal(window, cx);
-                    }
+                // The dock opened by itself (a run started): lay it out.
+                RunDockEvent::Opened => cx.notify(),
+                RunDockEvent::CloseShell => this.hide_terminal(window, cx),
+                RunDockEvent::OpenPath { path, line, column, cwd } => {
+                    this.open_printed_path(path, *line, *column, cwd, window, cx)
                 }
             }),
             cx.subscribe_in(&self.files, window, |this, _, event: &FilesEvent, window, cx| match event {
@@ -60,7 +64,10 @@ impl Panels {
             v_resizable("thread-split")
                 .with_state(terminal_split)
                 .child(resizable_panel().child(conversation))
-                .child(resizable_panel().size(px(300.)).size_range(px(120.)..px(900.)).child(self.dock.clone()))
+                .child(resizable_panel().size(px(300.)).size_range(px(120.)..px(900.)).child(crate::ui::focus_ring(
+                    div().size_full().track_focus(&self.dock_focus).child(self.dock.clone()),
+                    cx.theme(),
+                )))
                 .into_any_element()
         } else {
             conversation
@@ -96,6 +103,16 @@ impl ThreadView {
         self.panels.dock.update(cx, |d, cx| d.run(&action.name, window, cx));
     }
 
+    /// A target's own key: runs it here if this thread is in its project,
+    /// else the key goes on to another project's binding.
+    pub(super) fn run_project_target(&mut self, action: &RunProjectTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if self.thread(cx).and_then(|t| t.project) != Some(ProjectId(action.project)) {
+            cx.propagate();
+            return;
+        }
+        self.run_target(&RunTarget { name: action.name.clone() }, window, cx);
+    }
+
     pub(super) fn stop_target(&mut self, action: &StopTarget, window: &mut Window, cx: &mut Context<Self>) {
         self.panels.dock.update(cx, |d, cx| d.stop(&action.name, window, cx));
     }
@@ -127,7 +144,7 @@ impl ThreadView {
 
     /// The terminal toggle: also brings back the targets' tabs.
     pub(super) fn sync_dock_shell(&mut self, cx: &mut Context<Self>) {
-        let shell = self.terminal.clone();
+        let shell = self.terminal.clone().filter(|t| t.read(cx).is_open());
         self.panels.dock.update(cx, |d, cx| d.set_shell(shell, cx));
     }
 }

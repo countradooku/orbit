@@ -212,3 +212,101 @@ fn run_targets_start_report_their_exit_and_stop() {
     assert!(workspace(&h, WorkspaceCommand::Stop { thread, target: "Server".into() }).unwrap_err().contains("not running"));
     assert!(workspace(&h, WorkspaceCommand::Run { thread, target: "Nope".into(), cols: 0, rows: 0 }).unwrap_err().contains("no target"));
 }
+
+#[test]
+fn content_search_finds_lines_and_skips_ignored_and_binary_files() {
+    let h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, bytes: &[u8]| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    write("src/lexer.rs", b"fn next_token() {}\n// Token stream\nlet tokens = 1;\n");
+    write("README.md", b"# Tokens\n\nNothing here.\n");
+    write("target/debug/out.rs", b"next_token");
+    write("image.bin", b"next_token\0\0\0");
+    write(".gitignore", b"target/\n");
+    let project = add_project(&h, dir.path());
+    let search = |query: &str, limit: u32| match h.call(Command::Workspace(WorkspaceCommand::SearchContents {
+        root: WorkspaceRoot::Project(project),
+        query: query.into(),
+        limit,
+    })) {
+        Reply::Workspace(WorkspaceReply::Contents(found)) => *found,
+        other => panic!("{other:?}"),
+    };
+    let found = search("token", 50);
+    let lines: Vec<(&str, u32)> = found.matches.iter().map(|m| (m.path.as_str(), m.line)).collect();
+    assert_eq!(lines, vec![("README.md", 1), ("src/lexer.rs", 1), ("src/lexer.rs", 2), ("src/lexer.rs", 3)]);
+    let first = &found.matches[1];
+    let (start, end) = first.ranges[0];
+    assert_eq!(&first.text[start as usize..end as usize], "token");
+    assert!(!found.truncated);
+    // A capital letter makes the search exact.
+    let exact = search("Token", 50);
+    assert_eq!(exact.matches.iter().map(|m| m.line).collect::<Vec<_>>(), vec![1, 2]);
+    // The limit cuts the list and says so.
+    let cut = search("token", 2);
+    assert_eq!(cut.matches.len(), 2);
+    assert!(cut.truncated);
+    assert!(search("   ", 10).matches.is_empty());
+}
+
+#[test]
+fn a_projects_access_level_is_kept_broadcast_and_never_full() {
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let set = |h: &Harness, project, access| h.engine.call(Command::Workspace(WorkspaceCommand::SetAccess { project, access })).recv().unwrap();
+    let project = {
+        let mut h = Harness::open(data.path().to_owned());
+        let project = add_project(&h, folder.path());
+        assert!(set(&h, ProjectId(1), Some(Access::Readonly)).is_err(), "an unknown project is refused");
+        // Full is lowered to auto-edit, as the global default is.
+        set(&h, project, Some(Access::Full)).unwrap();
+        let event = wait_event(&mut h, 5, "the level", |e| matches!(e, Event::ProjectAccess { .. }));
+        assert_eq!(event, Event::ProjectAccess { project, access: Some(Access::AutoEdit) });
+        set(&h, project, Some(Access::Readonly)).unwrap();
+        wait_event(&mut h, 5, "the new level", |e| matches!(e, Event::ProjectAccess { access: Some(Access::Readonly), .. }));
+        h.engine.shutdown();
+        project
+    };
+    // It survives a restart, in the snapshot.
+    let h = Harness::open(data.path().to_owned());
+    let snapshot = h.engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap();
+    assert_eq!(snapshot.project_access, vec![(project, Access::Readonly)]);
+    // Following the default again clears it; so does removing the project.
+    set(&h, project, None).unwrap();
+    assert!(h.engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap().project_access.is_empty());
+    set(&h, project, Some(Access::Ask)).unwrap();
+    h.call(Command::RemoveProject { id: project });
+    assert!(h.engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap().project_access.is_empty());
+    h.engine.shutdown();
+    let again = Harness::open(data.path().to_owned());
+    assert!(again.engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap().project_access.is_empty(), "and stays gone");
+}
+
+#[test]
+fn a_new_project_is_a_fresh_git_folder_added_as_a_project() {
+    let h = Harness::new();
+    let parent = tempfile::tempdir().unwrap();
+    let new = |name: &str| {
+        h.engine
+            .call(Command::Workspace(WorkspaceCommand::NewProject { parent: parent.path().display().to_string(), name: name.into() }))
+            .recv()
+            .unwrap()
+    };
+    let Ok(Reply::Project(id)) = new(" orbit-site ") else { panic!("the project is made") };
+    let folder = parent.path().join("orbit-site");
+    assert!(folder.join(".git").is_dir(), "git init ran");
+    let snapshot = h.engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap();
+    let project = snapshot.projects.iter().find(|p| p.id == id).expect("added");
+    assert_eq!(project.name, "orbit-site");
+    // A folder with files in it is not taken over, and names stay plain.
+    std::fs::create_dir(parent.path().join("taken")).unwrap();
+    std::fs::write(parent.path().join("taken/notes.txt"), "mine").unwrap();
+    assert!(new("taken").unwrap_err().contains("already exists"));
+    assert!(new("a/b").is_err());
+    assert!(new("").is_err());
+    assert!(!parent.path().join("a").exists());
+}

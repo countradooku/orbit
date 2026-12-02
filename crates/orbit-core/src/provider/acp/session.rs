@@ -253,7 +253,10 @@ impl Session {
         }
     }
 
-    fn on_initialized(&mut self, result: &Value) {
+    fn on_initialized(&mut self, result: &Value) -> Result<(), String> {
+        if super::v2_only(result) {
+            return Err(super::v2_message(&self.name));
+        }
         let caps = result.get("agentCapabilities");
         let flag = |path: &[&str]| {
             let mut value = caps;
@@ -274,6 +277,7 @@ impl Session {
         self.version = result.get("agentInfo").and_then(|i| str_of(i, "version"));
         let open = self.first_open();
         self.open(open);
+        Ok(())
     }
 
     /// The agent said it needs a sign-in before `open`.
@@ -482,6 +486,11 @@ impl Session {
 
     fn resolve(&mut self, provider_ref: &str, decision: Decision) {
         let Some(permission) = self.permissions.remove(provider_ref) else { return };
+        // Orbit's own "Deny and stop" among the agent's options.
+        let decision = match decision {
+            Decision::Choose { id } if id == "\u{1f}cancel" => Decision::Cancel,
+            d => d,
+        };
         let option = map::pick_option(&permission.options, &decision);
         if decision == Decision::AllowForSession && !permission.options.iter().any(|(_, k)| k == "allow_always") {
             // No session-scoped option: keep the grant here instead of
@@ -489,6 +498,11 @@ impl Session {
             self.grants.insert(permission.grant_key.clone());
         }
         self.answer(&permission.raw_id, option.as_deref());
+        if decision == Decision::Cancel {
+            // Cancelled stops nothing by itself: stop the turn too.
+            self.cancel();
+            return;
+        }
         if let Decision::Deny { feedback } = decision
             && !feedback.trim().is_empty()
         {
@@ -533,8 +547,7 @@ impl Session {
                     Some(error) => self.on_error(call, error),
                     None => {
                         let result = message.get("result").cloned().unwrap_or_default();
-                        self.on_result(call, &result);
-                        Ok(())
+                        self.on_result(call, &result)
                     }
                 }
             }
@@ -542,9 +555,9 @@ impl Session {
         }
     }
 
-    fn on_result(&mut self, call: Call, result: &Value) {
+    fn on_result(&mut self, call: Call, result: &Value) -> Result<(), String> {
         match call {
-            Call::Initialize => self.on_initialized(result),
+            Call::Initialize => return self.on_initialized(result),
             Call::Authenticate(open) => self.open(open),
             Call::Open(open) => self.on_opened(open, result),
             Call::Prompt => {
@@ -566,6 +579,7 @@ impl Session {
             }
             Call::Setter(_) => {}
         }
+        Ok(())
     }
 
     fn on_error(&mut self, call: Call, error: &Value) -> Result<(), String> {
@@ -623,6 +637,10 @@ impl Session {
         let options: Vec<(String, String)> = map::array(params, "options")
             .filter_map(|o| Some((str_of(o, "optionId")?, str_of(o, "kind").unwrap_or_default())))
             .collect();
+        let names: Vec<String> = map::array(params, "options")
+            .filter(|o| str_of(o, "optionId").is_some())
+            .map(|o| str_of(o, "name").unwrap_or_default())
+            .collect();
         let grant_key = format!("{}\u{1f}{}", tool.kind, tool.request_kind(&self.cwd()).summary());
         let cancelling = self.turn.as_ref().is_some_and(|t| t.cancel_deadline.is_some());
         if cancelling {
@@ -652,8 +670,9 @@ impl Session {
         }
         let provider_ref = format!("acp-{}", raw_id.trim_matches('"'));
         let kind = tool.request_kind(&self.cwd());
+        let choices = map::choices(&options, &names);
         self.permissions.insert(provider_ref.clone(), Permission { raw_id: raw_id.to_owned(), options, grant_key });
-        self.emit(AgentEvent::Request { provider_ref, kind });
+        self.emit(AgentEvent::Request { provider_ref, kind, choices });
     }
 
     fn on_update(&mut self, params: &Value) {

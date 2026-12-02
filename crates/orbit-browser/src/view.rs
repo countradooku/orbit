@@ -19,7 +19,11 @@ use url::Url;
 
 use crate::address::{NewWindowTarget, host_label, is_loopback, new_window_target, parse_address};
 use crate::engine::{Engine, EngineEvent, NavigationError};
-use crate::{Back, FocusAddress, Forward, KEY_CONTEXT, OpenInSystemBrowser, Reload, Stop, ToggleDevTools, probe};
+use crate::engines::{ActiveEngine, engine_choice};
+use crate::{
+    Back, Capture, CaptureMode, CaptureRegion, FocusAddress, Forward, KEY_CONTEXT, OpenInSystemBrowser, PickElement,
+    Reload, Stop, ToggleDevTools, probe,
+};
 
 /// How often an unreachable local server is asked again.
 const RETRY_INTERVAL: Duration = Duration::from_millis(1000);
@@ -34,6 +38,14 @@ pub enum BrowserEvent {
     UrlChanged(Option<Url>),
     /// The page started (`true`) or finished (`false`) loading.
     LoadingChanged(bool),
+    /// The user asked to restart the app on X11 so pages can be embedded
+    /// (offered with [`BrowserView::offer_x11_switch`] on Wayland).
+    SwitchToX11,
+    /// Picking an element or a region started or ended.
+    CaptureModeChanged(CaptureMode),
+    /// An element was picked, or the view or a region of it was captured,
+    /// for the owner to hand to the composer (Chrome only).
+    Captured(Capture),
 }
 
 /// What the area below the toolbar shows.
@@ -55,6 +67,10 @@ enum Page {
     Crashed,
     /// No web view could be created.
     Unavailable(SharedString),
+    /// The window runs on Wayland, where no page can be embedded.
+    NeedsX11,
+    /// Chrome was chosen for the preview, and none is installed.
+    ChromeMissing,
 }
 
 /// A preview browser: an address toolbar over a native web page.
@@ -82,6 +98,7 @@ pub struct BrowserView {
     can_go_back: bool,
     can_go_forward: bool,
     devtools_open: bool,
+    capture_mode: CaptureMode,
     page: Page,
     engine: Option<Engine>,
     engine_ready: bool,
@@ -89,6 +106,8 @@ pub struct BrowserView {
     engine_scheduled: bool,
     visible: bool,
     suggestions: Vec<Url>,
+    /// Whether the Wayland explanation offers "Switch to X11 and restart".
+    offer_x11: bool,
     _engine_events: Task<()>,
     probe: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -124,12 +143,14 @@ impl BrowserView {
             can_go_back: false,
             can_go_forward: false,
             devtools_open: false,
+            capture_mode: CaptureMode::None,
             page: Page::Blank,
             engine: None,
             engine_ready: false,
             engine_scheduled: false,
             visible: true,
             suggestions: Vec::new(),
+            offer_x11: false,
             _engine_events: Task::ready(()),
             probe: Task::ready(()),
             _subscriptions: subscriptions,
@@ -162,11 +183,24 @@ impl BrowserView {
         self.visible
     }
 
+    /// Offers "Switch to X11 and restart" where pages can't be embedded,
+    /// which emits [`BrowserEvent::SwitchToX11`] for the owner to act on.
+    pub fn offer_x11_switch(&mut self, offer: bool, cx: &mut Context<Self>) {
+        if self.offer_x11 != offer {
+            self.offer_x11 = offer;
+            cx.notify();
+        }
+    }
+
     /// Loads `url`, probing a local server first.
     pub fn navigate(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
         self.set_url(Some(url.clone()), window, cx);
         self.set_title(None, cx);
-        if is_loopback(&url) {
+        if let Some(page) = no_engine_page(&crate::active_engine(cx)) {
+            self.probe = Task::ready(());
+            self.set_loading(false, cx);
+            self.set_page(page, cx);
+        } else if is_loopback(&url) {
             self.set_page(Page::Probing, cx);
             self.set_loading(true, cx);
             self.probe_then_load(url, window, cx);
@@ -236,6 +270,16 @@ impl BrowserView {
 
     /// Reloads the page, or tries an address that failed again.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The engine was changed in settings: the page moves to the new one.
+        if let Some(engine) = &self.engine
+            && engine.is_chrome() != crate::active_engine(cx).is_chrome()
+        {
+            self.release_engine(cx);
+            if let Some(url) = self.url.clone() {
+                self.navigate(url, window, cx);
+            }
+            return;
+        }
         match (&self.page, &self.engine) {
             (Page::Live, Some(engine)) if self.engine_ready => engine.reload(cx),
             _ => {
@@ -261,11 +305,61 @@ impl BrowserView {
         self.set_loading(false, cx);
     }
 
+    /// An address the user just picked can't show here (Wayland): it opens
+    /// in the system browser at once.
+    fn open_outside_if_needed(&mut self, cx: &mut Context<Self>) {
+        if !crate::embeds_pages(cx) {
+            self.open_in_system_browser(cx);
+        }
+    }
+
     /// Opens the address in the system's default browser.
     pub fn open_in_system_browser(&mut self, cx: &mut Context<Self>) {
         if let Some(url) = &self.url {
             cx.open_url(url.as_str());
         }
+    }
+
+    /// Whether the page can be picked from and captured: only Chrome pages
+    /// can. `None` before a page exists.
+    pub fn captures(&self) -> Option<bool> {
+        self.engine.as_ref().map(Engine::captures)
+    }
+
+    /// Whether a page is shown and finished loading.
+    pub fn is_page_ready(&self) -> bool {
+        self.engine.is_some() && self.engine_ready && self.page == Page::Live && !self.loading
+    }
+
+    /// What the pointer does over the page now.
+    pub fn capture_mode(&self) -> CaptureMode {
+        self.capture_mode
+    }
+
+    /// Starts or stops picking an element or selecting a region. Results
+    /// arrive as [`BrowserEvent::Captured`]; Escape or a pick ends the mode.
+    pub fn set_capture_mode(&mut self, mode: CaptureMode, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(engine) = &self.engine else { return };
+        if !engine.captures() || !self.engine_ready {
+            return;
+        }
+        engine.set_capture_mode(mode, window, cx);
+    }
+
+    /// Captures what the page shows now, as a [`BrowserEvent::Captured`]
+    /// screenshot (Chrome only).
+    pub fn capture_view(&mut self, cx: &mut Context<Self>) {
+        if let Some(engine) = &self.engine
+            && engine.captures()
+            && self.engine_ready
+        {
+            engine.capture_view(cx);
+        }
+    }
+
+    fn toggle_capture_mode(&mut self, mode: CaptureMode, window: &mut Window, cx: &mut Context<Self>) {
+        let next = if self.capture_mode == mode { CaptureMode::None } else { mode };
+        self.set_capture_mode(next, window, cx);
     }
 
     /// Opens the page's developer tools, or closes them where the platform
@@ -307,6 +401,7 @@ impl BrowserView {
                     address.update(cx, |address, cx| address.set_value(text, window, cx));
                     window.focus(&self.focus_handle, cx);
                     self.navigate(url, window, cx);
+                    self.open_outside_if_needed(cx);
                 }
                 Err(error) => window.push_notification(Notification::warning(error.to_string()), cx),
             }
@@ -374,7 +469,15 @@ impl BrowserView {
             }
         });
         self.engine_ready = false;
-        self.engine = Some(Engine::new(self.url.as_ref(), events, window, cx));
+        let choice = match engine_choice(cx) {
+            Ok(choice) => choice,
+            Err(active) => {
+                self._engine_events = Task::ready(());
+                self.set_page(no_engine_page(&active).unwrap_or(Page::NeedsX11), cx);
+                return;
+            }
+        };
+        self.engine = Some(Engine::new(choice, self.url.as_ref(), events, window, cx));
         self.set_loading(true, cx);
     }
 
@@ -387,6 +490,10 @@ impl BrowserView {
         self.can_go_back = false;
         self.can_go_forward = false;
         self.devtools_open = false;
+        if self.capture_mode != CaptureMode::None {
+            self.capture_mode = CaptureMode::None;
+            cx.emit(BrowserEvent::CaptureModeChanged(CaptureMode::None));
+        }
     }
 
     fn apply(&mut self, event: EngineEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -454,6 +561,14 @@ impl BrowserView {
                 }
             }
             EngineEvent::AddressFocusRequested => self.focus_address(window, cx),
+            EngineEvent::CaptureModeChanged(mode) => {
+                if self.capture_mode != mode {
+                    self.capture_mode = mode;
+                    cx.emit(BrowserEvent::CaptureModeChanged(mode));
+                    cx.notify();
+                }
+            }
+            EngineEvent::Captured(capture) => cx.emit(BrowserEvent::Captured(capture.with_url(self.url.clone()))),
         }
     }
 
@@ -522,6 +637,16 @@ impl BrowserView {
         let (can_go_back, can_go_forward) = self.history_available();
         let has_url = self.url.is_some();
         let has_page = self.engine.is_some() && self.engine_ready;
+        let page_shown = has_page && self.page == Page::Live;
+        // Before a page exists, what new pages will run on decides.
+        let captures = match &self.engine {
+            Some(engine) => engine.captures(),
+            None => crate::active_engine(cx).is_chrome(),
+        };
+        let has_devtools = self.engine.as_ref().map(Engine::has_devtools).unwrap_or(!captures);
+        let chrome_only = |label: &str| -> SharedString {
+            if captures { label.to_owned().into() } else { format!("{label} (needs the Chrome engine)").into() }
+        };
 
         let reload = if self.loading {
             Button::new("browser-stop")
@@ -581,15 +706,41 @@ impl BrowserView {
                     .on_click(cx.listener(|this, _, _, cx| this.open_in_system_browser(cx))),
             )
             .child(
-                Button::new("browser-devtools")
+                Button::new("browser-pick-element")
                     .ghost()
                     .small()
-                    .icon(IconName::Inspector)
-                    .selected(self.devtools_open)
-                    .disabled(!has_page)
-                    .tooltip_with_action("Developer tools", &ToggleDevTools, Some(KEY_CONTEXT))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_devtools(cx))),
+                    .icon(IconName::SquareDashedMousePointer)
+                    .selected(self.capture_mode == CaptureMode::Element)
+                    .disabled(!(page_shown && captures))
+                    .tooltip_with_action(chrome_only("Pick element"), &PickElement, Some(KEY_CONTEXT))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_capture_mode(CaptureMode::Element, window, cx)
+                    })),
             )
+            .child(
+                Button::new("browser-capture")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Crop)
+                    .selected(self.capture_mode == CaptureMode::Region)
+                    .disabled(!(page_shown && captures))
+                    .tooltip_with_action(chrome_only("Add screenshot"), &CaptureRegion, Some(KEY_CONTEXT))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_capture_mode(CaptureMode::Region, window, cx)
+                    })),
+            )
+            .when(has_devtools, |toolbar| {
+                toolbar.child(
+                    Button::new("browser-devtools")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Inspector)
+                        .selected(self.devtools_open)
+                        .disabled(!has_page)
+                        .tooltip_with_action("Developer tools", &ToggleDevTools, Some(KEY_CONTEXT))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_devtools(cx))),
+                )
+            })
             .when(self.loading, |toolbar| {
                 toolbar.child(
                     div().absolute().left_0().right_0().bottom_0().child(
@@ -607,7 +758,14 @@ impl BrowserView {
         let host = self.url.as_ref().map(host_label).unwrap_or_default();
         match &self.page {
             Page::Live | Page::Probing => match &self.engine {
-                Some(engine) => engine.page(),
+                Some(engine) => div()
+                    .relative()
+                    .size_full()
+                    .child(engine.page())
+                    .when(self.capture_mode != CaptureMode::None, |page| {
+                        page.child(self.render_capture_hint(cx))
+                    })
+                    .into_any_element(),
                 None => div().into_any_element(),
             },
             Page::Blank => self.render_blank(cx).into_any_element(),
@@ -630,12 +788,111 @@ impl BrowserView {
                 .description(message.clone())
                 .when(self.url.is_some(), |state| state.action(self.open_external_button(cx)))
                 .into_any_element(),
+            Page::NeedsX11 => self.render_needs_x11(cx).into_any_element(),
+            Page::ChromeMissing => EmptyState::new(IconName::Globe, "No Chrome to show the page")
+                .description(
+                    "The preview is set to use Chrome, and no Google Chrome, Chromium, Brave or Edge is installed. \
+                     Install one, or choose another engine in Settings.",
+                )
+                .when(self.url.is_some(), |state| state.action(self.open_external_button(cx)))
+                .into_any_element(),
         }
     }
 
+    /// What a click does while picking or capturing, over the page.
+    fn render_capture_hint(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let text = match self.capture_mode {
+            CaptureMode::Element => "Click an element to add it to the message",
+            _ => "Drag to select a region, or click to capture the whole view",
+        };
+        // At the bottom: page headers and the element highlight's label are at the top.
+        h_flex()
+            .absolute()
+            .bottom_3()
+            .left_0()
+            .right_0()
+            .justify_center()
+            .child(
+                h_flex()
+                    .id("browser-capture-hint")
+                    // A click on the hint or its Cancel must not reach the
+                    // page under it: that would pick or capture.
+                    .occlude()
+                    .gap_2()
+                    .pl_3()
+                    .pr_1()
+                    .py_1()
+                    .rounded(theme.radius_lg)
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_md()
+                    .text_sm()
+                    .text_color(theme.popover_foreground)
+                    .child(text)
+                    .child(
+                        Button::new("browser-capture-cancel")
+                            .ghost()
+                            .xsmall()
+                            .label("Cancel")
+                            .tooltip("Esc")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_capture_mode(CaptureMode::None, window, cx)
+                            })),
+                    ),
+            )
+    }
+
+    /// Wayland with the system web view (no Chrome, or it was chosen): say
+    /// why there is no page, and what works instead.
+    fn render_needs_x11(&self, cx: &mut Context<Self>) -> EmptyState {
+        let (title, description) = match (crate::chrome_browser().is_some(), self.offer_x11) {
+            (true, true) => (
+                "The preview needs X11",
+                "The preview is set to the system web view, which needs X11. Choose Automatic or Chrome in Settings, open this page in your browser, or switch Orbit to X11, which restarts it.",
+            ),
+            (true, false) => (
+                "The preview needs X11",
+                "The preview is set to the system web view, which needs X11. Choose Automatic or Chrome in Settings, or open this page in your browser.",
+            ),
+            (false, true) => (
+                "The preview needs Chrome or X11",
+                "On Wayland, pages are shown with Google Chrome or Chromium, and none is installed (the system web view needs X11). Install one, open this page in your browser, or switch Orbit to X11, which restarts it.",
+            ),
+            (false, false) => (
+                "The preview needs Chrome or X11",
+                "On Wayland, pages are shown with Google Chrome or Chromium, and none is installed (the system web view needs X11). Install one, or open this page in your browser.",
+            ),
+        };
+        EmptyState::new(IconName::Globe, title)
+            .description(description)
+            .action(
+                Button::new("browser-open-system")
+                    .small()
+                    .primary()
+                    .icon(IconName::ExternalLink)
+                    .label("Open in browser")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_in_system_browser(cx))),
+            )
+            .when(self.offer_x11, |state| {
+                state.action(
+                    Button::new("browser-switch-x11")
+                        .small()
+                        .outline()
+                        .label("Switch to X11 and restart")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::SwitchToX11))),
+                )
+            })
+    }
+
     fn render_blank(&self, cx: &mut Context<Self>) -> EmptyState {
-        let state = EmptyState::new(IconName::Globe, "No page open")
-            .description("Enter an address or a dev server’s port, such as 3000.");
+        let description = if crate::embeds_pages(cx) {
+            "Enter an address or a dev server’s port, such as 3000."
+        } else {
+            "Enter an address or a dev server’s port, such as 3000. It opens in your browser: no engine here can show it."
+        };
+        let state = EmptyState::new(IconName::Globe, "No page open").description(description);
         self.suggestions.iter().fold(state, |state, url| {
             let target = url.clone();
             state.action(
@@ -644,7 +901,10 @@ impl BrowserView {
                     .small()
                     .icon(IconName::Network)
                     .label(host_label(url))
-                    .on_click(cx.listener(move |this, _, window, cx| this.navigate(target.clone(), window, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.navigate(target.clone(), window, cx);
+                        this.open_outside_if_needed(cx);
+                    })),
             )
         })
     }
@@ -688,6 +948,12 @@ impl Render for BrowserView {
             .on_action(cx.listener(|this, _: &FocusAddress, window, cx| this.focus_address(window, cx)))
             .on_action(cx.listener(|this, _: &OpenInSystemBrowser, _, cx| this.open_in_system_browser(cx)))
             .on_action(cx.listener(|this, _: &ToggleDevTools, _, cx| this.toggle_devtools(cx)))
+            .on_action(cx.listener(|this, _: &PickElement, window, cx| {
+                this.toggle_capture_mode(CaptureMode::Element, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CaptureRegion, window, cx| {
+                this.toggle_capture_mode(CaptureMode::Region, window, cx)
+            }))
             .child(self.render_toolbar(cx))
             .child(div().relative().flex_1().min_h_0().w_full().child(self.render_content(cx)))
     }
@@ -741,5 +1007,14 @@ impl RenderOnce for EmptyState {
             .when(!self.actions.is_empty(), |this| {
                 this.child(h_flex().flex_wrap().justify_center().gap_2().children(self.actions))
             })
+    }
+}
+
+/// What the view shows instead of a page when no engine can show one.
+fn no_engine_page(active: &ActiveEngine) -> Option<Page> {
+    match active {
+        ActiveEngine::Chrome { .. } | ActiveEngine::SystemWebView => None,
+        ActiveEngine::ChromeMissing => Some(Page::ChromeMissing),
+        ActiveEngine::NeedsX11 => Some(Page::NeedsX11),
     }
 }

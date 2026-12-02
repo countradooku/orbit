@@ -6,7 +6,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress as ProgressBar;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
+use crate::settings::kit::{SettingField, SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -148,7 +148,7 @@ pub fn announce_outcome(outcome: install::Outcome, window: &mut Window, cx: &mut
             cx,
         ),
         install::Outcome::Failed { to, reason } => window.push_notification(
-            Notification::error(reason).title(format!("Orbit {to} wasn’t installed")).autohide(false),
+            crate::notify::error(reason).title(format!("Orbit {to} wasn’t installed")).autohide(false),
             cx,
         ),
     }
@@ -161,13 +161,13 @@ pub fn announce_notice(notice: &super::UpdateNotice, window: &mut Window, cx: &m
         UpToDate { channel } => {
             Notification::success(format!("Orbit {VERSION} is the newest {} release.", channel.label())).title("Up to date")
         }
-        CheckFailed(message) => Notification::error(message.clone()).title("Couldn’t check for updates"),
+        CheckFailed(message) => crate::notify::error(message.clone()).title("Couldn’t check for updates"),
         Downloading(version) => Notification::info(format!(
             "Orbit {version} is downloading in the background. Restart to update appears in the title bar when it’s ready."
         ))
         .title("Update found"),
         DownloadFailed { version, message } => {
-            Notification::error(message.clone()).title(format!("Orbit {version} wasn’t downloaded"))
+            crate::notify::error(message.clone()).title(format!("Orbit {version} wasn’t downloaded"))
         }
     };
     window.push_notification(note, cx);
@@ -314,11 +314,14 @@ fn status_field() -> SettingField<SharedString> {
     })
 }
 
+/// The page's name in Settings.
+pub const SETTINGS_PAGE_TITLE: &str = "Updates";
+
 /// Settings › Updates.
 pub fn settings_page(cx: &App) -> SettingPage {
     let configured = with_updater(cx, Updater::is_configured).unwrap_or(false);
     let channels = Channel::ALL.into_iter().map(|c| (SharedString::from(c.id()), SharedString::from(c.label()))).collect();
-    SettingPage::new("Updates").icon(Icon::new(Lucide::CircleArrowUp)).resettable(false).groups([
+    SettingPage::new(SETTINGS_PAGE_TITLE).resettable(false).groups([
         SettingGroup::new().title("Orbit").items([
             SettingItem::new("Status", status_field()).description(status_line(cx)).keywords(["update", "upgrade", "version"]),
             SettingItem::new(

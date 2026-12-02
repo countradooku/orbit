@@ -16,15 +16,28 @@
 //! Shift+F3 next and previous match, Esc closes it; Alt+Up / Alt+Down step
 //! between your messages.
 
+mod approvals;
+mod attachments;
 mod banners;
 pub(crate) mod browser;
 pub(crate) mod edits;
+mod file_links;
 mod find;
+mod focus;
+mod header;
+mod history;
 mod inspector;
+mod jump;
+mod message_edit;
 mod minimap;
 pub(crate) mod panels;
 mod questions;
 pub(crate) mod rows;
+mod subagent;
+mod tail;
+mod worklog;
+mod setup;
+pub(crate) mod side;
 pub(crate) mod terminal;
 mod transcript;
 
@@ -34,13 +47,11 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::text::{RangeHighlight, TextViewState};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_net::state::ItemChange;
 use orbit_proto::*;
@@ -52,9 +63,9 @@ use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_pane
 use orbit_browser::{BrowserEvent, BrowserView, Url};
 use minimap::{Mark, Minimap};
 use questions::Questions;
-use terminal::{TerminalPanel, TerminalPanelEvent};
+use terminal::TerminalPanel;
 use crate::actions::ToggleBrowser;
-use crate::forge::{ShipAction, ShipPill};
+use crate::forge::ShipAction;
 use crate::{format, ui};
 
 pub use rows::Row;
@@ -133,8 +144,36 @@ pub struct ThreadView {
     composer: Entity<Composer>,
     minimap: Entity<Minimap>,
     find: Option<Find>,
+    /// Your message being edited in place.
+    editing: Option<message_edit::MessageEdit>,
+    /// Attachments read from the host (thumbnails, previews), by hash.
+    blobs: HashMap<String, attachments::Blob>,
+    /// Each reply's action bar and badge (see [`rows::reply_meta`]).
+    replies: HashMap<ItemId, rows::ReplyMeta>,
+    /// Turns that ended: a subagent still running in one works in the
+    /// background.
+    ended_turns: HashSet<u32>,
+    /// When rows were last opened or closed, for their chevrons.
+    toggled: HashMap<ItemId, Instant>,
+    /// Opened tool output and thinking, kept at their end while there.
+    output_scroll: std::cell::RefCell<HashMap<ItemId, ScrollHandle>>,
+    /// How far the live edge is, for the "Scroll to end" pill.
+    tail: Rc<tail::TailProbe>,
+    /// The reading position remembered from an earlier view was restored.
+    position_restored: bool,
+    /// Requests whose answer is on its way: their buttons are disabled.
+    sending: HashSet<RequestId>,
+    /// A card's open "Deny with feedback" field.
+    feedback: Option<approvals::Feedback>,
+    /// Debug builds: request cards drawn as if unanswered (`pending` step),
+    /// for screenshots of cards a restart closed.
+    debug_pending: bool,
+    /// Debug builds: stopped subagent cards drawn as running (`revive`).
+    debug_revive: bool,
     questions: Option<Questions>,
     focus: FocusHandle,
+    /// The timeline's and the composer's F6 regions (`focus.rs`).
+    regions: focus::RegionFocus,
     loaded: bool,
     /// Settings that change rows (heights, clock times); rows are
     /// re-measured when they do.
@@ -151,6 +190,8 @@ pub struct ThreadView {
     shown: bool,
     /// Files, the file viewer and the run targets' dock (`panels.rs`).
     panels: panels::Panels,
+    /// The side chat beside the thread (`side.rs`).
+    side: Entity<side::SidePanel>,
     /// Releases a hidden page after a while.
     browser_suspend: Task<()>,
     /// Where the thread's work stands for shipping (the header's pill).
@@ -169,6 +210,24 @@ pub struct ThreadView {
     debug_steps: Option<String>,
     /// Debug builds: the question panel shows demo questions; keep it.
     debug_questions: bool,
+    /// The header's rename field and width (`header.rs`).
+    header: header::HeaderState,
+    /// A palette hit to show once the timeline loads (`jump.rs`).
+    pending_jump: Option<(ItemId, String)>,
+    /// Replies whose code blocks wrap differently from Settings › Chat
+    /// (their code blocks' wrap toggle), and the setting they were read
+    /// against: a change of the setting clears them.
+    code_wrap: HashSet<ItemId>,
+    wrap_code: bool,
+    /// Paging earlier turns in (`history.rs`), the page on its way, and
+    /// what waits for turns back to a reach.
+    history: history::History,
+    history_task: Task<()>,
+    after_earlier: Vec<(Reach, history::AfterEarlier)>,
+    /// The remembered reading position asked for its page already.
+    restore_paged: bool,
+    /// When the view was made, for `ORBIT_TIMELINE_PERF`.
+    created: Instant,
     busy: bool,
     _ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -210,8 +269,21 @@ impl ThreadView {
                 cx.notify();
             }
         }));
+        subscriptions.push(cx.observe_global::<crate::prefs::Prefs>(|this, cx| {
+            let wrap = crate::prefs::get(cx).wrap_code;
+            if wrap != this.wrap_code {
+                this.wrap_code = wrap;
+                this.code_wrap.clear();
+                this.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
+                cx.notify();
+            }
+        }));
         subscriptions.push(cx.on_release(|this, cx| {
             let id = this.id;
+            if this.position_restored {
+                let position = this.reading_position(cx);
+                tail::remember(id, position, cx);
+            }
             this.app.update(cx, |app, _| app.release_timeline(id));
             let url = this.browser.as_ref().and_then(|b| b.read(cx).url().cloned());
             browser::remember(id, browser::Memory { url, open: this.browser_open }, cx);
@@ -219,6 +291,7 @@ impl ThreadView {
         app.update(cx, |app, cx| app.retain_timeline(id, cx));
         let panels = panels::Panels::new(&app, id, window, cx);
         subscriptions.extend(panels.subscribe(window, cx));
+        let side = cx.new(|cx| side::SidePanel::new(id, app.clone(), window, cx));
         let mut view = Self {
             id,
             app,
@@ -237,8 +310,21 @@ impl ThreadView {
             composer,
             minimap,
             find: None,
+            editing: None,
+            blobs: HashMap::new(),
+            replies: HashMap::new(),
+            ended_turns: HashSet::new(),
+            toggled: HashMap::new(),
+            output_scroll: Default::default(),
+            tail: Rc::default(),
+            position_restored: false,
+            sending: HashSet::new(),
+            feedback: None,
+            debug_pending: false,
+            debug_revive: false,
             questions: None,
             focus: cx.focus_handle(),
+            regions: focus::RegionFocus::new(cx),
             loaded: false,
             layout: Self::layout_key(cx),
             terminal: None,
@@ -249,6 +335,7 @@ impl ThreadView {
             urls: browser::Suggestions::default(),
             shown: true,
             panels,
+            side,
             browser_suspend: Task::ready(()),
             ship: None,
             ship_busy: false,
@@ -258,6 +345,15 @@ impl ThreadView {
             dismissed: None,
             debug_steps: if cfg!(debug_assertions) { std::env::var("ORBIT_DEBUG_THREAD").ok() } else { None },
             debug_questions: false,
+            header: Default::default(),
+            pending_jump: None,
+            code_wrap: HashSet::new(),
+            wrap_code: crate::prefs::get(cx).wrap_code,
+            history: Default::default(),
+            history_task: Task::ready(()),
+            after_earlier: Vec::new(),
+            restore_paged: false,
+            created: Instant::now(),
             busy: false,
             _ticker: None,
             _subscriptions: subscriptions,
@@ -275,14 +371,18 @@ impl ThreadView {
             }
         }));
         view.refresh_ship(false, Duration::ZERO, cx);
-        // A terminal the background host kept while Orbit was closed.
+        // The thread's terminals: the ones shown before this view was
+        // dropped, and the ones the background host kept while Orbit was
+        // closed.
         let app = view.app.clone();
         view._subscriptions.push(cx.subscribe_in(&app, window, |this, _, event: &AppEvent, window, cx| {
-            if matches!(event, AppEvent::HostTerminals) {
-                this.restore_terminal(window, cx);
+            match event {
+                AppEvent::HostTerminals => this.restore_terminals(window, cx),
+                AppEvent::Earlier(thread) if *thread == this.id => this.on_earlier(window, cx),
+                _ => {}
             }
         }));
-        view.restore_terminal(window, cx);
+        view.restore_terminals(window, cx);
         view
     }
 
@@ -303,73 +403,9 @@ impl ThreadView {
         &self.composer
     }
 
-    /// Types `text` into the thread's terminal, opening it first.
-    pub fn run_in_terminal(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal.is_none() {
-            self.show_terminal(false, window, cx);
-        }
-        if let Some(terminal) = &self.terminal {
-            terminal.update(cx, |t, cx| t.type_text(text, cx));
-        }
-    }
-
     pub fn focus_composer(view: &Entity<Self>, window: &mut Window, cx: &mut App) {
         let composer = view.read(cx).composer.clone();
         Composer::focus(&composer, window, cx);
-    }
-
-    /// Opens the thread's terminal in its folder, or closes it.
-    pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal.take().is_some() {
-            self.sync_dock_shell(cx);
-            Composer::focus(&self.composer.clone(), window, cx);
-            cx.notify();
-            return;
-        }
-        self.show_terminal(false, window, cx);
-    }
-
-    /// Shows the terminal the background host kept for this thread, if it
-    /// kept one (Orbit was closed with it open). It is not focused, and a
-    /// sleeping one stays asleep until it is.
-    fn restore_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.id;
-        if self.terminal.is_none() && self.app.update(cx, |app, _| app.take_kept_terminal(id)).is_some() {
-            self.show_terminal(true, window, cx);
-        }
-    }
-
-    fn show_terminal(&mut self, restored: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread) = self.thread(cx).cloned() else { return };
-        // Shown now: not to be restored again later.
-        let id = self.id;
-        self.app.update(cx, |app, _| app.take_kept_terminal(id));
-        let state = self.app.read(cx).state();
-        let cwd = thread
-            .workspace
-            .worktree
-            .clone()
-            .or_else(|| thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p)).map(|p| p.path.clone()))
-            .unwrap_or_else(|| orbit_core::EngineOptions::default_data_dir().display().to_string());
-        let panel = cx.new(|cx| TerminalPanel::new(self.app.clone(), self.id, cwd, !restored, window, cx));
-        let sub = cx.subscribe_in(&panel, window, |this, _, event: &TerminalPanelEvent, window, cx| match event {
-            TerminalPanelEvent::Close => this.toggle_terminal(window, cx),
-            TerminalPanelEvent::Urls(urls) => this.offer_urls(urls.clone(), cx),
-            TerminalPanelEvent::AddToComposer { text, cwd } => {
-                let chip = crate::composer::ContextChip::TerminalSelection { text: text.clone(), cwd: Some(cwd.clone()) };
-                let composer = this.composer.clone();
-                composer.update(cx, |composer, cx| composer.add_context(chip, window, cx));
-                Composer::focus(&composer, window, cx);
-            }
-        });
-        self._subscriptions.push(sub);
-        if !restored {
-            let focus = panel.clone();
-            window.defer(cx, move |window, cx| TerminalPanel::focus(&focus, window, cx));
-        }
-        self.terminal = Some(panel);
-        self.sync_dock_shell(cx);
-        cx.notify();
     }
 
     // ── Ship pill ────────────────────────────────────────────────────────
@@ -417,7 +453,7 @@ impl ThreadView {
                 crate::review::push(app, thread, after, window, cx);
             }
             ShipAction::CreatePullRequest => crate::review::create_pull_request(app, thread, after, window, cx),
-            ShipAction::FixChecks | ShipAction::Merge | ShipAction::View => {}
+            _ => {}
         }
     }
 
@@ -438,8 +474,14 @@ impl ThreadView {
         }
     }
 
-    /// Opens the preview on `url` (an address the agent or the terminal printed).
+    /// Opens the preview on `url` (an address the agent or the terminal
+    /// printed); in the system browser where pages can't be embedded
+    /// (Wayland without Chrome).
     fn open_preview(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
+        if !orbit_browser::embeds_pages(cx) {
+            cx.open_url(url.as_str());
+            return;
+        }
         self.set_browser_open(true, window, cx);
         if let Some(browser) = &self.browser {
             browser.update(cx, |b, cx| b.navigate(url, window, cx));
@@ -449,13 +491,24 @@ impl ThreadView {
     fn set_browser_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open && self.browser.is_none() {
             let browser = cx.new(|cx| BrowserView::new(window, cx));
+            // Wayland without Chrome: the panel explains, and can switch Orbit to X11.
+            browser.update(cx, |b, cx| b.offer_x11_switch(cfg!(target_os = "linux"), cx));
             if let Some(url) = browser::remembered(self.id, cx).url {
                 browser.update(cx, |b, cx| b.navigate(url, window, cx));
             }
-            self._subscriptions.push(cx.subscribe(&browser, |this, _, event: &BrowserEvent, cx| {
-                if let BrowserEvent::UrlChanged(url) = event {
+            self._subscriptions.push(cx.subscribe_in(&browser, window, |this, _, event: &BrowserEvent, window, cx| match event {
+                BrowserEvent::UrlChanged(url) => {
                     browser::remember(this.id, browser::Memory { url: url.clone(), open: this.browser_open }, cx);
                 }
+                BrowserEvent::SwitchToX11 => crate::display::switch_to_x11(window, cx),
+                // A picked element or a screenshot: context for the next message.
+                BrowserEvent::Captured(capture) => {
+                    let chip = browser::capture_chip(capture);
+                    let composer = this.composer.clone();
+                    composer.update(cx, |composer, cx| composer.add_context(chip, window, cx));
+                    Composer::focus(&composer, window, cx);
+                }
+                _ => {}
             }));
             self.browser = Some(browser);
             self.push_suggestions(cx);
@@ -520,6 +573,8 @@ impl ThreadView {
             return;
         }
         self.app.update(cx, |app, cx| app.run(Command::Interrupt { thread: self.id }, window, cx));
+        // Stop says "Stopping…" until the turn ends.
+        self.composer.update(cx, |composer, cx| composer.set_stopping(true, cx));
         if self.stop_requested.is_none() {
             self.stop_requested = Some(Instant::now());
         }
@@ -532,11 +587,22 @@ impl ThreadView {
     fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismissed = None;
         self.app.update(cx, |app, cx| app.run(Command::Retry { thread: self.id }, window, cx));
-        self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        self.scroll_to_end(cx);
     }
 
     fn snooze_until(&mut self, until: u64, window: &mut Window, cx: &mut Context<Self>) {
         let patch = ThreadPatch { snooze_until: Some(Some(until)), ..Default::default() };
+        self.app.update(cx, |app, cx| app.run(Command::UpdateThread { id: self.id, patch }, window, cx));
+    }
+
+    /// The thread stops waiting for its usage limit.
+    fn cancel_auto_resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.app.update(cx, |app, cx| app.run(Command::CancelAutoResume { thread: self.id }, window, cx));
+    }
+
+    /// Ends the thread's snooze now.
+    fn wake(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let patch = ThreadPatch { snooze_until: Some(None), ..Default::default() };
         self.app.update(cx, |app, cx| app.run(Command::UpdateThread { id: self.id, patch }, window, cx));
     }
 
@@ -553,7 +619,18 @@ impl ThreadView {
     fn on_app_event(&mut self, event: &AppEvent, cx: &mut Context<Self>) {
         match event {
             AppEvent::Timeline { thread, changes } if *thread == self.id => match changes {
-                None => self.rebuild(true, cx),
+                None => {
+                    // Loaded again (a reconnect): a page that was on its way
+                    // is gone with the old timeline.
+                    if self.history == history::History::Loading
+                        && !self.app.read(cx).state().paging_earlier(self.id)
+                    {
+                        self.history = history::History::Idle;
+                    }
+                    let started = Instant::now();
+                    self.rebuild(true, cx);
+                    self.log_layout("opened", started, cx);
+                }
                 Some(changes) => self.apply_changes(changes, cx),
             },
             AppEvent::Workspace(thread) if *thread == self.id => self.refresh_ship(false, Duration::from_millis(800), cx),
@@ -707,12 +784,15 @@ impl ThreadView {
     fn rebuild(&mut self, full: bool, cx: &mut Context<Self>) {
         // Read the timeline in place (no copy of every item per new step);
         // collect only what needs a mutable context afterwards.
-        let (layout, item_row, marks, texts, live, urls) = {
+        let (layout, item_row, marks, texts, live, urls, sent, replies, ended_turns) = {
             let state = self.app.read(cx).state();
             let Some(timeline) = state.timeline(self.id) else { return };
             let items = timeline.items();
             let busy = state.threads.get(&self.id).is_some_and(|t| t.status.is_busy());
-            let layout = rows::build(items, busy, &self.folds, format::local_day);
+            let mut layout = rows::build(items, busy, &self.folds, format::local_day);
+            if timeline.earlier().is_some() {
+                layout.rows.insert(0, Row::Earlier);
+            }
             let mut item_row = HashMap::with_capacity(items.len());
             let mut marks = Vec::new();
             for (ix, row) in layout.rows.iter().enumerate() {
@@ -740,9 +820,23 @@ impl ThreadView {
                 })
                 .collect();
             let live: HashSet<ItemId> = items.iter().map(|i| i.id).collect();
+            let sent: Vec<Attachment> = items
+                .iter()
+                .filter_map(|i| match &i.body {
+                    ItemBody::User(m) if !m.attachments.is_empty() => Some(m.attachments.iter().filter(|a| !self.blobs.contains_key(&a.hash))),
+                    _ => None,
+                })
+                .flatten()
+                .cloned()
+                .collect();
             let urls: Vec<Url> = if full { items.iter().flat_map(browser::item_urls).collect() } else { Vec::new() };
-            (layout, item_row, marks, texts, live, urls)
+            let replies = rows::reply_meta(items);
+            let ended_turns: HashSet<u32> = items.iter().filter(|i| matches!(i.body, ItemBody::TurnEnd(_))).map(|i| i.turn).collect();
+            (layout, item_row, marks, texts, live, urls, sent, replies, ended_turns)
         };
+        self.replies = replies;
+        self.ended_turns = ended_turns;
+        self.read_thumbnails(&sent, cx);
         if !urls.is_empty() {
             self.offer_urls(urls, cx);
         }
@@ -768,6 +862,15 @@ impl ThreadView {
                 let _ = scroller.splice(range, count, cx);
             }
         });
+        if reset {
+            self.tail.reset();
+        }
+        // The first time the rows are there, go back to where the reader
+        // was when this thread's view was last dropped.
+        if !self.position_restored && new_len > 0 {
+            self.position_restored = true;
+            self.restore_position(cx);
+        }
         self.minimap.update(cx, |minimap, cx| minimap.set_marks(marks, cx));
         if self.find.is_some() {
             self.search(false, cx);
@@ -776,8 +879,11 @@ impl ThreadView {
     }
 
     fn on_composer(&mut self, event: &ComposerEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Typing while an approval waits is turned into a denial with those
+        // words by the composer itself (`Composer::deny_with_feedback`),
+        // before it ever submits; the alternate send key still sends.
         let command = match event {
-            ComposerEvent::Submit { text, attachments, steer } => Command::Send {
+            ComposerEvent::Submit { text, attachments, steer, .. } => Command::Send {
                 thread: self.id,
                 text: text.clone(),
                 attachments: attachments.clone(),
@@ -787,7 +893,6 @@ impl ThreadView {
                 self.stop(window, cx);
                 return;
             }
-            ComposerEvent::WorktreeChosen(_) => return,
             ComposerEvent::ConfigChanged(config) => Command::UpdateThread {
                 id: self.id,
                 patch: ThreadPatch { config: Some(config.clone()), ..Default::default() },
@@ -795,7 +900,7 @@ impl ThreadView {
         };
         if matches!(event, ComposerEvent::Submit { .. }) {
             self.dismissed = None;
-            self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            self.scroll_to_end(cx);
         }
         self.app.update(cx, |app, cx| app.run(command, window, cx));
     }
@@ -804,6 +909,7 @@ impl ThreadView {
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
         }
+        self.note_toggle(key);
         if let Some(&row) = self.item_row.get(&key) {
             self.scroller.update(cx, |s, cx| {
                 let _ = s.remeasure_items(row..row + 1, cx);
@@ -847,6 +953,7 @@ impl ThreadView {
         if !self.folds.remove(&key) {
             self.folds.insert(key);
         }
+        self.toggled.insert(key, Instant::now());
         self.rebuild(false, cx);
     }
 
@@ -879,7 +986,7 @@ impl ThreadView {
             Err(message) => {
                 let _ = this.update_in(cx, |_, window, cx| {
                     window.push_notification(
-                        gpui_kit::component::notification::Notification::error(message).title("Couldn’t fork"),
+                        crate::notify::error(message).title("Couldn’t fork"),
                         cx,
                     )
                 });
@@ -889,8 +996,13 @@ impl ThreadView {
         .detach();
     }
 
-    /// The whole conversation as Markdown, on the clipboard.
-    fn copy_markdown(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The whole conversation as Markdown, on the clipboard (its earlier
+    /// turns read from the host first, when they are not here).
+    fn copy_markdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_earlier(cx) {
+            self.with_earlier(Reach::All, Box::new(|this, window, cx| this.copy_markdown(window, cx)), window, cx);
+            return;
+        }
         let state = self.app.read(cx).state();
         let Some(timeline) = state.timeline(self.id) else { return };
         let Some(thread) = state.threads.get(&self.id) else { return };
@@ -927,8 +1039,9 @@ impl ThreadView {
     /// Runs `ORBIT_DEBUG_THREAD` steps: `find:<query>`, `next`, `open-folds`,
     /// `inspect` (the first step with output), `quote` (the last reply),
     /// `top` (scroll to the top), `questions` (the question panel),
-    /// `browser` or `browser:<address>`, `review`, `terminal`, `edit`,
-    /// `settings`.
+    /// `browser` or `browser:<address>`, `pick:x,y`, `pick-click:x,y`
+    /// and `screenshot` (`browser::debug_pick`), `review`, `terminal` (and
+    /// `terminal:<step>`, see `terminal_debug_step`), `edit`, `settings`.
     fn run_debug_steps(&mut self, steps: &str, window: &mut Window, cx: &mut Context<Self>) {
         for step in steps.split(';') {
             let items: Vec<Item> = self.app.read(cx).state().timeline(self.id).map(|t| t.items().to_vec()).unwrap_or_default();
@@ -943,11 +1056,73 @@ impl ThreadView {
                     self.search(true, cx);
                 }
                 _ if step == "next" => self.step_find(true, cx),
+                // Subagent cards a restart stopped, drawn as still running
+                // (in the background once their turn ended).
+                _ if step == "revive" => {
+                    self.debug_revive = true;
+                    self.scroller.update(cx, |s, cx| s.remeasure(cx));
+                }
+                // The loading skeleton, until the next change arrives.
+                _ if step == "loading" => {
+                    self.loaded = false;
+                    cx.notify();
+                }
+                // The first subagent's transcript.
+                _ if step == "subagent" => {
+                    if let Some(item) = items.iter().find(|i| matches!(&i.body, ItemBody::Tool(c) if c.kind == ToolKind::Task)) {
+                        self.open_subagent(item.id, window, cx);
+                    }
+                }
+                // The first attachment you sent, opened.
+                _ if step == "attachment" => {
+                    let first = items.iter().find_map(|i| match &i.body {
+                        ItemBody::User(m) => m.attachments.first().cloned(),
+                        _ => None,
+                    });
+                    if let Some(attachment) = first {
+                        self.open_attachment(attachment, window, cx);
+                    }
+                }
+                // Request cards as if still waiting (a restart answered them).
+                _ if step == "pending" => {
+                    self.debug_pending = true;
+                    self.scroller.update(cx, |s, cx| s.remeasure(cx));
+                }
+                Some(("feedback", _)) | None if step == "feedback" || step.starts_with("feedback") => {
+                    self.debug_pending = true;
+                    let request = items.iter().find_map(|i| match &i.body {
+                        ItemBody::Request(r) if !matches!(r.kind, RequestKind::Question { .. }) => Some(r.id),
+                        _ => None,
+                    });
+                    if let Some(request) = request {
+                        self.open_feedback(request, window, cx);
+                    }
+                }
                 _ if step == "top" => self.scroller.update(cx, |s, cx| {
                     s.scroll_to_item(0, cx);
                 }),
+                // The "Load earlier" row while a page loads, and after one
+                // failed to.
+                _ if step == "earlier-loading" || step == "earlier-failed" => {
+                    self.history = match step {
+                        "earlier-loading" => history::History::Loading,
+                        _ => history::History::Failed("The host stopped answering.".into()),
+                    };
+                    self.scroller.update(cx, |s, cx| {
+                        s.scroll_to_item(0, cx);
+                    });
+                }
                 _ if step == "open-folds" => {
                     self.folds.extend(self.folded.values().copied());
+                    self.rebuild(false, cx);
+                }
+                // Every work log open, as if each were clicked.
+                _ if step == "open-work" => {
+                    let logs = self.rows.iter().filter_map(|row| match row {
+                        rows::Row::Work { items, .. } => items.first().copied(),
+                        _ => None,
+                    });
+                    self.expanded.extend(logs.collect::<Vec<_>>());
                     self.rebuild(false, cx);
                 }
                 _ if step == "inspect" => {
@@ -961,8 +1136,14 @@ impl ThreadView {
                     let questions: Vec<questions::Question> = items
                         .iter()
                         .filter_map(|i| match &i.body {
-                            ItemBody::Request(AgentRequest { id, kind: RequestKind::Question { question, options, multi_select }, .. }) => {
-                                Some(questions::Question { request: *id, text: question.clone(), options: options.clone(), multi: *multi_select })
+                            ItemBody::Request(AgentRequest { id, kind: RequestKind::Question { header, question, options, multi_select }, .. }) => {
+                                Some(questions::Question {
+                                    request: *id,
+                                    header: header.clone(),
+                                    text: question.clone(),
+                                    options: options.clone(),
+                                    multi: *multi_select,
+                                })
                             }
                             _ => None,
                         })
@@ -977,19 +1158,37 @@ impl ThreadView {
                 // opens it on an address.
                 _ if step == "browser" => self.toggle_browser(window, cx),
                 Some(("browser", address)) => {
+                    // The panel itself, on Wayland too (where links go to the
+                    // system browser), to look at what it says there.
                     if let Ok(url) = orbit_browser::parse_address(address) {
-                        self.open_preview(url, window, cx);
+                        self.set_browser_open(true, window, cx);
+                        if let Some(browser) = &self.browser {
+                            browser.update(cx, |b, cx| b.navigate(url, window, cx));
+                        }
+                    }
+                }
+                // Picking an element once the page has loaded: `pick:x,y`
+                // hovers x,y (window pixels), `pick-click:x,y` picks it.
+                Some(("pick", at)) | Some(("pick-click", at)) => {
+                    let at = at.split_once(',').and_then(|(x, y)| Some(point(px(x.trim().parse().ok()?), px(y.trim().parse().ok()?))));
+                    if let (Some(at), Some(browser)) = (at, self.browser.clone()) {
+                        browser::debug_pick(browser, at, step.starts_with("pick-click"), window, cx);
+                    }
+                }
+                _ if step == "screenshot" => {
+                    if let Some(browser) = self.browser.clone() {
+                        browser::debug_screenshot(browser, window, cx);
                     }
                 }
                 _ if step == "review" => crate::review::open(self.app.clone(), self.id, window, cx),
+                Some(("git", what)) => crate::forge::debug_git(&self.app, self.id, what, window, cx),
                 _ if step == "terminal" => self.toggle_terminal(window, cx),
+                Some(("terminal", rest)) => self.terminal_debug_step(rest, window, cx),
                 _ if step == "settings" => window.dispatch_action(Box::new(crate::actions::OpenSettings), cx),
-                // Edit and resend the first message (the dialog only).
+                // Edit the first message in place (not sent).
                 _ if step == "edit" => {
-                    if let Some(item) = items.iter().find(|i| matches!(i.body, ItemBody::User(_)))
-                        && let ItemBody::User(m) = &item.body
-                    {
-                        crate::review::edit_message(self.app.clone(), self.id, item.id, item.turn, m.text.clone(), window, cx);
+                    if let Some(item) = items.iter().find(|i| matches!(i.body, ItemBody::User(_))) {
+                        self.start_edit(item.id, window, cx);
                     }
                 }
                 _ if step == "quote" => {
@@ -1027,6 +1226,9 @@ impl ThreadView {
             painted: HashSet::new(),
             _subscription: subscription,
         });
+        // Find searches the whole thread: its earlier turns come in behind
+        // the bar, and the matches are counted again when they land.
+        self.load_earlier(Reach::All, cx);
         cx.notify();
     }
 
@@ -1258,130 +1460,6 @@ impl ThreadView {
         h_flex().flex_none().w_full().justify_end().px_4().pt_2().pb_1().child(bar).into_any_element()
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let browser_button = self.render_browser_button(cx);
-        let team_button = self.render_team_button(cx);
-        let state = self.app.read(cx).state();
-        let Some(thread) = state.threads.get(&self.id) else { return h_flex() };
-        let project = thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p));
-        let usage = state.usage(self.id);
-        let model = ui::model_label(&thread.config, &state.providers);
-        let id = self.id;
-        let view = cx.entity().downgrade();
-        h_flex()
-            .h_11()
-            .flex_none()
-            .px_4()
-            .gap_3()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(ui::StatusGlyph::new(("thread-status", id.0), thread, state))
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(display_title(thread).to_owned()))
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .when_some(project, |el, p| el.child(p.name.clone()))
-                            .child("·")
-                            .child(
-                                crate::project::GitBadge::new(("thread-git", id.0), state.git.get(&WorkspaceRoot::Thread(id)))
-                                    .fallback_branch(thread.workspace.branch.clone())
-                                    .compact(),
-                            )
-                            .child("·")
-                            .child(model),
-                    ),
-            )
-            .when_some(self.ship.clone(), |el, state| {
-                let view = view.clone();
-                el.child(ShipPill::new(("ship-pill", id.0), state).loading(self.ship_busy).on_action(move |action, window, cx| {
-                    let _ = view.update(cx, |this, cx| this.ship_action(action, window, cx));
-                }))
-            })
-            .child(ui::ContextMeter::new(("header-meter", id.0), usage))
-            .when(!format::cost(usage.cost_micros).is_empty(), |el| {
-                el.child(div().text_xs().text_color(theme.muted_foreground).child(format::cost(usage.cost_micros)))
-            })
-            .child(
-                Button::new("find")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Search)
-                    .tooltip_with_action("Find in thread", &FindInThread, Some("Thread"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
-            )
-            .children(crate::project::runs::header_control(&self.app, id, cx))
-            .child(
-                Button::new("toggle-files")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(Lucide::FolderTree))
-                    .selected(self.panels.files.read(cx).is_open())
-                    .tooltip_with_action("Files", &crate::files::ToggleFiles, Some("Thread"))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_files(&crate::files::ToggleFiles, window, cx))),
-            )
-            .child(browser_button)
-            .children(team_button)
-            .child(
-                Button::new("review")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(Lucide::FileDiff))
-                    .label("Review")
-                    .tooltip("Review changes (Ctrl+R)")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ThreadViewEvent::Review))),
-            )
-            .child({
-                let (app, menu_thread) = (self.app.clone(), thread.clone());
-                let path = project.map(|p| p.path.clone());
-                Button::new("thread-menu").ghost().small().icon(IconName::Ellipsis).dropdown_menu(move |menu, _, cx| {
-                    let view = view.clone();
-                    crate::thread_menu::build(menu, &app, &menu_thread, path.clone(), cx).separator().item(
-                        PopupMenuItem::new("Copy thread as Markdown").on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |this, cx| this.copy_markdown(window, cx));
-                        }),
-                    )
-                })
-            })
-    }
-
-    /// The header's browser control: "Open preview localhost:3000" once the
-    /// agent or the terminal printed an address and the panel is closed;
-    /// otherwise a toggle.
-    fn render_browser_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        match self.urls.latest().filter(|_| !self.browser_open).cloned() {
-            Some(url) => {
-                let host = orbit_browser::host_label(&url);
-                Button::new("open-preview")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Globe)
-                    .label(format!("Open preview {host}"))
-                    .tooltip(format!("Show {url} beside the conversation"))
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_preview(url.clone(), window, cx)))
-                    .into_any_element()
-            }
-            None => Button::new("toggle-browser")
-                .ghost()
-                .small()
-                .icon(IconName::Globe)
-                .selected(self.browser_open)
-                .tooltip_with_action(
-                    if self.browser_open { "Close the preview browser" } else { "Preview browser" },
-                    &ToggleBrowser,
-                    Some("Thread"),
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_browser(window, cx)))
-                .into_any_element(),
-        }
-    }
-
     /// The crew strip above the composer while this thread leads a team.
     fn crew_strip(&mut self, cx: &mut Context<Self>) -> Option<Entity<crate::teams::CrewStrip>> {
         if self.crew.is_none() && crate::teams::team_led_by(self.app.read(cx).state(), self.id).is_some() {
@@ -1391,39 +1469,6 @@ impl ThreadView {
         self.crew.clone()
     }
 
-    /// For a team's architect or worker: the notes board and the team page.
-    fn render_team_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let state = self.app.read(cx).state();
-        let id = self.id;
-        let team = state.teams.values().find(|t| t.architect == id || t.worker_of(id).is_some())?;
-        let (team_id, notes) = (team.id, team.notes.len());
-        let (app, workspace) = (self.app.clone(), self.workspace.clone());
-        let tooltip = if team.architect == id { "Your team" } else { "This worker’s team" };
-        Some(
-            Button::new("team")
-                .ghost()
-                .small()
-                .icon(Icon::new(Lucide::Layers))
-                .label("Team")
-                .tooltip(tooltip)
-                .dropdown_menu(move |menu, _, _| {
-                    let (app, workspace) = (app.clone(), workspace.clone());
-                    let notes_label = if notes == 0 { "Notes board".to_string() } else { format!("Notes board ({notes})") };
-                    menu.item(PopupMenuItem::new(notes_label).on_click(move |_, window, cx| {
-                        let app = app.clone();
-                        let board = cx.new(|cx| crate::teams::NotesBoard::new(app, team_id, window, cx));
-                        window.open_sheet_at(gpui_kit::component::Placement::Right, cx, move |sheet, _, _| {
-                            sheet.size(rems(30.)).resizable(true).title("Team notes").child(board.clone())
-                        });
-                    }))
-                    .item(PopupMenuItem::new("Open team page").on_click(move |_, window, cx| {
-                        crate::teams::open_team(&workspace, team_id, window, cx);
-                    }))
-                })
-                .into_any_element(),
-        )
-    }
-
     fn render_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let thread = self.thread(cx)?.clone();
         let banner = banners::banner(&thread.status, self.stop_requested.map(|at| at.elapsed()))?;
@@ -1431,7 +1476,43 @@ impl ThreadView {
             return None;
         }
         let offer = matches!(banner, banners::Banner::Limit(_)).then(|| crate::usage::failover::offer(&thread, &self.app, cx)).flatten();
-        Some(banners::render(&banner, offer, cx))
+        let snoozed = thread.snoozed_until.is_some_and(|until| until > now_ms());
+        Some(banners::render(&banner, offer, snoozed, cx))
+    }
+}
+
+impl ThreadView {
+    /// The empty thread's heading names where the agent will work.
+    fn empty_copy(&self, cx: &App) -> (String, &'static str) {
+        let state = self.app.read(cx).state();
+        let project = self.thread(cx).and_then(|t| t.project).and_then(|p| state.projects.iter().find(|x| x.id == p));
+        match project {
+            Some(p) => (
+                format!("What should we do in {}?", p.name),
+                "Describe the change you want. The agent works in this project and shows every step here.",
+            ),
+            None => ("What should we do?".to_owned(), "Describe what you need. The agent works in a scratch folder and shows every step here."),
+        }
+    }
+
+    /// Three bars where the thread's first lines will be, while it loads.
+    fn render_loading(&self, column: Length, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let bar = |width: f32| -> AnyElement {
+            if ui::motion(cx) {
+                gpui_kit::component::skeleton::Skeleton::new().w(relative(width)).h_4().rounded(theme.radius).into_any_element()
+            } else {
+                div().w(relative(width)).h_4().rounded(theme.radius).bg(theme.skeleton).into_any_element()
+            }
+        };
+        h_flex()
+            .flex_1()
+            .items_start()
+            .justify_center()
+            .px_4()
+            .pt_8()
+            .child(v_flex().id("timeline-loading").w_full().max_w(column).gap_3().child(bar(0.45)).child(bar(0.8)).child(bar(0.6)))
+            .into_any_element()
     }
 }
 
@@ -1451,15 +1532,30 @@ impl Render for ThreadView {
             let view = cx.entity();
             window.defer(cx, move |window, cx| view.update(cx, |this, cx| this.run_debug_steps(&steps, window, cx)));
         }
+        self.run_pending_jump(window, cx);
         let theme = cx.theme().clone();
         let view = cx.weak_entity();
         let rows = self.rows.clone();
         let empty = self.loaded && rows.is_empty();
+        let (probe, probe_rows) = tail::probe(self);
+        let view_id = cx.entity_id();
+        let row_probe = probe.clone();
         let timeline = MessageScroller::new("timeline", self.scroller.clone(), move |ix, window, cx| {
             let Some(view) = view.upgrade() else { return div().into_any_element() };
             let Some(row) = rows.get(ix).cloned() else { return div().into_any_element() };
-            rows::render_row(&view, &row, window, cx)
+            // Each drawn row reports where it is, for the pill.
+            let probe = row_probe.clone();
+            div()
+                .w_full()
+                .on_children_prepainted(move |bounds, _, _| {
+                    if let Some(bounds) = bounds.first() {
+                        probe.drawn(ix, *bounds);
+                    }
+                })
+                .child(rows::render_row(&view, &row, window, cx))
+                .into_any_element()
         })
+        .jump_button(false)
         .with_bottom_fade(theme.background)
         .with_list_style(StyleRefinement::default().pt_4().pb_2())
         // Rows carry their own spacing (a reply sits closer to its steps
@@ -1470,30 +1566,41 @@ impl Render for ThreadView {
 
         let column = crate::settings::chat_column(cx);
         let find_bar = self.find.as_ref().map(|find| self.render_find(find, cx));
+        let timeline_ix = usize::from(find_bar.is_some());
+        let pill = self.render_pill(cx);
         let conversation = v_flex()
             .size_full()
             .child(if empty {
-                ui::empty_state(
-                    Icon::new(Lucide::MessageSquare),
-                    "Start the conversation",
-                    "Describe the change you want. The agent works in this project and shows every step here.",
-                    None,
-                    cx,
-                )
-                .into_any_element()
+                let (title, help) = self.empty_copy(cx);
+                ui::empty_state(Icon::new(Lucide::MessageSquare), title, help, None, cx).into_any_element()
             } else if !self.loaded {
-                div().flex_1().into_any_element()
+                self.render_loading(column, cx)
             } else {
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .children(find_bar)
-                    .child(timeline)
-                    .child(self.minimap.clone())
-                    .into_any_element()
+                ui::focus_ring(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .rounded(theme.radius_lg)
+                        .track_focus(&self.regions.timeline),
+                    &theme,
+                )
+                .on_children_prepainted(move |bounds, window, _| {
+                    if let Some(viewport) = bounds.get(timeline_ix)
+                        && probe.settle(&probe_rows, *viewport)
+                    {
+                        // Drawn now; the pill comes or goes with the next
+                        // frame (one redraw, not a frame loop).
+                        window.on_next_frame(move |_, cx| cx.notify(view_id));
+                    }
+                })
+                .children(find_bar)
+                .child(timeline)
+                .child(self.minimap.clone())
+                .children(pill)
+                .into_any_element()
             })
             .child(
                 v_flex()
@@ -1504,12 +1611,15 @@ impl Render for ThreadView {
                     .items_center()
                     .child(panels::drop_target(
                         v_flex()
+                            .track_focus(&self.regions.composer)
                             .w_full()
                             .max_w(column)
                             .children(self.crew_strip(cx))
                             .children(self.questions.as_ref().map(|q| q.render(cx)))
-                            .children(self.render_banner(cx))
                             .child(crate::composer::QueuePanel::new(self.id, &self.composer))
+                            // Banners sit on the composer's top edge.
+                            .children(self.render_banner(cx))
+                            .children(crate::review::branch_banner(&self.app, self.id, cx))
                             .child(self.composer.clone()),
                         cx,
                     )),
@@ -1534,12 +1644,13 @@ impl Render for ThreadView {
             .on_action(cx.listener(Self::toggle_files))
             .on_action(cx.listener(Self::quick_open))
             .on_action(cx.listener(Self::run_target))
+            .on_action(cx.listener(Self::run_project_target))
             .on_action(cx.listener(Self::stop_target))
             .on_action(cx.listener(Self::run_default_target))
             .on_action(cx.listener(Self::project_settings))
             .child(self.render_header(cx))
             .child({
-                let main = self.panels.wrap(conversation.into_any_element(), &self.split, cx);
+                let main = side::beside(self.panels.wrap(conversation.into_any_element(), &self.split, cx), &self.side, cx);
                 let body = div().flex_1().min_h_0();
                 match self.browser.as_ref().filter(|_| self.browser_open) {
                     None => body.child(main),

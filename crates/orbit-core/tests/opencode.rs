@@ -5,7 +5,7 @@ mod support;
 
 use orbit_core::provider::{self, AgentEvent, BlockKind, Launch, SessionInput, TurnOutcome};
 use orbit_proto::*;
-use sonic_rs::{JsonValueMutTrait, Value, json};
+use sonic_rs::{JsonValueMutTrait, JsonValueTrait, Value, json};
 use support::*;
 
 fn routes() -> Value {
@@ -84,7 +84,7 @@ async fn permissions_are_answered_over_http() {
     let (session, rx) = fake.start(ProviderKind::OpenCode, fake.spec(ThreadConfig { provider: ProviderKind::OpenCode, ..Default::default() }));
     session.send(SessionInput::Prompt { uuid: "u1".into(), text: "test".into(), attachments: vec![], steer: false });
     let events = until(&rx, |e| matches!(e, AgentEvent::Request { .. })).await;
-    let AgentEvent::Request { provider_ref, kind } = events.last().unwrap().clone() else { panic!() };
+    let AgentEvent::Request { provider_ref, kind, .. } = events.last().unwrap().clone() else { panic!() };
     assert!(matches!(kind, RequestKind::Command { ref command, .. } if command == "npm test"), "{kind:?}");
     session.send(SessionInput::Resolve { provider_ref, decision: Decision::AllowForSession });
     until(&rx, finished).await;
@@ -121,4 +121,65 @@ async fn probe_starts_a_server_and_reads_models() {
     assert_eq!(info.version.as_deref(), Some("1.4.2"));
     assert_eq!(info.models.len(), 2);
     assert_eq!(info.modes.len(), 2);
+}
+
+/// What OpenCode streams while it summarizes: the summary as an assistant
+/// message, then the compaction and the idle session.
+fn summary_events() -> Value {
+    json!([
+        event("message.updated", json!({"info": {"id": "msg_s", "role": "assistant", "sessionID": "ses_1", "summary": true, "time": {}}})),
+        event("message.part.updated", json!({"part": {"id": "prt_s", "sessionID": "ses_1", "messageID": "msg_s", "type": "text",
+            "text": "Summary: the user fixed a.rs"}, "delta": "Summary: the user fixed a.rs"})),
+        event("message.updated", json!({"info": {"id": "msg_s", "role": "assistant", "sessionID": "ses_1", "summary": true, "time": {"completed": 3},
+            "tokens": {"input": 4000, "output": 120, "reasoning": 0, "cache": {"read": 0, "write": 0}}}})),
+        event("session.compacted", json!({"sessionID": "ses_1"})),
+        event("session.idle", json!({"sessionID": "ses_1"}))
+    ])
+}
+
+fn summarize_routes() -> Value {
+    let mut routes = routes();
+    routes.as_object_mut().unwrap().insert("POST /session/ses_1/summarize", json!(true));
+    routes
+}
+
+#[tokio::test]
+async fn compact_summarizes_with_the_default_model_and_hides_the_summary() {
+    // OpenCode answers `summarize` once the summary is written.
+    let fake = Fake::new("opencode", json!({"protocol": "opencode", "routes": summarize_routes(), "before": {"POST /session/ses_1/summarize": summary_events()}}));
+    let (session, rx) = fake.start(ProviderKind::OpenCode, fake.spec(ThreadConfig { provider: ProviderKind::OpenCode, ..Default::default() }));
+    until(&rx, |e| matches!(e, AgentEvent::Catalog(_))).await;
+    session.send(SessionInput::Prompt { uuid: "u1".into(), text: "/compact".into(), attachments: vec![], steer: false });
+    let events = until(&rx, finished).await;
+    let started = events.iter().position(|e| matches!(e, AgentEvent::TurnStarted { prompt: Some(u) } if u == "u1")).expect("a turn");
+    assert!(matches!(events[started + 1], AgentEvent::Compacting(true)), "{events:#?}");
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacting(false))), "Compacting… ends");
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("compacted the conversation to free context"))));
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::Delta { .. } | AgentEvent::BlockDone { .. })), "the summary isn't a reply: {events:#?}");
+    assert!(matches!(events.last(), Some(AgentEvent::TurnFinished { outcome: TurnOutcome::Completed, .. })));
+    let summarize = &fake.sent("route", "POST /session/ses_1/summarize")[0];
+    assert_eq!(str_at(summarize, &["body", "providerID"]), Some("anthropic"));
+    assert_eq!(str_at(summarize, &["body", "modelID"]), Some("claude-sonnet"), "OpenCode's default model");
+    assert!(fake.sent("route", "POST /session/ses_1/prompt_async").is_empty(), "the command never reaches the model as text");
+    session.send(SessionInput::Shutdown);
+}
+
+#[tokio::test]
+async fn compact_uses_the_threads_model_and_says_instructions_dont_go_along() {
+    // An OpenCode that answers at once and reports the work afterwards.
+    let fake = Fake::new("opencode", json!({"protocol": "opencode", "routes": summarize_routes(), "on": {"POST /session/ses_1/summarize": summary_events()}}));
+    let config = ThreadConfig { provider: ProviderKind::OpenCode, model: "anthropic/claude-haiku".into(), ..Default::default() };
+    let (session, rx) = fake.start(ProviderKind::OpenCode, fake.spec(config));
+    session.send(SessionInput::Prompt { uuid: "u1".into(), text: "/compact keep the API notes".into(), attachments: vec![], steer: false });
+    let events = until(&rx, finished).await;
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("without instructions"))));
+    assert!(matches!(events.last(), Some(AgentEvent::TurnFinished { outcome: TurnOutcome::Completed, .. })));
+    let summarize = &fake.sent("route", "POST /session/ses_1/summarize")[0];
+    assert_eq!(str_at(summarize, &["body", "modelID"]), Some("claude-haiku"));
+    assert_eq!(at(summarize, &["body", "auto"]).and_then(|v| v.as_bool()), Some(false));
+    // A message after it is an ordinary turn again.
+    session.send(SessionInput::Prompt { uuid: "u2".into(), text: "fix a.rs".into(), attachments: vec![], steer: false });
+    until(&rx, |e| matches!(e, AgentEvent::TurnStarted { prompt: Some(u) } if u == "u2")).await;
+    logged(&fake, |sent| sent.iter().any(|m| str_at(m, &["route"]) == Some("POST /session/ses_1/prompt_async"))).await;
+    session.send(SessionInput::Shutdown);
 }

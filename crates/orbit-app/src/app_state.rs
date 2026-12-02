@@ -46,6 +46,9 @@ use crate::shell::WindowMemory;
 pub enum AppEvent {
     /// A thread's timeline changed. `None` means it was (re)loaded whole.
     Timeline { thread: ThreadId, changes: Option<Vec<ItemChange>> },
+    /// A page of earlier turns joined a thread's timeline
+    /// ([`AppState::load_earlier`]).
+    Earlier(ThreadId),
     Usage(ThreadId),
     Workspace(ThreadId),
     TerminalOutput { term: TermId, data: Vec<u8> },
@@ -63,7 +66,7 @@ pub enum AppEvent {
     /// The connection came back after it was lost (the host may have
     /// restarted): screens attached to the host attach again.
     Reconnected,
-    /// The host's kept terminals were read ([`AppState::take_kept_terminal`]).
+    /// The host's kept terminals were read ([`AppState::take_kept_terminals`]).
     HostTerminals,
     /// Something to tell the user about the background host.
     Host(HostNotice),
@@ -124,7 +127,7 @@ struct Session {
     host: Option<LocalHost>,
     link: Option<Arc<RemoteLink>>,
     /// Terminals the host kept for threads, until a view shows them.
-    kept_terminals: HashMap<ThreadId, TermSession>,
+    kept_terminals: HashMap<ThreadId, Vec<TermSession>>,
     was_connected: bool,
     /// The last measured round trip (remote hosts).
     latency: Option<Duration>,
@@ -310,15 +313,17 @@ impl AppState {
     }
 
     /// Views are closing without closing what they show on the host: the
-    /// window closes, or it switches to another host.
+    /// window closes, or it switches to another host. (Terminal panels no
+    /// longer ask: they never close their terminals when they go.)
+    #[allow(dead_code)]
     pub fn detaching(&self) -> bool {
         self.detaching || self.switching
     }
 
-    /// The terminal the host kept for `thread`, once: the view that shows
-    /// it takes it.
-    pub fn take_kept_terminal(&mut self, thread: ThreadId) -> Option<TermSession> {
-        self.active.kept_terminals.remove(&thread)
+    /// The terminals the host kept for `thread`, once: the view that shows
+    /// them takes them.
+    pub fn take_kept_terminals(&mut self, thread: ThreadId) -> Vec<TermSession> {
+        self.active.kept_terminals.remove(&thread).unwrap_or_default()
     }
 
     pub fn state(&self) -> &ClientState {
@@ -568,6 +573,9 @@ impl AppState {
         for thread in changes.loaded {
             cx.emit(AppEvent::Timeline { thread, changes: None });
         }
+        for thread in changes.earlier {
+            cx.emit(AppEvent::Earlier(thread));
+        }
         for (thread, item_changes) in changes.timelines {
             cx.emit(AppEvent::Timeline { thread, changes: Some(item_changes) });
         }
@@ -631,6 +639,7 @@ impl AppState {
                     self.tell_kept_work(cx);
                 }
                 self.fetch_kept_terminals(cx);
+                self.fetch_provider_extras(cx);
             }
             Some(ConnectionStatus::Disconnected { .. }) => {
                 if let Some(HostLink::Outdated { version, status, restart }) = self.active.host.as_ref().map(LocalHost::link)
@@ -643,6 +652,27 @@ impl AppState {
             }
             _ => {}
         }
+    }
+
+    /// Provider instances' custom models, secret names and update checks
+    /// are not in the snapshot: they are asked for on every connection
+    /// (and by Settings when they are still missing). A broadcast that
+    /// arrives before the answer is newer, and wins.
+    pub(crate) fn fetch_provider_extras(&self, cx: &mut Context<Self>) {
+        let serial = self.active.serial;
+        let before = self.active.state.provider_extras.clone();
+        let reply = self.call(Command::Providers(ProvidersCommand::State), cx);
+        cx.spawn(async move |this, cx| {
+            let Ok(Reply::Providers(ProvidersReply::State(state))) = reply.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let Some(session) = this.find_mut(serial) else { return };
+                if session.state.provider_extras == before {
+                    session.state.provider_extras = Some(*state);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// On the first connection to a host that was already running: what it
@@ -668,7 +698,13 @@ impl AppState {
                     if this.active.serial != serial {
                         return;
                     }
-                    this.active.kept_terminals = sessions.into_iter().filter_map(|s| Some((s.thread?, s))).collect();
+                    let mut kept: HashMap<ThreadId, Vec<TermSession>> = HashMap::new();
+                    for session in sessions {
+                        if let Some(thread) = session.thread {
+                            kept.entry(thread).or_default().push(session);
+                        }
+                    }
+                    this.active.kept_terminals = kept;
                     cx.emit(AppEvent::HostTerminals);
                 });
             }
@@ -705,21 +741,64 @@ impl AppState {
     fn fetch_timeline(&mut self, thread: ThreadId, cx: &mut Context<Self>) {
         self.active.state.begin_fetch(thread);
         let serial = self.active.serial;
-        let reply = self.active.backend.call(Command::OpenThread { id: thread });
+        // Only the newest turns: a long thread opens as fast as a short one,
+        // and earlier turns are paged in as the reader scrolls up.
+        let reply = self.active.backend.call(Command::OpenThreadTail { id: thread });
         cx.spawn(async move |this, cx| {
             let result = reply.await;
             let _ = this.update(cx, |this, cx| {
                 if this.active.serial != serial || !this.active.open.contains_key(&thread) {
                     return;
                 }
-                if let Ok(Ok(Reply::Timeline { items, mark })) = result
-                    && this.active.state.finish_fetch(thread, items, mark)
+                if let Ok(Ok(Reply::TimelinePage(page))) = result
+                    && this.active.state.finish_fetch_page(thread, page)
                 {
                     cx.emit(AppEvent::Timeline { thread, changes: None });
                 }
             });
         })
         .detach();
+    }
+
+    /// Pages earlier turns of an open thread in, as far back as `reach`
+    /// says. Resolves once the page is in (then [`AppEvent::Earlier`] has
+    /// been emitted), or with why it could not be read. Nothing to do when
+    /// the first turn is already in.
+    pub fn load_earlier(&mut self, thread: ThreadId, reach: Reach, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let Some(before) = self.active.state.timeline(thread).and_then(|t| t.earlier()) else {
+            return Task::ready(Ok(()));
+        };
+        self.active.state.begin_earlier(thread);
+        let serial = self.active.serial;
+        let reply = self.active.backend.call(Command::ReadEarlier { id: thread, before, reach });
+        cx.spawn(async move |this, cx| {
+            let result = reply.await;
+            this.update(cx, |this, cx| {
+                if this.active.serial != serial || !this.active.open.contains_key(&thread) {
+                    return Err("The thread was closed.".to_owned());
+                }
+                let page = match result {
+                    Ok(Ok(Reply::TimelinePage(page))) => page,
+                    Ok(Ok(_)) => {
+                        this.active.state.cancel_earlier(thread);
+                        return Err("The host answered with something else.".to_owned());
+                    }
+                    Ok(Err(message)) => {
+                        this.active.state.cancel_earlier(thread);
+                        return Err(message);
+                    }
+                    Err(_) => {
+                        this.active.state.cancel_earlier(thread);
+                        return Err("The engine stopped before it answered.".to_owned());
+                    }
+                };
+                if this.active.state.finish_earlier(thread, page) {
+                    cx.emit(AppEvent::Earlier(thread));
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|_| Err("The app is closing.".to_owned()))
+        })
     }
 
     fn mark_read(&self, thread: ThreadId) {
@@ -750,8 +829,7 @@ impl AppState {
             if let Err(message) = task.await {
                 let _ = window_handle.update(cx, |_, window, cx| {
                     use gpui_kit::component::WindowExt as _;
-                    use gpui_kit::component::notification::Notification;
-                    window.push_notification(Notification::error(message), cx);
+                    window.push_notification(crate::notify::error(message), cx);
                 });
             }
         })

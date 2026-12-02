@@ -29,6 +29,10 @@ pub struct Settings {
     pub review: ReviewSettings,
     pub notifications: NotificationSettings,
     pub advanced: AdvancedSettings,
+    /// Schema 6.
+    pub sessions: SessionSettings,
+    /// Schema 6.
+    pub maintenance: MaintenanceSettings,
 }
 
 impl Settings {
@@ -37,6 +41,9 @@ impl Settings {
         let a = &mut self.appearance;
         a.ui_scale = a.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
         a.code_font_size = a.code_font_size.clamp(CODE_FONT_MIN, CODE_FONT_MAX);
+        if a.terminal_font_size != 0 {
+            a.terminal_font_size = a.terminal_font_size.clamp(CODE_FONT_MIN, CODE_FONT_MAX);
+        }
         trim(&mut a.light_theme);
         trim(&mut a.dark_theme);
 
@@ -72,8 +79,13 @@ impl Settings {
             trim(&mut i.config_dir);
             i.args.retain(|a| !a.trim().is_empty());
             i.env.retain(|v| is_env_name(&v.name));
-            let builtin = ProviderKind::ALL.iter().any(|k| k.id() == i.id);
-            let keep = is_instance_id(&i.id) && !builtin && !seen.contains(&i.id);
+            let builtin = ProviderKind::ALL.into_iter().find(|k| k.id() == i.id);
+            // A built-in instance is configured only to switch it off: its
+            // program and environment are its runtime's settings.
+            if let (Some(kind), false) = (builtin, i.enabled) {
+                *i = ProviderInstance { id: kind.id().to_owned(), kind, enabled: false, ..Default::default() };
+            }
+            let keep = is_instance_id(&i.id) && (builtin.is_none() || !i.enabled) && !seen.contains(&i.id);
             seen.push(i.id.clone());
             keep
         });
@@ -158,6 +170,16 @@ pub struct AppearanceSettings {
     pub motion: Motion,
     /// How times of day are written (timeline stamps, reset times).
     pub clock: ClockFormat,
+    /// Terminal text in pixels at 100 % zoom; 0 follows
+    /// [`Self::code_font_size`]. Schema 6.
+    pub terminal_font_size: u16,
+}
+
+impl AppearanceSettings {
+    /// The terminal's font size in pixels at 100 % zoom.
+    pub fn terminal_font(&self) -> u16 {
+        if self.terminal_font_size == 0 { self.code_font_size } else { self.terminal_font_size }
+    }
 }
 
 impl Default for AppearanceSettings {
@@ -171,6 +193,7 @@ impl Default for AppearanceSettings {
             chat_width: ChatWidth::Comfortable,
             motion: Motion::System,
             clock: ClockFormat::H24,
+            terminal_font_size: 0,
         }
     }
 }
@@ -247,6 +270,9 @@ pub enum SubmitKey {
     Enter,
     /// Enter inserts a new line, Ctrl+Enter (Cmd+Enter on macOS) sends.
     ModEnter,
+    /// Enter sends a one-line message; once the message has several lines,
+    /// Enter inserts a new line and Ctrl+Enter (Cmd+Enter) sends.
+    ModEnterMultiline,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
@@ -500,6 +526,79 @@ impl Default for AdvancedSettings {
     }
 }
 
+// ── Sessions ─────────────────────────────────────────────────────────────
+
+/// How the engine treats agent processes between turns. Schema 6.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct SessionSettings {
+    /// Stop an agent's process after this many idle minutes; the thread
+    /// resumes its session on the next message. 0 never stops it. A thread
+    /// with a running turn, an open request or a background subagent is
+    /// never idle.
+    pub idle_minutes: u16,
+    /// Keep the computer from sleeping while any agent works.
+    pub keep_awake: bool,
+    /// Continue turns that a restart or update of Orbit cut off, when the
+    /// turn was active within the last hour; the thread's queue then sends
+    /// after the continued turn. Off, or for an older turn, nothing is
+    /// continued and the queue waits for Resume.
+    pub resume_after_restart: bool,
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        Self { idle_minutes: 15, keep_awake: true, resume_after_restart: true }
+    }
+}
+
+// ── Maintenance ──────────────────────────────────────────────────────────
+
+/// Storage the engine reclaims by itself. Schema 6.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct MaintenanceSettings {
+    /// Prune the turn checkpoints of threads settled or archived at least
+    /// this many days ago. 0 never prunes.
+    pub prune_checkpoints_days: u16,
+    /// Newest checkpoints a pruned thread keeps, besides its baseline (so
+    /// the whole-thread diff still works).
+    pub keep_checkpoints: u16,
+    pub worktrees: WorktreeCleanup,
+}
+
+impl Default for MaintenanceSettings {
+    fn default() -> Self {
+        Self { prune_checkpoints_days: 30, keep_checkpoints: 2, worktrees: WorktreeCleanup::default() }
+    }
+}
+
+/// When a thread's worktree is removed without being asked. Every policy
+/// spares a worktree with uncommitted changes unless it says otherwise,
+/// and never touches a worktree another live thread uses.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct WorktreeCleanup {
+    /// Remove worktrees of threads with no activity for this many days.
+    /// 0 never does.
+    pub inactive_days: u16,
+    /// Remove a thread's worktree when the thread is settled.
+    pub after_settle: bool,
+    /// Remove a thread's worktree once its branch is merged.
+    pub after_merge: bool,
+    /// Remove worktrees of settled threads that hold no changes of their
+    /// own (nothing committed or uncommitted beyond the base).
+    pub unchanged_settled: bool,
+    /// Remove a thread's worktree when the thread is archived or deleted.
+    pub with_thread: bool,
+}
+
+impl Default for WorktreeCleanup {
+    fn default() -> Self {
+        Self { inactive_days: 0, after_settle: false, after_merge: true, unchanged_settled: true, with_thread: true }
+    }
+}
+
 // ── Remote ───────────────────────────────────────────────────────────────
 
 /// Which engine the client drives. Kept by the client, never by an engine.
@@ -574,7 +673,7 @@ mod tests {
         };
         s.agents.instances = vec![
             work.clone(),
-            ProviderInstance { id: "claude".into(), kind: ProviderKind::Claude, ..Default::default() },
+            ProviderInstance { id: "claude".into(), kind: ProviderKind::Claude, enabled: true, ..Default::default() },
             ProviderInstance { id: "9lives".into(), ..Default::default() },
             ProviderInstance { id: "claude-work".into(), ..Default::default() },
         ];
@@ -593,6 +692,22 @@ mod tests {
             ]
         );
         assert!(!work.shares_sessions_with(&ProviderInstance::builtin(ProviderKind::Claude)));
+    }
+
+    #[test]
+    fn a_built_in_instance_is_kept_only_to_switch_it_off() {
+        let mut s = Settings::default();
+        s.agents.instances = vec![ProviderInstance {
+            id: "codex".into(),
+            kind: ProviderKind::Claude,
+            enabled: false,
+            binary: "/opt/codex".into(),
+            config_dir: "~/.codex-2".into(),
+            ..Default::default()
+        }];
+        let s = s.sanitized();
+        assert_eq!(s.agents.instances, [ProviderInstance { id: "codex".into(), kind: ProviderKind::Codex, ..Default::default() }]);
+        assert_eq!(s.clone().sanitized(), s);
     }
 
     #[test]

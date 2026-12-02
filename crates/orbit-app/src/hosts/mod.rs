@@ -63,13 +63,17 @@ pub struct HostFrame {
 impl HostFrame {
     pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let workspace = cx.new(|cx| Workspace::new(app.clone(), window, cx));
+        // The window opens where it was left (`display`).
+        cx.observe_window_bounds(window, |_, window, cx| crate::display::remember(window, cx)).detach();
         Self { app, workspace: Some(workspace), pending_launch: None }
     }
 
     /// A launch's folders and threads are this computer's: show it first.
+    /// A prompt link opens on whichever host is shown.
     pub fn handle_launch(&mut self, launch: crate::instance::Launch, window: &mut Window, cx: &mut Context<Self>) {
         let local = self.app.read(cx).active_entry().is_local();
-        if local || crate::instance::intents(&launch).is_empty() {
+        let anywhere = crate::instance::intents(&launch).iter().all(|i| matches!(i, crate::instance::Intent::NewThread(_)));
+        if local || anywhere {
             if let Some(workspace) = &self.workspace {
                 workspace.update(cx, |ws, cx| ws.handle_launch(launch, window, cx));
             }
@@ -139,7 +143,7 @@ impl HostFrame {
                 this.deliver_pending_launch(window, cx);
                 if let Err(message) = switched {
                     use gpui_kit::component::WindowExt as _;
-                    window.push_notification(gpui_kit::component::notification::Notification::error(message), cx);
+                    window.push_notification(crate::notify::error(message), cx);
                 }
                 cx.notify();
             });
@@ -154,7 +158,7 @@ impl Render for HostFrame {
             Some(workspace) => workspace.clone().into_any_element(),
             // For the frame between closing one host's views and showing
             // the next: the window keeps its chrome.
-            None => v_flex().size_full().bg(cx.theme().background).child(TitleBar::new()).into_any_element(),
+            None => v_flex().size_full().bg(cx.theme().background).child(TitleBar::new().on_close_window(|_, window, cx| crate::shell::close_window(window, cx))).into_any_element(),
         };
         div()
             .size_full()

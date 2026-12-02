@@ -2,6 +2,18 @@
 //!
 //! They carry Orbit's domain language (thread status, context fill) so the
 //! sidebar, inbox, fleet and thread views show the same state the same way.
+//!
+//! It also holds the few rules every surface follows the same way:
+//!
+//! * **Motion**: every animation Orbit draws goes through [`animate`], which
+//!   draws a still frame when motion is reduced (Settings › Motion, or the
+//!   system's setting under "Match system"). A test fails on any
+//!   `with_animation` outside it.
+//! * **Keyboard focus**: rows and cards that act on Enter and Space use
+//!   [`focusable_row`]; any other focusable region draws [`focus_ring`].
+//! * **Floating surfaces**: [`floating`] for surfaces Orbit draws itself,
+//!   [`open_dialog`] for dialogs, both from the theme's
+//!   [`crate::theme::radius_float`] and [`crate::theme::elevation`].
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,6 +66,7 @@ impl Attention {
 /// | Question    | filled disc with `?`          | warning |
 /// | Failed      | octagon with `!`              | danger  |
 /// | RateLimited | hourglass                     | warning |
+/// | SettingUp   | hammer                        | neutral |
 /// | Working     | rotating open arc             | neutral |
 /// | Quiet       | still open arc, faded         | neutral |
 /// | Unverified  | dashed ring (no live signal)  | neutral |
@@ -70,6 +83,8 @@ pub enum Glyph {
     Question,
     Failed,
     RateLimited,
+    /// A worktree being made or its setup script running.
+    SettingUp,
     Working,
     /// Working, but nothing heard for a while ("No output for 4m").
     Quiet,
@@ -106,6 +121,7 @@ impl Glyph {
             Glyph::Question => "Has a question",
             Glyph::Failed => "Failed",
             Glyph::RateLimited => "Waiting for quota",
+            Glyph::SettingUp => "Setting up",
             Glyph::Working => "Working",
             Glyph::Quiet => "No recent output",
             Glyph::Unverified => "Unverified",
@@ -125,7 +141,9 @@ impl Glyph {
             Glyph::Approval | Glyph::Question | Glyph::RateLimited => theme.warning,
             Glyph::Failed => theme.danger,
             Glyph::Unread => theme.primary,
-            Glyph::Working | Glyph::Quiet | Glyph::Unverified | Glyph::Settled | Glyph::Idle => theme.muted_foreground,
+            Glyph::SettingUp | Glyph::Working | Glyph::Quiet | Glyph::Unverified | Glyph::Settled | Glyph::Idle => {
+                theme.muted_foreground
+            }
         }
     }
 }
@@ -168,6 +186,7 @@ impl Look {
             LiveStatus::Working | LiveStatus::Quiet | LiveStatus::Unverified if !connected && status == own => {
                 Glyph::Unverified
             }
+            LiveStatus::SettingUp => Glyph::SettingUp,
             LiveStatus::Working => Glyph::Working,
             LiveStatus::Quiet => Glyph::Quiet,
             LiveStatus::Unverified => Glyph::Unverified,
@@ -198,6 +217,141 @@ impl From<Attention> for Glyph {
             Attention::Idle => Glyph::Idle,
         }
     }
+}
+
+// ── Motion ───────────────────────────────────────────────────────────────
+
+/// Whether Orbit's own animations may run: false when the user reduces
+/// motion in Settings › Motion, or the system does and the setting follows
+/// it ([`gpui_kit::base::set_reduce_motion_preference`] keeps the flag).
+pub fn motion(cx: &App) -> bool {
+    !cx.reduce_motion()
+}
+
+/// `element` animated by `animator` over `animation`, or, with motion
+/// reduced, drawn once at `rest`: the value whose frame says the same thing
+/// standing still (1.0 for an entrance, 0.0 for a spinner at rest).
+///
+/// Every Orbit animation goes through here, so none can forget reduced
+/// motion; `tests::every_animation_goes_through_animate` keeps it so.
+pub fn animate<E: IntoElement + 'static>(
+    element: E,
+    id: impl Into<ElementId>,
+    animation: Animation,
+    rest: f32,
+    animator: impl Fn(E, f32) -> E + 'static,
+    cx: &App,
+) -> AnyElement {
+    if motion(cx) {
+        element.with_animation(id, animation, animator).into_any_element()
+    } else {
+        animator(element, rest).into_any_element()
+    }
+}
+
+/// An icon turning once per `period`, for work in progress (a
+/// `LoaderCircle`, sized and colored by the caller). With motion reduced it
+/// stands still. Built without a context, so any helper can return one.
+#[derive(IntoElement)]
+pub struct SpinningIcon {
+    id: ElementId,
+    icon: Icon,
+    period: Duration,
+}
+
+impl SpinningIcon {
+    pub fn new(id: impl Into<ElementId>, icon: Icon, period: Duration) -> Self {
+        Self { id: id.into(), icon, period }
+    }
+}
+
+impl RenderOnce for SpinningIcon {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let spin = Animation::new(self.period).repeat();
+        animate(self.icon, self.id, spin, 0., |icon, t| icon.transform(Transformation::rotate(percentage(t))), cx)
+    }
+}
+
+// ── Keyboard focus ───────────────────────────────────────────────────────
+
+/// How far inside its edge a focused row, card or region draws its ring.
+const FOCUS_RING_WIDTH: Pixels = px(2.);
+
+/// The keyboard focus ring for Orbit's own rows, cards and regions: a 2px
+/// band of the theme's ring color just inside the edge, following its
+/// corners. Drawn inside, so a list that clips its rows never cuts it, and
+/// only for keyboard focus (a click does not leave a ring behind).
+/// `el` must be focusable (`track_focus`, or `tab_index` on an element with
+/// an id).
+pub fn focus_ring<E: InteractiveElement>(el: E, theme: &gpui_kit::component::Theme) -> E {
+    let ring = theme.ring;
+    el.focus_visible(move |style| style.shadow(vec![BoxShadow::new(px(0.), px(0.), ring).spread_radius(FOCUS_RING_WIDTH).inset()]))
+}
+
+/// The key context of a [`focusable_row`]; Enter and Space run
+/// [`crate::actions::ActivateRow`] in it.
+pub const ROW_CONTEXT: &str = "FocusRow";
+
+/// Makes a row or card reachable with Tab and F6: a tab stop on `focus`
+/// with the shared [`focus_ring`], where Enter and Space do what a click
+/// does (`activate`: open, expand or toggle).
+///
+/// Only the row itself answers them: a control inside it (a button) that
+/// has focus keeps Enter and Space, and they press it. `focus` is a tab
+/// stop the caller keeps ([`row_focus`] for rows drawn afresh each frame).
+pub fn focusable_row(
+    el: Stateful<Div>,
+    focus: &FocusHandle,
+    activate: impl Fn(&mut Window, &mut App) + 'static,
+    theme: &gpui_kit::component::Theme,
+) -> Stateful<Div> {
+    let own = focus.clone();
+    focus_ring(el.track_focus(focus).tab_index(0).key_context(ROW_CONTEXT), theme).on_action(
+        move |_: &crate::actions::ActivateRow, window, cx| {
+            if own.is_focused(window) {
+                activate(window, cx);
+            } else {
+                cx.propagate();
+            }
+        },
+    )
+}
+
+/// The tab stop of the row `id`, kept in the window's element state for as
+/// long as the row is drawn: for [`focusable_row`]s a view does not keep
+/// handles for, such as timeline rows. Call it while rendering the row.
+pub fn row_focus(id: impl Into<ElementId>, window: &mut Window, cx: &App) -> FocusHandle {
+    window.with_global_id(id.into(), |id, window| {
+        window.with_element_state(id, |handle: Option<FocusHandle>, _| {
+            let handle = handle.unwrap_or_else(|| cx.focus_handle().tab_index(0).tab_stop(true));
+            (handle.clone(), handle)
+        })
+    })
+}
+
+// ── Floating surfaces ────────────────────────────────────────────────────
+
+/// The corners and elevation of a surface Orbit draws itself that floats
+/// over the window (the composer, its own popups, a floating bar).
+/// Background and border stay the caller's. A GPUI Kit `Popover` takes only
+/// the radius (`.rounded(theme::radius_float(cx))`): its own shadow carries
+/// its hairline edge.
+pub fn floating<E: Styled>(el: E, cx: &App) -> E {
+    el.rounded(crate::theme::radius_float(cx)).shadow(crate::theme::elevation(cx))
+}
+
+/// Opens a dialog with the floating corner radius. GPUI Kit's dialog keeps
+/// its own two-layer shadow, the strongest elevation in the window.
+pub fn open_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    build: impl Fn(gpui_kit::component::dialog::Dialog, &mut Window, &mut App) -> gpui_kit::component::dialog::Dialog + 'static,
+) {
+    use gpui_kit::component::WindowExt as _;
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let radius = crate::theme::radius_float(cx);
+        build(dialog, window, cx).rounded(radius)
+    });
 }
 
 /// One spin of the working arc.
@@ -258,21 +412,21 @@ fn glyph_tooltip(look: &Look, thread: &Thread) -> SharedString {
 }
 
 /// The glyph's shape, at rest.
-fn glyph_shape(glyph: Glyph, id: &ElementId, window: &Window, theme: &gpui_kit::component::Theme) -> AnyElement {
+fn glyph_shape(glyph: Glyph, id: &ElementId, window: &Window, cx: &App) -> AnyElement {
+    let theme = cx.theme();
     let color = glyph.color(theme);
     match glyph {
         Glyph::Working => {
             // All arcs turn in phase, and slowly when the window is in the
-            // background, so many working rows never read as noise.
+            // background, so many working rows never read as noise. With
+            // motion reduced the open arc stands still (Quiet is the faded
+            // one).
             let mut spin = Animation::new(SPIN).repeat_synced();
             if !window.is_window_active() {
                 spin = spin.with_max_fps(10.);
             }
-            Icon::new(IconName::LoaderCircle)
-                .size_3p5()
-                .text_color(color)
-                .with_animation(id.clone(), spin, |icon, t| icon.transform(Transformation::rotate(percentage(t))))
-                .into_any_element()
+            let arc = Icon::new(IconName::LoaderCircle).size_3p5().text_color(color);
+            animate(arc, id.clone(), spin, 0., |icon, t| icon.transform(Transformation::rotate(percentage(t))), cx)
         }
         // Still and faded: work that has gone silent, not work in motion.
         Glyph::Quiet => Icon::new(IconName::LoaderCircle).size_3p5().text_color(color.opacity(0.6)).into_any_element(),
@@ -291,6 +445,7 @@ fn glyph_shape(glyph: Glyph, id: &ElementId, window: &Window, theme: &gpui_kit::
         Glyph::Approval => Icon::new(Lucide::ShieldAlert).size_3p5().text_color(color).into_any_element(),
         Glyph::Failed => Icon::new(Lucide::OctagonAlert).size_3p5().text_color(color).into_any_element(),
         Glyph::RateLimited => Icon::new(Lucide::Hourglass).size_3p5().text_color(color).into_any_element(),
+        Glyph::SettingUp => Icon::new(Lucide::Hammer).size_3p5().text_color(color).into_any_element(),
         Glyph::Unread => div().size_2().rounded_full().bg(color).into_any_element(),
         Glyph::Settled => Icon::new(IconName::Check).size_3().text_color(color).into_any_element(),
         Glyph::Idle => div().into_any_element(),
@@ -310,12 +465,12 @@ impl RenderOnce for StatusGlyph {
             }
             (memory.generation, memory.changed_at)
         });
-        let theme = cx.theme();
-        let shape = glyph_shape(glyph, &self.id, window, theme);
+        let shape = glyph_shape(glyph, &self.id, window, cx);
         // A guess is drawn faded, so it never reads like a report.
         let shape = if self.guess { div().flex().opacity(0.5).child(shape).into_any_element() } else { shape };
-        let fresh = changed_at.filter(|at| at.elapsed() < GLYPH_PULSE);
-        let color = glyph.color(theme);
+        // With motion reduced a change simply shows: no fade, no ring.
+        let fresh = changed_at.filter(|at| at.elapsed() < GLYPH_PULSE && motion(cx));
+        let color = glyph.color(cx.theme());
 
         let slot = h_flex().id(self.id.clone()).relative().size_4().flex_none().justify_center();
         let slot = match fresh {
@@ -324,34 +479,29 @@ impl RenderOnce for StatusGlyph {
                 let key = |part: &'static str| {
                     ElementId::NamedChild(Arc::new(self.id.clone()), SharedString::from(format!("{part}-{generation}")))
                 };
-                let entering = div()
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .size_4()
-                    .child(shape)
-                    .with_animation(key("enter"), Animation::new(GLYPH_ENTER).with_easing(ease_out_quint()), |el, t| {
-                        el.opacity(t)
-                    });
-                slot.when(glyph.is_call(), |slot| {
-                    slot.child(
-                        div()
-                            .absolute()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(color)
-                            .with_animation(
-                                key("pulse"),
-                                Animation::new(GLYPH_PULSE).with_easing(ease_out_quint()),
-                                |ring, t| {
-                                    let size = 0.75 + 0.75 * t;
-                                    let inset = (1.0 - size) / 2.0;
-                                    ring.size(rems(size)).top(rems(inset)).left(rems(inset)).opacity(0.7 * (1.0 - t))
-                                },
-                            ),
+                let entering = animate(
+                    div().flex().justify_center().items_center().size_4().child(shape),
+                    key("enter"),
+                    Animation::new(GLYPH_ENTER).with_easing(ease_out_quint()),
+                    1.,
+                    |el, t| el.opacity(t),
+                    cx,
+                );
+                let ring = glyph.is_call().then(|| {
+                    animate(
+                        div().absolute().rounded_full().border_1().border_color(color),
+                        key("pulse"),
+                        Animation::new(GLYPH_PULSE).with_easing(ease_out_quint()),
+                        1.,
+                        |ring, t| {
+                            let size = 0.75 + 0.75 * t;
+                            let inset = (1.0 - size) / 2.0;
+                            ring.size(rems(size)).top(rems(inset)).left(rems(inset)).opacity(0.7 * (1.0 - t))
+                        },
+                        cx,
                     )
-                })
-                .child(entering)
+                });
+                slot.children(ring).child(entering)
             }
             None => slot.child(shape),
         };
@@ -511,8 +661,8 @@ pub fn section_label(text: impl Into<SharedString>, cx: &App) -> Div {
         .pt_3()
         .pb_1()
         .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(cx.theme().muted_foreground)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(cx.theme().muted_foreground.opacity(0.9))
         .child(text.into())
 }
 
@@ -535,8 +685,10 @@ pub fn empty_state(
             div()
                 .p_3()
                 .mb_1()
-                .rounded_lg()
+                .rounded(theme.radius_lg)
                 .bg(theme.muted)
+                .border_1()
+                .border_color(theme.border)
                 .child(icon.into().with_size(Size::Large).text_color(theme.muted_foreground)),
         )
         .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(title.into()))
@@ -552,11 +704,18 @@ use gpui_kit::component::Size;
 pub struct Monogram {
     name: SharedString,
     seed: u64,
+    small: bool,
 }
 
 impl Monogram {
     pub fn new(name: impl Into<SharedString>, seed: u64) -> Self {
-        Self { name: name.into(), seed }
+        Self { name: name.into(), seed, small: false }
+    }
+
+    /// The size that sits in a line of small text.
+    pub fn small(mut self) -> Self {
+        self.small = true;
+        self
     }
 }
 
@@ -577,12 +736,14 @@ impl RenderOnce for Monogram {
         let color = palette[(self.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61) as usize % palette.len()];
         h_flex()
             .flex_none()
-            .size_5()
+            .map(|el| if self.small { el.size_4() } else { el.size_5() })
             .justify_center()
-            .rounded(theme.radius)
-            .bg(color.opacity(0.16))
+            .rounded(theme.radius * if self.small { 0.5 } else { 0.75 })
+            .bg(color.opacity(0.14))
+            .border_1()
+            .border_color(color.opacity(0.3))
             .text_color(color)
-            .text_size(rems(0.6))
+            .text_size(rems(if self.small { 0.5 } else { 0.6 }))
             .font_weight(FontWeight::BOLD)
             .child(initials(&self.name))
     }
@@ -653,5 +814,149 @@ mod look_tests {
         assert_eq!(look.glyph, Glyph::Unverified);
         assert_eq!(look.lines, vec!["No signal from the host".to_owned()]);
         assert_eq!(Look::from_evidence(&running(), None, true, 0).glyph, Glyph::Working);
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use std::path::Path;
+
+    /// Frame loops that are not animations the user sees, with why.
+    const FRAME_LOOPS: &[(&str, &str)] = &[
+        ("review/mod.rs", "the frame-time meter behind ORBIT_REVIEW_PERF, not a visible animation"),
+        ("settings/view.rs", "a jump waiting a few frames for its row's layout, then scrolling once; its ring goes through animate"),
+    ];
+
+    fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+                let name = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+                out.push((name, std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+
+    /// Lists every animation that does not go through [`super::animate`],
+    /// which draws a still frame when motion is reduced. Route a new one
+    /// through it (or [`super::SpinningIcon`]) instead of calling `with_animation`.
+    #[test]
+    fn every_animation_goes_through_animate() {
+        let mut files = Vec::new();
+        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        assert!(files.len() > 50, "the source walk found too little");
+        let mut ungated = Vec::new();
+        for (name, text) in &files {
+            // This test names the patterns it looks for.
+            let text = if name == "ui.rs" { text.split("mod motion_tests").next().unwrap_or_default() } else { text.as_str() };
+            for (ix, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or_default();
+                let animates = ["with_animation(", "with_animations(", "with_spring(", "AnimationElement"].iter().any(|p| code.contains(p));
+                let loops = code.contains("request_animation_frame(") && !FRAME_LOOPS.iter().any(|(file, _)| file == name);
+                // The one call inside `animate` itself.
+                let gate = name == "ui.rs" && code.trim_start().starts_with("element.with_animation(id, animation, animator)");
+                if (animates || loops) && !gate {
+                    ungated.push(format!("{name}:{}: {}", ix + 1, line.trim()));
+                }
+            }
+        }
+        assert!(ungated.is_empty(), "animations that ignore reduced motion (use ui::animate):\n{}", ungated.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use gpui_kit::base::{ReduceMotionPreference, set_reduce_motion_preference};
+    use gpui_kit::component::button::Button;
+    use gpui_kit::component::{Icon, IconName};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        Animation, AppContext as _, Context, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+        Styled as _, TestAppContext, Window, WindowHandle, WindowOptions, div,
+    };
+
+    /// A row that logs activations, with a button inside it that logs its
+    /// presses, beside a spinner and an entrance.
+    struct Host {
+        row: FocusHandle,
+        button: FocusHandle,
+        log: Rc<RefCell<usize>>,
+        pressed: Rc<RefCell<usize>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let (log, pressed) = (self.log.clone(), self.pressed.clone());
+            let theme = gpui_kit::component::ActiveTheme::theme(&**cx).clone();
+            let button = Button::new("inside").label("Inside").track_focus(&self.button).on_click(move |_, _, _| *pressed.borrow_mut() += 1);
+            div()
+                .size_full()
+                .child(super::focusable_row(div().id("row").child(button), &self.row, move |_, _| *log.borrow_mut() += 1, &theme))
+                .child(super::SpinningIcon::new("spin", Icon::new(IconName::LoaderCircle), Duration::from_millis(900)))
+                .child(super::animate(div().size_4(), "enter", Animation::new(Duration::from_millis(200)), 1., |el, t| el.opacity(t), cx))
+        }
+    }
+
+    fn open(cx: &mut TestAppContext, motion: ReduceMotionPreference) -> WindowHandle<Host> {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::keymap::install(dir.path(), cx);
+            set_reduce_motion_preference(motion, cx);
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), move |_, cx| {
+                cx.new(|cx| Host { row: cx.focus_handle(), button: cx.focus_handle(), log: Rc::default(), pressed: Rc::default() })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        window
+    }
+
+    /// Focuses `pick` and presses Enter and Space; returns the row's
+    /// activations and the button's presses.
+    fn press_on(cx: &mut TestAppContext, pick: fn(&Host) -> FocusHandle) -> (usize, usize) {
+        let window = open(cx, ReduceMotionPreference::Reduce);
+        let (target, log, pressed) = window.update(cx, |host, _, _| (pick(host), host.log.clone(), host.pressed.clone())).unwrap();
+        cx.update_window(window.into(), |_, window, cx| {
+            target.focus(window, cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+            window.press("space", cx);
+        })
+        .unwrap();
+        (*log.borrow(), *pressed.borrow())
+    }
+
+    #[gpui_kit::test]
+    fn enter_and_space_activate_a_focused_row(cx: &mut TestAppContext) {
+        assert_eq!(press_on(cx, |host| host.row.clone()), (2, 0));
+    }
+
+    #[gpui_kit::test]
+    fn a_focused_button_inside_a_row_keeps_enter_and_space(cx: &mut TestAppContext) {
+        assert_eq!(press_on(cx, |host| host.button.clone()), (0, 2), "the button is pressed, the row left alone");
+    }
+
+    #[gpui_kit::test]
+    fn reduced_motion_draws_still_frames(cx: &mut TestAppContext) {
+        let window = open(cx, ReduceMotionPreference::Reduce);
+        let frames = window.update(cx, |_, window, cx| window.simulate_next_frame(cx)).unwrap();
+        assert_eq!(frames, 0, "nothing asks for another frame");
+    }
+
+    #[gpui_kit::test]
+    fn allowed_motion_animates(cx: &mut TestAppContext) {
+        let window = open(cx, ReduceMotionPreference::Allow);
+        let frames = window.update(cx, |_, window, cx| window.simulate_next_frame(cx)).unwrap();
+        assert!(frames > 0, "the spinner and the entrance ask for frames");
     }
 }

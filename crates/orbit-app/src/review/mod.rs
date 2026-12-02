@@ -9,6 +9,8 @@
 //! as one follow-up message with file, lines and the quoted change. Scopes
 //! that reach the working tree refresh live while the agent works.
 
+pub mod branch;
+mod commit;
 mod dialogs;
 mod model;
 mod perf;
@@ -22,7 +24,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::diff::{
-    Diff, DiffAnnotation, DiffDecoration, DiffGutterMarker, DiffHoverHighlight, DiffInlineUnit, DiffLinePosition,
+    Diff, DiffAnnotation, DiffDecoration, DiffFile, DiffGutterMarker, DiffHoverHighlight, DiffInlineUnit, DiffLinePosition,
     DiffLineRange, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -43,7 +45,8 @@ use gpui_kit::*;
 use orbit_proto::diff::Side;
 use orbit_proto::*;
 
-pub use dialogs::{confirm_restore, edit_message};
+pub use branch::banner as branch_banner;
+pub use dialogs::{confirm_restore, resend_edited};
 use model::{Comment, ReviewData};
 use state::{ReviewMarks, prefs, update_prefs};
 
@@ -139,10 +142,18 @@ pub struct ReviewView {
     /// Indexes into `data.files` shown after filtering, in order.
     visible: Vec<usize>,
     hide_tests: bool,
+    /// Files the filter keeps that the hide-tests setting hides.
+    hidden_tests: usize,
+    /// Files shown since the scope opened; only new ones start collapsed
+    /// for being large or generated, so a refresh never folds one back.
+    seen_files: HashSet<SharedString>,
+    /// Files shown whole (every line, with the unchanged ones folded), by
+    /// path, with the fingerprint of the patch they were read for.
+    whole: HashMap<SharedString, (u64, DiffFile)>,
     /// A file to select once the first files arrive, as a tool reported it
     /// (absolute or relative to the repository).
     reveal: Option<String>,
-    /// The colour-blind palette is in use (follows the saved setting).
+    /// The color-blind palette is in use (follows the saved setting).
     colorblind: bool,
     selected: Option<SharedString>,
     hovered: Rc<RefCell<Option<(DiffLinePosition, Instant)>>>,
@@ -154,6 +165,12 @@ pub struct ReviewView {
     drafts: Vec<Draft>,
     next_comment: u64,
     palette: Option<Rc<Palette>>,
+    /// Each turn's opening message from the whole log, for turns the
+    /// thread has not paged in (`Command::TurnPrompts`), and the turn count
+    /// they were asked for.
+    prompts: HashMap<u32, String>,
+    prompts_asked: Option<u32>,
+    _prompts: Task<()>,
     perf: Option<perf::PerfLog>,
     load_started: Option<Instant>,
     _subs: Vec<Subscription>,
@@ -248,6 +265,9 @@ impl ReviewView {
             split: panes,
             visible: Vec::new(),
             hide_tests: p.hide_tests,
+            hidden_tests: 0,
+            seen_files: HashSet::new(),
+            whole: HashMap::new(),
             reveal: None,
             colorblind: p.colorblind,
             selected: None,
@@ -258,6 +278,9 @@ impl ReviewView {
             drafts: Vec::new(),
             next_comment,
             palette: None,
+            prompts: HashMap::new(),
+            prompts_asked: None,
+            _prompts: Task::ready(()),
             perf: perf::PerfLog::from_env(),
             load_started: None,
             _subs: subs,
@@ -345,6 +368,7 @@ impl ReviewView {
     // ── Loading ──────────────────────────────────────────────────────────
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.ask_prompts(cx);
         if self.loading {
             self.reload = true;
             return;
@@ -438,9 +462,12 @@ impl ReviewView {
         let anchor = self.hovered.borrow().as_ref().filter(|(_, at)| at.elapsed() < HOVER_ANCHOR).map(|(p, _)| p.clone());
         self.data = data;
         self.palette = None;
+        // A file shown whole stays whole while its change is the same.
+        let data = self.data.clone();
+        self.whole.retain(|path, (raw, _)| data.index_of(path).is_some_and(|ix| raw_key(&data.files[ix].raw) == *raw));
         self.compute_visible();
         self.rebuild_tree(cx);
-        let views: Vec<_> = self.visible.iter().map(|&ix| self.data.views[ix].clone()).collect();
+        let views = self.views();
         let selected = self.selected.clone();
         self.diff.update(cx, |d, cx| {
             d.set_files(views, cx);
@@ -452,13 +479,24 @@ impl ReviewView {
         });
         // Reviewed files start collapsed, as on a code host; with the
         // "collapse files" setting, every file of a new scope does.
-        let collapse_all = std::mem::take(&mut self.fresh) && crate::settings::get(cx).review.collapse_files;
+        let fresh = std::mem::take(&mut self.fresh);
+        if fresh {
+            self.seen_files.clear();
+        }
+        let collapse_all = fresh && crate::settings::get(cx).review.collapse_files;
         let collapsed: Vec<SharedString> = self
             .visible
             .iter()
-            .filter(|&&ix| collapse_all || self.data.file_reviewed(ix, &self.reviewed))
+            .filter(|&&ix| {
+                let f = &self.data.files[ix];
+                // Lock files, generated files and huge diffs open on a click.
+                let unread = !self.seen_files.contains(&self.data.path(ix))
+                    && model::starts_collapsed(f.path(), f.additions + f.deletions).is_some();
+                collapse_all || unread || self.data.file_reviewed(ix, &self.reviewed)
+            })
             .map(|&ix| self.data.path(ix))
             .collect();
+        self.seen_files.extend(self.visible.iter().map(|&ix| self.data.path(ix)));
         if !collapsed.is_empty() {
             self.diff.update(cx, |d, cx| {
                 for path in &collapsed {
@@ -484,12 +522,54 @@ impl ReviewView {
     fn compute_visible(&mut self) {
         let hide_tests = self.hide_tests;
         let query = self.filter_text.trim().to_owned();
-        self.visible = (0..self.data.len())
-            .filter(|&ix| {
-                let path = self.data.files[ix].path();
-                (query.is_empty() || model::matches_filter(path, &query)) && !(hide_tests && model::is_test_file(path))
+        let matching: Vec<usize> =
+            (0..self.data.len()).filter(|&ix| query.is_empty() || model::matches_filter(self.data.files[ix].path(), &query)).collect();
+        self.visible = matching.iter().copied().filter(|&ix| !(hide_tests && model::is_test_file(self.data.files[ix].path()))).collect();
+        self.hidden_tests = matching.len() - self.visible.len();
+    }
+
+    /// The display files for the visible ones, whole where shown whole.
+    fn views(&self) -> Vec<DiffFile> {
+        self.visible
+            .iter()
+            .map(|&ix| {
+                let path = self.data.path(ix);
+                self.whole.get(&path).map(|(_, view)| view.clone()).unwrap_or_else(|| self.data.views[ix].clone())
             })
-            .collect();
+            .collect()
+    }
+
+    /// Reads file `ix` again with every line, so the unchanged lines between
+    /// its changes can be unfolded in place.
+    fn show_whole_file(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(scope), Some(file)) = (self.diff_scope(cx), self.data.files.get(ix)) else { return };
+        let (path, raw) = (self.data.path(ix), raw_key(&file.raw));
+        let command = Command::Git(GitCommand::FileContext { thread: self.thread, scope, path: file.path().to_owned(), context: 1_000_000 });
+        let task = self.app.update(cx, |app, cx| app.call(command, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let view = match result {
+                    Ok(Reply::Diff(patch)) => DiffFile::parse(&patch).ok().and_then(|files| files.into_iter().next()),
+                    Ok(_) => None,
+                    Err(message) => {
+                        window.push_notification(crate::notify::error(message).title("Couldn’t read the whole file"), cx);
+                        return;
+                    }
+                };
+                let Some(view) = view else { return };
+                this.whole.insert(path.clone(), (raw, view));
+                this.palette = None;
+                let views = this.views();
+                this.diff.update(cx, |d, cx| {
+                    d.set_files(views, cx);
+                    d.set_file_collapsed(&path, false, cx);
+                    d.scroll_to_file(&path, cx);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn rebuild_tree(&mut self, cx: &mut Context<Self>) {
@@ -509,7 +589,7 @@ impl ReviewView {
         self.compute_visible();
         self.rebuild_tree(cx);
         self.palette = None;
-        let views: Vec<_> = self.visible.iter().map(|&ix| self.data.views[ix].clone()).collect();
+        let views = self.views();
         self.diff.update(cx, |d, cx| d.set_files(views, cx));
         cx.notify();
     }
@@ -673,7 +753,7 @@ impl ReviewView {
                         window.push_notification(note, cx);
                     }
                     Err(message) => {
-                        window.push_notification(Notification::error(message).title("Couldn’t revert"), cx);
+                        window.push_notification(crate::notify::error(message).title("Couldn’t revert"), cx);
                     }
                 }
                 this.load(cx);
@@ -798,7 +878,7 @@ impl ReviewView {
                     let message = if busy { format!("{what} queued for the agent") } else { format!("Sent {what} to the agent") };
                     window.push_notification(Notification::success(message), cx);
                 }
-                Err(message) => window.push_notification(Notification::error(message).title("Couldn’t send the comments"), cx),
+                Err(message) => window.push_notification(crate::notify::error(message).title("Couldn’t send the comments"), cx),
             });
         })
         .detach();
@@ -933,7 +1013,7 @@ impl ReviewView {
         self.sync_saved_prefs(cx);
     }
 
-    /// Follows Settings › Review, whether changed here or on the settings
+    /// Follows Settings › Diffs, whether changed here or on the settings
     /// page (or by another client of the host).
     fn sync_saved_prefs(&mut self, cx: &mut Context<Self>) {
         let saved = crate::settings::get(cx).review.clone();
@@ -950,6 +1030,15 @@ impl ReviewView {
         }
         cx.notify();
     }
+}
+
+/// What identifies a file's change, to tell whether a whole-file view
+/// still matches it.
+fn raw_key(raw: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut h);
+    h.finish()
 }
 
 fn short_name(path: &str) -> &str {
@@ -971,7 +1060,7 @@ fn undo_revert(
             let result = task.await;
             let _ = cx.update(|window, cx| {
                 if let Err(message) = result {
-                    window.push_notification(Notification::error(message).title("Couldn’t undo the revert"), cx);
+                    window.push_notification(crate::notify::error(message).title("Couldn’t undo the revert"), cx);
                 }
                 let _ = view.update(cx, |view, cx| {
                     if let Some(hunk) = hunk {
@@ -1074,8 +1163,14 @@ impl ReviewView {
             .into_any_element()
     }
 
-    /// "Turn 3 · Fix the parser" for each turn, from the loaded timeline.
+    /// "Turn 3 · Fix the parser" for each turn: from the loaded timeline,
+    /// and for turns not paged in yet, from the engine's log.
     fn turn_labels(&self, turns: u32, cx: &App) -> Vec<(u32, SharedString)> {
+        turn_labels(turns, &self.loaded_prompts(cx), &self.prompts)
+    }
+
+    /// The opening message of each turn in the loaded timeline.
+    fn loaded_prompts(&self, cx: &App) -> HashMap<u32, String> {
         let mut prompts: HashMap<u32, String> = HashMap::new();
         if let Some(timeline) = self.app.read(cx).state().timeline(self.thread) {
             for item in timeline.items() {
@@ -1086,19 +1181,34 @@ impl ReviewView {
                 }
             }
         }
-        (1..=turns)
-            .map(|n| {
-                let label = match prompts.get(&n).map(|p| p.trim()).filter(|p| !p.is_empty()) {
-                    Some(p) => {
-                        let cut: String = p.chars().take(48).collect();
-                        let ellipsis = if cut.len() < p.len() { "…" } else { "" };
-                        format!("Turn {n} · {cut}{ellipsis}")
-                    }
-                    None => format!("Turn {n}"),
-                };
-                (n, label.into())
-            })
-            .collect()
+        prompts
+    }
+
+    /// Asks the engine for the opening messages of turns the thread has not
+    /// paged in, once per turn count, so the picker names every turn.
+    fn ask_prompts(&mut self, cx: &mut Context<Self>) {
+        let turns = self.turns(cx);
+        if self.scope != Scope::Turn || turns < 2 || self.prompts_asked == Some(turns) {
+            return;
+        }
+        let loaded = self.loaded_prompts(cx);
+        if !missing_prompts(turns, &loaded, &self.prompts) {
+            return;
+        }
+        self.prompts_asked = Some(turns);
+        let task = self.app.update(cx, |app, cx| app.call(Command::TurnPrompts { thread: self.thread }, cx));
+        self._prompts = cx.spawn(async move |this, cx| {
+            match task.await {
+                Ok(Reply::TurnPrompts(prompts)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.prompts = prompts.into_iter().map(|p| (p.turn, p.text)).collect();
+                        cx.notify();
+                    });
+                }
+                Ok(_) => {}
+                Err(err) => log::debug!("no turn prompts for the review picker: {err}"),
+            }
+        });
     }
 
     fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1218,6 +1328,17 @@ impl ReviewView {
                 )
             })
             .children(comparing)
+            .when(self.hidden_tests > 0 && total > 0, |el| {
+                el.child(
+                    h_flex().gap_1().child(model::hidden_tests_label(self.hidden_tests)).child(
+                        Button::new("show-tests")
+                            .xsmall()
+                            .ghost()
+                            .label("Show")
+                            .on_click(cx.listener(|this, _, _, cx| this.set_hide_tests(false, cx))),
+                    ),
+                )
+            })
             .when(live, |el| {
                 el.child(
                     h_flex()
@@ -1251,7 +1372,7 @@ impl ReviewView {
                                 cx.notify();
                                 let _ = this;
                             }))
-                            .item(item("Colour-blind palette", p.colorblind, |this, cx| this.set_colorblind(!prefs(cx).colorblind, cx)))
+                            .item(item("Color-blind palette", p.colorblind, |this, cx| this.set_colorblind(!prefs(cx).colorblind, cx)))
                             .separator()
                             .item(item("File tree", p.tree, |_, cx| {
                                 update_prefs(cx, |p| p.tree = !p.tree);
@@ -1323,13 +1444,34 @@ impl ReviewView {
         let (added_color, removed_color) = if p.colorblind { (theme.info, theme.warning) } else { (theme.success, theme.danger) };
         let view = cx.weak_entity();
         let empty = self.visible.is_empty() && !data.is_empty();
+        let empty_message = if self.hidden_tests > 0 {
+            format!("No files match. {}.", model::hidden_tests_label(self.hidden_tests))
+        } else {
+            "No files match the filter.".to_owned()
+        };
         v_flex()
             .size_full()
             .gap_1()
             .pr_1()
             .child(Input::new(&self.filter).small().cleanable(true).prefix(Icon::new(IconName::Search).xsmall().text_color(theme.muted_foreground)))
             .child(if empty {
-                div().p_3().text_xs().text_color(theme.muted_foreground).child("No files match the filter.").into_any_element()
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .items_start()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(empty_message)
+                    .when(self.hidden_tests > 0, |el| {
+                        el.child(
+                            Button::new("tree-show-tests")
+                                .xsmall()
+                                .outline()
+                                .label("Show test files")
+                                .on_click(cx.listener(|this, _, _, cx| this.set_hide_tests(false, cx))),
+                        )
+                    })
+                    .into_any_element()
             } else {
                 tree(&self.tree, move |ix, entry, _selected, _, cx| {
                     let theme = cx.theme();
@@ -1521,10 +1663,17 @@ impl ReviewView {
                 }
             })
             .render_header_title_suffix({
-                let conflicts = conflicts.clone();
+                let (conflicts, data) = (conflicts.clone(), data.clone());
                 move |file, _, cx| {
                     let others = conflicts.get(file.path().as_ref());
-                    h_flex().when_some(others.cloned(), |el, others| {
+                    let reason = data.index_of(file.path()).and_then(|ix| {
+                        let f = &data.files[ix];
+                        model::starts_collapsed(f.path(), f.additions + f.deletions)
+                    });
+                    h_flex()
+                        .gap_1p5()
+                        .when_some(reason, |el, reason| el.child(div().text_xs().text_color(cx.theme().muted_foreground).child(reason)))
+                        .when_some(others.cloned(), |el, others| {
                         let tip = format!("Also changed in {}", others.join(", "));
                         el.child(
                             div()
@@ -1543,6 +1692,8 @@ impl ReviewView {
                     let done = data.file_reviewed(ix, &reviewed);
                     let id = data.file_ids[ix];
                     let deleted = data.files[ix].kind == orbit_proto::FileDiffKind::Deleted;
+                    // Added and deleted files already show every line.
+                    let partial = matches!(data.files[ix].kind, orbit_proto::FileDiffKind::Modified | orbit_proto::FileDiffKind::Renamed);
                     let v = view.clone();
                     h_flex()
                         .gap_1()
@@ -1555,7 +1706,7 @@ impl ReviewView {
                                     let _ = v.update(cx, |this, cx| this.set_file_reviewed(ix, checked, cx));
                                 }),
                         )
-                        .child(file_menu(("file-menu", id), ix, path, deleted, view.clone()))
+                        .child(file_menu(("file-menu", id), ix, path, deleted, partial, view.clone()))
                         .into_any_element()
                 }
             });
@@ -1622,7 +1773,7 @@ impl ReviewView {
                         .icon(Lucide::Send)
                         .label(if busy { "Queue for agent" } else { "Send to agent" })
                         .disabled(saved == 0)
-                        .tooltip("Ctrl+Shift+Enter")
+                        .tooltip_with_action("Send your comments to the agent", &SendComments, Some(CONTEXT))
                         .on_click(cx.listener(|this, _, window, cx| this.send_comments(window, cx))),
                 )
                 .into_any_element(),
@@ -1713,27 +1864,68 @@ impl ReviewView {
     }
 }
 
-fn file_menu(id: impl Into<ElementId>, file: usize, path: SharedString, deleted: bool, view: WeakEntity<ReviewView>) -> impl IntoElement {
-    Button::new(id).ghost().xsmall().compact().icon(IconName::Ellipsis).dropdown_menu(move |menu: PopupMenu, _, _| {
+fn file_menu(
+    id: impl Into<ElementId>,
+    file: usize,
+    path: SharedString,
+    deleted: bool,
+    partial: bool,
+    view: WeakEntity<ReviewView>,
+) -> impl IntoElement {
+    Button::new(id).ghost().xsmall().compact().icon(IconName::Ellipsis).dropdown_menu(move |menu: PopupMenu, window, cx| {
+        // Where the file is on disk, and its first changed line.
+        let target = view.upgrade().and_then(|v| {
+            let v = v.read(cx);
+            let line = v.data.hunk_anchor(file, 0).and_then(|(side, line)| (side == Side::New).then_some(line));
+            v.root(cx).map(|root| (root.join(path.as_ref()), line))
+        });
         let v = view.clone();
         let p = path.clone();
-        let menu = menu.min_w(px(220.)).item(PopupMenuItem::new("Comment on file…").icon(Lucide::MessageSquare).on_click(move |_, window, cx| {
+        let menu = menu.min_w(px(240.)).item(PopupMenuItem::new("Comment on file…").icon(Lucide::MessageSquare).on_click(move |_, window, cx| {
             let _ = v.update(cx, |this, cx| this.start_comment(None, p.clone(), window, cx));
         }));
+        let v = view.clone();
+        let menu = menu.item(PopupMenuItem::new("Show all lines").icon(Lucide::UnfoldVertical).disabled(!partial).on_click(move |_, window, cx| {
+            let _ = v.update(cx, |this, cx| this.show_whole_file(file, window, cx));
+        }));
         let p = path.clone();
-        let menu = menu.item(PopupMenuItem::new("Copy path").icon(IconName::Copy).on_click(move |_, _, cx| {
+        let menu = menu.separator().item(PopupMenuItem::new("Copy path").icon(IconName::Copy).on_click(move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(p.to_string()));
         }));
-        let (v, p) = (view.clone(), path.clone());
-        let menu = menu.item(PopupMenuItem::new("Open file").icon(IconName::ExternalLink).disabled(deleted).on_click(move |_, _, cx| {
-            if let Some(root) = v.upgrade().and_then(|v| v.read(cx).root(cx)) {
-                cx.open_with_system(&root.join(p.as_ref()));
-            }
-        }));
-        let (v, p) = (view.clone(), path.clone());
+        let open = target.clone();
+        let menu = menu.item(PopupMenuItem::new(crate::files::editor::open_label(cx)).icon(IconName::ExternalLink).disabled(deleted).on_click(
+            move |_, _, cx| {
+                if let Some((file, line)) = &open {
+                    crate::files::editor::open_file(file, *line, cx);
+                }
+            },
+        ));
+        let editors: Vec<(&'static str, &'static str)> = crate::files::editor::installed(cx).iter().map(|e| (e.id, e.label)).collect();
+        let menu = if deleted {
+            menu
+        } else {
+            let target = target.clone();
+            menu.submenu("Open with", window, cx, move |mut sub, _, _| {
+                for (id, label) in &editors {
+                    let (id, target) = (*id, target.clone());
+                    sub = sub.item(PopupMenuItem::new(*label).on_click(move |_, _, cx| {
+                        if let Some((file, line)) = &target {
+                            crate::files::editor::open_file_in(id, file, *line, cx);
+                        }
+                    }));
+                }
+                let target = target.clone();
+                sub.separator().item(PopupMenuItem::new("Default app").on_click(move |_, _, cx| {
+                    if let Some((file, line)) = &target {
+                        crate::files::editor::open_file_in(crate::files::editor::SYSTEM, file, *line, cx);
+                    }
+                }))
+            })
+        };
+        let reveal = target.clone();
         let menu = menu.item(PopupMenuItem::new("Show in folder").icon(IconName::FolderOpen).disabled(deleted).on_click(move |_, _, cx| {
-            if let Some(root) = v.upgrade().and_then(|v| v.read(cx).root(cx)) {
-                cx.reveal_path(&root.join(p.as_ref()));
+            if let Some((file, _)) = &reveal {
+                cx.reveal_path(file);
             }
         }));
         let v = view.clone();
@@ -1826,6 +2018,21 @@ impl Render for ReviewView {
             crate::ui::empty_state(Icon::new(Lucide::FileDiff), "No changes to show", error.clone(), None, cx).into_any_element()
         } else if self.loading && self.data.is_empty() {
             v_flex().flex_1().items_center().justify_center().child(Spinner::new()).into_any_element()
+        } else if self.visible.is_empty() && self.hidden_tests > 0 && self.filter_text.trim().is_empty() {
+            // Every changed file is a test and the setting hides tests.
+            let show = Button::new("empty-show-tests")
+                .outline()
+                .label("Show test files")
+                .on_click(cx.listener(|this, _, _, cx| this.set_hide_tests(false, cx)))
+                .into_any_element();
+            crate::ui::empty_state(
+                Icon::new(Lucide::FlaskConical),
+                model::hidden_tests_label(self.hidden_tests),
+                "Only test files changed here, and Hide test files is on.",
+                Some(show),
+                cx,
+            )
+            .into_any_element()
         } else if self.data.is_empty() {
             let help = match self.scope {
                 Scope::Uncommitted => "Everything is committed. When the agent edits files, each change shows here to keep or revert.",
@@ -1859,6 +2066,7 @@ impl Render for ReviewView {
             .gap_2()
             .child(self.render_toolbar(cx))
             .child(self.render_summary(cx))
+            .children(branch::banner(&self.app, self.thread, cx))
             .children(self.render_conflicts(&conflicts, cx))
             .child(div().flex_1().min_h_0().child(body))
             .children(self.render_comment_bar(cx))
@@ -1929,7 +2137,7 @@ fn with_patch(
                 Ok(_) => String::new(),
                 Err(message) => {
                     let _ = cx.update(|window, cx| {
-                        window.push_notification(Notification::error(message).title("Couldn’t read the changes"), cx)
+                        window.push_notification(crate::notify::error(message).title("Couldn’t read the changes"), cx)
                     });
                     return;
                 }
@@ -1998,4 +2206,52 @@ fn open_with(
         sheet.size(rems(68.)).resizable(true).title("Review changes").child(view.clone())
     });
     window.defer(cx, move |window, cx| focus.focus(window, cx));
+}
+
+/// "Turn 3 · Fix the parser" for turns 1 to `turns`: the loaded timeline's
+/// prompt first, then the engine's, else just "Turn 3".
+fn turn_labels(turns: u32, loaded: &HashMap<u32, String>, fetched: &HashMap<u32, String>) -> Vec<(u32, SharedString)> {
+    (1..=turns)
+        .map(|n| {
+            let prompt = [loaded.get(&n), fetched.get(&n)].into_iter().flatten().map(|p| p.trim()).find(|p| !p.is_empty());
+            let label = match prompt {
+                Some(p) => {
+                    let cut: String = p.chars().take(48).collect();
+                    let ellipsis = if cut.len() < p.len() { "…" } else { "" };
+                    format!("Turn {n} · {cut}{ellipsis}")
+                }
+                None => format!("Turn {n}"),
+            };
+            (n, label.into())
+        })
+        .collect()
+}
+
+/// Whether a turn up to `turns` has no prompt from either source.
+fn missing_prompts(turns: u32, loaded: &HashMap<u32, String>, fetched: &HashMap<u32, String>) -> bool {
+    (1..=turns).any(|n| !loaded.contains_key(&n) && !fetched.contains_key(&n))
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use std::collections::HashMap;
+
+    use super::{missing_prompts, turn_labels};
+
+    fn prompts(pairs: &[(u32, &str)]) -> HashMap<u32, String> {
+        pairs.iter().map(|(n, p)| (*n, (*p).to_owned())).collect()
+    }
+
+    #[test]
+    fn turns_not_paged_in_are_named_from_the_log() {
+        // Only turns 3 and 4 are loaded; the log knows 1 and 2.
+        let loaded = prompts(&[(3, "Add a benchmark"), (4, "Ship it")]);
+        assert!(missing_prompts(4, &loaded, &HashMap::new()));
+        let fetched = prompts(&[(1, "Fix the parser"), (2, "  "), (3, "stale")]);
+        let labels: Vec<String> = turn_labels(4, &loaded, &fetched).into_iter().map(|(_, l)| l.to_string()).collect();
+        assert_eq!(labels, ["Turn 1 · Fix the parser", "Turn 2", "Turn 3 · Add a benchmark", "Turn 4 · Ship it"]);
+        assert!(!missing_prompts(4, &loaded, &fetched));
+        let long = prompts(&[(1, &"x".repeat(60))]);
+        assert_eq!(turn_labels(1, &long, &HashMap::new())[0].1.to_string(), format!("Turn 1 · {}…", "x".repeat(48)));
+    }
 }

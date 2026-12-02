@@ -408,10 +408,9 @@ impl Render for FileViewer {
                                 .icon(IconName::ExternalLink)
                                 .tooltip(editor::open_label(cx))
                                 .on_click(move |_, _, cx| {
-                                    let line = editor_view
-                                        .upgrade()
-                                        .map(|v| v.read(cx).editor.read(cx).cursor_position().line + 1);
-                                    editor::open_file(std::path::Path::new(&absolute), line, cx);
+                                    let at = editor_view.upgrade().map(|v| v.read(cx).editor.read(cx).cursor_position());
+                                    let (line, column) = (at.map(|p| p.line + 1), at.map(|p| p.character + 1));
+                                    editor::open_file_at(std::path::Path::new(&absolute), line, column, cx);
                                 }),
                         )
                     })

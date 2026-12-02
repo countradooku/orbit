@@ -37,7 +37,8 @@ async fn an_agent_that_dies_while_a_child_holds_its_stdout_still_ends_the_turn()
             {"exit": 9, "stderr": "killed by the OOM killer"}
         ]}),
     );
-    let config = ThreadConfig { provider: ProviderKind::Pi, ..Default::default() };
+    // Full access: on narrower levels Pi first asks for consent (pi.rs tests).
+    let config = ThreadConfig { provider: ProviderKind::Pi, access: Access::Full, ..Default::default() };
     let (session, rx) = fake.start(ProviderKind::Pi, fake.spec(config));
     session.send(SessionInput::Prompt { uuid: "u1".into(), text: "build".into(), attachments: vec![], steer: false });
     let started = Instant::now();

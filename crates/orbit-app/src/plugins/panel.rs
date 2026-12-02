@@ -72,7 +72,7 @@ impl PanelView {
                         }
                     }
                     Ok(_) => {}
-                    Err(message) => window.push_notification(Notification::error(message), cx),
+                    Err(message) => window.push_notification(crate::notify::error(message), cx),
                 });
             })
             .detach();
@@ -539,7 +539,7 @@ children = [
         let fired: Fired = Rc::default();
         cx.update(|cx| {
             gpui_kit::init(cx);
-            cx.set_global(super::super::Plugins { state: state(r#"{"count":2,"todos":["a","b"],"people":[{"name":"Ada"}]}"#), themes: Default::default() });
+            cx.set_global(super::super::Plugins { state: state(r#"{"count":2,"todos":["a","b"],"people":[{"name":"Ada"}]}"#), ..Default::default() });
         });
         let sink_log = fired.clone();
         let sink: Sink = Rc::new(move |id, inputs, _, _| sink_log.borrow_mut().push((id, inputs)));

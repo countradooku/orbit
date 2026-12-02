@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# The package also builds `orbit-hook` (src/bin): `cargo run -p orbit-app`
+# starts the app.
+default-run = "orbit-desktop"
 
 [[bin]]
 name = "orbit-desktop"
@@ -68,6 +71,11 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Linux updates and orbitd builds for other computers arrive as tarballs.
 tar = "0.4"
+# The pairing link's QR code (Settings › Hosts › Share); no image backend.
+qrcode = { version = "0.14", default-features = false }
+# Scaling large photos down before they are attached (`composer::images`);
+# the version and codecs GPUI already builds.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 [dev-dependencies]
 tempfile = "3"
@@ -81,9 +89,27 @@ orbit-voice = { workspace = true, features = ["test-support"] }
 raw-window-handle = "0.6"
 # Reading the microphone privacy setting (`voice::mic`).
 windows-sys = { version = "0.61", features = ["Win32_System_Registry"] }
+# The taskbar button's overlay icon with the count of threads that need you
+# (`badge`).
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_Com",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The dock or taskbar badge (`badge`): the LauncherEntry D-Bus signal. The
+# zbus that GPUI's portal support (ashpd) already links.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Whisper on the GPU; Metal needs nothing beyond Xcode's command-line tools.
 orbit-voice = { workspace = true, features = ["metal"] }
 # Whether the user denied microphone access (`voice::mic`).
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat"] }
+# The dock tile's badge with the count of threads that need you (`badge`).
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSDockTile"] }

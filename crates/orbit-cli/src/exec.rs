@@ -370,6 +370,7 @@ async fn run(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Value>, out
         ["pr", _] | ["issue", _] | ["ship"] => crate::forge::run(ctx, conn, spec.path, args).await,
         ["automation", _] => crate::automation::run(ctx, conn, spec.path, args).await,
         ["bot", _] => crate::bot::run(ctx, conn, spec.path, args).await,
+        ["pair"] => crate::pair::run(ctx, conn, args, out).await,
         ["team", _] | ["race"] => crate::teams::run(ctx, conn, spec.path, args).await,
         ["usage"] | ["usage", _] => crate::usage::run(ctx, conn, spec.path, args).await,
         ["plugin", _] => crate::plugin::run(ctx, conn, spec.path, args).await,
@@ -562,7 +563,9 @@ async fn new_thread(ctx: &Ctx, conn: &Conn, args: &Map<String, Value>) -> Result
             Some(sel) => Some(select::project(&state, &ctx.env, sel)?),
             None => parent.as_ref().and_then(|p| p.project).or_else(|| select::containing(&state, &ctx.env.cwd)),
         };
-        let mut config = parent.as_ref().map(|p| p.config.clone()).unwrap_or_else(|| state.defaults.clone());
+        // A helper starts like its parent; anything else like a new thread
+        // in the project (its agent and access level, never Full).
+        let mut config = parent.as_ref().map(|p| p.config.clone()).unwrap_or_else(|| state.new_thread_config(project));
         if let Some(provider) = s(args, "provider") {
             let info = state.providers.iter().find(|p| p.instance_id().eq_ignore_ascii_case(provider));
             let (kind, instance) = match (info, provider.to_lowercase().as_str()) {
@@ -785,8 +788,10 @@ async fn resolve(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Value>,
     let verb = match &decision {
         Decision::Allow => "Approved",
         Decision::AllowForSession => "Approved for the session",
+        Decision::AllowAlways => "Always allowed",
         Decision::Deny { .. } => "Denied",
-        Decision::Answer { .. } => "Answered",
+        Decision::Cancel => "Denied and stopped",
+        Decision::Answer { .. } | Decision::Choose { .. } => "Answered",
     };
     let value = json!({
         "thread": id.to_string(),

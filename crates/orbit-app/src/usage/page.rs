@@ -189,7 +189,7 @@ impl UsageView {
                 this.exporting = false;
                 let note = match written {
                     Ok(rows) => Notification::success(format!("{rows} turns saved to {}.", path.display())).title("Usage exported"),
-                    Err(message) => Notification::error(message).title("Couldn’t export usage"),
+                    Err(message) => crate::notify::error(message).title("Couldn’t export usage"),
                 };
                 window.push_notification(note, cx);
                 cx.notify();

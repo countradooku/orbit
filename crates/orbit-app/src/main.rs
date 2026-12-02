@@ -19,12 +19,16 @@ mod actions;
 mod app_state;
 mod assets;
 mod automations;
+mod badge;
 mod bots;
 mod composer;
+mod debug_input;
 mod files;
 #[cfg(debug_assertions)]
 mod demo;
 mod diagnostics;
+mod display;
+mod emoji;
 mod fleet;
 mod forge;
 mod format;
@@ -50,9 +54,14 @@ mod theme;
 mod thread;
 mod thread_menu;
 mod tiles;
+mod undo;
+mod nav_history;
+mod search_files;
+mod regions;
 mod ui;
 mod usage;
 mod update;
+mod url_scheme;
 mod voice;
 
 use gpui_kit::component::TitleBar;
@@ -108,6 +117,12 @@ fn control_endpoint(backend: &Backend, data_dir: &std::path::Path) -> Option<orb
 fn main() {
     let data_dir: std::path::PathBuf =
         std::env::var_os("ORBIT_DATA").map(Into::into).unwrap_or_else(EngineOptions::default_data_dir);
+    // Owner-only before anything else writes there: it will hold every
+    // conversation (the log file below would otherwise create it first,
+    // with the umask's permissions).
+    if let Err(err) = orbit_core::private_fs::create_dir_all(&data_dir) {
+        eprintln!("couldn't create Orbit's data folder {}: {err}", data_dir.display());
+    }
     // The log file and the crash reporter, before anything can fail.
     diagnostics::install(&data_dir);
     // The update installer runs as this program; a just-updated Orbit that
@@ -135,21 +150,32 @@ fn main() {
     let starting = std::thread::Builder::new().name("orbit-start".into()).spawn(startup).expect("spawn the startup thread");
     let quit_data_dir = data_dir.clone();
 
-    // The preview browser's WebKitGTK embeds only into X11 windows
-    // (XWayland under Wayland), so Linux runs on X11.
+    // Linux: natively on Wayland when the session has it, unless the user
+    // chose X11 for the built-in preview (`display`).
     #[cfg(target_os = "linux")]
-    let app = gpui_kit::platform::linux(WindowingModes::X11);
+    let app = display::application(&data_dir);
     #[cfg(not(target_os = "linux"))]
     let app = gpui_kit::application();
 
+    // macOS hands `orbit://` links to the running app rather than to a new
+    // process: they join the launches handed over.
+    app.on_open_urls(instance.url_opener());
     app.with_assets(assets::OrbitAssets).run(move |cx| {
         gpui_kit::init(cx);
+        display::init(cx);
         orbit_browser::init(cx);
         // System notifications need an identity on Windows; harmless elsewhere.
         cx.set_app_identity("dev.orbit.Orbit", "Orbit");
         orbit_terminal::init(cx);
         theme::install(cx);
         prefs::init(&data_dir, cx);
+        emoji::init();
+        // Viewed marks of pull request files, this computer's (Code tab).
+        forge::viewed::init(&data_dir, cx);
+        // The preview's engine is this computer's choice (Settings › General › Preview).
+        thread::browser::configure_engine(&data_dir, cx);
+        // This computer's own themes (Settings › Appearance › Theme).
+        theme::load_custom(&data_dir, cx);
         host::init(&data_dir, cx);
         keymap::install(&data_dir, cx);
         thread::init(cx);
@@ -157,7 +183,13 @@ fn main() {
         project::init(cx);
         // The user's bindings go last so they win over every default.
         keymap::reload(cx);
-        cx.on_action(|_: &actions::Quit, cx| cx.quit());
+        // Quit asks first while agents would stop (`shell::quit`).
+        cx.on_action(|_: &actions::Quit, cx| match cx.active_window().or_else(|| cx.windows().first().copied()) {
+            Some(window) => {
+                let _ = window.update(cx, |_, window, cx| shell::quit(window, cx));
+            }
+            None => cx.quit(),
+        });
         // Orbit is one window. Windows quits when its last window closes;
         // macOS and Linux keep the process alive with nothing to show, so
         // quit there too (and shut the engine down via `on_app_quit`).
@@ -222,6 +254,9 @@ fn main() {
             }
             instance::remove_endpoint_file(&quit_data_dir);
             settings::flush(cx);
+            // The window's place and a display server just chosen, which a
+            // restart reads at once.
+            display::flush(cx);
             async move {
                 for backend in backends.into_iter().flatten() {
                     backend.shutdown();
@@ -240,9 +275,18 @@ fn main() {
         forge::init(app.clone(), cx);
         bots::init(app.clone(), cx);
         usage::init(app.clone(), cx);
+        // Last of the defaults: a focused terminal gets its keys back from
+        // every context-free binding above; the user's file still wins.
+        thread::terminal::bind_keys(cx);
+        keymap::reload(cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(820.)), cx))),
-            window_min_size: Some(size(px(720.), px(480.))),
+            // Where it was last time (the position only where the platform
+            // lets an app place its windows).
+            window_bounds: Some(display::initial_bounds(cx)),
+            window_min_size: Some(size(px(display::MIN_SIZE.0), px(display::MIN_SIZE.1))),
+            // Wayland: Orbit's own title bar draws the window controls, so the
+            // compositor doesn't stack its title bar above it.
+            window_decorations: display::on_wayland().then_some(WindowDecorations::Client),
             app_id: Some("dev.orbit.Orbit".into()),
             ..TitleBar::window_options()
         };
@@ -253,7 +297,12 @@ fn main() {
             // Closing the window leaves its terminals running in the host
             // (on Windows the window closes before the app quits).
             let closing = app.downgrade();
-            window.on_window_should_close(cx, move |_, cx| {
+            window.on_window_should_close(cx, move |window, cx| {
+                // Closing the window quits: ask first while agents would stop.
+                if shell::quit_needs_asking(cx) {
+                    shell::quit(window, cx);
+                    return false;
+                }
                 let _ = closing.update(cx, |app, _| app.detach());
                 true
             });
@@ -288,6 +337,7 @@ fn main() {
                     }
                     diagnostics::on_window_open(window, cx);
                     update::on_window_open(window, cx);
+                    url_scheme::on_start(cx);
                     voice::on_window_open(window, cx);
                 });
                 cx.spawn(async move |cx| {

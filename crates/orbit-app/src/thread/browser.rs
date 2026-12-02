@@ -12,13 +12,26 @@
 //!   port is offered too.
 //! * The address and whether the panel was open are remembered per thread
 //!   for the session, so a thread opens the way it was left.
+//! * The engine (Settings › General › Preview, [`PreviewEngine`]): on Linux
+//!   the installed Chrome by default, on Wayland and X11 alike, WebKitGTK
+//!   (X11 only) without it; macOS and Windows keep their system web view
+//!   unless Chrome is chosen. A per-computer choice ([`ShellPrefs`]).
+//! * With Chrome, an element picked in the page or a screenshot of it
+//!   becomes composer context ([`capture_chip`]).
+//!
+//! [`ShellPrefs`]: crate::prefs::ShellPrefs
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 
 use gpui_kit::*;
-use orbit_browser::{Url, detect_urls, port_url};
+use orbit_browser::{Capture, EnginePreference, Url, detect_urls, port_url};
 use orbit_proto::*;
+use serde::{Deserialize, Serialize};
+
+use crate::composer::ContextChip;
+use crate::settings::kit::{SettingField, SettingGroup, SettingItem};
 
 /// A hidden page is released (and its browser process with it) after this.
 pub const SUSPEND_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -49,6 +62,179 @@ pub fn remembered(thread: ThreadId, cx: &App) -> Memory {
 
 pub fn remember(thread: ThreadId, memory: Memory, cx: &mut App) {
     cx.default_global::<Remembered>().0.insert(thread, memory);
+}
+
+/// What renders the preview's pages, as chosen on this computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewEngine {
+    /// Chrome on Linux when it is installed; the system web view otherwise.
+    #[default]
+    Automatic,
+    /// The Chromium browser installed on the computer.
+    Chrome,
+    /// WebView2, WKWebView or WebKitGTK.
+    System,
+}
+
+impl PreviewEngine {
+    pub const ALL: [Self; 3] = [Self::Automatic, Self::Chrome, Self::System];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Chrome => "chrome",
+            Self::System => "system",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.key() == key)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "Automatic",
+            Self::Chrome => "Chrome",
+            Self::System => "System web view",
+        }
+    }
+
+    fn preference(self) -> EnginePreference {
+        match self {
+            Self::Automatic => EnginePreference::Automatic,
+            Self::Chrome => EnginePreference::Chrome,
+            Self::System => EnginePreference::SystemWebView,
+        }
+    }
+}
+
+/// The folder in the data folder where Chrome keeps the preview's cookies,
+/// storage and cache: never the user's own Chrome profile.
+pub const CHROME_PROFILE: &str = "chrome-preview";
+
+/// Tells the preview which engine to use; call once the preferences are read.
+pub fn configure_engine(data_dir: &Path, cx: &mut App) {
+    let engine = crate::prefs::get(cx).preview_engine;
+    orbit_browser::configure(engine.preference(), data_dir.join(CHROME_PROFILE), cx);
+}
+
+/// Settings › General › Preview: the engine, where there is a choice
+/// (Windows' system web view is Chromium already).
+pub fn settings_groups() -> Vec<SettingGroup> {
+    if cfg!(windows) {
+        return Vec::new();
+    }
+    let offered: Vec<_> = PreviewEngine::ALL.into_iter().filter(|e| e.preference().is_offered()).collect();
+    let items = offered.iter().map(|e| (SharedString::from(e.key()), SharedString::from(e.label()))).collect();
+    let field = SettingField::dropdown(
+        items,
+        |cx| SharedString::from(crate::prefs::get(cx).preview_engine.key()),
+        |picked: SharedString, cx| {
+            let Some(engine) = PreviewEngine::from_key(&picked) else { return };
+            crate::prefs::update(cx, |p| p.preview_engine = engine);
+            orbit_browser::set_preference(engine.preference(), cx);
+        },
+    )
+    .default_value(SharedString::from(PreviewEngine::default().key()));
+    vec![SettingGroup::new().title("Preview").item(
+        SettingItem::new("Preview engine", field)
+            .description(engine_description())
+            .keywords(["browser", "preview", "chrome", "chromium", "webkit", "web view", "engine", "wayland"]),
+    )]
+}
+
+/// What each choice does here, and what is installed.
+fn engine_description() -> String {
+    let system = if cfg!(target_os = "macos") {
+        "Safari’s WebKit"
+    } else if cfg!(windows) {
+        "Edge WebView2"
+    } else {
+        "WebKitGTK (X11 only)"
+    };
+    let automatic = if cfg!(target_os = "linux") {
+        format!("Automatic uses Chrome when it is installed, otherwise {system}.")
+    } else {
+        format!("Automatic uses {system}.")
+    };
+    let found = match orbit_browser::chrome_browser() {
+        Some((name, path)) => format!(" Found {name} at {}.", path.display()),
+        None => " No Chrome, Chromium, Brave or Edge is installed.".to_owned(),
+    };
+    format!("{automatic}{found} Picking elements and screenshots need Chrome. Open pages switch when reloaded.")
+}
+
+/// A picked element or a screenshot from the preview, as composer context.
+pub fn capture_chip(capture: &Capture) -> ContextChip {
+    match capture {
+        Capture::Element(element) => ContextChip::PageElement {
+            url: element.url().map(Url::to_string),
+            selector: element.selector().to_owned(),
+            text: element.text().to_owned(),
+            html: element.html().to_owned(),
+            crop: element.crop().cloned(),
+        },
+        Capture::Screenshot(shot) => {
+            ContextChip::PageScreenshot { url: shot.url().map(Url::to_string), png: shot.png().into() }
+        }
+    }
+}
+
+/// Debug builds (`ORBIT_DEBUG_THREAD` `pick:x,y` / `pick-click:x,y`): once
+/// the page has loaded, starts picking an element, moves the pointer to
+/// `x,y` (window pixels) and, for `pick-click`, clicks there, for
+/// screenshots that don't depend on how long the page takes.
+pub fn debug_pick(browser: Entity<orbit_browser::BrowserView>, at: Point<Pixels>, click: bool, window: &mut Window, cx: &mut App) {
+    window
+        .spawn(cx, async move |cx| {
+            debug_until_ready(&browser, cx).await;
+            let _ = cx.update(|window, cx| {
+                browser.update(cx, |b, cx| b.set_capture_mode(orbit_browser::CaptureMode::Element, window, cx));
+            });
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            for dx in [-40., -20., 0.] {
+                let position = point(at.x + px(dx), at.y);
+                let _ = cx.update(|window, cx| {
+                    let event = MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() };
+                    window.dispatch_event(PlatformInput::MouseMove(event), cx);
+                });
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+            }
+            if click {
+                cx.background_executor().timer(Duration::from_millis(400)).await;
+                let _ = cx.update(|window, cx| {
+                    let modifiers = Modifiers::default();
+                    let down = MouseDownEvent { button: MouseButton::Left, position: at, modifiers, click_count: 1, first_mouse: false };
+                    window.dispatch_event(PlatformInput::MouseDown(down), cx);
+                    let up = MouseUpEvent { button: MouseButton::Left, position: at, modifiers, click_count: 1 };
+                    window.dispatch_event(PlatformInput::MouseUp(up), cx);
+                });
+            }
+        })
+        .detach();
+}
+
+/// Debug builds (`ORBIT_DEBUG_THREAD` `screenshot`): once the page has
+/// loaded, captures it for the composer.
+pub fn debug_screenshot(browser: Entity<orbit_browser::BrowserView>, window: &mut Window, cx: &mut App) {
+    window
+        .spawn(cx, async move |cx| {
+            debug_until_ready(&browser, cx).await;
+            let _ = cx.update(|_, cx| browser.update(cx, |b, cx| b.capture_view(cx)));
+        })
+        .detach();
+}
+
+/// Waits until the page has loaded and shown its first frames (a minute at most).
+async fn debug_until_ready(browser: &Entity<orbit_browser::BrowserView>, cx: &mut AsyncWindowContext) {
+    for _ in 0..240 {
+        cx.background_executor().timer(Duration::from_millis(250)).await;
+        if cx.update(|_, cx| browser.read(cx).is_page_ready()).unwrap_or(false) {
+            break;
+        }
+    }
+    cx.background_executor().timer(Duration::from_millis(800)).await;
 }
 
 /// Dev-server addresses seen in a thread, newest first.

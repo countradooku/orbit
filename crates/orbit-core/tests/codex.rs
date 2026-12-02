@@ -398,7 +398,7 @@ async fn command_approval_round_trip_and_streamed_output() {
     let events = until(&rx, |e| matches!(e, AgentEvent::Request { .. })).await;
     let started = events.iter().find_map(|e| if let AgentEvent::ToolStarted(c) = e { Some(c.clone()) } else { None }).unwrap();
     assert_eq!((started.call_id.as_str(), started.kind, started.title.as_str()), ("cmd_1", ToolKind::Command, "cargo test -p core"));
-    let Some(AgentEvent::Request { provider_ref, kind }) = events.last().cloned() else { unreachable!() };
+    let Some(AgentEvent::Request { provider_ref, kind, .. }) = events.last().cloned() else { unreachable!() };
     assert_eq!(
         kind,
         RequestKind::Command { command: "cargo test -p core".into(), cwd: "/w".into(), reason: "Needs to build outside the sandbox".into() }
@@ -442,7 +442,7 @@ async fn file_change_approval_previews_the_diff_and_denial_feedback_steers() {
     let started = events.iter().find_map(|e| if let AgentEvent::ToolStarted(c) = e { Some(c.clone()) } else { None }).unwrap();
     assert_eq!(started.kind, ToolKind::Edit);
     assert_eq!(started.files, vec![FileChange { path: "src/lib.rs".into(), kind: ChangeKind::Modified, additions: 2, deletions: 1 }]);
-    let Some(AgentEvent::Request { provider_ref, kind: RequestKind::FileChange { path, diff } }) = events.last().cloned() else {
+    let Some(AgentEvent::Request { provider_ref, kind: RequestKind::FileChange { path, diff }, .. }) = events.last().cloned() else {
         panic!("{:?}", events.last())
     };
     assert_eq!(path, "src/lib.rs");
@@ -688,7 +688,7 @@ async fn plan_mode_turn_offers_the_plan_and_approval_implements_it() {
     handle.send(prompt("u1", "Plan the fix", false));
     let events = until(&rx, |e| matches!(e, AgentEvent::Request { .. })).await;
     assert!(events.contains(&AgentEvent::Delta { block: "plan_1".into(), kind: BlockKind::Text, text: "1. Do it".into() }));
-    let Some(AgentEvent::Request { provider_ref, kind }) = events.last().cloned() else { unreachable!() };
+    let Some(AgentEvent::Request { provider_ref, kind, .. }) = events.last().cloned() else { unreachable!() };
     assert_eq!(kind, RequestKind::Plan { plan: "1. Do it".into() });
     handle.send(SessionInput::Resolve { provider_ref, decision: Decision::Allow });
     let (events, outcome, _) = turn_finished(&rx).await;
@@ -718,15 +718,15 @@ async fn questions_are_answered_together_and_resolved_requests_are_withdrawn() {
     let mut questions = Vec::new();
     while questions.len() < 2 {
         let events = until(&rx, |e| matches!(e, AgentEvent::Request { .. })).await;
-        let Some(AgentEvent::Request { provider_ref, kind }) = events.last().cloned() else { unreachable!() };
+        let Some(AgentEvent::Request { provider_ref, kind, .. }) = events.last().cloned() else { unreachable!() };
         questions.push((provider_ref, kind));
     }
-    assert_eq!(questions[0].1, RequestKind::Question { question: "Database: Which database?".into(), options: vec![QuestionOption::new("Postgres", "Shared, survives restarts"), "SQLite".into()], multi_select: false });
-    assert_eq!(questions[1].1, RequestKind::Question { question: "Project name?".into(), options: vec![], multi_select: false });
+    assert_eq!(questions[0].1, RequestKind::Question { header: "Database".into(), question: "Which database?".into(), options: vec![QuestionOption::new("Postgres", "Shared, survives restarts"), "SQLite".into()], multi_select: false });
+    assert_eq!(questions[1].1, RequestKind::Question { header: String::new(), question: "Project name?".into(), options: vec![], multi_select: false });
     handle.send(SessionInput::Resolve { provider_ref: questions[1].0.clone(), decision: Decision::Answer { text: "orbit".into() } });
     handle.send(SessionInput::Resolve { provider_ref: questions[0].0.clone(), decision: Decision::Answer { text: "SQLite".into() } });
     let events = until(&rx, |e| matches!(e, AgentEvent::RequestWithdrawn { .. })).await;
-    let elicitation = events.iter().find_map(|e| if let AgentEvent::Request { provider_ref, kind: RequestKind::Tool { name, .. } } = e { Some((provider_ref.clone(), name.clone())) } else { None }).unwrap();
+    let elicitation = events.iter().find_map(|e| if let AgentEvent::Request { provider_ref, kind: RequestKind::Tool { name, .. }, .. } = e { Some((provider_ref.clone(), name.clone())) } else { None }).unwrap();
     assert_eq!(elicitation.1, "github");
     assert_eq!(events.last(), Some(&AgentEvent::RequestWithdrawn { provider_ref: elicitation.0 }));
     turn_finished(&rx).await;
@@ -795,4 +795,59 @@ async fn an_unconfirmed_stop_closes_the_turn_after_the_timeout() {
     assert_eq!(outcome, TurnOutcome::Interrupted);
     assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { level: NoticeLevel::Warning, text } if text.contains("didn't confirm"))));
     assert_eq!(fake.requests(0, "turn/interrupt").len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Compaction
+
+#[tokio::test]
+async fn compact_runs_codex_compaction_as_a_turn_of_its_own() {
+    let compaction = json!({"threadId": "thr_1", "turnId": "t-compact", "item": {"type": "contextCompaction", "id": "cc_1"}});
+    let fake = Fake::new(vec![run(vec![
+        expect("thread/compact/start", json!({})),
+        turn_started("t-compact"),
+        send("item/started", compaction.clone()),
+        send("item/completed", compaction),
+        turn_completed("t-compact", "completed"),
+    ])]);
+    let (session, rx) = fake.start(fake.spec(codex_config()));
+    ready(&rx).await;
+    // Text after the command can't go with Codex's call: it is said so.
+    session.send(prompt("u1", "/compact keep the failing tests", false));
+    let (events, outcome, _) = turn_finished(&rx).await;
+    assert_eq!(outcome, TurnOutcome::Completed);
+    let started = events.iter().position(|e| matches!(e, AgentEvent::TurnStarted { prompt: Some(uuid) } if uuid == "u1")).expect("a turn");
+    assert!(matches!(events[started + 1], AgentEvent::Compacting(true)), "Compacting… shows at once: {events:#?}");
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacting(false))), "Compacting… ends");
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("without instructions"))));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("compacted the conversation"))));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Checkpoint { provider_message } if provider_message == "t-compact")));
+    assert_eq!(fake.requests(0, "thread/compact/start"), vec![json!({"threadId": "thr_1"})]);
+    assert!(fake.requests(0, "turn/start").is_empty(), "the command never reaches the model as text");
+    session.send(SessionInput::Shutdown);
+}
+
+#[tokio::test]
+async fn compact_waits_for_the_running_turn_and_an_old_codex_says_why_it_cant() {
+    let fake = Fake::new(vec![run(vec![
+        turn_start("t1"),
+        turn_started("t1"),
+        // The compaction arrives as a steer; it must wait for the turn.
+        json!({"sleepMs": 200}),
+        turn_completed("t1", "completed"),
+        json!({"expect": "thread/compact/start", "error": {"code": -32601, "message": "unknown method"}}),
+    ])]);
+    let (session, rx) = fake.start(fake.spec(codex_config()));
+    ready(&rx).await;
+    session.send(prompt("u1", "fix it", false));
+    until(&rx, |e| matches!(e, AgentEvent::TurnStarted { .. })).await;
+    session.send(prompt("u2", "/compact", true));
+    let (_, first, _) = turn_finished(&rx).await;
+    assert_eq!(first, TurnOutcome::Completed);
+    assert!(fake.requests(0, "turn/steer").is_empty(), "/compact is not a steer");
+    let (events, outcome, _) = turn_finished(&rx).await;
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnStarted { prompt: Some(uuid) } if uuid == "u2")));
+    let TurnOutcome::Failed { message } = outcome else { panic!("{outcome:?}") };
+    assert!(message.contains("Update Codex"), "{message}");
+    session.send(SessionInput::Shutdown);
 }

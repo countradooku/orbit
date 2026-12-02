@@ -554,7 +554,7 @@ impl Hub {
         let guarded = self.guard.check(&request.kind);
         let base = format!("{}:{:x}:{:x}", "a", thread.id.0, request.id.0);
         let (text, buttons) = match &request.kind {
-            RequestKind::Question { question, options, multi_select } => {
+            RequestKind::Question { question, options, multi_select, .. } => {
                 let mut text = format!("**Question** · {title}\n{question}");
                 for (i, o) in options.iter().enumerate() {
                     text.push_str(&format!("\n{}. {}", i + 1, o.label));
@@ -619,6 +619,9 @@ impl Hub {
             Decision::AllowForSession => "Approved for this session".to_owned(),
             Decision::Deny { .. } => "Denied".to_owned(),
             Decision::Answer { text } => format!("Answered: {}", text.lines().collect::<Vec<_>>().join(", ")),
+            Decision::AllowAlways => "Always allowed".to_owned(),
+            Decision::Cancel => "Denied and stopped".to_owned(),
+            Decision::Choose { .. } => "Answered".to_owned(),
         };
         let mut msg = asked.msg.clone();
         msg.buttons.clear();
@@ -922,8 +925,10 @@ impl Hub {
 
     async fn start(&mut self, m: &Incoming, project: Option<ProjectId>, prompt: Option<String>) -> Result<(), String> {
         let options = self.store.data.options.clone();
-        let mut config = self.state.defaults.clone();
-        config.access = if options.access == Access::Full { Access::AutoEdit } else { options.access };
+        // The project's agent for new threads (Settings › Projects), at the
+        // bots' own access level: a chat never gets more than it allows.
+        let mut config = self.state.new_thread_config(project);
+        config.access = options.access.for_new_thread();
         let start = ThreadStart { project, config, worktree: options.worktree && project.is_some(), ..Default::default() };
         let Reply::Thread(thread) = self.via(m, ViaAction::Start(start)).await? else {
             return Err("Orbit didn’t start a thread.".into());

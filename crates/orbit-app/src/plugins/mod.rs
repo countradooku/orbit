@@ -72,6 +72,9 @@ gpui_kit::actions!(
 pub struct Plugins {
     pub state: PluginsState,
     themes: HashMap<SharedString, Rc<ThemeConfig>>,
+    /// Each plugin that adds themes, by name, with its themes' names in
+    /// the order it lists them: one theme family per plugin.
+    families: Vec<(SharedString, Vec<SharedString>)>,
 }
 
 impl Global for Plugins {}
@@ -92,13 +95,27 @@ pub fn themes(cx: &App) -> Vec<Rc<ThemeConfig>> {
     cx.try_global::<Plugins>().map(|p| p.themes.values().cloned().collect()).unwrap_or_default()
 }
 
+/// The plugins' themes as families: each plugin's name and its themes, in
+/// the order it lists them.
+pub fn theme_families(cx: &App) -> Vec<(SharedString, Vec<Rc<ThemeConfig>>)> {
+    let Some(plugins) = cx.try_global::<Plugins>() else { return Vec::new() };
+    plugins
+        .families
+        .iter()
+        .map(|(name, themes)| (name.clone(), themes.iter().filter_map(|t| plugins.themes.get(t).cloned()).collect::<Vec<_>>()))
+        .filter(|(_, themes)| !themes.is_empty())
+        .collect()
+}
+
 /// Takes in a new plugins state (a snapshot, or a change on the host).
 pub fn receive(state: &PluginsState, cx: &mut App) {
     if cx.try_global::<Plugins>().is_some_and(|p| p.state == *state) {
         return;
     }
     let mut themes: HashMap<SharedString, Rc<ThemeConfig>> = HashMap::new();
+    let mut families: Vec<(SharedString, Vec<SharedString>)> = Vec::new();
     for plugin in state.active() {
+        let mut own: Vec<SharedString> = Vec::new();
         for json in &plugin.ui.themes {
             match sonic_rs::from_str::<ThemeSet>(json) {
                 Ok(set) => {
@@ -109,11 +126,18 @@ pub fn receive(state: &PluginsState, cx: &mut App) {
                             log::warn!("plugins: {} names a theme that exists (“{}”); skipped", plugin.id, theme.name);
                             continue;
                         }
-                        themes.entry(theme.name.clone()).or_insert_with(|| Rc::new(theme));
+                        if !themes.contains_key(&theme.name) {
+                            own.push(theme.name.clone());
+                            themes.insert(theme.name.clone(), Rc::new(theme));
+                        }
                     }
                 }
                 Err(e) => log::warn!("plugins: {}’s theme doesn’t load: {e}", plugin.id),
             }
+        }
+        if !own.is_empty() {
+            let name = if plugin.name.trim().is_empty() { plugin.id.clone() } else { plugin.name.clone() };
+            families.push((name.into(), own));
         }
     }
     let themes_changed = cx.try_global::<Plugins>().map(|p| {
@@ -147,7 +171,7 @@ pub fn receive(state: &PluginsState, cx: &mut App) {
         .collect();
     orbit_core::provider::presets::set_plugin_agents(agents);
     let bindings = keybindings(state, cx);
-    cx.set_global(Plugins { state: state.clone(), themes });
+    cx.set_global(Plugins { state: state.clone(), themes, families });
     crate::keymap::set_plugin_bindings(bindings, cx);
     // (Without a theme system, as in tests that don't draw, nothing to apply.)
     if themes_changed.unwrap_or(true) && cx.has_global::<gpui_kit::component::ThemeRegistry>() {

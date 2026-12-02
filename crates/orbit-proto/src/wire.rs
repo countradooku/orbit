@@ -78,6 +78,10 @@ pub struct Snapshot {
     /// Installed plugins, their contributions and the catalogs (see
     /// [`crate::plugin`]). Boxed like `settings`.
     pub plugins: Box<PluginsState>,
+    /// Projects' own access levels for new threads (see
+    /// [`crate::WorkspaceCommand::SetAccess`]); a project not listed
+    /// follows Settings › Agents.
+    pub project_access: Vec<(ProjectId, Access)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -166,6 +170,14 @@ pub enum Event {
     /// A plugin asked to show a notification (it holds
     /// [`crate::Capability::Notifications`]). Ephemeral.
     PluginNotice { plugin: String, title: String, body: String },
+    /// Provider instances' custom models, secret names and update checks
+    /// changed (see [`crate::provider`]). Ephemeral; read the current state
+    /// with [`ProvidersCommand::State`].
+    ProvidersState(Box<crate::provider::ProvidersState>),
+    /// A project's access level for new threads was set (`None`: it
+    /// follows Settings › Agents). Ephemeral; the levels are in the
+    /// snapshot.
+    ProjectAccess { project: ProjectId, access: Option<Access> },
 }
 
 impl Event {
@@ -192,6 +204,8 @@ impl Event {
                 | Event::Plugins(_)
                 | Event::PluginStorage { .. }
                 | Event::PluginNotice { .. }
+                | Event::ProvidersState(_)
+                | Event::ProjectAccess { .. }
         )
     }
 }
@@ -251,8 +265,10 @@ pub enum Command {
         worktree: bool,
     },
     UpdateThread { id: ThreadId, patch: ThreadPatch },
-    /// Deletes the thread, its timeline, blobs only it references,
-    /// checkpoints and worktree.
+    /// Deletes the thread, its timeline, blobs only it references and
+    /// checkpoints. Its worktree goes too when
+    /// `Settings::maintenance.worktrees.with_thread` says so, unless another
+    /// thread works in it or it has uncommitted changes.
     DeleteThread { id: ThreadId },
     /// New thread with the timeline up to and including `at`.
     ForkThread { id: ThreadId, at: ItemId },
@@ -265,8 +281,10 @@ pub enum Command {
     Send { thread: ThreadId, text: String, attachments: Vec<Attachment>, steer: bool },
     /// Replace a queued message, or remove it with empty text.
     EditQueued { thread: ThreadId, item: ItemId, text: String },
-    /// Remove the timeline after `item` and send `text` in its place.
-    EditAndResend { thread: ThreadId, item: ItemId, text: String },
+    /// Remove the timeline from `item` on and send `text` and
+    /// `attachments` in its place. Refused, with nothing removed, when the
+    /// new message could not be sent (an archived thread, an empty message).
+    EditAndResend { thread: ThreadId, item: ItemId, text: String, attachments: Vec<Attachment> },
     Interrupt { thread: ThreadId },
     /// End the agent's process now, for when Stop did not take. The turn
     /// ends as stopped; the next message resumes the session.
@@ -392,6 +410,203 @@ pub enum Command {
     /// The background host and its terminals; see [`HostCommand`].
     Host(HostCommand),
     Plugin(Box<PluginCommand>),
+    /// Storage upkeep the engine also does on its own schedule; see
+    /// [`MaintenanceCommand`]. Replies [`Reply::Maintenance`].
+    Maintenance(MaintenanceCommand),
+
+    /// [`Command::CreateThread`] in a chosen place: the checkout, a new
+    /// worktree from a chosen base, or a worktree another thread works in.
+    /// Returns [`Reply::Thread`].
+    CreateThreadAt { project: ProjectId, config: ThreadConfig, place: ThreadPlace },
+    /// [`Command::DeleteThread`] with the worktree's fate chosen: with
+    /// `worktree` it is removed, uncommitted changes and all, unless another
+    /// thread works in it; without, it stays.
+    DeleteThreadWith { id: ThreadId, worktree: bool },
+    /// Branches, commit, pull, sync, publish and init on a thread's
+    /// checkout; see [`crate::GitCommand`].
+    Git(crate::git::GitCommand),
+    /// Ends the thread's agent process but keeps its session: the next
+    /// message starts the agent again, resuming the same conversation (so
+    /// it re-reads its skills, plugins and MCP servers). A running turn
+    /// ends as stopped first.
+    RestartSession { thread: ThreadId },
+    /// Sends the queued messages a Stop or a restart held, oldest first.
+    /// Replies `Done`; a thread with nothing held is left as it is.
+    ResumeQueue { thread: ThreadId },
+    /// A thread waiting out a usage limit stops waiting: it is not retried
+    /// at the reset, and what it queued stays queued until sent. Refused
+    /// when the thread is not waiting for a limit.
+    CancelAutoResume { thread: ThreadId },
+    /// [`Command::CreateThreadAt`] and its first [`Command::Send`] in one
+    /// step, as the composer starts a thread: when the message can't be
+    /// sent, no thread is left behind. Without a project the thread works
+    /// in a scratch folder and `place` is ignored. Returns
+    /// [`Reply::Thread`].
+    BeginThread(Box<ThreadBegin>),
+    /// A side chat (`/side`, `/btw`): a hidden child thread of `parent`
+    /// that continues from its latest finished turn, in the same folder,
+    /// with the same agent, model and access level, and gets `text` as its
+    /// first message. The parent keeps working undisturbed. Returns
+    /// [`Reply::Thread`].
+    StartSideChat { parent: ThreadId, text: String, attachments: Vec<Attachment> },
+    /// Writes the thread a new title from its conversation, in the
+    /// background; it lands as a thread update unless the thread is renamed
+    /// meanwhile. Replies [`Reply::Done`] at once.
+    RegenerateTitle { thread: ThreadId },
+    /// The ACP agent registry, provider instances' custom models and
+    /// secrets, and agent update checks; see [`ProvidersCommand`]. Replies
+    /// [`Reply::Providers`].
+    Providers(crate::provider::ProvidersCommand),
+    /// Opens a thread like [`Command::OpenThread`], but replies with only
+    /// its newest whole turns, as many as fit one page (about ten of your
+    /// turns, 500 items or 1 MiB). Returns [`Reply::TimelinePage`]; earlier
+    /// turns are read with [`Command::ReadEarlier`].
+    OpenThreadTail { id: ThreadId },
+    /// Turns of an open thread before turn `before`, as far back as `reach`
+    /// says. Returns [`Reply::TimelinePage`], whose mark orders it against
+    /// the stream like `OpenThread`'s.
+    ReadEarlier { id: ThreadId, before: u32, reach: Reach },
+    /// An empty side chat of `parent` (`/side` sent with no question): its
+    /// first message, written in the side panel, continues from the
+    /// parent's latest finished turn as [`Command::StartSideChat`]'s does.
+    /// Returns [`Reply::Thread`].
+    OpenSideChat { parent: ThreadId },
+    /// The side panel closed on `thread`: a side chat nothing was said in
+    /// yet is deleted; any other is kept. Replies [`Reply::Done`].
+    CloseSideChat { thread: ThreadId },
+    /// The first line of the message that started each turn of `thread`,
+    /// read from its whole log, also turns not paged in yet (the review
+    /// sheet's turn picker). Returns [`Reply::TurnPrompts`].
+    TurnPrompts { thread: ThreadId },
+}
+
+/// The message that started a turn ([`Command::TurnPrompts`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct TurnPrompt {
+    pub turn: u32,
+    /// Its first line, trimmed.
+    pub text: String,
+}
+
+/// How far back [`Command::ReadEarlier`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum Reach {
+    /// One more page.
+    Page,
+    /// Back to the turn that holds this item (a search hit to show).
+    Item(ItemId),
+    /// Back to the first turn (find in thread, a transcript).
+    All,
+}
+
+/// Whole turns of a thread's timeline, oldest first.
+#[derive(Clone, Debug, Default, PartialEq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct TimelinePage {
+    pub items: Vec<Item>,
+    /// The [`Event::TimelineMark`] emitted when the page was read: events
+    /// before it are in `items`.
+    pub mark: u64,
+    /// The oldest turn the page holds (the turn it was asked to stop
+    /// before, when it is empty).
+    pub first_turn: u32,
+    /// Turns before `first_turn` exist and are not in the page.
+    pub earlier: bool,
+}
+
+/// What [`Command::BeginThread`] starts a thread with.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ThreadBegin {
+    pub project: Option<ProjectId>,
+    pub config: ThreadConfig,
+    /// Where it works in the project.
+    pub place: crate::workspace::ThreadPlace,
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+}
+
+/// Storage upkeep on request (Settings › Maintenance).
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum MaintenanceCommand {
+    /// Prune checkpoints now, under the maintenance settings: threads
+    /// settled or archived long enough keep their baseline and newest
+    /// checkpoints, and checkpoints of deleted threads go. With `all`, the
+    /// age is ignored and every idle thread is pruned.
+    PruneCheckpoints { all: bool },
+    /// Removes the worktrees the cleanup policies
+    /// (`Settings::maintenance.worktrees`) let go now; with `dry_run`,
+    /// only says which. Never one with uncommitted changes, one a running
+    /// thread works in, or one shared with a thread the policies keep; a
+    /// worktree kept when its thread was deleted is left alone. Replies
+    /// [`Reply::WorktreeCleanup`].
+    CleanWorktrees { dry_run: bool },
+}
+
+/// What [`MaintenanceCommand::CleanWorktrees`] found or did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct WorktreeCleanupReport {
+    /// The worktrees that go (or went), with why.
+    pub worktrees: Vec<CleanupCandidate>,
+    /// Bytes they take (took) on disk.
+    pub bytes: u64,
+    /// How many were removed; 0 on a dry run.
+    pub removed: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct CleanupCandidate {
+    pub path: String,
+    pub project: Option<ProjectId>,
+    pub branch: Option<String>,
+    pub threads: Vec<ThreadId>,
+    pub reason: CleanupReason,
+    pub bytes: u64,
+}
+
+/// Which policy lets a worktree go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum CleanupReason {
+    /// No activity for this many days.
+    Inactive { days: u16 },
+    /// Its threads are settled.
+    Settled,
+    /// Its branch was merged into the base branch.
+    Merged,
+    /// Its threads are settled and it holds no work of its own.
+    Unchanged,
+    /// Its threads are archived.
+    Archived,
+}
+
+impl CleanupReason {
+    /// Why, in a few words, for a list of worktrees.
+    pub fn label(self) -> String {
+        match self {
+            CleanupReason::Inactive { days: 1 } => "No activity for a day".into(),
+            CleanupReason::Inactive { days } => format!("No activity for {days} days"),
+            CleanupReason::Settled => "Settled".into(),
+            CleanupReason::Merged => "Branch merged".into(),
+            CleanupReason::Unchanged => "Settled, no changes".into(),
+            CleanupReason::Archived => "Archived".into(),
+        }
+    }
+}
+
+/// What a [`MaintenanceCommand`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct MaintenanceReport {
+    /// Threads whose checkpoints were pruned.
+    pub threads: u32,
+    /// Checkpoint refs deleted, deleted threads' included.
+    pub checkpoints: u32,
 }
 
 impl From<TeamCommand> for Command {
@@ -474,6 +689,15 @@ pub enum Reply {
     Usage(Box<UsageReply>),
     Host(HostReply),
     Plugin(Box<PluginReply>),
+    Maintenance(MaintenanceReport),
+    WorktreeCleanup(Box<WorktreeCleanupReport>),
+    Git(crate::git::GitReply),
+    Providers(crate::provider::ProvidersReply),
+    /// Part of a thread's timeline ([`Command::OpenThreadTail`],
+    /// [`Command::ReadEarlier`]).
+    TimelinePage(TimelinePage),
+    /// Each turn's opening message, oldest first ([`Command::TurnPrompts`]).
+    TurnPrompts(Vec<TurnPrompt>),
 }
 
 /// A local merge of a thread's branch, previewed or done.
@@ -564,6 +788,10 @@ mod tests {
                     last_signal_ms: 2,
                     detail: "Bash".into(),
                 }],
+                queue_held: true,
+                compacting: true,
+                background: 2,
+                turn_started_ms: 7,
             }),
         };
         assert!(!live.is_durable());

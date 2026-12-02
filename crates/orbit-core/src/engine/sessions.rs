@@ -37,9 +37,12 @@ impl Orchestrator {
             .unwrap_or_else(|| ProviderInstance::builtin(config.provider))
     }
 
-    /// How to start `instance` under the current settings.
+    /// How to start `instance` under the current settings, with its secret
+    /// variables (`engine/providers.rs`) last.
     pub(crate) fn launch_of(&self, instance: &ProviderInstance) -> Launch {
-        Launch::of(instance, &self.store.settings().provider(instance.kind))
+        let mut launch = Launch::of(instance, &self.store.settings().provider(instance.kind));
+        launch.env.extend(self.providers_extra.secret_env(&instance.id));
+        launch
     }
 
     /// The provider list before any probe answered: the instances that are
@@ -79,9 +82,12 @@ impl Orchestrator {
         if !self.probes {
             return;
         }
-        let launch = self.launch_of(instance);
+        // Secrets are read in the task, not on the engine thread.
+        let mut launch = Launch::of(instance, &self.store.settings().provider(instance.kind));
+        let secrets = self.providers_extra.secrets_for(&instance.id);
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {
+            launch.env.extend(secrets.read().await);
             let info = provider::probe(launch).await;
             let _ = tx.send(Internal::Probed(info));
         });
@@ -103,6 +109,7 @@ impl Orchestrator {
         info.instance = instance.id.clone();
         info.name = instance.display_name().to_owned();
         self.plugin_overlay(&mut info);
+        self.add_custom_models(&mut info);
         let slot = self.providers.iter().position(|p| p.instance_id() == info.instance_id());
         match slot {
             _ if !info.installed && !listed => {
@@ -132,6 +139,10 @@ impl Orchestrator {
             }
         }
         self.emit(Event::Providers(self.providers.clone()));
+        // Installed versions feed the update checks; an agent found for the
+        // first time is checked now.
+        self.providers_state_changed();
+        self.check_due_updates();
     }
 
     /// The thread's provider entry (for catalog and quota updates from its
@@ -241,6 +252,29 @@ impl Orchestrator {
                 "New session: the agent starts fresh and no longer sees the messages above.".into(),
             );
         }
+        Ok(Reply::Done)
+    }
+
+    /// Ends the thread's agent process and keeps its session id, so the next
+    /// message starts the agent again on the same conversation (picking up
+    /// changed skills, plugins and MCP servers). A running turn ends as
+    /// stopped, like Force stop.
+    pub(crate) fn restart_session(&mut self, thread: ThreadId) -> CommandResult {
+        let t = self.store.thread(thread).ok_or("That thread no longer exists.")?;
+        if t.archived {
+            return Err("This thread is archived. Unarchive it to continue.".into());
+        }
+        let running = self.runtimes.get(&thread).is_some_and(|r| r.turn.is_some());
+        if running {
+            self.force_stop(thread)?;
+        } else if let Some(session) = self.runtimes.get_mut(&thread).and_then(|r| r.session.take()) {
+            session.send(SessionInput::Shutdown);
+        }
+        self.notice(
+            thread,
+            NoticeLevel::Info,
+            "Restarted the agent. Your next message starts it again, and it keeps this conversation.".into(),
+        );
         Ok(Reply::Done)
     }
 

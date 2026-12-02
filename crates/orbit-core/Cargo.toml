@@ -52,6 +52,10 @@ ring = "0.17"
 tempfile = "3"
 orbit-plugin = { workspace = true, features = ["host", "testing"] }
 
+# Setting the umask in the data folder permissions test (`tests/data_dir.rs`).
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 # A scripted stand-in for `codex app-server`, used only by the Codex adapter
 # tests (`CARGO_BIN_EXE_orbit-fake-codex`).
 [[bin]]

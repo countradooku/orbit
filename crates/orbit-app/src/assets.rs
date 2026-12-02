@@ -22,7 +22,7 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     // Automations.
     CalendarClock, Package, Sunrise, CircleMinus,
     // Workspaces: files, run targets.
-    FolderTree, FileCode, FileImage, FileSpreadsheet, Braces, ListCollapse, AtSign, FlaskConical,
+    FolderTree, FileCode, FileImage, FileSpreadsheet, Braces, ListCollapse, AtSign, FlaskConical, FolderClock,
     // Usage: the page, failover, export.
     ChartColumn, ArrowLeftRight, Download,
     // First run, updates and diagnostics.
@@ -31,6 +31,22 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     Server, Laptop, Share2, KeyRound, RefreshCw, Unplug, FolderUp, House, Wifi,
     // Plugins: the page, the browser, logs, snippets.
     Puzzle, TextQuote, ScrollText, PackagePlus,
+    // Terminal: splits, the drawer, jump to latest.
+    SquareSplitHorizontal, SquareSplitVertical, PanelBottomClose, ArrowDownToLine,
+    // Git and pull requests: thread links, whole-file diffs.
+    Link, UnfoldVertical,
+    // Composer: what the send button does, starred models.
+    ListPlus, CornerUpRight, Play, MessageSquareX, SendToBack, Star,
+    // Timeline: attachments and context, the image viewer, code blocks.
+    MessagesSquare, SquareTerminal, MessageSquareText, ClipboardPaste, Image, ImageOff, ZoomIn, ZoomOut, TextWrap,
+    // Threads and the sidebar: setting up, back and forward, undo, badges, side chats.
+    Hammer, ArrowLeft, ArrowRight, Undo2, PinOff, Bot, MailOpen, TextSearch,
+    // Appearance: theme cards and the theme editor.
+    Upload, Paintbrush, Crosshair, Import,
+    // Projects: a new one from scratch, open in an editor.
+    FolderGit2, SquareCode,
+    // The preview: picking an element, a screenshot for the composer.
+    SquareDashedMousePointer, Crop,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

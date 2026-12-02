@@ -538,9 +538,41 @@ pub fn pick_option(options: &[(String, String)], decision: &Decision) -> Option<
     let find = |kind: &str| options.iter().find(|(_, k)| k == kind).map(|(id, _)| id.clone());
     match decision {
         Decision::Allow | Decision::Answer { .. } => find("allow_once").or_else(|| find("allow_always")),
-        Decision::AllowForSession => find("allow_always").or_else(|| find("allow_once")),
+        Decision::AllowForSession | Decision::AllowAlways => find("allow_always").or_else(|| find("allow_once")),
         Decision::Deny { .. } => find("reject_once").or_else(|| find("reject_always")),
+        // Cancelled: the spec's answer when the user stops.
+        Decision::Cancel => None,
+        Decision::Choose { id } => options.iter().find(|(o, _)| o == id).map(|(id, _)| id.clone()),
     }
+}
+
+/// A permission request's options as choices, in the agent's order, with
+/// its labels. Empty when it offers none.
+pub fn choices(options: &[(String, String)], names: &[String]) -> Vec<RequestChoice> {
+    if options.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<RequestChoice> = options
+        .iter()
+        .zip(names.iter().map(Some).chain(std::iter::repeat(None)))
+        .map(|((id, kind), name)| {
+            let kind = match kind.as_str() {
+                "allow_once" => ChoiceKind::Allow,
+                "allow_always" => ChoiceKind::AllowAlways,
+                "reject_once" | "reject_always" => ChoiceKind::Deny,
+                _ => ChoiceKind::Other,
+            };
+            let label = name.filter(|n| !n.trim().is_empty()).cloned().unwrap_or_else(|| match kind {
+                ChoiceKind::Allow => "Allow".to_owned(),
+                ChoiceKind::AllowAlways => "Always allow".to_owned(),
+                ChoiceKind::Deny => "Deny".to_owned(),
+                _ => id.clone(),
+            });
+            RequestChoice::new(id.clone(), label, kind)
+        })
+        .collect();
+    out.push(RequestChoice::new("\u{1f}cancel", "Deny and stop", ChoiceKind::Cancel));
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -646,6 +678,21 @@ mod tests {
         assert_eq!(pick_option(&both, &Decision::Allow).as_deref(), Some("a1"));
         assert_eq!(pick_option(&both, &Decision::Deny { feedback: String::new() }).as_deref(), Some("r1"));
         assert_eq!(pick_option(&[], &Decision::Allow), None);
+        assert_eq!(pick_option(&both, &Decision::AllowAlways).as_deref(), Some("aa"));
+        assert_eq!(pick_option(&both, &Decision::Cancel), None, "cancelled");
+        assert_eq!(pick_option(&both, &Decision::Choose { id: "r1".into() }).as_deref(), Some("r1"));
+    }
+
+    #[test]
+    fn permission_options_become_choices_with_the_agents_labels() {
+        let options = vec![("a1".to_owned(), "allow_once".to_owned()), ("aa".to_owned(), "allow_always".to_owned()), ("r1".to_owned(), "reject_once".to_owned())];
+        let names = vec!["Yes".to_owned(), "Yes, and don't ask again for git".to_owned(), String::new()];
+        let choices: Vec<(String, String, ChoiceKind)> = choices(&options, &names).into_iter().map(|c| (c.id, c.label, c.kind)).collect();
+        assert_eq!(choices[0], ("a1".into(), "Yes".into(), ChoiceKind::Allow));
+        assert_eq!(choices[1], ("aa".into(), "Yes, and don't ask again for git".into(), ChoiceKind::AllowAlways));
+        assert_eq!(choices[2], ("r1".into(), "Deny".into(), ChoiceKind::Deny), "a blank name falls back to Orbit's");
+        assert_eq!(choices[3].2, ChoiceKind::Cancel);
+        assert!(super::choices(&[], &[]).is_empty());
     }
 
     #[test]

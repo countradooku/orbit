@@ -19,6 +19,7 @@ pub mod bots;
 pub mod codec;
 pub mod diff;
 pub mod forge;
+pub mod git;
 pub mod guard;
 pub mod host;
 pub mod ids;
@@ -26,6 +27,7 @@ pub mod legacy;
 pub mod link;
 pub mod model;
 pub mod plugin;
+pub mod provider;
 pub mod settings;
 pub mod status;
 pub mod teams;
@@ -43,11 +45,13 @@ pub use diff::{
 };
 pub use bots::*;
 pub use forge::*;
+pub use git::*;
 pub use guard::*;
 pub use host::*;
 pub use ids::*;
 pub use model::*;
 pub use plugin::*;
+pub use provider::*;
 pub use settings::*;
 pub use status::*;
 pub use teams::*;
@@ -77,8 +81,41 @@ pub use workspace::*;
 /// remote hosts (`HostCommand::Ping`, `ListDir` and `Share`,
 /// `HostReply::Dir` and `Share`); version 14, plugins (`Snapshot::plugins`,
 /// `Event::Plugins` and `PluginStorage`, `Command::Plugin`,
-/// `Reply::Plugin`; see [`plugin`]).
-pub const PROTOCOL_VERSION: u16 = 14;
+/// `Reply::Plugin`; see [`plugin`]); version 15, log schema 6: the
+/// session and maintenance settings (`Settings::sessions`, `maintenance`,
+/// `AppearanceSettings::terminal_font_size`), side chats and links on
+/// threads (`Thread::side`, `links`), question headers and option
+/// previews, choices offered with a request (`AgentRequest::choices`),
+/// and `Command::Maintenance` with `Reply::Maintenance`; version 16, git
+/// actions (`Command::Git`, `Reply::Git`; see [`git`]), threads in a chosen
+/// place and deletes with the worktree's fate (`Command::CreateThreadAt`,
+/// `DeleteThreadWith`), worktree cleanup (`MaintenanceCommand::CleanWorktrees`,
+/// `Reply::WorktreeCleanup`, `WorkspaceCommand::Worktrees`, `WorkLocally`,
+/// `FindRepos`, `TryCommand`), several terminals per thread
+/// (`HostCommand::NewTerminal`, `ReattachTerminal`), and thread links, PR
+/// reviews, check logs and the PR watch (`ForgeCommand::Links`, `Link`,
+/// `Unlink`, `Watch`, `PullRequestDiff`, `SubmitReview`, `CheckLog`,
+/// `RerunChecks`, `Update`, `CheckoutHere`); version 17, batch 2 of the
+/// T3 parity work: `Command::RestartSession`, `ResumeQueue`,
+/// `CancelAutoResume`, `BeginThread`, `StartSideChat`, `RegenerateTitle`,
+/// attachments on `EditAndResend`, `WorkspaceCommand::SearchContents`,
+/// `Decision::AllowAlways`, `Cancel` and `Choose`, and `ThreadLive`'s
+/// `queue_held`, `compacting`, `background` and `turn_started_ms`; version
+/// 18, the provider engine: `Command::Providers` (the ACP registry, custom
+/// models, secret variables, update checks and Update now),
+/// `Reply::Providers` and the ephemeral `Event::ProvidersState`; version 19,
+/// `Settings::sanitized` keeps a built-in agent that is switched off (as
+/// `{id, kind, enabled: false}`), which an older peer would drop and so
+/// switch back on; version 20, batch 4: history paging
+/// (`Command::OpenThreadTail`, `ReadEarlier`, `Reply::TimelinePage`), a
+/// project's own access level (`WorkspaceCommand::SetAccess`,
+/// `Event::ProjectAccess`, `Snapshot::project_access`) and new projects
+/// (`WorkspaceCommand::NewProject`); version 21, batch 5: the update-check
+/// switch (`ProvidersCommand::SetUpdateChecks`,
+/// `ProvidersState::auto_update_checks`), side chats opened empty and closed
+/// (`Command::OpenSideChat`, `CloseSideChat`) and turn prompts for the review
+/// picker (`Command::TurnPrompts`, `Reply::TurnPrompts`).
+pub const PROTOCOL_VERSION: u16 = 21;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";

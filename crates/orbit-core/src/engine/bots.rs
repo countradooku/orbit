@@ -77,15 +77,19 @@ impl Orchestrator {
                 self.send(thread, text, Vec::new(), steer)
             }
             ViaAction::Resolve { thread, request, decision } => {
-                let approves = matches!(decision, Decision::Allow | Decision::AllowForSession);
-                if approves && let Some(hit) = self.guard_hit(thread, request) {
+                let pending = self.store.thread(thread).and_then(|t| t.pending.iter().find(|p| p.request.id == request)).map(|p| p.request.clone());
+                let kind = pending.as_ref().map(|r| decision.kind(r)).unwrap_or(ChoiceKind::Other);
+                if kind.allows() && let Some(hit) = self.guard_hit(thread, request) {
                     return Err(format!("Guarded ({}): approve this in the Orbit app. You can still deny it here.", hit.label));
                 }
-                let what = match &decision {
-                    Decision::Allow => "Approved",
-                    Decision::AllowForSession => "Approved for this session",
-                    Decision::Deny { .. } => "Denied",
-                    Decision::Answer { .. } => "Answered",
+                let what = match (&decision, kind) {
+                    (Decision::Answer { .. }, _) => "Answered",
+                    (_, ChoiceKind::Allow) => "Approved",
+                    (_, ChoiceKind::AllowForSession) => "Approved for this session",
+                    (_, ChoiceKind::AllowAlways) => "Always allowed",
+                    (_, ChoiceKind::Deny) => "Denied",
+                    (_, ChoiceKind::Cancel) => "Denied and stopped",
+                    (_, ChoiceKind::Other) => "Answered",
                 };
                 let result = self.resolve_guarded(thread, request, decision);
                 if result.is_ok() {
@@ -95,6 +99,7 @@ impl Orchestrator {
             }
             ViaAction::Stop { thread, force } => {
                 let busy = self.runtimes.get(&thread).is_some_and(|r| r.turn.is_some());
+                self.hold_queue(thread);
                 let result = if force { self.force_stop(thread) } else { self.interrupt(thread) };
                 if result.is_ok() && busy {
                     self.notice(thread, NoticeLevel::Info, by(if force { "Force-stopped" } else { "Stopped" }));

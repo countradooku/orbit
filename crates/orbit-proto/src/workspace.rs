@@ -11,7 +11,7 @@
 use bitcode::{Decode, Encode};
 
 use crate::ids::*;
-use crate::model::ThreadConfig;
+use crate::model::{Access, ThreadConfig};
 use crate::settings::EnvVar;
 
 /// The longest file [`WorkspaceCommand::ReadFile`] returns as text.
@@ -20,6 +20,10 @@ pub const MAX_READ_TEXT: u32 = 8 * 1024 * 1024;
 pub const MAX_READ_IMAGE: u32 = 16 * 1024 * 1024;
 /// Entries one [`WorkspaceCommand::ListDir`] returns at most.
 pub const MAX_DIR_ENTRIES: usize = 5_000;
+/// The name a worktree's setup script runs under, as a [`TargetRun`] beside
+/// the project's own targets: its output and exit code show in the thread's
+/// terminal dock. No project target may take this name.
+pub const SETUP_TARGET: &str = "Worktree setup";
 
 /// How a project is set up, beyond its name, folder, base branch and
 /// worktree scripts (which live on [`crate::Project`]).
@@ -74,7 +78,8 @@ impl ProjectConfig {
         self.include.dedup();
         self.ports = self.ports.min(100);
         self.targets.retain(|t| !t.name.trim().is_empty() && !t.command.trim().is_empty());
-        let mut names: Vec<String> = Vec::new();
+        // The setup script's run has a name of its own.
+        let mut names: Vec<String> = vec![SETUP_TARGET.to_owned()];
         for target in &mut self.targets {
             target.name = target.name.trim().to_owned();
             target.command = target.command.trim().to_owned();
@@ -334,8 +339,177 @@ pub enum WorkspaceCommand {
     /// Starts a run target in the thread's workspace, restarting it if it
     /// runs. Replies [`WorkspaceReply::Run`].
     Run { thread: ThreadId, target: String, cols: u16, rows: u16 },
-    /// Stops a running target.
+    /// Stops a running target. Stopping [`SETUP_TARGET`] while the thread
+    /// waits for it skips the rest of the setup: queued messages go out.
     Stop { thread: ThreadId, target: String },
+    /// The worktrees threads work in (a project's, or every project's):
+    /// their branch, the threads in each, latest activity and uncommitted
+    /// changes. Replies [`WorkspaceReply::Worktrees`].
+    Worktrees { project: Option<ProjectId> },
+    /// A thread whose worktree is being made, or failed to be made, works in
+    /// the project's own checkout instead; a worktree made meanwhile is
+    /// removed. Queued messages go out.
+    WorkLocally { thread: ThreadId },
+    /// Repositories Claude Code, Codex and Pi worked in during the last
+    /// month, read from their session history (never changed), that are not
+    /// projects yet. Replies [`WorkspaceReply::Repos`].
+    FindRepos,
+    /// Runs `command` once in the project's folder, through the user's
+    /// shell with the project's environment and a free `PORT`: the script
+    /// editor's Test. A command still running after [`TRY_SECONDS`] (a dev
+    /// server) is stopped, and what it printed so far comes back. Replies
+    /// [`WorkspaceReply::Tried`].
+    TryCommand { project: ProjectId, command: String },
+    /// Finds `query` in the text of the root's files (gitignore-aware,
+    /// binary and very large files skipped): literal, case-insensitive
+    /// unless the query has a capital letter. At most `limit` matching
+    /// lines. Replies [`WorkspaceReply::Contents`].
+    SearchContents { root: WorkspaceRoot, query: String, limit: u32 },
+    /// Sets the access level new threads in the project start with (`None`:
+    /// Settings › Agents' default). Never [`Access::Full`]: it is lowered to
+    /// auto-edit, as the global default is. Kept by the engine beside the
+    /// logged [`ProjectConfig`], and broadcast as
+    /// [`crate::Event::ProjectAccess`].
+    SetAccess { project: ProjectId, access: Option<Access> },
+    /// Makes the folder `name` in `parent`, runs `git init` in it and adds
+    /// it as a project. Refused when the name is not a plain folder name
+    /// (see [`new_project_name_error`]) or the folder exists and is not
+    /// empty. Replies [`crate::Reply::Project`].
+    NewProject { parent: String, name: String },
+}
+
+/// Why `name` can’t be a new project’s folder, if it can’t: what
+/// [`WorkspaceCommand::NewProject`] refuses, for the dialog to say first.
+pub fn new_project_name_error(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Some("Give the project a name.");
+    }
+    if name == "." || name == ".." {
+        return Some("That name is taken by the folder itself.");
+    }
+    if name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()) {
+        return Some("A folder name can’t contain / \\ : * ? \" < > or |.");
+    }
+    if name.len() > 255 {
+        return Some("That name is too long for a folder.");
+    }
+    None
+}
+
+/// The agent, model, options, mode and access a new thread starts with:
+/// the project's own agent ([`ProjectConfig::default_config`]) else the
+/// last used, with the project's access level else `default_access`, never
+/// [`Access::Full`]. Every place that starts a thread for the user (Home,
+/// the palette, issues and pull requests, chat bots) uses it.
+pub fn new_thread_config(
+    last_used: &ThreadConfig,
+    project: Option<&ProjectConfig>,
+    project_access: Option<Access>,
+    default_access: Access,
+) -> ThreadConfig {
+    let mut config = project.and_then(|p| p.default_config.clone()).unwrap_or_else(|| last_used.clone());
+    config.access = project_access.unwrap_or(default_access).for_new_thread();
+    config
+}
+
+/// Whether a new thread starts on its own worktree: the project's choice
+/// ([`ProjectConfig::worktree_by_default`]) else `default` (Settings ›
+/// Workspace). Never without a project.
+pub fn new_thread_on_worktree(project: Option<&ProjectConfig>, has_project: bool, default: bool) -> bool {
+    has_project && project.and_then(|p| p.worktree_by_default).unwrap_or(default)
+}
+
+/// Lines of a workspace's files that contain a query
+/// ([`WorkspaceCommand::SearchContents`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ContentResults {
+    /// In walk order: files by path, lines in order within a file.
+    pub matches: Vec<ContentMatch>,
+    /// The limit cut the search short: more lines match.
+    pub truncated: bool,
+    /// Files read.
+    pub files: u32,
+}
+
+/// One matching line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ContentMatch {
+    /// Relative to the root, with `/` separators.
+    pub path: String,
+    /// 1-based.
+    pub line: u32,
+    /// The line, cut around the first match when it is long (an ellipsis
+    /// marks a cut), without its line break.
+    pub text: String,
+    /// Byte ranges of the matches in `text`.
+    pub ranges: Vec<(u32, u32)>,
+}
+
+/// How long [`WorkspaceCommand::TryCommand`] lets a command run.
+pub const TRY_SECONDS: u64 = 8;
+
+/// What a [`WorkspaceCommand::TryCommand`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct TriedCommand {
+    /// Its exit code; `None` when it still ran (and was stopped) or a
+    /// signal ended it.
+    pub code: Option<i32>,
+    /// It still ran after [`TRY_SECONDS`] and was stopped.
+    pub still_running: bool,
+    /// The end of what it printed (both streams, escapes removed).
+    pub output: String,
+    pub ms: u64,
+}
+
+/// Where a new thread works; see [`crate::Command::CreateThreadAt`].
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum ThreadPlace {
+    /// The project's own checkout.
+    Checkout,
+    /// A new worktree on a new branch that starts from `base` (`None`: the
+    /// project's base branch).
+    NewWorktree { base: Option<String> },
+    /// A worktree another thread of the project works in, shared with it.
+    Worktree { path: String },
+}
+
+/// A worktree threads work in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct WorktreeEntry {
+    pub project: Option<ProjectId>,
+    /// Absolute path.
+    pub path: String,
+    pub branch: Option<String>,
+    /// The threads working in it, most recently active first; empty when
+    /// its thread was deleted and the worktree kept.
+    pub threads: Vec<ThreadId>,
+    /// Latest activity of its threads (Unix ms).
+    pub active_ms: u64,
+    /// Files with uncommitted changes; `None` when it couldn't be read.
+    pub changed: Option<u32>,
+    /// The folder is on disk (a removed one comes back on the next turn).
+    pub exists: bool,
+}
+
+/// A repository an agent worked in, found in its session history.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct FoundRepo {
+    /// The repository's root folder.
+    pub path: String,
+    pub name: String,
+    /// Which agents worked there.
+    pub agents: Vec<crate::model::ProviderKind>,
+    /// Sessions found there.
+    pub sessions: u32,
+    /// The newest session's last write (Unix ms).
+    pub last_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -350,6 +524,11 @@ pub enum WorkspaceReply {
     /// names the files that contributed.
     Imported { project: Box<crate::model::Project>, config: Box<ProjectConfig>, sources: Vec<String> },
     Run(Box<TargetRun>),
+    Worktrees(Vec<WorktreeEntry>),
+    /// Newest first.
+    Repos(Vec<FoundRepo>),
+    Tried(Box<TriedCommand>),
+    Contents(Box<ContentResults>),
 }
 
 /// Replaces `$PORT` / `${PORT}` in a target's address with the worktree's
@@ -370,6 +549,44 @@ pub fn expand_port(url: &str, port: Option<u16>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::codec::{decode, encode};
+    use crate::model::{Mode, ProviderKind};
+
+    #[test]
+    fn a_new_thread_takes_the_projects_agent_and_access_but_never_full() {
+        let last = ThreadConfig { model: "last".into(), access: Access::Full, ..Default::default() };
+        // No project: the last used agent, at the default access.
+        let plain = new_thread_config(&last, None, None, Access::Ask);
+        assert_eq!((plain.model.as_str(), plain.access), ("last", Access::Ask));
+        // The project's own agent, model and mode; its access level wins.
+        let own = ThreadConfig { provider: ProviderKind::Codex, model: "own".into(), mode: Mode::Plan, access: Access::Readonly, ..Default::default() };
+        let project = ProjectConfig { default_config: Some(own), ..Default::default() };
+        let config = new_thread_config(&last, Some(&project), Some(Access::AutoEdit), Access::Ask);
+        assert_eq!((config.provider, config.model.as_str(), config.mode, config.access), (ProviderKind::Codex, "own", Mode::Plan, Access::AutoEdit));
+        // Without a level of its own the project follows the default.
+        assert_eq!(new_thread_config(&last, Some(&project), None, Access::Readonly).access, Access::Readonly);
+        // Full is lowered wherever it comes from.
+        assert_eq!(new_thread_config(&last, None, Some(Access::Full), Access::Ask).access, Access::AutoEdit);
+        assert_eq!(new_thread_config(&last, None, None, Access::Full).access, Access::AutoEdit);
+    }
+
+    #[test]
+    fn a_new_thread_starts_on_a_worktree_as_its_project_says() {
+        let always = ProjectConfig { worktree_by_default: Some(true), ..Default::default() };
+        let never = ProjectConfig { worktree_by_default: Some(false), ..Default::default() };
+        assert!(new_thread_on_worktree(Some(&always), true, false));
+        assert!(!new_thread_on_worktree(Some(&never), true, true));
+        assert!(new_thread_on_worktree(Some(&ProjectConfig::default()), true, true), "follows the setting");
+        assert!(!new_thread_on_worktree(None, false, true), "no project, no worktree");
+    }
+
+    #[test]
+    fn new_project_names_are_plain_folder_names() {
+        assert_eq!(new_project_name_error("orbit-site"), None);
+        assert_eq!(new_project_name_error("My App"), None);
+        for bad in ["", "  ", ".", "..", "a/b", "a\\b", "what?", "x:y"] {
+            assert!(new_project_name_error(bad).is_some(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn sanitizing_keeps_names_unique_and_drops_empty_targets() {
@@ -393,6 +610,13 @@ mod tests {
         assert_eq!(names, vec!["Dev", "dev 2"]);
         assert_eq!(config.ports, 100);
         assert_eq!(config.clone().sanitized(), config);
+        // The setup script's run keeps its name to itself.
+        let taken = ProjectConfig {
+            targets: vec![ProjectTarget { name: SETUP_TARGET.into(), command: "make".into(), ..Default::default() }],
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(taken.targets[0].name, format!("{SETUP_TARGET} 2"));
     }
 
     #[test]

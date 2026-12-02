@@ -49,6 +49,18 @@ pub fn open(window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, move |dialog, _, _| dialog.title("Add host").w(px(560.)).child(view.clone()));
 }
 
+/// Opens Add host on a shared computer's address and pairing code (a
+/// pairing link opened with Orbit).
+pub fn open_pairing(url: String, code: String, window: &mut Window, cx: &mut App) {
+    let Some(app) = super::app_entity(cx) else { return };
+    let view = cx.new(|cx| {
+        let mut view = AddHostView::new(app, window, cx);
+        view.fill_pairing(&url, &code, window, cx);
+        view
+    });
+    window.open_dialog(cx, move |dialog, _, _| dialog.title("Add host").w(px(560.)).child(view.clone()));
+}
+
 impl AddHostView {
     fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
@@ -61,10 +73,14 @@ impl AddHostView {
         let subscriptions = [&target, &identity, &url, &secret]
             .into_iter()
             .map(|input| {
-                cx.subscribe_in(input, window, |this: &mut Self, _, event: &InputEvent, window, cx| match event {
+                cx.subscribe_in(input, window, |this: &mut Self, input, event: &InputEvent, window, cx| match event {
                     InputEvent::PressEnter { .. } => this.add(window, cx),
                     InputEvent::Change => {
                         this.error = None;
+                        // A pasted pairing link fills in the address and the code.
+                        if let Some((url, code)) = super::share::parse_pair_link(&input.read(cx).value()) {
+                            this.fill_pairing(&url, &code, window, cx);
+                        }
                         cx.notify();
                     }
                     _ => {}
@@ -108,6 +124,18 @@ impl AddHostView {
             _tasks: vec![load],
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Shows the Direct form with a shared computer's address and code.
+    fn fill_pairing(&mut self, url: &str, code: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.kind = Kind::Direct;
+        let (url, code) = (url.to_owned(), code.to_owned());
+        self.url.update(cx, |input, cx| input.set_value(url, window, cx));
+        self.secret.update(cx, |input, cx| {
+            input.set_value(code, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
     }
 
     /// The host the form describes, or what is missing.

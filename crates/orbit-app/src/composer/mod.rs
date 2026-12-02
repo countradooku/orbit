@@ -12,25 +12,33 @@
 //!   caret; file ranking runs on the host, off the UI thread, and stale
 //!   answers are dropped.
 //! * **Say why before refusing.** When a message cannot be sent yet
-//!   (attachments still storing, too long, agent not installed, offline),
-//!   the reason sits next to the disabled Send button.
+//!   (attachments still storing, too long, offline), the reason sits next
+//!   to the disabled Send button; an agent that cannot run, or usage about
+//!   to run out, gets a banner on the composer's top edge (`banner`).
+//! * **The button says what it does** (`send`): send, queue, steer, start
+//!   in the background, resume a held queue, deny with feedback, save an
+//!   edit; Stop beside it while a turn runs.
 //!
 //! The model list and every model option come from the provider's own
 //! catalog at runtime; nothing here names a model or an effort level.
 
 mod attach;
+mod banner;
+mod debug;
 mod drafts;
 mod history;
+mod images;
 mod menu;
 mod model_picker;
 mod queue;
+mod send;
 mod trigger;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::component::attachment::{
-    Attachment as AttachmentChip, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentMedia,
+    Attachment as AttachmentChip, AttachmentActions, AttachmentContent, AttachmentDescription,
     AttachmentStatus, AttachmentTitle,
 };
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _, Toggle};
@@ -38,9 +46,9 @@ use gpui_kit::component::input::{
     Enter as InputEnter, Escape as InputEscape, IndentInline, InlineToken, InputContent, InputEvent, InputToken, MoveDown,
     MoveUp, Textarea, TextareaState,
 };
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
@@ -51,17 +59,30 @@ use crate::assets::Lucide;
 use crate::{settings, ui};
 
 pub use attach::ContextChip;
+pub use banner::Banner;
+pub use attach::{ContextKind, context_kind, context_title};
 use history::Recall;
 use menu::{Builtin, Suggestion};
 pub use queue::QueuePanel;
+pub use send::started_in_background;
 use trigger::{Trigger, TriggerKind};
 
+/// Home's composer: a draft, the one place a background send applies.
+const DRAFT_CONTEXT: &str = "Composer draft";
+/// Where keys only a draft has are bound.
+const DRAFT_KEYS: &str = "Composer && draft";
+
+/// The text field's height in rows: it starts at two and grows with the
+/// message to about fifteen, then scrolls.
+const MIN_ROWS: usize = 2;
+const MAX_ROWS: usize = 15;
+
 pub enum ComposerEvent {
-    Submit { text: String, attachments: Vec<Attachment>, steer: bool },
+    /// `background`: Home only, start the thread without opening it and
+    /// keep a fresh draft with the same workspace choices.
+    Submit { text: String, attachments: Vec<Attachment>, steer: bool, background: bool },
     Stop,
     ConfigChanged(ThreadConfig),
-    /// Home only: run the new thread in its own worktree or not.
-    WorktreeChosen(bool),
 }
 
 gpui_kit::actions!(
@@ -71,10 +92,16 @@ gpui_kit::actions!(
         PasteAsText,
         /// Edit the latest queued message in place.
         EditLastQueued,
-        /// Step the model's reasoning effort.
+        /// Step the model's reasoning effort round.
         CycleEffort,
+        /// One step more reasoning effort.
+        IncreaseEffort,
+        /// One step less reasoning effort.
+        DecreaseEffort,
         /// Open the agent and model picker.
         OpenModelPicker,
+        /// Home: start the thread and stay, with a fresh draft.
+        SendBackground,
     ]
 );
 
@@ -92,6 +119,9 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-up", EditLastQueued, Some("Composer")),
         KeyBinding::new(platform("cmd-shift-e", "ctrl-shift-e"), CycleEffort, Some("Composer")),
         KeyBinding::new(platform("cmd-shift-m", "ctrl-shift-m"), OpenModelPicker, Some("Composer")),
+        KeyBinding::new(platform("cmd-alt-]", "ctrl-alt-]"), IncreaseEffort, Some("Composer")),
+        KeyBinding::new(platform("cmd-alt-[", "ctrl-alt-["), DecreaseEffort, Some("Composer")),
+        KeyBinding::new(platform("cmd-alt-enter", "ctrl-alt-enter"), SendBackground, Some(DRAFT_KEYS)),
     ]);
 }
 
@@ -122,8 +152,9 @@ pub struct Composer {
     input: Entity<TextareaState>,
     config: ThreadConfig,
     attachments: Vec<Attachment>,
-    /// Attachments being read or stored.
-    attaching: usize,
+    /// Attachments on their way: read, prepared, stored, or failed.
+    pending: Vec<attach::Pending>,
+    next_pending: u64,
     /// Why the last attachment was refused (too big, unreadable), shown by
     /// Send until the next edit.
     attach_error: Option<SharedString>,
@@ -133,14 +164,22 @@ pub struct Composer {
     /// can be put back inline.
     pasted: HashMap<String, SharedString>,
     running: bool,
+    /// Stop was asked for and the turn has not ended yet.
+    stopping: bool,
+    /// The queue lists every message, not just the first two.
+    queue_expanded: bool,
+    /// The composer banner the user dismissed (by key), until it changes.
+    dismissed_banner: Option<String>,
+    /// The usage banner shows the account's name.
+    account_revealed: bool,
     /// Live usage of the thread, for the meter. `None` on the home screen.
     usage: Option<Usage>,
     /// Where the agent works ("orbit", "Current checkout"), shown under the box.
     context: Option<String>,
     branch: Option<String>,
-    /// Home only: whether the next thread gets its own worktree. `None`
+    /// Home only: where the next thread works (`project::picker`). `None`
     /// hides the choice (an existing thread's workspace is fixed).
-    worktree_choice: Option<bool>,
+    workspace_picker: Option<AnyView>,
     /// Home only: the project `@` mentions search.
     project: Option<ProjectId>,
     /// Derived from the text once per edit.
@@ -216,10 +255,10 @@ impl Composer {
         cx: &mut Context<Self>,
     ) -> Self {
         bind_keys(cx);
-        let enter_sends = settings::get(cx).composer.submit == SubmitKey::Enter;
+        let enter_sends = !send::needs_modifier(settings::get(cx).composer.submit, "");
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(1, 14)
+                .auto_grow(MIN_ROWS, MAX_ROWS)
                 .submit_on_enter(enter_sends)
                 .placeholder("Describe a change, a fix or a question  ·  @ files  ·  $ skills  ·  / commands")
         });
@@ -242,8 +281,7 @@ impl Composer {
             }
         });
         let key_sub = cx.observe_global::<settings::SettingsModel>(|this, cx| {
-            let enter_sends = settings::get(cx).composer.submit == SubmitKey::Enter;
-            this.input.update(cx, |input, cx| input.set_submit_on_enter(enter_sends, cx));
+            this.sync_enter_key(cx);
             cx.notify();
         });
         let model_picker = model_picker::ModelPicker::new(window, cx);
@@ -258,15 +296,20 @@ impl Composer {
             input,
             config,
             attachments: Vec::new(),
-            attaching: 0,
+            pending: Vec::new(),
+            next_pending: 0,
             attach_error: None,
             thumbnails: HashMap::new(),
             pasted: HashMap::new(),
             running: false,
+            stopping: false,
+            queue_expanded: false,
+            dismissed_banner: None,
+            account_revealed: false,
             usage: None,
             context: None,
             branch: None,
-            worktree_choice: None,
+            workspace_picker: None,
             project: None,
             chars: 0,
             has_text: false,
@@ -284,11 +327,17 @@ impl Composer {
         composer._subscriptions.push(cx.on_release(|this, cx| this.flush_draft(cx)));
         crate::voice::register_composer(&composer.input, cx.weak_entity(), composer.voice_scope(), cx);
         composer.restore_draft(window, cx);
+        debug::schedule(window, cx);
         composer
     }
 
     pub fn config(&self) -> &ThreadConfig {
         &self.config
+    }
+
+    /// The draft's text, as typed (mentions as their `@` text).
+    pub fn draft(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
     }
 
     /// Home only: the race control, to ask at send whether this prompt races.
@@ -306,8 +355,18 @@ impl Composer {
     pub fn set_running(&mut self, running: bool, cx: &mut Context<Self>) {
         if self.running != running {
             self.running = running;
+            // A turn that ended has nothing left to stop.
+            self.stopping &= running;
             cx.notify();
         }
+    }
+
+    /// Whether plain Enter sends what is written now: always, never, or
+    /// while it is one line, as Settings › Composer says.
+    fn sync_enter_key(&mut self, cx: &mut Context<Self>) {
+        let submit = settings::get(cx).composer.submit;
+        let enter_sends = !send::needs_modifier(submit, &self.input.read(cx).value());
+        self.input.update(cx, |input, cx| input.set_submit_on_enter(enter_sends, cx));
     }
 
     /// Sets the workspace and branch shown under the box.
@@ -319,9 +378,9 @@ impl Composer {
         }
     }
 
-    pub fn set_worktree_choice(&mut self, choice: Option<bool>, cx: &mut Context<Self>) {
-        if self.worktree_choice != choice {
-            self.worktree_choice = choice;
+    pub fn set_workspace_picker(&mut self, picker: Option<AnyView>, cx: &mut Context<Self>) {
+        if self.workspace_picker.as_ref().map(AnyView::entity_id) != picker.as_ref().map(AnyView::entity_id) {
+            self.workspace_picker = picker;
             cx.notify();
         }
     }
@@ -403,7 +462,9 @@ impl Composer {
         });
     }
 
-    /// Puts a message back (a failed send): its text and attachments.
+    /// Puts a message back (a failed send): its text and attachments. What
+    /// was typed since (the next draft, after a background send) stays,
+    /// below it.
     pub fn restore(composer: &Entity<Self>, text: &str, attachments: Vec<Attachment>, window: &mut Window, cx: &mut App) {
         composer.update(cx, |this, cx| {
             for a in attachments {
@@ -411,7 +472,9 @@ impl Composer {
                     this.attachments.push(a);
                 }
             }
-            this.replace_text(text, window, cx);
+            let typed = this.input.read(cx).value();
+            let text = if typed.trim().is_empty() { text.to_owned() } else { format!("{text}\n\n{typed}") };
+            this.replace_text(&text, window, cx);
         });
     }
 
@@ -444,8 +507,11 @@ impl Composer {
         if !self.recall.is_showing(&text) {
             self.recall.reset();
         }
-        if self.attaching == 0 {
+        if self.attaching() == 0 {
             self.attach_error = None;
+        }
+        if settings::get(cx).composer.submit == SubmitKey::ModEnterMultiline {
+            self.sync_enter_key(cx);
         }
         self.update_completion(&text, cx);
         self.schedule_draft_save(cx);
@@ -485,7 +551,10 @@ impl Composer {
         let query = trigger.query.as_str();
         match trigger.kind {
             TriggerKind::Command => {
-                let mut items: Vec<Suggestion> = menu::rank_builtins(query, self.thread_id().is_some()).into_iter().map(Suggestion::Builtin).collect();
+                let mut items: Vec<Suggestion> = menu::rank_builtins(query, self.thread_id().is_some(), self.compaction(cx))
+                    .into_iter()
+                    .map(Suggestion::Builtin)
+                    .collect();
                 if let Some(provider) = state.provider_for(&self.config) {
                     items.extend(
                         menu::rank_commands(query, &provider.slash_commands, menu::MAX_ROWS)
@@ -521,6 +590,10 @@ impl Composer {
                     .cloned()
                     .map(Suggestion::File)
                     .collect();
+                // The pull requests and issues this thread works on.
+                if let Some(thread) = self.thread_id().and_then(|id| state.threads.get(&id)) {
+                    items.extend(menu::rank_links(query, &thread.links, menu::MAX_LINK_ROWS));
+                }
                 let projects: HashMap<ProjectId, &str> = state.projects.iter().map(|p| (p.id, p.name.as_str())).collect();
                 let threads = state.threads.values().filter(|t| !t.archived).map(|t| {
                     (t.id, t.title.as_str(), t.project.and_then(|p| projects.get(&p).copied()), t.updated_ms)
@@ -574,6 +647,10 @@ impl Composer {
         let Some(completion) = self.completion.take() else { return };
         let Some(item) = completion.items.get(completion.selected).cloned() else { return };
         let range = completion.trigger.range.clone();
+        let start = range.start;
+        // A command word inserted whole stays closed: the menu would offer
+        // it again, and Enter would insert it again instead of sending.
+        let mut keep_closed = None;
         match item {
             Suggestion::File(file) => {
                 let text = trigger::mention_text(&file.path);
@@ -583,6 +660,10 @@ impl Composer {
             Suggestion::Thread { id, title, .. } => {
                 self.replace_range(range, "", window, cx);
                 self.add_context(ContextChip::Thread { id, title }, window, cx);
+            }
+            Suggestion::Link(link) => {
+                self.replace_range(range, "", window, cx);
+                self.add_context(ContextChip::Link(link), window, cx);
             }
             Suggestion::Command(command) if completion.trigger.kind == TriggerKind::Command => {
                 self.replace_range(range, &format!("/{} ", command.name), window, cx);
@@ -595,7 +676,7 @@ impl Composer {
             Suggestion::Builtin(builtin) => {
                 self.replace_range(range, "", window, cx);
                 match builtin {
-                    Builtin::Model => self.model_picker.open(window, cx),
+                    Builtin::Model => self.open_model_picker(window, cx),
                     Builtin::Plan => {
                         let plan = self.config.mode != Mode::Plan;
                         self.update_config(|c| c.mode = if plan { Mode::Plan } else { Mode::Build }, cx);
@@ -605,10 +686,20 @@ impl Composer {
                             self.app.update(cx, |app, cx| app.run(Command::NewSession { thread }, window, cx));
                         }
                     }
+                    // The question follows; sending starts the side chat.
+                    Builtin::Side => self.input.update(cx, |input, cx| input.insert("/side ", window, cx)),
+                    // Sent as typed; the agent, or its adapter, compacts ("Compacting…").
+                    Builtin::Compact => {
+                        let text = menu::compact_text(self.compaction(cx));
+                        self.input.update(cx, |input, cx| input.insert(text, window, cx));
+                        if !text.ends_with(' ') {
+                            keep_closed = Some(start);
+                        }
+                    }
                 }
             }
         }
-        self.dismissed = None;
+        self.dismissed = keep_closed;
         self.on_text_changed(cx);
     }
 
@@ -778,17 +869,27 @@ impl Composer {
         self.cycle_effort(cx);
     }
 
+    fn on_increase_effort(&mut self, _: &IncreaseEffort, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_effort(1, false, cx);
+    }
+
+    fn on_decrease_effort(&mut self, _: &DecreaseEffort, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_effort(-1, false, cx);
+    }
+
     fn on_open_model_picker(&mut self, _: &OpenModelPicker, window: &mut Window, cx: &mut Context<Self>) {
-        self.model_picker.open(window, cx);
+        self.open_model_picker(window, cx);
     }
 
     fn on_press_enter(&mut self, shift: bool, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let alternate = match (settings::get(cx).composer.submit, secondary, shift) {
-            (SubmitKey::Enter, false, false) | (SubmitKey::ModEnter, true, false) => false,
-            (SubmitKey::Enter, true, _) => true,
-            _ => return, // a new line
-        };
-        self.submit(alternate, window, cx);
+        let submit = settings::get(cx).composer.submit;
+        let text = self.input.read(cx).value();
+        match send::on_enter(submit, &text, shift, secondary, self.thread_id().is_none()) {
+            Some(send::Intent::Send) => self.submit(false, window, cx),
+            Some(send::Intent::Alternate) => self.submit(true, window, cx),
+            Some(send::Intent::Background) => self.submit_background(window, cx),
+            None => {} // a new line
+        }
     }
 
     /// The alternate send key: the other follow-up while a turn runs. With
@@ -813,6 +914,9 @@ impl Composer {
         {
             return Some("This thread is archived. Unarchive it to continue.".into());
         }
+        if let Some((name, banner::AgentTrouble::Missing)) = banner::trouble_for(&state.providers, &self.config) {
+            return Some(format!("{name} isn’t on this computer. Pick another agent."));
+        }
         if let Some(provider) = state.provider_for(&self.config) {
             let checking = provider.message.as_deref() == Some("Checking…");
             if !provider.installed && !checking {
@@ -822,8 +926,8 @@ impl Composer {
                 return Some(format!("Sign in to {} first.", provider.display_name()));
             }
         }
-        if self.attaching > 0 {
-            return Some(match self.attaching {
+        if self.attaching() > 0 {
+            return Some(match self.attaching() {
                 1 => "Storing 1 attachment…".into(),
                 n => format!("Storing {n} attachments…"),
             });
@@ -837,33 +941,34 @@ impl Composer {
         None
     }
 
-    /// Sends the message. While a turn runs it is queued or steers the turn
-    /// as the follow-up setting says; `alternate` does the opposite.
-    fn submit(&mut self, alternate: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// The message as it would be sent now, taken out of the composer: its
+    /// text (a plugin's slash command expanded) and attachments. `None`
+    /// when it cannot go yet, with a note saying why where one helps.
+    fn take_message(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<(String, Vec<Attachment>)> {
         use gpui_kit::component::WindowExt as _;
         use gpui_kit::component::notification::Notification;
         if self.has_menu() {
-            return;
+            return None;
         }
         // Dictating into this composer: send once the transcript is in.
         if crate::voice::send_after_transcript(self.input.entity_id(), cx) {
-            return;
+            return None;
         }
         let text = self.input.read(cx).value().trim().to_owned();
         if text.is_empty() && self.attachments.is_empty() {
-            return;
+            return None;
         }
         // A plugin's slash command becomes its prompt.
         let text = crate::plugins::expand_slash(&text, cx).unwrap_or(text);
         if let Some(reason) = self.blocker(cx) {
-            if self.attaching == 0 {
+            if self.attaching() == 0 {
                 window.push_notification(Notification::warning(reason), cx);
             }
-            return;
+            return None;
         }
         if let Err(reason) = validate_message(&text, &self.attachments) {
             window.push_notification(Notification::warning(reason), cx);
-            return;
+            return None;
         }
         history::remember(&text, cx);
         self.recall.reset();
@@ -872,9 +977,72 @@ impl Composer {
         self.completion = None;
         self.on_text_changed(cx);
         self.clear_draft(cx);
+        Some((text, attachments))
+    }
+
+    /// Sends the message. While a turn runs it is queued or steers the turn
+    /// as the follow-up setting says; `alternate` does the opposite. While
+    /// an approval waits, the send key declines it with the message as the
+    /// reason.
+    fn submit(&mut self, alternate: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !alternate && self.attachments.is_empty() && self.pending_approval(cx).is_some() {
+            self.deny_with_feedback(window, cx);
+            return;
+        }
+        let Some((text, attachments)) = self.take_message(window, cx) else { return };
         let steer_by_default = settings::get(cx).composer.follow_up == FollowUp::Steer;
-        cx.emit(ComposerEvent::Submit { text, attachments, steer: self.running && (steer_by_default != alternate) });
+        let steer = self.running && (steer_by_default != alternate);
+        cx.emit(ComposerEvent::Submit { text, attachments, steer, background: false });
         cx.notify();
+    }
+
+    /// Home: starts the thread without opening it; the composer is a fresh
+    /// draft with the same agent and workspace choices.
+    pub(super) fn submit_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.thread_id().is_some() {
+            return;
+        }
+        let Some((text, attachments)) = self.take_message(window, cx) else { return };
+        cx.emit(ComposerEvent::Submit { text, attachments, steer: false, background: true });
+        cx.notify();
+    }
+
+    /// The approval (or plan) the thread waits on, which a typed reply
+    /// declines with that reply as the reason. Questions have their own
+    /// panel and are answered there.
+    pub(super) fn pending_approval(&self, cx: &App) -> Option<RequestId> {
+        let thread = self.app.read(cx).state().threads.get(&self.thread_id()?)?;
+        thread
+            .pending
+            .iter()
+            .find(|p| {
+                let class = ui::RequestClass::of(&p.request.kind);
+                class.is_approval() || class == ui::RequestClass::Plan
+            })
+            .map(|p| p.request.id)
+    }
+
+    /// Declines the pending approval with what is typed, which the agent
+    /// reads as why, and clears the composer.
+    pub(super) fn deny_with_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(thread), Some(request)) = (self.thread_id(), self.pending_approval(cx)) else { return };
+        // A completion being picked, or dictation still arriving (it
+        // declines once the transcript is in), as for a message.
+        if self.has_menu() || crate::voice::send_after_transcript(self.input.entity_id(), cx) {
+            return;
+        }
+        let feedback = self.input.read(cx).value().trim().to_owned();
+        if feedback.is_empty() {
+            return;
+        }
+        history::remember(&feedback, cx);
+        self.recall.reset();
+        self.input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.completion = None;
+        self.on_text_changed(cx);
+        self.clear_draft(cx);
+        let decision = Decision::Deny { feedback };
+        self.app.update(cx, |app, cx| app.run(Command::Resolve { thread, request, decision }, window, cx));
     }
 
     fn update_config(&mut self, f: impl FnOnce(&mut ThreadConfig), cx: &mut Context<Self>) {
@@ -898,7 +1066,9 @@ impl Composer {
                 TriggerKind::Mention if self.thread_id().is_none() && self.project.is_none() => {
                     "Pick a project to mention its files.".into()
                 }
-                TriggerKind::Mention => format!("No files or threads match “{}”", completion.trigger.query).into(),
+                TriggerKind::Mention => {
+                    format!("No files, pull requests or threads match “{}”", completion.trigger.query).into()
+                }
                 TriggerKind::Skill => match self.app.read(cx).state().provider_for(&self.config) {
                     Some(p) if p.slash_commands.is_empty() => {
                         format!("{} hasn’t reported any skills yet.", p.display_name()).into()
@@ -917,6 +1087,7 @@ impl Composer {
             let section = match item {
                 Suggestion::File(_) => "Files",
                 Suggestion::Thread { .. } => "Threads",
+                Suggestion::Link(_) => "Pull requests and issues",
                 Suggestion::Command(_) | Suggestion::Builtin(_) => "Commands",
             };
             if completion.trigger.kind == TriggerKind::Mention && previous_section != Some(section) {
@@ -941,12 +1112,11 @@ impl Composer {
                 .p_1()
                 .max_h(rems(22.))
                 .overflow_y_scroll()
-                .rounded(theme.radius_lg)
+                .map(|el| crate::ui::floating(el, cx))
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.popover)
                 .text_color(theme.popover_foreground)
-                .shadow_md()
                 .child(list)
                 .when_some(empty_note, |el, note| {
                     el.child(
@@ -971,6 +1141,13 @@ impl Composer {
                     )
                 }),
         )
+    }
+
+    /// How this composer's agent compacts on `/compact`.
+    fn compaction(&self, cx: &App) -> menu::Compaction {
+        let state = self.app.read(cx).state();
+        let listed = state.provider_for(&self.config).map(|p| p.slash_commands.as_slice()).unwrap_or_default();
+        orbit_core::provider::compaction(self.config.provider, listed)
     }
 
     fn render_suggestion(
@@ -1016,6 +1193,14 @@ impl Composer {
                     .child(div().flex_none().child(StyledText::new(name.to_owned()).with_highlights(marks)))
                     .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(folder.to_owned()))
             }
+            Suggestion::Link(link) => row
+                .child(
+                    Icon::new(if link.kind == LinkKind::PullRequest { Lucide::GitPullRequest } else { Lucide::CircleDot })
+                        .xsmall()
+                        .text_color(muted),
+                )
+                .child(div().flex_none().text_color(muted).child(link.key.clone()))
+                .child(div().flex_1().min_w_0().truncate().child(link.title.clone())),
             Suggestion::Thread { title, project, .. } => row
                 .child(Icon::new(Lucide::MessageSquare).xsmall().text_color(muted))
                 .child(div().flex_1().min_w_0().truncate().child(title.clone()))
@@ -1037,7 +1222,7 @@ impl Composer {
             Suggestion::Builtin(builtin) => row
                 .child(Icon::new(Lucide::Orbit).xsmall().text_color(muted))
                 .child(div().flex_none().font_family(theme.mono_font_family.clone()).child(format!("/{}", builtin.name())))
-                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(builtin.description())),
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(builtin.description(self.compaction(cx)))),
         }
     }
 
@@ -1080,34 +1265,8 @@ impl Composer {
             .gap_1()
             .text_xs()
             .text_color(theme.muted_foreground)
-            .map(|el| match (self.worktree_choice, self.context.clone()) {
-                (Some(worktree), _) => {
-                    let this = this.clone();
-                    el.child(
-                        Button::new("workspace-choice")
-                            .ghost()
-                            .xsmall()
-                            .icon(if worktree { Icon::new(Lucide::GitFork) } else { Icon::new(IconName::Folder) })
-                            .label(if worktree { "New worktree" } else { "Current checkout" })
-                            .dropdown_menu(move |menu, _, _| {
-                                let (a, b) = (this.clone(), this.clone());
-                                menu.item(
-                                    PopupMenuItem::new("Current checkout — work in the project folder")
-                                        .checked(!worktree)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = a.update(cx, |_, cx| cx.emit(ComposerEvent::WorktreeChosen(false)));
-                                        }),
-                                )
-                                .item(
-                                    PopupMenuItem::new("New worktree — an isolated branch and folder")
-                                        .checked(worktree)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = b.update(cx, |_, cx| cx.emit(ComposerEvent::WorktreeChosen(true)));
-                                        }),
-                                )
-                            }),
-                    )
-                }
+            .map(|el| match (self.workspace_picker.clone(), self.context.clone()) {
+                (Some(picker), _) => el.child(picker),
                 (None, Some(label)) => {
                     el.child(h_flex().gap_1().px_1p5().child(Icon::new(IconName::Folder).xsmall()).child(label))
                 }
@@ -1140,12 +1299,26 @@ impl Composer {
     }
 
     fn render_attachments(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if self.attachments.is_empty() && self.attaching == 0 {
+        if self.attachments.is_empty() && self.pending.is_empty() {
             return None;
         }
-        let mut row = h_flex().flex_wrap().gap_2().px_3().pt_3();
+        let theme = cx.theme().clone();
+        let mut row = h_flex().flex_wrap().items_center().gap_2().mb_2();
         for attachment in &self.attachments {
             let hash = attachment.hash.clone();
+            let remove = cx.listener({
+                let hash = hash.clone();
+                move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    this.attachments.retain(|a| a.hash != hash);
+                    this.schedule_draft_save(cx);
+                    cx.notify();
+                }
+            });
+            // Pictures are tiles; click one to see it whole.
+            if let Some(image) = self.thumbnails.get(&hash) {
+                row = row.child(image_tile(&hash, &attachment.name, attachment.size, image.clone(), remove, &theme));
+                continue;
+            }
             let kind = attach::context_kind(&attachment.mime);
             let description: SharedString = match (kind, self.pasted.get(&hash)) {
                 (Some(_), Some(text)) => {
@@ -1160,20 +1333,14 @@ impl Composer {
                 .small()
                 .content(
                     AttachmentContent::new()
-                        .title(AttachmentTitle::new(attachment.name.clone()))
+                        .title(AttachmentTitle::new(match kind {
+                            Some(kind) => attach::context_title(&attachment.name, kind).to_owned(),
+                            None => attachment.name.clone(),
+                        }))
                         .description(AttachmentDescription::new(description)),
                 )
-                .on_remove({
-                    let hash = hash.clone();
-                    cx.listener(move |this, _, _, cx| {
-                        this.attachments.retain(|a| a.hash != hash);
-                        this.schedule_draft_save(cx);
-                        cx.notify();
-                    })
-                });
-            if let Some(image) = self.thumbnails.get(&hash) {
-                chip = chip.media(AttachmentMedia::new().src(image.clone()));
-            } else if let Some(kind) = kind {
+                .on_remove(remove);
+            if let Some(kind) = kind {
                 chip = chip.tooltip(kind.tooltip());
             }
             if self.pasted.contains_key(&hash) {
@@ -1190,17 +1357,27 @@ impl Composer {
             }
             row = row.child(chip);
         }
-        if self.attaching > 0 {
-            row = row.child(
-                AttachmentChip::new()
-                    .id("att-storing")
-                    .small()
-                    .status(AttachmentStatus::Uploading)
-                    .content(AttachmentContent::new().title(AttachmentTitle::new(match self.attaching {
-                        1 => "Storing…".to_owned(),
-                        n => format!("Storing {n}…"),
-                    }))),
-            );
+        // Each attachment on its way: what is happening to it, or why it
+        // failed, with Retry and Remove.
+        for pending in &self.pending {
+            let id = pending.id;
+            let failed = matches!(pending.stage, attach::Stage::Failed(_));
+            let mut chip = AttachmentChip::new()
+                .id(SharedString::from(format!("att-pending-{id}")))
+                .small()
+                .status(if failed { AttachmentStatus::Failed } else { AttachmentStatus::Uploading })
+                .content(
+                    AttachmentContent::new()
+                        .title(AttachmentTitle::new(pending.name.clone()))
+                        .description(AttachmentDescription::new(pending.stage.label())),
+                )
+                .on_remove(cx.listener(move |this, _, _, cx| this.remove_pending(id, cx)));
+            if failed {
+                chip = chip
+                    .tooltip(pending.stage.label())
+                    .on_retry(cx.listener(move |this, _, _, cx| this.retry_pending(id, cx)));
+            }
+            row = row.child(chip);
         }
         Some(row)
     }
@@ -1248,63 +1425,21 @@ impl Composer {
             .into_any_element()
     }
 
-    fn render_send(&self, blocker: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
-        let has_content = self.has_text || !self.attachments.is_empty();
-        if self.running && !has_content {
-            return Button::new("stop")
-                .icon(Icon::new(IconName::Square))
-                .rounded(ButtonRounded::Size(px(999.)))
-                .tooltip("Stop (Ctrl+.)")
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::Stop)))
-                .into_any_element();
-        }
-        let (send_key, alternate_key) = settings::send_keys(cx);
-        let tooltip: SharedString = match blocker {
-            Some(reason) => reason.to_owned().into(),
-            None if self.running => {
-                let (verb, other) = follow_up_verbs(cx);
-                format!("{send_key} {verb} · {alternate_key} {other}").into()
-            }
-            None => format!("Send ({send_key}) · right-click to change the send key").into(),
-        };
-        let submit = settings::get(cx).composer.submit;
-        let mod_key = settings::mod_key();
-        div()
-            .id("send-wrap")
-            .child(
-                Button::new("send")
-                    .primary()
-                    .icon(Icon::new(IconName::ArrowUp))
-                    .rounded(ButtonRounded::Size(px(999.)))
-                    .tooltip(tooltip)
-                    .disabled(!has_content || blocker.is_some())
-                    .on_click(cx.listener(|this, _, window, cx| this.submit(false, window, cx))),
-            )
-            // A quick switch for the send key; Settings › Composer has it too.
-            .context_menu(move |menu, _, _| {
-                menu.label("Send with")
-                    .item(
-                        PopupMenuItem::new("Enter (Shift+Enter for a new line)")
-                            .checked(submit == SubmitKey::Enter)
-                            .on_click(|_, _, cx| settings::update(cx, |s| s.composer.submit = SubmitKey::Enter)),
-                    )
-                    .item(
-                        PopupMenuItem::new(format!("{mod_key}+Enter (Enter for a new line)"))
-                            .checked(submit == SubmitKey::ModEnter)
-                            .on_click(|_, _, cx| settings::update(cx, |s| s.composer.submit = SubmitKey::ModEnter)),
-                    )
-            })
-            .into_any_element()
-    }
-
     fn render_status(&self, blocker: Option<&str>, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme().clone();
         let has_content = self.has_text || !self.attachments.is_empty();
+        let agent_banner = banner::trouble_for(&self.app.read(cx).state().providers, &self.config).is_some();
         let (text, warn): (SharedString, bool) = match blocker {
             None if self.attach_error.is_some() => (self.attach_error.clone().unwrap_or_default(), true),
             // Storing is progress, not a problem.
-            Some(reason) if self.attaching > 0 => (reason.to_owned().into(), false),
+            Some(reason) if self.attaching() > 0 => (reason.to_owned().into(), false),
+            // The agent's banner says it, with what to do about it.
+            Some(_) if agent_banner => return None,
             Some(reason) if has_content => (reason.to_owned().into(), true),
+            None if has_content && self.attachments.is_empty() && self.pending_approval(cx).is_some() => {
+                let (send_key, _) = settings::send_keys(cx);
+                (format!("{send_key} declines the request; the agent reads your message as why").into(), false)
+            }
             _ if self.running && has_content => {
                 let (send_key, alternate_key) = settings::send_keys(cx);
                 let (verb, other) = follow_up_verbs(cx);
@@ -1325,11 +1460,69 @@ impl Composer {
                 .text_xs()
                 .text_color(if warn { theme.warning } else { theme.muted_foreground })
                 .when(warn, |el| el.child(Icon::new(IconName::TriangleAlert).xsmall()))
-                .when(self.attaching > 0, |el| el.child(Spinner::new().xsmall()))
+                .when(self.attaching() > 0, |el| el.child(Spinner::new().xsmall()))
                 .child(div().truncate().child(text))
                 .into_any_element(),
         )
     }
+}
+
+/// The side of an image tile in the attachment strip.
+const TILE: Pixels = px(64.);
+
+/// A picture in the attachment strip: a 64px tile, Remove in its corner,
+/// and a click that shows the picture whole.
+fn image_tile(
+    hash: &str,
+    name: &str,
+    size: u64,
+    image: Arc<Image>,
+    remove: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    theme: &gpui_kit::component::Theme,
+) -> AnyElement {
+    let title: SharedString = format!("{name} · {}", attach::size_label(size)).into();
+    let zoom = (image.clone(), title.clone());
+    div()
+        .id(SharedString::from(format!("att-tile-{hash}")))
+        .relative()
+        .flex_none()
+        .size(TILE)
+        .rounded(theme.radius_lg)
+        .overflow_hidden()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.muted)
+        .cursor_default()
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx))
+        .on_click(move |_, window, cx| show_image(zoom.0.clone(), zoom.1.clone(), window, cx))
+        .child(img(image).size_full().object_fit(ObjectFit::Cover))
+        .child(
+            div().absolute().top_1().right_1().child(
+                Button::new(SharedString::from(format!("att-remove-{hash}")))
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .rounded(ButtonRounded::Size(px(999.)))
+                    .tooltip("Remove")
+                    .accessibility_label(format!("Remove {name}"))
+                    // Removing is not zooming: the tile keeps the click.
+                    .on_click(move |event, window, cx| {
+                        cx.stop_propagation();
+                        remove(event, window, cx)
+                    }),
+            ),
+        )
+        .into_any_element()
+}
+
+/// The picture at full size, in a dialog (Escape closes it).
+fn show_image(image: Arc<Image>, title: SharedString, window: &mut Window, cx: &mut App) {
+    let size = window.viewport_size();
+    let (width, height) = (size.width * 0.8, size.height * 0.75);
+    crate::ui::open_dialog(window, cx, move |dialog, _, _| {
+        dialog.title(title.clone()).w(width).child(
+            div().h(height).w_full().child(img(image.clone()).size_full().object_fit(ObjectFit::Contain)),
+        )
+    });
 }
 
 /// A file or folder mention as an inline token: the text the agent reads
@@ -1362,9 +1555,72 @@ impl Render for Composer {
         let token_muted = theme.muted_foreground;
         let this = cx.weak_entity();
         let pill = self.model_picker.render_pill(&self.config, &self.app, window, cx);
+        let composer_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
+        // The completion list floats over what is above the box (banners,
+        // the end of the timeline) instead of pushing it up.
+        let completion = self.render_completion(cx).map(|list| {
+            div().absolute().left_0().right_0().bottom(relative(1.)).child(list)
+        });
+        let surface = v_flex()
+            .id("composer-box")
+            .w_full()
+            // It floats over the end of the timeline.
+            .map(|el| crate::ui::floating(el, cx))
+            .border_1()
+            // A soft ring while typing, so the active box is obvious.
+            .border_color(if composer_focused { theme.ring.opacity(0.55) } else { theme.input })
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_color(cx.theme().drag_border).bg(cx.theme().drop_target))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.drop_paths(paths.paths().to_vec(), window, cx)))
+            .bg(theme.popover)
+            .pt_4()
+            .px_4()
+            .pb_2()
+            .children(self.render_attachments(cx))
+            .children(crate::voice::pill_for(self.input.entity_id(), cx))
+            .child(
+                Textarea::new(&self.input)
+                    .appearance(false)
+                    .on_paste(move |item, window, cx| this.update(cx, |this, cx| this.paste(item, window, cx)).unwrap_or(false))
+                    .token(move |token, _, _| {
+                        let id = token.token().id();
+                        let icon = if id.starts_with("skill:") {
+                            Icon::new(Lucide::Sparkles)
+                        } else if id.ends_with('/') {
+                            Icon::new(IconName::Folder)
+                        } else {
+                            Icon::new(IconName::File)
+                        };
+                        InputToken::new(token).icon(icon.text_color(token_muted))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .mt_2()
+                    // Ghost buttons line their icons up with the text.
+                    .ml(px(-6.))
+                    .gap_1()
+                    .child(
+                        Button::new("attach")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(Lucide::Paperclip))
+                            .tooltip("Attach files… (or drop or paste them)")
+                            .on_click(cx.listener(|this, _, window, cx| this.attach_files(window, cx))),
+                    )
+                    .children(self.render_plan_toggle(cx))
+                    .children(self.race.clone())
+                    .child(div().flex_1())
+                    .children(self.render_status(blocker.as_deref(), cx))
+                    .child(pill)
+                    .child(self.render_mic(cx))
+                    .child(self.render_send(blocker.as_deref(), window, cx)),
+            );
         v_flex()
             .w_full()
-            .key_context("Composer")
+            // `draft`: Home's composer, the only one a background send
+            // applies to, so its key stays free elsewhere (a tile's
+            // maximize, in a thread).
+            .key_context(if self.thread_id().is_none() { DRAFT_CONTEXT } else { "Composer" })
             .capture_action(cx.listener(Self::on_move_up))
             .capture_action(cx.listener(Self::on_move_down))
             .capture_action(cx.listener(Self::on_enter_action))
@@ -1373,69 +1629,16 @@ impl Render for Composer {
             .on_action(cx.listener(Self::on_paste_as_text))
             .on_action(cx.listener(Self::on_edit_last_queued))
             .on_action(cx.listener(Self::on_cycle_effort))
+            .on_action(cx.listener(Self::on_increase_effort))
+            .on_action(cx.listener(Self::on_decrease_effort))
             .on_action(cx.listener(Self::on_open_model_picker))
             .on_action(cx.listener(Self::on_send_alternate))
-            .children(self.render_completion(cx))
-            .child(
-                v_flex()
-                    .id("composer-box")
-                    .w_full()
-                    .rounded(theme.radius_lg)
-                    .border_1()
-                    .border_color(theme.input)
-                    .drag_over::<ExternalPaths>(|style, _, _, cx| {
-                        style.border_color(cx.theme().drag_border).bg(cx.theme().drop_target)
-                    })
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                        this.drop_paths(paths.paths().to_vec(), window, cx)
-                    }))
-                    .bg(theme.popover)
-                    .shadow_sm()
-                    .children(self.render_attachments(cx))
-                    .children(crate::voice::pill_for(self.input.entity_id(), cx))
-                    .child(
-                        div().px_3().pt_3().child(
-                            Textarea::new(&self.input)
-                                .appearance(false)
-                                .on_paste(move |item, window, cx| {
-                                    this.update(cx, |this, cx| this.paste(item, window, cx)).unwrap_or(false)
-                                })
-                                .token(move |token, _, _| {
-                                    let id = token.token().id();
-                                    let icon = if id.starts_with("skill:") {
-                                        Icon::new(Lucide::Sparkles)
-                                    } else if id.ends_with('/') {
-                                        Icon::new(IconName::Folder)
-                                    } else {
-                                        Icon::new(IconName::File)
-                                    };
-                                    InputToken::new(token).icon(icon.text_color(token_muted))
-                                }),
-                        ),
-                    )
-                    .child(
-                        h_flex()
-                            .px_2()
-                            .pt_1()
-                            .pb_2()
-                            .gap_1()
-                            .child(
-                                Button::new("attach")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(Lucide::Paperclip))
-                                    .tooltip("Attach files… (or drop or paste them)")
-                                    .on_click(cx.listener(|this, _, window, cx| this.attach_files(window, cx))),
-                            )
-                            .children(self.render_plan_toggle(cx))
-                            .children(self.race.clone())
-                            .child(div().flex_1())
-                            .children(self.render_status(blocker.as_deref(), cx))
-                            .child(pill)
-                            .child(self.render_mic(cx))
-                            .child(self.render_send(blocker.as_deref(), cx)),
-                    ),
-            )
+            .on_action(cx.listener(Self::on_send_background))
+            // The primary button shows what a click does with the modifier
+            // held, so it redraws when the modifier changes.
+            .on_modifiers_changed(cx.listener(|_, _: &ModifiersChangedEvent, _, cx| cx.notify()))
+            .children(self.render_own_banners(cx))
+            .child(div().relative().w_full().child(surface).children(completion))
             .child(self.render_context_bar(cx))
     }
 }

@@ -299,7 +299,7 @@ impl Orchestrator {
             timeline.items().iter().rev().any(|i| matches!(&i.body, ItemBody::TurnEnd(s) if i.turn == turn && !s.interrupted))
         });
         if !was_loaded && !self.open.contains(&thread) {
-            self.store.unload_timeline(thread);
+            self.unload_timeline(thread);
         }
         clean
     }
@@ -705,7 +705,7 @@ impl Orchestrator {
         }
         let busy = self.runtimes.get(&thread).is_some_and(|r| r.turn.is_some());
         if !was_loaded && !busy && !self.open.contains(&thread) {
-            self.store.unload_timeline(thread);
+            self.unload_timeline(thread);
         }
         (shorten(summary.trim(), SUMMARY_CHARS), changed)
     }

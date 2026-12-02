@@ -22,6 +22,8 @@ gpui_kit::actions!(
         ToggleReview,
         OpenSettings,
         AddProject,
+        /// Opens the thread's folder in the preferred editor.
+        OpenInEditor,
         StopTurn,
         NextThread,
         PreviousThread,
@@ -46,6 +48,8 @@ gpui_kit::actions!(
         RunCommand,
         /// The palette in message-search mode (`#`).
         SearchMessages,
+        /// The palette searching the text of the project's files (`%`).
+        SearchContents,
         // The current thread.
         RenameThread,
         SettleThread,
@@ -72,6 +76,39 @@ gpui_kit::actions!(
         DeckSnooze,
         DeckSettle,
         DeckOpen,
+        /// Moves focus to the next region: the sidebar, the timeline, the
+        /// composer, then each open side panel (F6).
+        FocusNextRegion,
+        /// Moves focus to the previous region (Shift+F6).
+        FocusPreviousRegion,
+        /// Opens, expands or toggles the focused row or card (Enter, Space).
+        ActivateRow,
+        /// Undoes the latest settle, snooze, archive, unpin or discarded
+        /// draft while its notice shows.
+        UndoLast,
+        /// Back and forward through the places visited (threads, Inbox,
+        /// Fleet, Settings…).
+        GoBack,
+        GoForward,
+        /// A new thread in the open thread's project.
+        NewThreadHere,
+        /// A new thread without a project, in a scratch folder.
+        NewThreadWithoutProject,
+        /// The focused sidebar row's menu (Shift+F10, the Menu key).
+        ShowRowMenu,
+        /// Moves focus to the sidebar's next or previous row.
+        NextRow,
+        PreviousRow,
+        /// Finds text in the files of the open thread's project.
+        SearchInFiles,
+        /// Focuses the search box of Settings (`/`, mod+F).
+        FocusSettingsSearch,
+        /// The palette's theme list, previewing the highlighted theme.
+        ChangeTheme,
+        /// The color scheme in turn: System, Light, Dark.
+        CycleAppearance,
+        /// Opens or closes the theme editor on the theme showing.
+        ToggleThemeEditor,
     ]
 );
 
@@ -98,11 +135,17 @@ pub struct OpenThreadBeside {
 }
 
 /// Where a binding applies. Deck letters and `?` never fire while a text
-/// field or the terminal has focus.
+/// field, the terminal or a preview page (`orbit_browser::PAGE_CONTEXT`,
+/// which types into its own fields) has focus.
 pub const IN_WORKSPACE: Option<&str> = Some("Workspace");
-const OUTSIDE_TEXT: Option<&str> = Some("Workspace && !Input && !Terminal");
+const OUTSIDE_TEXT: Option<&str> = Some("Workspace && !Input && !Terminal && !BrowserPage");
 const IN_DECK: Option<&str> = Some("Deck && !Input");
 const IN_TILES: Option<&str> = Some("Tiles");
+/// A focused row or card ([`crate::ui::focusable_row`]).
+const ON_ROW: Option<&str> = Some(crate::ui::ROW_CONTEXT);
+/// A focused row of the sidebar.
+const ON_SIDEBAR_ROW: Option<&str> = Some("Sidebar > FocusRow");
+const OUTSIDE_TERMINAL: Option<&str> = Some("Workspace && !Terminal");
 
 /// One default binding: keystrokes (with `mod`), command and context.
 pub struct DefaultBinding {
@@ -123,12 +166,18 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("mod-shift-p", OpenPalette, None),
         bind("mod-k", OpenPalette, None),
         bind("mod-i", GoInbox, None),
-        bind("mod-shift-f", GoFleet, None),
+        bind("mod-alt-f", GoFleet, None),
+        bind("mod-shift-f", SearchContents, None),
         bind("mod-shift-u", GoAutomations, None),
         bind("mod-b", ToggleSidebar, None),
         bind("mod-r", ToggleReview, IN_WORKSPACE),
         bind("mod-,", OpenSettings, None),
-        bind("mod-o", AddProject, None),
+        // `mod-o` opens the thread in the editor, as in T3 Code and most
+        // editors' "open"; `mod-shift-o` adds a project (inside the preview
+        // browser the same chord opens the page in the system browser: the
+        // deeper context wins there).
+        bind("mod-o", OpenInEditor, IN_WORKSPACE),
+        bind("mod-shift-o", AddProject, IN_WORKSPACE),
         bind("mod-.", StopTurn, IN_WORKSPACE),
         bind("ctrl-tab", NextThread, None),
         bind("ctrl-shift-tab", PreviousThread, None),
@@ -144,6 +193,8 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("mod--", ZoomOut, None),
         bind("mod-0", ResetZoom, None),
         bind("escape", CloseSettings, Some("SettingsPage")),
+        bind("/", FocusSettingsSearch, Some("SettingsPage && !Input")),
+        bind("mod-f", FocusSettingsSearch, Some("SettingsPage")),
         bind("mod-shift-enter", SendAlternate, Some("Composer")),
         bind("shift-/", ShowShortcuts, OUTSIDE_TEXT),
         bind("mod-/", ShowShortcuts, None),
@@ -152,6 +203,27 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("mod-alt-p", PinThread, IN_WORKSPACE),
         bind("mod-shift-\\", OpenBeside, IN_WORKSPACE),
         bind("escape", ClearSelection, OUTSIDE_TEXT),
+        bind("mod-z", UndoLast, OUTSIDE_TEXT),
+        bind("mod-shift-n", NewThreadHere, None),
+        bind("mod-alt-n", NewThreadWithoutProject, None),
+        bind("alt-left", GoBack, OUTSIDE_TEXT),
+        bind("alt-right", GoForward, OUTSIDE_TEXT),
+        bind("mod-[", GoBack, OUTSIDE_TERMINAL),
+        bind("mod-]", GoForward, OUTSIDE_TERMINAL),
+        bind("mod-shift-h", SearchInFiles, None),
+        bind("mod-alt-a", ChangeTheme, None),
+        bind("mod-alt-shift-a", CycleAppearance, None),
+        bind("mod-alt-shift-t", ToggleThemeEditor, None),
+        // The sidebar's rows.
+        bind("shift-f10", ShowRowMenu, ON_SIDEBAR_ROW),
+        bind("menu", ShowRowMenu, ON_SIDEBAR_ROW),
+        bind("down", NextRow, ON_SIDEBAR_ROW),
+        bind("up", PreviousRow, ON_SIDEBAR_ROW),
+        // Regions and focused rows.
+        bind("f6", FocusNextRegion, None),
+        bind("shift-f6", FocusPreviousRegion, None),
+        bind("enter", ActivateRow, ON_ROW),
+        bind("space", ActivateRow, ON_ROW),
         // Tiles.
         bind("mod-w", CloseTile, IN_TILES),
         bind("mod-alt-enter", MaximizeTile, IN_TILES),
@@ -206,6 +278,13 @@ mod tests {
         // `mod--` is zoom out: the trailing `-` is the key.
         assert!(expand_mod("mod--").ends_with("--"));
         assert_eq!(expand_mod("ctrl-tab"), "ctrl-tab");
+    }
+
+    #[test]
+    fn plain_keys_stay_out_of_preview_pages() {
+        // `?`, Escape, F2 and Ctrl+Z belong to a page's own fields while it has the keyboard.
+        let page = format!("!{}", orbit_browser::PAGE_CONTEXT);
+        assert!(super::OUTSIDE_TEXT.is_some_and(|context| context.contains(&page)));
     }
 
     #[test]

@@ -632,7 +632,7 @@ impl Orchestrator {
             })
             .unwrap_or_default();
         if !was_loaded && !self.open.contains(&thread) && self.runtimes.get(&thread).is_none_or(|r| r.turn.is_none()) {
-            self.store.unload_timeline(thread);
+            self.unload_timeline(thread);
         }
         reply
     }
@@ -1046,7 +1046,7 @@ impl Orchestrator {
             })
             .unwrap_or(0);
         if !was_loaded && !self.open.contains(&thread) && self.runtimes.get(&thread).is_none_or(|r| r.turn.is_none()) {
-            self.store.unload_timeline(thread);
+            self.unload_timeline(thread);
         }
         total
     }

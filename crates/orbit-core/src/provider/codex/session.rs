@@ -91,6 +91,8 @@ enum Call {
     RateLimits,
     ThreadOpen(Open),
     TurnStart { seq: u64 },
+    /// `thread/compact/start`, which runs as the turn `seq`.
+    Compact { seq: u64 },
     Steer(Prompt),
     Interrupt,
 }
@@ -110,6 +112,7 @@ impl Call {
             Call::ThreadOpen(Open::Resume) => "thread/resume",
             Call::ThreadOpen(Open::Fork) => "thread/fork",
             Call::TurnStart { .. } => "turn/start",
+            Call::Compact { .. } => "thread/compact/start",
             _ => "request",
         }
     }
@@ -132,6 +135,22 @@ struct ActiveTurn {
     steer_waiting: Vec<Prompt>,
 }
 
+impl ActiveTurn {
+    fn new(seq: u64, turn_id: Option<String>) -> Self {
+        Self {
+            seq,
+            turn_id,
+            started: Instant::now(),
+            usage: Usage::default(),
+            interrupt_pending: false,
+            interrupt_deadline: None,
+            failure: None,
+            plan: None,
+            steer_waiting: Vec::new(),
+        }
+    }
+}
+
 /// A request shown to the user, keyed by its `provider_ref`.
 struct Pending {
     raw_id: String,
@@ -139,7 +158,8 @@ struct Pending {
 }
 
 enum PendingKind {
-    Command,
+    /// `amendment`: the command prefix Codex offers to allow from now on.
+    Command { amendment: Option<Vec<String>> },
     FileChange,
     Permissions { requested: String },
     Elicitation { url: bool },
@@ -378,7 +398,9 @@ impl Session {
             self.start_turn(conn, prompt);
             return;
         };
-        if !steer || !self.steer_supported {
+        // `/compact` runs as a turn of its own, after this one.
+        let compact = super::super::compact_command(&prompt.text, &prompt.attachments).is_some();
+        if !steer || !self.steer_supported || compact {
             self.queue.push_back(prompt);
             return;
         }
@@ -420,6 +442,11 @@ impl Session {
         if prompt.uuid.is_some() {
             // The user moved on instead of answering a plan offer.
             self.withdraw_requests(true);
+            if let Some(rest) = super::super::compact_command(&prompt.text, &prompt.attachments) {
+                let dropped = (!rest.is_empty()).then(|| super::super::compact_instructions_dropped("Codex"));
+                self.start_compaction(conn, prompt.uuid, dropped);
+                return;
+            }
         }
         let Some(thread_id) = self.thread_id.as_deref() else { return };
         let config = &self.spec.config;
@@ -456,18 +483,24 @@ impl Session {
         self.turn_seq += 1;
         let seq = self.turn_seq;
         self.calls.insert(id, (Call::TurnStart { seq }, Some(Instant::now() + REQUEST_TIMEOUT)));
-        self.turn = Some(ActiveTurn {
-            seq,
-            turn_id: None,
-            started: Instant::now(),
-            usage: Usage::default(),
-            interrupt_pending: false,
-            interrupt_deadline: None,
-            failure: None,
-            plan: None,
-            steer_waiting: Vec::new(),
-        });
+        self.turn = Some(ActiveTurn::new(seq, None));
         self.emit(AgentEvent::TurnStarted { prompt: prompt.uuid });
+    }
+
+    /// `/compact`: Codex summarizes the thread in a turn of its own
+    /// (`turn/started`, a `contextCompaction` item, `turn/completed`).
+    fn start_compaction(&mut self, conn: &mut Connection, uuid: Option<String>, dropped: Option<String>) {
+        let Some(thread_id) = self.thread_id.as_deref() else { return };
+        let id = conn.request("thread/compact/start", &json!({ "threadId": thread_id }));
+        self.turn_seq += 1;
+        let seq = self.turn_seq;
+        self.calls.insert(id, (Call::Compact { seq }, Some(Instant::now() + REQUEST_TIMEOUT)));
+        self.turn = Some(ActiveTurn::new(seq, None));
+        self.emit(AgentEvent::TurnStarted { prompt: uuid });
+        self.emit(AgentEvent::Compacting(true));
+        if let Some(text) = dropped {
+            self.emit(AgentEvent::Notice { level: NoticeLevel::Info, text });
+        }
     }
 
     fn interrupt(&mut self, conn: &mut Connection) {
@@ -520,7 +553,7 @@ impl Session {
         {
             let provider_ref = self.new_ref();
             self.requests.insert(provider_ref.clone(), Pending { raw_id: String::new(), kind: PendingKind::Plan });
-            self.emit(AgentEvent::Request { provider_ref, kind: RequestKind::Plan { plan } });
+            self.emit(AgentEvent::Request { provider_ref, kind: RequestKind::Plan { plan }, choices: Vec::new() });
         }
         self.start_next(conn);
     }
@@ -554,15 +587,30 @@ impl Session {
             Decision::Deny { feedback } | Decision::Answer { text: feedback } => feedback.trim().to_owned(),
             _ => String::new(),
         };
+        // A choice of Codex's own carries its decision as its id.
+        let decision = match decision {
+            Decision::Choose { id } => match id.as_str() {
+                "accept" => Decision::Allow,
+                "acceptForSession" => Decision::AllowForSession,
+                "amend" => Decision::AllowAlways,
+                "cancel" => Decision::Cancel,
+                _ => Decision::Deny { feedback: String::new() },
+            },
+            d => d,
+        };
+        let allows = matches!(decision, Decision::Allow | Decision::AllowForSession | Decision::AllowAlways);
         match pending.kind {
-            PendingKind::Command | PendingKind::FileChange => {
-                let decision = match decision {
-                    Decision::Allow => "accept",
-                    Decision::AllowForSession => "acceptForSession",
-                    Decision::Deny { .. } | Decision::Answer { .. } => "decline",
-                };
-                conn.respond(&pending.raw_id, &format!("{{\"decision\":\"{decision}\"}}"));
-                if decision == "decline" && !feedback.is_empty() {
+            PendingKind::Command { amendment } => {
+                let answer = approval_answer(&decision, amendment.as_deref());
+                conn.respond(&pending.raw_id, &format!("{{\"decision\":{answer}}}"));
+                if answer == "\"decline\"" && !feedback.is_empty() {
+                    self.prompt(conn, Prompt { uuid: None, text: feedback, attachments: Vec::new() }, true);
+                }
+            }
+            PendingKind::FileChange => {
+                let answer = approval_answer(&decision, None);
+                conn.respond(&pending.raw_id, &format!("{{\"decision\":{answer}}}"));
+                if answer == "\"decline\"" && !feedback.is_empty() {
                     // Codex's decline carries no reason; tell the model why.
                     self.prompt(conn, Prompt { uuid: None, text: feedback, attachments: Vec::new() }, true);
                 }
@@ -570,15 +618,18 @@ impl Session {
             PendingKind::Permissions { requested } => {
                 let result = match decision {
                     Decision::Allow => format!("{{\"permissions\":{requested},\"scope\":\"turn\"}}"),
-                    Decision::AllowForSession => format!("{{\"permissions\":{requested},\"scope\":\"session\"}}"),
+                    Decision::AllowForSession | Decision::AllowAlways => {
+                        format!("{{\"permissions\":{requested},\"scope\":\"session\"}}")
+                    }
                     _ => "{\"permissions\":{},\"scope\":\"turn\"}".to_owned(),
                 };
                 conn.respond(&pending.raw_id, &result);
             }
             PendingKind::Elicitation { url } => {
                 let result = match decision {
-                    Decision::Allow | Decision::AllowForSession if url => "{\"action\":\"accept\"}",
-                    Decision::Allow | Decision::AllowForSession => "{\"action\":\"accept\",\"content\":{}}",
+                    _ if allows && url => "{\"action\":\"accept\"}",
+                    _ if allows => "{\"action\":\"accept\",\"content\":{}}",
+                    Decision::Cancel => "{\"action\":\"cancel\"}",
                     // A declined URL is remembered as a site denial; cancel
                     // leaves no trace.
                     _ if url => "{\"action\":\"cancel\"}",
@@ -604,7 +655,7 @@ impl Session {
                 }
             }
             PendingKind::Plan => match decision {
-                Decision::Allow | Decision::AllowForSession => {
+                _ if allows => {
                     self.mode_override = Some(Mode::Build);
                     self.prompt(conn, Prompt { uuid: None, text: "Implement the plan.".into(), attachments: Vec::new() }, false);
                 }
@@ -618,8 +669,9 @@ impl Session {
 
     fn ask(&mut self, raw_id: &str, kind: PendingKind, request: RequestKind) {
         let provider_ref = self.new_ref();
+        let choices = approval_choices(&kind);
         self.requests.insert(provider_ref.clone(), Pending { raw_id: raw_id.to_owned(), kind });
-        self.emit(AgentEvent::Request { provider_ref, kind: request });
+        self.emit(AgentEvent::Request { provider_ref, kind: request, choices });
     }
 
     fn on_server_request(&mut self, conn: &mut Connection, method: &str, raw_id: &str, params: &str) {
@@ -644,7 +696,8 @@ impl Session {
                     _ => String::new(),
                 };
                 let cwd = p.cwd.unwrap_or_else(|| self.spec.cwd.display().to_string());
-                self.ask(raw_id, PendingKind::Command, RequestKind::Command { command, cwd, reason });
+                let amendment = p.proposed_execpolicy_amendment.filter(|a| !a.is_empty());
+                self.ask(raw_id, PendingKind::Command { amendment }, RequestKind::Command { command, cwd, reason });
             }
             "item/fileChange/requestApproval" => {
                 let Ok(p) = sonic_rs::from_str::<FileApprovalParams>(params) else {
@@ -675,13 +728,10 @@ impl Session {
                 let group = self.next_ref;
                 self.groups.insert(group, QuestionGroup { raw_id: raw_id.to_owned(), remaining: questions.len(), answers: Vec::new() });
                 for q in questions {
-                    let question = if q.header.is_empty() || q.question.starts_with(&q.header) {
-                        q.question
-                    } else {
-                        format!("{}: {}", q.header, q.question)
-                    };
                     let options = q.options.unwrap_or_default().into_iter().map(|o| QuestionOption::new(o.label, o.description)).collect();
-                    self.ask(raw_id, PendingKind::Question { group, question_id: q.id }, RequestKind::Question { question, options, multi_select: false });
+                    let header = q.header.trim().to_owned();
+                    let kind = RequestKind::Question { header, question: q.question, options, multi_select: false };
+                    self.ask(raw_id, PendingKind::Question { group, question_id: q.id }, kind);
                 }
             }
             "mcpServer/elicitation/request" => {
@@ -807,6 +857,19 @@ impl Session {
             }
             Call::ThreadOpen(kind) => return self.on_thread_open(conn, kind, result),
             Call::TurnStart { seq } => self.on_turn_start(conn, seq, result),
+            Call::Compact { seq } => {
+                // The turn's id and end arrive as notifications.
+                if let Err(err) = result
+                    && self.turn.as_ref().is_some_and(|t| t.seq == seq)
+                {
+                    let message = if err.code == METHOD_NOT_FOUND {
+                        "This version of Codex can’t compact on request. Update Codex to use /compact.".to_owned()
+                    } else {
+                        format!("Codex couldn’t compact the conversation: {}", err.message)
+                    };
+                    self.finish_turn(conn, TurnOutcome::Failed { message }, Some(0));
+                }
+            }
             Call::Steer(prompt) => match result {
                 Ok(_) => {
                     if let Some(uuid) = prompt.uuid {
@@ -1040,17 +1103,7 @@ impl Session {
                     None => {
                         // A turn Codex started by itself.
                         self.turn_seq += 1;
-                        self.turn = Some(ActiveTurn {
-                            seq: self.turn_seq,
-                            turn_id: Some(id),
-                            started: Instant::now(),
-                            usage: Usage::default(),
-                            interrupt_pending: false,
-                            interrupt_deadline: None,
-                            failure: None,
-                            plan: None,
-                            steer_waiting: Vec::new(),
-                        });
+                        self.turn = Some(ActiveTurn::new(self.turn_seq, Some(id)));
                         self.emit(AgentEvent::TurnStarted { prompt: None });
                     }
                 }
@@ -1173,6 +1226,7 @@ impl Session {
                     self.item_commands.insert(head.id.clone(), item.command);
                 }
             }
+            "contextCompaction" => self.emit(AgentEvent::Compacting(true)),
             _ => {}
         }
         if let Some(call) = map::tool_call(head, raw)
@@ -1209,6 +1263,7 @@ impl Session {
                 }
             }
             "contextCompaction" => {
+                self.emit(AgentEvent::Compacting(false));
                 self.emit(AgentEvent::Notice { level: NoticeLevel::Info, text: "Codex compacted the conversation to free context.".into() })
             }
             _ => {
@@ -1325,4 +1380,69 @@ fn user_input(prompt: &Prompt) -> Vec<Input<'_>> {
     let mut input = vec![Input::Text { text }];
     input.extend(images);
     input
+}
+
+/// Codex's answer to a command or file approval: `accept`,
+/// `acceptForSession`, the execpolicy amendment (always allow the offered
+/// prefix), `decline` (the turn goes on) or `cancel` (the turn stops).
+fn approval_answer(decision: &Decision, amendment: Option<&[String]>) -> String {
+    match (decision, amendment) {
+        (Decision::Allow, _) => "\"accept\"".to_owned(),
+        (Decision::AllowAlways, Some(prefix)) => {
+            let prefix = sonic_rs::to_string(prefix).unwrap_or_else(|_| "[]".into());
+            format!("{{\"acceptWithExecpolicyAmendment\":{{\"execpolicy_amendment\":{prefix}}}}}")
+        }
+        (Decision::AllowForSession | Decision::AllowAlways, _) => "\"acceptForSession\"".to_owned(),
+        (Decision::Cancel, _) => "\"cancel\"".to_owned(),
+        _ => "\"decline\"".to_owned(),
+    }
+}
+
+/// The answers Codex offers for a request, in its order; none for the
+/// requests it answers with a form (questions, permissions, elicitations).
+fn approval_choices(kind: &PendingKind) -> Vec<RequestChoice> {
+    let amendment = match kind {
+        PendingKind::Command { amendment } => amendment.as_deref(),
+        PendingKind::FileChange => None,
+        _ => return Vec::new(),
+    };
+    let mut choices = vec![
+        RequestChoice::new("accept", "Allow", ChoiceKind::Allow),
+        RequestChoice::new("acceptForSession", "Allow for this session", ChoiceKind::AllowForSession),
+    ];
+    if let Some(prefix) = amendment {
+        choices.push(RequestChoice::new("amend", format!("Always allow `{}`", prefix.join(" ")), ChoiceKind::AllowAlways));
+    }
+    choices.push(RequestChoice::new("decline", "Deny", ChoiceKind::Deny));
+    choices.push(RequestChoice::new("cancel", "Deny and stop", ChoiceKind::Cancel));
+    choices
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn decisions_map_to_codex_answers() {
+        let prefix = vec!["npm".to_owned(), "test".to_owned()];
+        assert_eq!(approval_answer(&Decision::Allow, None), "\"accept\"");
+        assert_eq!(approval_answer(&Decision::AllowForSession, None), "\"acceptForSession\"");
+        assert_eq!(approval_answer(&Decision::AllowAlways, None), "\"acceptForSession\"", "nothing to keep: the session");
+        assert_eq!(
+            approval_answer(&Decision::AllowAlways, Some(&prefix)),
+            "{\"acceptWithExecpolicyAmendment\":{\"execpolicy_amendment\":[\"npm\",\"test\"]}}"
+        );
+        assert_eq!(approval_answer(&Decision::Deny { feedback: String::new() }, None), "\"decline\"");
+        assert_eq!(approval_answer(&Decision::Cancel, None), "\"cancel\"");
+    }
+
+    #[test]
+    fn commands_offer_always_only_with_a_prefix() {
+        let ids = |kind: &PendingKind| approval_choices(kind).into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(&PendingKind::FileChange), ["accept", "acceptForSession", "decline", "cancel"]);
+        let amended = PendingKind::Command { amendment: Some(vec!["npm".into(), "test".into()]) };
+        assert_eq!(ids(&amended), ["accept", "acceptForSession", "amend", "decline", "cancel"]);
+        assert_eq!(approval_choices(&amended)[2].label, "Always allow `npm test`");
+        assert!(approval_choices(&PendingKind::Plan).is_empty());
+    }
 }

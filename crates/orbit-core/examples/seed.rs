@@ -36,6 +36,11 @@ fn main() {
     let project_dir = args.next().unwrap_or_else(|| std::env::current_dir().unwrap().display().to_string());
     let mut store = Store::open(&dir).expect("open store");
     let now = now_ms();
+    // A fixture never starts real agents: its running thread stays as seeded
+    // instead of being continued at every launch (`engine/resume.rs`).
+    let mut settings = store.settings().clone();
+    settings.sessions.resume_after_restart = false;
+    store.commit(Event::SettingsChanged(Box::new(settings))).unwrap();
 
     let project = Project {
         id: ProjectId::new(),
@@ -132,9 +137,11 @@ fn main() {
             (
                 ItemId::new(),
                 AgentRequest {
+                    choices: Vec::new(),
                     id: RequestId::new(),
                     provider_ref: format!("q#{i}"),
                     kind: RequestKind::Question {
+                        header: String::new(),
                         question: (*q).into(),
                         options: options.iter().map(|(label, description)| QuestionOption::new(*label, *description)).collect(),
                         multi_select: *multi,
@@ -165,6 +172,11 @@ fn main() {
     for (i, title) in ["Rename the settings keys", "Spike: SQLite vs append log", "Dark mode contrast pass"].iter().enumerate() {
         thread(title, &project, 600 + i as u64 * 300, &|t| t.settled_ms = Some(now));
     }
+    // A Codex thread, for what differs by agent (how /compact is offered).
+    let codex = thread("Make the release script fail fast", &web, 55, &|t| {
+        t.config.provider = ProviderKind::Codex;
+        t.config.model = "gpt-5-codex".into();
+    });
 
     // A rich timeline on the main thread.
     let items = vec![
@@ -289,13 +301,72 @@ fn main() {
         store.commit(Event::ItemUpserted { thread: limited.id, item: Box::new(item) }).unwrap();
     }
 
-    // `SEED_FOCUS=main|questions|failed|limited` makes that thread the latest, for
-    // `ORBIT_DEBUG_ROUTE=latest`.
+    // The Codex thread.
+    let codex_items = vec![
+        item(1, ItemBody::User(UserMessage { text: "The release script keeps going after a failed build. Make it stop at the first error.".into(), ..Default::default() })),
+        item(1, ItemBody::Assistant { text: "Added `set -euo pipefail` and a trap that prints the failing step. A failed build now stops the release before anything is tagged.".into() }),
+        item(1, ItemBody::TurnEnd(TurnSummary { duration_ms: 31_000, ..Default::default() })),
+    ];
+    for item in codex_items {
+        store.commit(Event::ItemUpserted { thread: codex.id, item: Box::new(item) }).unwrap();
+    }
+
+    // Side chats of the main thread: one answered, one asking to run a
+    // command (`ORBIT_DEBUG_DEMO=attention` gives it its request back after
+    // a start), and an automation that continues the thread. Deleting it
+    // names all three.
+    let side = |title: &str, minutes_ago: u64, f: &dyn Fn(&mut Thread)| {
+        let mut t = Thread {
+            id: ThreadId::new(),
+            project: main.project,
+            title: title.into(),
+            config: main.config.clone(),
+            workspace: main.workspace.clone(),
+            created_ms: now - minutes_ago * 60_000,
+            updated_ms: now - minutes_ago * 60_000,
+            parent: Some(main.id),
+            side: true,
+            turns: 1,
+            ..Default::default()
+        };
+        f(&mut t);
+        t
+    };
+    let answered = side("Why a 64 KB ring buffer?", 30, &|_| {});
+    let asking = side("Does the benchmark cover CRLF input?", 2, &|t| t.status = ThreadStatus::Waiting);
+    for (t, question, answer) in [
+        (&answered, "Why a 64 KB ring buffer and not 16?", "It fits the largest token in the corpus with room to spare."),
+        (&asking, "Does the benchmark cover files with CRLF line endings?", "Let me check by running it on a converted copy."),
+    ] {
+        store.commit(Event::ThreadUpserted(Box::new(t.clone()))).unwrap();
+        store.commit(Event::ItemUpserted { thread: t.id, item: Box::new(item(1, ItemBody::User(UserMessage { text: question.into(), ..Default::default() }))) }).unwrap();
+        store.commit(Event::ItemUpserted { thread: t.id, item: Box::new(item(1, ItemBody::Assistant { text: answer.into() })) }).unwrap();
+    }
+    let nightly = Automation {
+        id: AutomationId::new(),
+        spec: AutomationSpec {
+            name: "Nightly tokenizer benchmark".into(),
+            project: Some(project.id),
+            target: RunTarget::Thread(main.id),
+            prompt: "Run the tokenizer benchmark and compare it with yesterday's numbers.".into(),
+            triggers: vec![Trigger::Cron { expr: "0 3 * * *".into(), tz: String::new() }],
+            ..Default::default()
+        },
+        paused: false,
+        state: Default::default(),
+        created_ms: now - 86_400_000,
+        updated_ms: now - 86_400_000,
+    };
+    store.commit(Event::AutomationUpserted(Box::new(nightly))).unwrap();
+
+    // `SEED_FOCUS=main|questions|failed|limited|codex` makes that thread the
+    // latest, for `ORBIT_DEBUG_ROUTE=latest`.
     let focus = match std::env::var("SEED_FOCUS").as_deref() {
         Ok("main") => Some(main),
         Ok("questions") => Some(waiting),
         Ok("failed") => Some(failed),
         Ok("limited") => Some(limited),
+        Ok("codex") => Some(codex),
         _ => None,
     };
     if let Some(mut t) = focus {

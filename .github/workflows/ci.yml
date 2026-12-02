@@ -77,17 +77,11 @@ jobs:
         run: cargo test --workspace --locked --no-fail-fast
 
   build:
-    name: Release build (${{ matrix.os }})
+    name: Release bundle (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            exe: orbit-desktop.exe
-          - os: ubuntu-latest
-            exe: orbit-desktop
-          - os: macos-latest
-            exe: orbit-desktop
+        os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -110,11 +104,20 @@ jobs:
           key: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Build orbit-desktop and orbit
-        run: cargo build --release --locked -p orbit-app --bin orbit-desktop -p orbit-cli --bin orbit
+      # The same bundling as a release, so a packaging regression (a missing
+      # orbit-hook, say) fails here rather than at release time. The scripts
+      # unpack the finished archive and check every executable is in it.
+      - name: Bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/bundle.ps1 -Out dist
+
+      - name: Bundle (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: scripts/bundle.sh --out dist
 
       - uses: actions/upload-artifact@v4
         with:
           name: orbit-${{ runner.os }}-${{ runner.arch }}
-          path: target/release/${{ matrix.exe }}
+          path: dist/*
           if-no-files-found: error
