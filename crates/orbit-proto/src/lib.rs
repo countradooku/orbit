@@ -152,6 +152,8 @@ pub use workspace::*;
 /// (projects, thread views, thread lifecycle and worktrees, composer,
 /// sidebar, files and viewer, verify and mark, models and app shell, pull
 /// requests and issues, remote and workflows), one step each from 35.
+/// The file preview package adds `FileBody::Text::not_utf8`; it leaves the
+/// number to the merge.
 pub const PROTOCOL_VERSION: u16 = 45;
 
 /// WebSocket subprotocol name negotiated during the upgrade.

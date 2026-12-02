@@ -114,7 +114,7 @@ fn files_are_read_and_listed_inside_the_workspace_only() {
     else {
         panic!()
     };
-    assert_eq!(file.body, FileBody::Text { text: "fn main() {}\n".into(), truncated: false });
+    assert_eq!(file.body, FileBody::Text { text: "fn main() {}\n".into(), truncated: false, not_utf8: false });
     let refused = workspace(&h, WorkspaceCommand::ReadFile { root, path: "../secret.txt".into(), max_bytes: 0 }).unwrap_err();
     assert!(refused.contains("outside"), "{refused}");
     let refused = workspace(&h, WorkspaceCommand::ListDir { root, path: "src/../..".into() }).unwrap_err();

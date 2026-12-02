@@ -130,7 +130,7 @@ impl OrbitCore {
         match self.workspace(WorkspaceCommand::ReadFile { root, path, max_bytes: MAX_FILE_BYTES }).await? {
             WorkspaceReply::File(file) => {
                 let view = match file.body {
-                    FileBody::Text { text, truncated } => FileView::Text { language: language_of(&file.path).to_owned(), text, truncated },
+                    FileBody::Text { text, truncated, .. } => FileView::Text { language: language_of(&file.path).to_owned(), text, truncated },
                     FileBody::Image { mime, data } => FileView::Image { mime, data },
                     FileBody::Binary => FileView::Binary,
                 };

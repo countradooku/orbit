@@ -99,13 +99,16 @@ notify = "9"
 # File previews (`files::preview`), all pure Rust and read off the UI thread:
 # PDF pages rasterized by hayro; password-protected Office files decrypted by
 # office-crypto; spreadsheets read by calamine; Word, PowerPoint and EPUB
-# markup by quick-xml; font names by ttf-parser; Mermaid diagrams drawn as
+# markup by quick-xml; RTF by Orbit's own reader (`rtf`); font names by ttf-parser; Mermaid diagrams drawn as
 # SVG; audio decoded by symphonia (above) and played through cpal.
 hayro = "0.9"
 office-crypto = "0.4"
 calamine = { version = "0.39", default-features = false }
 quick-xml = "0.41"
 ttf-parser = "0.25"
+# RTF text in its code page (`\ansicpg`): the versions calamine already uses.
+codepage = "0.1"
+encoding_rs = "0.8"
 mermaid-rs-renderer = { version = "0.3", default-features = false }
 
 [dev-dependencies]

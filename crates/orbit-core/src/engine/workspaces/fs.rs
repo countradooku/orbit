@@ -122,6 +122,7 @@ pub(crate) fn read_file(root: &Path, relative: &str, max_bytes: u32) -> Result<F
         return Ok(content);
     }
     let truncated = size > bytes.len() as u64;
+    let not_utf8 = !is_utf8(&bytes, truncated);
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     if truncated {
         // The cut may split a character; drop its replacement.
@@ -129,8 +130,17 @@ pub(crate) fn read_file(root: &Path, relative: &str, max_bytes: u32) -> Result<F
             text.pop();
         }
     }
-    content.body = FileBody::Text { text, truncated };
+    content.body = FileBody::Text { text, truncated, not_utf8 };
     Ok(content)
+}
+
+/// The bytes are UTF-8; when `truncated`, a character the cut split at the
+/// end still counts as UTF-8.
+pub(crate) fn is_utf8(bytes: &[u8], truncated: bool) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(e) => truncated && e.error_len().is_none(),
+    }
 }
 
 /// NUL bytes in the first few KB, or mostly invalid UTF-8, mean binary.
@@ -443,19 +453,33 @@ mod tests {
         let dir = tree(&[("a.txt", "héllo wörld"), ("big.txt", &"x".repeat(10_000))]);
         std::fs::write(dir.path().join("bin.dat"), [0u8, 1, 2, 3, 0, 5]).unwrap();
         std::fs::write(dir.path().join("pic.png"), [0x89, b'P', b'N', b'G']).unwrap();
-        let FileBody::Text { text, truncated } = read_file(dir.path(), "a.txt", 0).unwrap().body else { panic!() };
-        assert_eq!((text.as_str(), truncated), ("héllo wörld", false));
-        // A cut inside "é" drops the half character.
-        let FileBody::Text { text, truncated } = read_file(dir.path(), "a.txt", 2).unwrap().body else { panic!() };
-        assert_eq!((text.as_str(), truncated), ("h", true));
+        let FileBody::Text { text, truncated, not_utf8 } = read_file(dir.path(), "a.txt", 0).unwrap().body else { panic!() };
+        assert_eq!((text.as_str(), truncated, not_utf8), ("héllo wörld", false, false));
+        // A cut inside "é" drops the half character, and is still UTF-8.
+        let FileBody::Text { text, truncated, not_utf8 } = read_file(dir.path(), "a.txt", 2).unwrap().body else { panic!() };
+        assert_eq!((text.as_str(), truncated, not_utf8), ("h", true, false));
         let big = read_file(dir.path(), "big.txt", 100).unwrap();
         assert_eq!(big.size, 10_000);
-        assert!(matches!(big.body, FileBody::Text { ref text, truncated: true } if text.len() == 100));
+        assert!(matches!(big.body, FileBody::Text { ref text, truncated: true, .. } if text.len() == 100));
         assert_eq!(read_file(dir.path(), "bin.dat", 0).unwrap().body, FileBody::Binary);
         assert!(matches!(read_file(dir.path(), "pic.png", 0).unwrap().body, FileBody::Image { ref mime, .. } if mime == "image/png"));
         assert!(read_file(dir.path(), "", 0).unwrap_err().contains("folder"));
         assert!(is_binary(&[0xFF, 0xFE, b'a', 0]));
         assert!(!is_binary("ok ✓".as_bytes()));
+    }
+
+    #[test]
+    fn latin1_text_reads_as_not_utf8() {
+        // Excel on Western Windows writes "Café" as 43 61 66 E9.
+        let dir = tree(&[]);
+        std::fs::write(dir.path().join("export.csv"), b"Name,Place\nAnna,Caf\xE9\n").unwrap();
+        let FileBody::Text { text, not_utf8, .. } = read_file(dir.path(), "export.csv", 0).unwrap().body else { panic!() };
+        assert!(not_utf8);
+        assert_eq!(text, "Name,Place\nAnna,Caf\u{FFFD}\n");
+        // A real U+FFFD written as UTF-8 is not a decoding failure.
+        std::fs::write(dir.path().join("ok.txt"), "x \u{FFFD}").unwrap();
+        assert!(matches!(read_file(dir.path(), "ok.txt", 0).unwrap().body, FileBody::Text { not_utf8: false, .. }));
+        assert!(is_utf8(b"ab\xC3", true) && !is_utf8(b"ab\xC3", false) && !is_utf8(b"\xE9x", true));
     }
 
     #[test]
