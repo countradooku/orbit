@@ -14,6 +14,9 @@ use super::json::{self, arr, b, s, time, u};
 use super::{BoxFuture, ForgeError, ForgeHost, IssueTracker, MergeRequest, ReviewSubmission};
 
 const TIMEOUT: Duration = Duration::from_secs(45);
+/// The messages GitLab would write for a merge, and the head they are for.
+const MERGE_MESSAGES_QUERY: &str = "query($fullPath: ID!, $iid: String!) { project(fullPath: $fullPath) { \
+mergeRequest(iid: $iid) { title diffHeadSha squashOnMerge defaultMergeCommitMessage defaultSquashCommitMessage } } }";
 
 pub(crate) struct GitLab {
     pub glab: PathBuf,
@@ -127,8 +130,28 @@ impl ForgeHost for GitLab {
                 ("squash", (req.method == MergeMethod::Squash).to_string()),
                 ("should_remove_source_branch", req.delete_branch.to_string()),
             ];
-            if !req.head_sha.is_empty() {
-                fields.push(("sha", req.head_sha.clone()));
+            let mut head_sha = req.head_sha.clone();
+            if req.remove_credits {
+                let query = [
+                    ("query", MERGE_MESSAGES_QUERY.to_owned()),
+                    ("fullPath", self.repo.path.clone()),
+                    ("iid", req.number.to_string()),
+                ];
+                let v = json::parse(&self.api("POST", "graphql", &query).await?.stdout, "merge messages")?;
+                let Some(proposed) = json::at(&v, "data/project/mergeRequest") else {
+                    return Err(ForgeError::Failed(
+                        "GitLab didn't say what the merge message would be, so the merge was not started.".into(),
+                    ));
+                };
+                let cleaned = cleaned_merge_messages(proposed, req.method == MergeMethod::Squash);
+                if !cleaned.is_empty() && head_sha.is_empty() {
+                    // Merge only the head these messages were read for.
+                    head_sha = s(proposed, "diffHeadSha");
+                }
+                fields.extend(cleaned);
+            }
+            if !head_sha.is_empty() {
+                fields.push(("sha", head_sha));
             }
             if req.auto {
                 // `auto_merge` on GitLab 17+, the older name before it.
@@ -291,6 +314,30 @@ fn id_fields(name: &'static str, ids: &[u64]) -> Vec<(&'static str, String)> {
         _ => "assignee_ids[]",
     };
     ids.iter().map(|id| (key, id.to_string())).collect()
+}
+
+/// The merge API's message fields for the proposed messages without their
+/// agent credits; only those that change. A message left empty becomes the
+/// title, since GitLab would put its default (credits and all) back.
+fn cleaned_merge_messages(proposed: &Value, squash: bool) -> Vec<(&'static str, String)> {
+    let title = s(proposed, "title");
+    let clean = |path: &str| {
+        let message = json::opt_s(proposed, path)?;
+        let cleaned = super::credits::remove_agent_credits(&message);
+        let cleaned = if cleaned.trim().is_empty() && !title.is_empty() { title.clone() } else { cleaned };
+        (cleaned != message).then_some(cleaned)
+    };
+    let mut fields = Vec::new();
+    if let Some(merge) = clean("defaultMergeCommitMessage") {
+        fields.push(("merge_commit_message", merge));
+    }
+    // A project that always squashes uses the squash message either way.
+    if (squash || b(proposed, "squashOnMerge"))
+        && let Some(message) = clean("defaultSquashCommitMessage")
+    {
+        fields.push(("squash_commit_message", message));
+    }
+    fields
 }
 
 /// A merge request title marked as a draft, or not.
@@ -636,6 +683,25 @@ mod tests {
     fn fixture(name: &str) -> Value {
         let path = format!("{}/tests/fixtures/forge/{name}", env!("CARGO_MANIFEST_DIR"));
         json::parse(&std::fs::read(path).unwrap(), name).unwrap()
+    }
+
+    #[test]
+    fn merge_messages_lose_agent_credits() {
+        let proposed = json::parse(
+            br#"{"title":"Add login","diffHeadSha":"abc","squashOnMerge":false,
+                "defaultMergeCommitMessage":"Merge branch 'login'\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+                "defaultSquashCommitMessage":"Co-authored-by: Codex <codex@openai.com>"}"#,
+            "merge messages",
+        )
+        .unwrap();
+        assert_eq!(cleaned_merge_messages(&proposed, false), vec![("merge_commit_message", "Merge branch 'login'".to_owned())]);
+        // Squashing: a message that was only a credit becomes the title.
+        assert_eq!(
+            cleaned_merge_messages(&proposed, true),
+            vec![("merge_commit_message", "Merge branch 'login'".to_owned()), ("squash_commit_message", "Add login".to_owned())]
+        );
+        let clean = json::parse(br#"{"title":"T","defaultMergeCommitMessage":"Merge","squashOnMerge":true}"#, "m").unwrap();
+        assert!(cleaned_merge_messages(&clean, true).is_empty(), "nothing to change, nothing sent");
     }
 
     #[test]

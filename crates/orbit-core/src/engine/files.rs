@@ -379,6 +379,20 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_path_finds_itself_among_many_alike() {
+        // The composer checks a pasted chip's file by searching its path.
+        let mut files: Vec<String> = (0..40).map(|i| format!("src/a{i}.rs")).collect();
+        files.extend(["src/a.rs".into(), "src/nested/src/a.rs".into(), "docs/b c.md".into()]);
+        let dir = tree(&files.iter().map(String::as_str).collect::<Vec<_>>());
+        let listing = walk(dir.path()).unwrap();
+        for wanted in ["src/a.rs", "src/nested/src/a.rs", "docs/b c.md", "src"] {
+            let found: Vec<String> = rank(&listing, wanted, 8).into_iter().map(|m| m.path).collect();
+            assert!(found.iter().any(|p| p.trim_end_matches('/') == wanted), "{wanted}: {found:?}");
+        }
+        assert!(!rank(&listing, "src/gone.rs", 8).iter().any(|m| m.path == "src/gone.rs"));
+    }
+
+    #[test]
     fn digests_keep_the_conversation_and_drop_the_noise() {
         let thread = Thread { title: "Fix the parser".into(), turns: 1, ..Default::default() };
         let items = vec![

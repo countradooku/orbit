@@ -712,7 +712,7 @@ impl Composer {
     /// Images and files on the clipboard become attachments; a very long
     /// text paste becomes a text attachment; other text pastes normally.
     /// Returns whether the paste was handled here.
-    pub(super) fn paste(&mut self, item: &ClipboardItem, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn paste(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut handled = false;
         for entry in item.entries() {
             match entry {
@@ -750,9 +750,18 @@ impl Composer {
                 }
                 // A copied thread link (Copy thread reference) is a chip.
                 ClipboardEntry::String(text) if self.paste_thread_links(text.text(), cx) => handled = true,
-                // Mentions in it become chips once it is in (`tokens`).
+                // Chips from another draft, and `@` mentions, come back as
+                // chips; model mentions become chips once the text is in.
                 ClipboardEntry::String(text) => {
-                    self.chip_after_paste |= text.text().contains('@') || text.text().contains("model:")
+                    let models = text.text().contains("model:");
+                    if self.paste_text(text, window, cx) {
+                        handled = true;
+                        if models {
+                            self.chip_pasted_mentions(cx);
+                        }
+                    } else {
+                        self.chip_after_paste |= text.text().contains('@') || models;
+                    }
                 }
             }
         }
