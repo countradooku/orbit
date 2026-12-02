@@ -259,7 +259,8 @@ fn open(row: Option<Row>, window: &mut Window, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Draft, apply, describe, format_dollars, parse_dollars, remove, rows};
+    use orbit_proto::UsageSettings;
 
     #[test]
     fn dollars_read_and_print_plainly() {
