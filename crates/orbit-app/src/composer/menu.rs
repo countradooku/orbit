@@ -48,6 +48,8 @@ pub enum Builtin {
     /// through their own call, which the adapter makes. Only for agents
     /// that compact one way or the other ([`Compaction`]).
     Compact,
+    /// Open the Usage page (limits, tokens, cost); also `/usage`.
+    UsageLimits,
 }
 
 /// What selecting `/compact` puts in the composer: room for what to keep
@@ -60,7 +62,8 @@ pub fn compact_text(compaction: Compaction) -> &'static str {
 }
 
 impl Builtin {
-    pub const ALL: [Builtin; 5] = [Builtin::Model, Builtin::Plan, Builtin::Clear, Builtin::Side, Builtin::Compact];
+    pub const ALL: [Builtin; 6] =
+        [Builtin::Model, Builtin::Plan, Builtin::Clear, Builtin::Side, Builtin::Compact, Builtin::UsageLimits];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -69,6 +72,7 @@ impl Builtin {
             Builtin::Clear => "clear",
             Builtin::Side => "side",
             Builtin::Compact => "compact",
+            Builtin::UsageLimits => "usage-limits",
         }
     }
 
@@ -80,6 +84,7 @@ impl Builtin {
             Builtin::Plan => &["plan"],
             Builtin::Side => &["side", "btw"],
             Builtin::Compact => &["compact"],
+            Builtin::UsageLimits => &["usage-limits", "usage", "limits"],
         }
     }
 
@@ -99,6 +104,7 @@ impl Builtin {
                 "Summarize the conversation to free context; add what to keep after it"
             }
             Builtin::Compact => "Summarize the conversation to free context",
+            Builtin::UsageLimits => "Open Usage: limits, when they reset, tokens and cost",
         }
     }
 }
@@ -283,6 +289,8 @@ mod tests {
         assert_eq!(rank_builtins("btw", true, Compaction::Typed), vec![Builtin::Side]);
         assert!(rank_builtins("side", false, Compaction::Typed).is_empty(), "Home has no thread to ask beside");
         assert!(Builtin::replaces("new") && Builtin::replaces("CLEAR") && Builtin::replaces("compact"));
+        assert_eq!(rank_builtins("usage-limits", false, Compaction::Typed), vec![Builtin::UsageLimits], "Home too");
+        assert_eq!(rank_builtins("limits", true, Compaction::Unsupported), vec![Builtin::UsageLimits]);
     }
 
     #[test]

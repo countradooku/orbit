@@ -696,6 +696,7 @@ impl Composer {
                             keep_closed = Some(start);
                         }
                     }
+                    Builtin::UsageLimits => window.dispatch_action(Box::new(crate::usage::GoUsage), cx),
                 }
             }
         }

@@ -704,4 +704,16 @@ mod tests {
         assert_eq!(steps[1].state, StepState::Active);
         assert_eq!(outcome("cancelled").0, crate::provider::TurnOutcome::Interrupted);
     }
+
+    #[test]
+    fn agent_commands_keep_their_input_hints() {
+        let listed = commands(&json!({"availableCommands": [
+            {"name": "web", "description": "Search the web", "input": {"hint": "query to search for"}},
+            {"name": "plan", "description": "Make a plan"},
+            {"description": "no name, dropped"}
+        ]}));
+        assert_eq!(listed.len(), 2);
+        assert_eq!((listed[0].name.as_str(), listed[0].argument_hint.as_str()), ("web", "query to search for"));
+        assert_eq!(listed[1].argument_hint, "", "a command without input has no hint");
+    }
 }
