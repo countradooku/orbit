@@ -21,6 +21,109 @@ pub struct Imported {
     pub name: String,
     pub dark: bool,
     pub colors: BTreeMap<&'static str, String>,
+    /// Code colours from the theme's `tokenColors`, by GPUI Kit syntax key.
+    pub syntax: BTreeMap<&'static str, TokenStyle>,
+    /// The editor's page and text, for code blocks.
+    pub editor: Option<(String, String)>,
+}
+
+/// One syntax colour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenStyle {
+    pub color: String,
+    pub italic: bool,
+    pub bold: bool,
+}
+
+/// GPUI Kit's syntax keys and the TextMate scopes that colour them, most
+/// fitting first.
+const SYNTAX_SCOPES: &[(&str, &[&str])] = &[
+    ("comment", &["comment"]),
+    ("comment.doc", &["comment.block.documentation", "comment.block", "comment"]),
+    ("string", &["string"]),
+    ("string.escape", &["constant.character.escape", "string"]),
+    ("string.regex", &["string.regexp", "string"]),
+    ("string.special", &["string.other", "string"]),
+    ("string.special.symbol", &["constant.other.symbol", "string"]),
+    ("number", &["constant.numeric", "constant"]),
+    ("boolean", &["constant.language.boolean", "constant.language", "constant"]),
+    ("constant", &["constant.other", "variable.other.constant", "constant"]),
+    ("keyword", &["keyword", "storage"]),
+    ("operator", &["keyword.operator", "keyword"]),
+    ("function", &["entity.name.function", "support.function", "meta.function-call"]),
+    ("constructor", &["entity.name.function.constructor", "entity.name.type.class", "entity.name.class", "entity.name.function"]),
+    ("type", &["entity.name.type", "support.type", "support.class", "storage.type"]),
+    ("enum", &["entity.name.type.enum", "entity.name.type"]),
+    ("variant", &["variable.other.enummember", "constant.other.enum", "constant"]),
+    ("tag", &["entity.name.tag"]),
+    ("attribute", &["entity.other.attribute-name"]),
+    ("property", &["variable.other.property", "support.type.property-name", "meta.property-name", "variable.other.object.property", "variable"]),
+    ("variable", &["variable.other", "variable"]),
+    ("variable.special", &["variable.language", "variable.parameter", "variable"]),
+    ("namespace", &["entity.name.namespace", "entity.name.module", "entity.name.type"]),
+    ("label", &["entity.name.label", "entity.name"]),
+    ("preproc", &["meta.preprocessor", "keyword.control.directive", "keyword"]),
+    ("punctuation", &["punctuation"]),
+    ("punctuation.bracket", &["punctuation.definition.block", "punctuation.section", "meta.brace", "punctuation"]),
+    ("punctuation.delimiter", &["punctuation.separator", "punctuation.terminator", "punctuation"]),
+    ("punctuation.special", &["punctuation.definition.template-expression", "punctuation.special", "punctuation"]),
+    ("punctuation.list_marker", &["punctuation.definition.list", "markup.list", "punctuation"]),
+    ("title", &["markup.heading", "entity.name.section"]),
+    ("emphasis", &["markup.italic"]),
+    ("emphasis.strong", &["markup.bold"]),
+    ("link_text", &["markup.underline.link", "string.other.link"]),
+    ("link_uri", &["markup.underline.link"]),
+    ("text.literal", &["markup.inline.raw", "markup.raw"]),
+    ("embedded", &["meta.embedded", "source"]),
+];
+
+/// The `tokenColors` rules: each scope selector with its style, in order.
+fn token_rules(value: &sonic_rs::Value) -> Vec<(String, TokenStyle)> {
+    let Some(rules) = value.get("tokenColors").and_then(|t| t.as_array()) else { return Vec::new() };
+    let mut out = Vec::new();
+    for rule in rules.iter() {
+        let Some(settings) = rule.get("settings") else { continue };
+        let Some(color) = settings.get("foreground").and_then(|c| c.as_str()).and_then(Rgb::parse_hex) else { continue };
+        let font = settings.get("fontStyle").and_then(|f| f.as_str()).unwrap_or("");
+        let style = TokenStyle { color: color.hex(), italic: font.contains("italic"), bold: font.contains("bold") };
+        let scopes: Vec<String> = match rule.get("scope") {
+            Some(s) if s.is_str() => s.as_str().unwrap_or("").split(',').map(|p| p.trim().to_owned()).collect(),
+            Some(s) if s.is_array() => s.as_array().map(|a| a.iter().filter_map(|v| v.as_str()).map(|p| p.trim().to_owned()).collect()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        for scope in scopes {
+            // A descendant selector (`meta.class entity.name`) counts by its
+            // last part.
+            if let Some(last) = scope.split_whitespace().last().filter(|s| !s.is_empty()) {
+                out.push((last.to_owned(), style.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// The syntax colours: for each key, the rule whose selector matches its
+/// most fitting scope most closely (a selector matches a scope it equals
+/// or prefixes at a dot); a later rule wins a tie, as in VS Code.
+pub fn syntax(value: &sonic_rs::Value) -> BTreeMap<&'static str, TokenStyle> {
+    let rules = token_rules(value);
+    let mut out = BTreeMap::new();
+    for (key, scopes) in SYNTAX_SCOPES {
+        'scopes: for scope in *scopes {
+            let mut best: Option<(usize, &TokenStyle)> = None;
+            for (selector, style) in &rules {
+                let matches = scope == selector || scope.starts_with(&format!("{selector}."));
+                if matches && best.is_none_or(|(len, _)| selector.len() >= len) {
+                    best = Some((selector.len(), style));
+                }
+            }
+            if let Some((_, style)) = best {
+                out.insert(*key, style.clone());
+                break 'scopes;
+            }
+        }
+    }
+    out
 }
 
 /// Whether `value` looks like a VS Code theme: workbench colours with dotted
@@ -163,7 +266,14 @@ pub fn import(value: &sonic_rs::Value) -> Result<Imported, String> {
         .map(humanize)
         .find(|n| !n.is_empty())
         .unwrap_or_else(|| "VS Code theme".to_owned());
-    Ok(Imported { name: name.chars().take(48).collect(), dark, colors: roles.into_iter().map(|(k, v)| (k, v.hex())).collect() })
+    let editor = Some((page.hex(), pick(&["editor.foreground", "foreground"]).map(|c| c.over(page)).unwrap_or(if dark { Rgb::WHITE } else { Rgb::BLACK }).hex()));
+    Ok(Imported {
+        name: name.chars().take(48).collect(),
+        dark,
+        colors: roles.into_iter().map(|(k, v)| (k, v.hex())).collect(),
+        syntax: syntax(value),
+        editor,
+    })
 }
 
 #[cfg(test)]
@@ -249,5 +359,39 @@ mod tests {
         let theme = import(&value).unwrap();
         assert!(!theme.dark);
         assert_eq!(theme.colors["ring"], "#0066cc");
+    }
+
+    /// Token rules written for this test, VS Code style: a string scope, a
+    /// list, a comma list, a descendant selector and a more specific rule.
+    const TOKENS: &str = r##"{
+        "name": "harbor-tokens",
+        "colors": { "editor.background": "#101820", "editor.foreground": "#d8dee9" },
+        "tokenColors": [
+            { "settings": { "foreground": "#d8dee9" } },
+            { "scope": "comment", "settings": { "foreground": "#5c6773", "fontStyle": "italic" } },
+            { "scope": ["string", "string.quoted"], "settings": { "foreground": "#a3be8c" } },
+            { "scope": "keyword, storage.type", "settings": { "foreground": "#81a1c1", "fontStyle": "bold" } },
+            { "scope": "keyword.operator", "settings": { "foreground": "#88c0d0" } },
+            { "scope": "meta.function entity.name.function", "settings": { "foreground": "#ebcb8b" } },
+            { "scope": "constant.numeric", "settings": { "foreground": "#b48ead" } }
+        ]
+    }"##;
+
+    #[test]
+    fn token_colours_become_syntax_colours_by_the_closest_scope() {
+        let value: sonic_rs::Value = sonic_rs::from_str(TOKENS).unwrap();
+        let imported = import(&value).unwrap();
+        let s = &imported.syntax;
+        assert_eq!(s["comment"], TokenStyle { color: "#5c6773".into(), italic: true, bold: false });
+        assert_eq!(s["comment.doc"].color, "#5c6773", "falls back to comment");
+        assert_eq!(s["string"].color, "#a3be8c");
+        assert_eq!(s["string.escape"].color, "#a3be8c");
+        assert!(s["keyword"].bold);
+        assert_eq!(s["operator"].color, "#88c0d0", "the more specific rule wins");
+        assert_eq!(s["type"].color, "#81a1c1", "storage.type from the comma list");
+        assert_eq!(s["function"].color, "#ebcb8b", "a descendant selector counts by its last part");
+        assert_eq!(s["number"].color, "#b48ead");
+        assert!(!s.contains_key("tag"), "nothing names tags");
+        assert_eq!(imported.editor, Some(("#101820".into(), "#d8dee9".into())));
     }
 }
