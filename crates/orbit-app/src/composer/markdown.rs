@@ -421,6 +421,94 @@ pub fn looks(text: &str, caret: usize) -> Vec<(Range<usize>, Look)> {
     out
 }
 
+/// Which way a block of text reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Ltr,
+    Rtl,
+}
+
+/// Whether `c` is a letter of a right-to-left script (Hebrew, Arabic,
+/// Syriac, Thaana, N'Ko and their presentation forms).
+fn is_rtl(c: char) -> bool {
+    matches!(c, '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}' | '\u{10800}'..='\u{10FFF}' | '\u{1E800}'..='\u{1EFFF}')
+}
+
+/// The direction of the first letter in `text` that has one; code spans
+/// and chips don't count.
+fn first_strong(text: &str) -> Option<Direction> {
+    let mut in_code = false;
+    for c in text.chars() {
+        if c == '`' {
+            in_code = !in_code;
+        } else if !in_code && is_rtl(c) {
+            return Some(Direction::Rtl);
+        } else if !in_code && c.is_alphabetic() {
+            return Some(Direction::Ltr);
+        }
+    }
+    None
+}
+
+/// The direction of each block of `text` (a run of lines between blank
+/// lines), as T3 Code sets it: by the block's first strong letter; a block
+/// without letters yet continues the one above (a new line after Arabic
+/// starts on the right); code blocks stay left to right. Byte ranges.
+pub fn block_directions(text: &str) -> Vec<(Range<usize>, Direction)> {
+    let mut out = Vec::new();
+    let mut previous = Direction::Ltr;
+    let mut offset = 0;
+    let mut block_start: Option<usize> = None;
+    let mut in_code = false;
+    let mut code_start = 0;
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut flush = |start: usize, end: usize, out: &mut Vec<(Range<usize>, Direction)>, previous: &mut Direction| {
+        let dir = first_strong(&text[start..end]).unwrap_or(*previous);
+        out.push((start..end, dir));
+        *previous = dir;
+    };
+    for line in lines {
+        let end = offset + line.len();
+        if is_fence(line) {
+            if let Some(start) = block_start.take() {
+                flush(start, offset.saturating_sub(1).max(start), &mut out, &mut previous);
+            }
+            if in_code {
+                out.push((code_start..end, Direction::Ltr));
+            } else {
+                code_start = offset;
+            }
+            in_code = !in_code;
+        } else if !in_code {
+            if line.trim().is_empty() {
+                if let Some(start) = block_start.take() {
+                    flush(start, offset.saturating_sub(1).max(start), &mut out, &mut previous);
+                }
+            } else if block_start.is_none() {
+                block_start = Some(offset);
+            }
+        }
+        offset = end + 1;
+    }
+    if in_code {
+        out.push((code_start..text.len(), Direction::Ltr));
+    } else if let Some(start) = block_start {
+        flush(start, text.len(), &mut out, &mut previous);
+    }
+    out
+}
+
+/// The direction of the block the caret is in (or ends): the field reads
+/// that way while it is being written.
+pub fn direction_at(text: &str, caret: usize) -> Direction {
+    let blocks = block_directions(text);
+    blocks
+        .iter()
+        .find(|(r, _)| r.start <= caret && caret <= r.end)
+        .or_else(|| blocks.iter().rev().find(|(r, _)| r.end <= caret))
+        .map_or(Direction::Ltr, |(_, d)| *d)
+}
+
 /// A change that leaves a range selected: replace `range` with `text`,
 /// then select `select` (byte offsets in the new text).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -599,6 +687,20 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(!looks(&text, 10).is_empty());
         assert!(start.elapsed() < std::time::Duration::from_millis(100));
+    }
+
+    #[test]
+    fn each_block_reads_the_way_its_first_letter_does() {
+        let text = "Fix the parser\n\nمرحبا بالعالم\n123\n\n```\nلا\n```\n\n`code` שלום";
+        let dirs: Vec<Direction> = block_directions(text).into_iter().map(|(_, d)| d).collect();
+        assert_eq!(dirs, vec![Direction::Ltr, Direction::Rtl, Direction::Ltr, Direction::Rtl]);
+        let arabic = text.find("مرحبا").unwrap();
+        assert_eq!(direction_at(text, arabic + 2), Direction::Rtl);
+        assert_eq!(direction_at(text, 3), Direction::Ltr);
+        // A block with no letters yet continues the one above.
+        let typing = "שלום\n\n12";
+        assert_eq!(direction_at(typing, typing.len()), Direction::Rtl);
+        assert_eq!(direction_at("", 0), Direction::Ltr);
     }
 
     #[test]

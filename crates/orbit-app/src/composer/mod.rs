@@ -1982,6 +1982,14 @@ impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_placeholder(window, cx);
         self.sync_looks(cx);
+        // The field reads the way the block being written does (Arabic,
+        // Hebrew: from the right).
+        let rtl = {
+            let input = self.input.read(cx);
+            let text = input.value();
+            text.chars().any(|c| c > '\u{058F}')
+                && markdown::direction_at(&text, input.cursor()) == markdown::Direction::Rtl
+        };
         let theme = cx.theme().clone();
         let blocker = self.blocker(cx);
         let token_muted = theme.muted_foreground;
@@ -2016,6 +2024,7 @@ impl Render for Composer {
             .child(
                 Textarea::new(&self.input)
                     .appearance(false)
+                    .when(rtl, |t| t.text_right())
                     .context_menu({
                         let this = this.clone();
                         move |menu, _, cx| Composer::spelling_menu(&this, menu, cx)
