@@ -447,7 +447,7 @@ fn limits_are_read_only_while_a_client_is_in_front() {
         assert_eq!(r.o.usage_board().account("claude").and_then(|a| a.resets.clone()).map(|x| x.available), Some(2));
         let redeemed = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let seen = redeemed.clone();
-        r.o.usage_state().use_reset = Some(Arc::new(move |_env, credit, request| {
+        r.o.usage_state().use_reset = Some(Arc::new(move |_launch, credit, request| {
             seen.lock().push((credit, request));
             Box::pin(async { Ok("Reset used: the limit is refilled.".to_owned()) })
         }));

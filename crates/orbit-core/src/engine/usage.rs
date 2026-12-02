@@ -185,9 +185,9 @@ fn source_secret(id: &str) -> String {
     format!("usage-source:{id}")
 }
 
-/// Redeems a banked reset: (environment, credit, request id).
+/// Redeems a banked reset: (the account's launch, credit, request id).
 pub(crate) type ResetUser =
-    Arc<dyn Fn(Vec<(String, String)>, String, String) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> + Send + Sync>;
+    Arc<dyn Fn(Launch, String, String) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> + Send + Sync>;
 
 fn display_title(thread: &Thread) -> String {
     if thread.title.trim().is_empty() { "New thread".into() } else { thread.title.clone() }
@@ -422,19 +422,23 @@ impl Orchestrator {
         if !listed {
             return Outcome::Ready(Err("That reset isn’t banked on this account any more.".into()));
         }
-        if found.kind != ProviderKind::Claude {
-            return Outcome::Ready(Err("Only Claude accounts bank resets.".into()));
+        if !matches!(found.kind, ProviderKind::Claude | ProviderKind::Codex) {
+            return Outcome::Ready(Err("Only Claude and Codex accounts bank resets.".into()));
         }
-        let env = self.launch_of(&found).env;
+        let launch = self.launch_of(&found);
+        let kind = found.kind;
         // The claim's idempotency key: Claude answers a repeat of it with
         // the first answer instead of using a second reset.
         let request = uuid::Uuid::new_v4().simple().to_string();
         let use_reset = self.usage.use_reset.clone().unwrap_or_else(|| {
-            Arc::new(|env, credit, request| Box::pin(crate::usage::claude::use_reset(env, credit, request)))
+            Arc::new(move |launch: Launch, credit, request| match kind {
+                ProviderKind::Codex => Box::pin(crate::provider::codex::use_reset(launch.binary, launch.env, request)),
+                _ => Box::pin(crate::usage::claude::use_reset(launch.env, credit, request)),
+            })
         });
         let tx = self.internal_tx.clone();
         Outcome::Deferred(Box::pin(async move {
-            let result = use_reset(env, credit, request).await;
+            let result = use_reset(launch, credit, request).await;
             let _ = tx.send(Internal::Run(Box::new(move |o| {
                 o.usage_front();
                 if let Some(account) = o.usage.accounts.get_mut(&instance) {

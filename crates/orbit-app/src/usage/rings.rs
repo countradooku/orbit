@@ -164,6 +164,9 @@ pub fn account(a: &AccountQuota, now: u64, open: Option<OpenThread>, cx: &App) -
                 .child(ui::provider_icon(a.kind, cx).small())
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(a.name.clone()))
                 .when_some(a.plan.clone(), |el, plan| el.child(div().text_xs().text_color(theme.muted_foreground).child(plan)))
+                .when_some(a.external.clone(), |el, source| {
+                    el.child(div().text_xs().text_color(theme.muted_foreground).truncate().child(format!("via {source}")))
+                })
                 .child(div().flex_1())
                 .when_some(updated, |el, updated| el.child(div().text_xs().text_color(theme.muted_foreground).child(updated))),
         )

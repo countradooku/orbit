@@ -308,6 +308,49 @@ pub fn quota_events(snapshot: &RateLimitSnapshot) -> Vec<AgentEvent> {
 
 /// The windows of an `account/rateLimits/read` answer: the main limit's,
 /// then any other limit's (named), as [`quota_events`] names them.
+/// The banked resets a limits answer offers, as one kind ("Reset").
+pub fn reset_credits(response: &RateLimitsResponse) -> Option<ResetCredits> {
+    let summary = response.rate_limit_reset_credits.as_ref()?;
+    let available = summary.available_count.max(0) as u32;
+    let next_expires_ms = summary
+        .credits
+        .iter()
+        .flatten()
+        .filter(|c| c.status == "available")
+        .filter_map(|c| c.expires_at)
+        .map(|s| (s.max(0.0) * 1000.0) as u64)
+        .min()
+        .unwrap_or(0);
+    let options = if available > 0 {
+        vec![ResetOption {
+            credit: CODEX_RESET.to_owned(),
+            label: "Reset".to_owned(),
+            description: "Refills your Codex limits.".to_owned(),
+            available,
+            expires_ms: next_expires_ms,
+        }]
+    } else {
+        Vec::new()
+    };
+    Some(ResetCredits { available, next_expires_ms, options })
+}
+
+/// The one kind of reset Codex banks.
+pub const CODEX_RESET: &str = "codex";
+
+/// What redeeming a Codex reset answered, as interface copy.
+pub fn reset_outcome(outcome: &str) -> Result<String, String> {
+    match outcome {
+        "reset" | "redeemed" | "consumed" => Ok("Reset used: the limit is refilled.".into()),
+        "nothingToReset" | "not_limited" | "notLimited" => {
+            Ok("Nothing to reset: the account isn’t limited now, so the reset stays banked.".into())
+        }
+        "alreadyRedeemed" | "already_used" => Ok("That reset was already used.".into()),
+        "noCredit" | "ineligible" => Err("This account has no reset to use.".into()),
+        other => Err(format!("Codex couldn’t confirm the reset ({other}). If you’re still limited in a moment, try again.")),
+    }
+}
+
 pub fn limit_windows(response: &RateLimitsResponse) -> Vec<QuotaWindow> {
     let mut snapshots = vec![&response.rate_limits];
     if let Some(by_id) = &response.rate_limits_by_limit_id {
@@ -765,6 +808,30 @@ mod tests {
         assert_eq!(windows[0].resets_ms, 1_796_133_600_000);
         assert!(!windows[0].rejected);
         assert_eq!(limit_plan(&response).as_deref(), Some("ChatGPT Plus"));
+        assert_eq!(reset_credits(&response), None, "no banked resets in this answer");
+    }
+
+    #[test]
+    fn banked_codex_resets_count_the_available_ones() {
+        let text = include_str!("../../../tests/fixtures/usage/codex_rate_limits.json");
+        let mut value: Value = sonic_rs::from_str(text).unwrap();
+        let credits: Value = sonic_rs::from_str(
+            r#"{"availableCount":2,"credits":[{"status":"available","expiresAt":1796200000},{"status":"used","expiresAt":1700000000},{"status":"available","expiresAt":1796100000}]}"#,
+        )
+        .unwrap();
+        {
+            use sonic_rs::JsonValueMutTrait as _;
+            value.as_object_mut().unwrap().insert("rateLimitResetCredits", credits);
+        }
+        let response: RateLimitsResponse = sonic_rs::from_str(&value.to_string()).unwrap();
+        let resets = reset_credits(&response).unwrap();
+        assert_eq!(resets.available, 2);
+        assert_eq!(resets.next_expires_ms, 1_796_100_000_000, "the soonest available one");
+        assert_eq!(resets.options[0].credit, CODEX_RESET);
+        assert!(reset_outcome("reset").is_ok());
+        assert!(reset_outcome("nothingToReset").unwrap().contains("stays banked"));
+        assert!(reset_outcome("noCredit").is_err());
+        assert!(reset_outcome("weird").unwrap_err().contains("weird"));
     }
 
     #[test]
