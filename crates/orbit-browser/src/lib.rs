@@ -83,6 +83,7 @@ mod probe;
 mod view;
 
 mod capture;
+mod cookie_import;
 mod engines;
 mod annotate;
 mod favicon;
@@ -93,7 +94,7 @@ mod tabs;
 pub use address::{AddressError, detect_urls, host_label, is_loopback, parse_address, port_url};
 pub use capture::{Capture, CaptureMode, PickedElement, Screenshot};
 pub use engines::{
-    ActiveEngine, EnginePreference, active_engine, chrome_browser, configure, cookie_sources, embeds_pages,
+    ActiveEngine, DEFAULT_PROFILE_FOLDER, EnginePreference, active_engine, chrome_browser, configure, cookie_sources, embeds_pages,
     import_cookies, preference, set_preference, set_profile,
 };
 pub use options::{

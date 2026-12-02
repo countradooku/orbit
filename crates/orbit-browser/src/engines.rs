@@ -88,7 +88,7 @@ pub fn cookie_sources() -> Vec<(&'static str, PathBuf)> {
     }
     #[cfg(not(unix))]
     {
-        Vec::new()
+        crate::cookie_import::windows_sources().into_iter().map(|(name, data, _)| (name, data)).collect()
     }
 }
 
@@ -112,11 +112,81 @@ pub fn import_cookies(user_data: PathBuf, cx: &App) -> gpui_kit::Task<anyhow::Re
             crate::engine::chrome::cookies::import(&source_program, &user_data, "Default", &into)
         })
     }
+    // Windows: the source browser reads them on a loopback port; WebView2
+    // pages of the preview's profile set them as they open.
     #[cfg(not(unix))]
     {
-        let _ = user_data;
-        cx.background_spawn(async { anyhow::bail!("Importing cookies isn’t available on Windows yet.") })
+        let profile = cx.try_global::<Config>().and_then(|c| c.profile.clone()).unwrap_or_default();
+        cx.background_spawn(async move {
+            let source = crate::cookie_import::windows_sources().into_iter().find(|(_, data, _)| *data == user_data);
+            let Some((_, _, program)) = source else {
+                anyhow::bail!("That browser isn’t installed for this user.");
+            };
+            let cookies = crate::cookie_import::read_over_port(&program, &user_data, "Default", &[])?;
+            let count = cookies.len();
+            add_pending_cookies(&profile, cookies);
+            Ok(count)
+        })
     }
+}
+
+/// Cookies imported for a profile that WebView2 pages of that profile set
+/// when they are created (WebView2 keeps them in the profile from then on).
+type PendingCookies = Vec<(PathBuf, Vec<serde_json::Value>)>;
+
+fn pending_cookies() -> &'static std::sync::Mutex<PendingCookies> {
+    static PENDING: OnceLock<std::sync::Mutex<PendingCookies>> = OnceLock::new();
+    PENDING.get_or_init(Default::default)
+}
+
+/// Keeps `cookies` for the next page of `profile`.
+#[cfg_attr(unix, allow(dead_code))]
+pub(crate) fn add_pending_cookies(profile: &Path, cookies: Vec<serde_json::Value>) {
+    if cookies.is_empty() {
+        return;
+    }
+    let mut pending = pending_cookies().lock().unwrap_or_else(|e| e.into_inner());
+    match pending.iter_mut().find(|(p, _)| p == profile) {
+        Some((_, list)) => list.extend(cookies),
+        None => pending.push((profile.to_owned(), cookies)),
+    }
+}
+
+/// The cookies waiting for a page of `profile`, taken.
+#[cfg_attr(unix, allow(dead_code))]
+pub(crate) fn take_pending_cookies(profile: &Path) -> Vec<serde_json::Value> {
+    let mut pending = pending_cookies().lock().unwrap_or_else(|e| e.into_inner());
+    match pending.iter().position(|(p, _)| p == profile) {
+        Some(ix) => pending.swap_remove(ix).1,
+        None => Vec::new(),
+    }
+}
+
+/// The folder of the profile new pages use, as configured.
+#[cfg_attr(unix, allow(dead_code))]
+pub(crate) fn profile(cx: &App) -> Option<PathBuf> {
+    cx.try_global::<Config>().and_then(|c| c.profile.clone())
+}
+
+/// The folder name (in the app's data folder) of the default profile;
+/// a named profile's folder is this with `-<name>` added.
+pub const DEFAULT_PROFILE_FOLDER: &str = "chrome-preview";
+
+/// The WebView2 profile for the preview profile in `folder`: `None` for the
+/// default one (WebView2's own "Default", where cookies made before profiles
+/// existed live), else the folder's name with what WebView2 refuses left
+/// out (letters, digits and `#@$()+-_~. ` only, at most 64 characters, not
+/// ending in a dot or space).
+#[cfg_attr(unix, allow(dead_code))]
+pub(crate) fn webview2_profile_name(folder: &Path) -> Option<String> {
+    let name = folder.file_name()?.to_string_lossy();
+    if name == DEFAULT_PROFILE_FOLDER {
+        return None;
+    }
+    let kept: String =
+        name.chars().filter(|c| c.is_ascii_alphanumeric() || "#@$()+-_~. ".contains(*c)).take(64).collect();
+    let kept = kept.trim_end_matches(['.', ' ']).to_owned();
+    (!kept.is_empty()).then_some(kept)
 }
 
 /// The browser program that owns a user data folder, so its own build
@@ -273,6 +343,27 @@ mod tests {
         assert_eq!(resolve(EnginePreference::SystemWebView, chrome(), false, Platform::Linux), ActiveEngine::SystemWebView);
         assert_eq!(resolve(EnginePreference::Chrome, None, false, Platform::Linux), ActiveEngine::ChromeMissing);
         assert!(resolve(EnginePreference::Chrome, chrome(), false, Platform::MacOs).is_chrome());
+    }
+
+    #[test]
+    fn webview2_profiles_follow_the_preview_profile() {
+        assert_eq!(webview2_profile_name(Path::new("/data/chrome-preview")), None);
+        assert_eq!(webview2_profile_name(Path::new("/data/chrome-preview-work")).as_deref(), Some("chrome-preview-work"));
+        assert_eq!(webview2_profile_name(Path::new("/data/a%b. ")).as_deref(), Some("ab"));
+        let long = "x".repeat(80);
+        assert_eq!(webview2_profile_name(&Path::new("/d").join(&long)).map(|n| n.len()), Some(64));
+        assert_eq!(webview2_profile_name(Path::new("/d/%%")), None);
+    }
+
+    #[test]
+    fn imported_cookies_wait_for_their_profile() {
+        let (work, home) = (Path::new("/p/work-test"), Path::new("/p/home-test"));
+        add_pending_cookies(work, vec![serde_json::json!({ "name": "a" })]);
+        add_pending_cookies(work, vec![serde_json::json!({ "name": "b" })]);
+        add_pending_cookies(home, Vec::new());
+        assert!(take_pending_cookies(home).is_empty());
+        assert_eq!(take_pending_cookies(work).len(), 2);
+        assert!(take_pending_cookies(work).is_empty());
     }
 
     #[test]
