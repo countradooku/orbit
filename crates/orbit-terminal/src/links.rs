@@ -63,10 +63,13 @@ pub fn url_at(line: &[char], col: usize) -> Option<(std::ops::Range<usize>, Stri
             ')' => unbalanced(&line[url_start..url_end], '(', ')'),
             _ => false,
         };
-        if !trim {
+        if trim {
+            url_end -= 1;
+        } else if let Some(run) = closing_emphasis(line, url_start, url_end) {
+            url_end -= run;
+        } else {
             break;
         }
-        url_end -= 1;
     }
     if col >= url_end {
         return None;
@@ -82,9 +85,23 @@ pub fn url_at(line: &[char], col: usize) -> Option<(std::ops::Range<usize>, Stri
 /// The file path covering `col` in `line`, with the position after it.
 pub fn path_at(line: &[char], col: usize) -> Option<(std::ops::Range<usize>, LinkTarget)> {
     let (mut start, mut end) = token(line, col)?;
-    // Brackets around a path, as in a stack frame's `(src/a.js:3:7)`.
-    while start < end && matches!(line[start], '(' | '[' | '{') {
-        start += 1;
+    // Brackets and Markdown emphasis around a path, as in a stack frame's
+    // `(src/a.js:3:7)` or `**src/a.rs**`.
+    loop {
+        match line.get(start) {
+            Some('(' | '[' | '{' | '*') if start < end => start += 1,
+            // `_` and `~` open emphasis only when the token closes it too, so
+            // `__init__.py` and `~/notes` keep theirs.
+            Some(&mark @ ('_' | '~')) if start < end => {
+                let tail = line[start..end].iter().rev().find(|c| !matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}'));
+                if tail == Some(&mark) && end - start > 1 {
+                    start += 1;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
     }
     loop {
         let &c = line[start..end].last()?;
@@ -95,10 +112,13 @@ pub fn path_at(line: &[char], col: usize) -> Option<(std::ops::Range<usize>, Lin
             '}' => unbalanced(&line[start..end], '{', '}'),
             _ => false,
         };
-        if !trim {
+        if trim {
+            end -= 1;
+        } else if let Some(run) = closing_emphasis(line, start, end) {
+            end -= run;
+        } else {
             break;
         }
-        end -= 1;
     }
     if col < start || col >= end {
         return None;
@@ -114,9 +134,13 @@ pub fn path_at(line: &[char], col: usize) -> Option<(std::ops::Range<usize>, Lin
     };
     let base: String = text[..base_len].iter().filter(|c| **c != WIDE_SPACER).collect();
     let (mut line_no, column) = position.map_or((None, None), |(_, l, c)| (Some(l), c));
-    // Python: `File "/x/a.py", line 12, in f` (quotes end the token).
+    // Python: `File "/x/a.py", line 12, in f` (quotes end the token), and
+    // Bash: `deploy.sh: line 12: foo: command not found`.
     let python = match line_no {
-        None => python_line(&line[end..]).inspect(|l| line_no = Some(*l)).is_some(),
+        None => python_line(&line[end..])
+            .or_else(|| bash_line(&line[..start], &line[end..]))
+            .inspect(|l| line_no = Some(*l))
+            .is_some(),
         Some(_) => false,
     };
     if !looks_like_path(&base, line_no.is_some(), column.is_some() || python) {
@@ -224,6 +248,60 @@ fn python_line(after: &[char]) -> Option<u32> {
     }
     let digits: String = after[prefix.len()..].iter().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok()
+}
+
+/// `: line 12:` right after a script named at the start of a line, as Bash
+/// reports an error in a script (`deploy.sh: line 12: foo: command not
+/// found`). A shell's own name may come first (`bash: deploy.sh: line 3:`).
+fn bash_line(before: &[char], after: &[char]) -> Option<u32> {
+    let before: String = before.iter().collect();
+    let before = before.trim_start();
+    let at_line_start = before.is_empty()
+        || before.strip_suffix(": ").is_some_and(|shell| !shell.is_empty() && !shell.contains(char::is_whitespace));
+    if !at_line_start {
+        return None;
+    }
+    let prefix: Vec<char> = ": line ".chars().collect();
+    if after.len() <= prefix.len() || after[..prefix.len()] != prefix[..] {
+        return None;
+    }
+    let rest = &after[prefix.len()..];
+    let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 || digits > 9 || rest.get(digits) != Some(&':') {
+        return None;
+    }
+    rest[..digits].iter().collect::<String>().parse().ok()
+}
+
+/// A run of Markdown emphasis marks (`**`, `_`, `~~`) ending `line[start..end]`
+/// that closes a run of the same marks opened earlier on the line, so
+/// `**see https://a.io**` links `https://a.io`. Returns the run's length.
+fn closing_emphasis(line: &[char], start: usize, end: usize) -> Option<usize> {
+    let &mark = line[start..end].last()?;
+    if !matches!(mark, '*' | '_' | '~') {
+        return None;
+    }
+    let run = line[start..end].iter().rev().take_while(|&&c| c == mark).count();
+    if run == end - start {
+        return None;
+    }
+    // An opening run: at least as long, not preceded by a word character
+    // and followed by something other than a space.
+    let mut ix = 0;
+    while ix < start {
+        if line[ix] != mark {
+            ix += 1;
+            continue;
+        }
+        let len = line[ix..start].iter().take_while(|&&c| c == mark).count();
+        let left_ok = ix == 0 || !line[ix - 1].is_alphanumeric();
+        let right_ok = line.get(ix + len).is_some_and(|c| !c.is_whitespace());
+        if len >= run && left_ok && right_ok {
+            return Some(run);
+        }
+        ix += len;
+    }
+    None
 }
 
 /// Whether `base` reads as a file path (see the module docs).
@@ -376,6 +454,34 @@ mod tests {
         assert_eq!(target("just / here", "/"), None);
         // A URL stays a URL.
         assert_eq!(target("open https://x.io/a/b.html:3", "https"), Some("https://x.io/a/b.html:3".into()));
+    }
+
+    #[test]
+    fn markdown_emphasis_around_a_link_is_not_part_of_it() {
+        assert_eq!(link("**see https://example.com**", "https"), Some(("https://example.com".into(), "https://example.com".into())));
+        assert_eq!(target("**see https://example.com.**", "https"), Some("https://example.com".into()));
+        assert_eq!(target("(**see https://example.com**)", "https"), Some("https://example.com".into()));
+        assert_eq!(target("a stray **see (https://example.com)**", "https"), Some("https://example.com".into()));
+        assert_eq!(target("~~old https://example.com/a~~", "https"), Some("https://example.com/a".into()));
+        assert_eq!(target("**see ./src/app.ts**", "./src"), Some("./src/app.ts".into()));
+        assert_eq!(target("**(see ./src/app.ts)**", "./src"), Some("./src/app.ts".into()));
+        assert_eq!(target("(**see ./src/app.ts**)", "./src"), Some("./src/app.ts".into()));
+        assert_eq!(target("**src/a.rs:3**", "src"), Some("src/a.rs:3".into()));
+        assert_eq!(target("_./src/app.ts_", "./src"), Some("./src/app.ts".into()));
+        assert_eq!(target("__init__.py:3:1", "__init"), Some("__init__.py:3:1".into()));
+        // Marks with no opener on the line are kept.
+        assert_eq!(target("see https://example.com/a_", "https"), Some("https://example.com/a_".into()));
+        assert_eq!(target("snake_case https://x.io/a_", "https"), Some("https://x.io/a_".into()));
+    }
+
+    #[test]
+    fn bash_errors_name_the_script_and_line() {
+        assert_eq!(target("run.sh: line 3: foo: command not found", "run"), Some("run.sh:3".into()));
+        assert_eq!(target("bash: deploy.sh: line 12: syntax error", "deploy"), Some("deploy.sh:12".into()));
+        assert_eq!(link("run.sh: line 3: x", "run").map(|(_, c)| c), Some("run.sh".into()));
+        // Only at the start of a line, and only with the closing colon.
+        assert_eq!(target("my run.sh: line 3: foo: command not found", "run"), None);
+        assert_eq!(target("run.sh: line 3", "run"), None);
     }
 
     #[test]
