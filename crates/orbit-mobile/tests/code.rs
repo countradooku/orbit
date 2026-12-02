@@ -310,6 +310,7 @@ fn a_diff_reads_by_window_reverts_a_hunk_and_a_file_and_sends_comments() {
 }
 
 /// Everything a terminal printed so far, from the code stream.
+#[cfg(unix)]
 fn terminal_output(updates: &[CodeUpdate], term: u64) -> Vec<u8> {
     updates
         .iter()
@@ -351,8 +352,10 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+#[cfg(unix)]
 const SLOW: &str = "[[step]]\nid = \"wait\"\nrun = \"sleep 30\"\n";
 
+#[cfg(unix)]
 const GATE: &str = "title = \"Gate\"\n\n[[step]]\nid = \"ask\"\nask = \"Go on?\"\nchoices = [\"Go\", \"Stop\"]\n\n[[step]]\nid = \"after\"\nrun = \"echo went\"\n";
 
 #[cfg(unix)]
@@ -455,6 +458,7 @@ fn pull_requests_and_issues_list_open_review_merge_and_triage() {
 }
 
 /// The project the phone knows of (there is one).
+#[cfg(unix)]
 fn eventually_project(phone: &Phone) -> u64 {
     let deadline = Instant::now() + WAIT;
     loop {
