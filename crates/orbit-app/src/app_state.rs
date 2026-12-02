@@ -72,6 +72,8 @@ pub enum AppEvent {
     Host(HostNotice),
     /// A plugin asked to show a notification (it holds that capability).
     PluginNotice { title: String, body: String },
+    /// The program in a terminal's foreground changed (its tab label).
+    TerminalProcess { term: TermId, name: String },
 }
 
 /// How to reach one host: what [`connect`] returns.
@@ -545,6 +547,11 @@ impl AppState {
         }
         for &(term, sleeping) in &changes.sleeping_terminals {
             cx.emit(AppEvent::TerminalSleep { term, sleeping });
+        }
+        for &term in &changes.terminal_processes {
+            if let Some(name) = self.active.state.terminal_processes.get(&term).cloned() {
+                cx.emit(AppEvent::TerminalProcess { term, name });
+            }
         }
         let state = &self.active.state;
         if changes.settings || changes.reset {
