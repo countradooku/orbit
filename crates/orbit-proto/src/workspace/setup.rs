@@ -350,6 +350,9 @@ pub struct WorktreeLayout {
     pub remove: String,
 }
 
+/// What to do about a checked-in project file that can't be read.
+pub const PROJECT_FILE_HINT: &str = "Fix its syntax: until then, the icon and actions it declares are ignored.";
+
 /// What the project file checked into the repository declares
 /// (`orbit.toml`, else T3 Code's `t3.json`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]

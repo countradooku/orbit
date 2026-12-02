@@ -17,12 +17,14 @@
 //! * [`GitBadge`] is a checkout's branch, ahead/behind, changes and
 //!   conflicts, as the sidebar and the thread header show them.
 
+pub mod clone;
 pub mod new_project;
 pub mod picker;
 pub mod prompt_link;
 pub mod runs;
 pub mod scripts;
 pub mod settings;
+pub mod setup;
 pub mod worktrees;
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -84,11 +86,14 @@ pub fn new_thread_config(app: &Entity<crate::app_state::AppState>, project: Opti
 }
 
 /// Whether new threads in `project` start on their own worktree: the
-/// project's choice, else Settings › Workspace's.
+/// project's choice, this machine's, the checked-in file's, else Settings ›
+/// Workspace's.
 pub fn worktree_by_default(app: &Entity<crate::app_state::AppState>, project: Option<ProjectId>, cx: &App) -> bool {
     let state = app.read(cx).state();
-    let own = project.and_then(|p| state.project_configs.get(&p));
-    orbit_proto::new_thread_on_worktree(own, true, crate::settings::get(cx).workspace.worktree_by_default)
+    let Some(project) = project else { return crate::settings::get(cx).workspace.worktree_by_default };
+    let own = state.project_configs.get(&project);
+    let setup = state.project_setup(project);
+    setup.workspace_mode(own, &state.project_defaults, crate::settings::get(cx).workspace.worktree_by_default).value == WorkspaceMode::Worktree
 }
 
 /// A checkout's git status in one line: branch, commits ahead and behind,
@@ -212,23 +217,84 @@ impl RenderOnce for GitBadge {
     }
 }
 
-/// The project's mark: its icon (an emoji or letters) when set, else the
-/// monogram of its name.
-pub fn mark(project: &Project, config: &ProjectConfig) -> AnyElement {
-    let icon = config.icon.clone();
-    let letters = icon.chars().all(|c| c.is_alphanumeric());
-    // An emoji the system can't draw would leave a blank square.
-    if icon.trim().is_empty() || (!letters && !crate::emoji::drawable()) {
-        return crate::ui::Monogram::new(project.name.clone(), project.id.0).into_any_element();
+/// Lucide icons a project can pick, by the kebab-case name it is kept
+/// under ([`ProjectIcon::Lucide`]).
+pub const PROJECT_ICONS: &[(&str, Lucide)] = &[
+    ("rocket", Lucide::Rocket),
+    ("code", Lucide::Code),
+    ("globe", Lucide::Globe),
+    ("database", Lucide::Database),
+    ("smartphone", Lucide::Smartphone),
+    ("gamepad-2", Lucide::Gamepad2),
+    ("shopping-cart", Lucide::ShoppingCart),
+    ("book-open", Lucide::BookOpen),
+    ("cpu", Lucide::Cpu),
+    ("cloud", Lucide::Cloud),
+    ("box", Lucide::Box),
+    ("leaf", Lucide::Leaf),
+    ("flame", Lucide::Flame),
+    ("heart", Lucide::Heart),
+    ("music", Lucide::Music),
+    ("camera", Lucide::Camera),
+    ("palette", Lucide::Palette),
+    ("briefcase", Lucide::Briefcase),
+    ("graduation-cap", Lucide::GraduationCap),
+    ("shield", Lucide::Shield),
+    ("wallet", Lucide::Wallet),
+    ("map", Lucide::Map),
+    ("coffee", Lucide::Coffee),
+    ("terminal", Lucide::Terminal),
+    ("server", Lucide::Server),
+    ("bot", Lucide::Bot),
+    ("package", Lucide::Package),
+];
+
+/// A picked Lucide icon by name; `None` for a name Orbit doesn't carry.
+pub fn project_icon(name: &str) -> Option<Lucide> {
+    PROJECT_ICONS.iter().find(|(n, _)| *n == name).map(|(_, icon)| *icon)
+}
+
+/// The project's mark: its chosen icon (Lucide, an image), its emoji or
+/// letters, an icon found in its folder, else the monogram of its name.
+/// Images are drawn from this computer's disk, so another computer's
+/// project shows its monogram instead.
+pub fn mark(project: &Project, state: &orbit_net::state::ClientState, local: bool) -> AnyElement {
+    let config = state.project_config(project.id);
+    let monogram = || crate::ui::Monogram::new(project.name.clone(), project.id.0).into_any_element();
+    match state.project_setup(project.id).icon(Some(&config)) {
+        ShownIcon::Monogram => monogram(),
+        ShownIcon::Lucide(name) => match project_icon(&name) {
+            Some(icon) => h_flex().flex_none().size_5().justify_center().child(Icon::new(icon).small()).into_any_element(),
+            None => monogram(),
+        },
+        ShownIcon::Image(path) if local => {
+            let full = std::path::Path::new(&project.path).join(&path);
+            let (name, seed) = (project.name.clone(), project.id.0);
+            img(full)
+                .flex_none()
+                .size_5()
+                .rounded_sm()
+                .object_fit(ObjectFit::Contain)
+                .with_fallback(move || crate::ui::Monogram::new(name.clone(), seed).into_any_element())
+                .into_any_element()
+        }
+        ShownIcon::Image(_) => monogram(),
+        ShownIcon::Text(icon) => {
+            let letters = icon.chars().all(|c| c.is_alphanumeric());
+            // An emoji the system can't draw would leave a blank square.
+            if !letters && !crate::emoji::drawable() {
+                return monogram();
+            }
+            h_flex()
+                .flex_none()
+                .size_5()
+                .justify_center()
+                .text_size(if letters { rems(0.6) } else { rems(0.8) })
+                .font_weight(FontWeight::BOLD)
+                .child(if letters { icon.to_uppercase() } else { icon })
+                .into_any_element()
+        }
     }
-    h_flex()
-        .flex_none()
-        .size_5()
-        .justify_center()
-        .text_size(if letters { rems(0.6) } else { rems(0.8) })
-        .font_weight(FontWeight::BOLD)
-        .child(if letters { icon.to_uppercase() } else { icon })
-        .into_any_element()
 }
 
 /// Pins a project to the top of the sidebar and the pickers, or unpins it

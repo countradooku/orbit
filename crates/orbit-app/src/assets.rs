@@ -47,6 +47,9 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     FolderGit2, SquareCode,
     // The preview: picking an element, a screenshot for the composer.
     SquareDashedMousePointer, Crop,
+    // Project icons a project can pick (Settings › Projects › Icon).
+    Rocket, Code, Globe, Database, Smartphone, Gamepad2, ShoppingCart, BookOpen, Cpu, Cloud, Box, Leaf,
+    Flame, Heart, Music, Camera, Palette, Briefcase, GraduationCap, Shield, Wallet, Map, Coffee,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

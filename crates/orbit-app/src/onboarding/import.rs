@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
@@ -175,7 +175,7 @@ impl Render for RepoImport {
                 })),
             )
             .child(
-                h_flex().child(
+                h_flex().gap_2().child(
                     Button::new("onboarding-import")
                         .icon(Lucide::FolderPlus)
                         .label(match count {
@@ -186,6 +186,12 @@ impl Render for RepoImport {
                         .loading(self.adding)
                         .disabled(count == 0 || self.adding)
                         .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
+                ).child(
+                    Button::new("onboarding-import-conversations")
+                        .ghost()
+                        .icon(Lucide::Import)
+                        .label("Import conversations…")
+                        .on_click(cx.listener(|this, _, window, cx| crate::onboarding::conversations::open(this.app.clone(), window, cx))),
                 ),
             )
             .when_some(self.error.clone(), |el, error| el.child(div().text_xs().text_color(theme.danger).child(error)))

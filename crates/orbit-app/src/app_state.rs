@@ -840,6 +840,24 @@ impl AppState {
         self.active.backend.send(command);
     }
 
+    /// Every host this window is connected to, the shown one first: its
+    /// id, name and state (projects, their setup, the host's defaults).
+    pub fn connected_hosts(&self) -> Vec<(String, String, &ClientState)> {
+        self.sessions()
+            .filter(|s| matches!(s.state.connection, Some(ConnectionStatus::Connected)) || s.serial == self.active.serial)
+            .map(|s| (s.entry.id.clone(), s.entry.label().to_string(), &s.state))
+            .collect()
+    }
+
+    /// Runs a command on host `id` (shown or connected in the background).
+    pub fn call_on(&self, id: &str, command: Command, cx: &mut Context<Self>) -> Task<Result<Reply, String>> {
+        let Some(session) = self.sessions().find(|s| s.entry.id == id) else {
+            return Task::ready(Err("That machine is no longer connected.".into()));
+        };
+        let reply = session.backend.call(command);
+        cx.background_spawn(async move { reply.await.unwrap_or_else(|_| Err("The engine stopped before it answered.".into())) })
+    }
+
     /// Debug builds: edits thread records in place, to show states the
     /// engine only reaches with a live agent (screenshots, visual checks).
     #[cfg(debug_assertions)]
