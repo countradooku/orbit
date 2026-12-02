@@ -269,6 +269,7 @@ impl Orchestrator {
         let rows = state.ledger.as_ref().map(Ledger::rows).unwrap_or_default();
         let labels = Labels {
             threads: self.store.threads().map(|t| (t.id, display_title(t))).collect(),
+            pricing: state.settings.clone(),
             ..Default::default()
         };
         let accounts = self
@@ -356,6 +357,7 @@ impl Orchestrator {
             projects: self.store.projects().iter().map(|p| (p.id, p.name.clone())).collect(),
             instances: self.providers.iter().map(|p| (p.instance_id().to_owned(), p.display_name().to_owned())).collect(),
             models: HashMap::new(),
+            pricing: self.usage.settings.clone(),
         };
         for p in &self.providers {
             for m in &p.models {

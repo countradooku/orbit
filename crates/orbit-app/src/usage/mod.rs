@@ -10,7 +10,7 @@
 //!   (or, with a warning, another agent).
 //! * [`alerts`]: optional notifications at 80 % and 95 % of a window.
 //! * [`settings`]: Settings › Usage: the failover policy, alerts, reading
-//!   limits, and account pins.
+//!   limits, account pins, and model prices ([`prices`]).
 //!
 //! The engine reads limits only while a window was in front recently, so the
 //! window tells it when it comes to the front ([`front`]).
@@ -18,6 +18,7 @@
 pub mod alerts;
 pub mod failover;
 pub mod page;
+pub mod prices;
 pub mod ring;
 pub mod rings;
 pub mod settings;

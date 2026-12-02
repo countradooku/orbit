@@ -357,6 +357,35 @@ fn turns_land_in_the_ledger_and_its_stats() {
 }
 
 #[test]
+fn price_overrides_and_aliases_reprice_past_turns_and_persist() {
+    run(async || {
+        let mut r = Rig::new();
+        r.warm_up().await;
+        let stats = |r: &mut Rig| {
+            let Ok(Reply::Usage(reply)) = r.usage(UsageCommand::Stats(UsageQuery { tz: "UTC".into(), ..Default::default() })) else {
+                panic!()
+            };
+            let UsageReply::Stats(stats) = *reply else { panic!() };
+            stats
+        };
+        assert_eq!(stats(&mut r).totals.cost_micros, 2_000, "as the agent reported");
+        r.settings(|s| {
+            s.aliases.push(ModelAlias { model: "Opus 5.5".into(), maps_to: "opus".into() });
+            s.prices.push(ModelPrice { model: "opus".into(), input: 10_000_000, output: 50_000_000, ..Default::default() });
+        });
+        // 100 input at $10 and 20 output at $50 per million: $0.002 a turn.
+        let priced = stats(&mut r);
+        assert_eq!(priced.totals.cost_micros, 4_000);
+        assert_eq!(priced.models.len(), 1);
+        assert_eq!(priced.models[0].key, "opus", "counted as the alias");
+        r.o.shutdown();
+        let saved = crate::usage::saved::load(r.dir.path());
+        assert_eq!(saved.settings.prices.len(), 1);
+        assert_eq!(saved.settings.aliases[0].maps_to, "opus");
+    });
+}
+
+#[test]
 fn limits_are_read_only_while_a_client_is_in_front() {
     run(async || {
         let mut r = Rig::new();
