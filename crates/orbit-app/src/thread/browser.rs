@@ -26,7 +26,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use gpui_kit::*;
-use orbit_browser::{Capture, EnginePreference, Url, detect_urls, port_url};
+use orbit_browser::{
+    Appearance, Capture, DEVICES, EnginePreference, PageDefaults, SearchEngine, Url, Viewport, detect_urls, port_url,
+};
 use orbit_proto::*;
 use serde::{Deserialize, Serialize};
 
@@ -52,8 +54,28 @@ impl Global for Remembered {}
 /// What is kept of a thread's browser when its view goes away.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Memory {
+    /// The address of the tab shown.
     pub url: Option<Url>,
     pub open: bool,
+    /// Every tab's address (blank tabs as `None`), and which one shows.
+    pub tabs: Vec<Option<Url>>,
+    pub active: usize,
+}
+
+impl Memory {
+    /// The tabs to reopen: those with an address, the one shown kept shown.
+    /// A memory from before tabs reopens its one address.
+    pub fn tab_urls(&self) -> Vec<Url> {
+        if self.tabs.is_empty() {
+            return self.url.iter().cloned().collect();
+        }
+        self.tabs.iter().flatten().cloned().collect()
+    }
+
+    /// Which of [`Self::tab_urls`] shows: blank tabs before it don't count.
+    pub fn active_tab(&self) -> usize {
+        self.tabs.iter().take(self.active).filter(|t| t.is_some()).count()
+    }
 }
 
 pub fn remembered(thread: ThreadId, cx: &App) -> Memory {
@@ -113,17 +135,158 @@ impl PreviewEngine {
 /// storage and cache: never the user's own Chrome profile.
 pub const CHROME_PROFILE: &str = "chrome-preview";
 
-/// Tells the preview which engine to use; call once the preferences are read.
+/// Tells the preview which engine to use and what new pages start with;
+/// call once the preferences are read.
 pub fn configure_engine(data_dir: &Path, cx: &mut App) {
     let engine = crate::prefs::get(cx).preview_engine;
     orbit_browser::configure(engine.preference(), data_dir.join(CHROME_PROFILE), cx);
+    let defaults = crate::prefs::get(cx).preview.defaults();
+    orbit_browser::set_page_defaults(defaults, cx);
+}
+
+/// Settings › General › Preview beyond the engine: the search engine and
+/// what new pages start with. Kept per computer, like the engine.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreviewPrefs {
+    /// [`SearchEngine::key`].
+    pub search: String,
+    /// The custom engine's address, with `%s` for the query.
+    pub custom_search: String,
+    pub zoom: f32,
+    /// [`Appearance::key`].
+    pub appearance: String,
+    /// [`Viewport::key`] and whether it is turned.
+    pub viewport: String,
+    pub landscape: bool,
+}
+
+impl Default for PreviewPrefs {
+    fn default() -> Self {
+        Self {
+            search: SearchEngine::default().key().to_owned(),
+            custom_search: String::new(),
+            zoom: 1.,
+            appearance: Appearance::System.key().to_owned(),
+            viewport: Viewport::Fill.key().to_owned(),
+            landscape: false,
+        }
+    }
+}
+
+impl PreviewPrefs {
+    /// What new pages start with; anything unreadable is the default, and a
+    /// custom engine without a usable address searches with the default one.
+    pub fn defaults(&self) -> PageDefaults {
+        let search = SearchEngine::from_key(&self.search, &self.custom_search)
+            .filter(SearchEngine::is_valid)
+            .unwrap_or_default();
+        let zoom = if orbit_browser::ZOOM_STEPS.contains(&self.zoom) { self.zoom } else { 1. };
+        PageDefaults {
+            search,
+            zoom,
+            appearance: Appearance::from_key(&self.appearance).unwrap_or_default(),
+            viewport: Viewport::from_key(&self.viewport, self.landscape),
+        }
+    }
+}
+
+/// Saves a change to the preview's preferences and applies it to new pages.
+fn update_preview(cx: &mut App, edit: impl FnOnce(&mut PreviewPrefs)) {
+    crate::prefs::update(cx, |p| edit(&mut p.preview));
+    let defaults = crate::prefs::get(cx).preview.defaults();
+    orbit_browser::set_page_defaults(defaults, cx);
 }
 
 /// Settings › General › Preview: the engine, where there is a choice
-/// (Windows' system web view is Chromium already).
+/// (Windows' system web view is Chromium already), the search engine and
+/// what new pages start with.
 pub fn settings_groups() -> Vec<SettingGroup> {
+    let group = SettingGroup::new().title("Preview");
+    let group = match engine_item() {
+        Some(item) => group.item(item),
+        None => group,
+    };
+    vec![group.items(page_items())]
+}
+
+/// The search engine, the custom one's address, and new pages' zoom,
+/// appearance and viewport.
+fn page_items() -> Vec<SettingItem> {
+    let mut engines: Vec<(SharedString, SharedString)> = SearchEngine::BUILT_IN
+        .iter()
+        .map(|e| (SharedString::from(e.key()), SharedString::from(e.label())))
+        .collect();
+    engines.push(("custom".into(), "Custom…".into()));
+    let search = SettingField::dropdown(
+        engines,
+        |cx| SharedString::from(crate::prefs::get(cx).preview.search.clone()),
+        |picked: SharedString, cx| update_preview(cx, |p| p.search = picked.to_string()),
+    )
+    .default_value(SharedString::from(SearchEngine::default().key()));
+    let custom = SettingField::input(
+        |cx| SharedString::from(crate::prefs::get(cx).preview.custom_search.clone()),
+        |text: SharedString, cx| update_preview(cx, |p| p.custom_search = text.trim().to_owned()),
+    );
+    let zooms = orbit_browser::ZOOM_STEPS
+        .iter()
+        .map(|&z| (SharedString::from(zoom_key(z)), SharedString::from(orbit_browser::zoom_label(z))))
+        .collect();
+    let zoom = SettingField::dropdown(
+        zooms,
+        |cx| SharedString::from(zoom_key(crate::prefs::get(cx).preview.zoom)),
+        |picked: SharedString, cx| {
+            if let Ok(zoom) = picked.parse::<f32>() {
+                update_preview(cx, |p| p.zoom = zoom);
+            }
+        },
+    )
+    .default_value(SharedString::from(zoom_key(1.)));
+    let appearances = Appearance::ALL.iter().map(|a| (SharedString::from(a.key()), SharedString::from(a.label()))).collect();
+    let appearance = SettingField::dropdown(
+        appearances,
+        |cx| SharedString::from(crate::prefs::get(cx).preview.appearance.clone()),
+        |picked: SharedString, cx| update_preview(cx, |p| p.appearance = picked.to_string()),
+    )
+    .default_value(SharedString::from(Appearance::System.key()));
+    let mut viewports: Vec<(SharedString, SharedString)> = vec![("fill".into(), "Fill the panel".into())];
+    viewports.extend(
+        DEVICES.iter().map(|d| (SharedString::from(d.key), SharedString::from(format!("{} · {}×{}", d.label, d.width, d.height)))),
+    );
+    let viewport = SettingField::dropdown(
+        viewports,
+        |cx| SharedString::from(crate::prefs::get(cx).preview.viewport.clone()),
+        |picked: SharedString, cx| update_preview(cx, |p| p.viewport = picked.to_string()),
+    )
+    .default_value(SharedString::from(Viewport::Fill.key()));
+    vec![
+        SettingItem::new("Search engine", search)
+            .description("What the address field searches with when the text isn’t an address or a port.")
+            .keywords(["browser", "preview", "search", "google", "duckduckgo", "address bar"]),
+        SettingItem::new("Custom search address", custom)
+            .description("Used when the search engine is Custom: a web address with %s where the words go, such as https://search.example/?q=%s.")
+            .keywords(["browser", "preview", "search", "custom"]),
+        SettingItem::new("Page zoom", zoom)
+            .description("The zoom new preview pages open at. Each page’s menu changes its own.")
+            .keywords(["browser", "preview", "zoom"]),
+        SettingItem::new("Page appearance", appearance)
+            .description("The colour scheme pages are told the system uses (prefers-color-scheme). Needs the Chrome engine.")
+            .keywords(["browser", "preview", "dark", "light", "color scheme", "colour scheme"]),
+        SettingItem::new("Viewport", viewport)
+            .description("The screen new preview pages are laid out for: the panel, or a phone, tablet or laptop.")
+            .keywords(["browser", "preview", "device", "mobile", "phone", "tablet", "responsive"]),
+    ]
+}
+
+/// A zoom as a settings key (`1.25`).
+fn zoom_key(zoom: f32) -> String {
+    format!("{zoom}")
+}
+
+/// The engine picker, where there is a choice (not on Windows).
+fn engine_item() -> Option<SettingItem> {
     if cfg!(windows) {
-        return Vec::new();
+        return None;
     }
     let offered: Vec<_> = PreviewEngine::ALL.into_iter().filter(|e| e.preference().is_offered()).collect();
     let items = offered.iter().map(|e| (SharedString::from(e.key()), SharedString::from(e.label()))).collect();
@@ -137,11 +300,11 @@ pub fn settings_groups() -> Vec<SettingGroup> {
         },
     )
     .default_value(SharedString::from(PreviewEngine::default().key()));
-    vec![SettingGroup::new().title("Preview").item(
+    Some(
         SettingItem::new("Preview engine", field)
             .description(engine_description())
             .keywords(["browser", "preview", "chrome", "chromium", "webkit", "web view", "engine", "wayland"]),
-    )]
+    )
 }
 
 /// What each choice does here, and what is installed.
@@ -235,6 +398,55 @@ async fn debug_until_ready(browser: &Entity<orbit_browser::BrowserView>, cx: &mu
         }
     }
     cx.background_executor().timer(Duration::from_millis(800)).await;
+}
+
+/// How often the preview looks for local servers while it offers them.
+pub const SERVERS_EVERY: Duration = Duration::from_secs(3);
+
+/// The local servers the preview's empty page offers, as `thread` sees
+/// them: who runs each (`title` names another thread), and Stop for those
+/// Orbit started.
+pub fn server_offers(
+    servers: &[LocalServer],
+    thread: ThreadId,
+    title: impl Fn(ThreadId) -> Option<String>,
+) -> Vec<orbit_browser::ServerOffer> {
+    servers
+        .iter()
+        // Orbit's own, and others only when a dev-server runtime runs them:
+        // the system and other apps listen on many ports too.
+        .filter(|server| server.orbit || server.thread.is_some() || is_dev_runtime(&server.process))
+        .take(MAX_SERVERS)
+        .filter_map(|server| {
+            let url = Url::parse(&format!("http://localhost:{}/", server.port)).ok()?;
+            let owner = match server.thread {
+                Some(t) if t == thread => "this thread".to_owned(),
+                Some(t) => title(t).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "another thread".to_owned()),
+                None if server.orbit => "started by Orbit".to_owned(),
+                None => String::new(),
+            };
+            let detail = match (server.process.is_empty(), owner.is_empty()) {
+                (false, false) => format!("{} · {owner}", server.process),
+                (false, true) => server.process.clone(),
+                (true, false) => owner,
+                (true, true) => format!("process {}", server.pid),
+            };
+            Some(orbit_browser::ServerOffer::new(url, detail).stoppable(server.orbit))
+        })
+        .collect()
+}
+
+/// Local servers offered at most.
+const MAX_SERVERS: usize = 6;
+
+/// Whether a process name is a runtime dev servers run on (`node`,
+/// `python3`, `bun`…), for servers Orbit did not start.
+fn is_dev_runtime(process: &str) -> bool {
+    let name = process.to_ascii_lowercase();
+    let name = name.trim_end_matches(".exe");
+    ["node", "bun", "deno", "python", "ruby", "php", "uvicorn", "gunicorn", "hugo", "caddy", "vite", "next-server"]
+        .iter()
+        .any(|runtime| name.starts_with(runtime))
 }
 
 /// Dev-server addresses seen in a thread, newest first.
@@ -335,7 +547,74 @@ impl OutputScanner {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutputScanner, Suggestions, item_urls};
+    use super::{OutputScanner, PreviewPrefs, Suggestions, item_urls, server_offers};
+
+    #[test]
+    fn tabs_are_remembered_by_address() {
+        let a = url("http://localhost:3000/");
+        let b = url("http://localhost:5173/");
+        let memory = super::Memory { url: Some(b.clone()), open: true, tabs: vec![Some(a.clone()), None, Some(b.clone())], active: 2 };
+        assert_eq!(memory.tab_urls(), vec![a.clone(), b.clone()]);
+        assert_eq!(memory.active_tab(), 1, "the blank tab before it is gone");
+        let old = super::Memory { url: Some(a.clone()), open: true, ..Default::default() };
+        assert_eq!(old.tab_urls(), vec![a]);
+        assert!(super::Memory::default().tab_urls().is_empty());
+    }
+
+    #[test]
+    fn servers_say_who_runs_them() {
+        use orbit_proto::{LocalServer, ThreadId};
+        let server = |port, thread, orbit| LocalServer { port, pid: u32::from(port), process: "node".into(), thread, orbit };
+        let here = ThreadId(1);
+        let servers = [
+            server(5173, Some(here), true),
+            server(3000, Some(ThreadId(2)), true),
+            server(4000, Some(ThreadId(3)), true),
+            server(8080, None, true),
+            server(5432, None, false),
+            LocalServer { port: 7000, pid: 7, process: "ControlCenter".into(), thread: None, orbit: false },
+        ];
+        let title = |t: ThreadId| (t == ThreadId(2)).then(|| "Fix the login page".to_owned());
+        let offers = server_offers(&servers, here, title);
+        let summary: Vec<String> = offers.iter().map(|o| format!("{} {o:?}", o.url())).collect();
+        assert!(summary[0].contains("localhost:5173") && summary[0].contains("node · this thread"), "{summary:?}");
+        assert!(summary[1].contains("node · Fix the login page"));
+        assert!(summary[2].contains("node · another thread"));
+        assert!(summary[3].contains("node · started by Orbit") && summary[3].contains("stoppable: true"));
+        assert!(summary[4].contains("detail: \"node\"") && summary[4].contains("stoppable: false"));
+        assert_eq!(offers.len(), 5, "other apps' listeners aren't offered: {summary:?}");
+    }
+
+    #[test]
+    fn preview_prefs_fall_back_to_defaults() {
+        use orbit_browser::{Appearance, SearchEngine, Viewport};
+        let defaults = PreviewPrefs::default().defaults();
+        assert_eq!(defaults, orbit_browser::PageDefaults::default());
+        let prefs = PreviewPrefs {
+            search: "kagi".into(),
+            zoom: 1.25,
+            appearance: "dark".into(),
+            viewport: "pixel-8".into(),
+            landscape: true,
+            ..PreviewPrefs::default()
+        };
+        let read = prefs.defaults();
+        assert_eq!((read.search, read.zoom, read.appearance), (SearchEngine::Kagi, 1.25, Appearance::Dark));
+        assert_eq!(read.viewport.size(), Some((915, 412)));
+        // A custom engine without %s, a zoom that isn't a step, unknown names.
+        let odd = PreviewPrefs {
+            search: "custom".into(),
+            custom_search: "https://s.example/".into(),
+            zoom: 7.,
+            appearance: "sepia".into(),
+            viewport: "fridge".into(),
+            ..PreviewPrefs::default()
+        };
+        let read = odd.defaults();
+        assert_eq!((read.search, read.zoom, read.appearance, read.viewport), (SearchEngine::DuckDuckGo, 1., Appearance::System, Viewport::Fill));
+        let custom = PreviewPrefs { search: "custom".into(), custom_search: "https://s.example/?q=%s".into(), ..PreviewPrefs::default() };
+        assert_eq!(custom.defaults().search, SearchEngine::Custom("https://s.example/?q=%s".into()));
+    }
     use orbit_proto::*;
 
     fn url(s: &str) -> orbit_browser::Url {

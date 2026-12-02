@@ -84,14 +84,21 @@ mod view;
 
 mod capture;
 mod engines;
+mod options;
+mod tabs;
 
 pub use address::{AddressError, detect_urls, host_label, is_loopback, parse_address, port_url};
 pub use capture::{Capture, CaptureMode, PickedElement, Screenshot};
 pub use engines::{
     ActiveEngine, EnginePreference, active_engine, chrome_browser, configure, embeds_pages, preference, set_preference,
 };
+pub use options::{
+    Appearance, DEVICES, Device, PageDefaults, PageLayout, SearchEngine, Viewport, ZOOM_STEPS, page_defaults, resolve_address,
+    set_page_defaults, step_zoom, zoom_label,
+};
+pub use tabs::{BrowserTabs, MAX_TABS, RELEASE_HIDDEN_TAB};
 pub use url::Url;
-pub use view::{BrowserEvent, BrowserView};
+pub use view::{BrowserEvent, BrowserView, ServerOffer};
 
 use gpui_kit::{App, KeyBinding, actions};
 
@@ -131,8 +138,21 @@ actions!(
         PageTab,
         /// Shift+Tab inside the page.
         PageTabBack,
+        /// Opens the find bar, or selects its text when open.
+        FindInPage,
+        /// Closes the find bar.
+        CloseFind,
+        /// Makes the page bigger.
+        ZoomInPage,
+        /// Makes the page smaller.
+        ZoomOutPage,
+        /// Shows the page at 100%.
+        ResetPageZoom,
     ]
 );
+
+/// The key context of the find bar's field.
+pub const FIND_CONTEXT: &str = "BrowserFind";
 
 /// Registers the browser's key bindings. Call once at startup, after
 /// `gpui_kit::init` and before building menus.
@@ -145,6 +165,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("f12", ToggleDevTools, context),
         KeyBinding::new("tab", PageTab, Some(PAGE_CONTEXT)),
         KeyBinding::new("shift-tab", PageTabBack, Some(PAGE_CONTEXT)),
+        KeyBinding::new("escape", CloseFind, Some(FIND_CONTEXT)),
     ]);
     engines::init(cx);
     // `KeyBinding::new` does not resolve `secondary-`, so spell it per OS.
@@ -156,6 +177,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-[", Back, context),
         KeyBinding::new("cmd-]", Forward, context),
         KeyBinding::new("cmd-alt-i", ToggleDevTools, context),
+        KeyBinding::new("cmd-f", FindInPage, context),
+        KeyBinding::new("cmd-=", ZoomInPage, context),
+        KeyBinding::new("cmd-+", ZoomInPage, context),
+        KeyBinding::new("cmd--", ZoomOutPage, context),
+        KeyBinding::new("cmd-0", ResetPageZoom, context),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
@@ -163,5 +189,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-l", FocusAddress, context),
         KeyBinding::new("ctrl-shift-o", OpenInSystemBrowser, context),
         KeyBinding::new("ctrl-shift-i", ToggleDevTools, context),
+        KeyBinding::new("ctrl-f", FindInPage, context),
+        KeyBinding::new("ctrl-=", ZoomInPage, context),
+        KeyBinding::new("ctrl-+", ZoomInPage, context),
+        KeyBinding::new("ctrl--", ZoomOutPage, context),
+        KeyBinding::new("ctrl-0", ResetPageZoom, context),
     ]);
 }

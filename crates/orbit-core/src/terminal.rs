@@ -688,6 +688,19 @@ impl Terminals {
         }
     }
 
+    /// The shell's process id, where known (Unix).
+    pub fn pid(&self, id: TermId) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            self.open.lock().get(&id).and_then(|t| t.pid)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = id;
+            None
+        }
+    }
+
     /// Ids of the terminals that are open, in creation order.
     pub fn ids(&self) -> Vec<TermId> {
         let mut ids: Vec<TermId> = self.open.lock().keys().copied().collect();

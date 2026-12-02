@@ -123,12 +123,14 @@ impl Texture {
         self.image.is_some()
     }
 
-    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
+    /// Paints the frame in `bounds` (the page's area), `factor` window
+    /// pixels per CSS pixel.
+    fn paint(&mut self, bounds: Bounds<Pixels>, factor: f32, window: &mut Window) {
         for image in self.stale.drain(..) {
             let _ = window.drop_image(image);
         }
         // The frame at its own CSS size, from the top left: never stretched.
-        let css = size(px(self.metadata.css_width), px(self.metadata.css_height));
+        let css = size(px(self.metadata.css_width * factor), px(self.metadata.css_height * factor));
         let frame = if css.width > px(0.) && css.height > px(0.) { Bounds { origin: bounds.origin, size: css } } else { bounds };
         #[cfg(feature = "fast")]
         if let Some((texture, _)) = self.dynamic {
@@ -242,7 +244,7 @@ impl Shared {
     /// A window position in the page's CSS pixels.
     fn css_point(&self, position: Point<Pixels>) -> (f32, f32) {
         let origin = self.bounds.get().origin;
-        (f32::from(position.x - origin.x), f32::from(position.y - origin.y))
+        self.layout().to_css(f32::from(position.x - origin.x), f32::from(position.y - origin.y))
     }
 
     pub(crate) fn key_down(&self, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
@@ -268,6 +270,8 @@ impl Shared {
                         self.notify("Input.insertText", json!({ "text": text }));
                     }
                 }
+                // Find on page and zoom are the preview's own (its key bindings).
+                ("f", false) | ("=", _) | ("+", _) | ("-", false) | ("0", false) => return,
                 _ => return self.forward_key(event, window, cx),
             }
             cx.stop_propagation();
@@ -510,13 +514,21 @@ impl Element for PageElement {
     ) {
         let shared = &self.shared;
         let theme_primary = gpui_kit::component::ActiveTheme::theme(cx).primary;
+        let theme_muted = gpui_kit::component::ActiveTheme::theme(cx).muted;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             let mut texture = shared.texture.borrow_mut();
+            let page = shared.page_bounds();
+            if page != bounds {
+                // A device's screen inside the panel: the rest is backdrop.
+                window.paint_quad(fill(bounds, theme_muted));
+            }
             if !texture.has_frame() {
                 // Before the first frame: the page's usual white, not a flash of the theme.
-                window.paint_quad(fill(bounds, gpui_kit::white()));
+                window.paint_quad(fill(page, gpui_kit::white()));
             }
-            texture.paint(bounds, window);
+            window.with_content_mask(Some(ContentMask { bounds: page }), |window| {
+                texture.paint(page, shared.layout().factor, window);
+            });
             if let Some((start, end)) = shared.region.get() {
                 let selection = Bounds::from_corners(
                     point(start.x.min(end.x), start.y.min(end.y)),
@@ -590,7 +602,11 @@ fn register_mouse(shared: Rc<Shared>, hitbox: Hitbox, window: &mut Window) {
             }
             if let Some((start, end)) = shared.region.take() {
                 window.refresh();
-                let region = drag_region(start, end, shared.bounds.get());
+                let factor = shared.layout().factor;
+                let region = drag_region(start, end, shared.page_bounds()).map(|r| Bounds {
+                    origin: point(r.origin.x / factor, r.origin.y / factor),
+                    size: size(r.size.width / factor, r.size.height / factor),
+                });
                 shared.capture_region(region, cx);
                 return;
             }

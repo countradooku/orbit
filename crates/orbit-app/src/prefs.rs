@@ -86,6 +86,9 @@ pub struct ShellPrefs {
     /// composer (Settings › Composer). Off by default: one quick model call
     /// per turn.
     pub suggest_prompts: bool,
+    /// The preview's search engine and what new pages start with
+    /// (`crate::thread::browser::PreviewPrefs`).
+    pub preview: crate::thread::browser::PreviewPrefs,
 }
 
 /// Threads whose last visit is remembered.
@@ -240,6 +243,7 @@ impl Default for ShellPrefs {
             sidebar_width: None,
             markdown_editing: true,
             suggest_prompts: false,
+            preview: Default::default(),
         }
     }
 }

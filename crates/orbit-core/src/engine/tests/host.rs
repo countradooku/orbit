@@ -430,3 +430,91 @@ fn the_shell_override_is_saved_checked_and_used() {
     let Reply::Host(HostReply::TerminalShell { shell, .. }) = host(&h, HostCommand::TerminalShell(Some(String::new()))) else { panic!() };
     assert_eq!(shell, "", "back to the default");
 }
+
+/// Listens on a free loopback port, prints `PORT <n>` and waits a minute.
+#[cfg(unix)]
+const LISTEN: &str = "python3 -c \"import socket,time;s=socket.socket();s.bind(('127.0.0.1',0));s.listen();print('PORT',s.getsockname()[1],flush=True);time.sleep(60)\"";
+
+#[cfg(unix)]
+fn servers(h: &Harness) -> Vec<LocalServer> {
+    match host(h, HostCommand::Servers) {
+        Reply::Host(HostReply::Servers(servers)) => servers,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The port a `PORT <n>` line names.
+#[cfg(unix)]
+fn printed_port(text: &str) -> Option<u16> {
+    let at = text.find("PORT ")?;
+    text[at + 5..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// The port a server printed to `file`, once it has (20 s at most).
+#[cfg(unix)]
+fn wait_for_port(h: &mut Harness, file: &std::path::Path) -> u16 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        if let Some(port) = printed_port(&text) {
+            return port;
+        }
+        assert!(Instant::now() < deadline, "no server started: {text:?}");
+        while let Ok(env) = h.events.try_recv() {
+            if let Event::TerminalOutput { term, data } = &env.event
+                && memchr::memmem::find(data, b"\x1b[6n").is_some()
+            {
+                h.call(Command::TerminalInput { term: *term, data: b"\x1b[1;1R".to_vec() });
+            }
+            h.apply(env.event);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dev_server_started_in_a_thread_terminal_is_its_own_and_can_be_stopped() {
+    if std::process::Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("skipped: no python3 to run a server");
+        return;
+    }
+    let mut h = Harness::new();
+    let thread = h.new_thread();
+    let dir = tempfile::tempdir().unwrap();
+    let (session, _) = attach(&h, thread, dir.path());
+    host(&h, HostCommand::TerminalReady { term: session.term });
+    let printed = dir.path().join("port.txt");
+    type_line(&h, session.term, &format!("{LISTEN} > '{}' 2>&1", printed.display()));
+    let port = wait_for_port(&mut h, &printed);
+
+    let server = servers(&h).into_iter().find(|s| s.port == port).expect("the server is listed");
+    assert_eq!((server.thread, server.orbit), (Some(thread), true), "{server:?}");
+    assert!(server.process.starts_with("python") || server.process.starts_with("Python"), "{server:?}");
+
+    // A server Orbit didn't start (here: its parent exits at once, so it
+    // belongs to no one) is listed but never stopped.
+    let out = dir.path().join("orphan.txt");
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{LISTEN} > '{}' 2>&1 &", out.display()))
+        .status()
+        .unwrap();
+    let orphan_port = wait_for_port(&mut h, &out);
+    let orphan = servers(&h).into_iter().find(|s| s.port == orphan_port).expect("the orphan is listed");
+    assert_eq!((orphan.thread, orphan.orbit), (None, false), "{orphan:?}");
+    let refused = h.engine.call(Command::Host(HostCommand::StopServer { port: orphan_port, pid: orphan.pid }));
+    assert!(refused.recv().unwrap().unwrap_err().contains("wasn’t started by Orbit"));
+    let _ = std::process::Command::new("kill").arg(orphan.pid.to_string()).status();
+
+    // The thread's own server stops; a wrong pid is refused.
+    let wrong = h.engine.call(Command::Host(HostCommand::StopServer { port, pid: server.pid + 100_000 }));
+    assert!(wrong.recv().unwrap().is_err());
+    assert_eq!(host(&h, HostCommand::StopServer { port, pid: server.pid }), Reply::Done);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while servers(&h).iter().any(|s| s.port == port) {
+        assert!(Instant::now() < deadline, "the server is still listening");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    h.call(Command::CloseTerminal { term: session.term });
+}
