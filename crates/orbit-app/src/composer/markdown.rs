@@ -462,7 +462,7 @@ pub fn block_directions(text: &str) -> Vec<(Range<usize>, Direction)> {
     let mut in_code = false;
     let mut code_start = 0;
     let lines: Vec<&str> = text.split('\n').collect();
-    let mut flush = |start: usize, end: usize, out: &mut Vec<(Range<usize>, Direction)>, previous: &mut Direction| {
+    let flush = |start: usize, end: usize, out: &mut Vec<(Range<usize>, Direction)>, previous: &mut Direction| {
         let dir = first_strong(&text[start..end]).unwrap_or(*previous);
         out.push((start..end, dir));
         *previous = dir;

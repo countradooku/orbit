@@ -23,6 +23,7 @@
 //! catalog at runtime; nothing here names a model or an effort level.
 
 mod access;
+mod annotate;
 mod attach;
 mod banner;
 mod debug;
@@ -1751,7 +1752,13 @@ impl Composer {
             });
             // Pictures are tiles; click one to see it whole.
             if let Some(image) = self.thumbnails.get(&hash) {
-                row = row.child(image_tile(&hash, &attachment.name, attachment.size, image.clone(), remove, &theme));
+                let annotate = cx.listener({
+                    let hash = hash.clone();
+                    move |this: &mut Self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>| {
+                        this.annotate(hash.clone(), window, cx)
+                    }
+                });
+                row = row.child(image_tile(&hash, &attachment.name, attachment.size, image.clone(), remove, annotate, &theme));
                 continue;
             }
             let kind = attach::context_kind(&attachment.mime);
@@ -1917,6 +1924,7 @@ fn image_tile(
     size: u64,
     image: Arc<Image>,
     remove: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    annotate: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     theme: &gpui_kit::component::Theme,
 ) -> AnyElement {
     let title: SharedString = format!("{name} · {}", attach::size_label(size)).into();
@@ -1935,6 +1943,20 @@ fn image_tile(
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx))
         .on_click(move |_, window, cx| show_image(zoom.0.clone(), zoom.1.clone(), window, cx))
         .child(img(image).size_full().object_fit(ObjectFit::Cover))
+        .child(
+            div().absolute().bottom_1().right_1().child(
+                Button::new(SharedString::from(format!("att-annotate-{hash}")))
+                    .xsmall()
+                    .icon(Lucide::Pencil)
+                    .rounded(ButtonRounded::Size(px(999.)))
+                    .tooltip("Mark up: draw, arrows and text on it before sending")
+                    .accessibility_label(format!("Mark up {name}"))
+                    .on_click(move |event, window, cx| {
+                        cx.stop_propagation();
+                        annotate(event, window, cx)
+                    }),
+            ),
+        )
         .child(
             div().absolute().top_1().right_1().child(
                 Button::new(SharedString::from(format!("att-remove-{hash}")))

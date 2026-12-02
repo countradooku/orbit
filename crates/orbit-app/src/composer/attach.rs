@@ -395,7 +395,7 @@ impl Composer {
     }
 
     /// A PNG from the preview, attached as an image with its thumbnail.
-    fn store_png(&mut self, name: String, png: &[u8], cx: &mut Context<Self>) {
+    pub(super) fn store_png(&mut self, name: String, png: &[u8], cx: &mut Context<Self>) {
         let thumbnail = Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec()));
         self.store_bytes(name, "image/png".into(), png.to_vec(), Some(thumbnail), cx);
     }
