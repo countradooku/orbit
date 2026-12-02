@@ -160,7 +160,7 @@ fn a_phone_pairs_connects_reads_and_starts_offline_from_its_cache() {
     let status = share.command(ShareCommand::Enable { listen: format!("127.0.0.1:{port}") }).unwrap();
     assert!(status.error.is_none(), "{status:?}");
     let code = share.command(ShareCommand::NewCode).unwrap().code.unwrap().code;
-    let link = orbit_net::share::pair_link(&format!("ws://127.0.0.1:{port}/"), &code);
+    let link = orbit_net::share::pair_link(&format!("ws://127.0.0.1:{port}/"), &code, &status.key);
 
     let key = new_cache_key();
     let recorder = Arc::new(Recorder::default());
@@ -191,7 +191,8 @@ fn a_phone_pairs_connects_reads_and_starts_offline_from_its_cache() {
     assert_eq!(request.device, "Test phone");
     share.command(ShareCommand::Confirm { request: request.id, accept: true }).unwrap();
     let host = pairing.join().unwrap().unwrap();
-    assert_eq!((host.name.as_str(), host.address.clone()), ("127.0.0.1", format!("ws://127.0.0.1:{port}/")));
+    // The stored address pins the host's key, as the link carried it.
+    assert_eq!((host.name.as_str(), host.address.clone()), ("127.0.0.1", orbit_net::noise::with_key(&format!("ws://127.0.0.1:{port}/"), &status.key)));
     assert_eq!(core.hosts(), vec![host.clone()]);
 
     // Connect: the host's list arrives as a reset.

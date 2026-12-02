@@ -171,59 +171,9 @@ pub fn pair_link(host: &str, code: &str, key: &str) -> String {
     link
 }
 
-/// The address (with the pinned key, see [`crate::noise::with_key`]) and
-/// the code a pairing link carries.
-pub fn parse_pair_link(text: &str) -> Option<(String, String)> {
-    fn decode(text: &str) -> Option<String> {
-        let bytes = text.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut ix = 0;
-        while ix < bytes.len() {
-            match bytes[ix] {
-                b'%' => {
-                    let hex = std::str::from_utf8(bytes.get(ix + 1..ix + 3)?).ok()?;
-                    out.push(u8::from_str_radix(hex, 16).ok()?);
-                    ix += 3;
-                }
-                b'+' => {
-                    out.push(b' ');
-                    ix += 1;
-                }
-                byte => {
-                    out.push(byte);
-                    ix += 1;
-                }
-            }
-        }
-        String::from_utf8(out).ok()
-    }
-    let query = text.trim().strip_prefix("orbit://pair?")?;
-    let mut host = None;
-    let mut code = None;
-    let mut key = None;
-    for pair in query.split('&') {
-        let (name, value) = pair.split_once('=')?;
-        let value = decode(value)?;
-        if value.is_empty() {
-            continue;
-        }
-        match name {
-            "host" => host = Some(value),
-            "code" => code = Some(value),
-            "key" => key = Some(value),
-            _ => {}
-        }
-    }
-    let host = host?;
-    let url = match key {
-        Some(key) => crate::noise::with_key(&host, &key),
-        None => host,
-    };
-    Some((url, code?))
-}
-
-/// The address and code a pairing link carries (the inverse of
-/// [`pair_link`]). Tolerates surrounding whitespace; `None` for anything
+/// The address (with the pinned key, see [`crate::noise::with_key`], when
+/// the link carries one) and the code a pairing link carries (the inverse
+/// of [`pair_link`]). Tolerates surrounding whitespace; `None` for anything
 /// that is not an `orbit://pair` link with both values.
 pub fn parse_pair_link(text: &str) -> Option<(String, String)> {
     let text = text.trim();
@@ -245,7 +195,13 @@ pub fn parse_pair_link(text: &str) -> Option<(String, String)> {
             .and_then(|(_, v)| percent_decode(v))
             .filter(|v| !v.is_empty())
     };
-    Some((value("host")?, value("code")?))
+    let host = value("host")?;
+    let code = value("code")?;
+    let url = match value("key") {
+        Some(key) => crate::noise::with_key(&host, &key),
+        None => host,
+    };
+    Some((url, code))
 }
 
 /// `%XX` escapes and `+` as a space; `None` on a broken escape or bytes
@@ -722,7 +678,7 @@ mod tests {
 
     #[test]
     fn a_pairing_link_reads_back() {
-        let link = pair_link("ws://100.101.102.103:7840/", "ABCD-EFGH");
+        let link = pair_link("ws://100.101.102.103:7840/", "ABCD-EFGH", "");
         assert_eq!(parse_pair_link(&link), Some(("ws://100.101.102.103:7840/".into(), "ABCD-EFGH".into())));
         assert_eq!(parse_pair_link(&format!("  {link}\n")).map(|(_, code)| code), Some("ABCD-EFGH".into()));
         assert_eq!(parse_pair_link("ORBIT://pair/?code=WXYZ-2345&host=ws%3A%2F%2Fh%3A1%2F"), Some(("ws://h:1/".into(), "WXYZ-2345".into())));

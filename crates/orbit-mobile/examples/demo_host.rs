@@ -75,7 +75,7 @@ fn main() {
         if status.code.is_none() {
             let code = share.command(ShareCommand::NewCode).expect("a code").code.expect("a code").code;
             if shown.as_ref() != Some(&code) {
-                println!("\nAddress: {listen}\nCode:    {code}\nLink:    {}", orbit_net::share::pair_link(&format!("ws://{listen}/"), &code));
+                println!("\nAddress: {listen}\nCode:    {code}\nLink:    {}", orbit_net::share::pair_link(&format!("ws://{listen}/"), &code, &status.key));
                 shown = Some(code);
             }
         }

@@ -235,12 +235,20 @@ impl OrbitCore {
             Some((address, link_code)) => (address, if code.trim().is_empty() { link_code } else { code }),
             None => (address_or_link, code),
         };
-        let address = normalize_address(&address)?;
+        // A pairing link's address pins the host's key (`#key=…`): keep it
+        // through normalizing.
+        let address = match address.split_once("#key=") {
+            Some((base, key)) => orbit_net::noise::with_key(&normalize_address(base)?, key),
+            None => normalize_address(&address)?,
+        };
         if !orbit_net::share::looks_like_code(&code) {
             return Err(MobileError::invalid("The code is eight letters and digits, like ABCD-EFGH, as the host shows it."));
         }
         let device = if device_name.trim().is_empty() { "Phone".to_owned() } else { device_name };
-        let token = orbit_net::share::pair(&address, &code, &device, |digits| listener.verify(digits)).map_err(MobileError::host)?;
+        let paired = orbit_net::share::pair(&address, &code, &device, |digits| listener.verify(digits)).map_err(MobileError::host)?;
+        let token = paired.token;
+        // The address with the host's key pinned: what to connect to from now on.
+        let address = paired.url;
         let id = orbit_net::share::random_hex(8).map_err(|e| MobileError::Storage { message: e.to_string() })?;
         let now = now_ms();
         let info = HostInfo { id: id.clone(), name: host_label(&address), address, paired_ms: now, last_connected_ms: 0 };
@@ -827,7 +835,7 @@ mod tests {
 
     #[test]
     fn links_parse_through_the_export() {
-        let link = orbit_net::share::pair_link("ws://10.0.0.2:7840/", "ABCD-EFGH");
+        let link = orbit_net::share::pair_link("ws://10.0.0.2:7840/", "ABCD-EFGH", "");
         assert_eq!(parse_pair_link(link), Some(PairLink { address: "ws://10.0.0.2:7840/".into(), code: "ABCD-EFGH".into() }));
         assert_eq!(new_cache_key().len(), 32);
     }
