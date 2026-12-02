@@ -184,7 +184,24 @@ pub(crate) fn render_work(
             list = list.child(render_tool(this, weak, call, theme, window, cx));
         }
     }
-    v_flex().pt_2().when(!nested, |el| el.child(header)).when(open, |el| el.child(list)).into_any_element()
+    // A closed group still shows its apps: they are part of the answer.
+    let apps: Vec<_> = if open {
+        Vec::new()
+    } else {
+        calls
+            .iter()
+            .filter_map(|i| match &i.body {
+                ItemBody::Tool(c) => this.mcp_app(&c.call_id),
+                _ => None,
+            })
+            .collect()
+    };
+    v_flex()
+        .pt_2()
+        .when(!nested, |el| el.child(header))
+        .when(open, |el| el.child(list))
+        .children(apps)
+        .into_any_element()
 }
 
 /// Whether a step has anything to open below its line.
@@ -307,6 +324,7 @@ fn render_tool(
             )))
         })
         .when(open, |el| el.child(render_tool_details(this, weak, item, call, theme)))
+        .children(this.mcp_app(&call.call_id))
 }
 
 /// The output under an opened step, capped and starting at its end, and

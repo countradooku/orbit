@@ -17,7 +17,10 @@ use tokio::sync::OnceCell;
 use super::orchestrator::{Orchestrator, Outcome};
 use crate::mcp_apps::{self, Call, McpClient, ServerConfig, Sources, config};
 
-type Slot = Arc<OnceCell<McpClient>>;
+/// A server's client, or why it couldn't start: kept, so a thread with
+/// many calls to a broken server doesn't start it once per call. Closing
+/// the thread forgets it.
+type Slot = Arc<OnceCell<Result<McpClient, String>>>;
 
 #[derive(Default)]
 pub(crate) struct McpAppsState {
@@ -97,7 +100,7 @@ impl Orchestrator {
         let key = (thread, server.name.clone());
         let slot = match self.mcp_apps.clients.get(&key) {
             // A server that stopped is started again.
-            Some(slot) if slot.get().is_none_or(McpClient::is_alive) => slot.clone(),
+            Some(slot) if slot.get().is_none_or(|c| c.as_ref().map_or(true, McpClient::is_alive)) => slot.clone(),
             _ => {
                 let slot = Slot::default();
                 self.mcp_apps.clients.insert(key, slot.clone());
@@ -121,7 +124,7 @@ impl Orchestrator {
 }
 
 async fn connect(target: &Target) -> Result<McpClient, String> {
-    target.slot.get_or_try_init(|| McpClient::connect(&target.server, &target.cwd)).await.cloned()
+    target.slot.get_or_init(|| McpClient::connect(&target.server, &target.cwd)).await.clone()
 }
 
 fn expand_home(path: &str) -> PathBuf {
