@@ -12,7 +12,7 @@ Orbit is a native Rust/GPUI (gpui-kit) desktop app for running coding agents. T3
 
 1. Bring every Missing and Partial row in `docs/PARITY.md` to **Done**. The only exception is a row on the "deliberately different" list below. Such a row ends with a written reason, never silently.
 2. Turn every N/A row into an Orbit-native equivalent. N/A rows are tied to T3's hosted cloud or to the mobile app. Each one gets a self-hostable or peer-to-peer equivalent, or a written "deliberately different" reason.
-3. Build **native mobile apps**: SwiftUI for iOS and iPadOS, and Jetpack Compose for Android. Don't use React Native, Flutter, Kotlin Multiplatform UI or a web view. They share one Rust client core through BoltFFI (see "Mobile track").
+3. Build **native mobile apps** with [Native Shell](https://nsh.dev) (NSH): one Rust app for iOS, iPadOS and Android, drawn with each platform's own views (UIKit, Android views). Don't use React Native, Flutter, Kotlin Multiplatform UI or a web view. The app links the Rust client core directly (see "Mobile track"). (Decided 2026-12-02, replacing SwiftUI + Jetpack Compose over UniFFI, then BoltFFI.)
 4. Don't regress anything on the "Keep" list at the end.
 
 ### Ground rules
@@ -20,7 +20,7 @@ Orbit is a native Rust/GPUI (gpui-kit) desktop app for running coding agents. T3
 - **Read first:** `docs/DESIGN.md`, `docs/PARITY.md` (its path prefixes are at the top), `docs/research/t3code.md` (§1 is the inventory and §5 the known bugs), `docs/research/t3code-settings.md`, `docs/STATUS.md`, `docs/REMOTE.md`, `docs/HOST.md`, `docs/BENCHMARKS.md` and `docs/plans/t3-parity-report.md`. Load the `gpui-kit` and `gpui-kit-design-guides` skills before any desktop UI work, and follow the Coding Guides and Design Guides.
 - **T3 source, for reference only:** `git clone --depth 1 https://github.com/pingdotgg/t3code` into a scratch directory. Read it, but never copy its code verbatim and never run its scripts. The web UI is in `apps/web/src/components/`, the server in `apps/server/src/`, the mobile app in `apps/mobile/` (native modules in `apps/mobile/modules/*`) and the user docs in `docs/user/`. Each PARITY row names its T3 file.
 - **Engine first, then UI.** New behaviour goes into `orbit-core` behind a `Command`/`Event` in `orbit-proto`, with engine tests in `crates/orbit-core/src/engine/tests/`. The desktop UI and the mobile core then call it. Bump `PROTOCOL_VERSION` once per merged package that changes the protocol. Keep logged layouts decodable: add a `legacy::vN` reader when a logged type changes shape, and extend the packing-class tests.
-- **Each change ships with tests.** Engine behaviour gets engine tests. Provider parsing gets replay fixtures in `crates/orbit-core/tests/fixtures/`. Forge and host integrations get fake-CLI tests in the style of `crates/orbitd/tests/remote.rs`. UI logic gets unit tests where the gpui-kit test guide allows them. Mobile gets XCTest/XCUITest and JUnit/Compose UI tests, plus Rust tests for the shared core.
+- **Each change ships with tests.** Engine behaviour gets engine tests. Provider parsing gets replay fixtures in `crates/orbit-core/tests/fixtures/`. Forge and host integrations get fake-CLI tests in the style of `crates/orbitd/tests/remote.rs`. UI logic gets unit tests where the gpui-kit test guide allows them. Mobile gets headless NSH UI tests (`cargo test` with `nsh_testing`, `nsh test` on simulators and emulators), plus Rust tests for the shared core.
 - **Verify in the running app.** Use the `run` skill, the debug routes and the fixture builder (`cargo run -p orbit-core --example seed`). Take a screenshot of every desktop UI change in light and dark. For mobile, run the iOS Simulator and an Android emulator, and screenshot every screen in light and dark, on a phone and a tablet.
 - **Performance budgets** stay as in `docs/BENCHMARKS.md`. Re-run the benchmarks after WP3 (timeline), WP2 (sidebar) and WP12 (settings). Mobile budgets: cold start under 1 s to a cached thread list on a mid-range device; a 3,000-item thread scrolls at 60 fps; memory under 150 MB with a 200k-line diff open. T3 #14649 runs out of memory on Android here, and T3 #10847 freezes on long threads.
 - **Checks:** `cargo test --workspace` and `cargo clippy --workspace --all-targets` (no warnings) on Linux, macOS and Windows, because CI runs all three. Code under `#[cfg(windows)]` or `#[cfg(target_os = "macos")]` must compile on its platform: watch for inherent gpui methods shadowing trait methods (call them as `HasWindowHandle::window_handle(window)`). Run `scripts/parity-summary.sh --check`.
@@ -407,22 +407,20 @@ T3's mobile app is a remote-only client (Expo, React Native) with native modules
 
 ### Architecture (decided; don't re-litigate)
 
-- **`crates/orbit-mobile`:** a Rust library exposing a client API with **BoltFFI** (`#[data]` / `#[export]`, `boltffi pack apple` and `boltffi pack android`; it replaced UniFFI on 2026-12-02 because it passes primitives and plain structs without serializing them), built as a static library or XCFramework for iOS and an `.so` per ABI for Android (`cargo-ndk`).
-  - It wraps `orbit-net`'s client, the transport (WebSocket plus the WP10 Noise layer), `orbit-proto`, and `ClientState` (`crates/orbit-net/src/state.rs`).
-  - The wire format is `wincode` (`orbit-proto/src/codec.rs`), so it must never be reimplemented in Swift or Kotlin. Only the Rust core speaks the protocol.
-  - The API is coarse and UI-shaped: observable snapshots (thread list, timeline window, composer state, requests) delivered as diffs through BoltFFI streams (async sequences in Swift, Flows in Kotlin), plus command methods. Don't expose about a hundred fine-grained types.
-  - **`orbit-net` must build without GPUI.** Check that it does, and split out any GPUI dependency so the mobile core doesn't pull it in.
+Decided on 2026-12-02: the apps are one **Native Shell** app written in Rust (`nsh init --template rust`), not SwiftUI and Jetpack Compose. NSH draws with UIKit on iOS and Android views on Android, so the apps stay native, with the system's own text input, selection and accessibility. The earlier SwiftUI / Compose apps (`apps/ios`, `apps/android`) and their FFI layer (UniFFI, then BoltFFI) are removed.
+
+- **`crates/orbit-mobile`:** a plain Rust library, the client core. No FFI layer: the app depends on it as a crate.
+  - It wraps `orbit-net`'s client, the transport (WebSocket plus the WP10 Noise layer), `orbit-proto`, and `ClientState` (`crates/orbit-net/src/state.rs`). Only this core speaks the `wincode` protocol (`orbit-proto/src/codec.rs`).
+  - Its API is coarse and UI-shaped: observable snapshots (thread list, timeline window, composer state, requests) that the app turns into NSH signals, so only what changed re-renders, plus command methods.
+  - **`orbit-net` builds without GPUI.**
   - The core keeps a small encrypted on-device cache (SQLite) so the app starts on the last-known state with no connection.
-- **iOS / iPadOS (`apps/ios`):** Swift 6, SwiftUI, iOS 17+, Observation framework.
-  - Swift Package Manager wraps the XCFramework. No third-party UI frameworks.
-  - Keychain holds device tokens and host keys; `AVAudioEngine` and Speech handle voice.
-  - ActivityKit for Live Activities, WidgetKit for widgets, App Intents for Shortcuts.
-- **Android (`apps/android`):** Kotlin, Jetpack Compose, Material 3 with Material You dynamic colour, minSdk 29, targetSdk the latest stable.
-  - Gradle builds the Rust core through `cargo-ndk`.
-  - Android Keystore holds secrets; a foreground service only during an active live update.
+- **The app (`apps/mobile`):** a Rust NSH app, using NSH's elements and NSH Base behaviour (List for virtualized, recycled and inverted chat lists; TextView for streamed Markdown; DiffView; Editor; Canvas; WebView), `nsh-extra`'s push module, and nshm crates where they fit (for example `nsh-ghostty` for the terminal, or the `alacritty_terminal` grid on a Canvas).
+  - iOS 17+ and iPadOS; Android minSdk 29, targetSdk the latest stable. Material You dynamic colour and Dynamic Type through NSH's device and environment APIs.
+  - Keychain (iOS) and Android Keystore hold device tokens and host keys, through NSH's platform modules or a small Rust nshm.
+  - **Swift or Kotlin only where the operating system requires a separate native target** that NSH cannot provide: WidgetKit widgets, ActivityKit Live Activities and the Notification Service Extension that decrypts push payloads on iOS; app widgets on Android if NSH has no host for them. Each is a thin shim that calls Rust and holds no logic; say in `docs/MOBILE.md` which ones exist and why.
 - **Build:**
-  - `scripts/mobile/build-core.sh` produces both platforms' artifacts.
-  - CI gains macOS jobs (iOS build + tests on a simulator) and Linux jobs (Android build + unit tests + emulator smoke test).
+  - `nsh run apps/mobile --target ios|android`, `nsh test`, `nsh package --target ios|android`. Headless UI tests with `cargo test` and `nsh_testing`.
+  - CI gains a macOS job (iOS simulator build + tests) and a Linux job (Android build + tests + emulator smoke test).
   - Don't add signing or store upload; document the steps in `docs/MOBILE.md`.
 
 ### M0: Core and transport (after WP0; blocks M1–M7)
@@ -458,14 +456,14 @@ T3's mobile app is a remote-only client (Expo, React Native) with native modules
 
 - **Diffs and review:** a native diff view built on the shared diff model (`orbit-proto/src/diff.rs`). It must be virtualized: a 200k-line diff stays under the memory budget.
   - Per-file and per-hunk revert, and comments.
-- **Terminal:** a native terminal view. Render with a shared Rust VT core (reuse `alacritty_terminal` through `orbit-mobile`, exposing the grid) drawn with Core Text / Canvas.
+- **Terminal:** a native terminal view. Render with a shared Rust VT core (reuse `alacritty_terminal` through `orbit-mobile`, exposing the grid) drawn on an NSH Canvas (or `nsh-ghostty`).
   - A keyboard accessory bar (Esc, Tab, Ctrl, arrows); read-only observer mode.
 - **Files:** browse and view, with syntax highlighting.
 - **PRs and issues:** lists, detail, review, merge, and comment on everything WP7 adds; triage.
 - **Workflows and schedules:** run feed, Needs you, answer / resume / cancel.
 - **Usage:** the Usage page.
 - **Devices:** the Devices panel.
-- **Preview:** the preview browser through WP8's localhost tunnel, in `WKWebView` / `WebView`.
+- **Preview:** the preview browser through WP8's localhost tunnel, in NSH's WebView element.
 
 ### M5: Push, Live Activities and widgets (needs the relay)
 
@@ -490,7 +488,7 @@ Push is impossible without a server that holds the APNs key or the FCM credentia
 
 ### M7: Mobile quality bar
 
-- The performance budgets above, measured with XCTest metrics and Macrobenchmark, recorded in `docs/BENCHMARKS.md` under "Mobile".
+- The performance budgets above, measured with `nsh test --fps` and `--trace` on a simulator, an emulator and a device where available, recorded in `docs/BENCHMARKS.md` under "Mobile".
 - Offline: the cached list and the last-opened threads are readable; commands queue and send on reconnect, with visible state.
 - Battery: no polling while backgrounded. Rely on push; reconnect on foreground.
 - Crash reports stay on-device, and the user shares them through "Copy diagnostics". Nothing is sent automatically (see "Deliberately different").
