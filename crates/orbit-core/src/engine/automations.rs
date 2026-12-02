@@ -137,6 +137,7 @@ impl Orchestrator {
                 self.automations.queue.retain(|(a, _)| *a != id);
                 self.automations.held.retain(|(_, a, _)| *a != id);
                 self.emit(Event::AutomationRemoved(id));
+                crate::automations::inspector::forget(self.store.dir(), id);
                 self.rebuild_watched();
                 Ok(Reply::Done)
             }
@@ -196,6 +197,19 @@ impl Orchestrator {
                 let take = if limit == 0 { usize::MAX } else { limit as usize };
                 let list = self.store.automations().deliveries(id).take(take).cloned().collect();
                 Ok(Reply::Automation(AutomationReply::Deliveries(list)))
+            }
+            AutomationCommand::Delivery { id, delivery } => {
+                let a = self.store.automations().get(id).ok_or("That automation no longer exists.")?.clone();
+                let record = self
+                    .store
+                    .automations()
+                    .deliveries(id)
+                    .find(|d| d.id == delivery)
+                    .cloned()
+                    .ok_or("That delivery is no longer in the log.")?;
+                let request = crate::automations::inspector::read(self.store.dir(), id, delivery)
+                    .ok_or("Orbit no longer keeps that request: it keeps the newest 100 of each automation.")?;
+                Ok(Reply::Automation(AutomationReply::Delivery(Box::new(self.delivery_detail(&a, record, request)))))
             }
         }
     }
@@ -1443,6 +1457,7 @@ impl Orchestrator {
             })
         });
         let (mut a, hook) = found.ok_or("No hook has this address.")?;
+        let a_id = a.id;
         let now = self.auto_now();
         let mut delivery = WebhookDelivery {
             id: DeliveryId::new(),
@@ -1513,7 +1528,28 @@ impl Orchestrator {
                 }
             }
         };
+        crate::automations::inspector::keep(self.store.dir(), a_id, delivery.id, &request);
         self.emit(Event::WebhookDelivery(Box::new(delivery.clone())));
         Ok(delivery)
+    }
+
+    /// A delivery in full, for the inspector.
+    fn delivery_detail(&self, a: &Automation, delivery: WebhookDelivery, request: WebhookRequest) -> DeliveryDetail {
+        let hook = a.spec.triggers.iter().find_map(|t| match t {
+            Trigger::Webhook(hook) => Some((**hook).clone()),
+            _ => None,
+        });
+        let signature = match &hook {
+            Some(hook) if !hook.secret.is_empty() => {
+                if webhook::signature_ok(hook, &request) { SignatureCheck::Verified } else { SignatureCheck::Failed }
+            }
+            _ => SignatureCheck::NotChecked,
+        };
+        let view = View::new(&request);
+        let (_, missing) = webhook::render(&a.spec.prompt, &view, false);
+        let vars = vec![("webhook_request".to_owned(), webhook::encode(&request)), ("event".to_owned(), format!("Webhook {}", request.method))];
+        let prompt = self.render_prompt(a, &vars, delivery.received_ms);
+        let masked = hook.as_ref().map(|h| h.signature_header.to_ascii_lowercase()).unwrap_or_default();
+        crate::automations::inspector::detail(delivery, request, prompt, missing, signature, &masked)
     }
 }

@@ -11,6 +11,7 @@
 //! behind it is plain data (`builder.rs`).
 
 pub mod builder;
+mod delivery;
 mod editor;
 mod gallery;
 mod history;
@@ -125,6 +126,20 @@ impl AutomationsView {
         .detach();
     }
 
+    /// Opens one delivery in the inspector.
+    fn inspect_delivery(&mut self, id: AutomationId, delivery: DeliveryId, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self.app.update(cx, |app, cx| app.call(Command::Automation(AutomationCommand::Delivery { id, delivery }), cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |_, window, cx| match result {
+                Ok(Reply::Automation(AutomationReply::Delivery(detail))) => delivery::open(*detail, window, cx),
+                Ok(_) => {}
+                Err(message) => window.push_notification(message, cx),
+            });
+        })
+        .detach();
+    }
+
     /// Gives the automation's webhook a new address, after asking.
     fn confirm_rotate(&mut self, id: AutomationId, trigger: u32, window: &mut Window, cx: &mut Context<Self>) {
         let app = self.app.clone();
@@ -186,9 +201,18 @@ impl AutomationsView {
                 DeliveryOutcome::Filtered(why) | DeliveryOutcome::Refused(why) => why.clone(),
                 _ => d.summary.clone(),
             };
+            let delivery = d.id;
             h_flex()
+                .id(("automation-delivery", d.id.0))
                 .gap_3()
+                .px_1()
+                .py_0p5()
+                .rounded(theme.radius)
                 .text_xs()
+                .cursor_default()
+                .hover(|s| s.bg(theme.list_hover))
+                .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Inspect the request").build(window, cx))
+                .on_click(cx.listener(move |this, _, window, cx| this.inspect_delivery(id, delivery, window, cx)))
                 .child(div().w(rems(5.5)).flex_none().text_color(theme.muted_foreground).child(format::relative_time(d.received_ms, now)))
                 .child(div().w(rems(6.)).flex_none().text_color(color).child(word.replace('_', " ")))
                 .child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(detail))

@@ -2,6 +2,7 @@
 //! the recipe gallery, and the store's records. The engine side is
 //! `engine/automations.rs`.
 
+pub mod inspector;
 pub mod listener;
 pub mod recipes;
 pub mod records;

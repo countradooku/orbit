@@ -598,6 +598,25 @@ fn a_signed_webhook_runs_with_the_request_in_the_prompt() {
             request: Box::new(post("{}", &[])),
         }));
         assert_eq!(unknown.unwrap_err(), "No hook has this address.");
+        // The inspector: the whole request, the prompt it renders, what it
+        // lacks and whether its signature checked out.
+        let inspect = |r: &mut Rig, delivery: DeliveryId| {
+            match r.o.handle_command(Command::Automation(AutomationCommand::Delivery { id, delivery })) {
+                Ok(Reply::Automation(AutomationReply::Delivery(d))) => *d,
+                other => panic!("{other:?}"),
+            }
+        };
+        let full = inspect(&mut r, log[0].id);
+        assert_eq!(full.signature, SignatureCheck::Verified);
+        assert_eq!(full.body, body);
+        assert_eq!(full.prompt, "Triage #12 from gh (Webhook POST)");
+        assert!(full.missing.is_empty());
+        assert!(full.headers.iter().any(|(k, v)| k == "x-hub-signature-256" && v.ends_with("••••")), "{:?}", full.headers);
+        let unsigned = inspect(&mut r, log[2].id);
+        assert_eq!(unsigned.signature, SignatureCheck::Failed);
+        let filtered = inspect(&mut r, log[1].id);
+        assert_eq!(filtered.missing, vec!["body.issue.number", "headers.x-sender"]);
+        assert_eq!(filtered.prompt, "Triage # from  (Webhook POST)");
         // The listener's answer for the same request.
         let mut request = post(body, &[("x-hub-signature-256", &signature)]);
         request.path = format!("/hooks/{token}");

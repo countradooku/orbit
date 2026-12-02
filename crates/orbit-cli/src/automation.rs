@@ -445,6 +445,57 @@ pub async fn run(ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Value
             };
             Ok(Outcome::ok(json!(list.iter().map(delivery_json).collect::<Vec<_>>()), deliveries_text(&list)))
         }
+        ["automation", "delivery"] => {
+            let id = pick(args)?;
+            let wanted = s(args, "delivery").unwrap_or_default().trim().to_owned();
+            let delivery = match wanted.parse::<DeliveryId>() {
+                Ok(d) => d,
+                Err(_) => {
+                    // The end of an id, as `deliveries` prints it.
+                    let Reply::Automation(AutomationReply::Deliveries(list)) = call(conn, AutomationCommand::Deliveries { id, limit: 0 }).await? else {
+                        return Err(unexpected());
+                    };
+                    let tail = wanted.trim_start_matches("dlv_");
+                    let found: Vec<DeliveryId> = list.iter().filter(|d| !tail.is_empty() && d.id.to_string().ends_with(tail)).map(|d| d.id).collect();
+                    match found.as_slice() {
+                        [one] => *one,
+                        [] => return Err(CliError::not_found(format!("No delivery matches “{wanted}”."))),
+                        _ => return Err(CliError::usage(format!("“{wanted}” matches {} deliveries: give more of its id.", found.len()))),
+                    }
+                }
+            };
+            let Reply::Automation(AutomationReply::Delivery(d)) = call(conn, AutomationCommand::Delivery { id, delivery }).await? else {
+                return Err(unexpected());
+            };
+            let value = json!({
+                "delivery": delivery_json(&d.delivery),
+                "method": d.method,
+                "path": d.path,
+                "query": d.query,
+                "headers": d.headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+                "body": d.body,
+                "body_bytes": d.body_bytes,
+                "prompt": d.prompt,
+                "missing": d.missing,
+                "signature": match d.signature {
+                    SignatureCheck::Verified => "verified",
+                    SignatureCheck::Failed => "failed",
+                    SignatureCheck::NotChecked => "not_checked",
+                },
+            });
+            let mut human = format!("{} {}  {}\nSignature: {}\n", d.method, d.path, d.delivery.outcome.label(), d.signature.label());
+            if !d.query.is_empty() {
+                let _ = writeln!(human, "Query: {}", d.query);
+            }
+            for (k, v) in &d.headers {
+                let _ = writeln!(human, "{k}: {v}");
+            }
+            let _ = writeln!(human, "\n{}\n\nPrompt:\n{}", d.body, d.prompt);
+            if !d.missing.is_empty() {
+                let _ = writeln!(human, "\nMissing from the request: {}", d.missing.join(", "));
+            }
+            Ok(Outcome::ok(value, human.trim_end().to_owned()))
+        }
         ["automation", "rotate-hook"] => {
             let id = pick(args)?;
             let index = {

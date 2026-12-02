@@ -744,6 +744,17 @@ pub static SPECS: &[Spec] = &[
         )
     },
     Spec {
+        details: "One webhook delivery in full: its headers (credentials masked), query and body, the prompt it \
+                  renders, the template fields it lacked and whether its signature checked out. The newest 100 \
+                  requests of each automation are kept.",
+        tool: read("automation_delivery", "Inspect a webhook delivery"),
+        ..spec(
+            &["automation", "delivery"],
+            "Inspect one webhook delivery",
+            &[AUTOMATION, pos("delivery", Kind::Str, "The delivery's id (dlv_…), from `orbit automation deliveries`.")],
+        )
+    },
+    Spec {
         details: "Gives the automation's webhook a new address; the old one stops working at once.",
         tool: write("rotate_automation_hook", "Rotate an automation's webhook address"),
         ..spec(&["automation", "rotate-hook"], "Give a webhook a new address", &[AUTOMATION])
