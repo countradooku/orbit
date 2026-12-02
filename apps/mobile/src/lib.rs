@@ -10,6 +10,7 @@
 
 pub mod composer;
 pub mod files;
+pub mod forge;
 pub mod hosts;
 pub mod inbox;
 pub mod more;
@@ -122,6 +123,12 @@ fn main_view() -> impl IntoElement {
                         Route::Terminal(term) => simple_page("Terminal", crate::terminal::terminal_view(term).into_element()),
                         Route::Workflows => simple_page("Workflows", crate::more::workflows_view().into_element()),
                         Route::Usage => simple_page("Usage", crate::more::usage_view().into_element()),
+                        Route::PullRequests => simple_page("Pull requests", crate::forge::pull_requests_view().into_element()),
+                        Route::PullRequest(project, number) => {
+                            simple_page(format!("#{number}"), crate::forge::pull_request_view(project, number).into_element())
+                        }
+                        Route::Issues => simple_page("Issues", crate::forge::issues_view().into_element()),
+                        Route::Issue(project, tracker, key) => simple_page(key.clone(), crate::forge::issue_view(project, tracker, key).into_element()),
                         Route::Files(id, path) => {
                             let title = if path.is_empty() { "Files".to_owned() } else { path.clone() };
                             simple_page(title, crate::files::folder_view(id, path).into_element())

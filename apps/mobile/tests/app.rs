@@ -497,6 +497,50 @@ fn the_more_tab_answers_a_workflow_and_shows_usage() {
 }
 
 #[cfg(unix)]
+#[path = "../../../crates/orbit-mobile/tests/support/fake_gh.rs"]
+mod fake_gh;
+
+#[cfg(unix)]
+#[test]
+fn pull_requests_merge_and_issues_are_triaged_from_the_phone() {
+    let host = Host::start();
+    let root = tempfile::tempdir().unwrap();
+    let gh = fake_gh::fake_gh(&root.path().join("bin"));
+    let mut settings = host.engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap().settings;
+    settings.advanced.gh_binary = gh.display().to_string();
+    call(&host.engine, Command::UpdateSettings { settings });
+    let repo = root.path().join("widgets");
+    std::fs::create_dir_all(&repo).unwrap();
+    project_thread(&host, &repo, "Widgets");
+    git(&repo, &["remote", "add", "origin", "https://github.com/acme/widgets.git"]);
+    let calls = || std::fs::read_to_string(root.path().join("bin/calls")).unwrap_or_default();
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+
+    app.press("More").unwrap();
+    app.press("Pull requests").unwrap();
+    wait(&mut app, "Make search fast");
+    app.press("label:Make search fast").unwrap();
+    wait(&mut app, "Ready to merge");
+    wait(&mut app, "test · failed");
+    app.type_text("id:pr-reply", "Lovely").unwrap();
+    app.press("Comment").unwrap();
+    wait(&mut app, "Commented");
+    app.press("Merge").unwrap();
+    wait_on_host("the merge", || calls().contains("pr merge 7 --squash"));
+    assert!(calls().contains("Lovely"));
+    app.press("Back").unwrap();
+    app.press("Back").unwrap();
+
+    app.press("Issues").unwrap();
+    wait(&mut app, "gh skill writes namespaced lock keys for flat installations, breaking skills update");
+    app.press("label:gh skill writes namespaced lock keys for flat installations, breaking skills update").unwrap();
+    wait(&mut app, "Triage");
+    app.press("Close issue").unwrap();
+    wait_on_host("the issue closed", || calls().contains("issue close"));
+}
+
+#[cfg(unix)]
 #[test]
 fn a_terminal_opens_in_the_threads_folder_and_runs_what_is_typed() {
     let host = Host::start();

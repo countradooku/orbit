@@ -11,6 +11,12 @@ use orbit_core::{EngineHandle, EngineOptions};
 use orbit_mobile::*;
 use orbit_proto::*;
 
+#[cfg(unix)]
+#[path = "support/fake_gh.rs"]
+mod fake_gh;
+#[cfg(unix)]
+use fake_gh::fake_gh;
+
 const WAIT: Duration = Duration::from_secs(15);
 
 type Sessions = Arc<Mutex<Vec<(ThreadId, EventSender, crossfire::Rx<mpsc::Array<SessionInput>>)>>>;
@@ -396,6 +402,65 @@ fn usage_sums_the_turns_tokens_and_cost() {
     // No account reports limits on this host; the board is empty, not an error.
     assert!(phone.core.usage_accounts().is_empty());
     phone.core.refresh_usage();
+}
+
+#[cfg(unix)]
+#[test]
+fn pull_requests_and_issues_list_open_review_merge_and_triage() {
+    let phone = Phone::start();
+    let root = tempfile::tempdir().unwrap();
+    let gh = fake_gh(&root.path().join("bin"));
+    let mut settings = phone.engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap().settings;
+    settings.advanced.gh_binary = gh.display().to_string();
+    call(&phone.engine, Command::UpdateSettings { settings });
+    let repo = root.path().join("widgets");
+    std::fs::create_dir_all(&repo).unwrap();
+    project_thread(&phone, &repo);
+    git(&repo, &["remote", "add", "origin", "https://github.com/acme/widgets.git"]);
+    let project = eventually_project(&phone);
+    let calls = || std::fs::read_to_string(root.path().join("bin/calls")).unwrap_or_default();
+
+    let (prs, stale) = block_on(phone.core.pull_requests(project, PrList::Open, true)).unwrap();
+    assert_eq!(stale, None);
+    assert_eq!(prs.iter().map(|p| (p.number, p.checks.as_str(), p.review.as_str())).collect::<Vec<_>>(), vec![(7, "1 failing", "Approved")]);
+    let detail = block_on(phone.core.pull_request(project, 7)).unwrap();
+    assert_eq!((detail.head_sha.as_str(), detail.can_merge), ("HEADSHA", true));
+    assert_eq!(detail.checks.iter().map(|c| (c.name.as_str(), c.failed)).collect::<Vec<_>>(), vec![("test", true)]);
+    assert_eq!(detail.conversation.iter().map(|c| (c.author.as_str(), c.what.as_str())).collect::<Vec<_>>(), vec![("bob", "approved"), ("carol", "commented")]);
+    assert_eq!(detail.merge_methods, vec!["squash", "merge"]);
+
+    block_on(phone.core.change_pull_request(project, 7, detail.head_sha.clone(), PrChange::Comment("Looks good from the phone".into()))).unwrap();
+    block_on(phone.core.change_pull_request(project, 7, detail.head_sha.clone(), PrChange::Approve("LGTM".into()))).unwrap();
+    assert!(block_on(phone.core.change_pull_request(project, 7, detail.head_sha.clone(), PrChange::RequestChanges(" ".into()))).is_err());
+    block_on(phone.core.change_pull_request(project, 7, detail.head_sha.clone(), PrChange::Merge { method: "squash".into(), auto: false, delete_branch: false })).unwrap();
+    let log = calls();
+    assert!(log.contains("Looks good from the phone"), "{log}");
+    assert!(log.contains("pulls/7/reviews") && log.contains("APPROVE"), "{log}");
+    assert!(log.contains("pr merge 7 --squash"), "{log}");
+
+    // Issues: the list, one read whole, and triage.
+    let (issues, _) = block_on(phone.core.issues(Some(project), "github".into(), String::new(), true)).unwrap();
+    assert_eq!(issues.len(), 2);
+    let key = issues[0].key.clone();
+    let issue = block_on(phone.core.issue(Some(project), "github".into(), key.clone())).unwrap();
+    assert!(issue.body.contains("Describe the bug"));
+    assert_eq!(issue.comments.len(), 2);
+    block_on(phone.core.change_issue(Some(project), "github".into(), key.clone(), IssueChange::Comment("Seen on my phone".into()))).unwrap();
+    block_on(phone.core.change_issue(Some(project), "github".into(), key.clone(), IssueChange::Close)).unwrap();
+    let log = calls();
+    assert!(log.contains("Seen on my phone") && log.contains("issue close"), "{log}");
+}
+
+/// The project the phone knows of (there is one).
+fn eventually_project(phone: &Phone) -> u64 {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(project) = phone.core.thread_list().projects.first() {
+            return project.id;
+        }
+        assert!(Instant::now() < deadline, "the phone never heard of the project");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[cfg(unix)]

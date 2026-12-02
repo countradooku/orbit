@@ -45,6 +45,8 @@ pub fn more_view() -> impl IntoElement {
                 },
                 Route::Workflows,
             ))
+            .child(link("Pull requests", String::new, Route::PullRequests))
+            .child(link("Issues", String::new, Route::Issues))
             .child(link("Usage", String::new, Route::Usage)),
     )
 }

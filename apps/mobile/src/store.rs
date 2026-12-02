@@ -53,6 +53,14 @@ pub enum Route {
     Workflows,
     /// Limits and usage.
     Usage,
+    /// Pull requests of the projects.
+    PullRequests,
+    /// One pull request: its project and number.
+    PullRequest(u64, u64),
+    /// Issues.
+    Issues,
+    /// One issue: its project, tracker and key.
+    Issue(Option<u64>, String, String),
 }
 
 /// The open thread's timeline as the app holds it: the rows the core sent,
