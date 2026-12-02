@@ -31,7 +31,7 @@ use gpui_kit::*;
 use orbit_proto::*;
 
 use super::editor;
-use super::preview::large::{LargeText, MAX_LARGE, render_large};
+use super::preview::large::{LargeText, MAX_LARGE, count_lines, render_large};
 use super::preview::{FilePreview, FilePreviewEvent, Format, format_of};
 use crate::app_state::{AppEvent, AppState};
 use crate::assets::Lucide;
@@ -55,6 +55,8 @@ const CONTEXT: &str = "FileViewer";
 const READ_LIMIT: u32 = 4 * 1024 * 1024;
 /// Lines the editor holds at most; longer files open in the large view.
 pub const MAX_LINES: usize = 50_000;
+/// The status line's note on a file that is not UTF-8 text.
+pub const NOT_UTF8: &str = "read-only: not UTF-8 text, so bytes Orbit can’t read show as \u{FFFD}";
 /// How long typing pauses before the file saves itself.
 const AUTOSAVE: Duration = Duration::from_millis(900);
 
@@ -145,6 +147,9 @@ pub struct FileViewer {
     pending_line: Option<u32>,
     /// The file changed on disk since it was read.
     stale: bool,
+    /// The text read held invalid UTF-8: shown read-only, since saving the
+    /// replacement characters back would change the file's other bytes.
+    not_utf8: bool,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -207,6 +212,7 @@ impl FileViewer {
             large_line: None,
             pending_line: line,
             stale: false,
+            not_utf8: false,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -254,16 +260,17 @@ impl FileViewer {
         self.size = file.size;
         self.modified_ms = file.modified_ms;
         match file.body {
-            FileBody::Text { text, truncated } => {
-                let lines = text.lines().count().max(1);
+            FileBody::Text { text, truncated, not_utf8 } => {
+                let lines = count_lines(&text);
                 if truncated || lines > MAX_LINES {
                     self.load_large(window, cx);
                     return;
                 }
+                self.not_utf8 = not_utf8;
                 self.loading_text = true;
                 let shown = SharedString::from(text);
                 self.editor.update(cx, |state, cx| {
-                    state.set_readonly(false, cx);
+                    state.set_readonly(not_utf8, cx);
                     state.set_value(shown, window, cx);
                 });
                 self.loading_text = false;
@@ -409,7 +416,7 @@ impl FileViewer {
     // ── Editing and saving ───────────────────────────────────────────────
 
     fn editable(&self) -> bool {
-        matches!(self.content, Content::Text { .. })
+        matches!(self.content, Content::Text { .. }) && !self.not_utf8
     }
 
     fn edited(&mut self, cx: &mut Context<Self>) {
@@ -728,8 +735,10 @@ impl FileViewer {
         let size = format_size(self.size);
         let info = match &self.content {
             Content::Loading | Content::Error(_) => return None,
+            Content::Large(text) if text.not_utf8() => format!("{} · {size} · {NOT_UTF8}", lines.unwrap_or_default()),
             Content::Large(_) => format!("{} · {size} · read-only: too large to edit here", lines.unwrap_or_default()),
             Content::Preview(_) => size,
+            Content::Text { .. } if self.not_utf8 => format!("{} · {size} · {NOT_UTF8}", lines.unwrap_or_default()),
             Content::Text { .. } => format!("{} · {size}", lines.unwrap_or_default()),
         };
         let state: Option<(String, Hsla)> = match &self.saving {

@@ -224,8 +224,10 @@ pub struct FileContent {
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
 pub enum FileBody {
     /// UTF-8 text (invalid sequences replaced); `truncated` when only the
-    /// first `max_bytes` were read.
-    Text { text: String, truncated: bool },
+    /// first `max_bytes` were read; `not_utf8` when the bytes read held
+    /// invalid UTF-8, so `text` shows U+FFFD where the file has other
+    /// bytes and saving it back would change them.
+    Text { text: String, truncated: bool, not_utf8: bool },
     /// An image the client can draw, whole.
     Image { mime: String, data: Vec<u8> },
     /// Not text and not a known image.

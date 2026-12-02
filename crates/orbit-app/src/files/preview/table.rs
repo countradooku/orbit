@@ -81,6 +81,82 @@ pub fn parse_table(text: &str, separator: u8) -> Table {
     Table::from_records(header, records.collect())
 }
 
+/// Records of a `.csv` file looked at to tell its separator.
+const SNIFF_RECORDS: usize = 20;
+
+/// The separator of a `.csv` file from its first bytes: `;` (as Excel
+/// writes CSV where the decimal mark is a comma) or `,`.
+///
+/// A record whose first field is quoted settles it at once: the character
+/// right after that field's closing quote is the separator. Otherwise the
+/// one that appears the same number of times on every record wins, then
+/// the one the first record holds more of; a tie is a comma.
+pub fn csv_separator(head: &[u8]) -> u8 {
+    let head = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    // (commas, semicolons) outside quotes, per complete record.
+    let mut records: Vec<(usize, usize)> = Vec::new();
+    let (mut commas, mut semicolons) = (0, 0);
+    let mut quoted = false;
+    let mut field_start = true;
+    let mut record_empty = true;
+    // The quote open is the record's first field's.
+    let mut quoted_first = false;
+    let mut bytes = head.iter().copied().peekable();
+    while let Some(b) = bytes.next() {
+        if quoted {
+            if b == b'"' {
+                if bytes.peek() == Some(&b'"') {
+                    bytes.next();
+                } else {
+                    quoted = false;
+                    if std::mem::take(&mut quoted_first)
+                        && let Some(&next @ (b',' | b';')) = bytes.peek()
+                    {
+                        return next;
+                    }
+                }
+            }
+            continue;
+        }
+        match b {
+            b'\r' | b'\n' => {
+                if !record_empty {
+                    records.push((commas, semicolons));
+                    if records.len() >= SNIFF_RECORDS {
+                        break;
+                    }
+                }
+                (commas, semicolons, record_empty, field_start) = (0, 0, true, true);
+                continue;
+            }
+            b'"' if field_start => {
+                quoted = true;
+                quoted_first = record_empty;
+            }
+            b',' => commas += 1,
+            b';' => semicolons += 1,
+            _ => {}
+        }
+        record_empty = false;
+        field_start = matches!(b, b',' | b';');
+    }
+    // A record cut by the end of `head` counts when there is no other.
+    if records.is_empty() && !record_empty {
+        records.push((commas, semicolons));
+    }
+    let Some(&(first_commas, first_semicolons)) = records.first() else { return b',' };
+    let steady = |count: fn(&(usize, usize)) -> usize| {
+        let n = count(&records[0]);
+        n > 0 && records.iter().all(|r| count(r) == n)
+    };
+    match (steady(|r| r.0), steady(|r| r.1)) {
+        (true, false) => b',',
+        (false, true) => b';',
+        _ if first_semicolons > first_commas => b';',
+        _ => b',',
+    }
+}
+
 /// The table as rows that scroll both ways; `id` keeps each table's
 /// scroll state apart.
 pub fn render_table(id: impl Into<SharedString>, table: Arc<Table>, cx: &App) -> AnyElement {
@@ -153,7 +229,7 @@ pub fn table_text(table: &Table) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Table, parse_table, table_text};
+    use super::{Table, csv_separator, parse_table, table_text};
 
     #[test]
     fn csv_quotes_and_line_breaks_parse() {
@@ -164,5 +240,32 @@ mod tests {
         assert_eq!(tsv.rows, vec![vec!["1", "2"]]);
         assert_eq!(table_text(&tsv), "a\tb\n1\t2");
         assert_eq!(parse_table("", b','), Table { header: vec![], rows: vec![], widths: vec![] });
+    }
+
+    #[test]
+    fn semicolon_csv_is_detected() {
+        // Excel in locales with a decimal comma.
+        assert_eq!(csv_separator(b"Name;Price\nTea;1,50\nCake;2,75\n"), b';');
+        assert_eq!(csv_separator("\u{feff}a;b;c\n1;2;3\n".as_bytes()), b';');
+        assert_eq!(csv_separator(b"name,note\nAda,\"a;b\"\n"), b',');
+        assert_eq!(csv_separator(b"just one field\n"), b',');
+        assert_eq!(csv_separator(b""), b',');
+        // A cut first record still counts.
+        assert_eq!(csv_separator(b"a;b;c"), b';');
+    }
+
+    #[test]
+    fn a_quoted_first_field_settles_the_separator_by_what_follows_its_close() {
+        // The header alone is a tie, and the quoted field holds both.
+        let sample = "head;other,notes\r\n\"first;value\r\nwith \"\"quotes\"\"\";last,more\r\n";
+        assert_eq!(csv_separator(sample.as_bytes()), b';');
+        let table = parse_table(sample, csv_separator(sample.as_bytes()));
+        assert_eq!(table.header, vec!["head", "other,notes"]);
+        assert_eq!(table.rows, vec![vec!["first;value\r\nwith \"quotes\"", "last,more"]]);
+        // A quoted field that doesn't start its record doesn't decide; the
+        // comma is the steady one.
+        let sample = "head,other;notes\nfoo;\"bar\";baz,qux\n";
+        assert_eq!(csv_separator(sample.as_bytes()), b',');
+        assert_eq!(parse_table(sample, b',').rows, vec![vec!["foo;\"bar\";baz", "qux"]]);
     }
 }

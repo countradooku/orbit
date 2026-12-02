@@ -119,7 +119,7 @@ fn text_of(event: &Event<'_>) -> Option<String> {
 }
 
 /// Markdown that shows `text` as it is.
-fn escape(text: &str) -> String {
+pub(super) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if matches!(c, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '>' | '|' | '#') {

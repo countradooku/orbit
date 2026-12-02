@@ -28,6 +28,8 @@ use super::table::{self, Table};
 use super::{Format, format_of, hex_lines};
 use crate::assets::Lucide;
 
+/// Shown above a text file whose bytes are not all UTF-8.
+pub const NOT_UTF8_NOTICE: &str = "This file is not UTF-8 text: bytes Orbit can’t read show as \u{FFFD}. Open it in another app to see them.";
 /// Bytes of a binary file shown as hex.
 const HEX_BYTES: usize = 64 * 1024;
 /// PDF pages kept drawn; farther ones are let go and drawn again when
@@ -109,6 +111,8 @@ pub struct FilePreview {
     browser: bool,
     /// The parent shows the source itself (the file viewer's editor).
     rendered_only: bool,
+    /// A text file whose bytes held invalid UTF-8, shown with U+FFFD.
+    not_utf8: bool,
     hex: UniformListScrollHandle,
     tick: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -150,6 +154,7 @@ impl FilePreview {
             entry_error: None,
             browser: false,
             rendered_only: false,
+            not_utf8: false,
             hex: UniformListScrollHandle::new(),
             tick: Task::ready(()),
             _subscriptions: Vec::new(),
@@ -200,7 +205,9 @@ impl FilePreview {
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(bytes) = self.bytes.clone() else { return };
         let format = self.format;
+        self.not_utf8 = false;
         if format.is_text() {
+            self.not_utf8 = std::str::from_utf8(&bytes).is_err();
             self.text = String::from_utf8_lossy(&bytes).into_owned().into();
             if !self.rendered_only {
                 let (language, text, wrap) = (format.language(), self.text.clone(), self.wrap);
@@ -289,6 +296,10 @@ impl FilePreview {
                     }))
                 }
             }
+            Format::Rtf => Some(Box::new(move || match super::rtf::rtf_markdown(&bytes) {
+                Ok(markdown) => Parsed::Markdown(markdown),
+                Err(message) => Parsed::Failed(message),
+            })),
             Format::Font => Some(Box::new(move || match super::font_info(&bytes) {
                 Some((family, glyphs)) => Parsed::Font(family, glyphs),
                 None => Parsed::Failed("It isn’t a font Orbit can read.".into()),
@@ -1109,7 +1120,20 @@ impl Render for FilePreview {
         for image in self.stale.drain(..) {
             let _ = window.drop_image(image);
         }
-        v_flex().size_full().min_h_0().child(self.render_body(window, cx))
+        let notice = self.not_utf8.then(|| {
+            let theme = cx.theme();
+            div()
+                .flex_none()
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.warning.opacity(0.12))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(NOT_UTF8_NOTICE)
+        });
+        v_flex().size_full().min_h_0().children(notice).child(self.render_body(window, cx))
     }
 }
 
@@ -1200,6 +1224,35 @@ mod tests {
             assert!(preview.shows_source() && preview.wrap);
             assert_eq!(preview.copy_text().as_deref(), Some("name,cost\nAda,3\n"));
         });
+    }
+
+    #[gpui_kit::test]
+    fn semicolon_csv_shows_columns_and_latin1_says_it_is_not_utf8(cx: &mut TestAppContext) {
+        let (_, view) = open(cx, "prices.csv", b"Name;Price\nTea;1,50\n".to_vec());
+        cx.update(|cx| {
+            let preview = view.read(cx);
+            assert!(matches!(preview.shown, Shown::Table(ref t) if t.header == ["Name", "Price"] && t.rows == [["Tea", "1,50"]]));
+            assert!(!preview.not_utf8);
+        });
+        // Excel on Western Windows writes "Café" as 43 61 66 E9.
+        let (handle, view) = open(cx, "export.csv", b"Name,Place\nAnna,Caf\xE9\n".to_vec());
+        cx.update(|cx| {
+            let preview = view.read(cx);
+            assert!(preview.not_utf8);
+            assert!(matches!(preview.shown, Shown::Table(ref t) if t.rows == [["Anna", "Caf\u{FFFD}"]]));
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn rtf_documents_read_as_text(cx: &mut TestAppContext) {
+        let (handle, view) = open(cx, "letter.rtf", br"{\rtf1\ansi{\fonttbl\f0 Helvetica;}\f0 Dear {\b Ada}\par\uc11\u945abcdefghijk!}".to_vec());
+        cx.update(|cx| {
+            let preview = view.read(cx);
+            assert_eq!(preview.format, Format::Rtf);
+            assert_eq!(preview.copy_text().as_deref(), Some("Dear **Ada**\n\nα!"));
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
     }
 
     #[gpui_kit::test]

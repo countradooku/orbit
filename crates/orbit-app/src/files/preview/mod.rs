@@ -5,8 +5,8 @@
 //! * Text: highlighted code and JSON; Markdown, HTML, CSV and TSV, Jupyter
 //!   notebooks, Mermaid diagrams and SVG pictures rendered, each with its
 //!   source a click away.
-//! * Documents: PDF pages, Word and PowerPoint text, Excel sheets and EPUB
-//!   chapters; password-protected PDF and Office files ask for their
+//! * Documents: PDF pages, Word, RTF and PowerPoint text, Excel sheets and
+//!   EPUB chapters; password-protected PDF and Office files ask for their
 //!   password.
 //! * Media: pictures, fonts (a specimen in the font itself) and audio with
 //!   play, pause and seek.
@@ -22,6 +22,7 @@ pub mod large;
 pub mod notebook;
 pub mod office;
 pub mod pdf;
+pub mod rtf;
 pub mod table;
 mod view;
 
@@ -43,6 +44,7 @@ pub enum Format {
     Image(ImageFormat),
     Pdf,
     Word,
+    Rtf,
     Sheet,
     Slides,
     Epub,
@@ -94,10 +96,14 @@ pub fn format_of(name: &str, head: &[u8]) -> Format {
     if head.starts_with(b"%PDF-") {
         return Format::Pdf;
     }
+    if head.starts_with(b"{\\rtf") {
+        return Format::Rtf;
+    }
     let compound = office::is_compound(head);
     match ext.as_str() {
         "pdf" => Format::Pdf,
         "docx" | "docm" | "dotx" => Format::Word,
+        "rtf" => Format::Rtf,
         "xlsx" | "xlsm" | "xlsb" | "xls" | "ods" => Format::Sheet,
         "pptx" | "pptm" | "potx" => Format::Slides,
         "epub" => Format::Epub,
@@ -114,7 +120,8 @@ pub fn format_of(name: &str, head: &[u8]) -> Format {
         "svg" => Format::Svg,
         "md" | "mdx" | "markdown" => Format::Markdown,
         "html" | "htm" | "xhtml" => Format::Html,
-        "csv" => Format::Table { separator: b',' },
+        // Excel writes `;` where the decimal mark is a comma.
+        "csv" => Format::Table { separator: table::csv_separator(head) },
         "tsv" => Format::Table { separator: b'\t' },
         "ipynb" => Format::Notebook,
         "mmd" | "mermaid" => Format::Mermaid,
@@ -219,12 +226,17 @@ mod tests {
         assert_eq!(format_of("README.md", b""), Format::Markdown);
         assert_eq!(format_of("page.HTML", b""), Format::Html);
         assert_eq!(format_of("x.tsv", b""), Format::Table { separator: b'\t' });
+        assert_eq!(format_of("x.csv", b""), Format::Table { separator: b',' });
+        assert_eq!(format_of("Prices.CSV", b"Name;Price\nTea;1,50\n"), Format::Table { separator: b';' });
         assert_eq!(format_of("a.ipynb", b"{"), Format::Notebook);
         assert_eq!(format_of("flow.mmd", b""), Format::Mermaid);
         assert_eq!(format_of("report", b"%PDF-1.7"), Format::Pdf);
         assert_eq!(format_of("bundle.bin", b"PK\x03\x04rest"), Format::Zip);
         assert_eq!(format_of("blob.dat", &[0, 1, 2]), Format::Binary);
         assert_eq!(format_of("Report.DOCX", b"PK"), Format::Word);
+        assert_eq!(format_of("Letter.RTF", b""), Format::Rtf);
+        assert_eq!(format_of("letter.txt", b"{\\rtf1\\ansi Hi}"), Format::Rtf);
+        assert!(!Format::Rtf.is_text());
         assert_eq!(format_of("song.mp3", b"ID3"), Format::Audio);
         assert_eq!(format_of("Inter.ttf", b""), Format::Font);
         assert_eq!(format_of("notes.txt", b"plain"), Format::Code("text"));
