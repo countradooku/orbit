@@ -190,6 +190,21 @@ impl Engine {
     }
 
     /// Closes the web view and keeps its emptied surface for the next page.
+    /// WebView2's zoom and find are not wired up: the toolbar offers neither.
+    pub(crate) fn set_zoom(&self, _: f32, _: &mut App) {}
+
+    pub(crate) fn zooms(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn find(&self, _: &str, _: bool, _: &mut App) {}
+
+    pub(crate) fn finds(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn stop_finding(&self, _: &mut App) {}
+
     pub(crate) fn release(self, _: &mut App) {
         // Dropping does it.
     }

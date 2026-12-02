@@ -82,8 +82,9 @@ pub(crate) struct Shared {
     pending_url: RefCell<Option<String>>,
     /// The element's bounds in window pixels, as last laid out.
     bounds: Cell<Bounds<Pixels>>,
-    /// The CSS size and device scale Chrome was last told to lay out at.
-    metrics: Cell<((u32, u32), f32)>,
+    /// The CSS size, device scale and mobile layout Chrome was last told to
+    /// lay out at.
+    metrics: Cell<((u32, u32), f32, bool)>,
     /// When Chrome was last told new metrics: frames a moment after can
     /// still be of the old ones.
     metrics_changed: Cell<Instant>,
@@ -120,6 +121,12 @@ pub(crate) struct Shared {
     keys_down: RefCell<HashMap<String, gpui_kit::Keystroke>>,
     /// The region being dragged out for a capture, in window pixels.
     region: Cell<Option<(gpui_kit::Point<Pixels>, gpui_kit::Point<Pixels>)>>,
+    /// The page's zoom (1 is 100%).
+    zoom: Cell<f32>,
+    /// The screen the page is laid out for.
+    viewport: Cell<crate::Viewport>,
+    /// The colour scheme the page is told the system uses.
+    appearance: Cell<crate::Appearance>,
 }
 
 impl Engine {
@@ -140,7 +147,7 @@ impl Engine {
             browser_events: RefCell::default(),
             pending_url: RefCell::new(initial.map(Url::to_string)),
             bounds: Cell::new(Bounds::default()),
-            metrics: Cell::new(((0, 0), scale)),
+            metrics: Cell::new(((0, 0), scale, false)),
             metrics_changed: Cell::new(Instant::now()),
             shown: Cell::new(0),
             refresh_due: Cell::new(false),
@@ -160,6 +167,9 @@ impl Engine {
             pressed: Cell::new(0),
             keys_down: RefCell::default(),
             region: Cell::new(None),
+            zoom: Cell::new(1.),
+            viewport: Cell::new(crate::Viewport::Fill),
+            appearance: Cell::new(crate::Appearance::System),
         });
         let input = cx.new(|_| page::PageInput::new(Rc::downgrade(&shared)));
         *shared.input.borrow_mut() = Some(input);
@@ -237,6 +247,34 @@ impl Engine {
     pub(crate) fn capture_view(&self, cx: &mut App) {
         self.shared.capture_region(None, cx);
     }
+
+    pub(crate) fn set_zoom(&self, zoom: f32, _: &mut App) {
+        self.shared.set_zoom(zoom);
+    }
+
+    pub(crate) fn zooms(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn set_viewport(&self, viewport: crate::Viewport) {
+        self.shared.set_viewport(viewport);
+    }
+
+    pub(crate) fn set_appearance(&self, appearance: crate::Appearance) {
+        self.shared.set_appearance(appearance);
+    }
+
+    pub(crate) fn find(&self, query: &str, forward: bool, cx: &mut App) {
+        self.shared.find(query, forward, cx);
+    }
+
+    pub(crate) fn finds(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn stop_finding(&self, _: &mut App) {
+        self.shared.stop_finding();
+    }
 }
 
 impl Drop for Engine {
@@ -252,7 +290,7 @@ async fn run(weak: std::rc::Weak<Shared>, config: LaunchConfig, cx: &mut AsyncWi
     let browser = process::shared(&config)?;
     let (events_tx, mut events) = mpsc::unbounded::<Event>();
     let (wake_tx, mut wake) = mpsc::unbounded::<()>();
-    let (css_size, scale) = weak.upgrade().map(|s| (s.css_size_for_bounds(), s.window_scale.get())).unwrap_or(((800, 600), 1.));
+    let (css_size, scale) = weak.upgrade().map(|s| (s.layout().css, s.render_scale())).unwrap_or(((800, 600), 1.));
     let target = Target::open(browser.clone(), css_size, scale, events_tx.clone(), wake_tx).await.map_err(|err| {
         anyhow::anyhow!("{} didn’t start: {err:#}", discover::display_name(&config.program))
     })?;
@@ -279,8 +317,9 @@ async fn run(weak: std::rc::Weak<Shared>, config: LaunchConfig, cx: &mut AsyncWi
     let Some(shared) = weak.upgrade() else { return Ok(()) };
     *shared.browser_events.borrow_mut() = Some(browser_events);
     *shared.target.borrow_mut() = Some(target);
-    shared.metrics.set((css_size, scale));
+    shared.metrics.set((css_size, scale, false));
     shared.metrics_changed.set(Instant::now());
+    shared.sync_emulation();
     // The element may have been laid out, or moved to another screen, meanwhile.
     shared.sync_metrics();
     shared.sync_screencast();
@@ -345,28 +384,98 @@ impl Shared {
         self.target.borrow().as_ref().map(|t| t.id().to_owned())
     }
 
-    fn css_size_for_bounds(&self) -> (u32, u32) {
+    /// Where the page goes in its element, and its CSS size, for the
+    /// element's bounds, the zoom and the viewport.
+    pub(crate) fn layout(&self) -> crate::PageLayout {
         let size = self.bounds.get().size;
-        let (width, height) = (f32::from(size.width).round() as u32, f32::from(size.height).round() as u32);
-        if width == 0 || height == 0 { (800, 600) } else { (width, height) }
+        let (width, height) = (f32::from(size.width), f32::from(size.height));
+        let panel = if width < 1. || height < 1. { (800., 600.) } else { (width, height) };
+        crate::PageLayout::new(panel, self.viewport.get(), self.zoom.get())
     }
 
-    /// Lays the page out at the element's size and renders it at the
-    /// window's scale, once either changed (a resize; a move to a monitor
-    /// with another scale). Nothing is sent before the page exists: it opens
-    /// at what is current then.
+    /// Device pixels per CSS pixel the page renders at: the window's
+    /// scale times how much bigger a CSS pixel is drawn, so frames stay sharp.
+    fn render_scale(&self) -> f32 {
+        self.window_scale.get() * self.layout().factor
+    }
+
+    /// The page's area in window pixels.
+    pub(crate) fn page_bounds(&self) -> Bounds<Pixels> {
+        let layout = self.layout();
+        let origin = self.bounds.get().origin;
+        Bounds {
+            origin: gpui_kit::point(origin.x + gpui_kit::px(layout.offset.0), origin.y + gpui_kit::px(layout.offset.1)),
+            size: gpui_kit::size(gpui_kit::px(layout.drawn.0), gpui_kit::px(layout.drawn.1)),
+        }
+    }
+
+    /// Lays the page out at the element's size (or the emulated device's,
+    /// over the zoom) and renders it at the window's scale, once any of
+    /// that changed (a resize; a move to a monitor with another scale; a
+    /// zoom). Nothing is sent before the page exists: it opens at what is
+    /// current then.
     pub(crate) fn sync_metrics(&self) {
         let target = self.target.borrow();
         let Some(target) = target.as_ref() else { return };
-        let wanted = (self.css_size_for_bounds(), self.window_scale.get());
+        let mobile = self.viewport.get().device().is_some_and(|d| d.mobile);
+        let wanted = (self.layout().css, self.render_scale(), mobile);
         let before = self.metrics.replace(wanted);
         if before != wanted {
             if before.1 != wanted.1 {
-                log::debug!("preview: the window's scale is now {}; rendering at {}", wanted.1, target.browser().screen_for(wanted.1).scale);
+                log::debug!("preview: rendering at {} for scale {}", target.browser().screen_for(wanted.1).scale, wanted.1);
             }
-            target.set_metrics(wanted.0, wanted.1);
+            target.set_metrics(wanted.0, wanted.1, wanted.2);
             self.metrics_changed.set(Instant::now());
         }
+    }
+
+    /// Tells the page the colour scheme and whether it is on a touch screen.
+    fn sync_emulation(&self) {
+        let scheme = self.appearance.get().media().unwrap_or("");
+        self.send("Emulation.setEmulatedMedia", json!({ "features": [{ "name": "prefers-color-scheme", "value": scheme }] }));
+        let touch = self.viewport.get().device().is_some_and(|d| d.mobile);
+        self.send("Emulation.setTouchEmulationEnabled", json!({ "enabled": touch, "maxTouchPoints": 5 }));
+        self.send("Emulation.setEmitTouchEventsForMouse", json!({ "enabled": touch, "configuration": "mobile" }));
+    }
+
+    pub(crate) fn set_zoom(&self, zoom: f32) {
+        self.zoom.set(zoom);
+        self.sync_metrics();
+    }
+
+    pub(crate) fn set_viewport(&self, viewport: crate::Viewport) {
+        let touch = |v: crate::Viewport| v.device().is_some_and(|d| d.mobile);
+        let before = self.viewport.replace(viewport);
+        if touch(before) != touch(viewport) {
+            self.sync_emulation();
+        }
+        self.sync_metrics();
+    }
+
+    pub(crate) fn set_appearance(&self, appearance: crate::Appearance) {
+        if self.appearance.replace(appearance) != appearance {
+            self.sync_emulation();
+        }
+    }
+
+    /// Finds `query` in the page, the next match (or the previous one),
+    /// and reports how many there are.
+    pub(crate) fn find(&self, query: &str, forward: bool, cx: &mut App) {
+        let call = self.call(
+            "Runtime.evaluate",
+            json!({ "expression": super::find_script(query, forward), "returnByValue": true }),
+        );
+        let events = self.events.clone();
+        cx.spawn(async move |_| {
+            if let Ok(reply) = call.await {
+                report(&events, super::find_result(&reply["result"]["value"]));
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn stop_finding(&self) {
+        self.send("Runtime.evaluate", json!({ "expression": super::STOP_FIND_SCRIPT }));
     }
 
     /// Screencasts while the page is shown, and not while it is hidden.

@@ -308,3 +308,46 @@ fn a_real_chrome_loads_draws_and_takes_a_click() {
         !profile.exists()
     });
 }
+
+#[test]
+fn a_real_chrome_finds_text_and_emulates_a_phone_in_dark_mode() {
+    let Some(program) = find(&Search::from_env()) else {
+        eprintln!("skipped: no Chromium browser is installed");
+        return;
+    };
+    let profile = std::env::temp_dir().join(format!("orbit-chrome-options-{}", std::process::id()));
+    let browser = Browser::launch(&program, &profile, 1.).expect("Chrome starts");
+    let (events_tx, _events) = mpsc::unbounded();
+    let (wake_tx, _wake) = mpsc::unbounded();
+    let target = block_on(Target::open(browser, (400, 300), 1., events_tx, wake_tx)).expect("a page opens");
+    let page = "data:text/html,<p>apple pie</p><p>Apple tart</p><p>pear</p>";
+    assert_eq!(block_on(target.navigate(page)).expect("navigates"), None);
+    eventually("the page's text", || {
+        block_on(target.evaluate("document.body && document.body.innerText.includes('pear')")).ok() == Some(json!(true))
+    });
+
+    // Find: counted case-insensitively, stepping forward and back with wrap.
+    let find = |query: &str, forward: bool| {
+        super::super::find_result(&block_on(target.evaluate(&super::super::find_script(query, forward))).unwrap())
+    };
+    use super::super::EngineEvent::Found;
+    assert_eq!(find("apple", true), Found { matches: 2, active: 1 });
+    assert_eq!(find("apple", true), Found { matches: 2, active: 2 });
+    assert_eq!(find("apple", true), Found { matches: 2, active: 1 }, "wraps");
+    assert_eq!(find("apple", false), Found { matches: 2, active: 2 }, "back wraps");
+    assert_eq!(find("plum", true), Found { matches: 0, active: 0 });
+    assert_eq!(block_on(target.evaluate("getSelection().toString()")).unwrap(), json!(""));
+    assert_eq!(find("pear", true), Found { matches: 1, active: 1 });
+    assert_eq!(block_on(target.evaluate("getSelection().toString()")).unwrap(), json!("pear"));
+
+    // A phone in dark mode: its width, mobile layout and colour scheme.
+    target.set_metrics((375, 667), 1., true);
+    block_on(target.call(
+        "Emulation.setEmulatedMedia",
+        json!({ "features": [{ "name": "prefers-color-scheme", "value": "dark" }] }),
+    ))
+    .unwrap();
+    // Without a viewport tag a mobile browser lays out at 980 px; the screen is the phone's.
+    eventually("the phone's screen", || block_on(target.evaluate("screen.width")).ok() == Some(json!(375)));
+    assert_eq!(block_on(target.evaluate("matchMedia('(prefers-color-scheme: dark)').matches")).unwrap(), json!(true));
+}

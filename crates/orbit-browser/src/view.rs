@@ -9,6 +9,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
     progress::Progress,
     v_flex,
@@ -17,12 +18,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use url::Url;
 
-use crate::address::{NewWindowTarget, host_label, is_loopback, new_window_target, parse_address};
+use crate::address::{NewWindowTarget, host_label, is_loopback, new_window_target};
 use crate::engine::{Engine, EngineEvent, NavigationError};
 use crate::engines::{ActiveEngine, engine_choice};
 use crate::{
-    Back, Capture, CaptureMode, CaptureRegion, FocusAddress, Forward, KEY_CONTEXT, OpenInSystemBrowser, PickElement,
-    Reload, Stop, ToggleDevTools, probe,
+    Appearance, Back, Capture, CaptureMode, CaptureRegion, CloseFind, DEVICES, FIND_CONTEXT, FindInPage, FocusAddress,
+    Forward, KEY_CONTEXT, OpenInSystemBrowser, PickElement, Reload, ResetPageZoom, Stop, ToggleDevTools,
+    Viewport, ZoomInPage, ZoomOutPage, probe, step_zoom, zoom_label,
 };
 
 /// How often an unreachable local server is asked again.
@@ -108,6 +110,16 @@ pub struct BrowserView {
     suggestions: Vec<Url>,
     /// Whether the Wayland explanation offers "Switch to X11 and restart".
     offer_x11: bool,
+    /// The page's zoom, colour scheme and screen; new pages start from
+    /// [`crate::page_defaults`].
+    zoom: f32,
+    appearance: Appearance,
+    viewport: Viewport,
+    /// The find bar's field, and whether the bar shows.
+    find: Entity<InputState>,
+    find_open: bool,
+    /// What the last find found: matches and the selected one.
+    found: Option<(u32, u32)>,
     _engine_events: Task<()>,
     probe: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -125,9 +137,12 @@ impl BrowserView {
     /// A browser with no page. Nothing native is created until it is shown
     /// with an address.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let address = cx.new(|cx| InputState::new(window, cx).placeholder("Address or port"));
+        let address = cx.new(|cx| InputState::new(window, cx).placeholder("Search, address or port"));
+        let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find on page"));
+        let defaults = crate::page_defaults(cx);
         let subscriptions = vec![
             cx.subscribe_in(&address, window, Self::on_address_event),
+            cx.subscribe_in(&find, window, Self::on_find_event),
             cx.on_release(|this, cx| {
                 if let Some(engine) = this.engine.take() {
                     engine.release(cx);
@@ -151,6 +166,12 @@ impl BrowserView {
             visible: true,
             suggestions: Vec::new(),
             offer_x11: false,
+            zoom: defaults.zoom,
+            appearance: defaults.appearance,
+            viewport: defaults.viewport,
+            find,
+            find_open: false,
+            found: None,
             _engine_events: Task::ready(()),
             probe: Task::ready(()),
             _subscriptions: subscriptions,
@@ -210,14 +231,15 @@ impl BrowserView {
         }
     }
 
-    /// Loads what was typed: a URL, `localhost:3000`, or a port such as `3000`.
+    /// Loads what was typed: a URL, `localhost:3000`, a port such as
+    /// `3000`, or else a search with the configured engine.
     pub fn open_address(
         &mut self,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Url, crate::AddressError> {
-        let url = parse_address(text)?;
+        let url = crate::resolve_address(text, &crate::page_defaults(cx).search)?;
         self.navigate(url.clone(), window, cx);
         Ok(url)
     }
@@ -373,6 +395,112 @@ impl BrowserView {
         }
     }
 
+    /// The page's zoom (1 is 100%).
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Zooms the page, within [`crate::ZOOM_STEPS`]'s range.
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        let (min, max) = (crate::ZOOM_STEPS[0], crate::ZOOM_STEPS[crate::ZOOM_STEPS.len() - 1]);
+        let zoom = if zoom.is_finite() { zoom.clamp(min, max) } else { 1. };
+        if self.zoom != zoom {
+            self.zoom = zoom;
+            if let Some(engine) = &self.engine {
+                engine.set_zoom(zoom, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// The colour scheme the page is told the system uses.
+    pub fn appearance(&self) -> Appearance {
+        self.appearance
+    }
+
+    /// Emulates a colour scheme (`prefers-color-scheme`), Chrome only.
+    pub fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
+        if self.appearance != appearance {
+            self.appearance = appearance;
+            if let Some(engine) = &self.engine {
+                engine.set_appearance(appearance, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// The screen the page is laid out for.
+    pub fn viewport(&self) -> Viewport {
+        self.viewport
+    }
+
+    /// Lays the page out for a device's screen, or to fill the panel. Chrome
+    /// emulates the device (its pixel ratio, touch and mobile layout) and
+    /// scales it to fit; a system web view gets a box of the device's size.
+    pub fn set_viewport(&mut self, viewport: Viewport, cx: &mut Context<Self>) {
+        if self.viewport != viewport {
+            self.viewport = viewport;
+            if let Some(engine) = &self.engine {
+                engine.set_viewport(viewport, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Whether the find bar shows.
+    pub fn is_finding(&self) -> bool {
+        self.find_open
+    }
+
+    /// Opens the find bar and puts the keyboard in it.
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.engine.as_ref().is_some_and(Engine::finds) {
+            return;
+        }
+        self.find_open = true;
+        self.find.update(cx, |find, cx| {
+            find.focus(window, cx);
+            find.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Closes the find bar and lets the match go.
+    pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find_open {
+            return;
+        }
+        self.find_open = false;
+        self.found = None;
+        if let Some(engine) = &self.engine {
+            engine.stop_finding(cx);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Selects the next match of the find bar's text (or the previous one).
+    pub fn find_next(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let query = self.find.read(cx).value().to_string();
+        if let Some(engine) = &self.engine {
+            engine.find(&query, forward, cx);
+        }
+    }
+
+    fn on_find_event(&mut self, _: &Entity<InputState>, event: &InputEvent, _: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            // Searched as typed, from the top.
+            InputEvent::Change => {
+                if let Some(engine) = &self.engine {
+                    engine.stop_finding(cx);
+                }
+                self.find_next(true, cx);
+            }
+            InputEvent::PressEnter { shift, .. } => self.find_next(!shift, cx),
+            _ => {}
+        }
+    }
+
     /// Moves keyboard focus to the address field and selects its text.
     pub fn focus_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(engine) = &self.engine {
@@ -393,7 +521,7 @@ impl BrowserView {
     ) {
         if let InputEvent::PressEnter { .. } = event {
             let text = address.read(cx).value();
-            match parse_address(&text) {
+            match crate::resolve_address(&text, &crate::page_defaults(cx).search) {
                 Ok(url) => {
                     // Show the address as it will load (`3000` becomes
                     // `http://localhost:3000/`), then hand the keyboard back.
@@ -490,6 +618,8 @@ impl BrowserView {
         self.can_go_back = false;
         self.can_go_forward = false;
         self.devtools_open = false;
+        self.find_open = false;
+        self.found = None;
         if self.capture_mode != CaptureMode::None {
             self.capture_mode = CaptureMode::None;
             cx.emit(BrowserEvent::CaptureModeChanged(CaptureMode::None));
@@ -500,6 +630,13 @@ impl BrowserView {
         match event {
             EngineEvent::Ready => {
                 self.engine_ready = true;
+                if let Some(engine) = &self.engine {
+                    if self.zoom != 1. {
+                        engine.set_zoom(self.zoom, cx);
+                    }
+                    engine.set_appearance(self.appearance, cx);
+                    engine.set_viewport(self.viewport, cx);
+                }
                 self.sync_page_visibility(cx);
             }
             EngineEvent::Unavailable(message) => {
@@ -569,6 +706,10 @@ impl BrowserView {
                 }
             }
             EngineEvent::Captured(capture) => cx.emit(BrowserEvent::Captured(capture.with_url(self.url.clone()))),
+            EngineEvent::Found { matches, active } => {
+                self.found = (self.find_open && !self.find.read(cx).value().is_empty()).then_some((matches, active));
+                cx.notify();
+            }
         }
     }
 
@@ -729,6 +870,17 @@ impl BrowserView {
                         this.toggle_capture_mode(CaptureMode::Region, window, cx)
                     })),
             )
+            .when(self.zoom != 1., |toolbar| {
+                toolbar.child(
+                    Button::new("browser-zoom")
+                        .ghost()
+                        .xsmall()
+                        .label(zoom_label(self.zoom))
+                        .tooltip_with_action("Actual size", &ResetPageZoom, Some(KEY_CONTEXT))
+                        .on_click(cx.listener(|this, _, _, cx| this.set_zoom(1., cx))),
+                )
+            })
+            .child(self.render_more_menu(cx))
             .when(has_devtools, |toolbar| {
                 toolbar.child(
                     Button::new("browser-devtools")
@@ -754,6 +906,173 @@ impl BrowserView {
             })
     }
 
+    /// The page's options: find, zoom, colour scheme and device.
+    fn render_more_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        let has_page = self.engine.is_some() && self.engine_ready && self.page == Page::Live;
+        let finds = has_page && self.engine.as_ref().is_some_and(Engine::finds);
+        // Before a page exists, what new pages will run on decides.
+        let (zooms, emulates) = match &self.engine {
+            Some(engine) => (engine.zooms(), engine.emulates()),
+            None => (!cfg!(windows), crate::active_engine(cx).is_chrome()),
+        };
+        let (zoom, appearance, viewport) = (self.zoom, self.appearance, self.viewport);
+        Button::new("browser-more")
+            .ghost()
+            .small()
+            .icon(IconName::EllipsisVertical)
+            .tooltip("Page options")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+                let on = |f: fn(&mut BrowserView, &mut Window, &mut Context<BrowserView>)| {
+                    let this = this.clone();
+                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                        let _ = this.update(cx, |view, cx| f(view, window, cx));
+                    }
+                };
+                let set = |this: &WeakEntity<BrowserView>, f: ViewEdit| {
+                    let this = this.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        let _ = this.update(cx, |view, cx| f(view, cx));
+                    }
+                };
+                let menu = menu
+                    .item(
+                        PopupMenuItem::new("Find on page…")
+                            .icon(IconName::Search)
+                            .action(Box::new(FindInPage))
+                            .disabled(!finds)
+                            .on_click(on(|view, window, cx| view.open_find(window, cx))),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Zoom in")
+                            .action(Box::new(ZoomInPage))
+                            .disabled(!zooms)
+                            .on_click(set(&this, Box::new(|view, cx| view.set_zoom(step_zoom(view.zoom, true), cx)))),
+                    )
+                    .item(
+                        PopupMenuItem::new("Zoom out")
+                            .action(Box::new(ZoomOutPage))
+                            .disabled(!zooms)
+                            .on_click(set(&this, Box::new(|view, cx| view.set_zoom(step_zoom(view.zoom, false), cx)))),
+                    )
+                    .item(
+                        PopupMenuItem::new(format!("Actual size ({})", zoom_label(zoom)))
+                            .action(Box::new(ResetPageZoom))
+                            .disabled(!zooms || zoom == 1.)
+                            .on_click(set(&this, Box::new(|view, cx| view.set_zoom(1., cx)))),
+                    )
+                    .separator();
+                let weak = this.clone();
+                let menu = menu.submenu("Appearance", window, cx, move |mut menu, _, _| {
+                    for option in Appearance::ALL {
+                        let label = if emulates || option == Appearance::System {
+                            option.label().to_owned()
+                        } else {
+                            format!("{} (needs Chrome)", option.label())
+                        };
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(appearance == option)
+                                .disabled(!emulates && option != Appearance::System)
+                                .on_click(set(&weak, Box::new(move |view, cx| view.set_appearance(option, cx)))),
+                        );
+                    }
+                    menu
+                });
+                let weak = this.clone();
+                menu.submenu("Viewport", window, cx, move |mut menu, _, _| {
+                    menu = menu.item(
+                        PopupMenuItem::new("Fill the panel")
+                            .checked(viewport == Viewport::Fill)
+                            .on_click(set(&weak, Box::new(|view, cx| view.set_viewport(Viewport::Fill, cx)))),
+                    );
+                    menu = menu.separator();
+                    for device in DEVICES {
+                        let chosen = Viewport::Device { device, landscape: viewport.is_landscape() };
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("{} · {}×{}", device.label, device.width, device.height))
+                                .checked(viewport.device() == Some(device))
+                                .on_click(set(&weak, Box::new(move |view, cx| view.set_viewport(chosen, cx)))),
+                        );
+                    }
+                    menu.separator().item(
+                        PopupMenuItem::new("Rotate")
+                            .disabled(viewport == Viewport::Fill)
+                            .on_click(set(&weak, Box::new(|view, cx| view.set_viewport(view.viewport.rotated(), cx)))),
+                    )
+                })
+            })
+    }
+
+    /// The find bar, under the toolbar.
+    fn render_find_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let status = match self.found {
+            Some((0, _)) => "No matches".to_owned(),
+            Some((matches, active)) => format!("{active} of {matches}"),
+            None => String::new(),
+        };
+        let has_matches = self.found.is_some_and(|(m, _)| m > 0);
+        h_flex()
+            .flex_none()
+            .w_full()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div().key_context(FIND_CONTEXT).flex_1().min_w_0().max_w_80().child(
+                    Input::new(&self.find)
+                        .small()
+                        .prefix(Icon::new(IconName::Search).xsmall().text_color(theme.muted_foreground)),
+                ),
+            )
+            .child(div().min_w_20().text_xs().text_color(theme.muted_foreground).child(status))
+            .child(
+                Button::new("browser-find-previous")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ChevronUp)
+                    .disabled(!has_matches)
+                    .tooltip("Previous match (Shift+Enter)")
+                    .on_click(cx.listener(|this, _, _, cx| this.find_next(false, cx))),
+            )
+            .child(
+                Button::new("browser-find-next")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ChevronDown)
+                    .disabled(!has_matches)
+                    .tooltip("Next match (Enter)")
+                    .on_click(cx.listener(|this, _, _, cx| this.find_next(true, cx))),
+            )
+            .child(
+                Button::new("browser-find-close")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Close)
+                    .tooltip_with_action("Close", &CloseFind, Some(FIND_CONTEXT))
+                    .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
+            )
+    }
+
+    /// A system web view's page in a device-sized box: centered, and no
+    /// bigger than the panel (only Chrome can scale a page down to fit).
+    fn device_box(&self, page: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let Some((width, height)) = self.viewport.size() else { return page };
+        let muted = cx.theme().muted;
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(muted)
+            .child(div().w(px(width as f32)).h(px(height as f32)).max_w_full().max_h_full().child(page))
+            .into_any_element()
+    }
+
     fn render_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let host = self.url.as_ref().map(host_label).unwrap_or_default();
         match &self.page {
@@ -761,7 +1080,7 @@ impl BrowserView {
                 Some(engine) => div()
                     .relative()
                     .size_full()
-                    .child(engine.page())
+                    .child(if engine.emulates() { engine.page() } else { self.device_box(engine.page(), cx) })
                     .when(self.capture_mode != CaptureMode::None, |page| {
                         page.child(self.render_capture_hint(cx))
                     })
@@ -954,7 +1273,13 @@ impl Render for BrowserView {
             .on_action(cx.listener(|this, _: &CaptureRegion, window, cx| {
                 this.toggle_capture_mode(CaptureMode::Region, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &FindInPage, window, cx| this.open_find(window, cx)))
+            .on_action(cx.listener(|this, _: &CloseFind, window, cx| this.close_find(window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomInPage, _, cx| this.set_zoom(step_zoom(this.zoom, true), cx)))
+            .on_action(cx.listener(|this, _: &ZoomOutPage, _, cx| this.set_zoom(step_zoom(this.zoom, false), cx)))
+            .on_action(cx.listener(|this, _: &ResetPageZoom, _, cx| this.set_zoom(1., cx)))
             .child(self.render_toolbar(cx))
+            .when(self.find_open, |view| view.child(self.render_find_bar(cx)))
             .child(div().relative().flex_1().min_h_0().w_full().child(self.render_content(cx)))
     }
 }
@@ -1018,3 +1343,6 @@ fn no_engine_page(active: &ActiveEngine) -> Option<Page> {
         ActiveEngine::NeedsX11 => Some(Page::NeedsX11),
     }
 }
+
+/// A change a page-options menu item makes to the view.
+type ViewEdit = Box<dyn Fn(&mut BrowserView, &mut Context<BrowserView>)>;

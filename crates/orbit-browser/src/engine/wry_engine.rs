@@ -26,6 +26,7 @@ use super::{EngineEvent, EngineEvents, report};
 pub(crate) struct Engine {
     view: Option<Entity<WebView>>,
     devtools_open: Rc<Cell<bool>>,
+    events: EngineEvents,
 }
 
 impl Engine {
@@ -65,11 +66,11 @@ impl Engine {
         match WebView::build(builder, window, cx) {
             Ok(view) => {
                 report(&events, EngineEvent::Ready);
-                Self { view: Some(cx.new(|_| view)), devtools_open: Rc::default() }
+                Self { view: Some(cx.new(|_| view)), devtools_open: Rc::default(), events }
             }
             Err(error) => {
                 report(&events, EngineEvent::Unavailable(error.to_string()));
-                Self { view: None, devtools_open: Rc::default() }
+                Self { view: None, devtools_open: Rc::default(), events }
             }
         }
     }
@@ -141,6 +142,37 @@ impl Engine {
         if let Some(view) = self.view.take() {
             view.update(cx, |view, _| view.hide());
         }
+    }
+
+    pub(crate) fn set_zoom(&self, zoom: f32, cx: &mut App) {
+        self.update(cx, |view| {
+            let _ = view.raw().zoom(f64::from(zoom));
+        });
+    }
+
+    pub(crate) fn zooms(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn find(&self, query: &str, forward: bool, cx: &mut App) {
+        let script = super::find_script(query, forward);
+        let events = self.events.clone();
+        self.update(cx, move |view| {
+            let _ = view.raw().evaluate_script_with_callback(&script, move |answer| {
+                let value = serde_json::from_str(&answer).unwrap_or_default();
+                report(&events, super::find_result(&value));
+            });
+        });
+    }
+
+    pub(crate) fn finds(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn stop_finding(&self, cx: &mut App) {
+        self.update(cx, |view| {
+            let _ = view.raw().evaluate_script(super::STOP_FIND_SCRIPT);
+        });
     }
 
     fn update(&self, cx: &mut App, f: impl FnOnce(&mut WebView)) {

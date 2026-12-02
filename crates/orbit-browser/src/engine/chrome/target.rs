@@ -165,7 +165,7 @@ impl Target {
     /// Lays the page out at `css_size`, rendered at `scale` (that of the
     /// screen [`Self::place`] put it on).
     pub(crate) fn resize(&self, css_size: (u32, u32), scale: f32) -> impl Future<Output = Result<Value>> + Send + 'static + use<> {
-        self.call("Emulation.setDeviceMetricsOverride", metrics(css_size, self.browser.screen_for(scale).scale))
+        self.call("Emulation.setDeviceMetricsOverride", metrics(css_size, self.browser.screen_for(scale).scale, false))
     }
 
     /// Moves the page's window to the virtual screen of `scale`, where
@@ -181,10 +181,11 @@ impl Target {
         self.browser.connection().send(None, "Browser.setWindowBounds", json!({ "windowId": window, "bounds": bounds }));
     }
 
-    /// [`Self::place`] then [`Self::resize`], without waiting.
-    pub(crate) fn set_metrics(&self, css_size: (u32, u32), scale: f32) {
+    /// [`Self::place`] then [`Self::resize`], without waiting; `mobile`
+    /// lays the page out as a phone's or tablet's browser would.
+    pub(crate) fn set_metrics(&self, css_size: (u32, u32), scale: f32, mobile: bool) {
         self.place(css_size, scale);
-        self.send("Emulation.setDeviceMetricsOverride", metrics(css_size, self.browser.screen_for(scale).scale));
+        self.send("Emulation.setDeviceMetricsOverride", metrics(css_size, self.browser.screen_for(scale).scale, mobile));
     }
 
     /// A handle for tasks: it sends to this page while the page exists.
@@ -245,14 +246,15 @@ pub(crate) fn window_bounds(screen: super::process::Screen, from: f32, (width, h
 }
 
 /// `Emulation.setDeviceMetricsOverride` parameters: a page `css_size` big,
-/// rendered at `scale` device pixels per CSS pixel.
-pub(crate) fn metrics((width, height): (u32, u32), scale: f32) -> Value {
+/// rendered at `scale` device pixels per CSS pixel, as a desktop or (with
+/// `mobile`) a mobile browser lays it out.
+pub(crate) fn metrics((width, height): (u32, u32), scale: f32, mobile: bool) -> Value {
     let (width, height) = (width.max(1), height.max(1));
     json!({
         "width": width,
         "height": height,
         "deviceScaleFactor": scale,
-        "mobile": false,
+        "mobile": mobile,
         "screenWidth": width,
         "screenHeight": height,
     })
