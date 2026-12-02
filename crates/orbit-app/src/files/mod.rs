@@ -69,15 +69,17 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-/// A file or folder being dragged out of the tree (onto the composer).
+/// A file or folder being dragged out of the tree or off a file chip: onto
+/// the composer, or out of the window as the file ([`crate::drag_out`]).
 #[derive(Clone)]
 pub struct DraggedPath {
-    /// Relative to the workspace, `/`-separated.
+    /// Relative to the workspace, `/`-separated (absolute for a file
+    /// outside it).
     pub path: String,
     pub is_dir: bool,
 }
 
-struct DragPreview(DraggedPath);
+pub(crate) struct DragPreview(pub(crate) DraggedPath);
 
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -318,6 +320,15 @@ impl FilesDock {
             .clone()
             .or_else(|| thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p)).map(|p| p.path.clone()))?;
         Some(PathBuf::from(path))
+    }
+
+    /// The file at `relative` on this computer, when the thread's host is
+    /// this one: what a row drags out of the window.
+    pub(crate) fn local_path(&self, relative: &str, cx: &App) -> Option<PathBuf> {
+        if !self.app.read(cx).active_entry().is_local() {
+            return None;
+        }
+        self.absolute(relative, cx)
     }
 
     fn absolute(&self, relative: &str, cx: &App) -> Option<PathBuf> {
@@ -803,14 +814,13 @@ fn render_row(ix: usize, entry: &TreeEntry, marks: &Marks, dock: &WeakEntity<Fil
             let _ = dock.update(cx, |d, cx| d.open_file(&path, None, window, cx));
         })
     };
+    let local = {
+        let (dock, path) = (dock.clone(), path.clone());
+        move |cx: &App| dock.upgrade()?.read(cx).local_path(&path, cx)
+    };
+    let cell = h_flex().id(SharedString::from(format!("row:{path}"))).w_full().min_w_0().gap_1().text_xs();
     row.child(
-        h_flex()
-            .id(SharedString::from(format!("row:{path}")))
-            .w_full()
-            .min_w_0()
-            .gap_1()
-            .text_xs()
-            .on_drag(drag, |drag: &DraggedPath, _, _, cx| cx.new(|_| DragPreview(drag.clone())))
+        crate::drag_out::file_drag(cell, drag, local)
             .child(
                 div().flex_none().w(rems(0.875)).child(if is_dir {
                     Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })

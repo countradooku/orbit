@@ -131,6 +131,9 @@ sys-locale = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
+# Dragging files out of the window (`drag_out`): GPUI has no native drag
+# session on Windows.
+orbit-drag = { path = "../orbit-drag" }
 # Reading the microphone privacy setting (`voice::mic`).
 windows-sys = { version = "0.61", features = ["Win32_System_Registry"] }
 # The taskbar button's overlay icon with the count of threads that need you

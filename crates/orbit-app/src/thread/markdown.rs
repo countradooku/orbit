@@ -733,7 +733,21 @@ fn render_inline(reply: &Reply, node: &MarkdownNode, context: &InlineRenderConte
                 Some(line) => format!("{}:{line}", link.path),
                 None => link.path.clone(),
             };
-            Some(InlineElement::new(link_chip(base, Some(icon), label.into(), tooltip, chip_data.url.clone(), reply.weak.clone(), context, &theme)))
+            let chip = link_chip(base, Some(icon), label.into(), tooltip, chip_data.url.clone(), reply.weak.clone(), context, &theme);
+            // Dragged: onto the composer, or out of the window as the file.
+            let root = reply.weak.upgrade().and_then(|view| view.read(cx).root.clone());
+            let chip = match super::file_links::dragged(&chip_data.url, root.as_deref()) {
+                Some((drag, file)) => {
+                    let weak = reply.weak.clone();
+                    let local = move |cx: &App| {
+                        let local_host = weak.upgrade().is_some_and(|view| view.read(cx).app.read(cx).active_entry().is_local());
+                        file.clone().filter(|_| local_host)
+                    };
+                    crate::drag_out::file_drag(chip, drag, local)
+                }
+                None => chip,
+            };
+            Some(InlineElement::new(chip))
         }
         IMAGE => {
             let picture = node.data::<Picture>()?;
