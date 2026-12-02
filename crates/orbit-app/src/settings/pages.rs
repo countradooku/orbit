@@ -707,6 +707,21 @@ pub(super) fn about(cx: &App) -> SettingPage {
             SettingItem::new("Protocol", static_value(format!("OWP/{PROTOCOL_VERSION}"))),
             SettingItem::new("Engine", static_value(engine)),
             SettingItem::new("Platform", static_value(platform)),
+            SettingItem::new(
+                "Open source licences",
+                SettingField::render(|_, _, _| {
+                    Button::new("about-licences")
+                        .outline()
+                        .small()
+                        .label("Show…")
+                        .on_click(|_, window, cx| crate::diagnostics::licenses::open(window, cx))
+                }),
+            )
+            .description("The crates Orbit is built from, with their licences and repositories.")
+            .keywords(["licence", "license", "open source", "credits", "third party", "attribution"]),
+            SettingItem::new("Privacy", SettingField::render(|_, _, _| div()))
+                .description(crate::diagnostics::licenses::PRIVACY)
+                .keywords(["privacy", "telemetry", "tracking", "data", "network"]),
         ]),
         crate::onboarding::help_settings_group(),
     ])
