@@ -259,6 +259,9 @@ pub struct ThreadView {
     stop_requested: Option<Instant>,
     /// The banner the reader dismissed (by key), until it changes.
     dismissed: Option<String>,
+    /// Runs whose preview opened by itself (target, start), so each start
+    /// opens it once.
+    auto_previewed: std::collections::HashSet<(String, u64)>,
     /// Debug builds: steps to run once the timeline loads, from
     /// `ORBIT_DEBUG_THREAD` (for screenshots), e.g. `find:token;inspect`.
     debug_steps: Option<String>,
@@ -417,6 +420,7 @@ impl ThreadView {
             turn_started: None,
             stop_requested: None,
             dismissed: None,
+            auto_previewed: Default::default(),
             debug_steps: if cfg!(debug_assertions) { std::env::var("ORBIT_DEBUG_THREAD").ok() } else { None },
             debug_questions: false,
             header: Default::default(),
@@ -829,7 +833,35 @@ impl ThreadView {
 
     /// Keeps the composer, the question panel and the live state in step
     /// with the thread record.
+    /// A target set to open the preview when it starts did: the preview
+    /// browser opens at its address, once per start.
+    fn auto_open_previews(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.app.read(cx).state();
+        let Some(project) = state.threads.get(&self.id).and_then(|t| t.project) else { return };
+        let config = state.project_configs.get(&project);
+        let scripts = &state.threads_state.prefs.scripts;
+        let due: Vec<(String, u64, String)> = state
+            .targets_of(self.id)
+            .into_iter()
+            .filter_map(|(target, run)| {
+                let run = run.filter(|r| r.status.is_running())?;
+                let url = run.url.clone()?;
+                scripts.flags(project, config, &target.name).open_preview.then(|| (target.name, run.started_ms, url))
+            })
+            // Only a start just seen: reopening a thread whose server runs
+            // opens nothing.
+            .filter(|(name, started, _)| now_ms().saturating_sub(*started) < 15_000 && !self.auto_previewed.contains(&(name.clone(), *started)))
+            .collect();
+        for (name, started, url) in due {
+            self.auto_previewed.insert((name, started));
+            if let Ok(url) = Url::parse(&url) {
+                self.open_preview(url, window, cx);
+            }
+        }
+    }
+
     fn sync_thread_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.auto_open_previews(window, cx);
         let Some(thread) = self.thread(cx).cloned() else { return };
         let state = self.app.read(cx).state();
         let usage = state.usage(self.id);

@@ -23,12 +23,12 @@ use crate::assets::Lucide;
 use crate::thread_menu;
 
 /// The host's thread preferences as last received.
-fn prefs(app: &Entity<AppState>, cx: &App) -> ThreadPrefs {
+pub(super) fn prefs(app: &Entity<AppState>, cx: &App) -> ThreadPrefs {
     app.read(cx).state().threads_state.prefs.clone()
 }
 
 /// Changes the host's thread preferences.
-fn set(app: &Entity<AppState>, cx: &mut App, edit: impl FnOnce(&mut ThreadPrefs)) {
+pub(super) fn set(app: &Entity<AppState>, cx: &mut App, edit: impl FnOnce(&mut ThreadPrefs)) {
     let mut next = prefs(app, cx);
     edit(&mut next);
     if next != prefs(app, cx) {
@@ -37,7 +37,7 @@ fn set(app: &Entity<AppState>, cx: &mut App, edit: impl FnOnce(&mut ThreadPrefs)
     }
 }
 
-fn switch(
+pub(super) fn switch(
     app: &Entity<AppState>,
     value: impl Fn(&ThreadPrefs) -> bool + 'static,
     write: impl Fn(&mut ThreadPrefs, bool) + 'static,
@@ -48,7 +48,7 @@ fn switch(
 }
 
 /// A menu over a small set of values.
-fn choice<T: Copy + PartialEq + 'static>(
+pub(super) fn choice<T: Copy + PartialEq + 'static>(
     app: &Entity<AppState>,
     options: Vec<(T, &'static str)>,
     value: impl Fn(&ThreadPrefs) -> T + 'static,
@@ -113,6 +113,12 @@ pub(super) fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
             SettingItem::new("Settle when its pull request closes", switch(app, |p| p.settle_on_close, |p, v| p.settle_on_close = v, defaults.settle_on_close))
                 .description("Also when the watched pull request is closed without merging.")
                 .keywords(["auto settle", "close", "pull request", "pr"]),
+            SettingItem::new(
+                "Keep threads with a pull request",
+                switch(app, |p| p.keep_with_pull_request, |p, v| p.keep_with_pull_request = v, defaults.keep_with_pull_request),
+            )
+            .description("Inactivity never settles a thread with a linked pull request. Its merge or close still does, as set above.")
+            .keywords(["auto settle", "pull request", "pr", "keep", "inactive"]),
             SettingItem::new(
                 "Settle inactive threads now",
                 SettingField::render({

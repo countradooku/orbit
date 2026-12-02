@@ -530,12 +530,13 @@ impl ClientState {
         self.projects.iter().filter(|p| !self.project_configs.get(&p.id).is_some_and(|c| c.archived))
     }
 
-    /// A thread's run targets, in the order its project lists them, each
-    /// with its latest run.
+    /// A thread's run targets (its project's own, else the environment's
+    /// defaults), in their order, each with its latest run.
     pub fn targets_of(&self, thread: ThreadId) -> Vec<(ProjectTarget, Option<&TargetRun>)> {
         let Some(project) = self.threads.get(&thread).and_then(|t| t.project) else { return Vec::new() };
-        let Some(config) = self.project_configs.get(&project) else { return Vec::new() };
-        config.targets.iter().map(|t| (t.clone(), self.runs.get(&(thread, t.name.clone())))).collect()
+        let config = self.project_configs.get(&project);
+        let targets = self.threads_state.prefs.scripts.targets(project, config);
+        targets.iter().map(|t| (t.clone(), self.runs.get(&(thread, t.name.clone())))).collect()
     }
 
     /// The best-known usage of a thread: live while a turn runs.

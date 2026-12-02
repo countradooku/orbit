@@ -345,6 +345,17 @@ fn worktrees(app: Entity<AppState>) -> SettingGroup {
             .description("Settling a thread removes its worktree.")
             .managed("maintenance.worktrees.after_settle")
             .keywords(["settle", "cleanup", "disk"]),
+            SettingItem::new("Days after settling", {
+                let (read, write) = (app.clone(), app.clone());
+                SettingField::number_input(
+                    NumberFieldOptions { min: 0., max: 365., step: 1. },
+                    move |cx| f64::from(super::threads::prefs(&read, cx).worktrees.settled_after_days),
+                    move |v, cx| super::threads::set(&write, cx, |p| p.worktrees.settled_after_days = v.clamp(0., 365.).round() as u16),
+                )
+                .default_value(0.)
+            })
+            .description("With When settled on: how many days a settled thread keeps its worktree. 0 removes it on the next cleanup.")
+            .keywords(["settle", "days", "delay", "cleanup"]),
             SettingItem::new(
                 "Settled with no changes",
                 switch(
@@ -375,6 +386,28 @@ fn worktrees(app: Entity<AppState>) -> SettingGroup {
             .description("Days since a thread last did anything before its worktree goes. 0 never removes one for inactivity.")
             .managed("maintenance.worktrees.inactive_days")
             .keywords(["inactive", "stale", "age", "cleanup", "disk"]),
+            SettingItem::new(
+                "Keep worktrees with local changes",
+                super::threads::choice(
+                    &app,
+                    KeepWorktrees::ALL.iter().map(|k| (*k, k.label())).collect(),
+                    |p| p.worktrees.keep,
+                    |p, v| p.worktrees.keep = v,
+                    KeepWorktrees::default(),
+                ),
+            )
+            .description(
+                "What spares a worktree from every rule above. Uncommitted changes: edited and new files, not ignored ones like .env or build output. Any local files: ignored files too, except node_modules. Edited tracked files: only edits to files in the repository.",
+            )
+            .keywords(["keep", "uncommitted", "ignored", "local changes", "safety"]),
+            SettingItem::new(
+                "Scratch folders too",
+                super::threads::switch(&app, |p| p.worktrees.scratch, |p, v| p.worktrees.scratch = v, false),
+            )
+            .description(
+                "The inactive and settled rules also remove the folders of threads without a project. Never one holding a git repository. Their files aren’t in git, so they can’t be brought back.",
+            )
+            .keywords(["scratch", "no project", "cleanup", "disk"]),
             crate::project::worktrees::preview_item(app).keywords(["clean up now", "worktrees", "disk", "preview"]),
         ])
 }

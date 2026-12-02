@@ -11,6 +11,7 @@
 //!   it ([`RunProjectTarget`]).
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::{DialogAction, DialogClose};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
@@ -107,25 +108,80 @@ fn set_key(project: ProjectId, original: Option<&str>, name: Option<&str>, key: 
     bind_keys(cx);
 }
 
+/// The host's script preferences: the default targets and every target's
+/// flags.
+pub fn script_prefs(app: &Entity<AppState>, cx: &App) -> ScriptPrefs {
+    app.read(cx).state().threads_state.prefs.scripts.clone()
+}
+
+/// Changes the host's script preferences.
+pub fn set_scripts(app: &Entity<AppState>, cx: &mut App, edit: impl FnOnce(&mut ScriptPrefs)) {
+    let mut prefs = app.read(cx).state().threads_state.prefs.clone();
+    let before = prefs.scripts.clone();
+    edit(&mut prefs.scripts);
+    if prefs.scripts != before {
+        app.update(cx, |app, cx| app.call(Command::Threads(ThreadsCommand::SetPrefs(Box::new(prefs))), cx)).detach();
+    }
+}
+
 /// Deletes a target and its key.
 pub fn delete(app: &Entity<AppState>, project: ProjectId, name: &str, cx: &mut App) {
     let name = name.to_owned();
     set_key(project, Some(&name), None, None, cx);
+    let gone = name.clone();
+    set_scripts(app, cx, |s| s.flags.retain(|f| !(f.project == Some(project) && f.target == gone)));
     super::settings::update_now(app, project, cx, move |_, config| config.targets.retain(|t| t.name != name));
+}
+
+/// Deletes one of the environment's default targets.
+pub fn delete_default(app: &Entity<AppState>, name: &str, cx: &mut App) {
+    let name = name.to_owned();
+    set_scripts(app, cx, |s| {
+        s.defaults.retain(|t| t.name != name);
+        s.flags.retain(|f| !(f.project.is_none() && f.target == name));
+    });
+}
+
+/// The project starts its own list from the defaults (and their flags).
+pub fn customize(app: &Entity<AppState>, project: ProjectId, cx: &mut App) {
+    let scripts = script_prefs(app, cx);
+    let defaults = scripts.defaults.clone();
+    set_scripts(app, cx, |s| {
+        if !s.own.contains(&project) {
+            s.own.push(project);
+        }
+        for flags in scripts.flags.iter().filter(|f| f.project.is_none()) {
+            s.set_flags(TargetFlags { project: Some(project), ..flags.clone() });
+        }
+    });
+    super::settings::update_now(app, project, cx, move |_, config| config.targets = defaults);
+}
+
+/// The project drops its own list and runs the defaults again.
+pub fn reset_to_defaults(app: &Entity<AppState>, project: ProjectId, cx: &mut App) {
+    set_scripts(app, cx, |s| s.reset(project));
+    super::settings::update_now(app, project, cx, |_, config| config.targets.clear());
 }
 
 /// Opens the editor on `target`, or on a new one.
 pub fn open_editor(app: &Entity<AppState>, project: ProjectId, target: Option<ProjectTarget>, window: &mut Window, cx: &mut App) {
+    open_editor_in(app, project, false, target, window, cx);
+}
+
+/// [`open_editor`] for one of the environment's default targets (`defaults`)
+/// or one of `project`'s own.
+pub fn open_editor_in(app: &Entity<AppState>, project: ProjectId, defaults: bool, target: Option<ProjectTarget>, window: &mut Window, cx: &mut App) {
     let editing = target.as_ref().map(|t| t.name.clone());
-    let editor = cx.new(|cx| ScriptEditor::new(app.clone(), project, target, window, cx));
+    let editor = cx.new(|cx| ScriptEditor::new(app.clone(), project, defaults, target, window, cx));
     let focus = editor.read(cx).name.clone();
     window.defer(cx, move |window, cx| focus.update(cx, |input, cx| input.focus(window, cx)));
     window.open_dialog(cx, move |dialog, _, _| {
         let (save, delete) = (editor.clone(), editor.clone());
         dialog
-            .title(match &editing {
-                Some(name) => format!("Edit “{name}”"),
-                None => "Add run target".to_owned(),
+            .title(match (&editing, defaults) {
+                (Some(name), _) => format!("Edit “{name}”"),
+                (None, true) => "Add default run target".to_owned(),
+                (None, false) => "Add run target".to_owned(),
             })
             .w(px(560.))
             .child(editor.clone())
@@ -180,6 +236,9 @@ impl Problems {
 pub struct ScriptEditor {
     app: Entity<AppState>,
     project: ProjectId,
+    /// Edits one of the environment's default targets.
+    defaults: bool,
+    flags: TargetFlags,
     /// The target's name before this edit; `None` adds one.
     original: Option<String>,
     name: Entity<InputState>,
@@ -195,8 +254,10 @@ pub struct ScriptEditor {
 }
 
 impl ScriptEditor {
-    fn new(app: Entity<AppState>, project: ProjectId, target: Option<ProjectTarget>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(app: Entity<AppState>, project: ProjectId, defaults: bool, target: Option<ProjectTarget>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let original = target.as_ref().map(|t| t.name.clone());
+        let owner = (!defaults).then_some(project);
+        let flags = original.as_deref().map(|n| script_prefs(&app, cx).flags_in(owner, n)).unwrap_or_default();
         let target = target.unwrap_or_default();
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Dev").default_value(target.name.clone()));
         let command =
@@ -230,6 +291,8 @@ impl ScriptEditor {
         Self {
             app,
             project,
+            defaults,
+            flags,
             original,
             name,
             command,
@@ -254,9 +317,12 @@ impl ScriptEditor {
 
     fn problems(&self, cx: &App) -> Problems {
         let target = self.target(cx);
-        let others: Vec<String> = super::settings::config_of(&self.app, self.project, cx)
-            .map(|c| c.targets.into_iter().map(|t| t.name).filter(|n| Some(n) != self.original.as_ref()).collect())
-            .unwrap_or_default();
+        let list = if self.defaults {
+            script_prefs(&self.app, cx).defaults
+        } else {
+            super::settings::config_of(&self.app, self.project, cx).map(|c| c.targets).unwrap_or_default()
+        };
+        let others: Vec<String> = list.into_iter().map(|t| t.name).filter(|n| Some(n) != self.original.as_ref()).collect();
         Problems {
             name: name_problem(&target.name, &others),
             command: target.command.is_empty().then(|| "Enter the command to run.".to_owned()),
@@ -296,18 +362,38 @@ impl ScriptEditor {
         let target = self.target(cx);
         let original = self.original.clone();
         set_key(self.project, original.as_deref(), Some(&target.name), self.key.as_ref(), cx);
-        super::settings::update_now(&self.app, self.project, cx, move |_, config| {
-            match original.and_then(|o| config.targets.iter().position(|t| t.name == o)) {
-                Some(ix) => config.targets[ix] = target,
-                None => config.targets.push(target),
+        let owner = (!self.defaults).then_some(self.project);
+        let flags = TargetFlags { project: owner, target: target.name.clone(), ..self.flags.clone() };
+        let (defaults, renamed) = (self.defaults, original.clone());
+        let default_target = target.clone();
+        set_scripts(&self.app, cx, move |s| {
+            if let Some(old) = &renamed {
+                s.flags.retain(|f| !(f.project == owner && &f.target == old));
+            }
+            s.set_flags(flags);
+            if defaults {
+                match renamed.and_then(|o| s.defaults.iter().position(|t| t.name == o)) {
+                    Some(ix) => s.defaults[ix] = default_target,
+                    None => s.defaults.push(default_target),
+                }
             }
         });
+        if !self.defaults {
+            super::settings::update_now(&self.app, self.project, cx, move |_, config| {
+                match original.and_then(|o| config.targets.iter().position(|t| t.name == o)) {
+                    Some(ix) => config.targets[ix] = target,
+                    None => config.targets.push(target),
+                }
+            });
+        }
         true
     }
 
     fn delete(&mut self, cx: &mut Context<Self>) {
-        if let Some(name) = self.original.clone() {
-            delete(&self.app, self.project, &name, cx);
+        match (self.original.clone(), self.defaults) {
+            (Some(name), true) => delete_default(&self.app, &name, cx),
+            (Some(name), false) => delete(&self.app, self.project, &name, cx),
+            (None, _) => {}
         }
     }
 
@@ -491,6 +577,45 @@ impl Render for ScriptEditor {
                 "Address",
                 Input::new(&self.url).into_any_element(),
                 Some("Optional. Offered to the preview browser; addresses the command prints are found too."),
+                None,
+            ))
+            .child(field(
+                "When its thread settles",
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        Checkbox::new("script-run-on-settle")
+                            .label("Run it (in a worktree only, one at a time)")
+                            .checked(self.flags.run_on_settle)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.flags.run_on_settle = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("script-stop-on-settle")
+                            .label("Stop it, and what it started")
+                            .checked(self.flags.stop_on_settle)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.flags.stop_on_settle = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+                Some("A run on settle closes its terminal when it succeeds and keeps it open when it fails."),
+                None,
+            ))
+            .child(field(
+                "Preview",
+                Checkbox::new("script-open-preview")
+                    .label("Open the preview browser at its address when it starts")
+                    .checked(self.flags.open_preview)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.flags.open_preview = *checked;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                None,
                 None,
             ))
             .child(field(
