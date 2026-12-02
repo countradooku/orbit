@@ -289,7 +289,7 @@ impl Session {
                 Ok(())
             }
             None => Err(format!(
-                "{} needs you to sign in first. Run it once in a terminal to sign in, then send your message again.",
+                "{} needs you to sign in first. Use Sign in on its card in Settings › Agents (or run it once in a terminal), then send your message again.",
                 self.name
             )),
         }

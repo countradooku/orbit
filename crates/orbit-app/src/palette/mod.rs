@@ -817,12 +817,13 @@ fn message_groups(session: &Session, ctx: &Ctx, q: &str) -> Groups {
     for hit in hits {
         let Some(thread) = ctx.state.threads.get(&hit.thread) else { continue };
         let excerpt = hit.excerpt.replace('\n', " ");
-        let label = Text { ranges: rank::substrings(q, &excerpt), text: excerpt.into() };
+        let (ranges, find) = rank::message_ranges(q, &excerpt);
+        let label = Text { ranges, text: excerpt.into() };
         let item = CommandItem::new().label(label.text.clone()).child(move |_, cx| {
             let lead = Icon::new(Lucide::MessageSquare).size_4().text_color(cx.theme().muted_foreground).into_any_element();
             rows::row(lead, &label, None, None, cx)
         });
-        let row = Row { item, target: Target::Message { thread: hit.thread, item: hit.item, query: q.to_owned() }, key: None };
+        let row = Row { item, target: Target::Message { thread: hit.thread, item: hit.item, query: find }, key: None };
         if last == Some(hit.thread) && let Some((_, rows)) = groups.last_mut() {
             rows.push(row);
         } else {

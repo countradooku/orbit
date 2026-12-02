@@ -158,7 +158,10 @@ pub use workspace::*;
 /// several pull requests (`ForgeCommand::UpdateMany`, `ForgeReply::Batch`
 /// with `BatchOutcome`) and an issue linked to an existing thread
 /// (`ForgeCommand::LinkIssue`).
-pub const PROTOCOL_VERSION: u16 = 46;
+/// Version 47, the T3 search, terminal links, providers and automations
+/// package: an ACP agent's terminal sign-in (`ProvidersCommand::SignIn`,
+/// `ProvidersReply::SigningIn`).
+pub const PROTOCOL_VERSION: u16 = 47;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";

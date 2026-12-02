@@ -18,7 +18,7 @@
 
 mod azure;
 mod bitbucket;
-mod cli;
+pub(crate) mod cli;
 pub mod credits;
 mod gitea;
 mod github;

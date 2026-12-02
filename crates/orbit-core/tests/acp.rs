@@ -225,6 +225,36 @@ async fn plan_mode_switches_the_agents_mode_and_back() {
 }
 
 #[tokio::test]
+async fn a_terminal_sign_in_is_read_from_the_handshake() {
+    let mut init = initialize(false);
+    init["authMethods"] = json!([
+        {"id": "oauth-personal", "name": "Sign in with Google"},
+        {"id": "tui", "type": "terminal", "name": "Log in", "args": ["--login"], "env": {"LOGIN_MODE": "device"}}
+    ]);
+    let fake = Fake::new("gemini", json!({"protocol": "acp", "handlers": {"initialize": init}, "steps": []}));
+    let login = provider::acp::terminal_login(Some(fake.exe.clone()), &["--experimental-acp".into()], &[]).await.unwrap();
+    assert_eq!(login.name, "Log in");
+    assert_eq!(login.args, vec!["--experimental-acp".to_owned(), "--login".to_owned()]);
+    assert_eq!(login.env, vec![("LOGIN_MODE".to_owned(), "device".to_owned())]);
+    // Terminal sign-in is advertised for this handshake.
+    let sent = fake.sent("method", "initialize");
+    assert_eq!(sent[0]["params"]["clientCapabilities"]["auth"]["terminal"].as_bool(), Some(true));
+    assert!(fake.sent("method", "session/new").is_empty());
+
+    // The older `_meta["terminal-auth"]` form names its own arguments.
+    let mut init = initialize(false);
+    init["authMethods"] = json!([{"id": "login", "name": "Login", "_meta": {"terminal-auth": {"args": ["auth", "login"], "label": "Agent login"}}}]);
+    let fake = Fake::new("gemini", json!({"protocol": "acp", "handlers": {"initialize": init}, "steps": []}));
+    let login = provider::acp::terminal_login(Some(fake.exe.clone()), &["--acp".into()], &[]).await.unwrap();
+    assert_eq!((login.name.as_str(), login.args.clone()), ("Agent login", vec!["auth".to_owned(), "login".to_owned()]));
+
+    // An agent without one says so.
+    let fake = Fake::new("gemini", json!({"protocol": "acp", "handlers": {"initialize": initialize(false)}, "steps": []}));
+    let err = provider::acp::terminal_login(Some(fake.exe.clone()), &[], &[]).await.unwrap_err();
+    assert!(err.contains("doesn’t offer a sign-in in a terminal"), "{err}");
+}
+
+#[tokio::test]
 async fn probe_reads_the_handshake_without_opening_a_session() {
     let fake = Fake::new("gemini", json!({"protocol": "acp", "handlers": {"initialize": initialize(false)}, "steps": []}));
     let instance = ProviderInstance {

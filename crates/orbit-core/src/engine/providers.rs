@@ -168,10 +168,14 @@ pub(crate) struct ProvidersExtra {
     registry_failures: u32,
     registry_retry_ms: u64,
     pub(crate) latest: HashMap<String, Latest>,
-    /// Update terminals running, by instance.
-    pub(crate) running: HashMap<TermId, String>,
+    /// Update terminals running, with the instance they were started for.
+    pub(crate) running: HashMap<TermId, RunningUpdate>,
     /// Instances whose updater waits for the one running ("Update all").
+    /// One instance per installation: the others that share its updater
+    /// wait with it.
     pub(crate) update_queue: Vec<String>,
+    /// Terminal sign-ins running, by instance.
+    pub(crate) signing_in: HashMap<TermId, String>,
     pub(crate) next_check: Option<Instant>,
     /// Packages (and the registry) being read now, so checks don't overlap.
     in_flight: HashSet<String>,
@@ -182,6 +186,23 @@ pub(crate) struct ProvidersExtra {
     /// The managed policy, read when the engine starts
     /// (`engine/policy.rs`).
     pub(crate) policy: Option<ManagedPolicy>,
+}
+
+/// An updater running in a terminal.
+pub(crate) struct RunningUpdate {
+    /// The instance it was started for.
+    pub(crate) instance: String,
+    /// The updater's command line. Instances that share an installation
+    /// (two Claude instances with their own config folders, one `claude`
+    /// program) have the same one, so they are all updating while it runs.
+    pub(crate) command: Option<String>,
+}
+
+impl RunningUpdate {
+    /// Whether this updater updates `target`'s installation.
+    fn updates(&self, target: &Target) -> bool {
+        self.instance == target.instance || (target.command.is_some() && self.command == target.command)
+    }
 }
 
 impl ProvidersExtra {
@@ -208,6 +229,7 @@ impl ProvidersExtra {
                 .unwrap_or_default(),
             running: HashMap::new(),
             update_queue: Vec::new(),
+            signing_in: HashMap::new(),
             next_check: None,
             in_flight: HashSet::new(),
             started: false,
@@ -407,12 +429,19 @@ impl Orchestrator {
             ProvidersCommand::Update { instance } => self.update_agent(&instance),
             ProvidersCommand::SetUpdateChecks { on } => Outcome::Ready(self.set_update_checks(on)),
             ProvidersCommand::UpdateAll => Outcome::Ready(self.update_all()),
+            ProvidersCommand::SignIn { instance } => self.sign_in(instance),
         }
     }
 
     pub(crate) fn providers_state(&mut self) -> ProvidersState {
-        let updates = self
-            .update_targets()
+        let targets = self.update_targets();
+        // The updaters "Update all" queued: an instance sharing one waits with it.
+        let queued_commands: Vec<String> = targets
+            .iter()
+            .filter(|t| self.providers_extra.update_queue.contains(&t.instance))
+            .filter_map(|t| t.command.clone())
+            .collect();
+        let updates = targets
             .into_iter()
             .map(|t| {
                 let (latest, checked_ms, problem) = match &t.source {
@@ -431,8 +460,10 @@ impl Orchestrator {
                     }
                     UpdateSource::Unknown => (None, 0, None),
                 };
-                let running = self.providers_extra.running.iter().find(|(_, i)| **i == t.instance).map(|(term, _)| *term);
-                let queued = self.providers_extra.update_queue.contains(&t.instance);
+                let running = self.providers_extra.running.iter().find(|(_, r)| r.updates(&t)).map(|(term, _)| *term);
+                let queued = running.is_none()
+                    && (self.providers_extra.update_queue.contains(&t.instance)
+                        || t.command.as_ref().is_some_and(|c| queued_commands.contains(c)));
                 AgentUpdate {
                     instance: t.instance,
                     installed: t.installed,
@@ -929,8 +960,13 @@ impl Orchestrator {
         let Some(target) = self.update_targets().into_iter().find(|t| t.instance == instance) else {
             return Outcome::Ready(Err("Orbit can’t update that agent: it isn’t installed, or Orbit doesn’t know how it updates.".into()));
         };
-        if self.providers_extra.running.values().any(|i| i == instance) {
-            return Outcome::Ready(Err("That agent is already updating.".into()));
+        if let Some(other) = self.providers_extra.running.values().find(|r| r.updates(&target)) {
+            let message = if other.instance == instance {
+                "That agent is already updating.".to_owned()
+            } else {
+                format!("That agent is already updating: it shares its installation with {}, whose update is running.", other.instance)
+            };
+            return Outcome::Ready(Err(message));
         }
         match target.source {
             UpdateSource::Registry { .. } => self.repin(instance.to_owned()),
@@ -945,7 +981,7 @@ impl Orchestrator {
         let Reply::Terminal(term) = self.cli_command(Command::RunInTerminal { cwd, command: command.clone(), cols: 120, rows: 30 })? else {
             return Err("The updater didn’t start.".into());
         };
-        self.providers_extra.running.insert(term, target.instance.clone());
+        self.providers_extra.running.insert(term, RunningUpdate { instance: target.instance.clone(), command: Some(command.clone()) });
         self.providers_state_changed();
         reply(ProvidersReply::Updating { term, command })
     }
@@ -995,12 +1031,84 @@ impl Orchestrator {
         reply(ProvidersReply::Repinned { version })
     }
 
-    /// A terminal ended: when it ran an update, check the agent again and
-    /// start the next updater "Update all" queued.
-    pub(crate) fn providers_terminal_exited(&mut self, term: TermId) {
-        let Some(id) = self.providers_extra.running.remove(&term) else { return };
-        if let Some(instance) = presets::find(&self.store.settings().agents.instances, &id) {
+    /// Runs an ACP agent's terminal sign-in: asks the agent for the method
+    /// (in the background: it starts the agent), then runs the agent's
+    /// command line with the method's arguments in a terminal.
+    fn sign_in(&mut self, id: String) -> Outcome {
+        let Some(instance) = presets::find(&self.store.settings().agents.instances, &id) else {
+            return Outcome::Ready(Err("That agent no longer exists.".into()));
+        };
+        if instance.kind != ProviderKind::Acp {
+            return Outcome::Ready(Err(format!("Sign in to {} with its own command in a terminal.", instance.display_name())));
+        }
+        if let Some((term, _)) = self.providers_extra.signing_in.iter().find(|(_, i)| **i == id) {
+            let command = self.cli.terminals.get(term).map(|r| r.info.command.clone()).unwrap_or_default();
+            return Outcome::Ready(reply(ProvidersReply::SigningIn { term: *term, command }));
+        }
+        let launch = self.launch_of(&instance);
+        let tx = self.internal_tx.clone();
+        Outcome::Deferred(Box::pin(async move {
+            let login = crate::provider::acp::terminal_login(launch.binary.clone(), &launch.args, &launch.env).await?;
+            on_engine(&tx, move |o| o.run_sign_in(id, login, launch.env)).await
+        }))
+    }
+
+    pub(crate) fn run_sign_in(&mut self, id: String, login: crate::provider::acp::TerminalLogin, base_env: Vec<(String, String)>) -> CommandResult {
+        let cwd = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+        // Shown without the environment: it may hold secrets.
+        let command = std::iter::once(login.program.display().to_string())
+            .chain(login.args.iter().cloned())
+            .map(|w| updates::quote(&w))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut shell = crate::terminal::Shell::new(login.program.clone()).args(login.args.iter());
+        // The method's variables override the instance's own.
+        for (name, value) in base_env.iter().filter(|(n, _)| !login.env.iter().any(|(m, _)| m == n)).chain(login.env.iter()) {
+            shell = shell.env(name, value);
+        }
+        let term = self
+            .terminals
+            .open(&cwd, crate::terminal::TermSize::new(120, 30), Some(shell))
+            .map_err(|e| format!("Couldn’t start “{command}”: {e}"))?;
+        self.cli.record(term, command.clone(), cwd.display().to_string());
+        self.providers_extra.signing_in.insert(term, id);
+        reply(ProvidersReply::SigningIn { term, command })
+    }
+
+    /// A sign-in ended: the agent is probed again, and a failure is shown
+    /// on its card with the end of what the sign-in printed.
+    fn sign_in_exited(&mut self, term: TermId, id: String) {
+        let Some(instance) = presets::find(&self.store.settings().agents.instances, &id) else { return };
+        let record = self.cli.terminals.get(&term);
+        let code = record.and_then(|r| r.info.exit_code);
+        if code == Some(0) {
             self.probe_instance(&instance);
+            return;
+        }
+        let output = record.map(|r| String::from_utf8_lossy(&r.tail.tail(SIGN_IN_TAIL_BYTES)).into_owned()).unwrap_or_default();
+        let message = sign_in_failure(&output);
+        if let Some(info) = self.providers.iter_mut().find(|p| p.instance_id() == id) {
+            info.message = Some(message);
+            self.emit(Event::Providers(self.providers.clone()));
+        }
+    }
+
+    /// A terminal ended: when it ran an update, check every instance of
+    /// that installation again and start the next updater "Update all"
+    /// queued.
+    pub(crate) fn providers_terminal_exited(&mut self, term: TermId) {
+        if let Some(id) = self.providers_extra.signing_in.remove(&term) {
+            self.sign_in_exited(term, id);
+            return;
+        }
+        let Some(done) = self.providers_extra.running.remove(&term) else { return };
+        // Every instance of the installation it updated reads its version again.
+        let ids: Vec<String> = self.update_targets().into_iter().filter(|t| done.updates(t)).map(|t| t.instance).collect();
+        let ids = if ids.is_empty() { vec![done.instance] } else { ids };
+        for id in ids {
+            if let Some(instance) = presets::find(&self.store.settings().agents.instances, &id) {
+                self.probe_instance(&instance);
+            }
         }
         self.start_queued_update();
         self.providers_state_changed();
@@ -1015,6 +1123,7 @@ impl Orchestrator {
             return Err("Every agent is up to date.".into());
         }
         let entries = self.providers_extra.registry_copy().map(|c| c.entries.clone()).unwrap_or_default();
+        let mut queued_commands: Vec<String> = Vec::new();
         let mut out = Vec::new();
         for update in due {
             let outcome = match update.source {
@@ -1024,18 +1133,28 @@ impl Orchestrator {
                     Err(message) => UpdateOutcome::Failed { message },
                 },
                 _ => {
-                    self.providers_extra.update_queue.push(update.instance.clone());
+                    // Instances that share an installation share its updater:
+                    // one runs for all of them.
+                    let shared = update.command.as_ref().is_some_and(|c| queued_commands.contains(c));
+                    if !shared {
+                        self.providers_extra.update_queue.push(update.instance.clone());
+                        queued_commands.extend(update.command.clone());
+                    }
                     UpdateOutcome::Queued
                 }
             };
             out.push(UpdateStarted { instance: update.instance, outcome });
         }
         // The first queued updater starts now unless one already runs.
-        if let Some((term, instance)) = self.start_queued_update()
-            && let Some(entry) = out.iter_mut().find(|e| e.instance == instance)
-        {
-            let command = self.providers_state().update(&instance).and_then(|u| u.command.clone()).unwrap_or_default();
-            entry.outcome = UpdateOutcome::Running { term, command };
+        if let Some((term, instance)) = self.start_queued_update() {
+            let state = self.providers_state();
+            let command = state.update(&instance).and_then(|u| u.command.clone()).unwrap_or_default();
+            // Every instance of that installation is updating now.
+            for entry in out.iter_mut().filter(|e| matches!(e.outcome, UpdateOutcome::Queued)) {
+                if entry.instance == instance || state.update(&entry.instance).is_some_and(|u| u.running == Some(term)) {
+                    entry.outcome = UpdateOutcome::Running { term, command: command.clone() };
+                }
+            }
         }
         self.providers_state_changed();
         reply(ProvidersReply::UpdatingAll(out))
@@ -1119,6 +1238,35 @@ impl Drop for Reserved {
             }
         })));
     }
+}
+
+/// Bytes of a failed sign-in's output read for its message (enough for
+/// [`SIGN_IN_TAIL_CHARS`] after escapes are stripped).
+const SIGN_IN_TAIL_BYTES: usize = 16 * 1024;
+/// Chars of a failed sign-in's output kept in its message: the end, where
+/// the error is.
+const SIGN_IN_TAIL_CHARS: usize = 500;
+
+/// The message for a sign-in that ended without success: the end of its
+/// output (escapes stripped, lines joined), cut on a char boundary so a
+/// character split by the cut never shows up as a broken one.
+pub(crate) fn sign_in_failure(output: &str) -> String {
+    const LEAD: &str = "The sign-in didn’t finish successfully.";
+    let plain = crate::forge::cli::strip_ansi(output);
+    let lines: Vec<&str> = plain.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let joined = lines.join(" ");
+    // A character the byte window cut shows as U+FFFD: not part of it.
+    let text = joined.trim_start_matches('\u{FFFD}').trim_start();
+    if text.is_empty() {
+        return LEAD.to_owned();
+    }
+    let count = text.chars().count();
+    if count <= SIGN_IN_TAIL_CHARS {
+        return format!("{LEAD} {text}");
+    }
+    // The tail is counted in chars, so it never starts on half of one.
+    let tail: String = text.chars().skip(count - (SIGN_IN_TAIL_CHARS - 1)).collect();
+    format!("{LEAD} …{}", tail.trim_start())
 }
 
 /// [`on_engine`] for work that returns a value rather than a reply.

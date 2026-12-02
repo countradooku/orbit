@@ -778,6 +778,91 @@ fn a_check_whose_work_is_dropped_or_run_synchronously_is_not_left_in_flight() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn instances_sharing_an_installation_share_its_update() {
+    use std::os::unix::fs::PermissionsExt as _;
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 1\necho \"updating with $1\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut r = Rig::new(dir.path());
+        // A second Claude instance (its own config folder) on the same program.
+        let mut settings = r.o.store.settings().clone();
+        settings.agents.instances.push(ProviderInstance { id: "claude-work".into(), kind: ProviderKind::Claude, enabled: true, config_dir: "/tmp/work".into(), ..Default::default() });
+        r.o.handle_command(Command::UpdateSettings { settings: Box::new(settings) }).unwrap();
+        r.probed(ProviderKind::Claude, "claude", &bin.display().to_string(), "2.1.3");
+        r.probed(ProviderKind::Claude, "claude-work", &bin.display().to_string(), "2.1.3");
+        let ProvidersReply::Updating { term, .. } = r.ok(ProvidersCommand::Update { instance: "claude".into() }).await else {
+            panic!()
+        };
+        // Both show the one updater, and the second can't start another.
+        let state = r.state().await;
+        assert_eq!(state.update("claude").unwrap().running, Some(term));
+        assert_eq!(state.update("claude-work").unwrap().running, Some(term));
+        let err = r.run(ProvidersCommand::Update { instance: "claude-work".into() }).await.unwrap_err();
+        assert!(err.contains("already updating") && err.contains("claude"), "{err}");
+        r.until("the updater to finish", Duration::from_secs(20), |r| r.o.providers_extra.running.is_empty()).await;
+        let state = r.state().await;
+        assert_eq!(state.update("claude").unwrap().running, None);
+        assert_eq!(state.update("claude-work").unwrap().running, None);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_terminal_sign_in_shows_the_end_of_its_output_on_the_card() {
+    use std::os::unix::fs::PermissionsExt as _;
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        // A stand-in for the agent's sign-in: long output ending in the error.
+        let bin = dir.path().join("agent");
+        std::fs::write(&bin, "#!/bin/sh\nprintf 'x%.0s' $(seq 1 600)\necho\necho \"login for $1 failed: $LOGIN_MODE\"\nexit 3\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut r = Rig::new(dir.path());
+        r.probed(ProviderKind::Acp, "gemini", &bin.display().to_string(), "0.9.0");
+        let login = crate::provider::acp::TerminalLogin {
+            name: "Log in".into(),
+            program: bin.clone(),
+            args: vec!["--login".into()],
+            env: vec![("LOGIN_MODE".into(), "device".into())],
+        };
+        let Ok(Reply::Providers(ProvidersReply::SigningIn { term, command })) = r.o.run_sign_in("gemini".into(), login, vec![("LOGIN_MODE".into(), "old".into())]) else {
+            panic!()
+        };
+        assert_eq!(command, format!("{} --login", bin.display()));
+        // Asking again while it runs shows the same terminal.
+        let Ok(Reply::Providers(ProvidersReply::SigningIn { term: again, .. })) = r.run(ProvidersCommand::SignIn { instance: "gemini".into() }).await else {
+            panic!()
+        };
+        assert_eq!(again, term);
+        r.until("the sign-in to end", Duration::from_secs(20), |r| r.o.providers_extra.signing_in.is_empty()).await;
+        let message = r.provider("gemini").message.unwrap_or_default();
+        assert!(message.starts_with("The sign-in didn’t finish successfully. …"), "{message}");
+        assert!(message.ends_with("login for --login failed: device"), "{message}");
+
+        // Built-in runtimes sign in their own way.
+        let err = r.run(ProvidersCommand::SignIn { instance: "claude".into() }).await.unwrap_err();
+        assert!(err.contains("Sign in to Claude"), "{err}");
+    });
+}
+
+#[test]
+fn a_sign_in_failure_keeps_the_end_of_the_output_whole() {
+    use crate::engine::providers::sign_in_failure;
+    assert_eq!(sign_in_failure(""), "The sign-in didn’t finish successfully.");
+    assert_eq!(sign_in_failure("\u{1b}[31mbad token\u{1b}[0m\r\n\n"), "The sign-in didn’t finish successfully. bad token");
+    // 20 + a key + 498: the last 499 chars are whole characters, the key
+    // included (T3 cut it in half).
+    let output = format!("{}🔑{}\r\n", "x".repeat(20), "y".repeat(498));
+    assert_eq!(sign_in_failure(&output), format!("The sign-in didn’t finish successfully. …🔑{}", "y".repeat(498)));
+    let output = format!("{}é{}", "x".repeat(21), "y".repeat(498));
+    assert_eq!(sign_in_failure(&output), format!("The sign-in didn’t finish successfully. …é{}", "y".repeat(498)));
+    // A character the read window cut in half is dropped.
+    assert_eq!(sign_in_failure("\u{FFFD}oops"), "The sign-in didn’t finish successfully. oops");
+}
+
 #[test]
 fn a_switched_off_instance_leaves_the_picker_and_keeps_its_extras() {
     run(async || {

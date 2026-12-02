@@ -190,7 +190,7 @@ impl AgentProcess {
         let mut bytes = Vec::with_capacity(a.len() + b.len());
         bytes.extend_from_slice(a);
         bytes.extend_from_slice(b);
-        String::from_utf8_lossy(&bytes).trim().to_owned()
+        tail_text(&bytes)
     }
 
     pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
@@ -560,8 +560,24 @@ mod job {
     }
 }
 
+/// The text of a byte tail: a character the ring buffer cut at its start
+/// (continuation bytes with no lead byte) is dropped rather than shown as
+/// U+FFFD.
+fn tail_text(bytes: &[u8]) -> String {
+    let cut = bytes.iter().take(3).take_while(|b| (**b & 0xC0) == 0x80).count();
+    String::from_utf8_lossy(&bytes[cut..]).trim().to_owned()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tail_cut_inside_a_character_drops_it() {
+        let bytes = "🔑 failed".as_bytes();
+        assert_eq!(super::tail_text(&bytes[2..]), "failed");
+        assert_eq!(super::tail_text("é ok".as_bytes()), "é ok");
+        assert_eq!(super::tail_text(&"é ok".as_bytes()[1..]), "ok");
+    }
+
     use super::*;
 
     #[tokio::test]

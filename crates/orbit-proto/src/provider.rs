@@ -67,6 +67,14 @@ pub enum ProvidersCommand {
     /// another in terminals (two package installs at the same time can
     /// break each other). Replies [`ProvidersReply::UpdatingAll`].
     UpdateAll,
+    /// Signs an ACP agent in with its own terminal sign-in (an auth method
+    /// of type `terminal`): the agent's command line with the method's
+    /// arguments runs in a terminal the user watches
+    /// ([`ProvidersReply::SigningIn`]). When it ends the agent is probed
+    /// again; when it fails, the instance's
+    /// [`crate::ProviderInfo::message`] says so with the end of its output.
+    /// Refused for agents that don't offer one.
+    SignIn { instance: String },
 }
 
 impl std::fmt::Debug for ProvidersCommand {
@@ -88,6 +96,7 @@ impl std::fmt::Debug for ProvidersCommand {
             ProvidersCommand::Update { instance } => f.debug_struct("Update").field("instance", instance).finish(),
             ProvidersCommand::SetUpdateChecks { on } => f.debug_struct("SetUpdateChecks").field("on", on).finish(),
             ProvidersCommand::UpdateAll => f.write_str("UpdateAll"),
+            ProvidersCommand::SignIn { instance } => f.debug_struct("SignIn").field("instance", instance).finish(),
         }
     }
 }
@@ -107,6 +116,8 @@ pub enum ProvidersReply {
     Repinned { version: String },
     /// What "Update all" did, per instance.
     UpdatingAll(Vec<UpdateStarted>),
+    /// The agent's sign-in runs in `term`, like [`Self::Updating`].
+    SigningIn { term: TermId, command: String },
 }
 
 /// One agent's part of "Update all".

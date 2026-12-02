@@ -36,6 +36,7 @@ mod policy;
 mod providers;
 mod resume;
 mod review;
+mod search;
 mod queue;
 mod sessions;
 mod source_control;

@@ -78,7 +78,7 @@ pub fn updater(known: Known, program: &str) -> String {
 }
 
 /// `text` as one shell word, quoted only when it needs it.
-fn quote(text: &str) -> String {
+pub(crate) fn quote(text: &str) -> String {
     if !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | ':' | '~')) {
         return text.to_owned();
     }

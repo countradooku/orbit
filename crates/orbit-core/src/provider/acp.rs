@@ -22,6 +22,12 @@
 //!   new session with a notice. An agent that asks to authenticate is
 //!   authenticated with its own browser/agent method; methods that need a
 //!   terminal or an API key produce a clear message instead.
+//! * **Terminal sign-in.** An agent whose sign-in runs in a terminal (an
+//!   auth method of type `terminal`, or the older `_meta["terminal-auth"]`)
+//!   is signed in from its card: [`terminal_login`] asks it for the method
+//!   (advertising terminal sign-in only for that handshake), and the engine
+//!   runs the agent's own command line with the method's arguments in a
+//!   terminal the user watches. A zero exit status is a sign-in.
 //! * **Models, modes, options** come from the session (`configOptions`, or
 //!   the older `models` / `modes`). An agent without a model list still
 //!   shows one "Default model" entry so it can be picked.
@@ -46,7 +52,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use orbit_proto::*;
-use sonic_rs::{JsonValueTrait, Value, json};
+use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value, json};
 
 use super::jsonrpc::{Pipe, common_install_dirs, resolve_command};
 use super::{EventSender, SessionHandle, SessionSpec};
@@ -100,26 +106,78 @@ fn not_found(binary: Option<&Path>) -> String {
     }
 }
 
-/// Detects an ACP agent: starts it, reads `initialize`, and stops it. It
-/// never creates a session (which some agents would keep in their history).
-pub async fn probe(binary: Option<PathBuf>, args: &[String], env: &[(String, String)]) -> ProviderInfo {
-    let base = ProviderInfo {
-        kind: ProviderKind::Acp,
-        binary: binary.as_ref().map(|b| b.display().to_string()),
-        models: vec![map::default_model(Vec::new())],
-        modes: vec![ModeInfo { mode: Mode::Build, label: "Build".into(), description: None }],
-        ..Default::default()
+/// How an agent signs in in a terminal: arguments and environment added to
+/// its own command line.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerminalLogin {
+    /// The method's name, as the agent gives it.
+    pub name: String,
+    /// The agent's program (resolved) and its configured arguments.
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// Variables added to the agent's environment for the sign-in.
+    pub env: Vec<(String, String)>,
+}
+
+/// The terminal sign-in an `initialize` result offers, if any: the first
+/// auth method of type `terminal`, else one carrying the older
+/// `_meta["terminal-auth"]` (whose own `args` replace the agent's).
+pub(crate) fn terminal_method(result: &Value, program: &Path, configured: &[String]) -> Option<TerminalLogin> {
+    let strings = |value: Option<&Value>| -> Vec<String> {
+        value
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default()
     };
-    let Some(path) = resolve(binary.as_deref()) else {
-        return ProviderInfo { models: Vec::new(), message: Some(not_found(binary.as_deref())), ..base };
+    // `env` is a map, or a list of `{name, value}`.
+    let env = |value: Option<&Value>| -> Vec<(String, String)> {
+        let Some(value) = value else { return Vec::new() };
+        if let Some(list) = value.as_array() {
+            return list.iter().filter_map(|v| Some((map::str_of(v, "name")?, map::str_of(v, "value")?))).collect();
+        }
+        value
+            .as_object()
+            .map(|o| o.iter().filter_map(|(k, v)| Some((k.to_owned(), v.as_str()?.to_owned()))).collect())
+            .unwrap_or_default()
     };
-    let base = ProviderInfo { installed: true, binary: Some(path.display().to_string()), ..base };
+    let methods: Vec<&Value> = map::array(result, "authMethods").collect();
+    let name_of = |m: &Value| map::str_of(m, "name").or_else(|| map::str_of(m, "id")).unwrap_or_else(|| "Sign in".into());
+    if let Some(m) = methods.iter().find(|m| map::str_of(m, "type").as_deref() == Some("terminal")) {
+        let mut args = configured.to_vec();
+        args.extend(strings(m.get("args")));
+        return Some(TerminalLogin { name: name_of(m), program: program.to_owned(), args, env: env(m.get("env")) });
+    }
+    methods.iter().find_map(|m| {
+        let meta = m.get("_meta")?.get("terminal-auth")?;
+        let program = map::str_of(meta, "command").map(PathBuf::from).unwrap_or_else(|| program.to_owned());
+        Some(TerminalLogin { name: map::str_of(meta, "label").unwrap_or_else(|| name_of(m)), program, args: strings(meta.get("args")), env: env(meta.get("env")) })
+    })
+}
+
+/// Starts the agent, asks it how it signs in (advertising terminal sign-in
+/// for this handshake only) and stops it.
+pub async fn terminal_login(binary: Option<PathBuf>, args: &[String], env: &[(String, String)]) -> Result<TerminalLogin, String> {
+    let path = resolve(binary.as_deref()).ok_or_else(|| not_found(binary.as_deref()))?;
+    let params = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "clientCapabilities": {
+            "fs": {"readTextFile": false, "writeTextFile": false},
+            "terminal": false,
+            "auth": {"terminal": true},
+            "_meta": {"terminal-auth": true}
+        },
+        "clientInfo": {"name": "orbit", "title": "Orbit", "version": env!("CARGO_PKG_VERSION")}
+    });
+    let result = initialize(&path, args, env, &params).await?;
+    terminal_method(&result, &path, args).ok_or_else(|| "This agent doesn’t offer a sign-in in a terminal. Sign in the way its documentation says.".to_owned())
+}
+
+/// Starts the agent at `path`, sends `initialize` and returns its result.
+async fn initialize(path: &Path, args: &[String], env: &[(String, String)], params: &Value) -> Result<Value, String> {
     let cwd = std::env::temp_dir();
-    let (mut pipe, mut lines) = match Pipe::spawn("The agent", &path, args, &cwd, env, true) {
-        Ok(pipe) => pipe,
-        Err(err) => return ProviderInfo { message: Some(format!("Couldn't start the agent: {err}")), ..base },
-    };
-    let id = pipe.request("initialize", &initialize_params());
+    let (mut pipe, mut lines) =
+        Pipe::spawn("The agent", path, args, &cwd, env, true).map_err(|err| format!("Couldn't start the agent: {err}"))?;
+    let id = pipe.request("initialize", params);
     let exchange = async {
         while let Some(line) = lines.recv().await {
             let Ok(message) = sonic_rs::from_slice::<Value>(&line) else { continue };
@@ -136,28 +194,41 @@ pub async fn probe(binary: Option<PathBuf>, args: &[String], env: &[(String, Str
         }
         None
     };
-    let answer = tokio::time::timeout(PROBE_TIMEOUT, exchange).await;
-    match answer {
+    match tokio::time::timeout(PROBE_TIMEOUT, exchange).await {
         Ok(Some(message)) => {
             if let Some(error) = message.get("error") {
                 let text = error.get("message").and_then(|m| m.as_str()).unwrap_or("unknown error");
-                return ProviderInfo { message: Some(format!("The agent rejected the handshake: {text}")), ..base };
+                return Err(format!("The agent rejected the handshake: {text}"));
             }
-            let result = message.get("result").cloned().unwrap_or_default();
-            if v2_only(&result) {
-                let version = result.get("info").and_then(|i| map::str_of(i, "version"));
-                return ProviderInfo { version, message: Some(v2_message("The agent")), ..base };
-            }
-            let version = result.get("agentInfo").and_then(|i| map::str_of(i, "version"));
-            ProviderInfo { version, ..base }
+            Ok(message.get("result").cloned().unwrap_or_default())
         }
-        Ok(None) => {
-            let reason = pipe.exit_reason().await;
-            ProviderInfo { message: Some(reason), ..base }
-        }
-        Err(_) => ProviderInfo {
-            message: Some(format!("The agent didn't answer within {} seconds.", PROBE_TIMEOUT.as_secs())),
-            ..base
-        },
+        Ok(None) => Err(pipe.exit_reason().await),
+        Err(_) => Err(format!("The agent didn't answer within {} seconds.", PROBE_TIMEOUT.as_secs())),
     }
+}
+
+/// Detects an ACP agent: starts it, reads `initialize`, and stops it. It
+/// never creates a session (which some agents would keep in their history).
+pub async fn probe(binary: Option<PathBuf>, args: &[String], env: &[(String, String)]) -> ProviderInfo {
+    let base = ProviderInfo {
+        kind: ProviderKind::Acp,
+        binary: binary.as_ref().map(|b| b.display().to_string()),
+        models: vec![map::default_model(Vec::new())],
+        modes: vec![ModeInfo { mode: Mode::Build, label: "Build".into(), description: None }],
+        ..Default::default()
+    };
+    let Some(path) = resolve(binary.as_deref()) else {
+        return ProviderInfo { models: Vec::new(), message: Some(not_found(binary.as_deref())), ..base };
+    };
+    let base = ProviderInfo { installed: true, binary: Some(path.display().to_string()), ..base };
+    let result = match initialize(&path, args, env, &initialize_params()).await {
+        Ok(result) => result,
+        Err(message) => return ProviderInfo { message: Some(message), ..base },
+    };
+    if v2_only(&result) {
+        let version = result.get("info").and_then(|i| map::str_of(i, "version"));
+        return ProviderInfo { version, message: Some(v2_message("The agent")), ..base };
+    }
+    let version = result.get("agentInfo").and_then(|i| map::str_of(i, "version"));
+    ProviderInfo { version, ..base }
 }
