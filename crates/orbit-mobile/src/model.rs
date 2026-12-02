@@ -375,6 +375,9 @@ impl From<&Item> for TimelineRow {
             ItemBody::Handoff(handoff) => {
                 (RowKind::Handoff, format!("Moved from {} to {}", handoff.from, handoff.to), handoff.context.clone(), None, false)
             }
+            // New session, fork, compaction and queue markers: an info notice
+            // with the row's own words.
+            ItemBody::Lifecycle(lifecycle) => (RowKind::Notice, String::new(), lifecycle.label(), None, false),
         };
         TimelineRow {
             id: item.id.0,
