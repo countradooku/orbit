@@ -317,20 +317,17 @@ pub fn overlay(cx: &App) -> Option<AnyElement> {
             .top_0()
             .left_0()
             .when(flash.is_some(), |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .size_full()
-                        .bg(theme.foreground)
-                        .with_animation(
-                            ElementId::Name(format!("snapshot-flash-{key}").into()),
-                            Animation::new(FLASH_FOR),
-                            |el, delta| el.opacity(0.25 * (1. - delta)),
-                        ),
-                )
+                this.child(crate::ui::animate(
+                    div().absolute().size_full().bg(theme.foreground),
+                    ElementId::Name(format!("snapshot-flash-{key}").into()),
+                    Animation::new(FLASH_FOR),
+                    1.,
+                    |el, delta| el.opacity(0.25 * (1. - delta)),
+                    cx,
+                ))
             })
             .when_some(thumbnail, |this, (image, _)| {
-                this.child(
+                this.child(crate::ui::animate(
                     div()
                         .absolute()
                         .right_4()
@@ -342,13 +339,13 @@ pub fn overlay(cx: &App) -> Option<AnyElement> {
                         .bg(theme.popover)
                         .shadow_lg()
                         .overflow_hidden()
-                        .child(img(ImageSource::Image(image.clone())).w_full().h(px(130.)).object_fit(ObjectFit::Contain))
-                        .with_animation(
-                            ElementId::Name(format!("snapshot-thumbnail-{key}").into()),
-                            Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-                            |el, delta| el.mb(px(-40. * (1. - delta))).opacity(delta),
-                        ),
-                )
+                        .child(img(ImageSource::Image(image.clone())).w_full().h(px(130.)).object_fit(ObjectFit::Contain)),
+                    ElementId::Name(format!("snapshot-thumbnail-{key}").into()),
+                    Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+                    1.,
+                    |el, delta| el.mb(px(-40. * (1. - delta))).opacity(delta),
+                    cx,
+                ))
             })
             .into_any_element(),
     )
