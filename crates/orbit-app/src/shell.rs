@@ -1393,7 +1393,7 @@ impl Workspace {
     }
 
     /// The pull request open on the Pull requests page, when it is in front.
-    fn open_pull_request(&self, cx: &App) -> Option<(u64, Option<PullRequest>)> {
+    fn front_pull_request(&self, cx: &App) -> Option<(u64, Option<PullRequest>)> {
         if self.route != Route::Forge {
             return None;
         }
@@ -1404,13 +1404,13 @@ impl Workspace {
     }
 
     fn copy_reference(&mut self, _: &CopyReference, window: &mut Window, cx: &mut Context<Self>) {
-        let open = self.open_pull_request(cx).and_then(|(_, pr)| pr);
+        let open = self.front_pull_request(cx).and_then(|(_, pr)| pr);
         let thread = self.current_thread(cx);
         self.copy(crate::copy_keys::reference(open.as_ref(), thread.as_ref()), window, cx);
     }
 
     fn copy_pr_number(&mut self, _: &CopyPullRequestNumber, window: &mut Window, cx: &mut Context<Self>) {
-        let open = self.open_pull_request(cx).map(|(number, _)| number);
+        let open = self.front_pull_request(cx).map(|(number, _)| number);
         let thread = self.current_thread(cx);
         self.copy(crate::copy_keys::pr_number(open, thread.as_ref()), window, cx);
     }
