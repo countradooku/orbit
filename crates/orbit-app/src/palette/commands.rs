@@ -140,6 +140,7 @@ pub fn all(ctx: &Ctx) -> Vec<Def> {
         }),
         action("Automations", Lucide::CalendarClock, "schedule cron recurring triggers recipes", GoAutomations),
         action("New automation…", Lucide::CalendarClock, "schedule cron create recipe", crate::automations::NewAutomation),
+        action("Workflows", Lucide::ListChecks, "workflow pipeline steps runs questions durable", crate::workflows::GoWorkflows),
         action("Usage", Lucide::ChartColumn, "limits quota rate tokens cost accounts export csv", crate::usage::GoUsage),
         action("Refresh usage limits", Lucide::Gauge, "quota rate limits accounts", crate::usage::RefreshUsage),
         submenu("Projects…", IconName::Folder, "project folder repository", Page::Projects),

@@ -63,6 +63,7 @@ mod usage;
 mod update;
 mod url_scheme;
 mod voice;
+mod workflows;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;

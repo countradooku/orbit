@@ -54,6 +54,8 @@ pub enum Route {
     Teams,
     /// Limits, tokens and cost (`crate::usage::page`).
     Usage,
+    /// Durable multi-step runs (`crate::workflows`).
+    Workflows,
 }
 
 /// Where a host's window was: kept while the window shows another host,
@@ -91,6 +93,7 @@ pub struct Workspace {
     fleet: Entity<FleetView>,
     forge: Entity<ForgeView>,
     automations: Entity<AutomationsView>,
+    workflows: Entity<crate::workflows::WorkflowsView>,
     teams: Entity<crate::teams::TeamsPage>,
     usage: Entity<crate::usage::page::UsageView>,
     /// Plugins' panels, as tabs beside the work area.
@@ -136,6 +139,7 @@ impl Workspace {
         let fleet = cx.new(|cx| FleetView::new(app.clone(), weak.clone(), cx));
         let forge = cx.new(|cx| ForgeView::new(app.clone(), weak.clone(), window, cx));
         let automations = cx.new(|cx| AutomationsView::new(app.clone(), weak.clone(), cx));
+        let workflows = cx.new(|cx| crate::workflows::WorkflowsView::new(app.clone(), weak.clone(), window, cx));
         let teams = cx.new(|cx| crate::teams::TeamsPage::new(app.clone(), weak.clone(), window, cx));
         let usage = cx.new(|cx| crate::usage::page::UsageView::new(app.clone(), weak.clone(), cx));
         let split = cx.new(|_| ResizableState::default());
@@ -226,6 +230,7 @@ impl Workspace {
             fleet,
             forge,
             automations,
+            workflows,
             teams,
             usage,
             plugin_dock,
@@ -335,6 +340,7 @@ impl Workspace {
             "fleet" => self.navigate(Route::Fleet, window, cx),
             "forge" => self.navigate(Route::Forge, window, cx),
             "automations" => self.navigate(Route::Automations, window, cx),
+            "workflows" => self.navigate(Route::Workflows, window, cx),
             "automation-editor" | "automation-new" => {
                 self.navigate(Route::Automations, window, cx);
                 let (view, editing) = (self.automations.clone(), route == "automation-editor");
@@ -723,6 +729,11 @@ impl Workspace {
             self.usage.update(cx, |view, cx| view.shown(cx));
             let view = self.usage.clone();
             window.defer(cx, move |window, cx| crate::usage::page::UsageView::focus(&view, window, cx));
+        }
+        if route == Route::Workflows {
+            self.workflows.update(cx, |view, cx| view.shown(cx));
+            let view = self.workflows.clone();
+            window.defer(cx, move |window, cx| crate::workflows::WorkflowsView::focus(&view, window, cx));
         }
         if route == Route::Automations {
             self.automations.update(cx, |view, cx| view.shown(cx));
@@ -1508,6 +1519,17 @@ impl Workspace {
                             .tooltip_with_action("Scheduled and triggered runs", &GoAutomations, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(GoAutomations), cx)),
                     )
+                    .child({
+                        let needs = self.app.read(cx).state().workflows_needing_you();
+                        Button::new("title-workflows")
+                            .ghost()
+                            .small()
+                            .icon(Lucide::ListChecks)
+                            .label(if needs > 0 { format!("Workflows · {needs}") } else { "Workflows".to_owned() })
+                            .selected(self.route == Route::Workflows)
+                            .tooltip_with_action("Durable multi-step runs", &crate::workflows::GoWorkflows, None)
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::workflows::GoWorkflows), cx))
+                    })
                 })
                 .when(in_settings && !in_guide, |el| {
                     el.child(
@@ -1616,6 +1638,7 @@ impl Workspace {
             Route::Automations => self.automations.clone().into_any_element(),
             Route::Teams => self.teams.clone().into_any_element(),
             Route::Usage => self.usage.clone().into_any_element(),
+            Route::Workflows => self.workflows.clone().into_any_element(),
             Route::Settings => div().into_any_element(),
             Route::Thread(_) if self.tiled() => self.render_tiles(window, cx),
             Route::Thread(_) => match self.current_thread_view() {
@@ -1781,6 +1804,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_automation))
             .on_action(cx.listener(Self::go_home))
             .on_action(cx.listener(|this, _: &crate::usage::GoUsage, window, cx| this.navigate(Route::Usage, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::workflows::GoWorkflows, window, cx| this.navigate(Route::Workflows, window, cx)))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_review))
             .on_action(cx.listener(Self::open_palette))
