@@ -50,8 +50,8 @@ if [ "$mode" = "--check" ]; then
 fi
 
 tmp="$(mktemp)"
-awk -v table="$table" '
-  /<!-- summary:start -->/ { print; print table; skip = 1; next }
+table="$table" awk '
+  /<!-- summary:start -->/ { print; print ENVIRON["table"]; skip = 1; next }
   /<!-- summary:end -->/ { skip = 0 }
   !skip { print }
 ' "$doc" > "$tmp"
