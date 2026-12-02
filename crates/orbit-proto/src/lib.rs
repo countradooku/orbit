@@ -169,31 +169,24 @@ pub use workspace::*;
 /// `ProvidersReply::SigningIn`).
 /// Version 48, the T3 file preview package (`FileBody::Text::not_utf8`)
 /// and the T3 git package (`expected`, the branch the user confirmed, on
-/// `GitCommand::Commit`, `Sync` and `Publish`). The pull requests beside
-/// the thread package adds `Comment::anchor` (the fragment a comment's
-/// address names, so a link to it opens on it); it leaves the number to
-/// the merge.
-/// The chat and composer package adds dictation on the thread's host
-/// (`Command::Voice` with `VoiceCommand`, `Reply::Voice` with
-/// `VoiceReply`); it leaves the number to the merge.
-/// The Providers and MCP Apps package adds MCP Apps (`Command::McpApp`,
-/// `Reply::McpApp`; see [`mcp_app`]); it leaves the number to the merge.
-/// The automations, settings, appearance and updates package adds a run's
-/// base branch (`AutomationSpec::base_branch`, meta log schema 8) and
-/// host-published themes with a background image (`Command::Theme`,
-/// `Reply::Theme`, `Event::ThemesPublished`), and Tailscale serve for the
-/// shared host (`ShareCommand::Serve`, `ShareStatus::serve_url`,
-/// `serve_busy` and `serve_error`, with `HostReply::Share` boxed); it
-/// leaves the number to the merge.
-/// The terminal observers and drag out package adds watching a terminal
-/// without taking it over (`HostCommand::ObserveTerminal`, allowed for a
-/// read-only device with `TerminalReady`); it leaves the number to the
-/// merge.
-/// The preview browser, SnapShot and Devices package adds the host's
-/// devices and headless browser pages (`HostCommand::Devices` and
-/// `Browser`, `HostReply::Devices` and `Browser`; see [`devices`]); it
-/// leaves the number to the merge.
-pub const PROTOCOL_VERSION: u16 = 48;
+/// `GitCommand::Commit`, `Sync` and `Publish`).
+/// Version 54: the merge of the six packages of the second desktop pass that
+/// changed the wire, one step each from 48: pull requests beside the thread
+/// (`Comment::anchor`, the fragment a comment's address names, so a link to
+/// it opens on it); chat and composer (dictation on the thread's host,
+/// `Command::Voice` with `VoiceCommand`, `Reply::Voice` with `VoiceReply`);
+/// providers and MCP Apps (`Command::McpApp`, `Reply::McpApp`; see
+/// [`mcp_app`]); automations, settings, appearance and updates (a run's base
+/// branch, `AutomationSpec::base_branch` with meta log schema 8,
+/// host-published themes with a background image, `Command::Theme`,
+/// `Reply::Theme`, `Event::ThemesPublished`, and Tailscale serve for the
+/// shared host, `ShareCommand::Serve`, `ShareStatus::serve_url`,
+/// `serve_busy` and `serve_error`, with `HostReply::Share` boxed); terminal
+/// observers and drag out (`HostCommand::ObserveTerminal`, allowed for a
+/// read-only device with `TerminalReady`); and preview browser, SnapShot and
+/// Devices (`HostCommand::Devices` and `Browser`, `HostReply::Devices` and
+/// `Browser`; see [`devices`]).
+pub const PROTOCOL_VERSION: u16 = 54;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";
