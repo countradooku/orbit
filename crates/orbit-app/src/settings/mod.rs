@@ -29,6 +29,7 @@ mod anatomy;
 mod appearance;
 mod cards;
 mod controls;
+mod custom_models;
 mod keyboard;
 pub mod kit;
 mod maintenance;

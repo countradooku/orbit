@@ -242,8 +242,16 @@ impl Session {
         }
     }
 
+    /// The model's catalog entry; a custom model Claude Code doesn't list
+    /// carries the options the user gave it.
     fn model_info(&self) -> Option<ModelInfo> {
-        self.parser.catalog.as_ref().and_then(|c| c.model(&self.spec.config.model)).cloned()
+        let slug = &self.spec.config.model;
+        self.parser
+            .catalog
+            .as_ref()
+            .and_then(|c| c.model(slug))
+            .or_else(|| self.spec.models.iter().find(|m| !slug.is_empty() && m.slug == *slug))
+            .cloned()
     }
 
     async fn run(mut self, rx: crossfire::AsyncRx<crossfire::mpsc::Array<SessionInput>>) {
@@ -754,6 +762,57 @@ mod tests {
         c.access = Access::Readonly;
         assert_eq!(permission_mode(&c), "default");
         assert!(spawn_key(&c, None).readonly);
+    }
+
+    #[test]
+    fn a_custom_model_sends_the_options_it_was_given() {
+        let exe = std::env::current_exe().unwrap();
+        let effort = OptionDescriptor {
+            id: catalog::OPT_EFFORT.into(),
+            label: "Effort".into(),
+            description: None,
+            kind: OptionKind::Select {
+                choices: ["low", "high"]
+                    .map(|id| OptionChoice { id: id.into(), label: id.into(), description: None, is_default: id == "low" })
+                    .to_vec(),
+            },
+        };
+        let custom = ModelInfo {
+            slug: "claude-next".into(),
+            name: "Next".into(),
+            description: None,
+            context_window: 0,
+            is_default: false,
+            options: vec![effort],
+        };
+        let config = ThreadConfig {
+            model: "claude-next".into(),
+            options: vec![OptionValue { id: catalog::OPT_EFFORT.into(), value: OptionSetting::Choice("high".into()) }],
+            ..Default::default()
+        };
+        let spec = SessionSpec {
+            thread: ThreadId::new(),
+            cwd: std::env::temp_dir(),
+            config,
+            resume: None,
+            resume_at: None,
+            binary: Some(exe),
+            args: vec![],
+            env: vec![],
+            extra_dirs: vec![],
+            guard: Default::default(),
+            mcp: vec![],
+            tool_policy: Default::default(),
+            models: vec![custom],
+        };
+        let (events, _rx) = crossfire::mpsc::unbounded_blocking();
+        let mut session = Session::new(spec, events).unwrap();
+        session.parser.catalog = None;
+        let model = session.model_info();
+        assert_eq!(model.as_ref().map(|m| m.slug.as_str()), Some("claude-next"));
+        let args = session.args(&spawn_key(&session.spec.config, model.as_ref()), model.as_ref());
+        let at = args.iter().position(|a| a == "--effort").expect("an effort flag");
+        assert_eq!(args[at + 1], "high");
     }
 
     #[tokio::test]

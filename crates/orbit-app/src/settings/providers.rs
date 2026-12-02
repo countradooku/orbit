@@ -529,19 +529,7 @@ struct ModelsFieldState {
     _change: Subscription,
 }
 
-/// The model ids in `text`, one per line, keeping what `current` knows of
-/// each (its name and context window).
-fn parse_models(text: &str, current: &[CustomModel]) -> Vec<CustomModel> {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|slug| current.iter().find(|m| m.slug == slug).cloned().unwrap_or_else(|| CustomModel { slug: slug.to_owned(), ..Default::default() }))
-        .collect()
-}
-
-fn format_models(models: &[CustomModel]) -> String {
-    models.iter().map(|m| m.slug.as_str()).collect::<Vec<_>>().join("\n")
-}
+use super::custom_models::{format_models, parse_models};
 
 /// `instance`'s custom models.
 pub(super) fn custom_models(app: &Entity<AppState>, instance: &str, cx: &App) -> Vec<CustomModel> {
@@ -553,14 +541,14 @@ pub(super) fn secret_names(app: &Entity<AppState>, instance: &str, cx: &App) -> 
     state(app, cx).and_then(|s| s.extras(instance).map(|e| e.secrets.clone())).unwrap_or_default()
 }
 
-/// `instance`'s custom models, one id per line, saved shortly after typing
-/// stops.
+/// `instance`'s custom models, one per line (`id | name | options`, see
+/// `custom_models`), saved shortly after typing stops.
 pub(super) fn custom_models_editor(app: &Entity<AppState>, instance: SharedString, options: &RenderOptions, window: &mut Window, cx: &mut App) -> AnyElement {
     let current = custom_models(app, &instance, cx);
     let field = window.use_keyed_state(SharedString::from(format!("custom-models-{instance}")), cx, {
         let (app, text, instance) = (app.clone(), format_models(&current), instance.clone());
         move |window, cx| {
-            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8).placeholder("model-id").default_value(text));
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8).placeholder("model-id | Name | effort=low/medium*/high fast").default_value(text));
             let _change = cx.subscribe(&input, move |this: &mut ModelsFieldState, input, event: &InputEvent, cx| {
                 if !matches!(event, InputEvent::Change) {
                     return;
@@ -711,17 +699,8 @@ fn add_secret(app: Entity<AppState>, instance: SharedString, agent: SharedString
 
 #[cfg(test)]
 mod tests {
-    use super::{format_models, parse_models, registry_matches, registry_meta};
-    use orbit_proto::{CustomModel, RegistryAgent, RegistryLaunch};
-
-    #[test]
-    fn custom_models_are_one_id_per_line_and_keep_what_is_known() {
-        let known = CustomModel { slug: "next".into(), name: "Next".into(), context_window: 1_000 };
-        let models = parse_models(" next \n\n other\n", std::slice::from_ref(&known));
-        assert_eq!(models, [known.clone(), CustomModel { slug: "other".into(), ..Default::default() }]);
-        assert_eq!(format_models(&models), "next\nother");
-        assert!(parse_models("  \n", &[]).is_empty());
-    }
+    use super::{registry_matches, registry_meta};
+    use orbit_proto::{RegistryAgent, RegistryLaunch};
 
     #[test]
     fn the_registry_filter_matches_every_word_anywhere() {

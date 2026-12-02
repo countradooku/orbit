@@ -703,8 +703,14 @@ fn models(app: &Entity<AppState>, id: &str, dim: bool) -> SettingItem {
     let body: Body = Rc::new(move |window, cx| {
         let options = RenderOptions::new(Axis::Vertical, false);
         let editor = providers::custom_models_editor(&app, id.clone(), &options, window, cx);
-        bare("One model ID per line, for models the agent accepts but doesn’t list. They join the model picker.".into(), editor, cx)
-            .into_any_element()
+        bare(
+            "One model per line, for models the agent accepts but doesn’t list: its ID, then optionally | a name | what can be set \
+             (effort=low/medium*/high, fast, thinking, context=200k). They join the model picker with those controls."
+                .into(),
+            editor,
+            cx,
+        )
+        .into_any_element()
     });
     fold(&key, "Custom models", dim, summary, body).keywords(["model", "custom", "picker"])
 }

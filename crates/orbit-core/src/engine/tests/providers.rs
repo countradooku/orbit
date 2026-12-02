@@ -318,8 +318,8 @@ fn custom_models_join_the_instances_models_and_survive_new_probes() {
         let dir = tempfile::tempdir().unwrap();
         let mut r = Rig::new(dir.path());
         r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
-        let next = CustomModel { slug: "claude-next".into(), name: "Claude Next".into(), context_window: 1_000_000 };
-        let dup = CustomModel { slug: "default".into(), name: "Already listed".into(), context_window: 0 };
+        let next = CustomModel { slug: "claude-next".into(), name: "Claude Next".into(), context_window: 1_000_000, options: vec![] };
+        let dup = CustomModel { slug: "default".into(), name: "Already listed".into(), context_window: 0, options: vec![] };
         r.ok(ProvidersCommand::SetCustomModels { instance: "claude".into(), models: vec![next.clone(), dup] }).await;
         let slugs = |r: &Rig| r.provider("claude").models.iter().map(|m| m.slug.clone()).collect::<Vec<_>>();
         assert_eq!(slugs(&r), ["default", "claude-next"]);
@@ -358,6 +358,7 @@ fn custom_models_join_the_instances_models_and_survive_new_probes() {
         r.o.handle_command(Command::Send { thread: id, text: "hi".into(), attachments: vec![], steer: false }).unwrap();
         r.until("the session", Duration::from_secs(5), |r| !r.specs.lock().unwrap().is_empty()).await;
         assert_eq!(r.specs.lock().unwrap()[0].config.model, "claude-other");
+        assert_eq!(r.specs.lock().unwrap()[0].models.iter().map(|m| m.slug.as_str()).collect::<Vec<_>>(), ["claude-other"]);
 
         // They are kept across restarts.
         drop(r);
@@ -868,5 +869,25 @@ fn update_all_runs_each_updater_after_the_one_before() {
         r.until("both updaters", Duration::from_secs(20), |r| r.o.providers_extra.running.is_empty()).await;
         let Ok(Reply::TerminalTail { data, .. }) = r.o.handle_command(Command::ReadTerminal { term: first, max_bytes: 0 }) else { panic!() };
         assert!(String::from_utf8_lossy(&data).contains("claude ran update"));
+    });
+}
+
+#[test]
+fn a_custom_model_carries_the_options_it_was_given() {
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rig::new(dir.path());
+        r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
+        let fast = OptionDescriptor { id: "fast".into(), label: "Fast mode".into(), description: None, kind: OptionKind::Toggle { default: false } };
+        let model = CustomModel { slug: "claude-next".into(), options: vec![fast.clone()], ..Default::default() };
+        r.ok(ProvidersCommand::SetCustomModels { instance: "claude".into(), models: vec![model] }).await;
+        let listed = r.provider("claude").models.into_iter().find(|m| m.slug == "claude-next").unwrap();
+        assert_eq!(listed.options, std::slice::from_ref(&fast), "the picker shows its options");
+        assert_eq!(r.state().await.extras("claude").unwrap().models[0].options, [fast]);
+        // Bad options are refused with the model named.
+        let bad = OptionDescriptor { id: "no good".into(), label: String::new(), description: None, kind: OptionKind::Toggle { default: false } };
+        let model = CustomModel { slug: "claude-bad".into(), options: vec![bad], ..Default::default() };
+        let err = r.run(ProvidersCommand::SetCustomModels { instance: "claude".into(), models: vec![model] }).await.unwrap_err();
+        assert!(err.starts_with("claude-bad:"), "{err}");
     });
 }

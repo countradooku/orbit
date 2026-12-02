@@ -1391,6 +1391,7 @@ impl Orchestrator {
             guard,
             mcp,
             tool_policy,
+            models: self.custom_model_infos(&thread.config),
         };
         let session = (self.launcher)(thread.config.provider, spec, self.agent_tx.clone());
         self.runtimes.get_mut(&thread_id).unwrap().session = Some(session);

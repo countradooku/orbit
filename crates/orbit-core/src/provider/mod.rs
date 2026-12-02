@@ -58,6 +58,10 @@ pub struct SessionSpec {
     /// (`agent.tool.before`); adapters that see calls before they run ask
     /// it, whatever the access level.
     pub tool_policy: ToolPolicy,
+    /// Models Orbit adds to the agent's own list (the instance's custom
+    /// models, with the options the user gave them), so an adapter can
+    /// send their options although the agent doesn't list them.
+    pub models: Vec<ModelInfo>,
 }
 
 type ToolCheck = dyn Fn(&RequestKind) -> Option<String> + Send + Sync;

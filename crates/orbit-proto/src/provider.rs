@@ -189,6 +189,10 @@ pub struct CustomModel {
     pub name: String,
     /// Context window in tokens; 0 when unknown.
     pub context_window: u64,
+    /// What can be set for it, as the agent's own models describe theirs
+    /// (an effort level, fast mode, thinking): shown in the picker and sent
+    /// with the model. Empty: none.
+    pub options: Vec<crate::model::OptionDescriptor>,
 }
 
 impl CustomModel {
@@ -201,6 +205,8 @@ impl CustomModel {
 pub const CUSTOM_MODEL_SLUG_MAX: usize = 200;
 /// Custom models per instance.
 pub const CUSTOM_MODELS_MAX: usize = 64;
+/// Options per custom model.
+pub const CUSTOM_MODEL_OPTIONS_MAX: usize = 8;
 
 /// Which registry agent an instance runs, and the version it is pinned to.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
@@ -516,7 +522,7 @@ mod tests {
         let state = ProvidersState {
             instances: vec![InstanceExtras {
                 instance: "claude".into(),
-                models: vec![CustomModel { slug: "claude-next".into(), name: "Next".into(), context_window: 1_000_000 }],
+                models: vec![CustomModel { slug: "claude-next".into(), name: "Next".into(), context_window: 1_000_000, options: vec![] }],
                 secrets: vec!["ANTHROPIC_API_KEY".into()],
                 registry: None,
             }],

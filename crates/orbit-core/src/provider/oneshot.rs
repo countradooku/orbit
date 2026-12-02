@@ -68,6 +68,7 @@ pub fn headless_spec(launch: &Launch) -> SessionSpec {
         extra_dirs: Vec::new(),
         guard: Default::default(),
         tool_policy: Default::default(),
+        models: Vec::new(),
         mcp: Vec::new(),
     }
 }
