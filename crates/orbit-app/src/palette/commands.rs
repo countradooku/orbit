@@ -425,11 +425,15 @@ fn project_commands(project: &Project, ctx: &Ctx, cx: &App) -> Vec<Def> {
             // The project's agent and access level, as Home starts threads.
             let config = crate::project::new_thread_config(&app, Some(id), cx);
             let task = app.update(cx, |app, cx| app.call(Command::CreateThreadAt { project: id, config, place }, cx));
+            let approver = app.clone();
             cx.spawn_in(window, async move |ws, cx| match task.await {
                 Ok(Reply::Thread(thread)) => {
                     let _ = ws.update_in(cx, |ws, window, cx| ws.navigate(Route::Thread(thread), window, cx));
                 }
                 Ok(_) => {}
+                Err(message) if message.contains(LAYOUT_NOT_APPROVED) => {
+                    let _ = cx.update(|window, cx| crate::project::worktree_prefs::approve_dialog(approver, id, window, cx));
+                }
                 Err(message) => {
                     let _ = cx.update(|window, cx| window.push_notification(Notification::error(message), cx));
                 }

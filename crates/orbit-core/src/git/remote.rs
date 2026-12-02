@@ -60,9 +60,12 @@ impl Git {
         let info = self.repo(repo).await?;
         let root = &info.root;
         let branch = self.current_branch(repo).await?.ok_or(GitError::DetachedHead)?;
+        // A pre-push hook runs only once approved; without one, none runs.
+        let hooks = self.push_hooks_allowed(root).await?;
+        let opts = Opts { hooks, ..Opts::default() };
         if let Some(up) = self.upstream(root).await? {
             let remote = up.split('/').next().unwrap_or("origin").to_owned();
-            self.run_lines(root, &["push", "--progress", "--porcelain"], on_line).await?;
+            self.run_lines_with(root, &["push", "--progress", "--porcelain"], opts, on_line).await?;
             return Ok(PushResult { remote, branch, set_upstream: false });
         }
         let remotes = String::from_utf8_lossy(&self.git(root, ["remote"]).await?).into_owned();
@@ -72,7 +75,7 @@ impl Git {
         } else {
             remotes.first().ok_or(GitError::NoRemote)?.to_string()
         };
-        self.run_lines(root, &["push", "--progress", "--porcelain", "-u", &remote, &branch], on_line).await?;
+        self.run_lines_with(root, &["push", "--progress", "--porcelain", "-u", &remote, &branch], opts, on_line).await?;
         Ok(PushResult { remote, branch, set_upstream: true })
     }
 
@@ -275,7 +278,11 @@ impl Git {
 
     /// Runs git, streaming its lines, and fails with its last words.
     async fn run_lines(&self, root: &Path, argv: &[&str], on_line: OnLine<'_>) -> Result<()> {
-        let out = self.git_lines(root, argv, on_line).await?;
+        self.run_lines_with(root, argv, Opts::default(), on_line).await
+    }
+
+    async fn run_lines_with(&self, root: &Path, argv: &[&str], opts: Opts<'_>, on_line: OnLine<'_>) -> Result<()> {
+        let out = self.git_lines_with(root, argv, opts, on_line).await?;
         if out.ok() { Ok(()) } else { Err(failed("git", &args(argv), &out)) }
     }
 

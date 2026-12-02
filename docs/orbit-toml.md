@@ -81,6 +81,12 @@ access = "ask"                   # readonly, ask or auto-edit; never full
 | `sparse_patterns` | A repository path to a sparse-checkout pattern file for new worktrees. |
 | `ignore_repositories` | Repositories inside a multi-repo project to leave out (relative paths). |
 | `worktree_layout` | `create` and `remove` commands that make a thread's folder instead of `git worktree`. |
+| `worktree_submodules` | How a new worktree checks out submodules: `recursive` (the default), `top-level` or `none`. Settings › Projects can override it. |
+| `worktree_sparse` | A repository-relative file of git sparse-checkout patterns (non-cone): new worktrees hold only those paths. |
+| `worktree_layout.create` | A command that makes a thread's worktree instead of Orbit, run in the project folder for at most ten minutes with `ORBIT_PROJECT_ROOT`, `ORBIT_WORKTREE_ROOT`, `ORBIT_WORKTREE_PROJECT_PATH`, `ORBIT_WORKTREE_BRANCH`, `ORBIT_WORKTREE_BASE` and `ORBIT_WORKTREE_REPOSITORIES` (also as `T3_…`). It must make `ORBIT_WORKTREE_PROJECT_PATH` a linked worktree on the branch. It runs only once someone approved its exact text in Orbit, and never for a worktree an agent below Full access asked for. |
+| `worktree_layout.remove` | Runs before such a worktree is removed, once approved. |
+
+These worktree keys are read when a worktree is made, so the file in the repository is what counts; T3 Code's `t3.json` (`worktreeSubmodules`, `worktreeSparsePatternsPath`, `ignoreRepositories`, `worktreeLayout`) is read too, `orbit.toml` winning.
 
 ## Inheritance
 

@@ -114,6 +114,12 @@ impl Orchestrator {
         {
             return Err("The parent thread no longer exists.".into());
         }
+        // An agent below Full access may ask for a worktree, but none of
+        // the project's own scripts run for it.
+        let refused = worktree && parent.and_then(|p| self.store.thread(p)).is_some_and(|p| p.config.access != Access::Full);
+        if let (true, Some(project)) = (worktree, &project_record) {
+            self.check_layout(project, refused)?;
+        }
         let prompt = prompt.filter(|p| !p.trim().is_empty());
         let now = now_ms();
         let thread = Thread {
@@ -131,6 +137,9 @@ impl Orchestrator {
         };
         let id = thread.id;
         self.emit(Event::ThreadUpserted(Box::new(thread)));
+        if refused {
+            self.refuse_scripts(id);
+        }
         if let (true, Some(project)) = (worktree, project_record) {
             self.create_worktree(id, project);
         }

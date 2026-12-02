@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use orbit_proto::*;
 
 use super::super::orchestrator::{CommandResult, Deferred, Internal, Orchestrator, Outcome, worktree_branch};
-use crate::git::{BranchCleanup, NewWorktree, RemoveWorktree, WorktreeExtras, WorktreeState};
+use crate::git::{BranchCleanup, RemoveWorktree, WorktreeState};
 use crate::provider::SessionInput;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -36,7 +36,7 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 pub(crate) struct WorktreesState {
     /// Threads whose worktree is being made by [`Orchestrator::spawn_worktree`]:
     /// setup runs in a terminal once it is ready.
-    setup_pending: HashSet<ThreadId>,
+    pub(super) setup_pending: HashSet<ThreadId>,
     /// Threads told to work in the checkout while their worktree was made
     /// (by any path that ends in `Internal::WorktreeReady`).
     local: HashSet<ThreadId>,
@@ -64,11 +64,20 @@ pub(crate) struct UserFacts {
     pub(crate) busy: bool,
     /// A client shows it.
     pub(crate) open: bool,
+    /// When it was settled (Unix ms).
+    pub(crate) settled_ms: Option<u64>,
 }
 
 /// Whether the policies let a worktree go, and why. `users` are every
 /// thread working in it; all of them must agree.
+#[cfg(test)]
 pub(crate) fn decide(policy: &WorktreeCleanup, users: &[UserFacts], state: &WorktreeState, now_ms: u64) -> Option<CleanupReason> {
+    decide_after(policy, 0, users, state, now_ms)
+}
+
+/// [`decide`], where "Remove when settled" waits `after_days` days after
+/// the settle (0: the next run).
+pub(crate) fn decide_after(policy: &WorktreeCleanup, after_days: u16, users: &[UserFacts], state: &WorktreeState, now_ms: u64) -> Option<CleanupReason> {
     if users.is_empty() || state.changed > 0 || users.iter().any(|u| u.busy) {
         return None;
     }
@@ -76,7 +85,8 @@ pub(crate) fn decide(policy: &WorktreeCleanup, users: &[UserFacts], state: &Work
         if u.archived && policy.with_thread {
             return Some(CleanupReason::Archived);
         }
-        if u.settled && policy.after_settle {
+        let settled_long_enough = u.settled_ms.is_none_or(|at| now_ms.saturating_sub(at) >= u64::from(after_days) * DAY_MS);
+        if u.settled && policy.after_settle && settled_long_enough {
             return Some(CleanupReason::Settled);
         }
         if u.settled && policy.unchanged_settled && state.unchanged() {
@@ -119,6 +129,18 @@ pub(crate) fn policies_on(policy: &WorktreeCleanup) -> bool {
     policy.inactive_days > 0 || policy.after_settle || policy.after_merge || policy.unchanged_settled || policy.with_thread
 }
 
+/// Whether a scratch folder may go: its thread (a thread without a project)
+/// is not busy or on screen, and is settled long enough under "Remove when
+/// settled" or inactive long enough.
+pub(crate) fn scratch_may_go(policy: &WorktreeCleanup, after_days: u16, user: &UserFacts, now_ms: u64) -> bool {
+    if user.busy || user.open {
+        return false;
+    }
+    let settled = user.settled && policy.after_settle && user.settled_ms.is_none_or(|at| now_ms.saturating_sub(at) >= u64::from(after_days) * DAY_MS);
+    let inactive = policy.inactive_days > 0 && now_ms.saturating_sub(user.updated_ms) >= u64::from(policy.inactive_days) * DAY_MS;
+    settled || inactive
+}
+
 /// One worktree a cleanup looks at.
 struct Job {
     path: PathBuf,
@@ -140,6 +162,7 @@ impl Orchestrator {
         match place {
             ThreadPlace::Checkout => self.create_thread(Some(project), config, false),
             ThreadPlace::NewWorktree { base } => {
+                self.check_layout(&record, false)?;
                 let reply = self.create_thread(Some(project), config, false)?;
                 let Reply::Thread(id) = reply else { return Ok(reply) };
                 // The worktree brings its own ports.
@@ -181,44 +204,6 @@ impl Orchestrator {
         })
     }
 
-    /// Makes a worktree for a thread in the background: on `branch` (made
-    /// from `base`, or checked out if it exists), at `path` or the
-    /// configured place. [`Internal::WorktreeReady`] reports back; setup then
-    /// runs in a terminal.
-    pub(crate) fn spawn_worktree(&mut self, thread: ThreadId, project: Project, branch: String, base: Option<String>, path: Option<PathBuf>) {
-        let (git, tx) = (self.git.clone(), self.internal_tx.clone());
-        let extras = self.worktree_extras(project.id, thread);
-        self.workspaces.worktrees.setup_pending.insert(thread);
-        tokio::spawn(async move {
-            let spec = NewWorktree { project_root: PathBuf::from(&project.path), thread, branch, base, path, setup: None };
-            let (result, copied) = match git.create_worktree_with(spec, extras, &mut |_, _| {}).await {
-                Ok(info) => (
-                    Ok(Workspace {
-                        branch: Some(info.record.branch.clone()),
-                        worktree: Some(info.record.path.display().to_string()),
-                        port_base: Some(info.record.port_base),
-                    }),
-                    info.copied,
-                ),
-                Err(err) => (Err(format!("Couldn’t create the worktree: {err}")), Vec::new()),
-            };
-            let _ = tx.send(Internal::WorktreeReady { thread, result, setup_log: None, copied });
-        });
-    }
-
-    /// What a project adds to every worktree made for `thread`: its
-    /// environment, its shared files (beside `.worktreeinclude`), its port
-    /// count, and the blocks other threads hold (this thread's own goes).
-    pub(crate) fn worktree_extras(&self, project: ProjectId, thread: ThreadId) -> WorktreeExtras {
-        let config = self.project_config(project);
-        WorktreeExtras {
-            env: config.env.iter().map(|v| (v.name.clone(), v.value.clone())).collect(),
-            include: config.include.clone(),
-            ports: (config.ports > 0).then_some(config.ports),
-            reserved: self.thread_port_blocks(Some(thread)),
-        }
-    }
-
     /// `Internal::WorktreeReady`: the worktree exists (or failed to). Setup
     /// starts in a terminal; without one, queued messages go out.
     pub(crate) fn worktree_ready(&mut self, thread: ThreadId, result: Result<Workspace, String>, setup_log: Option<String>, copied: Vec<String>) {
@@ -234,13 +219,25 @@ impl Orchestrator {
             return; // deleted while it was being set up
         }
         let path = result.as_ref().ok().and_then(|w| w.worktree.clone()).map(PathBuf::from);
+        let (notes, copied): (Vec<String>, Vec<String>) = copied.into_iter().partition(|c| c.starts_with(super::layout::NOTE));
         match result {
             Ok(workspace) => {
                 self.update_thread(thread, |t| t.workspace = workspace.clone());
                 if let Some(line) = copied_notice(&copied) {
                     self.notice(thread, NoticeLevel::Info, line);
                 }
+                for note in notes {
+                    self.notice(thread, NoticeLevel::Warning, note.trim_start_matches(super::layout::NOTE).to_owned());
+                }
                 let setup = self.setup_script(thread);
+                if setup.is_some() && self.scripts_refused(thread) {
+                    self.notice(
+                        thread,
+                        NoticeLevel::Info,
+                        "The setup script didn’t run: an agent below Full access asked for this worktree.".into(),
+                    );
+                }
+                let setup = setup.filter(|_| !self.scripts_refused(thread));
                 if in_terminal && setup.is_some() {
                     if let Err(message) = self.start_setup(thread) {
                         self.notice(thread, NoticeLevel::Warning, message);
@@ -401,8 +398,10 @@ impl Orchestrator {
     /// leaves a worktree that has them.
     pub(crate) fn dispose_worktree(&mut self, thread: &Thread, fate: WorktreeFate) {
         let Some(path) = thread.workspace.worktree.clone() else { return };
+        let global = &self.store.settings().maintenance.worktrees;
+        let policy = self.thread_prefs().worktrees.cleanup_for(thread.project, global);
         let (remove, force) = match fate {
-            WorktreeFate::Policy => (self.store.settings().maintenance.worktrees.with_thread, false),
+            WorktreeFate::Policy => (policy.is_some_and(|p| p.with_thread), false),
             WorktreeFate::Remove => (true, true),
             WorktreeFate::Keep => (false, false),
         };
@@ -453,10 +452,16 @@ impl Orchestrator {
         let path_str = path.display().to_string();
         let users: Vec<ThreadId> =
             self.store.threads().filter(|t| t.workspace.worktree.as_deref() == Some(path_str.as_str())).map(|t| t.id).collect();
+        // The checked-in remove command (approved) runs before the teardown.
+        let teardown = [self.approved_layout_remove(project), project_record.and_then(|p| p.scripts.teardown.clone())]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>();
         Job {
             branch: record.and_then(|t| t.workspace.branch.clone()),
             base: project_record.and_then(|p| p.base_branch.clone()),
-            teardown: project_record.and_then(|p| p.scripts.teardown.clone()),
+            teardown: (!teardown.is_empty()).then(|| teardown.join(" && ")),
             env: project.map(|p| self.project_config(p).env.into_iter().map(|v| (v.name, v.value)).collect()).unwrap_or_default(),
             project,
             users,
@@ -494,6 +499,7 @@ impl Orchestrator {
             updated_ms: thread.updated_ms.max(owner.updated_ms),
             busy: thread.status.is_busy() || runtime.is_some_and(|r| r.turn.is_some() || r.checkpointing || !r.background.is_empty()),
             open: self.open.contains(&id) || self.open.contains(&owner.id),
+            settled_ms: owner.settled_ms,
         })
     }
 
@@ -502,13 +508,14 @@ impl Orchestrator {
     pub(crate) fn clean_worktrees(&mut self, dry_run: bool, only: Option<PathBuf>) -> Deferred {
         let jobs: Vec<Job> = self.jobs(only.as_deref()).into_iter().filter(|j| !self.workspaces.worktrees.busy.contains_key(&j.path)).collect();
         let (git, tx) = (self.git.clone(), self.internal_tx.clone());
+        let keep = self.thread_prefs().worktrees.keep;
         Box::pin(async move {
             let mut jobs = jobs;
             for job in &mut jobs {
                 if !job.path.is_dir() {
                     continue;
                 }
-                match git.worktree_state(&job.path, job.base.as_deref()).await {
+                match git.worktree_state_keeping(&job.path, job.base.as_deref(), keep).await {
                     Ok(state) => job.state = Some(state),
                     Err(err) => log::debug!("worktree {}: {err}", job.path.display()),
                 }
@@ -517,7 +524,8 @@ impl Orchestrator {
             // now; what goes is marked busy there, so a message waits for it.
             let (decided_tx, decided_rx) = tokio::sync::oneshot::channel();
             let decide_work = move |this: &mut Orchestrator| {
-                let policy = this.store.settings().maintenance.worktrees.clone();
+                let global = this.store.settings().maintenance.worktrees.clone();
+                let prefs = this.thread_prefs().worktrees.clone();
                 let now = now_ms();
                 let mut chosen = Vec::new();
                 for job in jobs {
@@ -525,6 +533,8 @@ impl Orchestrator {
                     if this.workspaces.worktrees.busy.contains_key(&job.path) {
                         continue;
                     }
+                    // The project's own rules (Inherit, Off or Custom).
+                    let Some(policy) = prefs.cleanup_for(job.project, &global) else { continue };
                     let path_str = job.path.display().to_string();
                     let users: Vec<ThreadId> = this
                         .store
@@ -533,7 +543,7 @@ impl Orchestrator {
                         .map(|t| t.id)
                         .collect();
                     let facts: Vec<UserFacts> = users.iter().filter_map(|id| this.user_facts(*id)).collect();
-                    if let Some(reason) = decide(&policy, &facts, state, now) {
+                    if let Some(reason) = decide_after(&policy, prefs.settled_after_days, &facts, state, now) {
                         if !dry_run {
                             this.workspaces.worktrees.busy.insert(job.path.clone(), Vec::new());
                         }
@@ -572,8 +582,10 @@ impl Orchestrator {
     /// A thread was settled or archived: let its worktree go if the
     /// policies say so.
     pub(crate) fn worktree_policy_check(&mut self, thread: ThreadId) {
-        let Some(path) = self.store.thread(thread).and_then(|t| t.workspace.worktree.clone()) else { return };
-        if !policies_on(&self.store.settings().maintenance.worktrees) {
+        let Some(record) = self.store.thread(thread) else { return };
+        let Some(path) = record.workspace.worktree.clone() else { return };
+        let global = &self.store.settings().maintenance.worktrees;
+        if !self.thread_prefs().worktrees.cleanup_for(record.project, global).is_some_and(|p| policies_on(&p)) {
             return;
         }
         let future = self.clean_worktrees(false, Some(PathBuf::from(path)));
@@ -582,6 +594,56 @@ impl Orchestrator {
                 log::debug!("worktree cleanup: {err}");
             }
         });
+    }
+
+    /// Whether any automatic cleanup is on: the global rules, a project's
+    /// own, or scratch folders.
+    pub(crate) fn any_cleanup_on(&self) -> bool {
+        let global = &self.store.settings().maintenance.worktrees;
+        let prefs = &self.thread_prefs().worktrees;
+        policies_on(global)
+            || prefs.projects.iter().any(|(_, p)| matches!(&p.cleanup, CleanupOverride::Custom(rules) if policies_on(rules)))
+    }
+
+    /// With "also scratch folders" on: removes the scratch folders of
+    /// threads without a project that the inactive or settled rule lets go,
+    /// never one holding a git repository. Off the engine thread.
+    pub(crate) fn clean_scratch_folders(&mut self) -> Deferred {
+        let prefs = self.thread_prefs().worktrees.clone();
+        let policy = self.store.settings().maintenance.worktrees.clone();
+        let root = self.store.dir().join("scratch");
+        let now = now_ms();
+        let doomed: Vec<PathBuf> = if prefs.scratch {
+            self.store
+                .threads()
+                .filter(|t| t.project.is_none() && !t.side)
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .filter(|id| self.user_facts(*id).is_some_and(|f| scratch_may_go(&policy, prefs.settled_after_days, &f, now)))
+                .map(|id| root.join(id.to_string()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Box::pin(async move {
+            let removed = tokio::task::spawn_blocking(move || {
+                let mut removed = 0u32;
+                for dir in doomed {
+                    if !dir.is_dir() || dir.join(".git").exists() {
+                        continue;
+                    }
+                    match std::fs::remove_dir_all(&dir) {
+                        Ok(()) => removed += 1,
+                        Err(e) => log::warn!("couldn’t remove {}: {e}", dir.display()),
+                    }
+                }
+                removed
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(Reply::Text(removed.to_string()))
+        })
     }
 
     // ── Listing ──────────────────────────────────────────────────────────

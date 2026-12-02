@@ -65,27 +65,9 @@ impl WorkspaceMode {
     }
 }
 
-/// Which submodules a new worktree checks out.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
-#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
-pub enum Submodules {
-    #[default]
-    Recursive,
-    TopLevel,
-    Skip,
-}
-
-impl Submodules {
-    pub const ALL: [Submodules; 3] = [Submodules::Recursive, Submodules::TopLevel, Submodules::Skip];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Submodules::Recursive => "All, recursively",
-            Submodules::TopLevel => "Top level only",
-            Submodules::Skip => "Skip",
-        }
-    }
-}
+// `Submodules` (which submodules a new worktree checks out) lives in
+// `prefs.rs`, shared with the per-project worktree overrides.
+pub use crate::prefs::Submodules;
 
 /// A project's chosen icon, beyond the emoji or letters of
 /// [`ProjectConfig::icon`].

@@ -88,6 +88,10 @@ pub struct ThreadLive {
     /// Requests waiting in the thread that a subagent raised, with whom
     /// they come from ("from Run the tests").
     pub request_origins: Vec<crate::agent_tools::RequestOrigin>,
+    /// The folder the thread works in is gone (a moved or deleted project
+    /// checkout, a worktree whose project is gone too): messages wait until
+    /// [`crate::ThreadsCommand::Relocate`] says where to work.
+    pub missing_folder: Option<String>,
 }
 
 impl ThreadLive {

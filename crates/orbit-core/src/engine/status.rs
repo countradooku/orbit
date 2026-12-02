@@ -421,6 +421,7 @@ impl Orchestrator {
         let queue_held = self.runtimes.get(&thread).is_some_and(|r| r.queue_held);
         let background = self.runtimes.get(&thread).map_or(0, |r| r.background.len() as u32);
         let fresh_session = self.runtimes.get(&thread).is_some_and(|r| r.cleared.is_some());
+        let missing_folder = self.runtimes.get(&thread).and_then(|r| r.missing.clone());
         ThreadLive {
             liveness,
             last_signal_ms,
@@ -431,6 +432,7 @@ impl Orchestrator {
             turn_started_ms,
             fresh_session,
             request_origins: self.request_origins(thread),
+            missing_folder,
         }
     }
 
@@ -449,7 +451,8 @@ impl Orchestrator {
             && previous.compacting == live.compacting
             && previous.background == live.background
             && previous.fresh_session == live.fresh_session
-            && previous.request_origins == live.request_origins;
+            && previous.request_origins == live.request_origins
+            && previous.missing_folder == live.missing_folder;
         // A turn starting or ending is worth an event; a new signal is not.
         let same_turn = (previous.last_signal_ms == 0) == (live.last_signal_ms == 0);
         if same && same_turn {
@@ -469,6 +472,7 @@ impl Orchestrator {
         threads.extend(self.status.terminals.values().filter_map(|w| w.thread));
         threads.extend(self.runtimes.iter().filter(|(_, r)| r.queue_held).map(|(id, _)| *id));
         threads.extend(self.runtimes.iter().filter(|(_, r)| !r.background.is_empty()).map(|(id, _)| *id));
+        threads.extend(self.runtimes.iter().filter(|(_, r)| r.missing.is_some()).map(|(id, _)| *id));
         threads.sort();
         threads.dedup();
         threads

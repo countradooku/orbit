@@ -56,6 +56,11 @@ pub fn open(project: Option<ProjectId>, window: &mut Window, cx: &mut App) {
     crate::settings::open_at(PAGE_TITLE, window, cx);
 }
 
+/// The project the page shows.
+pub(super) fn selected_project(app: &Entity<AppState>, cx: &App) -> Option<ProjectId> {
+    selected(app, cx)
+}
+
 pub(super) fn selected(app: &Entity<AppState>, cx: &App) -> Option<ProjectId> {
     let state = app.read(cx).state();
     let picked = cx.try_global::<Model>().and_then(|m| m.selected);
@@ -258,6 +263,7 @@ pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
             .disabled(none),
         ]),
         super::setup::repositories_group(app),
+        super::worktree_prefs::group(app, none, is_repo),
         SettingGroup::new().title("Configuration in the repository").item(super::setup::file_item(app).disabled(none)).item(
             SettingItem::new("Import", import_field(app.clone()))
                 .description(
@@ -857,11 +863,23 @@ fn confirm_remove(app: &Entity<AppState>, window: &mut Window, cx: &mut App) {
 fn targets_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElement {
     let theme = cx.theme().clone();
     let Some(id) = selected(app, cx) else { return div().into_any_element() };
-    let targets = current(app, id, cx).map(|(_, c)| c.targets).unwrap_or_default();
+    let config = current(app, id, cx).map(|(_, c)| c);
+    let scripts = super::scripts::script_prefs(app, cx);
+    // A project without targets of its own runs the environment's defaults.
+    let defaults = scripts.uses_defaults(id, config.as_ref());
+    let owner = (!defaults).then_some(id);
+    let targets = scripts.targets(id, config.as_ref()).to_vec();
     let add_app = app.clone();
+    let switch_app = app.clone();
+    let intro = if defaults {
+        "This project runs the default targets, shared by every project without its own list. Editing them here changes them for all of those projects."
+    } else {
+        "This project’s own targets."
+    };
     v_flex()
         .w_full()
         .gap_1()
+        .child(div().pb_1().text_xs().text_color(theme.muted_foreground).child(intro))
         .when(targets.is_empty(), |el| {
             el.child(
                 div()
@@ -873,6 +891,15 @@ fn targets_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElem
         })
         .children(targets.into_iter().enumerate().map(|(ix, target)| {
             let (edit_app, remove_app, edit_target, name) = (app.clone(), app.clone(), target.clone(), target.name.clone());
+            let flags = scripts.flags_in(owner, &target.name);
+            let chips: Vec<&'static str> = [
+                (flags.run_on_settle, "Runs on settle"),
+                (flags.stop_on_settle, "Stops on settle"),
+                (flags.open_preview, "Opens the preview"),
+            ]
+            .into_iter()
+            .filter_map(|(on, label)| on.then_some(label))
+            .collect();
             h_flex()
                 .id(SharedString::from(format!("target-{}", target.name)))
                 .w_full()
@@ -903,14 +930,15 @@ fn targets_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElem
                         )
                         .when(!target.url.is_empty(), |el| {
                             el.child(div().truncate().text_xs().text_color(theme.muted_foreground).child(target.url.clone()))
-                        }),
+                        })
+                        .when(!chips.is_empty(), |el| el.child(div().text_xs().text_color(theme.muted_foreground).child(chips.join(" · ")))),
                 )
                 .child(
                     Button::new(("target-edit", ix))
                         .ghost()
                         .xsmall()
                         .label("Edit…")
-                        .on_click(move |_, window, cx| super::scripts::open_editor(&edit_app, id, Some(edit_target.clone()), window, cx)),
+                        .on_click(move |_, window, cx| super::scripts::open_editor_in(&edit_app, id, defaults, Some(edit_target.clone()), window, cx)),
                 )
                 .child(
                     Button::new(("target-remove", ix))
@@ -918,18 +946,42 @@ fn targets_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElem
                         .xsmall()
                         .icon(Lucide::Trash)
                         .tooltip(format!("Remove {name}"))
-                        .on_click(move |_, _, cx| super::scripts::delete(&remove_app, id, &name, cx)),
+                        .on_click(move |_, _, cx| {
+                            if defaults {
+                                super::scripts::delete_default(&remove_app, &name, cx)
+                            } else {
+                                super::scripts::delete(&remove_app, id, &name, cx)
+                            }
+                        }),
                 )
         }))
         .child(
-            h_flex().pt_1().child(
-                Button::new("target-add")
-                    .outline()
-                    .small()
-                    .icon(IconName::Plus)
-                    .label("Add target…")
-                    .on_click(move |_, window, cx| super::scripts::open_editor(&add_app, id, None, window, cx)),
-            ),
+            h_flex()
+                .pt_1()
+                .gap_2()
+                .child(
+                    Button::new("target-add")
+                        .outline()
+                        .small()
+                        .icon(IconName::Plus)
+                        .label(if defaults { "Add default target…" } else { "Add target…" })
+                        .on_click(move |_, window, cx| super::scripts::open_editor_in(&add_app, id, defaults, None, window, cx)),
+                )
+                .child(if defaults {
+                    Button::new("targets-customize")
+                        .ghost()
+                        .small()
+                        .label("Use a list of its own")
+                        .tooltip("Starts this project’s own list from the defaults; the defaults stay as they are")
+                        .on_click(move |_, _, cx| super::scripts::customize(&switch_app, id, cx))
+                } else {
+                    Button::new("targets-reset")
+                        .ghost()
+                        .small()
+                        .label("Reset to the defaults")
+                        .tooltip("Removes this project’s own targets; it runs the default ones again")
+                        .on_click(move |_, _, cx| super::scripts::reset_to_defaults(&switch_app, id, cx))
+                }),
         )
         .into_any_element()
 }

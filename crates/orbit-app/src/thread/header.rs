@@ -142,21 +142,24 @@ impl ThreadView {
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .when_some(project, |el, p| el.child(p.name.clone()))
-                            .child("·")
-                            .child(crate::forge::branches::control(
-                                &self.app,
-                                id,
-                                crate::project::GitBadge::new(("thread-git", id.0), state.git.get(&WorkspaceRoot::Thread(id)))
-                                    .fallback_branch(thread.workspace.branch.clone())
-                                    .compact(),
-                                cx,
-                            ))
+                            // A scratch thread has no repository: no branch to show or switch.
+                            .when(project.is_some(), |el| {
+                                el.child("·").child(crate::forge::branches::control(
+                                    &self.app,
+                                    id,
+                                    crate::project::GitBadge::new(("thread-git", id.0), state.git.get(&WorkspaceRoot::Thread(id)))
+                                        .fallback_branch(thread.workspace.branch.clone())
+                                        .compact(),
+                                    cx,
+                                ))
+                            })
+                            .when(project.is_none(), |el| el.child("Scratch"))
                             .when(!compact, |el| el.child("·").child(model)),
                     )
                     // Right-click on the title area: the thread menu.
                     .context_menu(move |menu, _, cx| thread_menu(&title_menu, &menu_app, menu, &menu_thread, menu_path.clone(), cx)),
             )
-            .when_some(self.ship.clone(), |el, state| {
+            .when_some(self.ship.clone().filter(|_| project.is_some()), |el, state| {
                 let view = view.clone();
                 el.child(ShipPill::new(("ship-pill", id.0), state).git(id).loading(self.ship_busy).on_action(move |action, window, cx| {
                     let _ = view.update(cx, |this, cx| this.ship_action(action, window, cx));

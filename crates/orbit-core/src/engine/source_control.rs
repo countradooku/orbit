@@ -102,7 +102,8 @@ impl Orchestrator {
                 &tx,
                 super::orchestrator::Internal::Run(Box::new(move |o: &mut Orchestrator| {
                     if o.store.thread(thread).is_some() {
-                        o.spawn_worktree(thread, project, super::orchestrator::worktree_branch(thread), base, None);
+                        let branch = o.new_branch_name(thread);
+                        o.spawn_worktree(thread, project, branch, base, None);
                     }
                 })),
             );

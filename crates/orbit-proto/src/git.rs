@@ -12,6 +12,15 @@ use crate::ids::*;
 use crate::model::FileChange;
 use crate::wire::DiffScope;
 
+/// Words in a push's error when the repository has a push hook nobody
+/// approved: the client offers to review it ([`GitCommand::Hooks`]).
+pub const HOOK_NOT_APPROVED: &str = "hasn’t been approved to run from Orbit";
+
+/// Whether an error is a push refused for an unapproved hook.
+pub fn is_hook_refusal(error: &str) -> bool {
+    error.contains(HOOK_NOT_APPROVED)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
 pub enum GitCommand {
@@ -48,6 +57,141 @@ pub enum GitCommand {
     /// around each change (a large number shows the whole file), so the
     /// review can expand the context it hides. Replies `Reply::Diff`.
     FileContext { thread: ThreadId, scope: DiffScope, path: String, context: u32 },
+    /// The push hooks of the thread's repository, with their contents and
+    /// whether each is approved. Replies [`GitReply::Hooks`].
+    Hooks { thread: ThreadId },
+    /// Runs `action` in the nested repository `repo` of the thread's
+    /// workspace (a path relative to it), for projects holding several
+    /// repositories. Its progress is the thread's.
+    InRepo { thread: ThreadId, repo: String, action: RepoAction },
+    /// The repositories of the thread's workspace: itself when it is one,
+    /// and those one or two folders down, each with its branch and changes.
+    /// Replies [`GitReply::Repos`].
+    Repos { thread: ThreadId },
+    /// Creates a repository on a host for the thread's checkout, adds it as
+    /// `origin` and pushes the branch to it. Replies `Reply::Text` with the
+    /// repository's web address.
+    PublishRepo { thread: ThreadId, repo: Box<NewRemoteRepo> },
+    /// Opens a pull request for the checkout's branch (pushing it first).
+    /// Replies `Reply::PullRequest`.
+    PullRequest { thread: ThreadId, title: String, body: String },
+    /// How the project's new worktrees are made: the repositories in its
+    /// folder (for a folder holding several) and what its checked-in file
+    /// says. Replies [`GitReply::ProjectWorktree`].
+    ProjectWorktree { project: ProjectId },
+}
+
+/// What [`GitCommand::ProjectWorktree`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ProjectWorktreeInfo {
+    /// The project folder is a repository itself.
+    pub repo: bool,
+    /// The repositories one or two folders down (a folder holding several).
+    pub repos: Vec<WorkspaceRepo>,
+    /// The checked-in commands that make and remove worktrees.
+    pub create: Option<String>,
+    pub remove: Option<String>,
+    pub submodules: Option<crate::prefs::Submodules>,
+    /// The checked-in sparse-checkout pattern file.
+    pub sparse_file: Option<String>,
+    /// Repositories the checked-in file leaves out.
+    pub ignored: Vec<String>,
+}
+
+impl GitCommand {
+    /// The thread the command acts on, if it acts on one.
+    pub fn thread(&self) -> Option<ThreadId> {
+        match self {
+            GitCommand::Branches { thread }
+            | GitCommand::Switch { thread, .. }
+            | GitCommand::Pull { thread }
+            | GitCommand::Sync { thread }
+            | GitCommand::Publish { thread }
+            | GitCommand::Commit { thread, .. }
+            | GitCommand::Status { thread }
+            | GitCommand::Progress { thread }
+            | GitCommand::FileContext { thread, .. }
+            | GitCommand::Hooks { thread }
+            | GitCommand::Repos { thread }
+            | GitCommand::PublishRepo { thread, .. }
+            | GitCommand::PullRequest { thread, .. }
+            | GitCommand::InRepo { thread, .. } => Some(*thread),
+            GitCommand::Init { .. } | GitCommand::ProjectWorktree { .. } => None,
+        }
+    }
+}
+
+/// What [`GitCommand::InRepo`] does in one repository of a workspace: the
+/// thread's own command of the same name, there.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum RepoAction {
+    Status,
+    Commit { message: String, paths: Vec<String>, branch: Option<String>, push: bool },
+    Pull,
+    Sync,
+    Publish,
+    PullRequest { title: String, body: String },
+    Hooks,
+}
+
+impl RepoAction {
+    /// The thread command it stands for.
+    pub fn for_thread(self, thread: ThreadId) -> GitCommand {
+        match self {
+            RepoAction::Status => GitCommand::Status { thread },
+            RepoAction::Commit { message, paths, branch, push } => GitCommand::Commit { thread, message, paths, branch, push },
+            RepoAction::Pull => GitCommand::Pull { thread },
+            RepoAction::Sync => GitCommand::Sync { thread },
+            RepoAction::Publish => GitCommand::Publish { thread },
+            RepoAction::PullRequest { title, body } => GitCommand::PullRequest { thread, title, body },
+            RepoAction::Hooks => GitCommand::Hooks { thread },
+        }
+    }
+}
+
+/// A repository [`GitCommand::PublishRepo`] creates.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct NewRemoteRepo {
+    pub host: crate::forge::ForgeKind,
+    /// The account or group it goes under; empty is the signed-in user.
+    pub owner: String,
+    pub name: String,
+    pub private: bool,
+    /// The remote's address uses SSH instead of HTTPS.
+    pub ssh: bool,
+    pub description: String,
+}
+
+/// A hook of a repository ([`GitCommand::Hooks`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct RepoHook {
+    pub name: String,
+    /// Absolute.
+    pub path: String,
+    pub contents: String,
+    /// BLAKE3 of the file, hex: what an approval pins.
+    pub digest: String,
+    pub approved: bool,
+}
+
+/// One repository of a workspace ([`GitCommand::Repos`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct WorkspaceRepo {
+    /// Relative to the workspace, `/`-separated; empty for the workspace
+    /// itself.
+    pub path: String,
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    /// Files changed.
+    pub changed: u32,
+    pub has_remote: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -56,6 +200,9 @@ pub enum GitReply {
     Branches(Vec<BranchInfo>),
     Status(Box<GitStatus>),
     Progress(Option<GitProgress>),
+    Hooks(Vec<RepoHook>),
+    Repos(Vec<WorkspaceRepo>),
+    ProjectWorktree(Box<ProjectWorktreeInfo>),
 }
 
 /// A branch as the branch selector shows it.

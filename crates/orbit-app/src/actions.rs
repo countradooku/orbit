@@ -167,6 +167,14 @@ pub struct OpenThreadBeside {
     pub thread: u64,
 }
 
+/// Opens a given thread in the main view (a fork just made, the thread a
+/// fork merged back into).
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = orbit, no_json)]
+pub struct OpenThread {
+    pub thread: u64,
+}
+
 /// Where a binding applies. Deck letters and `?` never fire while a text
 /// field, the terminal or a preview page (`orbit_browser::PAGE_CONTEXT`,
 /// which types into its own fields) has focus.

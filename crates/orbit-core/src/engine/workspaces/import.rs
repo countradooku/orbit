@@ -135,6 +135,12 @@ pub(crate) struct OrbitToml {
     /// Repositories inside the project to leave out.
     pub(super) ignore_repositories: Option<Vec<String>>,
     pub(super) worktree_layout: Option<project_file::LayoutToml>,
+    /// Read when a worktree is made (`workspaces/layout.rs`), not imported:
+    /// the spellings `worktree_submodules` and `worktree_sparse`.
+    #[allow(dead_code)]
+    worktree_submodules: Option<String>,
+    #[allow(dead_code)]
+    worktree_sparse: Option<String>,
 }
 
 impl OrbitToml {

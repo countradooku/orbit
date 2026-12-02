@@ -23,6 +23,9 @@ pub const MAX_TAG_CHARS: usize = 32;
 pub const MAX_SNOOZE_PRESETS: usize = 12;
 /// The longest title or branch instructions, in characters.
 pub const MAX_INSTRUCTION_CHARS: usize = 2_000;
+/// The wake time of a snooze that lasts until the thread is woken: by hand,
+/// or early by an approval, a question, an error or a new message.
+pub const SNOOZE_INDEFINITELY: u64 = u64::MAX;
 
 /// How the host treats threads, and how its sidebar lists them.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -68,6 +71,15 @@ pub struct ThreadPrefs {
     /// Per project commands run in a thread's folder when it settles (stop
     /// a dev database, clean build output), in a terminal of their own.
     pub settle_scripts: Vec<(ProjectId, String)>,
+    /// Inactivity never settles a thread with a linked pull request; its
+    /// merge or close still does ([`Self::settle_on_merge`]). File version 2.
+    pub keep_with_pull_request: bool,
+    /// The environment's run targets, each project's override, and what a
+    /// target does on settle. File version 2.
+    pub scripts: crate::prefs::ScriptPrefs,
+    /// Worktree cleanup tuning, per-project worktree overrides and approved
+    /// checked-in commands. File version 2.
+    pub worktrees: crate::prefs::WorktreePrefs,
 }
 
 impl Default for ThreadPrefs {
@@ -89,6 +101,9 @@ impl Default for ThreadPrefs {
             linked_open: LinkedOpen::default(),
             project_title_instructions: Vec::new(),
             settle_scripts: Vec::new(),
+            keep_with_pull_request: true,
+            scripts: Default::default(),
+            worktrees: Default::default(),
         }
     }
 }
@@ -113,7 +128,25 @@ impl ThreadPrefs {
         self.branch_prefix = branch_prefix(&self.branch_prefix);
         self.project_title_instructions = per_project(std::mem::take(&mut self.project_title_instructions));
         self.settle_scripts = per_project(std::mem::take(&mut self.settle_scripts));
+        self.scripts = std::mem::take(&mut self.scripts).sanitized();
+        self.worktrees = std::mem::take(&mut self.worktrees).sanitized();
         self
+    }
+
+    /// How a new worktree's branch is named in `project`: its override,
+    /// else the environment's.
+    pub fn branch_naming_for(&self, project: Option<ProjectId>) -> BranchNaming {
+        self.worktrees.project(project).branch_naming.unwrap_or(self.branch_naming)
+    }
+
+    /// What a new worktree's branch starts with in `project`.
+    pub fn branch_prefix_for(&self, project: Option<ProjectId>) -> String {
+        self.worktrees.project(project).branch_prefix.unwrap_or_else(|| self.branch_prefix.clone())
+    }
+
+    /// The branch instructions for `project`.
+    pub fn branch_instructions_for(&self, project: Option<ProjectId>) -> String {
+        self.worktrees.project(project).branch_instructions.unwrap_or_else(|| self.branch_instructions.clone())
     }
 
     /// The command run when a thread of `project` settles.
@@ -241,6 +274,10 @@ pub struct ThreadMeta {
     /// Lower-case labels, sorted, unique.
     pub tags: Vec<String>,
     pub auto_settle: AutoSettle,
+    /// An agent below Full access asked for this thread's worktree: the
+    /// project's scripts (setup, a checked-in worktree command, targets that
+    /// run on settle) don't run for it. File version 2.
+    pub scripts_refused: bool,
 }
 
 impl ThreadMeta {
@@ -329,6 +366,59 @@ pub enum ThreadsCommand {
     /// project, and the thread and its side chats move into it. Replies
     /// [`crate::Reply::Project`] with the new project.
     TurnIntoProject { thread: ThreadId, folder: String },
+    /// An idle thread moves to another project: its conversation and link
+    /// stay, its next turn runs in the destination's folder, and files stay
+    /// where they are (a worktree of the old project is left to it). Its
+    /// side chats come along.
+    MoveToProject { thread: ThreadId, project: ProjectId },
+    /// A thread forks at `at` (the newest point when `None`), also while it
+    /// runs: the fork copies what finished up to there. `Native` resumes the
+    /// provider's own history; `Handoff` starts a fresh session carrying a
+    /// written summary, for providers that can't fork. Replies
+    /// [`crate::Reply::Thread`] with the fork.
+    Fork { thread: ThreadId, at: Option<ItemId>, strategy: ForkStrategy },
+    /// What a fork did since it was forked reaches its parent as context for
+    /// the parent's next turn, and a note in the parent's timeline.
+    MergeBack { fork: ThreadId },
+    /// Replaces one project's worktree overrides.
+    SetProjectWorktrees { project: ProjectId, overrides: Box<crate::prefs::ProjectWorktrees> },
+    /// Approves (or with `approve: false` revokes) a project's checked-in
+    /// worktree command, for its exact text.
+    ApproveLayout { project: ProjectId, kind: crate::prefs::LayoutKind, command: String, approve: bool },
+    /// Approves (or revokes) a hook of the thread's repository at the
+    /// contents whose BLAKE3 is `digest` (as [`crate::GitCommand::Hooks`]
+    /// showed it), so pushes from Orbit run it; a changed hook asks again.
+    ApproveHook { thread: ThreadId, hook: String, digest: String, approve: bool },
+    /// The thread's missing folder: point the project at a moved checkout,
+    /// point the thread's worktree at another folder, go on without a
+    /// project in a scratch folder, or look again. Queued messages then go
+    /// out.
+    Relocate { thread: ThreadId, to: Relocation },
+}
+
+/// How [`ThreadsCommand::Fork`] carries the conversation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum ForkStrategy {
+    /// The provider's own fork when it has one, else a handoff.
+    #[default]
+    Auto,
+    Native,
+    Handoff,
+}
+
+/// Where a thread whose folder went missing works from now on.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum Relocation {
+    /// The project's checkout moved here.
+    ProjectFolder(String),
+    /// The thread's worktree is here now.
+    Worktree(String),
+    /// Leave the project: the thread works in an empty scratch folder.
+    Scratch,
+    /// Look again: the folder may be back (a drive mounted).
+    CheckAgain,
 }
 
 /// A tag as it is kept: trimmed, lower-case, inner spaces as `-`, at most

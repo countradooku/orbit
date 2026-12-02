@@ -949,6 +949,7 @@ mod tests {
                 compacting: true,
                 background: 2,
                 turn_started_ms: 7,
+                missing_folder: Some("/gone".into()),
                 fresh_session: true,
                 request_origins: vec![crate::RequestOrigin { request: RequestId(5), from: "Run the tests".into() }],
             }),

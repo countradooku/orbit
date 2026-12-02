@@ -250,6 +250,14 @@ impl HomeView {
                         this.sending = false;
                         // Put the whole message back, attachments too.
                         Composer::restore(&this.composer.clone(), &text, attachments, window, cx);
+                        // The project's checked-in worktree command waits for
+                        // approval: show it, then Send again.
+                        if message.contains(LAYOUT_NOT_APPROVED)
+                            && let Some(project) = this.project(cx)
+                        {
+                            crate::project::worktree_prefs::approve_dialog(this.app.clone(), project, window, cx);
+                            return;
+                        }
                         window.push_notification(
                             crate::notify::error(message).title("Couldn’t start the thread"),
                             cx,

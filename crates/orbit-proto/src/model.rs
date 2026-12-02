@@ -559,6 +559,13 @@ pub enum Lifecycle {
     /// The message that follows was waiting in the queue and was sent into
     /// the running turn ("Send now").
     FromQueue,
+    /// What the fork `thread` did since it was forked was brought back here.
+    MergedFrom { thread: ThreadId, title: String },
+    /// This fork was merged back into `thread`.
+    MergedInto { thread: ThreadId, title: String },
+    /// The thread moved to another project; from here on it works in that
+    /// project's folder.
+    MovedProject { from: String, to: String },
 }
 
 impl Lifecycle {
@@ -577,6 +584,9 @@ impl Lifecycle {
                 }
             }
             Lifecycle::FromQueue => "Sent from the queue into the running turn".into(),
+            Lifecycle::MergedFrom { title, .. } => format!("Merged back from the fork “{title}”"),
+            Lifecycle::MergedInto { title, .. } => format!("Merged back into “{title}”"),
+            Lifecycle::MovedProject { from, to } => format!("Moved from {from} to {to}"),
         }
     }
 }

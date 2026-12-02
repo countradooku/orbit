@@ -21,6 +21,7 @@ mod glyph;
 pub mod integrations;
 mod issues;
 pub mod links;
+pub mod repo_actions;
 mod list;
 pub mod ship_pill;
 pub mod source_control;

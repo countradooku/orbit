@@ -27,6 +27,7 @@ pub mod scripts;
 pub mod settings;
 pub mod setup;
 pub mod worktrees;
+pub mod worktree_prefs;
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;

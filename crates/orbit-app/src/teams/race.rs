@@ -143,7 +143,7 @@ impl RaceControl {
                         .small()
                         .disabled(count < 2)
                         .label(name)
-                        .dropdown_menu(move |mut menu, _, _| {
+                        .dropdown_menu(move |mut menu, window, cx| {
                             let this2 = this.clone();
                             menu = menu.item(PopupMenuItem::new(base_label.clone()).checked(chosen.is_none()).on_click(move |_, _, cx| {
                                 let _ = this2.update(cx, |this, cx| this.set_agent(ix, None, cx));
@@ -157,6 +157,26 @@ impl RaceControl {
                                 };
                                 let checked = chosen.as_ref().is_some_and(|c| c.same_instance(&config));
                                 let this = this.clone();
+                                // An agent with several models: each candidate
+                                // picks its model (one thread and worktree per
+                                // model).
+                                if p.models.len() > 1 {
+                                    let (models, chosen, base) = (p.models.clone(), chosen.clone(), config.clone());
+                                    menu = menu.submenu(p.display_name().to_owned(), window, cx, move |mut sub, _, _| {
+                                        for model in &models {
+                                            let config = ThreadConfig { model: model.slug.clone(), ..base.clone() };
+                                            let on = chosen.as_ref().is_some_and(|c| c.same_instance(&config) && c.model == model.slug);
+                                            let label = if model.name.is_empty() { model.slug.clone() } else { model.name.clone() };
+                                            let this = this.clone();
+                                            sub = sub.item(PopupMenuItem::new(label).checked(on).on_click(move |_, _, cx| {
+                                                let config = config.clone();
+                                                let _ = this.update(cx, |this, cx| this.set_agent(ix, Some(config), cx));
+                                            }));
+                                        }
+                                        sub
+                                    });
+                                    continue;
+                                }
                                 menu = menu.item(PopupMenuItem::new(p.display_name().to_owned()).checked(checked).on_click(move |_, _, cx| {
                                     let config = config.clone();
                                     let _ = this.update(cx, |this, cx| this.set_agent(ix, Some(config), cx));
@@ -308,5 +328,15 @@ mod tests {
         assert_eq!(configs[0], base);
         assert_eq!((configs[1].provider, configs[1].access), (ProviderKind::Codex, Access::Ask));
         assert_eq!(configs[2], base);
+    }
+
+    #[test]
+    fn each_candidate_keeps_the_model_it_picked() {
+        let base = ThreadConfig { model: "opus".into(), ..Default::default() };
+        let sonnet = ThreadConfig { model: "sonnet".into(), ..Default::default() };
+        let haiku = ThreadConfig { model: "haiku".into(), ..Default::default() };
+        let configs = candidate_configs(3, &[Some(sonnet), Some(haiku)], &base);
+        let models: Vec<&str> = configs.iter().map(|c| c.model.as_str()).collect();
+        assert_eq!(models, ["sonnet", "haiku", "opus"]);
     }
 }

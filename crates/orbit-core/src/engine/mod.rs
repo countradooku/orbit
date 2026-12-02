@@ -20,6 +20,8 @@ mod drafts;
 mod files;
 mod cli;
 mod forge;
+mod forks;
+mod relocate;
 mod git_actions;
 mod guard;
 mod host;
