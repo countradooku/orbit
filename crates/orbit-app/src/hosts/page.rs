@@ -36,6 +36,7 @@ pub fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
                     .keywords(["remote", "ssh", "wsl", "server", "orbitd", "connection"]),
             ),
         super::share::group(app, cx),
+        super::push::group(app, cx),
     ])
 }
 
