@@ -478,6 +478,10 @@ pub enum Command {
     /// read from its whole log, also turns not paged in yet (the review
     /// sheet's turn picker). Returns [`Reply::TurnPrompts`].
     TurnPrompts { thread: ThreadId },
+    /// Undoes [`Command::NewSession`] (`/clear`) before anything was sent:
+    /// the thread goes back to the session it had, and the notice goes.
+    /// Refused once a message started the fresh session.
+    KeepSession { thread: ThreadId },
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -792,6 +796,7 @@ mod tests {
                 compacting: true,
                 background: 2,
                 turn_started_ms: 7,
+                fresh_session: true,
             }),
         };
         assert!(!live.is_durable());

@@ -114,6 +114,10 @@ pub(crate) struct Runtime {
     /// The queue waits for [`Command::ResumeQueue`]: the user stopped the
     /// turn ahead of it, or the host restarted with messages queued.
     pub(crate) queue_held: bool,
+    /// What `/clear` set aside, until the next turn starts: the session it
+    /// ended (none when there was none) and its notice, so
+    /// [`Command::KeepSession`] can take them back.
+    pub(crate) cleared: Option<(Option<String>, ItemId)>,
 }
 
 pub struct Orchestrator {
@@ -938,6 +942,7 @@ impl Orchestrator {
             Command::OpenSideChat { parent } => self.open_side_chat(parent),
             Command::CloseSideChat { thread } => self.close_side_chat(thread),
             Command::TurnPrompts { thread } => self.turn_prompts(thread),
+            Command::KeepSession { thread } => self.keep_session(thread),
             // Its slow work finishes on the engine thread, which blocking
             // here would hold: it runs in a task as `handle` would run it,
             // and what it finds arrives as `Event::ProvidersState`. With no
@@ -1395,6 +1400,10 @@ impl Orchestrator {
 
     pub(crate) fn start_turn(&mut self, thread_id: ThreadId, user_item: ItemId) -> Result<(), String> {
         let thread = self.store.thread(thread_id).cloned().ok_or("That thread no longer exists.")?;
+        // A fresh session (`/clear`) is used from here on: no taking it back.
+        if self.runtimes.get_mut(&thread_id).and_then(|r| r.cleared.take()).is_some() {
+            self.publish_live(thread_id);
+        }
         let number = thread.turns + 1;
         let Some(mut item) = self.item(thread_id, user_item) else {
             return Err("That message no longer exists.".into());
@@ -1641,14 +1650,18 @@ impl Orchestrator {
     }
 
     pub(crate) fn notice(&mut self, thread: ThreadId, level: NoticeLevel, text: String) {
+        self.notice_id(thread, level, text);
+    }
+
+    /// [`Self::notice`], returning the notice's id when it was posted.
+    pub(crate) fn notice_id(&mut self, thread: ThreadId, level: NoticeLevel, text: String) -> Option<ItemId> {
         if self.store.load_timeline(thread).is_err() {
-            return;
+            return None;
         }
         let turn = self.store.thread(thread).map(|t| t.turns).unwrap_or(0);
-        self.put_item(
-            thread,
-            Item { id: ItemId::new(), turn, status: ItemStatus::Done, body: ItemBody::Notice { level, text } },
-        );
+        let id = ItemId::new();
+        self.put_item(thread, Item { id, turn, status: ItemStatus::Done, body: ItemBody::Notice { level, text } });
+        Some(id)
     }
 
     pub(crate) fn finish_turn(&mut self, thread_id: ThreadId, outcome: TurnOutcome, usage: Usage, duration_ms: u64) {

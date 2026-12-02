@@ -1130,6 +1130,29 @@ fn clear_starts_a_fresh_session_in_the_same_thread() {
 }
 
 #[test]
+fn a_clear_can_be_taken_back_until_the_next_message() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "hello");
+    h.wait("turn", |h| h.thread(id).turns == 1 && h.thread(id).status == ThreadStatus::Idle);
+    let session = h.thread(id).session.clone();
+    let is_fresh = |h: &Harness| h.live.get(&id).is_some_and(|l| l.fresh_session);
+    let notices = |h: &Harness| h.items.values().filter(|i| matches!(&i.body, ItemBody::Notice { .. })).count();
+    h.call(Command::NewSession { thread: id });
+    h.wait("the fresh session is announced", |h| is_fresh(h) && h.thread(id).session.is_none() && notices(h) == 1);
+    // Keep the current session: the old one comes back, the notice goes.
+    h.call(Command::KeepSession { thread: id });
+    h.wait("kept", |h| !is_fresh(h) && h.thread(id).session == session && notices(h) == 0);
+    assert!(h.engine.call(Command::KeepSession { thread: id }).recv().unwrap().is_err(), "nothing left to take back");
+    // Once a message starts the fresh session, there is no way back.
+    h.call(Command::NewSession { thread: id });
+    h.wait("fresh again", is_fresh);
+    h.send(id, "after");
+    h.wait("the fresh session is used", |h| !is_fresh(h) && h.thread(id).turns == 2);
+    assert!(h.engine.call(Command::KeepSession { thread: id }).recv().unwrap().is_err());
+}
+
+#[test]
 fn restarting_the_agent_keeps_the_conversation_and_resumes_it() {
     let specs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let dir = tempfile::tempdir().unwrap();

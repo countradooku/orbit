@@ -237,6 +237,7 @@ impl Orchestrator {
             return Err("Stop the current turn first, then start a new session.".into());
         }
         let had_session = t.session.is_some() || self.runtimes.get(&thread).is_some_and(|r| r.session.is_some());
+        let old_session = t.session.clone();
         if let Some(runtime) = self.runtimes.get_mut(&thread) {
             if let Some(session) = runtime.session.take() {
                 session.send(SessionInput::Shutdown);
@@ -246,12 +247,34 @@ impl Orchestrator {
         }
         self.update_thread(thread, |t| t.session = None);
         if had_session || self.store.thread(thread).is_some_and(|t| t.turns > 0) {
-            self.notice(
+            let notice = self.notice_id(
                 thread,
                 NoticeLevel::Info,
                 "New session: the agent starts fresh and no longer sees the messages above.".into(),
             );
+            // Until something is sent, the old session can be taken back.
+            if let Some(notice) = notice {
+                self.runtimes.entry(thread).or_default().cleared = Some((old_session, notice));
+                self.publish_live(thread);
+            }
         }
+        Ok(Reply::Done)
+    }
+
+    /// `Command::KeepSession`: takes back what `/clear` set aside, before
+    /// anything was sent.
+    pub(crate) fn keep_session(&mut self, thread: ThreadId) -> CommandResult {
+        self.store.thread(thread).ok_or("That thread no longer exists.")?;
+        let (session, notice) = self
+            .runtimes
+            .get_mut(&thread)
+            .and_then(|r| r.cleared.take())
+            .ok_or("The fresh session already started.")?;
+        self.update_thread(thread, |t| t.session = session);
+        if self.store.load_timeline(thread).is_ok() {
+            self.emit(Event::ItemRemoved { thread, item: notice });
+        }
+        self.publish_live(thread);
         Ok(Reply::Done)
     }
 
