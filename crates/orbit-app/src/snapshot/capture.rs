@@ -13,7 +13,9 @@
 //!   Sway (`swaymsg -t get_tree` + `grim`), niri (`niri msg focused-window`,
 //!   then its screenshot action), GNOME (`gnome-screenshot -w`), KDE Plasma (`spectacle -a`)
 //!   and X11 (`xdotool` + `import`). Each says what to install when its tool
-//!   is missing.
+//!   is missing. Its text, when asked, from the AT-SPI tree of the active
+//!   window (Python's `gi` bindings to `libatspi`, which GNOME and KDE
+//!   Plasma install; without them the capture has no text).
 //!
 //! All of this is slow (a process or two): call it off the UI thread.
 
@@ -50,7 +52,11 @@ pub fn foreground(accessibility: bool, scratch: &Path) -> Result<Captured, Strin
     } else if cfg!(windows) {
         windows(&file, accessibility)?
     } else {
-        linux(&file, &Desktop::detect())?
+        let mut captured = linux(&file, &Desktop::detect())?;
+        if accessibility {
+            captured.text = run("python3", &["-c", LINUX_TEXT], Duration::from_secs(8)).ok().map(|out| atspi_text(&out));
+        }
+        captured
     };
     let png = std::fs::read(&file).map_err(|_| no_image_message())?;
     let _ = std::fs::remove_file(&file);
@@ -331,6 +337,99 @@ fn linux(file: &Path, desktop: &Desktop) -> Result<Captured, String> {
     }
 }
 
+/// Python: the active window's AT-SPI tree (the window whose state is
+/// ACTIVE, in any application on the accessibility bus), one JSON array
+/// `[depth, role, name, text]` per element with a name or text, at most 400
+/// elements, 14 deep, 2000 characters of text each. Exits with 3 when
+/// Python has no `gi` bindings to `libatspi`.
+const LINUX_TEXT: &str = r#"import json, sys
+try:
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+except Exception:
+    sys.exit(3)
+out = []
+def active(el):
+    try:
+        return el.get_state_set().contains(Atspi.StateType.ACTIVE)
+    except Exception:
+        return False
+def children(el):
+    try:
+        n = el.get_child_count()
+    except Exception:
+        return []
+    kids = []
+    for i in range(n):
+        try:
+            kid = el.get_child_at_index(i)
+        except Exception:
+            kid = None
+        if kid is not None:
+            kids.append(kid)
+    return kids
+def walk(el, depth):
+    if len(out) >= 400 or depth > 14:
+        return
+    role = name = text = ''
+    try:
+        role = el.get_role_name() or ''
+    except Exception:
+        pass
+    try:
+        name = el.get_name() or el.get_description() or ''
+    except Exception:
+        pass
+    try:
+        t = el.get_text_iface()
+        if t is not None:
+            text = Atspi.Text.get_text(t, 0, min(Atspi.Text.get_character_count(t), 2000)) or ''
+    except Exception:
+        pass
+    if name or text:
+        out.append(json.dumps([depth, role, name, text]))
+    for kid in children(el):
+        walk(kid, depth + 1)
+window = next((w for app in children(Atspi.get_desktop(0)) for w in children(app) if active(w)), None)
+if window is not None:
+    walk(window, 0)
+print('\n'.join(out))
+"#;
+
+/// The text [`LINUX_TEXT`] printed, written like the other systems' trees:
+/// role, `"name"` and `: text`, indented two spaces per level. Lines that
+/// aren't its arrays are skipped.
+pub fn atspi_text(output: &str) -> String {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (depth, role, name, text): (usize, String, String, String) = serde_json::from_str(line.trim()).ok()?;
+            let mut out = format!("{}{}", "  ".repeat(depth.min(14)), role_label(&role));
+            if !name.is_empty() {
+                out.push_str(&format!(" \"{name}\""));
+            }
+            if !text.is_empty() && text != name {
+                out.push_str(": ");
+                out.push_str(&text);
+            }
+            Some(out)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// An AT-SPI role name ("push button") as one word ("PushButton"), as UI
+/// Automation's control types read.
+fn role_label(role: &str) -> String {
+    role.split_whitespace()
+        .map(|word| {
+            let mut chars = word.chars();
+            chars.next().map(|first| first.to_uppercase().chain(chars).collect::<String>()).unwrap_or_default()
+        })
+        .collect()
+}
+
 /// A window found on a wlroots-style compositor: where it is, and what.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinuxWindow {
@@ -406,6 +505,19 @@ mod tests {
             {"type":"con","focused":true,"app_id":"foot","name":"shell","rect":{"x":5,"y":6,"width":700,"height":500}}]}]}]}"#;
         assert_eq!(sway_window(sway).map(|w| (w.geometry, w.app, w.title)), Some(("5,6 700x500".into(), "foot".into(), "shell".into())));
         assert!(hyprland_window("{}").is_none());
+    }
+
+    #[test]
+    fn atspi_trees_read_like_the_other_systems() {
+        let out = "[0, \"frame\", \"Notes\", \"\"]\nnot json\n[1, \"push button\", \"Save\", \"\"]\n[1, \"text\", \"\", \"Hello\"]\n[2, \"label\", \"Same\", \"Same\"]\n";
+        assert_eq!(atspi_text(out), "Frame \"Notes\"\n  PushButton \"Save\"\n  Text: Hello\n    Label \"Same\"");
+        assert_eq!(atspi_text(""), "");
+        assert!(LINUX_TEXT.contains("Atspi.StateType.ACTIVE") && LINUX_TEXT.contains("sys.exit(3)"));
+        // The script is valid Python: where Python runs, it ends cleanly
+        // (an AT-SPI bus) or with 3 (no bindings), never with a syntax error.
+        if let Ok(status) = Command::new("python3").args(["-c", LINUX_TEXT]).output().map(|o| o.status) {
+            assert!(matches!(status.code(), Some(0 | 3)), "{status}");
+        }
     }
 
     #[test]
