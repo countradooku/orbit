@@ -29,6 +29,7 @@ mod drafts;
 mod history;
 mod images;
 mod menu;
+mod accounts;
 mod model_picker;
 mod queue;
 mod send;

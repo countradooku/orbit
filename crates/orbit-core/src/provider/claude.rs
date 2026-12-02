@@ -29,7 +29,7 @@ pub mod catalog;
 pub mod parser;
 pub mod tools;
 
-use parser::{INIT_ID, INTERRUPT_PREFIX, Output, Parser};
+use parser::{INIT_ID, INTERRUPT_PREFIX, McpCall, Output, Parser};
 
 /// How long Stop waits for the CLI to end the turn before killing it.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -508,12 +508,39 @@ impl Session {
                 }
             }
             SessionInput::Configure(config) => return self.configure(config).await,
+            SessionInput::McpSignIn { server, step } => self.mcp_sign_in(server, step).await,
             SessionInput::Shutdown => {
                 self.shutdown().await;
                 return Flow::Stop;
             }
         }
         Flow::Continue
+    }
+
+    /// A step of signing in to an MCP server, through Claude Code's
+    /// control requests (`mcp_authenticate`, `mcp_oauth_callback_url`).
+    async fn mcp_sign_in(&mut self, server: String, step: McpSignInStep) {
+        let (call, callback) = match step {
+            McpSignInStep::Start => (McpCall::Authenticate, None),
+            McpSignInStep::Finish { callback_url } => (McpCall::Callback, Some(callback_url)),
+            McpSignInStep::Dismiss => return,
+        };
+        if self.proc.is_none() {
+            let update = crate::provider::McpUpdate::Failed { message: "Claude Code isn’t running. Send a message, then sign in.".into() };
+            self.emit(AgentEvent::McpSignIn { server, update });
+            return;
+        }
+        if let Some(url) = &callback
+            && !(url.trim().starts_with("http://") || url.trim().starts_with("https://"))
+        {
+            let update = crate::provider::McpUpdate::Failed {
+                message: "That isn’t an address. Paste the whole address from your browser.".into(),
+            };
+            self.emit(AgentEvent::McpSignIn { server, update });
+            return;
+        }
+        let line = self.parser.mcp_request(&server, call, callback.as_deref().map(str::trim));
+        self.write(&line).await;
     }
 
     /// The user approved the plan: leave plan mode for the thread's access

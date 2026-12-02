@@ -115,6 +115,12 @@ pub use workspace::*;
 /// `ProvidersState::auto_update_checks`), side chats opened empty and closed
 /// (`Command::OpenSideChat`, `CloseSideChat`) and turn prompts for the review
 /// picker (`Command::TurnPrompts`, `Reply::TurnPrompts`).
+/// The "Agents: Muse Code, account switching, MCP sign-in" package adds
+/// MCP server sign-ins (`Command::McpSignIn`, `McpSignInStep`,
+/// `ThreadLive::mcp_sign_ins`) and account switching within one
+/// configuration folder (`ProvidersCommand::Accounts`, `SwitchAccount`,
+/// `ForgetAccount`, `AddAccount`, `ProvidersReply::Accounts`, `SigningIn`);
+/// it leaves the number to the merge.
 pub const PROTOCOL_VERSION: u16 = 21;
 
 /// WebSocket subprotocol name negotiated during the upgrade.

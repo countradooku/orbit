@@ -8,11 +8,13 @@ use orbit_proto::*;
 use super::*;
 use crate::provider::{AgentEvent, BlockKind, SessionHandle, SessionInput, SessionSpec, TurnOutcome};
 
+mod accounts;
 mod automations;
 mod git_actions;
 mod history;
 mod host;
 mod maintenance;
+mod mcp_sign_in;
 mod providers;
 mod restart;
 mod review;

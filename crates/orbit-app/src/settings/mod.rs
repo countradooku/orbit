@@ -35,6 +35,7 @@ mod maintenance;
 mod nav;
 mod pages;
 mod providers;
+pub(crate) use providers::open_sign_in;
 pub mod search;
 pub mod themes;
 mod view;

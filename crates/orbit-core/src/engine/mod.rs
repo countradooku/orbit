@@ -6,6 +6,7 @@
 //! it through an [`EngineHandle`] that can be cloned freely and used from
 //! any thread, including the UI thread, without blocking.
 
+mod accounts;
 mod automations;
 mod awake;
 mod bots;
@@ -22,6 +23,7 @@ mod host;
 mod integrations;
 mod links;
 mod maintenance;
+mod mcp_sign_in;
 mod orchestrator;
 mod plugins;
 mod providers;

@@ -98,9 +98,26 @@ fn start_update(app: Entity<AppState>, instance: String, name: String, window: &
 }
 
 fn open_update(app: Entity<AppState>, term: TermId, command: String, name: &str, window: &mut Window, cx: &mut App) {
-    let view = cx.new(|cx| UpdateView::new(app, term, command, window, cx));
+    open_terminal_job(app, term, command, false, format!("Updating {name}"), window, cx);
+}
+
+/// The agent's own sign-in (`ProvidersCommand::AddAccount`) running in
+/// `term`, in a dialog like an update's.
+pub(crate) fn open_sign_in(app: Entity<AppState>, term: TermId, command: String, name: &str, window: &mut Window, cx: &mut App) {
+    open_terminal_job(app, term, command, true, format!("Sign {name} in to another account"), window, cx);
+}
+
+fn open_terminal_job(
+    app: Entity<AppState>,
+    term: TermId,
+    command: String,
+    sign_in: bool,
+    title: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let view = cx.new(|cx| UpdateView::new(app, term, command, sign_in, window, cx));
     let focus = view.read(cx).terminal.focus_handle(cx);
-    let title = format!("Updating {name}");
     crate::ui::open_dialog(window, cx, move |dialog, _, _| dialog.title(title.clone()).w(px(720.)).child(view.clone()));
     window.focus(&focus, cx);
 }
@@ -111,6 +128,8 @@ struct UpdateView {
     app: Entity<AppState>,
     term: TermId,
     command: String,
+    /// It runs the agent's sign-in rather than its updater.
+    sign_in: bool,
     terminal: Entity<TerminalView>,
     /// `Some` once it ended, with its exit code.
     ended: Option<Option<i32>>,
@@ -120,7 +139,7 @@ struct UpdateView {
 }
 
 impl UpdateView {
-    fn new(app: Entity<AppState>, term: TermId, command: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(app: Entity<AppState>, term: TermId, command: String, sign_in: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let terminal = cx.new(|cx| TerminalView::new(window, cx));
         let subscriptions = vec![
             cx.subscribe(&terminal, |this, _, event: &TerminalEvent, cx| {
@@ -168,7 +187,7 @@ impl UpdateView {
             });
         })
         .detach();
-        Self { app, term, command, terminal, ended: None, buffered: Some(Vec::new()), _subscriptions: subscriptions }
+        Self { app, term, command, sign_in, terminal, ended: None, buffered: Some(Vec::new()), _subscriptions: subscriptions }
     }
 }
 
@@ -176,6 +195,18 @@ impl Render for UpdateView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (status, color) = match self.ended {
+            None if self.sign_in => (
+                "Signing in. Follow the agent in the terminal; it may open your browser.".to_owned(),
+                theme.muted_foreground,
+            ),
+            Some(Some(0)) if self.sign_in => (
+                "Signed in. Both accounts are in the model picker’s Account list now.".to_owned(),
+                theme.success,
+            ),
+            Some(Some(code)) if self.sign_in => (
+                format!("The sign-in failed (exit code {code}). Your previous account is saved."),
+                theme.danger,
+            ),
             None => ("Updating. Answer in the terminal if the updater asks for anything.".to_owned(), theme.muted_foreground),
             Some(Some(0)) => ("Done. Orbit checks the agent’s version again.".to_owned(), theme.success),
             Some(Some(code)) => (format!("The updater failed (exit code {code}). Its output is above."), theme.danger),

@@ -478,6 +478,13 @@ pub enum Command {
     /// read from its whole log, also turns not paged in yet (the review
     /// sheet's turn picker). Returns [`Reply::TurnPrompts`].
     TurnPrompts { thread: ThreadId },
+    /// A step of signing the thread's agent in to an MCP server that
+    /// [`crate::ThreadLive::mcp_sign_ins`] lists (Claude Code's
+    /// `mcp_authenticate`, Codex's `mcpServer/oauth/login`). Replies
+    /// [`Reply::Done`] once the step was handed to the agent; progress
+    /// arrives as `ThreadLive`. Refused when the thread has no running
+    /// agent, or its agent signs in to MCP servers on its own.
+    McpSignIn { thread: ThreadId, server: String, step: crate::status::McpSignInStep },
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -792,6 +799,10 @@ mod tests {
                 compacting: true,
                 background: 2,
                 turn_started_ms: 7,
+                mcp_sign_ins: vec![
+                    McpSignIn { server: "linear".into(), state: McpSignInState::Open { url: "https://auth.example/a".into() } },
+                    McpSignIn { server: "github".into(), state: McpSignInState::Failed { message: "Start again.".into() } },
+                ],
             }),
         };
         assert!(!live.is_durable());

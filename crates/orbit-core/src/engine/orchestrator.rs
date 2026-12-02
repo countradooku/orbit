@@ -114,6 +114,8 @@ pub(crate) struct Runtime {
     /// The queue waits for [`Command::ResumeQueue`]: the user stopped the
     /// turn ahead of it, or the host restarted with messages queued.
     pub(crate) queue_held: bool,
+    /// MCP servers waiting for a sign-in (`engine/mcp_sign_in.rs`).
+    pub(crate) mcp_sign_ins: Vec<McpSignIn>,
 }
 
 pub struct Orchestrator {
@@ -938,6 +940,7 @@ impl Orchestrator {
             Command::OpenSideChat { parent } => self.open_side_chat(parent),
             Command::CloseSideChat { thread } => self.close_side_chat(thread),
             Command::TurnPrompts { thread } => self.turn_prompts(thread),
+            Command::McpSignIn { thread, server, step } => self.mcp_sign_in(thread, server, step),
             // Its slow work finishes on the engine thread, which blocking
             // here would hold: it runs in a task as `handle` would run it,
             // and what it finds arrives as `Event::ProvidersState`. With no
@@ -1977,6 +1980,7 @@ impl Orchestrator {
                 }
             }
             AgentEvent::Notice { level, text } => self.notice(thread_id, level, text),
+            AgentEvent::McpSignIn { server, update } => self.on_mcp_update(thread_id, server, update),
             // Live state only (`status_on_agent`).
             AgentEvent::Compacting(_) => {}
             AgentEvent::Checkpoint { provider_message } => {
@@ -2010,6 +2014,7 @@ impl Orchestrator {
                         self.put_item(thread_id, item);
                     }
                 }
+                self.clear_mcp_sign_ins(thread_id);
                 let busy = self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some());
                 if busy {
                     let message = error.unwrap_or_else(|| "The agent exited unexpectedly.".into());

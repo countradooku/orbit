@@ -40,12 +40,14 @@ pub(super) enum Rail {
 }
 
 pub(super) struct ModelPicker {
-    open: bool,
+    pub(super) open: bool,
     search: Entity<InputState>,
     /// Index into the rows shown.
     selected: usize,
     rail: Rail,
     scroll: ScrollHandle,
+    /// The Account section for the agent on the rail (`accounts.rs`).
+    pub(super) accounts: super::accounts::Accounts,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -67,6 +69,7 @@ impl ModelPicker {
             selected: 0,
             rail: Rail::Favourites,
             scroll: ScrollHandle::new(),
+            accounts: Default::default(),
             _subscriptions: vec![sub],
         }
     }
@@ -92,6 +95,7 @@ impl ModelPicker {
             selected: self.selected,
             rail: self.rail.clone(),
             scroll: self.scroll.clone(),
+            accounts: super::accounts::AccountsView::of(&self.accounts),
         };
         // A floating surface: the kit keeps its surface and shadow, Orbit
         // its floating corner radius.
@@ -136,6 +140,7 @@ struct MenuView {
     selected: usize,
     rail: Rail,
     scroll: ScrollHandle,
+    accounts: Option<super::accounts::AccountsView>,
 }
 
 impl Composer {
@@ -159,6 +164,7 @@ impl Composer {
         // (`track_focus`), so typing and the arrow keys reach it.
         picker.search.update(cx, |search, cx| search.set_value("", window, cx));
         self.highlight_current(cx);
+        self.load_rail_accounts(cx);
         cx.notify();
     }
 
@@ -226,7 +232,17 @@ impl Composer {
     fn set_rail(&mut self, rail: Rail, cx: &mut Context<Self>) {
         self.model_picker.rail = rail;
         self.highlight_current(cx);
+        self.load_rail_accounts(cx);
         cx.notify();
+    }
+
+    /// The accounts of the agent on the rail (none for the starred models).
+    fn load_rail_accounts(&mut self, cx: &mut Context<Self>) {
+        let instance = match &self.model_picker.rail {
+            Rail::Instance(id) => Some(id.clone()),
+            Rail::Favourites => None,
+        };
+        self.load_accounts(instance, cx);
     }
 
     fn toggle_favourite(instance: String, model: String, cx: &mut App) {
@@ -549,6 +565,9 @@ fn render_menu(
         for option in &model.options {
             pane = pane.child(render_option(option, config, this, cx));
         }
+    }
+    if let Some(accounts) = view.accounts.as_ref().filter(|_| query.is_empty()) {
+        pane = pane.child(div().my_1().h_px().bg(theme.border)).child(super::accounts::render(accounts, this, cx));
     }
     h_flex()
         .items_start()

@@ -45,6 +45,7 @@
 //!   at that turn, leaving the original intact.
 
 mod map;
+mod mcp_login;
 mod rpc;
 mod session;
 mod wire;

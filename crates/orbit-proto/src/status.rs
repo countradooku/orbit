@@ -81,6 +81,64 @@ pub struct ThreadLive {
     /// When the current turn started (Unix ms); 0 when no turn runs. The
     /// sidebar's working time counts from it.
     pub turn_started_ms: u64,
+    /// MCP servers of the thread's agent that wait for a sign-in, in the
+    /// order the agent reported them. Answered with
+    /// [`crate::Command::McpSignIn`]; an entry goes once the server is
+    /// signed in or the session ends.
+    pub mcp_sign_ins: Vec<McpSignIn>,
+}
+
+/// An MCP server that needs the user to sign in before the agent can use
+/// it, and how far the sign-in got.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct McpSignIn {
+    /// The server's name as the agent's configuration gives it.
+    pub server: String,
+    pub state: McpSignInState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum McpSignInState {
+    /// The agent reported that the server needs a sign-in.
+    Needed,
+    /// Orbit asked the agent for the sign-in page.
+    Starting,
+    /// Open `url` in a browser and approve; then paste the address the
+    /// browser ended on ([`McpSignInStep::Finish`]).
+    Open { url: String },
+    /// The pasted address was handed to the agent.
+    Finishing,
+    /// The last step failed; `message` is interface copy. Start again.
+    Failed { message: String },
+}
+
+/// One step of an MCP server sign-in ([`crate::Command::McpSignIn`]).
+#[derive(Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum McpSignInStep {
+    /// Ask the agent for the server's sign-in page; it arrives as
+    /// [`McpSignInState::Open`].
+    Start,
+    /// The address the browser ended on after approving (the redirect,
+    /// with its `code` and `state`). Claude Code takes it directly; for
+    /// Codex, the engine delivers it to Codex's callback listener on the
+    /// agent's machine, so the browser may be anywhere.
+    Finish { callback_url: String },
+    /// Hide the notice until the agent reports the server again.
+    Dismiss,
+}
+
+impl std::fmt::Debug for McpSignInStep {
+    // The callback address carries a one-time authorization code.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            McpSignInStep::Start => f.write_str("Start"),
+            McpSignInStep::Finish { .. } => f.write_str("Finish { callback_url: <hidden> }"),
+            McpSignInStep::Dismiss => f.write_str("Dismiss"),
+        }
+    }
 }
 
 impl ThreadLive {

@@ -420,7 +420,8 @@ impl Orchestrator {
         terminals.sort_by_key(|a| a.term);
         let queue_held = self.runtimes.get(&thread).is_some_and(|r| r.queue_held);
         let background = self.runtimes.get(&thread).map_or(0, |r| r.background.len() as u32);
-        ThreadLive { liveness, last_signal_ms, terminals, queue_held, compacting, background, turn_started_ms }
+        let mcp_sign_ins = self.runtimes.get(&thread).map(|r| r.mcp_sign_ins.clone()).unwrap_or_default();
+        ThreadLive { liveness, last_signal_ms, terminals, queue_held, compacting, background, turn_started_ms, mcp_sign_ins }
     }
 
     /// Broadcasts a thread's live status if it changed in a way worth
@@ -436,7 +437,8 @@ impl Orchestrator {
             && previous.terminals == live.terminals
             && previous.queue_held == live.queue_held
             && previous.compacting == live.compacting
-            && previous.background == live.background;
+            && previous.background == live.background
+            && previous.mcp_sign_ins == live.mcp_sign_ins;
         // A turn starting or ending is worth an event; a new signal is not.
         let same_turn = (previous.last_signal_ms == 0) == (live.last_signal_ms == 0);
         if same && same_turn {
@@ -456,6 +458,7 @@ impl Orchestrator {
         threads.extend(self.status.terminals.values().filter_map(|w| w.thread));
         threads.extend(self.runtimes.iter().filter(|(_, r)| r.queue_held).map(|(id, _)| *id));
         threads.extend(self.runtimes.iter().filter(|(_, r)| !r.background.is_empty()).map(|(id, _)| *id));
+        threads.extend(self.runtimes.iter().filter(|(_, r)| !r.mcp_sign_ins.is_empty()).map(|(id, _)| *id));
         threads.sort();
         threads.dedup();
         threads

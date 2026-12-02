@@ -386,6 +386,8 @@ impl Session {
                 self.apply_config();
             }
             SessionInput::Shutdown => {}
+            // Pi has no MCP sign-in of its own.
+            SessionInput::McpSignIn { .. } => {}
         }
     }
 

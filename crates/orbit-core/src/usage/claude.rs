@@ -117,15 +117,20 @@ fn stored_credentials(dir: &Path) -> Option<Credentials> {
 /// The macOS keychain item Claude Code writes: `Claude Code-credentials`
 /// for the default folder, with a short hash of the folder for others.
 #[cfg(target_os = "macos")]
-fn keychain(dir: &Path) -> Option<Credentials> {
+pub(crate) fn keychain_service(dir: &Path) -> String {
     let default = dirs::home_dir().map(|h| h.join(".claude"));
-    let service = if default.as_deref() == Some(dir) {
+    if default.as_deref() == Some(dir) {
         "Claude Code-credentials".to_owned()
     } else {
         let digest = ring::digest::digest(&ring::digest::SHA256, dir.to_string_lossy().as_bytes());
         let hex: String = digest.as_ref().iter().take(4).map(|b| format!("{b:02x}")).collect();
         format!("Claude Code-credentials-{hex}")
-    };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn keychain(dir: &Path) -> Option<Credentials> {
+    let service = keychain_service(dir);
     let output = std::process::Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", &service, "-w"])
         .stderr(std::process::Stdio::null())

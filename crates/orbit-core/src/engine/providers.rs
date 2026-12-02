@@ -102,7 +102,7 @@ struct ExtrasFile {
 }
 
 pub(crate) struct ProvidersExtra {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     extras: Vec<InstanceExtras>,
     /// The engine checks for new agent versions by itself (hourly, and when
     /// a probe finds an agent). Off, only checks asked for read the network.
@@ -133,6 +133,12 @@ pub(crate) struct ProvidersExtra {
     last_state: Option<ProvidersState>,
     pub(crate) fetch: Fetcher,
     pub(crate) host: HostProbe,
+    /// The home folder account switching resolves default configuration
+    /// folders against (`None`: the user's); tests point it elsewhere.
+    pub(crate) accounts_home: Option<PathBuf>,
+    /// Claude Code's tokens may be in the macOS keychain. Off in the
+    /// crate's own tests, which never touch the user's keychain.
+    pub(crate) accounts_keychain: bool,
 }
 
 impl ProvidersExtra {
@@ -164,6 +170,8 @@ impl ProvidersExtra {
             last_state: None,
             fetch: http_fetcher(),
             host: Arc::new(Host::here),
+            accounts_home: None,
+            accounts_keychain: !cfg!(test),
         }
     }
 
@@ -350,6 +358,10 @@ impl Orchestrator {
             ProvidersCommand::CheckUpdates { force } => self.check_updates(force),
             ProvidersCommand::Update { instance } => self.update_agent(&instance),
             ProvidersCommand::SetUpdateChecks { on } => Outcome::Ready(self.set_update_checks(on)),
+            ProvidersCommand::Accounts { instance } => self.list_accounts(&instance),
+            ProvidersCommand::SwitchAccount { instance, account } => self.switch_account(&instance, account),
+            ProvidersCommand::ForgetAccount { instance, account } => self.forget_account(&instance, account),
+            ProvidersCommand::AddAccount { instance } => self.add_account(&instance),
         }
     }
 
