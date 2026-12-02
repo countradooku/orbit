@@ -578,3 +578,53 @@ fn hosts_say_what_waits_and_removing_one_removes_the_phone_there() {
     assert_eq!(core.hosts().len(), 1);
     engine.shutdown();
 }
+
+#[test]
+fn a_read_only_phone_watches_a_terminal_and_types_nothing_into_it() {
+    let host_dir = tempfile::tempdir().unwrap();
+    let engine = engine(host_dir.path());
+    thread(&engine, "Fix the parser");
+    let (share, port) = sharing(&engine, host_dir.path());
+    let phone = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let core = open(phone.path(), new_cache_key(), &recorder);
+    let host = pair_phone(&core, &share, new_link(&share, port), "Phone");
+    let device = share.status().devices[0].id.clone();
+    share.command(ShareCommand::SetReadOnly { device, read_only: true }).unwrap();
+    core.connect(host.id.clone()).unwrap();
+    recorder.wait("connected", |heard, _| connected(heard));
+    let deadline = Instant::now() + WAIT;
+    while !core.read_only() {
+        assert!(Instant::now() < deadline, "never heard it is read-only");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // The computer's own terminal.
+    let cwd = host_dir.path().display().to_string();
+    let Reply::Terminal(term) = call(&engine, Command::OpenTerminal { cwd, cols: 90, rows: 25 }) else { panic!("no terminal") };
+    call(&engine, Command::TerminalInput { term, data: b"echo orbit-owner\r".to_vec() });
+    let written = || match call(&engine, Command::ReadTerminal { term, max_bytes: 0 }) {
+        Reply::TerminalTail { data, .. } => String::from_utf8_lossy(&data).into_owned(),
+        other => panic!("{other:?}"),
+    };
+    let deadline = Instant::now() + WAIT;
+    while !written().contains("orbit-owner\r\n") {
+        assert!(Instant::now() < deadline, "no output");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // The phone lists and reads it…
+    assert!(block_on(core.terminals()).unwrap().iter().any(|t| t.id == term.0));
+    let tail = block_on(core.terminal_tail(term.0)).unwrap();
+    assert!(String::from_utf8_lossy(&tail).contains("orbit-owner"));
+    // …but typing, pasting, resizing and closing reach nothing.
+    core.terminal_input(term.0, b"echo orbit-pasted\r".to_vec());
+    core.resize_terminal(term.0, 40, 10);
+    core.close_terminal(term.0);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!written().contains("orbit-pasted"));
+    let Reply::Terminals(list) = call(&engine, Command::ListTerminals) else { panic!() };
+    assert!(list.iter().any(|t| t.id == term && t.running), "still open: {list:?}");
+    call(&engine, Command::CloseTerminal { term });
+    engine.shutdown();
+}

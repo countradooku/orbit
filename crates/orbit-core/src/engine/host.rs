@@ -283,6 +283,13 @@ impl Orchestrator {
                 self.attach_existing(term, TermSize::new(cols.max(2), rows.max(1)), wake)?;
                 Ok(self.attach_reply(term))
             }
+            HostCommand::ObserveTerminal { term } => {
+                if !self.host.sessions.contains_key(&term) {
+                    return Err("That terminal is closed.".into());
+                }
+                // No resize and no wake: the screens that own it decide.
+                Ok(self.attach_reply(term))
+            }
             HostCommand::Servers => list_servers(&self.server_owners()),
             HostCommand::StopServer { port, pid } => stop_server(port, pid, &self.server_owners()),
             HostCommand::Processes => Ok(Reply::Host(HostReply::Processes(self.processes_report()))),

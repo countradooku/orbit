@@ -9,7 +9,7 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, KeyBinding, Modifiers, MouseButton, Pixels,
     TestAppContext, WindowBounds, WindowOptions, point, px, size,
 };
-use orbit_terminal::{ScrollPageUp, ScrollToTop, SelectAll, TerminalEvent, TerminalView};
+use orbit_terminal::{Paste, ScrollPageUp, ScrollToTop, SelectAll, TerminalEvent, TerminalView};
 
 gpui_kit::actions!(test_app, [Stolen]);
 
@@ -363,4 +363,56 @@ fn says_when_it_stops_and_starts_following_the_output(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| view.scroll_to_bottom(cx));
     assert!(cx.update(|cx| view.read(cx).is_following()));
     assert_eq!(following(&events), vec![false, true]);
+}
+
+#[gpui_kit::test]
+fn an_observer_sends_nothing_to_the_program(cx: &mut TestAppContext) {
+    let (handle, view, events) = open(cx);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    view.update(cx, |view, cx| view.set_read_only(true, cx));
+    inputs(&events);
+    // Keys, text, pastes (the action and the call), and replies to the
+    // program's queries: the owner's view answers those.
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("make clean\n".into()));
+    cx.update_window(handle, |_, window, cx| {
+        window.press("enter", cx);
+        window.press("ctrl-c", cx);
+        window.input("ls", cx);
+        window.dispatch_action(Box::new(Paste), cx);
+    })
+    .unwrap();
+    view.update(cx, |view, cx| {
+        view.paste_text("echo hi\n", cx);
+        view.feed(b"ab\x1b[c\x1b[6n", cx);
+    });
+    let sent = inputs(&events);
+    assert!(sent.is_empty(), "{sent:?}");
+    assert!(cx.update(|cx| view.read(cx).is_read_only()));
+}
+
+#[gpui_kit::test]
+fn an_observer_selects_where_the_program_wants_the_mouse(cx: &mut TestAppContext) {
+    let (handle, view, events) = open(cx);
+    view.update(cx, |view, cx| {
+        view.set_read_only(true, cx);
+        // The program asks for mouse reports (as vim or htop do).
+        view.feed(b"hello observer\x1b[?1000h\x1b[?1006h", cx);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.pointer_down(point(px(6.), px(6.)), MouseButton::Left, cx);
+        window.pointer_move(point(px(80.), px(6.)), Some(MouseButton::Left), cx);
+        window.pointer_up(point(px(80.), px(6.)), MouseButton::Left, cx);
+    })
+    .unwrap();
+    assert!(inputs(&events).is_empty());
+    assert!(cx.update(|cx| view.read(cx).has_selection()), "the pointer selects text instead");
+    // Ctrl+C copies the selection, as it does for the owner.
+    cx.update_window(handle, |_, window, cx| window.press("ctrl-c", cx)).unwrap();
+    let copied = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+    assert!(copied.starts_with("hello"), "{copied:?}");
+    // Back to read-write, input flows again.
+    view.update(cx, |view, cx| view.set_read_only(false, cx));
+    cx.update_window(handle, |_, window, cx| window.input("x", cx)).unwrap();
+    assert_eq!(inputs(&events), vec![b"x".to_vec()]);
 }

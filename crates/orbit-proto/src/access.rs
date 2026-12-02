@@ -86,6 +86,9 @@ impl Command {
                     | HostCommand::Servers
                     | HostCommand::Processes
                     | HostCommand::Terminals
+                    // Watching a terminal: no input, no resize, no wake.
+                    | HostCommand::ObserveTerminal { .. }
+                    | HostCommand::TerminalReady { .. }
             ),
             Command::Maintenance(command) => matches!(command, MaintenanceCommand::LastRuns),
             _ => false,
@@ -113,5 +116,24 @@ mod tests {
         assert!(!Command::Send { thread, text: "hi".into(), attachments: vec![], steer: false }.allowed_read_only());
         assert!(!Command::DeleteThread { id: thread }.allowed_read_only());
         assert!(!Command::Interrupt { thread }.allowed_read_only());
+    }
+
+    #[test]
+    fn a_read_only_device_watches_terminals_but_cannot_type_into_them() {
+        let term = TermId(7);
+        assert!(Command::Host(HostCommand::ObserveTerminal { term }).allowed_read_only());
+        assert!(Command::Host(HostCommand::TerminalReady { term }).allowed_read_only());
+        assert!(Command::Host(HostCommand::Terminals).allowed_read_only());
+        assert!(Command::ReadTerminal { term, max_bytes: 10 }.allowed_read_only());
+        // Typing, pasting, resizing, waking and taking a terminal over are refused.
+        assert!(!Command::TerminalInput { term, data: b"ls\r".to_vec() }.allowed_read_only());
+        assert!(!Command::ResizeTerminal { term, cols: 80, rows: 24 }.allowed_read_only());
+        assert!(!Command::CloseTerminal { term }.allowed_read_only());
+        assert!(!Command::Host(HostCommand::WakeTerminal { term }).allowed_read_only());
+        assert!(!Command::Host(HostCommand::ReattachTerminal { term, cols: 80, rows: 24, wake: false }).allowed_read_only());
+        let thread = ThreadId(1);
+        assert!(!Command::Host(HostCommand::AttachTerminal { thread, cwd: "/".into(), cols: 80, rows: 24, wake: false }).allowed_read_only());
+        assert!(!Command::Host(HostCommand::NewTerminal { thread, cwd: "/".into(), cols: 80, rows: 24 }).allowed_read_only());
+        assert!(!Command::RunInTerminal { cwd: "/".into(), command: "ls".into(), cols: 80, rows: 24 }.allowed_read_only());
     }
 }

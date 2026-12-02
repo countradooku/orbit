@@ -72,6 +72,8 @@ const CONTEXT: Option<&str> = Some(orbit_terminal::KEY_CONTEXT);
 /// is not split again.
 const MIN_SPLIT_COLS: u16 = 40;
 const MIN_SPLIT_ROWS: u16 = 10;
+/// Why a read-only device's panel opens no shell of its own.
+const OBSERVER_ONLY: &str = "This device can only watch the terminals on that computer. Ask there for full access to open one.";
 
 /// Gives a focused terminal its keys back from the app's context-free
 /// bindings (see [`orbit_terminal::bind_shell_keys`]), then binds the
@@ -200,7 +202,12 @@ impl TerminalPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let view = cx.new(|cx| TerminalView::new(window, cx));
+        let read_only = app.read(cx).read_only();
+        let view = cx.new(|cx| {
+            let mut view = TerminalView::new(window, cx);
+            view.set_read_only(read_only, cx);
+            view
+        });
         let mut pane = Self {
             app: app.clone(),
             thread,
@@ -304,8 +311,17 @@ impl TerminalPane {
         handle.focus(window, cx);
     }
 
+    /// This device may only watch the host's terminals (a read-only
+    /// device): nothing is typed, pasted, resized, woken or closed there.
+    fn observer(&self, cx: &App) -> bool {
+        self.app.read(cx).read_only()
+    }
+
     /// Sends `text` as if typed (held until the terminal is open).
     pub(crate) fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.observer(cx) {
+            return;
+        }
         match self.term {
             Some(term) => self.app.update(cx, |app, _| app.send(Command::TerminalInput { term, data: text.as_bytes().to_vec() })),
             None => self.pending.extend_from_slice(text.as_bytes()),
@@ -321,6 +337,8 @@ impl TerminalPane {
             TerminalEvent::Resize { cols, rows } => {
                 self.size = (*cols, *rows);
                 match self.term {
+                    // An observer's screen never resizes the owner's terminal.
+                    Some(_) if self.observer(cx) => {}
                     Some(term) => self.app.update(cx, |app, _| {
                         app.send(Command::ResizeTerminal { term, cols: *cols, rows: *rows })
                     }),
@@ -355,9 +373,17 @@ impl TerminalPane {
         self.opening = true;
         self.exited = None;
         self.error = None;
-        let command = match self.source {
-            Source::New => HostCommand::NewTerminal { thread: self.thread, cwd: self.cwd.clone(), cols, rows },
-            Source::Existing { term, wake } => HostCommand::ReattachTerminal { term, cols, rows, wake },
+        let command = match (self.source, self.observer(cx)) {
+            (Source::Existing { term, .. }, true) => HostCommand::ObserveTerminal { term },
+            (Source::New, true) => {
+                self.opening = false;
+                self.error = Some(OBSERVER_ONLY.into());
+                cx.emit(PaneEvent::Changed);
+                cx.notify();
+                return;
+            }
+            (Source::New, false) => HostCommand::NewTerminal { thread: self.thread, cwd: self.cwd.clone(), cols, rows },
+            (Source::Existing { term, wake }, false) => HostCommand::ReattachTerminal { term, cols, rows, wake },
         };
         let task = self.app.update(cx, |app, cx| app.call(Command::Host(command), cx));
         cx.spawn(async move |this, cx| {
@@ -389,7 +415,9 @@ impl TerminalPane {
                         }
                         // Output after the reply was held for this screen.
                         this.app.update(cx, |app, _| app.send(Command::Host(HostCommand::TerminalReady { term })));
-                        if !this.pending.is_empty() {
+                        if this.observer(cx) {
+                            this.pending.clear();
+                        } else if !this.pending.is_empty() {
                             let data = std::mem::take(&mut this.pending);
                             this.app.update(cx, |app, _| app.send(Command::TerminalInput { term, data }));
                         }
@@ -415,6 +443,9 @@ impl TerminalPane {
     /// A sleeping terminal starts a fresh shell when the pane is focused.
     fn wake(&mut self, cx: &mut Context<Self>) {
         let (Some(term), true) = (self.term, self.sleeping) else { return };
+        if self.observer(cx) {
+            return;
+        }
         let (cols, rows) = self.size;
         self.app.update(cx, |app, _| {
             app.send(Command::Host(HostCommand::WakeTerminal { term }));
@@ -440,7 +471,12 @@ impl TerminalPane {
 
     fn new_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.view.read(cx).focus_handle(cx).is_focused(window);
-        self.view = cx.new(|cx| TerminalView::new(window, cx));
+        let read_only = self.observer(cx);
+        self.view = cx.new(|cx| {
+            let mut view = TerminalView::new(window, cx);
+            view.set_read_only(read_only, cx);
+            view
+        });
         self.following = true;
         self.watch_view(window, cx);
         if focused {
@@ -450,6 +486,9 @@ impl TerminalPane {
 
     /// A fresh shell in the same folder, on a fresh screen.
     pub(crate) fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.observer(cx) {
+            return;
+        }
         if let Some(term) = self.term.take() {
             self.app.update(cx, |app, _| app.send(Command::CloseTerminal { term }));
         }
@@ -467,6 +506,11 @@ impl TerminalPane {
     /// Stops its shell (the user closed it).
     fn close(&mut self, cx: &mut Context<Self>) {
         self.closed = true;
+        if self.observer(cx) {
+            // Stops watching; the terminal is the owner's.
+            self.term = None;
+            return;
+        }
         if let Some(term) = self.term.take() {
             self.app.update(cx, |app, _| app.send(Command::CloseTerminal { term }));
         } else if let (Source::Existing { term, .. }, false) = (self.source, self.opening) {
@@ -487,19 +531,20 @@ impl Render for TerminalPane {
         let theme = cx.theme().clone();
         let view = self.view.clone();
         let ordinal = self.ordinal;
+        let observer = self.observer(cx);
         let body = match &self.error {
             Some(error) => crate::ui::empty_state(
                 Icon::new(Lucide::Terminal),
-                "The terminal didn’t start",
+                if observer { "Nothing to watch" } else { "The terminal didn’t start" },
                 error.clone(),
-                Some(
+                (!observer).then(|| {
                     Button::new(("terminal-try-again", ordinal))
                         .outline()
                         .icon(IconName::RefreshCw)
                         .label("Try again")
                         .on_click(cx.listener(|this, _, window, cx| this.restart(window, cx)))
-                        .into_any_element(),
-                ),
+                        .into_any_element()
+                }),
                 cx,
             )
             .into_any_element(),
@@ -514,9 +559,12 @@ impl Render for TerminalPane {
                     let terminal = view.read(cx);
                     let selected = terminal.has_selection();
                     let following = terminal.is_following();
+                    // An observer's paste would be refused at the host:
+                    // it is disabled, and so is what opens or stops a shell.
+                    let read_only = terminal.is_read_only();
                     menu.action_context(terminal.focus_handle(cx))
                         .menu_with_disabled("Copy", Box::new(orbit_terminal::Copy), !selected)
-                        .menu("Paste", Box::new(orbit_terminal::Paste))
+                        .menu_with_disabled("Paste", Box::new(orbit_terminal::Paste), read_only)
                         .menu_with_disabled("Add selection to composer", Box::new(super::AddSelectionToComposer), !selected)
                         .separator()
                         .menu("Select all", Box::new(orbit_terminal::SelectAll))
@@ -524,9 +572,9 @@ impl Render for TerminalPane {
                         .menu_with_disabled("Jump to latest", Box::new(orbit_terminal::ScrollToBottom), following)
                         .menu("Clear", Box::new(orbit_terminal::Clear))
                         .separator()
-                        .menu("Split right", Box::new(SplitRight))
-                        .menu("Split down", Box::new(SplitDown))
-                        .menu("Close terminal", Box::new(CloseTerminal))
+                        .menu_with_disabled("Split right", Box::new(SplitRight), read_only)
+                        .menu_with_disabled("Split down", Box::new(SplitDown), read_only)
+                        .menu(if read_only { "Stop watching" } else { "Close terminal" }, Box::new(CloseTerminal))
                 })
                 .into_any_element(),
         };
@@ -552,14 +600,16 @@ impl Render for TerminalPane {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(div().flex_1().min_w_0().truncate().child(text))
-                        .child(
-                            Button::new(("terminal-restart", ordinal))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::RefreshCw)
-                                .label("Restart")
-                                .on_click(cx.listener(|this, _, window, cx| this.restart(window, cx))),
-                        )
+                        .when(!observer, |el| {
+                            el.child(
+                                Button::new(("terminal-restart", ordinal))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .label("Restart")
+                                    .on_click(cx.listener(|this, _, window, cx| this.restart(window, cx))),
+                            )
+                        })
                         .child(
                             Button::new(("terminal-dismiss", ordinal))
                                 .ghost()
@@ -778,8 +828,18 @@ impl TerminalPanel {
         pane
     }
 
-    /// Focuses the active terminal (opening one when there is none).
+    /// This device may only watch the host's terminals.
+    fn observer(&self, cx: &App) -> bool {
+        self.app.read(cx).read_only()
+    }
+
+    /// Focuses the active terminal (opening one when there is none; an
+    /// observer watches the thread's terminals instead).
     pub(crate) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() && self.observer(cx) {
+            self.watch_thread_terminals(window, cx);
+            return;
+        }
         if self.tabs.is_empty() {
             self.new_terminal(&NewTerminal, window, cx);
             return;
@@ -791,8 +851,44 @@ impl TerminalPanel {
         }
     }
 
+    /// A read-only device's panel: the host's terminals of this thread,
+    /// each watched in a tab of its own, or a pane that says there is none
+    /// (an observer opens no shell).
+    fn watch_thread_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self.app.update(cx, |app, cx| app.call(Command::Host(HostCommand::Terminals), cx));
+        let thread = self.thread;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.tabs.is_empty() {
+                    return;
+                }
+                let kept = match result {
+                    Ok(Reply::Host(HostReply::Terminals(list))) => watched_terminals(list, thread),
+                    _ => Vec::new(),
+                };
+                if kept.is_empty() {
+                    // Says why, in the pane (its open fails with OBSERVER_ONLY).
+                    let pane = this.new_pane(Source::New, window, cx);
+                    let sizes = cx.new(|_| ResizableState::default());
+                    this.tabs.push(Tab { arrange: Arrange::SideBySide, panes: vec![pane.clone()], sizes });
+                    this.activate(&pane, window, cx);
+                    return;
+                }
+                this.restore(Layout::default(), kept, window, cx);
+                if let Some(pane) = this.active_pane().cloned() {
+                    this.activate(&pane, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Types `text` into the active terminal (opening one first).
     pub(crate) fn type_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.observer(cx) {
+            return;
+        }
         if self.tabs.is_empty() {
             self.new_terminal(&NewTerminal, window, cx);
         }
@@ -823,6 +919,9 @@ impl TerminalPanel {
     }
 
     fn split(&mut self, arrange: Arrange, window: &mut Window, cx: &mut Context<Self>) {
+        if self.observer(cx) {
+            return;
+        }
         let Some(ix) = self.active_tab() else {
             self.new_terminal(&NewTerminal, window, cx);
             return;
@@ -849,6 +948,9 @@ impl TerminalPanel {
     }
 
     pub(crate) fn new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        if self.observer(cx) {
+            return;
+        }
         let pane = self.new_pane(Source::New, window, cx);
         let at = self.active_tab().map_or(self.tabs.len(), |ix| ix + 1);
         self.tabs.insert(at, Tab { arrange: Arrange::SideBySide, panes: vec![pane.clone()], sizes: cx.new(|_| ResizableState::default()) });
@@ -862,8 +964,9 @@ impl TerminalPanel {
     }
 
     fn close_pane(&mut self, pane: Entity<TerminalPane>, window: &mut Window, cx: &mut Context<Self>) {
-        // Settings › General › Confirmations: a shell that still runs asks.
-        let live = pane.read(cx).term.is_some() && pane.read(cx).exited.is_none();
+        // Settings › General › Confirmations: a shell that still runs asks
+        // (not an observer's: it only stops watching).
+        let live = pane.read(cx).term.is_some() && pane.read(cx).exited.is_none() && !self.observer(cx);
         if live && crate::settings::get(cx).general.confirm_terminal_close {
             use gpui_kit::component::WindowExt as _;
             let this = cx.weak_entity();
@@ -1023,6 +1126,15 @@ impl TerminalPanel {
                     let _ = panel.update(cx, |panel, cx| panel.run(action.as_ref(), window, cx));
                 })
         };
+        if self.observer(cx) {
+            // Watching only: no shells to open; closing stops watching.
+            return h_flex()
+                .gap_0p5()
+                .when(!self.tabs.is_empty(), |el| {
+                    el.child(button("terminal-close", Icon::new(IconName::Close), "Stop watching", Box::new(CloseTerminal), true))
+                })
+                .into_any_element();
+        }
         h_flex()
             .gap_0p5()
             .child(button("terminal-split-right", Icon::new(Lucide::SquareSplitHorizontal), "Split right", Box::new(SplitRight), right))
@@ -1548,6 +1660,14 @@ impl ThreadView {
 /// one runs, else the title the shell set, else the shell (`zsh`), else
 /// "Terminal N". Shells on Windows title the window with their own
 /// executable's path, which says nothing.
+/// The terminals a read-only device watches for `thread`: the host's
+/// sessions bound to it, oldest first.
+pub(crate) fn watched_terminals(mut sessions: Vec<TermSession>, thread: ThreadId) -> Vec<TermSession> {
+    sessions.retain(|s| s.thread == Some(thread));
+    sessions.sort_by_key(|s| s.term);
+    sessions
+}
+
 pub(crate) fn pane_label(title: Option<&str>, process: Option<&str>, shell: Option<&str>, ordinal: usize) -> String {
     let running = process.filter(|p| !p.is_empty() && Some(*p) != shell);
     if let Some(program) = running {
@@ -1574,7 +1694,7 @@ mod tests {
     use gpui_kit::{KeyContext, Keystroke, TestAppContext};
     use orbit_proto::TermId;
 
-    use super::{Arrange, Layout, PrintedPath, bind_keys, resolve_printed_path};
+    use super::{Arrange, Layout, PrintedPath, bind_keys, resolve_printed_path, watched_terminals};
 
     #[test]
     fn printed_paths_open_in_the_thread_folder_or_outside() {
@@ -1658,5 +1778,150 @@ mod tests {
         for (key, action) in kept {
             assert_eq!(resolve(key, cx).first().map(String::as_str), Some(action), "{key}");
         }
+    }
+
+    #[test]
+    fn an_observer_watches_the_threads_terminals_oldest_first() {
+        let session = |term: u64, thread: Option<u64>| orbit_proto::TermSession {
+            term: TermId(term),
+            thread: thread.map(orbit_proto::ThreadId),
+            cwd: String::new(),
+            cols: 80,
+            rows: 24,
+            sleeping: false,
+            busy: false,
+            process: String::new(),
+            restored: false,
+        };
+        let watched = watched_terminals(vec![session(5, Some(1)), session(2, Some(2)), session(3, Some(1)), session(4, None)], orbit_proto::ThreadId(1));
+        assert_eq!(watched.iter().map(|s| s.term).collect::<Vec<_>>(), vec![TermId(3), TermId(5)]);
+    }
+}
+
+#[cfg(test)]
+mod observer_tests {
+    //! A read-only device's terminal panel on a real engine: it watches the
+    //! thread's terminal and sends nothing to it.
+    use std::time::Duration;
+
+    use gpui_kit::{AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, TestAppContext, Window, WindowOptions, div};
+    use orbit_core::{EngineHandle, EngineOptions};
+    use orbit_net::Backend;
+    use orbit_net::remote::{HostEntry, HostsFile};
+    use orbit_proto::*;
+
+    use super::{NewTerminal, SplitRight, TerminalPanel};
+    use crate::app_state::{AppState, Connection};
+
+    struct Host {
+        panel: Entity<TerminalPanel>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.panel.clone())
+        }
+    }
+
+    fn until(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn call(cx: &mut TestAppContext, app: &Entity<AppState>, command: Command) -> Result<Reply, String> {
+        let task = app.update(cx, |app, cx| app.call(command, cx));
+        let got = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let sink = got.clone();
+        cx.update(|cx| cx.spawn(async move |_| *sink.borrow_mut() = Some(task.await)).detach());
+        until(cx, "the reply", |_| got.borrow().is_some());
+        got.borrow_mut().take().unwrap()
+    }
+
+    fn written(cx: &mut TestAppContext, app: &Entity<AppState>, term: TermId) -> String {
+        match call(cx, app, Command::ReadTerminal { term, max_bytes: 0 }) {
+            Ok(Reply::TerminalTail { data, .. }) => String::from_utf8_lossy(&data).into_owned(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_read_only_device_watches_without_typing_pasting_or_resizing(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            orbit_terminal::init(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let engine = EngineHandle::start(EngineOptions { data_dir: dir.path().join("engine"), probe_providers: false }).unwrap();
+        let first = Connection { entry: HostEntry::local(), backend: Backend::Local(engine), host: None, link: None, fallback: None };
+        let app = cx.new(|cx| AppState::new(first, HostsFile::default(), dir.path().join("client"), cx));
+
+        // The owner's terminal, on the host.
+        let Ok(Reply::Thread(thread)) = call(cx, &app, Command::CreateThread { project: None, config: ThreadConfig::default(), worktree: false }) else {
+            panic!("no thread")
+        };
+        let cwd = dir.path().display().to_string();
+        let opened = call(cx, &app, Command::Host(HostCommand::AttachTerminal { thread, cwd: cwd.clone(), cols: 90, rows: 25, wake: true }));
+        let Ok(Reply::Host(HostReply::Terminal { session, .. })) = opened else { panic!("{opened:?}") };
+        let term = session.term;
+        call(cx, &app, Command::Host(HostCommand::TerminalReady { term })).unwrap();
+        call(cx, &app, Command::TerminalInput { term, data: b"echo orbit-owner\r".to_vec() }).unwrap();
+        until(cx, "the owner's output", |cx| written(cx, &app, term).contains("orbit-owner\r\n"));
+
+        // This device may only watch.
+        app.update(cx, |app, _| app.set_read_only_for_test(true));
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |_, cx| {
+                let panel = cx.new(|cx| TerminalPanel::new(app.clone(), thread, cwd.clone(), cx));
+                cx.new(|_| Host { panel })
+            })
+            .unwrap()
+        });
+        let panel = window.update(cx, |host, _, _| host.panel.clone()).unwrap();
+        window.update(cx, |_, window, cx| panel.update(cx, |p, cx| { p.set_open(true, cx); p.focus(window, cx) })).unwrap();
+        until(cx, "the owner's terminal watched", |cx| {
+            panel.read_with(cx, |p, cx| p.active_pane().is_some_and(|pane| pane.read(cx).term == Some(term)))
+        });
+        let pane = panel.read_with(cx, |p, _| p.active_pane().cloned().unwrap());
+        let view = pane.read_with(cx, |p, _| p.view.clone());
+        assert!(view.read_with(cx, |v, _| v.is_read_only()));
+        until(cx, "the scrollback drawn", |cx| {
+            let _ = cx.update_window(window.into(), |_, window, _| window.refresh());
+            view.read_with(cx, |v, _| v.visible_text().contains("orbit-owner"))
+        });
+
+        // No new shells, no splits.
+        window
+            .update(cx, |_, window, cx| {
+                panel.update(cx, |p, cx| {
+                    p.new_terminal(&NewTerminal, window, cx);
+                    p.run(&SplitRight, window, cx);
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(panel.read_with(cx, |p, _| p.pane_count()), 1);
+
+        // Typing and pasting reach nothing; the owner's size stays.
+        window.update(cx, |_, _, cx| view.update(cx, |v, cx| v.paste_text("echo orbit-pasted\r", cx))).unwrap();
+        window.update(cx, |_, _, cx| pane.update(cx, |pane, cx| pane.type_text("echo orbit-typed\r", cx))).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let text = written(cx, &app, term);
+        assert!(!text.contains("orbit-pasted") && !text.contains("orbit-typed"), "{text}");
+        let Ok(Reply::Host(HostReply::Terminals(list))) = call(cx, &app, Command::Host(HostCommand::Terminals)) else { panic!() };
+        assert_eq!((list[0].cols, list[0].rows), (90, 25), "the observer's screen didn't resize it");
+
+        // Closing stops watching; the terminal keeps running.
+        window.update(cx, |_, window, cx| panel.update(cx, |p, cx| p.force_close_pane(pane.clone(), window, cx))).unwrap();
+        cx.run_until_parked();
+        let Ok(Reply::Host(HostReply::Terminals(list))) = call(cx, &app, Command::Host(HostCommand::Terminals)) else { panic!() };
+        assert_eq!(list.iter().map(|s| s.term).collect::<Vec<_>>(), vec![term]);
+        call(cx, &app, Command::CloseTerminal { term }).unwrap();
     }
 }

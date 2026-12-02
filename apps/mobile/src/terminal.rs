@@ -134,10 +134,12 @@ pub fn terminals_view(thread: u64) -> impl IntoElement {
             }
         });
     };
+    // A read-only phone watches the computer's terminals; it opens none.
+    let read_only = store.core().is_some_and(|core| core.read_only());
     scroll().flex_1().child(
         view()
             .pb_6()
-            .child(view().px_3().py_2().child(text_button("New terminal", open_new)))
+            .child(when(move || !read_only, move || view().px_3().py_2().child(text_button("New terminal", open_new))))
             .child(when(move || error.with(Option::is_some), move || caption(move || error.get().unwrap_or_default()).px_4()))
             .child(section_title("On the computer"))
             .child(when(move || list.with(Vec::is_empty), || caption("No terminals are open.").px_4()))
@@ -179,7 +181,10 @@ const KEYS: [(&str, TermKey); 10] = [
 /// One terminal, live.
 pub fn terminal_view(term: u64) -> impl IntoElement {
     let store = Store::get();
-    let watch_only = signal(false);
+    // A read-only phone only watches: no typing, pasting or keys, and its
+    // screen doesn't resize the computer's terminal.
+    let read_only = store.core().is_some_and(|core| core.read_only());
+    let watch_only = signal(read_only);
     let app_cursor = Rc::new(Cell::new(false));
     let cursor_mode = app_cursor.clone();
     provide_context(TerminalEmulatorFactory::new(move |size, scrollback| {
@@ -234,8 +239,11 @@ pub fn terminal_view(term: u64) -> impl IntoElement {
                 .gap_2()
                 .child(caption(move || if store.terminal_ended.get() { "The program ended." } else { "" }).flex_1())
                 .child(
-                    when(move || watch_only.get(), move || text_button("Type", move || watch_only.set(false)))
-                        .otherwise(move || text_button("Watch only", move || watch_only.set(true))),
+                    when(move || read_only, || caption("Watching: this phone can’t type here."))
+                        .otherwise(move || {
+                            when(move || watch_only.get(), move || text_button("Type", move || watch_only.set(false)))
+                                .otherwise(move || text_button("Watch only", move || watch_only.set(true)))
+                        }),
                 ),
         )
         .child(

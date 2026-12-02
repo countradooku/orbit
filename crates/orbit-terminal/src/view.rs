@@ -150,6 +150,10 @@ pub struct TerminalView {
     search: Option<Search>,
     /// Shows the live screen (not scrolled back).
     following: bool,
+    /// An observer's view: nothing reaches the program (keys, pastes,
+    /// mouse reports, replies to its queries); the user can still scroll,
+    /// select, copy and find.
+    read_only: bool,
     focused: bool,
     cursor_visible: bool,
     blink_epoch: usize,
@@ -191,6 +195,7 @@ impl TerminalView {
             title: None,
             search: None,
             following: true,
+            read_only: false,
             focused: false,
             cursor_visible: true,
             blink_epoch: 0,
@@ -227,6 +232,23 @@ impl TerminalView {
     pub fn alt_is_meta(mut self, alt_is_meta: bool) -> Self {
         self.alt_is_meta = alt_is_meta;
         self
+    }
+
+    /// Makes the view an observer's (`true`): it sends nothing to the
+    /// program, so typing, pasting and mouse reports do nothing and the
+    /// pointer always selects text. The owner keeps answering the program.
+    pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
+        if self.read_only != read_only {
+            self.read_only = read_only;
+            self.reported_button = None;
+            self.last_reported_cell = None;
+            cx.notify();
+        }
+    }
+
+    /// Whether the view only observes ([`TerminalView::set_read_only`]).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Parses program output and redraws once for the whole batch.
@@ -502,7 +524,7 @@ impl TerminalView {
 
     /// Bytes typed or pasted by the user: follow the live screen again.
     fn send_user_input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        if bytes.is_empty() {
+        if bytes.is_empty() || self.read_only {
             return;
         }
         if self.term.grid().display_offset() != 0 {
@@ -511,15 +533,22 @@ impl TerminalView {
         self.term.selection = None;
         self.restart_blink(cx);
         self.sync_following(cx);
-        cx.emit(TerminalEvent::Input(bytes));
+        self.emit_input(bytes, cx);
         cx.notify();
+    }
+
+    /// Bytes for the program, unless the view only observes.
+    fn emit_input(&self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if !self.read_only {
+            cx.emit(TerminalEvent::Input(bytes));
+        }
     }
 
     fn drain_term_events(&mut self, cx: &mut Context<Self>) {
         let events = std::mem::take(&mut *self.listener.0.borrow_mut());
         for event in events {
             match event {
-                TermEvent::PtyWrite(text) => cx.emit(TerminalEvent::Input(text.into_bytes())),
+                TermEvent::PtyWrite(text) => self.emit_input(text.into_bytes(), cx),
                 TermEvent::Title(title) => {
                     if self.title.as_deref() != Some(&title) {
                         self.title = Some(title.clone());
@@ -534,12 +563,12 @@ impl TerminalView {
                 TermEvent::ClipboardStore(_, text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
                 TermEvent::ClipboardLoad(_, format) => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        cx.emit(TerminalEvent::Input(format(&text).into_bytes()));
+                        self.emit_input(format(&text).into_bytes(), cx);
                     }
                 }
                 TermEvent::ColorRequest(ix, format) => {
                     let rgb = Palette::from_theme(cx.theme()).rgb_for_index(ix, self.term.colors());
-                    cx.emit(TerminalEvent::Input(format(rgb).into_bytes()));
+                    self.emit_input(format(rgb).into_bytes(), cx);
                 }
                 TermEvent::TextAreaSizeRequest(format) => {
                     let (cell_width, cell_height) = self.geometry.map_or((0, 0), |g| {
@@ -551,7 +580,7 @@ impl TerminalView {
                         cell_width,
                         cell_height,
                     };
-                    cx.emit(TerminalEvent::Input(format(size).into_bytes()));
+                    self.emit_input(format(size).into_bytes(), cx);
                 }
                 TermEvent::Bell => cx.emit(TerminalEvent::Bell),
                 TermEvent::CursorBlinkingChange => self.restart_blink(cx),
@@ -594,7 +623,7 @@ impl TerminalView {
         self.term.is_focused = focused;
         if self.term.mode().contains(TermMode::FOCUS_IN_OUT) {
             let report: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
-            cx.emit(TerminalEvent::Input(report.to_vec()));
+            self.emit_input(report.to_vec(), cx);
         }
         if !focused {
             self.hovered_link = None;
@@ -653,11 +682,19 @@ impl TerminalView {
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
+        let m = &keystroke.modifiers;
+        if self.read_only {
+            // Only Ctrl+C copies; every other key is left to the app.
+            if keystroke.key == "c" && m.control && !m.shift && !m.alt && self.has_selection() {
+                self.copy_selection(cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         // AltGr and similar: the layout's character wins over the modifiers.
         if event.prefer_character_input && keystroke.key_char.is_some() {
             return;
         }
-        let m = &keystroke.modifiers;
         if keystroke.key == "c" && m.control && !m.shift && !m.alt && self.has_selection() {
             self.copy_selection(cx);
             self.term.selection = None;
@@ -702,7 +739,7 @@ impl TerminalView {
             self.refresh_find();
             cx.emit(TerminalEvent::FindChanged);
         }
-        cx.emit(TerminalEvent::Input(b"\x0c".to_vec()));
+        self.emit_input(b"\x0c".to_vec(), cx);
         cx.notify();
     }
 
@@ -730,11 +767,11 @@ impl TerminalView {
     pub(crate) fn mouse_down(&mut self, event: &MouseDownEvent, geometry: &Geometry, cx: &mut Context<Self>) {
         let (col, row, side) = geometry.cell_at(event.position);
         let mode = *self.term.mode();
-        if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift {
+        if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift && !self.read_only {
             if let Some(bytes) = report(MouseAction::Press(event.button), col, row, event.modifiers, mode) {
                 self.reported_button = Some(event.button);
                 self.last_reported_cell = Some((col, row));
-                cx.emit(TerminalEvent::Input(bytes));
+                self.emit_input(bytes, cx);
             }
             return;
         }
@@ -767,12 +804,12 @@ impl TerminalView {
     pub(crate) fn mouse_move(&mut self, event: &MouseMoveEvent, geometry: &Geometry, cx: &mut Context<Self>) {
         let (col, row, side) = geometry.cell_at(event.position);
         let mode = *self.term.mode();
-        if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift && !self.selecting {
+        if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift && !self.selecting && !self.read_only {
             if self.last_reported_cell != Some((col, row))
                 && let Some(bytes) = report(MouseAction::Move(self.reported_button), col, row, event.modifiers, mode)
             {
                 self.last_reported_cell = Some((col, row));
-                cx.emit(TerminalEvent::Input(bytes));
+                self.emit_input(bytes, cx);
             }
             return;
         }
@@ -808,7 +845,7 @@ impl TerminalView {
         if let Some(button) = self.reported_button.take() {
             let (col, row, _) = geometry.cell_at(event.position);
             if let Some(bytes) = report(MouseAction::Release(button), col, row, event.modifiers, *self.term.mode()) {
-                cx.emit(TerminalEvent::Input(bytes));
+                self.emit_input(bytes, cx);
             }
             return;
         }
@@ -832,10 +869,13 @@ impl TerminalView {
         let mode = *self.term.mode();
         let (col, row, _) = geometry.cell_at(event.position);
         let count = lines.unsigned_abs().min(64) as usize;
-        if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift {
+        if self.read_only {
+            // An observer scrolls its own scrollback, never the program.
+            self.scroll_to(Scroll::Delta(lines), cx);
+        } else if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift {
             let action = if lines > 0 { MouseAction::WheelUp } else { MouseAction::WheelDown };
             if let Some(one) = report(action, col, row, event.modifiers, mode) {
-                cx.emit(TerminalEvent::Input(one.repeat(count)));
+                self.emit_input(one.repeat(count), cx);
             }
         } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) && !event.modifiers.shift {
             // Full-screen programs without mouse support scroll by arrow keys.
@@ -846,7 +886,7 @@ impl TerminalView {
                 (false, true) => b"\x1bOB",
                 (false, false) => b"\x1b[B",
             };
-            cx.emit(TerminalEvent::Input(key.repeat(count)));
+            self.emit_input(key.repeat(count), cx);
         } else {
             self.scroll_to(Scroll::Delta(lines), cx);
         }

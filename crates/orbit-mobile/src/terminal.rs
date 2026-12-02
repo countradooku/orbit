@@ -359,18 +359,34 @@ impl OrbitCore {
         }
     }
 
-    /// Sends typed bytes to a terminal.
+    /// The computer lets this phone read and triage only: its terminals
+    /// can be watched, never typed or pasted into, resized or closed.
+    pub fn read_only(&self) -> bool {
+        self.inner.lock().view.state.read_only
+    }
+
+    /// Sends typed bytes to a terminal; nothing on a read-only phone.
     pub fn terminal_input(&self, term: u64, data: Vec<u8>) {
+        if self.read_only() {
+            return;
+        }
         self.inner.send_command(Command::TerminalInput { term: TermId(term), data }, "Couldn’t type in the terminal");
     }
 
     /// Tells the host the terminal's new size.
     pub fn resize_terminal(&self, term: u64, cols: u16, rows: u16) {
+        // A watching screen never resizes the owner's terminal.
+        if self.read_only() {
+            return;
+        }
         self.inner.send_command(Command::ResizeTerminal { term: TermId(term), cols, rows }, "");
     }
 
     /// Ends a terminal on the host.
     pub fn close_terminal(&self, term: u64) {
+        if self.read_only() {
+            return;
+        }
         self.inner.send_command(Command::CloseTerminal { term: TermId(term) }, "Couldn’t close the terminal");
     }
 }

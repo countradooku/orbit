@@ -183,6 +183,10 @@ pub use workspace::*;
 /// shared host (`ShareCommand::Serve`, `ShareStatus::serve_url`,
 /// `serve_busy` and `serve_error`, with `HostReply::Share` boxed); it
 /// leaves the number to the merge.
+/// The terminal observers and drag out package adds watching a terminal
+/// without taking it over (`HostCommand::ObserveTerminal`, allowed for a
+/// read-only device with `TerminalReady`); it leaves the number to the
+/// merge.
 pub const PROTOCOL_VERSION: u16 = 48;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
