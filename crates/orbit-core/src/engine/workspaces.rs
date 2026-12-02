@@ -148,6 +148,7 @@ impl Orchestrator {
             }),
             WorkspaceCommand::SetAccess { project, access } => self.set_project_access(project, access).into(),
             WorkspaceCommand::NewProject { parent, name } => self.new_project(parent, name),
+            WorkspaceCommand::WorktreeSize { path } => self.worktree_size(path),
         }
     }
 
@@ -332,10 +333,7 @@ impl Orchestrator {
         let mut env = Vec::new();
         let project = thread.project.and_then(|p| self.store.project(p));
         if let Some(port) = thread.workspace.port_base {
-            let count = project.and_then(|p| self.store.project_config(p.id)).map_or(0, |c| c.ports);
-            env.push(("PORT".into(), port.to_string()));
-            env.push(("ORBIT_PORT_BASE".into(), port.to_string()));
-            env.push(("ORBIT_PORT_COUNT".into(), if count == 0 { 10 } else { count }.to_string()));
+            env.extend(self.port_env(thread.project, port));
         }
         if let Some(worktree) = &thread.workspace.worktree {
             env.push(("ORBIT_WORKTREE".into(), worktree.clone()));
@@ -353,9 +351,70 @@ impl Orchestrator {
         env
     }
 
+    // ── Ports ────────────────────────────────────────────────────────────
+    //
+    // Every thread has a block of ports, not only those in a worktree: a
+    // worktree's comes from the git registry, and a thread in the project's
+    // checkout (or with no project) gets one of its own, kept on the thread
+    // (`Workspace::port_base`), so two threads' dev servers never collide.
+
+    /// `PORT`, `ORBIT_PORT_BASE` and `ORBIT_PORT_COUNT` for a block at `port`.
+    pub(crate) fn port_env(&self, project: Option<ProjectId>, port: u16) -> [(String, String); 3] {
+        [
+            ("PORT".into(), port.to_string()),
+            ("ORBIT_PORT_BASE".into(), port.to_string()),
+            ("ORBIT_PORT_COUNT".into(), self.port_count(project).to_string()),
+        ]
+    }
+
+    /// How many ports a thread of `project` holds: the project's own count,
+    /// else the configured block size.
+    pub(crate) fn port_count(&self, project: Option<ProjectId>) -> u16 {
+        match project.and_then(|p| self.store.project_config(p)).map_or(0, |c| c.ports) {
+            0 => self.git.port_block(),
+            n => n,
+        }
+    }
+
+    /// The port blocks threads hold (`base`, `count`), but `except`'s.
+    pub(crate) fn thread_port_blocks(&self, except: Option<ThreadId>) -> Vec<(u16, u16)> {
+        self.store
+            .threads()
+            .filter(|t| Some(t.id) != except)
+            .filter_map(|t| Some((t.workspace.port_base?, self.port_count(t.project))))
+            .collect()
+    }
+
+    /// A free block for a new thread of `project` that works outside a
+    /// worktree; `None` (logged) when the range is used up.
+    pub(crate) fn new_port_block(&self, project: Option<ProjectId>) -> Option<u16> {
+        let count = self.port_count(project);
+        match self.git.allocate_port_block(Some(count), &self.thread_port_blocks(None)) {
+            Ok((base, _)) => Some(base),
+            Err(err) => {
+                log::warn!("no port block for a new thread: {err}");
+                None
+            }
+        }
+    }
+
+    /// Gives `thread` a port block if it has none (a thread from before
+    /// every thread had one, or one that left its worktree). Not while its
+    /// worktree is being made: that brings its own.
+    pub(crate) fn ensure_ports(&mut self, thread: ThreadId) {
+        let Some(t) = self.store.thread(thread) else { return };
+        if t.workspace.port_base.is_some() || (t.status == ThreadStatus::Starting && t.workspace.worktree.is_none()) {
+            return;
+        }
+        if let Some(port) = self.new_port_block(t.project) {
+            self.update_thread(thread, |t| t.workspace.port_base = Some(port));
+        }
+    }
+
     // ── Run targets ──────────────────────────────────────────────────────
 
     fn run_target(&mut self, thread_id: ThreadId, name: String, cols: u16, rows: u16) -> CommandResult {
+        self.ensure_ports(thread_id);
         let thread = self.store.thread(thread_id).cloned().ok_or("That thread no longer exists.")?;
         if thread.status == ThreadStatus::Starting && thread.workspace.worktree.is_none() {
             return Err("The thread’s worktree is still being set up.".into());
@@ -380,6 +439,7 @@ impl Orchestrator {
     }
 
     fn open_run_sized(&mut self, thread_id: ThreadId, name: String, command: String, url: Option<String>, size: TermSize) -> Result<TargetRun, String> {
+        self.ensure_ports(thread_id);
         let thread = self.store.thread(thread_id).cloned().ok_or("That thread no longer exists.")?;
         // Running again restarts.
         self.stop_run(thread_id, &name);

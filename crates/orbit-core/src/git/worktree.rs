@@ -53,6 +53,10 @@ pub struct WorktreeExtras {
     pub include: Vec<String>,
     /// Ports to reserve; `None` uses the configured block size.
     pub ports: Option<u16>,
+    /// Port blocks (`base`, `count`; a count of 0 is the configured block
+    /// size) held outside the registry, by threads that work in a project's
+    /// own checkout: the new worktree's block avoids them too.
+    pub reserved: Vec<(u16, u16)>,
 }
 
 /// A worktree Orbit created, as persisted in `<data>/worktrees.json`.
@@ -289,7 +293,9 @@ impl Git {
             let _guard = self.inner.registry.lock().await;
             let mut records = self.load_registry()?;
             records.retain(|r| r.path != path);
-            let (port_base, port_count) = allocate_ports(&self.inner.cfg, extras.ports, &records)?;
+            let mut taken = registry_blocks(&records);
+            taken.extend(extras.reserved.iter().copied());
+            let (port_base, port_count) = allocate_ports(&self.inner.cfg, extras.ports, &taken)?;
             let record = WorktreeRecord {
                 thread: spec.thread,
                 project_root: root.clone(),
@@ -418,6 +424,22 @@ impl Git {
         self.load_registry()
     }
 
+    /// A free block of `ports` ports (`None`: the configured block size) for
+    /// a thread with no worktree of its own, avoiding every worktree's block
+    /// and the `reserved` ones (`base`, `count`; a count of 0 is the
+    /// configured block size). Nothing is recorded here: the caller keeps
+    /// the block (on the thread) and passes it back as reserved.
+    pub fn allocate_port_block(&self, ports: Option<u16>, reserved: &[(u16, u16)]) -> Result<(u16, u16)> {
+        let mut taken = registry_blocks(&self.load_registry()?);
+        taken.extend(reserved.iter().copied());
+        allocate_ports(&self.inner.cfg, ports, &taken)
+    }
+
+    /// The configured number of ports a worktree or thread reserves.
+    pub fn port_block(&self) -> u16 {
+        self.inner.cfg.port_block.max(1)
+    }
+
     /// The worktree registered for a thread.
     pub fn worktree_for(&self, thread: ThreadId) -> Result<Option<WorktreeRecord>> {
         Ok(self.load_registry()?.into_iter().find(|r| r.thread == thread))
@@ -523,21 +545,28 @@ pub async fn disk_usage(path: &Path) -> std::io::Result<u64> {
     .map_err(std::io::Error::other)?
 }
 
-/// The lowest free port block that is also bindable right now.
-fn allocate_ports(cfg: &super::GitConfig, ports: Option<u16>, records: &[WorktreeRecord]) -> Result<(u16, u16)> {
+/// The port blocks worktrees in the registry hold.
+fn registry_blocks(records: &[WorktreeRecord]) -> Vec<(u16, u16)> {
+    records.iter().map(|r| (r.port_base, r.port_count)).collect()
+}
+
+/// The lowest free port block that is also bindable right now; `taken` are
+/// (`base`, `count`) blocks in use, a count of 0 being the configured size.
+fn allocate_ports(cfg: &super::GitConfig, ports: Option<u16>, taken: &[(u16, u16)]) -> Result<(u16, u16)> {
     let block = ports.filter(|p| *p > 0).unwrap_or(cfg.port_block).max(1);
     let mut base = cfg.port_first;
     while u32::from(base) + u32::from(block) - 1 <= u32::from(cfg.port_last) {
         let (lo, hi) = (u32::from(base), u32::from(base) + u32::from(block));
-        let taken = records
-            .iter()
-            .any(|r| lo < u32::from(r.port_base) + u32::from(r.port_count) && u32::from(r.port_base) < hi);
-        if !taken && (base..base + block).all(port_free) {
+        let overlaps = taken.iter().any(|&(b, n)| {
+            let n = if n == 0 { cfg.port_block.max(1) } else { n };
+            lo < u32::from(b) + u32::from(n) && u32::from(b) < hi
+        });
+        if !overlaps && (base..base + block).all(port_free) {
             return Ok((base, block));
         }
         base += block;
     }
-    Err(GitError::Invalid("no free port range left for a new worktree".into()))
+    Err(GitError::Invalid("no free port range left".into()))
 }
 
 fn port_free(port: u16) -> bool {
@@ -695,9 +724,15 @@ mod tests {
         let (a, n) = allocate_ports(&cfg, None, &[]).unwrap();
         assert_eq!(n, 10);
         assert!(a >= 52_000);
-        let (b, _) = allocate_ports(&cfg, None, &[rec(a)]).unwrap();
+        let (b, _) = allocate_ports(&cfg, None, &registry_blocks(&[rec(a)])).unwrap();
         assert!(b >= a + 10);
         let all: Vec<_> = (0..10).map(|i| rec(52_000 + i * 10)).collect();
-        assert!(allocate_ports(&cfg, None, &all).is_err());
+        assert!(allocate_ports(&cfg, None, &registry_blocks(&all)).is_err());
+        // A reserved block with no count is the configured size.
+        let (c, _) = allocate_ports(&cfg, None, &[(a, 0)]).unwrap();
+        assert!(c >= a + 10);
+        let (d, n) = allocate_ports(&cfg, Some(5), &[(a, 3)]).unwrap();
+        assert_eq!(n, 5);
+        assert!(d >= a + 3 || d + 5 <= a);
     }
 }

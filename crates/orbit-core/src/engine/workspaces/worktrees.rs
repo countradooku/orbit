@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use orbit_proto::*;
 
-use super::super::orchestrator::{CommandResult, Deferred, Internal, Orchestrator, worktree_branch};
+use super::super::orchestrator::{CommandResult, Deferred, Internal, Orchestrator, Outcome, worktree_branch};
 use crate::git::{BranchCleanup, NewWorktree, RemoveWorktree, WorktreeExtras, WorktreeState};
 use crate::provider::SessionInput;
 
@@ -100,6 +100,20 @@ pub(crate) fn decide(policy: &WorktreeCleanup, users: &[UserFacts], state: &Work
     Some(reasons[newest])
 }
 
+/// What a new worktree's thread is told about the files copied in from the
+/// checkout (`.worktreeinclude` and the project's shared files): the first
+/// few by name; `None` when there were none.
+pub(crate) fn copied_notice(copied: &[String]) -> Option<String> {
+    const NAMED: usize = 4;
+    let (first, rest) = (copied.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>(), copied.len().saturating_sub(NAMED));
+    match (copied.len(), rest) {
+        (0, _) => None,
+        (1, _) => Some(format!("Copied {} from the project folder (.worktreeinclude).", first[0])),
+        (n, 0) => Some(format!("Copied {n} files from the project folder (.worktreeinclude): {}.", first.join(", "))),
+        (n, more) => Some(format!("Copied {n} files from the project folder (.worktreeinclude): {} and {more} more.", first.join(", "))),
+    }
+}
+
 /// Any policy that removes worktrees by itself is on.
 pub(crate) fn policies_on(policy: &WorktreeCleanup) -> bool {
     policy.inactive_days > 0 || policy.after_settle || policy.after_merge || policy.unchanged_settled || policy.with_thread
@@ -128,7 +142,11 @@ impl Orchestrator {
             ThreadPlace::NewWorktree { base } => {
                 let reply = self.create_thread(Some(project), config, false)?;
                 let Reply::Thread(id) = reply else { return Ok(reply) };
-                self.update_thread(id, |t| t.status = ThreadStatus::Starting);
+                // The worktree brings its own ports.
+                self.update_thread(id, |t| {
+                    t.status = ThreadStatus::Starting;
+                    t.workspace.port_base = None;
+                });
                 let base = base.filter(|b| !b.trim().is_empty()).or_else(|| record.base_branch.clone());
                 self.create_worktree_from(id, record, base);
                 Ok(Reply::Thread(id))
@@ -169,30 +187,41 @@ impl Orchestrator {
     /// runs in a terminal.
     pub(crate) fn spawn_worktree(&mut self, thread: ThreadId, project: Project, branch: String, base: Option<String>, path: Option<PathBuf>) {
         let (git, tx) = (self.git.clone(), self.internal_tx.clone());
-        let config = self.project_config(project.id);
-        let extras = WorktreeExtras {
-            env: config.env.iter().map(|v| (v.name.clone(), v.value.clone())).collect(),
-            include: config.include.clone(),
-            ports: (config.ports > 0).then_some(config.ports),
-        };
+        let extras = self.worktree_extras(project.id, thread);
         self.workspaces.worktrees.setup_pending.insert(thread);
         tokio::spawn(async move {
             let spec = NewWorktree { project_root: PathBuf::from(&project.path), thread, branch, base, path, setup: None };
-            let result = match git.create_worktree_with(spec, extras, &mut |_, _| {}).await {
-                Ok(info) => Ok(Workspace {
-                    branch: Some(info.record.branch.clone()),
-                    worktree: Some(info.record.path.display().to_string()),
-                    port_base: Some(info.record.port_base),
-                }),
-                Err(err) => Err(format!("Couldn’t create the worktree: {err}")),
+            let (result, copied) = match git.create_worktree_with(spec, extras, &mut |_, _| {}).await {
+                Ok(info) => (
+                    Ok(Workspace {
+                        branch: Some(info.record.branch.clone()),
+                        worktree: Some(info.record.path.display().to_string()),
+                        port_base: Some(info.record.port_base),
+                    }),
+                    info.copied,
+                ),
+                Err(err) => (Err(format!("Couldn’t create the worktree: {err}")), Vec::new()),
             };
-            let _ = tx.send(Internal::WorktreeReady { thread, result, setup_log: None });
+            let _ = tx.send(Internal::WorktreeReady { thread, result, setup_log: None, copied });
         });
+    }
+
+    /// What a project adds to every worktree made for `thread`: its
+    /// environment, its shared files (beside `.worktreeinclude`), its port
+    /// count, and the blocks other threads hold (this thread's own goes).
+    pub(crate) fn worktree_extras(&self, project: ProjectId, thread: ThreadId) -> WorktreeExtras {
+        let config = self.project_config(project);
+        WorktreeExtras {
+            env: config.env.iter().map(|v| (v.name.clone(), v.value.clone())).collect(),
+            include: config.include.clone(),
+            ports: (config.ports > 0).then_some(config.ports),
+            reserved: self.thread_port_blocks(Some(thread)),
+        }
     }
 
     /// `Internal::WorktreeReady`: the worktree exists (or failed to). Setup
     /// starts in a terminal; without one, queued messages go out.
-    pub(crate) fn worktree_ready(&mut self, thread: ThreadId, result: Result<Workspace, String>, setup_log: Option<String>) {
+    pub(crate) fn worktree_ready(&mut self, thread: ThreadId, result: Result<Workspace, String>, setup_log: Option<String>, copied: Vec<String>) {
         let in_terminal = self.workspaces.worktrees.setup_pending.remove(&thread);
         if self.workspaces.worktrees.local.remove(&thread) {
             // The thread moved to the checkout meanwhile: this one goes.
@@ -208,6 +237,9 @@ impl Orchestrator {
         match result {
             Ok(workspace) => {
                 self.update_thread(thread, |t| t.workspace = workspace.clone());
+                if let Some(line) = copied_notice(&copied) {
+                    self.notice(thread, NoticeLevel::Info, line);
+                }
                 let setup = self.setup_script(thread);
                 if in_terminal && setup.is_some() {
                     if let Err(message) = self.start_setup(thread) {
@@ -313,6 +345,8 @@ impl Orchestrator {
             self.watch_workspace(thread);
         }
         self.setup_finished(thread);
+        // Out of the worktree, out of its ports: a block of its own.
+        self.ensure_ports(thread);
         Ok(Reply::Done)
     }
 
@@ -551,6 +585,20 @@ impl Orchestrator {
     }
 
     // ── Listing ──────────────────────────────────────────────────────────
+
+    /// `WorkspaceCommand::WorktreeSize`: only a worktree a thread works in
+    /// or one Orbit made, so it can't measure any folder it is handed.
+    pub(crate) fn worktree_size(&self, path: String) -> Outcome {
+        let known = self.store.threads().any(|t| t.workspace.worktree.as_deref() == Some(path.as_str()))
+            || self.git.worktrees().unwrap_or_default().iter().any(|r| r.path == Path::new(&path));
+        if !known {
+            return Outcome::Ready(Err("That folder isn’t a worktree Orbit knows.".into()));
+        }
+        Outcome::Deferred(Box::pin(async move {
+            let bytes = crate::git::disk_usage(Path::new(&path)).await.map_err(|e| format!("Couldn’t measure the worktree: {e}"))?;
+            Ok(Reply::Workspace(WorkspaceReply::Size(bytes)))
+        }))
+    }
 
     /// `WorkspaceCommand::Worktrees`.
     pub(crate) fn list_worktrees(&self, project: Option<ProjectId>) -> Deferred {

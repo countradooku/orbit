@@ -120,6 +120,8 @@ impl Orchestrator {
             updated_ms: now,
             parent,
             status: if worktree { ThreadStatus::Starting } else { ThreadStatus::Idle },
+            // A worktree brings its own ports.
+            workspace: Workspace { port_base: if worktree { None } else { self.new_port_block(project) }, ..Default::default() },
             ..Default::default()
         };
         let id = thread.id;

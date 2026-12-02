@@ -193,11 +193,12 @@ fn run_targets_start_report_their_exit_and_stop() {
     let Reply::TerminalTail { info, .. } = h.call(Command::ReadTerminal { term, max_bytes: 0 }) else { panic!() };
     assert_eq!(info.command, quick);
 
-    // Without a worktree there is no port, so no address either.
+    // Every thread has ports, a worktree or not: the address has its own.
     let Ok(WorkspaceReply::Run(run)) = workspace(&h, WorkspaceCommand::Run { thread, target: "Server".into(), cols: 80, rows: 24 }) else {
         panic!()
     };
-    assert_eq!(run.url, None);
+    let port = h.thread(thread).workspace.port_base.expect("a port block");
+    assert_eq!(run.url, Some(format!("http://localhost:{port}")));
     let first = run.term;
     // Running again restarts it.
     let Ok(WorkspaceReply::Run(again)) = workspace(&h, WorkspaceCommand::Run { thread, target: "Server".into(), cols: 80, rows: 24 })

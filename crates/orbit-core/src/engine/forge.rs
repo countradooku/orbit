@@ -404,12 +404,13 @@ impl Orchestrator {
 
     fn spawn_branch_worktree(&mut self, thread: ThreadId, project: Project, plan: BranchPlan) {
         let (git, tx) = (self.git.clone(), self.internal_tx.clone());
+        let extras = self.worktree_extras(project.id, thread);
         tokio::spawn(async move {
             let root = PathBuf::from(&project.path);
             for args in &plan.prepare {
                 if let Err(e) = git.git(&root, args).await {
                     let message = format!("Couldn’t fetch the branch: {e}");
-                    let _ = tx.send(Internal::WorktreeReady { thread, result: Err(message), setup_log: None });
+                    let _ = tx.send(Internal::WorktreeReady { thread, result: Err(message), setup_log: None, copied: Vec::new() });
                     return;
                 }
             }
@@ -428,13 +429,15 @@ impl Orchestrator {
                 path: None,
                 setup: project.scripts.setup.clone(),
             };
-            let (result, setup_log) = match git.create_worktree(spec, &mut on_output).await {
+            let mut copied = Vec::new();
+            let (result, setup_log) = match git.create_worktree_with(spec, extras, &mut on_output).await {
                 Ok(info) => {
                     if let Some(upstream) = &plan.upstream {
                         let _ = git.git(&info.record.path, ["branch", "--set-upstream-to", upstream.as_str()]).await;
                     }
                     let failed = info.setup.as_ref().is_some_and(|s| s.code != Some(0));
                     let setup_log = info.setup.as_ref().map(|s| s.tail.clone()).filter(|_| failed);
+                    copied = info.copied.clone();
                     let workspace = Workspace {
                         branch: Some(info.record.branch.clone()),
                         worktree: Some(info.record.path.display().to_string()),
@@ -444,7 +447,7 @@ impl Orchestrator {
                 }
                 Err(err) => (Err(format!("Couldn’t create the worktree: {err}")), None),
             };
-            let _ = tx.send(Internal::WorktreeReady { thread, result, setup_log });
+            let _ = tx.send(Internal::WorktreeReady { thread, result, setup_log, copied });
         });
     }
 

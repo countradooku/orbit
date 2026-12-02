@@ -376,6 +376,10 @@ pub enum WorkspaceCommand {
     /// (see [`new_project_name_error`]) or the folder exists and is not
     /// empty. Replies [`crate::Reply::Project`].
     NewProject { parent: String, name: String },
+    /// Bytes a worktree a thread works in (or one Orbit made and kept)
+    /// takes on disk, files only, links not followed. Refused for any other
+    /// folder. Replies [`WorkspaceReply::Size`].
+    WorktreeSize { path: String },
 }
 
 /// Why `name` can’t be a new project’s folder, if it can’t: what
@@ -529,6 +533,8 @@ pub enum WorkspaceReply {
     Repos(Vec<FoundRepo>),
     Tried(Box<TriedCommand>),
     Contents(Box<ContentResults>),
+    /// Bytes on disk ([`WorkspaceCommand::WorktreeSize`]).
+    Size(u64),
 }
 
 /// Replaces `$PORT` / `${PORT}` in a target's address with the worktree's
