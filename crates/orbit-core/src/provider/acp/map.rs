@@ -540,7 +540,7 @@ pub fn outcome(stop_reason: &str) -> (crate::provider::TurnOutcome, Option<&'sta
 pub fn pick_option(options: &[(String, String)], decision: &Decision) -> Option<String> {
     let find = |kind: &str| options.iter().find(|(_, k)| k == kind).map(|(id, _)| id.clone());
     match decision {
-        Decision::Allow | Decision::Answer { .. } => find("allow_once").or_else(|| find("allow_always")),
+        Decision::Allow | Decision::Answer { .. } | Decision::AnswerWith { .. } | Decision::Secret { .. } | Decision::Link { .. } => find("allow_once").or_else(|| find("allow_always")),
         Decision::AllowForSession | Decision::AllowAlways => find("allow_always").or_else(|| find("allow_once")),
         Decision::Deny { .. } => find("reject_once").or_else(|| find("reject_always")),
         // Cancelled: the spec's answer when the user stops.

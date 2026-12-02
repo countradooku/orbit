@@ -354,6 +354,10 @@ pub enum AgentEvent {
     /// and after in tokens (0 when not reported), and whether it did so on
     /// its own. Becomes a [`Lifecycle::Compacted`] row.
     Compacted { before: u64, after: u64, auto: bool },
+    /// The request `provider_ref` raised just before comes from the
+    /// subagent the task call `task` started (Claude Code's subagents ask
+    /// through their parent): the parent's request card names it.
+    RequestFrom { provider_ref: String, task: String },
 }
 
 /// The engine's handle on one running session.

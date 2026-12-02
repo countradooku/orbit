@@ -1335,6 +1335,9 @@ fn tool_json(kind: &RequestKind) -> String {
         RequestKind::Tool { name, input } => format!("{{\"kind\":\"tool\",\"name\":{},\"input\":{}}}", json_str(name), json_str(input)),
         RequestKind::Question { question, .. } => format!("{{\"kind\":\"question\",\"question\":{}}}", json_str(question)),
         RequestKind::Plan { plan } => format!("{{\"kind\":\"plan\",\"plan\":{}}}", json_str(plan)),
+        // A plugin sees what is asked for, never a value.
+        RequestKind::Secret { name, prompt } => format!("{{\"kind\":\"secret\",\"name\":{},\"prompt\":{}}}", json_str(name), json_str(prompt)),
+        RequestKind::Link { machine, reason } => format!("{{\"kind\":\"link\",\"machine\":{},\"reason\":{}}}", json_str(machine), json_str(reason)),
     }
 }
 

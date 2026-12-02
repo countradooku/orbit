@@ -532,6 +532,9 @@ pub struct Parser {
     /// result only says they started, and `task_notification` ends them.
     background: HashSet<String>,
     requests: HashMap<String, Pending>,
+    /// Tool calls subagents made, by id → the task call that started the
+    /// subagent: a permission request for one comes from that subagent.
+    subagent_calls: HashMap<String, String>,
     started_prompts: HashSet<String>,
     last_assistant: Option<String>,
     total_cost: f64,
@@ -564,6 +567,7 @@ impl Parser {
             tools: HashMap::new(),
             background: HashSet::new(),
             requests: HashMap::new(),
+            subagent_calls: HashMap::new(),
             started_prompts: HashSet::new(),
             last_assistant: None,
             total_cost: 0.0,
@@ -794,6 +798,12 @@ impl Parser {
         if let Some(parent) = &f.parent_tool_use_id {
             // A subagent's step: show it as progress of the parent task.
             for b in msg.content.iter().filter(|b| b.ty == "tool_use") {
+                if let Some(call) = b.id.as_deref() {
+                    if self.subagent_calls.len() >= 4096 {
+                        self.subagent_calls.clear();
+                    }
+                    self.subagent_calls.insert(call.to_owned(), parent.to_string());
+                }
                 let name = b.name.as_deref().unwrap_or_default();
                 let input = b.input.as_ref().map(|i| i.as_raw_str()).unwrap_or("{}");
                 let call = tools::tool_call(b.id.as_deref().unwrap_or_default(), name, input, &self.cwd);
@@ -1313,6 +1323,9 @@ impl Parser {
             };
             let choices = if tool == "ExitPlanMode" { Vec::new() } else { permission_choices(&pending) };
             out.events.push(AgentEvent::Request { provider_ref: id.to_owned(), kind, choices });
+            if let Some(task) = pending.tool_use_id.as_deref().and_then(|call| self.subagent_calls.get(call)) {
+                out.events.push(AgentEvent::RequestFrom { provider_ref: id.to_owned(), task: task.clone() });
+            }
         }
         self.requests.insert(id.to_owned(), pending);
     }
@@ -1379,14 +1392,21 @@ impl Parser {
                     }
                     return true;
                 }
-                Decision::Answer { text } => {
+                // The engine turns attachments into text before a session
+                // sees the answer; read the text if one arrives as is.
+                Decision::Answer { text } | Decision::AnswerWith { text, .. } => {
                     q.answer = Some(if q.multi {
                         Answer::Many(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
                     } else {
                         Answer::One(text.clone())
                     });
                 }
-                Decision::Allow | Decision::AllowForSession | Decision::AllowAlways | Decision::Choose { .. } => {
+                Decision::Allow
+                | Decision::AllowForSession
+                | Decision::AllowAlways
+                | Decision::Choose { .. }
+                | Decision::Secret { .. }
+                | Decision::Link { .. } => {
                     let first = q.options.first().map(|o| o.label.clone()).unwrap_or_default();
                     q.answer = Some(if q.multi { Answer::Many(vec![first]) } else { Answer::One(first) });
                 }
@@ -1443,7 +1463,9 @@ impl Parser {
             d => d,
         };
         match decision {
-            Decision::Allow | Decision::Choose { .. } => out.replies.push(allow_reply(id, &p.input, tool_use_id.as_deref(), None)),
+            Decision::Allow | Decision::Choose { .. } | Decision::Secret { .. } | Decision::Link { .. } => {
+                out.replies.push(allow_reply(id, &p.input, tool_use_id.as_deref(), None))
+            }
             Decision::AllowForSession => {
                 let perms = session_rules(&p, &self.cwd, "session");
                 out.replies.push(allow_reply(id, &p.input, tool_use_id.as_deref(), perms.as_deref()));
@@ -1467,7 +1489,7 @@ impl Parser {
                 let msg = "The user declined this tool call and stopped the turn.";
                 out.replies.push(deny_reply(id, msg, tool_use_id.as_deref(), true));
             }
-            Decision::Deny { feedback } | Decision::Answer { text: feedback } => {
+            Decision::Deny { feedback } | Decision::Answer { text: feedback } | Decision::AnswerWith { text: feedback, .. } => {
                 let msg = match (p.tool.as_str(), feedback.trim().is_empty()) {
                     ("ExitPlanMode", true) => "The user wants to keep planning. Ask what to change.".to_owned(),
                     ("ExitPlanMode", false) => format!("The user wants changes to the plan: {feedback}"),
@@ -1750,6 +1772,27 @@ mod tests {
     fn exit_codes_are_read_strictly() {
         assert_eq!(exit_code_of("Exit code 2\nerror: x"), Some(2));
         assert_eq!(exit_code_of("command failed, exit code 2"), None);
+    }
+
+    #[test]
+    fn a_subagents_permission_request_names_its_task() {
+        let mut parser = Parser::new("/repo".into(), "s".into(), Access::Ask, None);
+        let step = r#"{"type":"assistant","parent_tool_use_id":"task_1","message":{"id":"m1","content":[{"type":"tool_use","id":"tu_sub","name":"Bash","input":{"command":"cargo test"}}]}}"#;
+        let mut out = Output::default();
+        parser.feed(step.as_bytes(), &mut out);
+        let ask = |id: &str, tool_use: &str| {
+            format!(
+                r#"{{"type":"control_request","request_id":"{id}","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"cargo test"}},"tool_use_id":"{tool_use}"}}}}"#
+            )
+        };
+        let mut out = Output::default();
+        parser.feed(ask("r1", "tu_sub").as_bytes(), &mut out);
+        assert!(matches!(&out.events[..], [AgentEvent::Request { .. }, AgentEvent::RequestFrom { provider_ref, task }]
+            if provider_ref == "r1" && task == "task_1"), "{:?}", out.events);
+        // The thread's own agent asking: no origin.
+        let mut out = Output::default();
+        parser.feed(ask("r2", "tu_own").as_bytes(), &mut out);
+        assert!(matches!(&out.events[..], [AgentEvent::Request { .. }]), "{:?}", out.events);
     }
 
     #[test]

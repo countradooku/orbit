@@ -174,6 +174,10 @@ impl Orchestrator {
         }
         let Ok(timeline) = self.store.load_timeline(thread) else { return };
         let conversation = title_input(timeline.items());
+        let first = timeline.items().iter().find_map(|i| match &i.body {
+            ItemBody::User(m) => Some(m.text.clone()),
+            _ => None,
+        });
         if conversation.trim().is_empty() {
             return;
         }
@@ -182,8 +186,37 @@ impl Orchestrator {
             return;
         }
         let prompt = self.title_prompt(thread, &conversation, &settings);
-        let future = self.write_with(Some(thread), Some(TextTaskKind::ThreadTitle), prompt, &settings);
+        // Issue and pull request addresses in the first message are read
+        // first, so the title says what they are about.
+        let links = super::title_links::title_links(first.as_deref().unwrap_or_default());
         let tx = self.internal_tx.clone();
+        if !links.is_empty() {
+            let repo = self.store.thread(thread).cloned().and_then(|t| self.repo_of(&t));
+            let (service, config, git) = (self.forge.service.clone(), self.forge_config(), self.git.clone());
+            tokio::spawn(async move {
+                let subjects = super::title_links::read_subjects(&service, &config, &git, repo, links).await;
+                let prompt = format!("{prompt}{}", super::title_links::linked_context(&subjects));
+                let Some(future) = super::links::ask(&tx, move |o| {
+                    let settings = o.source_control().text.clone();
+                    o.write_with(Some(thread), Some(TextTaskKind::ThreadTitle), prompt, &settings)
+                })
+                .await
+                else {
+                    return;
+                };
+                let title = match future.await {
+                    Ok(Reply::Text(text)) => clean(&TextTask::ThreadTitle, &text),
+                    Ok(_) => return,
+                    Err(err) => {
+                        log::debug!("no generated title for {thread}: {err}");
+                        return;
+                    }
+                };
+                let _ = tx.send(Internal::TitleGenerated { thread, seed, title });
+            });
+            return;
+        }
+        let future = self.write_with(Some(thread), Some(TextTaskKind::ThreadTitle), prompt, &settings);
         tokio::spawn(async move {
             let title = match future.await {
                 Ok(Reply::Text(text)) => clean(&TextTask::ThreadTitle, &text),

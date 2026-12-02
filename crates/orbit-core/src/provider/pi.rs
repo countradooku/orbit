@@ -492,7 +492,13 @@ impl Session {
                 let Some((_, (uuid, text, attachments))) = self.held.take() else { return };
                 self.send_prompt(uuid, text, attachments);
             }
-            Decision::Deny { .. } | Decision::Answer { .. } | Decision::Cancel | Decision::Choose { .. } => {
+            Decision::Deny { .. }
+            | Decision::Answer { .. }
+            | Decision::AnswerWith { .. }
+            | Decision::Cancel
+            | Decision::Choose { .. }
+            | Decision::Secret { .. }
+            | Decision::Link { .. } => {
                 self.cancel_held(TurnOutcome::Interrupted)
             }
         }

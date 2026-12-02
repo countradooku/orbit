@@ -843,6 +843,8 @@ impl Summary for RequestKind {
             RequestKind::Tool { name, input } => format!("{name}{input}"),
             RequestKind::Question { question, .. } => question.clone(),
             RequestKind::Plan { plan } => plan.clone(),
+            RequestKind::Secret { name, .. } => name.clone(),
+            RequestKind::Link { machine, .. } => machine.clone(),
         }
     }
 }
