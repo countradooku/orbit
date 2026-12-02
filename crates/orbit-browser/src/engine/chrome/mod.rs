@@ -28,7 +28,7 @@ pub(crate) mod passkeys;
 pub(crate) use orbit_cdp::{cdp, discover};
 mod downloads;
 mod frames;
-mod keys;
+use crate::keys;
 mod page;
 pub(crate) mod process;
 pub(crate) mod target;

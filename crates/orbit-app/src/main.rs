@@ -28,6 +28,7 @@ mod files;
 #[cfg(debug_assertions)]
 mod demo;
 mod devices;
+mod host_browser;
 mod diagnostics;
 mod display;
 mod emoji;

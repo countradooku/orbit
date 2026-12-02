@@ -75,6 +75,10 @@ pub enum BrowserEvent {
     /// [`BrowserTabs`](crate::BrowserTabs): the user asked for the running
     /// simulators and emulators.
     OpenDevices,
+    /// [`BrowserTabs`](crate::BrowserTabs): the user asked to open the shown
+    /// address (if any) in the host's own browser (offered with
+    /// [`BrowserTabs::set_host_browser`](crate::BrowserTabs::set_host_browser)).
+    OpenOnHost(Option<Url>),
 }
 
 /// A local server the empty page offers: its address, who runs it, and

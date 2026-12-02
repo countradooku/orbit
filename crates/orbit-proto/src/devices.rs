@@ -92,20 +92,18 @@ pub enum HostBrowserCommand {
     Close { page: u64 },
 }
 
-/// Modifier keys held, as bits: Alt 1, Ctrl 2, Meta (Command) 4, Shift 8,
-/// the DevTools Protocol's own numbering.
-pub type Modifiers = u8;
-
-/// Input for a host browser page, in the page's CSS pixels.
+/// Input for a host browser page, in the page's CSS pixels. `modifiers` are
+/// the keys held, as the DevTools Protocol numbers them: Alt 1, Ctrl 2,
+/// Meta (Command) 4, Shift 8.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
 pub enum HostBrowserInput {
-    Mouse { kind: MouseKind, x: i32, y: i32, button: PointerButton, clicks: u8, modifiers: Modifiers },
+    Mouse { kind: MouseKind, x: i32, y: i32, button: PointerButton, clicks: u8, modifiers: u8 },
     /// A wheel turn at a point, by `dx` and `dy` CSS pixels.
-    Wheel { x: i32, y: i32, dx: i32, dy: i32, modifiers: Modifiers },
+    Wheel { x: i32, y: i32, dx: i32, dy: i32, modifiers: u8 },
     /// A key pressed or let go: its DOM `key` ("a", "Enter"), `code`
     /// ("KeyA") and Windows virtual key code, and the text it types.
-    Key { down: bool, key: String, code: String, key_code: u32, text: String, modifiers: Modifiers },
+    Key { down: bool, key: String, code: String, key_code: u32, text: String, modifiers: u8 },
     /// Text typed as a whole (an input method's commit, a paste).
     Text(String),
 }

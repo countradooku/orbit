@@ -44,6 +44,8 @@ pub struct BrowserTabs {
     compact: bool,
     /// Whether the strip offers a window of its own (not in that window).
     pops_out: bool,
+    /// The remote host whose own browser the strip offers, by name.
+    host_browser: Option<SharedString>,
 }
 
 struct Tab {
@@ -78,6 +80,7 @@ impl BrowserTabs {
             offer_x11: false,
             compact: false,
             pops_out: true,
+            host_browser: None,
         };
         let tab = this.make_tab(window, cx);
         this.tabs.push(tab);
@@ -421,6 +424,15 @@ impl BrowserTabs {
             .collect()
     }
 
+    /// Offers (or not) opening the shown address in the browser of the
+    /// remote host named `host`, where its `localhost` is.
+    pub fn set_host_browser(&mut self, host: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.host_browser != host {
+            self.host_browser = host;
+            cx.notify();
+        }
+    }
+
     /// Offers (or not) Open in a window and Picture in picture.
     pub fn set_pops_out(&mut self, pops_out: bool, cx: &mut Context<Self>) {
         self.pops_out = pops_out;
@@ -566,6 +578,19 @@ impl BrowserTabs {
                     })),
             )
             .child(div().flex_1())
+            .when_some(self.host_browser.clone().filter(|_| self.pops_out), |strip, host| {
+                strip.child(
+                    Button::new("browser-on-host")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Network)
+                        .tooltip(format!("Open on {host}: its own browser, where its localhost is"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let url = this.active().read(cx).url().cloned();
+                            cx.emit(BrowserEvent::OpenOnHost(url));
+                        })),
+                )
+            })
             .when(self.pops_out, |strip| {
                 strip.child(
                     Button::new("browser-devices")

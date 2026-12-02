@@ -632,6 +632,10 @@ impl ThreadView {
             let browser = cx.new(|cx| BrowserTabs::new(window, cx));
             // Wayland without Chrome: the panel explains, and can switch Orbit to X11.
             browser.update(cx, |b, cx| b.offer_x11_switch(cfg!(target_os = "linux"), cx));
+            // A remote host's localhost is its own: offer its browser.
+            let entry = self.app.read(cx).active_entry();
+            let host = (!entry.is_local()).then(|| SharedString::from(entry.label()));
+            browser.update(cx, |b, cx| b.set_host_browser(host, cx));
             let memory = browser::remembered(self.id, cx);
             let recent = crate::prefs::get(cx).preview.recent();
             browser.update(cx, |b, cx| b.set_recent_urls(recent, cx));
@@ -662,7 +666,10 @@ impl ThreadView {
                     tabs.update(cx, |b, cx| b.set_recent_urls(recent, cx));
                 }
                 BrowserEvent::PopOut { floating } => this.pop_out_browser(*floating, window, cx),
-                BrowserEvent::OpenDevices => crate::devices::open(cx),
+                BrowserEvent::OpenDevices => crate::devices::open(this.app.clone(), cx),
+                BrowserEvent::OpenOnHost(url) => {
+                    crate::host_browser::open(this.app.clone(), url.as_ref().map(ToString::to_string), cx);
+                }
                 BrowserEvent::SwitchToX11 => crate::display::switch_to_x11(window, cx),
                 // A picked element or a screenshot: context for the next message.
                 BrowserEvent::Captured(capture) => {
