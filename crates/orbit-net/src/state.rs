@@ -307,8 +307,9 @@ pub struct ClientState {
     /// Provider instances' custom models, secret names and update checks,
     /// once read (`ProvidersCommand::State`) or broadcast.
     pub provider_extras: Option<ProvidersState>,
-    /// Clones running on the host (`WorkspaceCommand::Clone`); an ended one
-    /// leaves the map, and is in that batch's `Changes::clones`.
+    /// Clones started on the host this session (`WorkspaceCommand::Clone`),
+    /// latest state each; an ended one stays, with how it ended, for the
+    /// toast that shows it.
     pub clones: HashMap<u64, CloneState>,
     timelines: HashMap<ThreadId, Timeline>,
     /// Timelines being fetched: the reply and the stream are separate
@@ -769,11 +770,7 @@ impl ClientState {
             }
             Event::PluginNotice { plugin, title, body } => changes.plugin_notices.push((plugin, title, body)),
             Event::CloneProgress(state) => {
-                if state.phase.is_over() {
-                    self.clones.remove(&state.id);
-                } else {
-                    self.clones.insert(state.id, (*state).clone());
-                }
+                self.clones.insert(state.id, (*state).clone());
                 changes.clones.retain(|c| c.id != state.id);
                 changes.clones.push(*state);
             }
@@ -878,7 +875,7 @@ mod tests {
         let done = clone(ClonePhase::Done(ProjectId(9)), Some(100));
         let changes = state.apply(events(vec![Event::CloneProgress(Box::new(done.clone()))]));
         assert_eq!(changes.clones, vec![done]);
-        assert!(state.clones.is_empty(), "an ended clone leaves the map");
+        assert!(state.clones[&4].phase.is_over(), "an ended clone says how it ended");
     }
 
     #[test]

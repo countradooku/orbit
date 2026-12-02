@@ -17,7 +17,9 @@
 //! * [`GitBadge`] is a checkout's branch, ahead/behind, changes and
 //!   conflicts, as the sidebar and the thread header show them.
 
+pub mod clone;
 pub mod new_project;
+pub mod order;
 pub mod picker;
 pub mod prompt_link;
 pub mod runs;

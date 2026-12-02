@@ -147,6 +147,10 @@ pub fn all(ctx: &Ctx) -> Vec<Def> {
         run("New project…", Lucide::FolderGit2, "create folder git init repository scratch empty", |ws, window, cx| {
             crate::project::new_project::open(ws.app().clone(), window, cx)
         }),
+        run("Clone repository…", Lucide::GitFork, "clone git url github owner name add project download", |ws, window, cx| {
+            crate::project::clone::open(ws.app().clone(), None, window, cx)
+        }),
+        mode("Add project by path…", Lucide::FolderInput, "type folder path browse add project open", "~/", None),
         action("Open in editor", IconName::ExternalLink, "editor vscode zed cursor folder open", OpenInEditor),
         action("Add host…", Lucide::Server, "remote ssh wsl computer machine server connect pair environment", crate::hosts::AddHost),
         action("Hosts", Lucide::Server, "remote ssh wsl switch share computer machines environments", crate::hosts::ManageHosts),
@@ -186,6 +190,7 @@ pub fn all(ctx: &Ctx) -> Vec<Def> {
         action("Run setup again…", Lucide::ListChecks, "onboarding welcome first run guide", crate::onboarding::RunSetup),
         action("Quit Orbit", IconName::WindowClose, "exit", Quit),
     ]);
+    out.extend(unarchive_commands(ctx));
     out
 }
 
@@ -326,7 +331,10 @@ pub fn page_groups(page: Page, query: &str, ctx: &Ctx, cx: &App) -> Vec<(SharedS
             let new = run("New project…", Lucide::FolderGit2, "create folder git init repository scratch empty", |ws, window, cx| {
                 crate::project::new_project::open(ws.app().clone(), window, cx)
             });
-            for def in [add, new] {
+            let clone = run("Clone repository…", Lucide::GitFork, "clone git url github owner name", |ws, window, cx| {
+                crate::project::clone::open(ws.app().clone(), None, window, cx)
+            });
+            for def in [add, new, clone] {
                 if let Some(found) = def.find(query) {
                     rows.push(def.row(Some(&found)));
                 }
@@ -446,7 +454,50 @@ fn project_commands(project: &Project, ctx: &Ctx, cx: &App) -> Vec<Def> {
         }),
     ];
     out.extend(other_editors);
+    out.extend(project_order_and_archive(project, ctx, cx));
     out
+}
+
+/// Move up, Move down, and Archive or Unarchive, for a project's submenu.
+fn project_order_and_archive(project: &Project, ctx: &Ctx, cx: &App) -> Vec<Def> {
+    let id = project.id;
+    let mut out = Vec::new();
+    for (label, icon, by) in [("Move up", Lucide::ArrowUp, -1), ("Move down", Lucide::ArrowDown, 1)] {
+        if crate::project::order::can_step(ctx.app, id, by, cx) {
+            let app = ctx.app.clone();
+            out.push(run(label, icon, "order reorder sidebar position", move |_, window, cx| {
+                crate::project::order::step(&app, id, by, window, cx)
+            }));
+        }
+    }
+    let archived = ctx.state.project_config(id).archived;
+    let app = ctx.app.clone();
+    out.push(if archived {
+        run("Unarchive project", Lucide::ArchiveRestore, "restore show sidebar", move |_, _, cx| {
+            crate::project::settings::set_archived(&app, id, false, cx)
+        })
+    } else {
+        run("Archive project", Lucide::Archive, "hide sidebar keep threads", move |_, _, cx| {
+            crate::project::settings::set_archived(&app, id, true, cx)
+        })
+    });
+    out
+}
+
+/// "Unarchive {project}" for each archived project, so one comes back
+/// without opening Settings.
+fn unarchive_commands(ctx: &Ctx) -> Vec<Def> {
+    ctx.state
+        .projects
+        .iter()
+        .filter(|p| ctx.state.project_config(p.id).archived)
+        .map(|p| {
+            let (id, app) = (p.id, ctx.app.clone());
+            run(format!("Unarchive {}", p.name), Lucide::ArchiveRestore, "unarchive restore project show sidebar", move |_, _, cx| {
+                crate::project::settings::set_archived(&app, id, false, cx)
+            })
+        })
+        .collect()
 }
 
 /// Orbs a theme row shows at most, overlapping in a lane of their own so
