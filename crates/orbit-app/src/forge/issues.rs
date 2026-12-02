@@ -401,7 +401,7 @@ impl ForgeView {
     }
 }
 
-fn render_detail(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeView>) -> AnyElement {
+pub(super) fn render_detail(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeView>) -> AnyElement {
     let Some(detail) = view.issue.value.clone() else {
         return match (&view.issue.error, &view.selected_issue) {
             (Some(error), _) => ui::empty_state(Icon::new(IconName::CircleAlert), "Couldn’t load it", error.clone(), None, cx).into_any_element(),
@@ -503,7 +503,7 @@ fn render_detail(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeVie
         )
     });
     let tasks = if editable { super::edit::task_list(view, super::edit::Subject::Issue, &detail.body, cx) } else { None };
-    let runs = crate::workflows::runs_section(&view.app.read(cx).state().workflow_runs, &issue.url, view.workspace.clone(), cx);
+    let runs = crate::workflows::runs_section(&view.app.read(cx).state().workflow_runs, &issue.url, view.run_opener(cx), cx);
     v_flex()
         .id(SharedString::from(format!("forge-issue-detail-{}", issue.key)))
         .size_full()

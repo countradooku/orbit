@@ -134,12 +134,13 @@ impl ThreadView {
                 crate::review::open_commit_link(self.app.clone(), self.id, sha, link.to_owned(), window, cx);
                 return;
             }
-            Some(crate::review::scopes::ForgeLink::PullRequest(number)) if crate::prefs::get(cx).review.prs_in_app => {
-                let project = self.app.read(cx).state().threads.get(&self.id).and_then(|t| t.project);
-                if let Some(workspace) = self.workspace.upgrade() {
-                    workspace.update(cx, |w, cx| w.open_pull_request(project, number, window, cx));
-                    return;
-                }
+            // Beside the thread, on the part the address points at (its
+            // changes, a comment), whichever repository it is in.
+            Some(crate::review::scopes::ForgeLink::PullRequest(_))
+                if crate::prefs::get(cx).review.prs_in_app && crate::forge::docked_pull_request(link).is_some() =>
+            {
+                self.open_pull_request_beside(link, window, cx);
+                return;
             }
             _ => {}
         }

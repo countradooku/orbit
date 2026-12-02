@@ -338,6 +338,7 @@ pub(crate) fn parse_detail(v: &Value, site: &str) -> IssueDetail {
             reactions: Vec::new(),
             editable: true,
             internal: arr(c, "properties").iter().any(|p| s(p, "key") == "sd.public.comment" && json::b(p, "value/internal")),
+            anchor: String::new(),
         })
         .collect();
     comments.sort_by_key(|c| c.created_ms);

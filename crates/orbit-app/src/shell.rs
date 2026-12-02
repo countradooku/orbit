@@ -761,6 +761,17 @@ impl Workspace {
         self.navigate(Route::Forge, window, cx);
     }
 
+    /// The Pull requests page on `project`'s list.
+    pub fn open_pull_requests(&mut self, project: Option<ProjectId>, window: &mut Window, cx: &mut Context<Self>) {
+        self.forge.update(cx, |forge, cx| {
+            if let Some(project) = project {
+                forge.select_project(project, cx);
+            }
+            forge.set_page(crate::forge::Page::PullRequests, cx);
+        });
+        self.navigate(Route::Forge, window, cx);
+    }
+
     /// The Workflows page on one run (from an issue or pull request page).
     pub fn open_workflow_run(&mut self, run: WorkflowRunId, window: &mut Window, cx: &mut Context<Self>) {
         self.navigate(Route::Workflows, window, cx);

@@ -18,7 +18,7 @@ use super::{ForgeView, PrTab, check_key, glyph};
 use crate::assets::Lucide;
 use crate::{format, ui};
 
-pub fn render(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeView>) -> AnyElement {
+pub fn render(view: &mut ForgeView, window: &mut Window, cx: &mut Context<ForgeView>) -> AnyElement {
     let Some(detail) = view.pr.value.clone() else {
         return match (&view.pr.error, view.selected_pr) {
             (Some(error), _) => ui::empty_state(Icon::new(IconName::CircleAlert), "Couldn’t load it", error.clone(), None, cx).into_any_element(),
@@ -84,10 +84,16 @@ pub fn render(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeView>)
             .into_any_element();
     }
     let checks = render_checks(view, &detail, cx);
-    let runs = crate::workflows::runs_section(&view.app.read(cx).state().workflow_runs, &pr.url, view.workspace.clone(), cx);
+    let runs = crate::workflows::runs_section(&view.app.read(cx).state().workflow_runs, &pr.url, view.run_opener(cx), cx);
     let toolbar = super::edit::toolbar(view, super::edit::Subject::Pr, cx);
     let tasks = super::edit::task_list(view, super::edit::Subject::Pr, &detail.body, cx);
-    let conversation = render_conversation(view, &detail, cx)
+    // An address that named a comment: scroll to it once, and mark it.
+    let target = view.reveal.take();
+    if let Some(target) = &target {
+        view.revealed = Some(target.clone());
+    }
+    let anchor = target.as_ref().map(|_| ScrollAnchor::for_handle(view.detail_scroll.clone()));
+    let conversation = render_conversation(view, &detail, anchor.clone(), cx)
         .children(super::talk::review_threads(view, &detail, cx))
         .child(toolbar)
         .children(super::talk::linked_threads(view, &detail.pr.url, cx));
@@ -95,10 +101,15 @@ pub fn render(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeView>)
         Some(tasks) => v_flex().gap_4().child(tasks).child(conversation),
         None => conversation,
     };
+    if let Some(anchor) = anchor {
+        anchor.scroll_to(window, cx);
+        window.on_next_frame(|window, _| window.refresh());
+    }
     v_flex()
         .id(("forge-pr-detail", number))
         .size_full()
         .overflow_y_scroll()
+        .track_scroll(&view.detail_scroll)
         .child(top)
         .child(v_flex().w_full().max_w(rems(60.)).px_6().pt_5().pb_5().gap_6().child(checks).children(runs).child(conversation))
         .into_any_element()
@@ -531,7 +542,14 @@ fn render_checks(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<
         .children(rows)
 }
 
-fn render_conversation(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<ForgeView>) -> Div {
+/// Which conversation entry an anchor lands on: the comment it names, else
+/// the start of the activity (a review, an event: entries Orbit can't
+/// name).
+pub fn landing_entry(comments: &[Comment], anchor: &str) -> Option<usize> {
+    (!anchor.is_empty()).then(|| comments.iter().position(|c| c.anchor.eq_ignore_ascii_case(anchor))).flatten()
+}
+
+fn render_conversation(view: &ForgeView, detail: &PullRequestDetail, reveal: Option<ScrollAnchor>, cx: &mut Context<ForgeView>) -> Div {
     let theme = cx.theme().clone();
     let number = detail.pr.number;
     // Reviews and comments in one timeline, oldest first.
@@ -547,6 +565,10 @@ fn render_conversation(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Co
         .chain(detail.comments.iter().map(|c| (c.created_ms, Entry::Comment(c))))
         .collect();
     entries.sort_by_key(|(at, _)| *at);
+    let marked = view.revealed.as_deref().and_then(|a| landing_entry(&detail.comments, a)).map(|ix| &detail.comments[ix]);
+    let mut reveal = reveal;
+    // Not a comment Orbit can name: the activity's start instead.
+    let activity_anchor = if marked.is_none() { reveal.take() } else { None };
     let now = now_ms();
     let body = if detail.body.trim().is_empty() {
         div().text_sm().text_color(theme.muted_foreground).child("No description.").into_any_element()
@@ -558,6 +580,7 @@ fn render_conversation(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Co
             Entry::Comment(c) => super::talk::comment_controls(view, super::edit::Subject::Pr, c, cx),
             Entry::Review(_) => None,
         };
+        let is_marked = matches!(&entry, Entry::Comment(c) if marked.is_some_and(|m| std::ptr::eq(*c, m)));
         let (author, verdict, body, location) = match entry {
             Entry::Review(r) => {
                 let verdict = match r.state {
@@ -577,7 +600,12 @@ fn render_conversation(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Co
             }
         };
         v_flex()
+            .id(("forge-pr-entry", i))
+            .when(is_marked, |el| el.anchor_scroll(reveal.take()))
             .gap_1p5()
+            .when(is_marked, |el| {
+                el.pl_3().border_l_2().border_color(theme.primary)
+            })
             .child(
                 h_flex()
                     .gap_1p5()
@@ -594,7 +622,7 @@ fn render_conversation(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Co
             })
             .children(controls)
     });
-    let items: Vec<Div> = items.collect();
+    let items: Vec<Stateful<Div>> = items.collect();
     v_flex()
         .gap_4()
         .child(v_flex().gap_2().child(section("Description", None, cx)).child(body).when(!detail.reactions.is_empty(), |el| {
@@ -605,7 +633,7 @@ fn render_conversation(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Co
         .child(
             v_flex()
                 .gap_4()
-                .child(section("Activity", Some(format!("{}", detail.reviews.len() + detail.comments.len())), cx))
+                .child(section("Activity", Some(format!("{}", detail.reviews.len() + detail.comments.len())), cx).id("forge-pr-activity").anchor_scroll(activity_anchor))
                 .when(detail.reviews.is_empty() && detail.comments.is_empty(), |el| {
                     el.child(div().text_sm().text_color(theme.muted_foreground).child("No reviews or comments yet."))
                 })
@@ -618,6 +646,17 @@ mod tests {
     use orbit_proto::*;
 
     use super::state_actions;
+
+    #[test]
+    fn an_anchor_lands_on_the_comment_it_names() {
+        let comment = |anchor: &str| Comment { anchor: anchor.into(), ..Default::default() };
+        let comments = [comment("issuecomment-1"), comment(""), comment("issuecomment-7")];
+        assert_eq!(super::landing_entry(&comments, "issuecomment-7"), Some(2));
+        assert_eq!(super::landing_entry(&comments, "IssueComment-1"), Some(0));
+        // A review or an event: no comment of its own, so the activity's start.
+        assert_eq!(super::landing_entry(&comments, "pullrequestreview-3"), None);
+        assert_eq!(super::landing_entry(&comments, ""), None, "an empty anchor names nothing");
+    }
 
     #[test]
     fn the_overflow_offers_what_fits_the_state() {

@@ -76,6 +76,13 @@ pub enum PrAnchor {
     Commits,
 }
 
+/// The `#fragment` of an address, lower-case: how a comment's own address
+/// names it (`…/pull/3#issuecomment-12` → `issuecomment-12`); empty
+/// without one.
+pub fn fragment(url: &str) -> String {
+    url.trim().split_once('#').map(|(_, f)| f.trim().to_ascii_lowercase()).unwrap_or_default()
+}
+
 /// Where in a pull request `url` points. A GitHub description heading may
 /// be called `note_1` too: only on a GitLab merge request is `#note_<n>` a
 /// comment (T3 Code sent such headings to the timeline).
@@ -201,6 +208,8 @@ mod tests {
         assert_eq!(at(format!("{gh}/commits")), PrAnchor::Commits);
         assert_eq!(at(format!("{gl}/diffs")), PrAnchor::Changes(String::new()));
         assert_eq!(pr_anchor("https://github.com/acme/widgets/issues/7"), None);
+        assert_eq!(fragment(&format!("{gh}#IssueComment-12")), "issuecomment-12");
+        assert_eq!(fragment(gh), "");
     }
 
     #[test]

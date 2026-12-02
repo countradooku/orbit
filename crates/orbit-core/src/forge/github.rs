@@ -887,6 +887,7 @@ pub(crate) fn apply_detail_extras(detail: &mut PullRequestDetail, v: &Value) {
                     reactions: parse_reactions(arr(c, "reactionGroups")),
                     editable: b(c, "viewerDidAuthor"),
                     internal: false,
+                    anchor: String::new(),
                 })
                 .collect();
             ReviewThread {
@@ -1175,6 +1176,7 @@ fn parse_comments(items: &[Value]) -> Vec<Comment> {
             reactions: parse_reactions(arr(c, "reactionGroups")),
             editable: b(c, "viewerDidAuthor"),
             internal: false,
+            anchor: super::links::fragment(&s(c, "url")),
         })
         .collect();
     comments.sort_by_key(|c| c.created_ms);
@@ -1370,6 +1372,10 @@ mod tests {
         let d = parse_issue_detail(&fixture("gh_issue_view.json"));
         assert!(d.body.contains("Describe the bug"));
         assert_eq!(d.issue.state, IssueState::Open);
+        // Each comment keeps the fragment its address names, so a link to
+        // it opens the conversation on it.
+        let anchors: Vec<&str> = d.comments.iter().map(|c| c.anchor.as_str()).collect();
+        assert_eq!(anchors, ["issuecomment-7112002662", "issuecomment-7155190503"]);
     }
 
     #[test]
