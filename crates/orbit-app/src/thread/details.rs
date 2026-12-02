@@ -217,9 +217,15 @@ pub(crate) fn render(this: &mut ThreadView, _: &mut Window, cx: &mut Context<Thr
                     Some(g) if g.changed > 0 => (g.changed as usize, g.additions, g.deletions),
                     _ => (changes.len(), changes.iter().map(|f| f.additions).sum(), changes.iter().map(|f| f.deletions).sum()),
                 };
+                // Code, tests and docs, from the live file list.
+                let breakdown: SharedString = crate::review::breakdown_text(&changes).into();
                 Some(
                     h_flex()
+                        .id("details-changes-summary")
                         .gap_2()
+                        .when(!changes.is_empty(), |el| {
+                            el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(breakdown.clone()).build(window, cx))
+                        })
                         .child(line(if files == 0 { "No changes".to_owned() } else { format!("{files} file{}", if files == 1 { "" } else { "s" }) }))
                         .when(files > 0, |el| {
                             el.child(div().text_xs().text_color(theme.success).child(format!("+{add}")))
@@ -340,7 +346,18 @@ pub(crate) fn changes(this: &ThreadView, cx: &mut Context<ThreadView>) -> AnyEle
         .child(
             h_flex()
                 .pb_1()
-                .child(div().flex_1().text_sm().font_weight(FontWeight::MEDIUM).child(format!("{} changed", files.len())))
+                .child({
+                    let breakdown: SharedString = crate::review::breakdown_text(&files).into();
+                    div()
+                        .id("changes-count")
+                        .flex_1()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .when(!files.is_empty(), |el| {
+                            el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(breakdown.clone()).build(window, cx))
+                        })
+                        .child(format!("{} changed", files.len()))
+                })
                 .child(Button::new("changes-review").small().outline().icon(Lucide::FileDiff).label("Open review").on_click(move |_, window, cx| {
                     crate::review::open_at(app.clone(), id, None, window, cx)
                 })),

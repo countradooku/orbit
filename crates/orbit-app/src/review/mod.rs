@@ -52,6 +52,7 @@ use orbit_proto::*;
 pub use branch::banner as branch_banner;
 pub use dialogs::{confirm_restore, resend_edited};
 pub use scopes::ReviewShellPrefs;
+pub(crate) use model::breakdown_text;
 use model::{Comment, ReviewData};
 use state::{ReviewMarks, prefs, update_prefs};
 
