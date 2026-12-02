@@ -140,7 +140,7 @@ mod tests {
     fn manifest(version: &str) -> Manifest {
         let mut platforms = BTreeMap::new();
         platforms.insert("x86_64-unknown-linux-gnu".to_owned(), Artifact { url: "https://x/y.tar.gz".into(), sha256: "ab".repeat(32), size: None, signature: "s".into() });
-        Manifest { version: version.into(), channel: None, pub_date: None, notes: String::new(), platforms }
+        Manifest { version: version.into(), channel: None, pub_date: None, notes: String::new(), platforms, schema: None }
     }
 
     #[test]
