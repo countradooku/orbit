@@ -542,8 +542,9 @@ impl ClientState {
     }
 
     pub fn new_thread_config(&self, project: Option<ProjectId>) -> ThreadConfig {
+        // The host's default model for new threads, else the last used.
         orbit_proto::new_thread_config(
-            &self.defaults,
+            self.agent_prefs.prefs.default_model.as_ref().unwrap_or(&self.defaults),
             project.and_then(|p| self.project_configs.get(&p)),
             project.and_then(|p| self.project_access.get(&p).copied()),
             self.settings.agents.default_access,
@@ -1267,6 +1268,24 @@ mod tests {
         let changes = state.apply(events(vec![Event::ProjectAccess { project, access: None }]));
         assert!(changes.project_configs && changes.affects_shell());
         assert_eq!(state.new_thread_config(Some(project)).access, Access::Readonly, "back to the setting");
+    }
+
+    #[test]
+    fn the_hosts_default_model_comes_before_the_last_used_and_after_the_projects() {
+        let mut state = ClientState::default();
+        let project = ProjectId(1);
+        let snapshot = Snapshot { defaults: ThreadConfig { model: "last".into(), ..Default::default() }, ..Default::default() };
+        state.apply(vec![Update::Reset(Box::new(snapshot))]);
+        assert_eq!(state.new_thread_config(None).model, "last");
+        let host = ThreadConfig { provider: ProviderKind::Codex, model: "host".into(), ..Default::default() };
+        let prefs = AgentPrefsState { prefs: AgentPrefs { default_model: Some(host), ..Default::default() }, paused: None };
+        let changes = state.apply(events(vec![Event::AgentPrefs(Box::new(prefs))]));
+        assert!(changes.agent_prefs);
+        assert_eq!((state.new_thread_config(None).provider, state.new_thread_config(None).model.as_str()), (ProviderKind::Codex, "host"));
+        let own = ThreadConfig { model: "own".into(), ..Default::default() };
+        let config = ProjectConfig { default_config: Some(own), ..Default::default() };
+        state.apply(events(vec![Event::ProjectConfigChanged { project, config: Box::new(config) }]));
+        assert_eq!(state.new_thread_config(Some(project)).model, "own");
     }
 
     #[test]

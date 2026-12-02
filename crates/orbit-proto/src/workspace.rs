@@ -578,8 +578,9 @@ pub fn new_project_name_error(name: &str) -> Option<&'static str> {
 }
 
 /// The agent, model, options, mode and access a new thread starts with:
-/// the project's own agent ([`ProjectConfig::default_config`]) else the
-/// last used, with the project's access level else `default_access`, never
+/// the project's own agent ([`ProjectConfig::default_config`]) else
+/// `last_used` (the host's default model for new threads, else the last
+/// used), with the project's access level else `default_access`, never
 /// [`Access::Full`]. Every place that starts a thread for the user (Home,
 /// the palette, issues and pull requests, chat bots) uses it.
 pub fn new_thread_config(
