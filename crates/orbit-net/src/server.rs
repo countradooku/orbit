@@ -266,6 +266,7 @@ async fn connection(
         },
     };
     let from_device = device.is_some();
+    let device_id = device.as_ref().map(|d| d.device().to_owned());
     let mut revoked = device.as_ref().map(|d| d.revoked.clone());
     let sub = engine.subscribe(epoch, since).await.map_err(|_| "engine stopped")?;
     writer.send(link.message(&ServerMsg::Welcome { version: PROTOCOL_VERSION, snapshot: sub.snapshot.map(Box::new) })).await?;
@@ -299,6 +300,14 @@ async fn connection(
                         HostCommand::Share(share) => Some(match control.share() {
                             Some(sharing) => sharing.command(share.clone()).map(|s| Reply::Host(HostReply::Share(s))),
                             None => Err("This host doesn’t share.".into()),
+                        }),
+                        HostCommand::Push(push) => Some(match control.share() {
+                            Some(sharing) => {
+                                let asking = device_id.as_ref().map(|id| (id.clone(), sharing.paired_name(id)));
+                                let asking = asking.as_ref().map(|(id, name)| (id.as_str(), name.as_str()));
+                                sharing.push().command(asking, push.clone()).map(|s| Reply::Host(HostReply::Push(s)))
+                            }
+                            None => Err("This host doesn’t publish agent activity.".into()),
                         }),
                         HostCommand::AttachUi => {
                             window.get_or_insert_with(|| control.attach_window());

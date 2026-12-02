@@ -370,6 +370,10 @@ async fn drop_boxes_hold_webhooks_and_answers_until_acknowledged() {
     let answer = Answer::new(9, 4, AnswerReply::Allow, 1_000).unwrap();
     let sealed = answer.seal(&key, "phone-id").unwrap();
     assert_eq!(call(&h.base, "POST", &format!("/v1/drop/{mailbox}"), None, &[], sealed.as_bytes()).await.0, 202);
+    let (_, body) = call(&h.base, "GET", "/v1/inbox?kind=device", Some(TOKEN), &[], b"").await;
+    let devices: Inbox = serde_json::from_slice(&body).unwrap();
+    assert_eq!(devices.items.len(), 1);
+    assert_eq!(devices.items[0].kind, BoxKind::Device);
     let (_, body) = call(&h.base, "GET", "/v1/inbox", Some(TOKEN), &[], b"").await;
     let inbox: Inbox = serde_json::from_slice(&body).unwrap();
     assert_eq!(inbox.items.len(), 2);
@@ -383,7 +387,7 @@ async fn drop_boxes_hold_webhooks_and_answers_until_acknowledged() {
     // Acknowledged items go; the rest survive a restart.
     let ack = serde_json::to_vec(&serde_json::json!({ "ids": [inbox.items[0].id] })).unwrap();
     assert_eq!(call(&h.base, "POST", "/v1/inbox/ack", Some(TOKEN), &[], &ack).await.0, 204);
-    let reopened = orbit_relay::server::store::Store::open(&path, 3, 1 << 40).unwrap().inbox(&sha256_hex(TOKEN.as_bytes()), 0).len();
+    let reopened = orbit_relay::server::store::Store::open(&path, 3, 1 << 40).unwrap().inbox(&sha256_hex(TOKEN.as_bytes()), None, 0).len();
     assert_eq!(reopened, 2);
     // An empty poll returns at its deadline.
     let (_, body) = call(&h.base, "GET", "/v1/inbox?wait=0", Some("wrong"), &[], b"").await;

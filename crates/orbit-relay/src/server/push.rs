@@ -266,6 +266,17 @@ pub fn apns_body(topic: &str, request: &PushRequest) -> (&'static str, String, u
             }
             ("alert", topic.to_owned(), if request.urgent { 10 } else { 5 }, serde_json::json!({ "aps": aps, "o": request.blob }))
         }
+        PushKind::LiveStart => {
+            let aps = serde_json::json!({
+                "timestamp": now_s(),
+                "event": "start",
+                "attributes-type": "OrbitTurnAttributes",
+                "attributes": { "o": request.blob },
+                "content-state": { "o": request.blob },
+                "alert": { "title": "Orbit", "body": "An agent is working" },
+            });
+            ("liveactivity", format!("{topic}.push-type.liveactivity"), 10, serde_json::json!({ "aps": aps }))
+        }
         PushKind::Live | PushKind::LiveEnd => {
             let event = if request.kind == PushKind::LiveEnd { "end" } else { "update" };
             let mut aps = serde_json::json!({
@@ -365,7 +376,7 @@ impl Fcm {
 pub fn fcm_body(token: &str, request: &PushRequest) -> serde_json::Value {
     let kind = match request.kind {
         PushKind::Alert => "alert",
-        PushKind::Live => "live",
+        PushKind::Live | PushKind::LiveStart => "live",
         PushKind::LiveEnd => "live_end",
         PushKind::Background => "background",
     };
@@ -431,6 +442,11 @@ mod tests {
         let (kind, _, priority, body) = apns_body("dev.orbit.app", &request(PushKind::Background));
         assert_eq!((kind, priority), ("background", 5));
         assert_eq!(body["aps"]["content-available"], 1);
+        let (kind, _, _, body) = apns_body("dev.orbit.app", &request(PushKind::LiveStart));
+        assert_eq!(kind, "liveactivity");
+        assert_eq!(body["aps"]["event"], "start");
+        assert_eq!(body["aps"]["attributes-type"], "OrbitTurnAttributes");
+        assert_eq!(body["aps"]["attributes"]["o"], "QUJD");
     }
 
     #[test]

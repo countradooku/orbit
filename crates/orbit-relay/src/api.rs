@@ -12,7 +12,7 @@
 //! | `PUT /v1/boxes/{id}` | host | opens a drop box ([`BoxSpec`]) |
 //! | `DELETE /v1/boxes/{id}` | host | closes it, dropping what it holds |
 //! | `POST /v1/drop/{id}` | anyone with the id | holds the body for the host (a webhook, a device's sealed answer) |
-//! | `GET /v1/inbox?wait=25` | host | what its boxes hold ([`Inbox`]); waits up to `wait` seconds for something |
+//! | `GET /v1/inbox?wait=25&kind=device` | host | what its boxes (of that [`BoxKind`]) hold ([`Inbox`]); waits up to `wait` seconds for something |
 //! | `POST /v1/inbox/ack` | host | forgets delivered items ([`Ack`]) |
 //! | `GET /v1/tunnel/{id}` (upgrade) | host with `?role=host`, or a guest | joins the two connections into one byte stream |
 
@@ -45,6 +45,23 @@ pub enum Target {
     UnifiedPush { endpoint: String },
 }
 
+impl BoxKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            BoxKind::Webhook => "webhook",
+            BoxKind::Device => "device",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "webhook" => Some(BoxKind::Webhook),
+            "device" => Some(BoxKind::Device),
+            _ => None,
+        }
+    }
+}
+
 impl Target {
     pub fn service(&self) -> &'static str {
         match self {
@@ -69,6 +86,9 @@ pub enum PushKind {
     LiveEnd,
     /// Silent: the app or widget refreshes (a glance).
     Background,
+    /// Starts a Live Activity (iOS 17.2+), sent to the app's push-to-start
+    /// token; the blob is the activity's first state.
+    LiveStart,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

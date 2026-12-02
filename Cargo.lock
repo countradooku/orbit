@@ -7145,6 +7145,7 @@ dependencies = [
  "log",
  "orbit-core",
  "orbit-proto",
+ "orbit-relay",
  "serde",
  "serde_json",
  "sha2 0.10.9",

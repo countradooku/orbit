@@ -274,6 +274,8 @@ mod serve {
         engine: EngineHandle,
         control: Arc<HostControl>,
         inner: Mutex<Inner>,
+        /// Push notifications for the paired devices.
+        push: Arc<crate::push::Push>,
     }
 
     struct Inner {
@@ -295,6 +297,13 @@ mod serve {
         pub revoked: tokio::sync::watch::Receiver<bool>,
     }
 
+    impl DeviceGuard {
+        /// The paired device's id.
+        pub fn device(&self) -> &str {
+            &self.device
+        }
+    }
+
     impl Drop for DeviceGuard {
         fn drop(&mut self) {
             let mut inner = self.share.lock();
@@ -312,8 +321,10 @@ mod serve {
         pub fn start(engine: EngineHandle, control: Arc<HostControl>, data_dir: &std::path::Path) -> Arc<Self> {
             let file = ShareFile::load(data_dir);
             let enabled = file.enabled;
+            let push = crate::push::Push::start(engine.clone(), data_dir);
             let share = Arc::new(Self {
                 data_dir: data_dir.to_owned(),
+                push,
                 engine,
                 control,
                 inner: Mutex::new(Inner {
@@ -334,6 +345,16 @@ mod serve {
 
         fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
             self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Push notifications for the paired devices.
+        pub fn push(&self) -> &Arc<crate::push::Push> {
+            &self.push
+        }
+
+        /// A paired device's name.
+        pub fn paired_name(&self, id: &str) -> String {
+            self.lock().file.devices.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_else(|| id.to_owned())
         }
 
         fn save(&self, inner: &Inner) {
@@ -415,6 +436,8 @@ mod serve {
                         let _ = revoked.send(true);
                     }
                     self.save(&inner);
+                    drop(inner);
+                    self.push.forget(&device);
                 }
             }
             Ok(self.status())

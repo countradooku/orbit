@@ -171,7 +171,8 @@ impl Relay {
             (&Method::GET, ["v1", "inbox"]) => {
                 let Some(host) = self.host_of(&req) else { return unauthorized() };
                 let wait = query(&req, "wait").and_then(|w| w.parse::<u64>().ok()).map(Duration::from_secs).unwrap_or_default().min(MAX_WAIT);
-                json(StatusCode::OK, &Inbox { items: self.inbox(&host, wait).await })
+                let kind = query(&req, "kind").and_then(|k| api::BoxKind::parse(&k));
+                json(StatusCode::OK, &Inbox { items: self.inbox(&host, kind, wait).await })
             }
             (&Method::POST, ["v1", "inbox", "ack"]) => {
                 let Some(host) = self.host_of(&req) else { return unauthorized() };
@@ -190,19 +191,19 @@ impl Relay {
         }
     }
 
-    async fn inbox(&self, host: &str, wait: Duration) -> Vec<api::InboxItem> {
+    async fn inbox(&self, host: &str, kind: Option<api::BoxKind>, wait: Duration) -> Vec<api::InboxItem> {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             // Listen before looking, so a delivery in between still wakes us.
             let arrived = self.arrived.notified();
             tokio::pin!(arrived);
             arrived.as_mut().enable();
-            let items = self.store().inbox(host, now_ms());
+            let items = self.store().inbox(host, kind, now_ms());
             if !items.is_empty() || tokio::time::Instant::now() >= deadline {
                 return items;
             }
             if tokio::time::timeout_at(deadline, arrived).await.is_err() {
-                return self.store().inbox(host, now_ms());
+                return self.store().inbox(host, kind, now_ms());
             }
         }
     }

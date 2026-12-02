@@ -138,12 +138,17 @@ impl Store {
         Ok(self.state.next_id)
     }
 
-    /// What `owner`'s boxes hold, oldest first.
-    pub fn inbox(&mut self, owner: &str, now_ms: u64) -> Vec<InboxItem> {
+    /// What `owner`'s boxes (of `kind`, or all) hold, oldest first.
+    pub fn inbox(&mut self, owner: &str, kind: Option<BoxKind>, now_ms: u64) -> Vec<InboxItem> {
         if self.expire(now_ms) {
             self.save();
         }
-        self.state.held.iter().filter(|h| h.owner == owner).map(|h| h.item.clone()).collect()
+        self.state
+            .held
+            .iter()
+            .filter(|h| h.owner == owner && kind.is_none_or(|k| h.item.kind == k))
+            .map(|h| h.item.clone())
+            .collect()
     }
 
     /// Forgets delivered items (only the owner's).
@@ -194,13 +199,14 @@ mod tests {
         assert!(store.open_box("b1", "host-a", spec(BoxKind::Device), 0));
         assert_eq!(store.drop_into("nope", vec![], "x".into(), 1), Err(DropError::Unknown));
         let id = store.drop_into("b1", vec![("content-type".into(), "a/b".into())], "eA".into(), 1).unwrap();
-        assert!(store.inbox("host-b", 2).is_empty());
-        let items = store.inbox("host-a", 2);
+        assert!(store.inbox("host-b", None, 2).is_empty());
+        assert!(store.inbox("host-a", Some(BoxKind::Webhook), 2).is_empty());
+        let items = store.inbox("host-a", Some(BoxKind::Device), 2);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, BoxKind::Device);
         assert_eq!(store.ack("host-b", &[id]), 0);
         assert_eq!(store.ack("host-a", &[id]), 1);
-        assert!(store.inbox("host-a", 3).is_empty());
+        assert!(store.inbox("host-a", None, 3).is_empty());
         assert!(!store.close_box("b1", "host-b"));
         assert!(store.close_box("b1", "host-a"));
     }
@@ -217,14 +223,14 @@ mod tests {
             assert!(store.claim_tunnel("t", "h"));
         }
         let mut store = Store::open(dir.path(), 2, 1_000).unwrap();
-        assert_eq!(store.inbox("h", 500).len(), 2);
+        assert_eq!(store.inbox("h", None, 500).len(), 2);
         assert!(!store.claim_tunnel("t", "other"));
         assert!(store.claim_tunnel("t", "h"));
         // Ids keep increasing after a restart.
         store.ack("h", &[1]);
         assert_eq!(store.drop_into("b", vec![], "4".into(), 600).unwrap(), 3);
         // Held longer than a second: gone.
-        assert_eq!(store.inbox("h", 1_025).iter().map(|i| i.id).collect::<Vec<_>>(), vec![3]);
+        assert_eq!(store.inbox("h", None, 1_025).iter().map(|i| i.id).collect::<Vec<_>>(), vec![3]);
     }
 
     #[test]
@@ -232,6 +238,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(FILE), b"{nope").unwrap();
         let mut store = Store::open(dir.path(), 2, 1_000).unwrap();
-        assert!(store.inbox("h", 0).is_empty());
+        assert!(store.inbox("h", None, 0).is_empty());
     }
 }

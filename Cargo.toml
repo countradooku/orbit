@@ -15,6 +15,7 @@ orbit-net = { path = "crates/orbit-net" }
 orbit-bots = { path = "crates/orbit-bots" }
 orbit-plugin = { path = "crates/orbit-plugin" }
 orbit-voice = { path = "crates/orbit-voice" }
+orbit-relay = { path = "crates/orbit-relay" }
 
 # Wire + data
 bitcode = "0.6"

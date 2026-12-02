@@ -67,6 +67,10 @@ pub enum HostCommand {
     /// `AttachTerminal`. Fails when the terminal is closed. Replies
     /// [`HostReply::Terminal`].
     ReattachTerminal { term: TermId, cols: u16, rows: u16, wake: bool },
+    /// Push notifications to paired devices through a relay (see
+    /// `docs/RELAY.md`); handled by the background host. Replies
+    /// [`HostReply::Push`].
+    Push(PushCommand),
 }
 
 /// What [`HostCommand::Share`] asks (see `docs/REMOTE.md`, "Share this
@@ -156,6 +160,7 @@ pub enum HostReply {
     Terminals(Vec<TermSession>),
     Dir(DirListing),
     Share(ShareStatus),
+    Push(PushStatus),
 }
 
 /// A folder on the host, as [`HostCommand::ListDir`] lists it.
@@ -346,4 +351,112 @@ mod tests {
             assert_eq!(KeepRunning::from_key(k.key()), Some(k));
         }
     }
+}
+
+/// What [`HostCommand::Push`] asks. `Configure`, `Test` and `Forget` are for
+/// the computer itself; `Register`, `Unregister` and `LiveActivity` for a
+/// paired device, about itself.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum PushCommand {
+    Status,
+    /// "Publish agent activity" on or off, and the relay to publish to.
+    Configure(PushConfig),
+    /// Push to the device that asks: where to reach it, the key to seal
+    /// with, and what it wants.
+    Register(PushRegistration),
+    /// Stop pushing to the device that asks.
+    Unregister,
+    /// A Live Activity the device started for `thread` and the token APNs
+    /// gave that activity (empty when it ended).
+    LiveActivity { thread: ThreadId, token: String },
+    /// A test notification to every registered device.
+    Test,
+    /// Stop pushing to one device.
+    Forget { device: String },
+}
+
+/// Bits of [`PushRegistration::alerts`].
+pub mod push_alerts {
+    pub const FINISHED: u8 = 1;
+    pub const FAILED: u8 = 1 << 1;
+    pub const APPROVAL: u8 = 1 << 2;
+    pub const QUESTION: u8 = 1 << 3;
+    pub const INPUT: u8 = 1 << 4;
+    pub const ALL: u8 = FINISHED | FAILED | APPROVAL | QUESTION | INPUT;
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct PushConfig {
+    /// Off until turned on.
+    pub enabled: bool,
+    /// The relay's address (`https://relay.example.com`). Empty: only
+    /// UnifiedPush endpoints, which the host posts to itself.
+    pub relay_url: String,
+    /// The host token the relay's operator issued. Empty keeps the saved
+    /// one; it is never sent back.
+    pub relay_token: String,
+}
+
+/// How a device is reached.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum PushService {
+    /// `topic` is the app's bundle id; `sandbox` for development builds.
+    Apns { token: String, topic: String, sandbox: bool },
+    Fcm { token: String },
+    /// A UnifiedPush endpoint (ntfy or another distributor).
+    UnifiedPush { endpoint: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct PushRegistration {
+    pub service: PushService,
+    /// The key notices are sealed with: 32 random bytes the device made for
+    /// this host, URL-safe base64. The relay never sees it.
+    pub key: String,
+    /// Alerts wanted ([`push_alerts`] bits).
+    pub alerts: u8,
+    /// Live Activity (iOS) or ongoing-notification (Android) updates for
+    /// running turns.
+    pub live: bool,
+    /// APNs push-to-start token for Live Activities (iOS 17.2+); empty
+    /// when none.
+    pub live_start_token: String,
+    /// Silent glances for widgets (waiting and running counts).
+    pub glance: bool,
+}
+
+/// Whether this host publishes agent activity, and to which devices.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct PushStatus {
+    pub enabled: bool,
+    pub relay_url: String,
+    /// A relay token is saved.
+    pub has_token: bool,
+    /// Why the last publish or the relay's inbox failed.
+    pub error: Option<String>,
+    pub devices: Vec<PushDevice>,
+    /// For the device that asked: where to drop its sealed answers (the
+    /// relay's drop box for it); empty elsewhere or without a relay.
+    pub mailbox: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct PushDevice {
+    /// The paired device's id.
+    pub id: String,
+    pub name: String,
+    /// "APNs", "FCM", "UnifiedPush".
+    pub service: String,
+    pub alerts: u8,
+    pub live: bool,
+    pub glance: bool,
+    pub last_push_ms: u64,
+    /// The last push's failure, empty when it went.
+    pub error: String,
 }
