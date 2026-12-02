@@ -51,6 +51,11 @@ pub enum BrowserEvent {
     /// The user asked to stop the local server at this address (one
     /// [offered](BrowserView::set_local_servers) as stoppable).
     StopServer(Url),
+    /// [`BrowserTabs`](crate::BrowserTabs): another tab shows.
+    ActiveTabChanged,
+    /// [`BrowserTabs`](crate::BrowserTabs): a tab opened or closed, or a
+    /// tab's address changed.
+    TabsChanged,
 }
 
 /// A local server the empty page offers: its address, who runs it, and

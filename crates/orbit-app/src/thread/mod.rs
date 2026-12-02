@@ -60,7 +60,7 @@ use crate::app_state::{AppEvent, AppState};
 use crate::assets::Lucide;
 use crate::composer::{Composer, ComposerEvent};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
-use orbit_browser::{BrowserEvent, BrowserView, Url};
+use orbit_browser::{BrowserEvent, BrowserTabs, Url};
 use minimap::{Mark, Minimap};
 use questions::Questions;
 use terminal::TerminalPanel;
@@ -180,8 +180,8 @@ pub struct ThreadView {
     layout: (ChatWidth, u16, u16, ClockFormat),
     terminal: Option<Entity<TerminalPanel>>,
     split: Entity<ResizableState>,
-    /// The preview browser, created the first time it opens.
-    browser: Option<Entity<BrowserView>>,
+    /// The preview browser and its tabs, created the first time it opens.
+    browser: Option<Entity<BrowserTabs>>,
     browser_open: bool,
     browser_split: Entity<ResizableState>,
     /// Dev-server addresses seen in the thread and its terminal.
@@ -288,8 +288,8 @@ impl ThreadView {
                 tail::remember(id, position, cx);
             }
             this.app.update(cx, |app, _| app.release_timeline(id));
-            let url = this.browser.as_ref().and_then(|b| b.read(cx).url().cloned());
-            browser::remember(id, browser::Memory { url, open: this.browser_open }, cx);
+            let memory = this.browser_memory(cx);
+            browser::remember(id, memory, cx);
         }));
         app.update(cx, |app, cx| app.retain_timeline(id, cx));
         let panels = panels::Panels::new(&app, id, window, cx);
@@ -471,7 +471,7 @@ impl ThreadView {
         let Some(browser) = self.browser.clone() else { return };
         if open {
             // Nothing to show yet: the address field takes the keyboard.
-            if browser.read(cx).url().is_none() {
+            if browser.read(cx).url(cx).is_none() {
                 window.defer(cx, move |window, cx| browser.update(cx, |b, cx| b.focus_address(window, cx)));
             }
         } else if browser.read(cx).focus_handle(cx).contains_focused(window, cx) {
@@ -495,15 +495,15 @@ impl ThreadView {
 
     fn set_browser_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open && self.browser.is_none() {
-            let browser = cx.new(|cx| BrowserView::new(window, cx));
+            let browser = cx.new(|cx| BrowserTabs::new(window, cx));
             // Wayland without Chrome: the panel explains, and can switch Orbit to X11.
             browser.update(cx, |b, cx| b.offer_x11_switch(cfg!(target_os = "linux"), cx));
-            if let Some(url) = browser::remembered(self.id, cx).url {
-                browser.update(cx, |b, cx| b.navigate(url, window, cx));
-            }
+            let memory = browser::remembered(self.id, cx);
+            browser.update(cx, |b, cx| b.restore(memory.tab_urls(), memory.active_tab(), window, cx));
             self._subscriptions.push(cx.subscribe_in(&browser, window, |this, _, event: &BrowserEvent, window, cx| match event {
-                BrowserEvent::UrlChanged(url) => {
-                    browser::remember(this.id, browser::Memory { url: url.clone(), open: this.browser_open }, cx);
+                BrowserEvent::UrlChanged(_) | BrowserEvent::TabsChanged | BrowserEvent::ActiveTabChanged => {
+                    let memory = this.browser_memory(cx);
+                    browser::remember(this.id, memory, cx);
                 }
                 BrowserEvent::SwitchToX11 => crate::display::switch_to_x11(window, cx),
                 // A picked element or a screenshot: context for the next message.
@@ -521,10 +521,23 @@ impl ThreadView {
             self.poll_servers(cx);
         }
         self.browser_open = open;
-        let url = self.browser.as_ref().and_then(|b| b.read(cx).url().cloned());
-        browser::remember(self.id, browser::Memory { url, open }, cx);
+        let memory = self.browser_memory(cx);
+        browser::remember(self.id, memory, cx);
         self.sync_browser_visibility(cx);
         cx.notify();
+    }
+
+    /// What to keep of the preview when this view goes: its tabs' addresses,
+    /// the one shown, and whether it is open.
+    fn browser_memory(&self, cx: &App) -> browser::Memory {
+        let Some(browser) = &self.browser else { return browser::Memory { open: self.browser_open, ..Default::default() } };
+        let tabs = browser.read(cx);
+        browser::Memory {
+            url: tabs.url(cx).cloned(),
+            open: self.browser_open,
+            tabs: tabs.urls(cx),
+            active: tabs.active_index(),
+        }
     }
 
     /// The shell shows this thread (`true`) or another view (`false`). The
@@ -542,7 +555,7 @@ impl ThreadView {
         let Some(browser) = self.browser.clone() else { return };
         let visible = self.shown && self.browser_open;
         browser.update(cx, |b, cx| b.set_visible(visible, cx));
-        self.browser_suspend = if visible || browser.read(cx).is_suspended() {
+        self.browser_suspend = if visible || browser.read(cx).is_suspended(cx) {
             Task::ready(())
         } else {
             cx.spawn(async move |this, cx| {
@@ -567,7 +580,7 @@ impl ThreadView {
                     .update(cx, |this, cx| {
                         let offering = this.shown
                             && this.browser_open
-                            && this.browser.as_ref().is_some_and(|b| b.read(cx).shows_servers())
+                            && this.browser.as_ref().is_some_and(|b| b.read(cx).shows_servers(cx))
                             && this.app.read(cx).active_entry().is_local();
                         offering.then(|| this.app.update(cx, |app, cx| app.call(Command::Host(HostCommand::Servers), cx)))
                     })
@@ -1240,13 +1253,19 @@ impl ThreadView {
                 // hovers x,y (window pixels), `pick-click:x,y` picks it.
                 Some(("pick", at)) | Some(("pick-click", at)) => {
                     let at = at.split_once(',').and_then(|(x, y)| Some(point(px(x.trim().parse().ok()?), px(y.trim().parse().ok()?))));
-                    if let (Some(at), Some(browser)) = (at, self.browser.clone()) {
+                    if let (Some(at), Some(browser)) = (at, self.browser.as_ref().map(|b| b.read(cx).active().clone())) {
                         browser::debug_pick(browser, at, step.starts_with("pick-click"), window, cx);
                     }
                 }
                 _ if step == "screenshot" => {
-                    if let Some(browser) = self.browser.clone() {
+                    if let Some(browser) = self.browser.as_ref().map(|b| b.read(cx).active().clone()) {
                         browser::debug_screenshot(browser, window, cx);
+                    }
+                }
+                // Another tab on an address.
+                Some(("tab", address)) => {
+                    if let (Ok(url), Some(browser)) = (orbit_browser::parse_address(address), self.browser.clone()) {
+                        browser.update(cx, |b, cx| b.new_tab(Some(url), window, cx));
                     }
                 }
                 _ if step == "review" => crate::review::open(self.app.clone(), self.id, window, cx),

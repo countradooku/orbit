@@ -85,6 +85,7 @@ mod view;
 mod capture;
 mod engines;
 mod options;
+mod tabs;
 
 pub use address::{AddressError, detect_urls, host_label, is_loopback, parse_address, port_url};
 pub use capture::{Capture, CaptureMode, PickedElement, Screenshot};
@@ -95,6 +96,7 @@ pub use options::{
     Appearance, DEVICES, Device, PageDefaults, PageLayout, SearchEngine, Viewport, ZOOM_STEPS, page_defaults, resolve_address,
     set_page_defaults, step_zoom, zoom_label,
 };
+pub use tabs::{BrowserTabs, MAX_TABS, RELEASE_HIDDEN_TAB};
 pub use url::Url;
 pub use view::{BrowserEvent, BrowserView, ServerOffer};
 

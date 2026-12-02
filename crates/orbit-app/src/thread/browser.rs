@@ -54,8 +54,28 @@ impl Global for Remembered {}
 /// What is kept of a thread's browser when its view goes away.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Memory {
+    /// The address of the tab shown.
     pub url: Option<Url>,
     pub open: bool,
+    /// Every tab's address (blank tabs as `None`), and which one shows.
+    pub tabs: Vec<Option<Url>>,
+    pub active: usize,
+}
+
+impl Memory {
+    /// The tabs to reopen: those with an address, the one shown kept shown.
+    /// A memory from before tabs reopens its one address.
+    pub fn tab_urls(&self) -> Vec<Url> {
+        if self.tabs.is_empty() {
+            return self.url.iter().cloned().collect();
+        }
+        self.tabs.iter().flatten().cloned().collect()
+    }
+
+    /// Which of [`Self::tab_urls`] shows: blank tabs before it don't count.
+    pub fn active_tab(&self) -> usize {
+        self.tabs.iter().take(self.active).filter(|t| t.is_some()).count()
+    }
 }
 
 pub fn remembered(thread: ThreadId, cx: &App) -> Memory {
@@ -528,6 +548,18 @@ impl OutputScanner {
 #[cfg(test)]
 mod tests {
     use super::{OutputScanner, PreviewPrefs, Suggestions, item_urls, server_offers};
+
+    #[test]
+    fn tabs_are_remembered_by_address() {
+        let a = url("http://localhost:3000/");
+        let b = url("http://localhost:5173/");
+        let memory = super::Memory { url: Some(b.clone()), open: true, tabs: vec![Some(a.clone()), None, Some(b.clone())], active: 2 };
+        assert_eq!(memory.tab_urls(), vec![a.clone(), b.clone()]);
+        assert_eq!(memory.active_tab(), 1, "the blank tab before it is gone");
+        let old = super::Memory { url: Some(a.clone()), open: true, ..Default::default() };
+        assert_eq!(old.tab_urls(), vec![a]);
+        assert!(super::Memory::default().tab_urls().is_empty());
+    }
 
     #[test]
     fn servers_say_who_runs_them() {
