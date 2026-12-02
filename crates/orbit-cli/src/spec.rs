@@ -191,6 +191,9 @@ pub static GLOBAL: &[Arg] = &[
     arg("data", Kind::Path, "Orbit's data folder, where endpoint.json is; default ORBIT_DATA or the platform folder."),
 ];
 
+const THEME_MODES: &[&str] = &["light", "dark", "both"];
+const SCHEMES: &[&str] = &["system", "light", "dark"];
+
 pub static SPECS: &[Spec] = &[
     Spec {
         details: "Without a thread: the engine, how many threads are working or need you, and the agents installed. \
@@ -1262,6 +1265,55 @@ pub static SPECS: &[Spec] = &[
                 arg("apply", Kind::Flag, "Change the agents' configuration instead of printing it."),
             ],
         )
+    },
+    // The host's appearance: every client of the host follows it.
+    Spec {
+        details: "The color scheme and the light and dark themes the host's settings hold; every window connected to \
+                  this host shows them. Empty theme names are Orbit's own.",
+        examples: &["orbit theme show", "orbit theme show --json"],
+        ..spec(&["theme", "show"], "Show the host's themes", &[])
+    },
+    Spec {
+        details: "Sets the theme by its name as Settings › Appearance lists it (\"Tokyo Night\", \"Catppuccin Mocha\"), \
+                  for light mode, dark mode or both, and optionally the color scheme. A client without that theme \
+                  keeps Orbit's own.",
+        examples: &["orbit theme set \"Tokyo Night\" --for dark", "orbit theme set \"Solarized Light\" --for light --scheme light"],
+        ..spec(
+            &["theme", "set"],
+            "Set the host's theme",
+            &[
+                pos("name", Kind::Str, "The theme's name."),
+                arg("for", Kind::Choice(THEME_MODES), "Which mode it is for.").default("both"),
+                arg("scheme", Kind::Choice(SCHEMES), "Also set the color scheme."),
+            ],
+        )
+    },
+    Spec {
+        details: "Puts Orbit's own theme back for light mode, dark mode or both.",
+        examples: &["orbit theme clear", "orbit theme clear --for dark"],
+        ..spec(&["theme", "clear"], "Go back to Orbit's own theme", &[arg("for", Kind::Choice(THEME_MODES), "Which mode.").default("both")])
+    },
+    // Managed policy (docs/POLICY.md): checking a file and listing the
+    // paths need no engine; `show` asks the running one what it applies.
+    Spec {
+        details: "Reads a policy file the way the engine will: refuses one that isn't a policy (not JSON, no \
+                  organization, a newer schema) and lists entries it would skip (unknown settings or limits, values \
+                  of the wrong kind). Exits non-zero when anything is wrong.",
+        connects: false,
+        examples: &["orbit policy check policy.json", "orbit policy check /etc/orbit/policy.json --json"],
+        ..spec(&["policy", "check"], "Check a managed policy file", &[pos("file", Kind::Path, "The policy file.")])
+    },
+    Spec {
+        details: "Every settings path a policy can set or lock, with Orbit's default.",
+        connects: false,
+        examples: &["orbit policy settings"],
+        ..spec(&["policy", "settings"], "List the settings a policy can manage", &[])
+    },
+    Spec {
+        details: "The policy the running engine loaded: where from, the organization, locked settings, defaults, the \
+                  access ceiling and anything it could not apply. Policies load when the engine starts.",
+        examples: &["orbit policy show", "orbit policy show --json"],
+        ..spec(&["policy", "show"], "Show the managed policy in effect", &[])
     },
 ];
 

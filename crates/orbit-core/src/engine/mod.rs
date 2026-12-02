@@ -43,6 +43,7 @@ mod timeline;
 mod workspaces;
 mod usage;
 mod workflows;
+mod storage;
 
 pub use review::ReviewInternal;
 pub use sessions::{CLEAR_COMMANDS, HANDOFF_TOKENS, build_handoff};
@@ -186,6 +187,7 @@ async fn run(store: Store, calls: crossfire::AsyncRx<mpsc::List<Call>>, launcher
     if !native_text {
         orchestrator.generator = textgen::Generator::Launcher;
     }
+    orchestrator.load_policy();
     orchestrator.recover();
     if probe {
         orchestrator.refresh_providers();

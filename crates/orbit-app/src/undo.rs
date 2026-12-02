@@ -93,6 +93,53 @@ pub fn patch_with_undo(
     if threads.is_empty() {
         return;
     }
+    // Settings › General › Confirmations: archiving and unpinning can ask.
+    if let Some(ask) = confirmation(&crate::settings::get(cx).general, threads, &patch) {
+        let (app, threads, verb) = (app.clone(), threads.to_vec(), verb.to_owned());
+        let refs: Vec<&Thread> = threads.iter().collect();
+        let title = format!("{}?", message(ask.verb, &refs));
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (app, threads, patch, verb, detail) = (app.clone(), threads.clone(), patch.clone(), verb.clone(), detail.clone());
+            alert.title(title.clone()).description(ask.body).confirm().ok_text(ask.verb).on_ok(move |_, window, cx| {
+                apply(&app, &threads, patch.clone(), &verb, detail.clone(), window, cx);
+                true
+            })
+        });
+        return;
+    }
+    apply(app, threads, patch, verb, detail, window, cx);
+}
+
+/// A question to ask before a patch, from the confirmation settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ask {
+    /// The verb, for the title and the button ("Archive").
+    pub verb: &'static str,
+    pub body: &'static str,
+}
+
+/// Whether `patch` on `threads` asks first: it archives a thread that is
+/// not archived with `confirm_archive` on, or unpins a pinned one with
+/// `confirm_unpin` on.
+pub fn confirmation(general: &GeneralSettings, threads: &[Thread], patch: &ThreadPatch) -> Option<Ask> {
+    if general.confirm_archive && patch.archived == Some(true) && threads.iter().any(|t| !t.archived) {
+        return Some(Ask { verb: "Archive", body: "Archived threads leave the list; they stay in the Archived shelf and can be brought back." });
+    }
+    if general.confirm_unpin && patch.pinned == Some(false) && threads.iter().any(|t| t.pinned) {
+        return Some(Ask { verb: "Unpin", body: "Unpinned threads sort with the others again." });
+    }
+    None
+}
+
+fn apply(
+    app: &Entity<AppState>,
+    threads: &[Thread],
+    patch: ThreadPatch,
+    verb: &str,
+    detail: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let undo: Vec<Command> =
         threads.iter().map(|t| Command::UpdateThread { id: t.id, patch: inverse(t, &patch) }).collect();
     for thread in threads {
@@ -181,6 +228,24 @@ fn toast(note: Notification, key: u64, window: &mut Window, cx: &mut App) {
 mod tests {
     use super::{inverse, message};
     use orbit_proto::{Thread, ThreadPatch};
+
+    #[test]
+    fn archiving_and_unpinning_ask_only_when_set_to() {
+        let mut general = orbit_proto::GeneralSettings::default();
+        let pinned = Thread { pinned: true, ..Default::default() };
+        let archive = ThreadPatch { archived: Some(true), ..Default::default() };
+        let unpin = ThreadPatch { pinned: Some(false), ..Default::default() };
+        assert_eq!(super::confirmation(&general, std::slice::from_ref(&pinned), &archive), None, "off by default");
+        assert_eq!(super::confirmation(&general, std::slice::from_ref(&pinned), &unpin), None);
+        general.confirm_archive = true;
+        general.confirm_unpin = true;
+        assert_eq!(super::confirmation(&general, std::slice::from_ref(&pinned), &archive).unwrap().verb, "Archive");
+        assert_eq!(super::confirmation(&general, std::slice::from_ref(&pinned), &unpin).unwrap().verb, "Unpin");
+        // Nothing to ask when nothing would change.
+        let archived = Thread { archived: true, ..Default::default() };
+        assert_eq!(super::confirmation(&general, std::slice::from_ref(&archived), &archive), None);
+        assert_eq!(super::confirmation(&general, &[archived], &unpin), None);
+    }
 
     #[test]
     fn undoing_a_settle_puts_back_the_pin_and_the_snooze() {

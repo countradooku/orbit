@@ -231,6 +231,9 @@ pub struct ThreadView {
     /// The right-hand panels the right-panel key hid: (files, preview).
     right_hidden: Option<(bool, bool)>,
     browser_split: Entity<ResizableState>,
+    /// The width setting `browser_split` was sized for; when it changes the
+    /// split starts again at the new width.
+    browser_width: (PreviewWidth, ChatWidth),
     /// Dev-server addresses seen in the thread and its terminal.
     urls: browser::Suggestions,
     /// Whether the shell shows this thread (it keeps a few views alive).
@@ -399,6 +402,7 @@ impl ThreadView {
             browser_open: false,
             right_hidden: None,
             browser_split: cx.new(|_| ResizableState::default()),
+            browser_width: Default::default(),
             urls: browser::Suggestions::default(),
             shown: true,
             panels,
@@ -916,7 +920,8 @@ impl ThreadView {
                     && !touched.iter().any(|(id, _)| *id == item.id)
                 {
                     let text = match &item.body {
-                        ItemBody::Assistant { text } | ItemBody::Reasoning { text } => Some(text.clone()),
+                        ItemBody::Assistant { text } => Some(shown_reply(item, text, cx)),
+                        ItemBody::Reasoning { text } => Some(text.clone()),
                         _ => None,
                     };
                     touched.push((item.id, text));
@@ -1006,7 +1011,12 @@ impl ThreadView {
             let texts: Vec<(ItemId, String)> = items
                 .iter()
                 .filter_map(|i| match &i.body {
-                    ItemBody::Assistant { text } | ItemBody::Reasoning { text }
+                    ItemBody::Assistant { text }
+                        if full || i.status == ItemStatus::Streaming || !self.markdown.contains_key(&i.id) =>
+                    {
+                        Some((i.id, shown_reply(i, text, cx)))
+                    }
+                    ItemBody::Reasoning { text }
                         if full || i.status == ItemStatus::Streaming || !self.markdown.contains_key(&i.id) =>
                     {
                         Some((i.id, text.clone()))
@@ -1909,6 +1919,17 @@ impl Render for ThreadView {
             .children(self.parent_bar(cx))
             .child({
                 let main = side::beside(self.panels.wrap(conversation.into_any_element(), &self.split, cx), &self.side, cx);
+                // Settings › Chat › Preview width: the preview's first width.
+                let settings = crate::settings::get(cx);
+                let width_setting = (settings.chat.preview_width, settings.appearance.chat_width);
+                if width_setting != self.browser_width {
+                    self.browser_width = width_setting;
+                    self.browser_split = cx.new(|_| ResizableState::default());
+                }
+                let preview_width = match width_setting.0.rems(width_setting.1) {
+                    Some(rems) => (window.rem_size() * rems).clamp(px(320.), px(1600.)),
+                    None => px(1600.),
+                };
                 let body = div().flex_1().min_h_0();
                 match self.browser.as_ref().filter(|_| self.browser_open) {
                     None => body.child(main),
@@ -1920,7 +1941,7 @@ impl Render for ThreadView {
                             .child(resizable_panel().size_range(px(360.)..Pixels::MAX).child(main))
                             .child(
                                 resizable_panel()
-                                    .size(px(560.))
+                                    .size(preview_width)
                                     .size_range(px(320.)..px(1600.))
                                     .child(div().size_full().border_l_1().border_color(theme.border).child(browser.clone())),
                             ),
@@ -1928,4 +1949,14 @@ impl Render for ThreadView {
                 }
             })
     }
+}
+
+/// The reply as shown: while it streams, what Settings › Chat › Show
+/// replies allows (word by word, finished paragraphs, or nothing until the
+/// turn ends), once done all of it; with its math rendered when Render
+/// math is on.
+fn shown_reply(item: &Item, text: &str, cx: &App) -> String {
+    let chat = &crate::settings::get(cx).chat;
+    let text = if item.status == ItemStatus::Streaming { chat.streaming.visible(text) } else { text };
+    if chat.math { crate::math::render(text) } else { text.to_owned() }
 }

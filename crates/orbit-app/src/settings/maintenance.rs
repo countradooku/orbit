@@ -59,8 +59,169 @@ pub(super) fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
             )
             .keywords(["scratch", "cleanup", "disk", "no project", "folders"]),
         ),
+        cleanup(app.clone()),
         diagnostics(cx),
     ])
+}
+
+// ── Storage cleanup and last runs ────────────────────────────────────────
+
+/// What the engine said about storage cleanup: each task's last run and
+/// what a cleanup would delete now. Read when Settings opens and after
+/// every run from here.
+#[derive(Default)]
+struct Upkeep {
+    runs: Vec<MaintenanceRun>,
+    due: Option<StorageCleanupReport>,
+    _loading: Option<Task<()>>,
+}
+
+impl Global for Upkeep {}
+
+/// Reads the last runs and the cleanup preview again.
+pub fn refresh(cx: &mut App) {
+    let Some(app) = cx.try_global::<super::SettingsModel>().map(|m| m.app().clone()) else { return };
+    let (runs, due) = app.update(cx, |app, cx| {
+        (
+            app.call(Command::Maintenance(MaintenanceCommand::LastRuns), cx),
+            app.call(Command::Maintenance(MaintenanceCommand::CleanStorage { dry_run: true }), cx),
+        )
+    });
+    let loading = cx.spawn(async move |cx| {
+        let (runs, due) = (runs.await, due.await);
+        cx.update(|cx| {
+            let upkeep = cx.default_global::<Upkeep>();
+            if let Ok(Reply::MaintenanceRuns(runs)) = runs {
+                upkeep.runs = runs;
+            }
+            if let Ok(Reply::StorageCleanup(due)) = due {
+                upkeep.due = Some(due);
+            }
+            cx.refresh_windows();
+        });
+    });
+    cx.default_global::<Upkeep>()._loading = Some(loading);
+}
+
+/// "Last run 3 hours ago (automatically): 12 files, 4.1 MB."
+fn last_run_line(task: MaintenanceTask, cx: &App) -> String {
+    let Some(run) = cx.try_global::<Upkeep>().and_then(|u| u.runs.iter().find(|r| r.task == task)) else {
+        return "Not run yet.".to_owned();
+    };
+    describe_run(run, now_ms())
+}
+
+fn describe_run(run: &MaintenanceRun, now: u64) -> String {
+    let when = match crate::format::relative_time(run.ended_ms, now) {
+        now if now == "now" => "just now".to_owned(),
+        ago => format!("{ago} ago"),
+    };
+    let how = if run.automatic { " by itself" } else { "" };
+    let what = match (run.task, run.items) {
+        (_, 0) => "nothing to remove".to_owned(),
+        (MaintenanceTask::Checkpoints, n) => format!("{n} checkpoint{}", if n == 1 { "" } else { "s" }),
+        (MaintenanceTask::Worktrees, n) => format!("{n} worktree{}", if n == 1 { "" } else { "s" }),
+        (MaintenanceTask::Storage, n) => format!("{n} file{}", if n == 1 { "" } else { "s" }),
+    };
+    let size = if run.bytes > 0 { format!(", {}", format_bytes(run.bytes)) } else { String::new() };
+    format!("Last run {when}{how}: {what}{size}.")
+}
+
+/// Old logs and preview caches (`core/engine/storage.rs`).
+fn cleanup(app: Entity<AppState>) -> SettingGroup {
+    let defaults = StorageCleanup::default();
+    SettingGroup::new()
+        .title("Storage cleanup")
+        .description("Files Orbit deletes once they are old enough; it checks every few hours. 0 keeps them.")
+        .items([
+            SettingItem::new(
+                "Delete logs after",
+                SettingField::number_input(
+                    NumberFieldOptions { min: 0., max: 3650., step: 1. },
+                    |cx| f64::from(get(cx).storage.logs_days),
+                    |v, cx| update(cx, |s| s.storage.logs_days = v.clamp(0., 3650.).round() as u16),
+                )
+                .default_value(f64::from(defaults.logs_days)),
+            )
+            .description("Days before older log files and crash reports are deleted. The log being written is kept.")
+            .managed("storage.logs_days")
+            .keywords(["logs", "crash reports", "retention", "disk", "cleanup"]),
+            SettingItem::new(
+                "Delete preview caches after",
+                SettingField::number_input(
+                    NumberFieldOptions { min: 0., max: 3650., step: 1. },
+                    |cx| f64::from(get(cx).storage.browser_artifacts_days),
+                    |v, cx| update(cx, |s| s.storage.browser_artifacts_days = v.clamp(0., 3650.).round() as u16),
+                )
+                .default_value(f64::from(defaults.browser_artifacts_days)),
+            )
+            .description("Days before cached files of the preview browser are deleted. Its sign-ins and site data stay; nothing is deleted while the preview is open.")
+            .managed("storage.browser_artifacts_days")
+            .keywords(["browser", "cache", "preview", "artifacts", "chrome", "disk", "cleanup"]),
+            SettingItem::new(
+                "Delete now",
+                SettingField::render(move |_, _, cx| {
+                    let app = app.clone();
+                    let due = cx.try_global::<Upkeep>().and_then(|u| u.due.clone());
+                    let summary = match &due {
+                        None => "Checking…".to_owned(),
+                        Some(d) if d.logs + d.artifacts == 0 => "Nothing is old enough.".to_owned(),
+                        Some(d) => format!("Would delete {} file{}, {}.", d.logs + d.artifacts, if d.logs + d.artifacts == 1 { "" } else { "s" }, format_bytes(d.bytes)),
+                    };
+                    h_flex().gap_2().child(muted_value(summary, cx)).child(
+                        Button::new("clean-storage")
+                            .outline()
+                            .small()
+                            .icon(IconName::Delete)
+                            .label("Delete now")
+                            .on_click(move |_, window, cx| clean_now(&app, window, cx)),
+                    )
+                }),
+            )
+            .keywords(["logs", "cache", "cleanup", "disk", "last run"]),
+            SettingItem::new(
+                "Last runs",
+                SettingField::render(|_, _, cx| {
+                    let lines = [MaintenanceTask::Checkpoints, MaintenanceTask::Worktrees, MaintenanceTask::Storage]
+                        .map(|task| (task, last_run_line(task, cx)));
+                    gpui_kit::component::v_flex().gap_0p5().children(lines.into_iter().map(|(task, line)| {
+                        let name = match task {
+                            MaintenanceTask::Checkpoints => "Checkpoints",
+                            MaintenanceTask::Worktrees => "Worktrees",
+                            MaintenanceTask::Storage => "Storage",
+                        };
+                        muted_value(format!("{name}: {line}"), cx)
+                    }))
+                }),
+            )
+            .description("When checkpoint pruning, worktree cleanup and storage cleanup last ran, by themselves or from here, and what they removed.")
+            .keywords(["stats", "history", "last run", "maintenance"]),
+        ])
+}
+
+fn clean_now(app: &Entity<AppState>, window: &mut Window, cx: &mut App) {
+    let task = app.update(cx, |app, cx| app.call(Command::Maintenance(MaintenanceCommand::CleanStorage { dry_run: false }), cx));
+    window
+        .spawn(cx, async move |cx| {
+            let note = match task.await {
+                Ok(Reply::StorageCleanup(r)) if r.logs + r.artifacts == 0 => Notification::info("Nothing is old enough to delete.").title("Storage"),
+                Ok(Reply::StorageCleanup(r)) => Notification::success(format!(
+                    "Deleted {} file{}, {}.",
+                    r.logs + r.artifacts,
+                    if r.logs + r.artifacts == 1 { "" } else { "s" },
+                    format_bytes(r.bytes)
+                ))
+                .title("Storage cleaned up"),
+                Ok(_) => crate::notify::error("The engine answered something unexpected."),
+                Err(message) => crate::notify::error(message).title("Couldn’t clean up storage"),
+            };
+            cx.update(|window, cx| window.push_notification(note, cx)).ok();
+            // The engine records the run just after it answers.
+            cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+            // Also reads the runs again (`refresh`).
+            cx.update(|_, cx| super::measure_storage(cx)).ok();
+        })
+        .detach();
 }
 
 /// Checkpoint pruning (`core/engine/maintenance.rs`).
@@ -78,6 +239,7 @@ fn checkpoints(app: Entity<AppState>) -> SettingGroup {
         .description(
             "Days after a thread is settled or archived before its turn checkpoints are pruned. Its first checkpoint and the newest ones stay, so the thread’s whole diff still opens; undoing older turns no longer can. 0 never prunes.",
         )
+        .managed("maintenance.prune_checkpoints_days")
         .keywords(["checkpoints", "disk", "git", "refs", "cleanup"]),
         SettingItem::new(
             "Checkpoints to keep",
@@ -89,6 +251,7 @@ fn checkpoints(app: Entity<AppState>) -> SettingGroup {
             .default_value(f64::from(MaintenanceSettings::default().keep_checkpoints)),
         )
         .description("Newest checkpoints a pruned thread keeps besides its first one.")
+        .managed("maintenance.keep_checkpoints")
         .keywords(["checkpoints", "undo"]),
         SettingItem::new(
             "Prune now",
@@ -127,6 +290,8 @@ fn prune_now(app: &Entity<AppState>, window: &mut Window, cx: &mut App) {
                 Err(message) => crate::notify::error(message).title("Couldn’t prune checkpoints"),
             };
             cx.update(|window, cx| window.push_notification(note, cx)).ok();
+            cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+            cx.update(|_, cx| refresh(cx)).ok();
         })
         .detach();
 }
@@ -171,12 +336,14 @@ fn worktrees(app: Entity<AppState>) -> SettingGroup {
                 switch(|s| s.maintenance.worktrees.with_thread, |s, v| s.maintenance.worktrees.with_thread = v, defaults.with_thread),
             )
             .description("Archiving or deleting a thread removes its worktree, unless another thread works in it or it has uncommitted changes. The delete dialog can remove one with changes too.")
+            .managed("maintenance.worktrees.with_thread")
             .keywords(["archive", "delete", "cleanup", "disk"]),
             SettingItem::new(
                 "When settled",
                 switch(|s| s.maintenance.worktrees.after_settle, |s, v| s.maintenance.worktrees.after_settle = v, defaults.after_settle),
             )
             .description("Settling a thread removes its worktree.")
+            .managed("maintenance.worktrees.after_settle")
             .keywords(["settle", "cleanup", "disk"]),
             SettingItem::new(
                 "Settled with no changes",
@@ -187,12 +354,14 @@ fn worktrees(app: Entity<AppState>) -> SettingGroup {
                 ),
             )
             .description("Settled threads whose worktree holds no commits and no uncommitted changes of its own.")
+            .managed("maintenance.worktrees.unchanged_settled")
             .keywords(["settle", "unchanged", "cleanup", "disk"]),
             SettingItem::new(
                 "After the branch is merged",
                 switch(|s| s.maintenance.worktrees.after_merge, |s, v| s.maintenance.worktrees.after_merge = v, defaults.after_merge),
             )
             .description("Once every commit on the thread’s branch is in the base branch. Squash merges aren’t recognized. Never while the thread is open.")
+            .managed("maintenance.worktrees.after_merge")
             .keywords(["merge", "pull request", "cleanup", "disk"]),
             SettingItem::new(
                 "After days without activity",
@@ -204,6 +373,7 @@ fn worktrees(app: Entity<AppState>) -> SettingGroup {
                 .default_value(f64::from(defaults.inactive_days)),
             )
             .description("Days since a thread last did anything before its worktree goes. 0 never removes one for inactivity.")
+            .managed("maintenance.worktrees.inactive_days")
             .keywords(["inactive", "stale", "age", "cleanup", "disk"]),
             crate::project::worktrees::preview_item(app).keywords(["clean up now", "worktrees", "disk", "preview"]),
         ])
@@ -229,4 +399,18 @@ fn diagnostics(cx: &App) -> SettingGroup {
             .description("This app’s log. Past 2 MB it starts a new file, keeping one older one.")
             .keywords(["logs", "debug"]),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use orbit_proto::{MaintenanceRun, MaintenanceTask};
+
+    #[test]
+    fn last_runs_say_when_and_what() {
+        let hour = 60 * 60 * 1000;
+        let run = MaintenanceRun { task: MaintenanceTask::Storage, ended_ms: 0, automatic: true, items: 12, bytes: 4 * 1024 * 1024 };
+        assert_eq!(super::describe_run(&run, 3 * hour), "Last run 3h ago by itself: 12 files, 4.0 MB.");
+        let run = MaintenanceRun { task: MaintenanceTask::Worktrees, ended_ms: 0, automatic: false, items: 0, bytes: 0 };
+        assert!(super::describe_run(&run, hour).ends_with(": nothing to remove."));
+    }
 }

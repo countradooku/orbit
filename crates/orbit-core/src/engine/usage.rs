@@ -145,7 +145,7 @@ pub(crate) struct UsageState {
     settings: UsageSettings,
     accounts: BTreeMap<String, Account>,
     /// Loaded with the state; `None` only before.
-    ledger: Option<Ledger>,
+    pub(crate) ledger: Option<Ledger>,
     /// Turns that ended before this were left to the backfill.
     backfill_from: u64,
     /// A client was in front until this.
@@ -302,6 +302,29 @@ impl Orchestrator {
 
     // ── Commands ─────────────────────────────────────────────────────────
 
+    /// The ledger's turns the Usage page counts: without the models
+    /// Settings › Usage leaves out.
+    fn usage_rows(&self) -> std::borrow::Cow<'_, [TurnUsage]> {
+        let rows = self.usage.ledger.as_ref().map(Ledger::rows).unwrap_or_default();
+        let history = &self.store.settings().usage_history;
+        if history.hidden_models.is_empty() {
+            return std::borrow::Cow::Borrowed(rows);
+        }
+        std::borrow::Cow::Owned(rows.iter().filter(|r| history.shows(&r.model)).cloned().collect())
+    }
+
+    /// Forgets ledger turns older than Settings › Usage keeps.
+    pub(crate) fn usage_retention(&mut self) {
+        let Some(cutoff) = self.store.settings().usage_history.cutoff_ms(now_ms()) else { return };
+        if let Some(ledger) = &mut self.usage.ledger {
+            match ledger.forget_before(cutoff) {
+                Ok(0) => {}
+                Ok(n) => log::info!("usage history: forgot {n} turns past the retention"),
+                Err(e) => log::warn!("usage history: {e}"),
+            }
+        }
+    }
+
     pub(crate) fn usage_command(&mut self, command: UsageCommand) -> Outcome {
         self.usage_state();
         let result = match command {
@@ -337,13 +360,13 @@ impl Orchestrator {
             }
             UsageCommand::Stats(query) => {
                 let labels = self.usage_labels();
-                let rows = self.usage.ledger.as_ref().map(Ledger::rows).unwrap_or_default();
-                Ok(Reply::Usage(Box::new(UsageReply::Stats(ledger::stats(rows, &query, &labels, now_ms())))))
+                let rows = self.usage_rows();
+                Ok(Reply::Usage(Box::new(UsageReply::Stats(ledger::stats(&rows, &query, &labels, now_ms())))))
             }
             UsageCommand::Export(query) => {
                 let labels = self.usage_labels();
-                let rows = self.usage.ledger.as_ref().map(Ledger::rows).unwrap_or_default();
-                Ok(Reply::Text(ledger::csv(rows, &query, &labels, now_ms())))
+                let rows = self.usage_rows();
+                Ok(Reply::Text(ledger::csv(&rows, &query, &labels, now_ms())))
             }
             UsageCommand::Failover { thread, instance } => self.usage_failover(thread, &instance, false),
         };

@@ -1293,7 +1293,7 @@ mod tests {
     fn v5_settings(ui_scale: u16) -> legacy::v5::Settings {
         let a = AppearanceSettings { ui_scale, ..Default::default() };
         legacy::v5::Settings {
-            general: Default::default(),
+            general: legacy::v6::GeneralSettings { confirm_delete: true },
             appearance: legacy::v5::AppearanceSettings {
                 mode: a.mode,
                 light_theme: a.light_theme,

@@ -18,6 +18,9 @@
 //!   apply the cleanup policies in `maintenance.worktrees` (see
 //!   `workspaces/worktrees.rs`); `Command::Maintenance` previews and runs
 //!   them on request.
+//! * **Storage.** The same sweep deletes old logs and preview caches under
+//!   `Settings::storage` (see `storage.rs`), which also keeps each task's
+//!   last run.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -40,11 +43,13 @@ pub(crate) struct MaintenanceState {
     /// Threads already pruned at their current turn count, so a sweep only
     /// touches threads that changed since.
     pruned: HashSet<(ThreadId, u32)>,
+    /// Each task's last run, read from disk on first use (`storage.rs`).
+    pub(crate) runs: Option<Vec<MaintenanceRun>>,
 }
 
 impl Default for MaintenanceState {
     fn default() -> Self {
-        Self { next_sweep: Instant::now() + FIRST_SWEEP, pruned: HashSet::new() }
+        Self { next_sweep: Instant::now() + FIRST_SWEEP, pruned: HashSet::new(), runs: None }
     }
 }
 
@@ -67,6 +72,7 @@ impl Orchestrator {
             if self.store.settings().maintenance.prune_checkpoints_days > 0 {
                 let plan = self.prune_plan(false, false, now_ms());
                 let future = self.run_prune(plan);
+                let future = self.recorded(future, true);
                 tokio::spawn(async move {
                     if let Err(err) = future.await {
                         log::debug!("checkpoint pruning: {err}");
@@ -75,9 +81,20 @@ impl Orchestrator {
             }
             if super::workspaces::worktrees::policies_on(&self.store.settings().maintenance.worktrees) {
                 let future = self.clean_worktrees(false, None);
+                let future = self.recorded(future, true);
                 tokio::spawn(async move {
                     if let Err(err) = future.await {
                         log::debug!("worktree cleanup: {err}");
+                    }
+                });
+            }
+            self.usage_retention();
+            let storage = &self.store.settings().storage;
+            if storage.logs_days > 0 || storage.browser_artifacts_days > 0 {
+                let future = self.clean_storage(false, true);
+                tokio::spawn(async move {
+                    if let Err(err) = future.await {
+                        log::debug!("storage cleanup: {err}");
                     }
                 });
             }
@@ -173,10 +190,16 @@ impl Orchestrator {
         match command {
             MaintenanceCommand::PruneCheckpoints { all } => {
                 let plan = self.prune_plan(all, true, now_ms());
-                Outcome::Deferred(self.run_prune(plan))
+                let work = self.run_prune(plan);
+                Outcome::Deferred(self.recorded(work, false))
             }
-            MaintenanceCommand::CleanWorktrees { dry_run } => Outcome::Deferred(self.clean_worktrees(dry_run, None)),
+            MaintenanceCommand::CleanWorktrees { dry_run } => {
+                let work = self.clean_worktrees(dry_run, None);
+                Outcome::Deferred(if dry_run { work } else { self.recorded(work, false) })
+            }
             MaintenanceCommand::ScratchFolders { clean } => Outcome::Deferred(self.scratch_folders(clean)),
+            MaintenanceCommand::CleanStorage { dry_run } => Outcome::Deferred(self.clean_storage(dry_run, false)),
+            MaintenanceCommand::LastRuns => Outcome::Ready(Ok(Reply::MaintenanceRuns(self.last_runs()))),
         }
     }
 }

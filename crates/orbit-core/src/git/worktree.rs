@@ -215,6 +215,28 @@ pub struct RemovedWorktree {
 }
 
 impl Git {
+    /// `origin/<base>` after fetching it, when `base` is a local branch
+    /// that `origin` has; else `base`. A fetch that fails (offline, no
+    /// remote, signed out) keeps the local branch.
+    async fn origin_base(&self, root: &Path, base: &str) -> String {
+        let is_branch = self
+            .git_output(root, ["show-ref", "--verify", "--quiet", &format!("refs/heads/{base}")], Opts::default())
+            .await
+            .is_ok_and(|o| o.ok());
+        if !is_branch || base.starts_with('-') {
+            return base.to_owned();
+        }
+        if let Err(e) = self.git(root, ["fetch", "--quiet", "--no-tags", "origin", base]).await {
+            log::debug!("fetching origin/{base} for a new worktree: {e}");
+        }
+        let remote = format!("refs/remotes/origin/{base}");
+        let has_remote = self
+            .git_output(root, ["show-ref", "--verify", "--quiet", &remote], Opts::default())
+            .await
+            .is_ok_and(|o| o.ok());
+        if has_remote { format!("origin/{base}") } else { base.to_owned() }
+    }
+
     /// Creates a worktree for a thread from the project's existing checkout,
     /// copies `.worktreeinclude` files, allocates its ports and runs setup.
     /// A failing setup script does not undo the worktree; inspect
@@ -260,6 +282,11 @@ impl Git {
             .await?
             .ok();
         let path_arg = path.as_os_str().to_owned();
+        let base = if !exists && self.inner.cfg.worktrees_from_origin && spec.base.is_some() {
+            self.origin_base(&root, &base).await
+        } else {
+            base
+        };
         let added = if exists {
             self.git(&root, [std::ffi::OsStr::new("worktree"), "add".as_ref(), &path_arg, spec.branch.as_ref()]).await
         } else {

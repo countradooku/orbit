@@ -39,8 +39,9 @@ use crate::wire::*;
 pub mod v1 {
     use super::*;
     use crate::settings::{
-        AdvancedSettings, ComposerSettings, EnvVar, GeneralSettings, NotificationSettings, WorkspaceSettings,
+        AdvancedSettings, ComposerSettings, EnvVar, NotificationSettings, WorkspaceSettings,
     };
+    use super::v6::GeneralSettings;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
     pub enum ProviderKind {
@@ -222,7 +223,7 @@ pub mod v1 {
     impl From<Settings> for crate::settings::Settings {
         fn from(s: Settings) -> Self {
             crate::settings::Settings {
-                general: s.general,
+                general: s.general.into(),
                 appearance: s.appearance.into(),
                 composer: s.composer,
                 agents: crate::settings::AgentSettings {
@@ -340,9 +341,10 @@ pub mod v2 {
 pub mod v3 {
     use super::*;
     use crate::settings::{
-        AdvancedSettings, AgentSettings, ChatWidth, ColorMode, ComposerSettings, GeneralSettings, Motion,
+        AdvancedSettings, AgentSettings, ChatWidth, ColorMode, ComposerSettings, Motion,
         NotificationSettings, WorkspaceSettings,
     };
+    use super::v6::GeneralSettings;
 
     /// Before the clock setting.
     #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -400,7 +402,7 @@ pub mod v3 {
     impl From<Settings> for crate::settings::Settings {
         fn from(s: Settings) -> Self {
             crate::settings::Settings {
-                general: s.general,
+                general: s.general.into(),
                 appearance: s.appearance.into(),
                 composer: s.composer,
                 agents: s.agents,
@@ -631,9 +633,10 @@ pub mod v5 {
     use crate::bots::BotsState;
     use crate::guard::GuardSettings;
     use crate::settings::{
-        AdvancedSettings, AgentSettings, ChatWidth, ClockFormat, ColorMode, ComposerSettings, GeneralSettings,
+        AdvancedSettings, AgentSettings, ChatWidth, ClockFormat, ColorMode, ComposerSettings,
         Motion, NotificationSettings, ReviewSettings, WorkspaceSettings,
     };
+    use super::v6::GeneralSettings;
     use crate::status::{TerminalAgent, ThreadLive};
     use crate::teams::TeamEvent;
     use crate::workspace::ProjectConfig;
@@ -668,7 +671,7 @@ pub mod v5 {
         fn from(s: Settings) -> Self {
             let a = s.appearance;
             crate::settings::Settings {
-                general: s.general,
+                general: s.general.into(),
                 appearance: crate::settings::AppearanceSettings {
                     mode: a.mode,
                     light_theme: a.light_theme,
@@ -944,9 +947,144 @@ pub mod v5 {
     }
 }
 
-/// The current schema version of the meta log and timeline logs: 6, which
-/// added the session and maintenance settings.
-pub const META_VERSION: u32 = 6;
+/// Version 6, before schema 7 added the chat, background activity, storage
+/// cleanup, new project and labs settings and more confirmations. Only the
+/// settings changed: threads and timeline items are read with the current
+/// types. Its `Event` stops at the last variant ever logged.
+pub mod v6 {
+    use super::*;
+    use crate::automation::{Automation, AutomationRun};
+    use crate::bots::BotsState;
+    use crate::guard::GuardSettings;
+    use crate::settings::{
+        AdvancedSettings, AgentSettings, AppearanceSettings, ComposerSettings, MaintenanceSettings,
+        NotificationSettings, ReviewSettings, SessionSettings, WorkspaceSettings,
+    };
+    use crate::status::{TerminalAgent, ThreadLive};
+    use crate::teams::TeamEvent;
+    use crate::workspace::ProjectConfig;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct GeneralSettings {
+        pub confirm_delete: bool,
+    }
+
+    impl From<GeneralSettings> for crate::settings::GeneralSettings {
+        fn from(g: GeneralSettings) -> Self {
+            crate::settings::GeneralSettings { confirm_delete: g.confirm_delete, ..Default::default() }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct Settings {
+        pub general: GeneralSettings,
+        pub appearance: AppearanceSettings,
+        pub composer: ComposerSettings,
+        pub agents: AgentSettings,
+        pub workspace: WorkspaceSettings,
+        pub review: ReviewSettings,
+        pub notifications: NotificationSettings,
+        pub advanced: AdvancedSettings,
+        pub sessions: SessionSettings,
+        pub maintenance: MaintenanceSettings,
+    }
+
+    impl From<Settings> for crate::settings::Settings {
+        fn from(s: Settings) -> Self {
+            crate::settings::Settings {
+                general: s.general.into(),
+                appearance: s.appearance,
+                composer: s.composer,
+                agents: s.agents,
+                workspace: s.workspace,
+                review: s.review,
+                notifications: s.notifications,
+                advanced: s.advanced,
+                sessions: s.sessions,
+                maintenance: s.maintenance,
+                ..Default::default()
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub enum Event {
+        ProjectUpserted(Box<Project>),
+        ProjectRemoved(ProjectId),
+        ThreadUpserted(Box<Thread>),
+        ThreadRemoved(ThreadId),
+        ItemUpserted { thread: ThreadId, item: Box<Item> },
+        ItemDelta { thread: ThreadId, item: ItemId, delta: Delta },
+        ItemRemoved { thread: ThreadId, item: ItemId },
+        Providers(Vec<ProviderInfo>),
+        DefaultsChanged(Box<ThreadConfig>),
+        SettingsChanged(Box<Settings>),
+        WorkspaceChanged { thread: ThreadId, files: Vec<FileChange> },
+        UsageChanged { thread: ThreadId, usage: Usage },
+        Conflicts(Vec<Conflict>),
+        TerminalOutput { term: TermId, data: Vec<u8> },
+        TimelineMark { thread: ThreadId, mark: u64 },
+        TerminalExited { term: TermId, code: Option<i32> },
+        DraftSaved { target: DraftTarget, draft: Box<Draft> },
+        ThreadLive { thread: ThreadId, live: Box<ThreadLive> },
+        TerminalAgent { term: TermId, agent: Option<Box<TerminalAgent>> },
+        AutomationUpserted(Box<Automation>),
+        AutomationRemoved(AutomationId),
+        AutomationRun(Box<AutomationRun>),
+        Bots(Box<BotsState>),
+        GuardChanged(GuardSettings),
+        Team(TeamEvent),
+        ProjectConfigChanged { project: ProjectId, config: Box<ProjectConfig> },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct Envelope {
+        pub seq: u64,
+        pub event: Event,
+    }
+
+    impl From<Event> for crate::wire::Event {
+        fn from(event: Event) -> Self {
+            use crate::wire::Event as E;
+            match event {
+                Event::ProjectUpserted(p) => E::ProjectUpserted(p),
+                Event::ProjectRemoved(id) => E::ProjectRemoved(id),
+                Event::ThreadUpserted(t) => E::ThreadUpserted(t),
+                Event::ThreadRemoved(id) => E::ThreadRemoved(id),
+                Event::ItemUpserted { thread, item } => E::ItemUpserted { thread, item },
+                Event::ItemDelta { thread, item, delta } => E::ItemDelta { thread, item, delta },
+                Event::ItemRemoved { thread, item } => E::ItemRemoved { thread, item },
+                Event::Providers(list) => E::Providers(list),
+                Event::DefaultsChanged(c) => E::DefaultsChanged(c),
+                Event::SettingsChanged(s) => E::SettingsChanged(Box::new((*s).into())),
+                Event::WorkspaceChanged { thread, files } => E::WorkspaceChanged { thread, files },
+                Event::UsageChanged { thread, usage } => E::UsageChanged { thread, usage },
+                Event::Conflicts(c) => E::Conflicts(c),
+                Event::TerminalOutput { term, data } => E::TerminalOutput { term, data },
+                Event::TimelineMark { thread, mark } => E::TimelineMark { thread, mark },
+                Event::TerminalExited { term, code } => E::TerminalExited { term, code },
+                Event::DraftSaved { target, draft } => E::DraftSaved { target, draft },
+                Event::ThreadLive { thread, live } => E::ThreadLive { thread, live },
+                Event::TerminalAgent { term, agent } => E::TerminalAgent { term, agent },
+                Event::AutomationUpserted(a) => E::AutomationUpserted(a),
+                Event::AutomationRemoved(id) => E::AutomationRemoved(id),
+                Event::AutomationRun(r) => E::AutomationRun(r),
+                Event::Bots(b) => E::Bots(b),
+                Event::GuardChanged(g) => E::GuardChanged(g),
+                Event::Team(t) => E::Team(t),
+                Event::ProjectConfigChanged { project, config } => E::ProjectConfigChanged { project, config },
+            }
+        }
+    }
+}
+
+/// The current schema version of the meta log and timeline logs: 7, which
+/// added the chat, activity, storage, new project and labs settings.
+pub const META_VERSION: u32 = 7;
 
 /// The last schema written in `bitcode`.
 pub const LAST_BITCODE_VERSION: u32 = 4;
@@ -969,6 +1107,7 @@ pub fn decode_envelope(version: u32, payload: &[u8]) -> Result<Envelope, FrameEr
             crate::codec::bitcode_decode::<v5::Envelope>(payload).map(|old| Envelope { seq: old.seq, event: old.event.into() })
         }
         5 => crate::codec::decode::<v5::Envelope>(payload).map(|old| Envelope { seq: old.seq, event: old.event.into() }),
+        6 => crate::codec::decode::<v6::Envelope>(payload).map(|old| Envelope { seq: old.seq, event: old.event.into() }),
         _ => crate::codec::decode(payload),
     }
 }
@@ -1026,7 +1165,7 @@ mod tests {
         let old = v1::Envelope {
             seq: 9,
             event: v1::Event::SettingsChanged(v1::Settings {
-                general: base.general.clone(),
+                general: v6::GeneralSettings { confirm_delete: true },
                 appearance: v3_appearance(),
                 composer: base.composer.clone(),
                 agents: v1::AgentSettings {
@@ -1072,7 +1211,7 @@ mod tests {
         let old = v3::Envelope {
             seq: 3,
             event: v3::Event::SettingsChanged(v3::Settings {
-                general: base.general.clone(),
+                general: v6::GeneralSettings { confirm_delete: true },
                 appearance: v3_appearance(),
                 composer: base.composer.clone(),
                 agents: base.agents.clone(),
@@ -1175,6 +1314,42 @@ mod tests {
         let old = v3::Envelope { seq: 13, event: v3::Event::DraftSaved { target: DraftTarget::Thread(ThreadId(5)), draft: draft.clone() } };
         let env = decode_envelope(3, &bitcode::encode(&old)).unwrap();
         assert_eq!(env.event, Event::DraftSaved { target: DraftTarget::Thread(ThreadId(5)), draft: Box::new(draft) });
+    }
+
+    #[test]
+    fn version_6_settings_gain_the_schema_7_sections_with_defaults() {
+        let base = crate::settings::Settings::default();
+        let mut appearance = base.appearance.clone();
+        appearance.ui_scale = 110;
+        let old = v6::Envelope {
+            seq: 21,
+            event: v6::Event::SettingsChanged(Box::new(v6::Settings {
+                general: v6::GeneralSettings { confirm_delete: false },
+                appearance,
+                composer: base.composer.clone(),
+                agents: base.agents.clone(),
+                workspace: base.workspace.clone(),
+                review: base.review.clone(),
+                notifications: base.notifications.clone(),
+                advanced: base.advanced.clone(),
+                sessions: base.sessions.clone(),
+                maintenance: base.maintenance.clone(),
+            })),
+        };
+        let bytes = crate::codec::encode(&old);
+        assert!(crate::codec::decode::<Envelope>(&bytes).is_err(), "the current layout cannot read version 6");
+        let env = decode_envelope(6, &bytes).unwrap();
+        let Event::SettingsChanged(s) = env.event else { panic!("{env:?}") };
+        assert_eq!(s.appearance.ui_scale, 110);
+        assert!(!s.general.confirm_delete);
+        assert!(s.general.confirm_terminal_close, "a new confirmation starts at its default");
+        assert_eq!(s.storage, crate::settings::StorageCleanup::default());
+        assert_eq!(s.chat, crate::settings::ChatSettings::default());
+        // Threads come through unchanged.
+        let thread = Thread { id: ThreadId(3), title: "Kept".into(), ..Default::default() };
+        let old = v6::Envelope { seq: 22, event: v6::Event::ThreadUpserted(Box::new(thread.clone())) };
+        let env = decode_envelope(6, &crate::codec::encode(&old)).unwrap();
+        assert_eq!(env.event, Event::ThreadUpserted(Box::new(thread)));
     }
 
     #[test]

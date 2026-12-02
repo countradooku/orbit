@@ -357,6 +357,43 @@ fn turns_land_in_the_ledger_and_its_stats() {
 }
 
 #[test]
+fn hidden_models_leave_the_stats_and_old_turns_leave_the_ledger() {
+    run(async || {
+        let mut r = Rig::new();
+        r.warm_up().await;
+        let stats = |r: &mut Rig| {
+            let Ok(Reply::Usage(reply)) = r.usage(UsageCommand::Stats(UsageQuery { tz: "UTC".into(), ..Default::default() })) else {
+                panic!()
+            };
+            let UsageReply::Stats(stats) = *reply else { panic!() };
+            stats
+        };
+        let all = stats(&mut r);
+        assert!(all.totals.turns > 0);
+        let model = all.models[0].key.clone();
+        let mut settings = r.o.store.settings().clone();
+        settings.usage_history.hidden_models = vec![format!("  {}  ", model.to_uppercase()), String::new()];
+        r.o.update_settings(settings).unwrap();
+        assert_eq!(r.o.store.settings().usage_history.hidden_models, [model.to_uppercase()], "trimmed, blanks dropped");
+        let shown = stats(&mut r);
+        assert!(shown.models.iter().all(|m| m.key != model), "{:?}", shown.models);
+        assert!(shown.totals.turns < all.totals.turns);
+
+        // A retention keeps recent turns; turns before the cutoff go, from
+        // the file too.
+        let mut settings = r.o.store.settings().clone();
+        settings.usage_history.retention_days = 1;
+        r.o.update_settings(settings).unwrap();
+        assert_eq!(r.o.usage.ledger.as_ref().unwrap().rows().len() as u32, all.totals.turns);
+        let gone = r.o.usage.ledger.as_mut().unwrap().forget_before(u64::MAX).unwrap();
+        assert_eq!(gone as u32, all.totals.turns);
+        r.o.shutdown();
+        let (ledger, _) = crate::usage::ledger::Ledger::open(r.dir.path());
+        assert!(ledger.rows().is_empty());
+    });
+}
+
+#[test]
 fn limits_are_read_only_while_a_client_is_in_front() {
     run(async || {
         let mut r = Rig::new();

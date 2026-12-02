@@ -357,12 +357,12 @@ impl Orchestrator {
             let mut wait = first;
             loop {
                 tokio::time::sleep(wait).await;
-                let Some((targets, config)) = ask(&tx, |o| {
+                let Some((targets, config, profile)) = ask(&tx, |o| {
                     let targets = o.watch_targets();
                     if targets.is_empty() {
                         o.forge.links.running = false;
                     }
-                    (targets, o.forge_config())
+                    (targets, o.forge_config(), o.store.settings().activity)
                 })
                 .await
                 else {
@@ -382,7 +382,9 @@ impl Orchestrator {
                         }
                     }
                 }
-                wait = if changed && !failed { first } else { (wait * 2).min(WATCH_MAX.max(first)) };
+                // The background activity profile scales the pace.
+                let (first, max) = (profile.interval(first), profile.interval(WATCH_MAX.max(first)));
+                wait = if changed && !failed { first } else { (wait * 2).clamp(first, max) };
             }
         });
     }

@@ -187,6 +187,8 @@ pub struct Orchestrator {
     /// Thread preferences, tags, arranged order and auto-settle
     /// (`engine/lifecycle.rs`).
     pub(crate) lifecycle: super::lifecycle::LifecycleState,
+    /// The managed policy, when one is installed (`engine/policy.rs`).
+    pub(crate) policy: super::policy::PolicyHold,
 }
 
 pub type CommandResult = Result<Reply, String>;
@@ -267,6 +269,7 @@ impl Orchestrator {
             host: Default::default(),
             plugins,
             maintenance: Default::default(),
+            policy: Default::default(),
             awake: Default::default(),
             providers_extra,
             probes,
@@ -942,6 +945,7 @@ impl Orchestrator {
             Command::ReorderProjects { order } => self.reorder_projects(&order),
             Command::Threads(command) => self.threads_command(command),
             Command::KeepSession { thread } => self.keep_session(thread),
+            Command::Policy => Ok(Reply::Policy(Box::new(self.policy.state.clone()))),
             // Its slow work finishes on the engine thread, which blocking
             // here would hold: it runs in a task as `handle` would run it,
             // and what it finds arrives as `Event::ProvidersState`. With no
@@ -1019,7 +1023,9 @@ impl Orchestrator {
         Ok(Reply::Project(id))
     }
 
-    pub(crate) fn create_thread(&mut self, project: Option<ProjectId>, config: ThreadConfig, worktree: bool) -> CommandResult {
+    pub(crate) fn create_thread(&mut self, project: Option<ProjectId>, mut config: ThreadConfig, worktree: bool) -> CommandResult {
+        // A managed policy's access ceiling.
+        config.access = self.policy.state.cap(config.access);
         if let Some(project) = project
             && self.store.project(project).is_none()
         {
@@ -1090,6 +1096,10 @@ impl Orchestrator {
         }
         if let Some(config) = &patch.config {
             self.check_policy(config)?;
+        }
+        let mut patch = patch;
+        if let Some(config) = &mut patch.config {
+            config.access = self.policy.state.cap(config.access);
         }
         let config = patch.config.clone();
         let previous = self.store.thread(id).map(|t| t.config.clone()).unwrap_or_default();

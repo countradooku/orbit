@@ -7588,6 +7588,7 @@ dependencies = [
  "bitcode",
  "crc32fast",
  "memchr",
+ "sonic-rs",
  "tempfile",
  "wincode",
 ]

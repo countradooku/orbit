@@ -14,7 +14,8 @@ impl Orchestrator {
     /// running keep the binary and environment they started with; the next
     /// session of each thread uses the new ones.
     pub(crate) fn update_settings(&mut self, settings: Settings) -> CommandResult {
-        let settings = settings.sanitized();
+        // A managed policy's locked values win over the update.
+        let settings = self.policy.enforce(settings.sanitized());
         if *self.store.settings() == settings {
             return Ok(Reply::Done);
         }
@@ -24,12 +25,18 @@ impl Orchestrator {
         Ok(Reply::Done)
     }
 
-    fn apply_settings(&mut self, old: &Settings) {
+    pub(crate) fn apply_settings(&mut self, old: &Settings) {
         let new = self.store.settings();
-        let git_changed = (&old.workspace.worktree_root, &old.advanced) != (&new.workspace.worktree_root, &new.advanced);
+        let git_changed = (&old.workspace.worktree_root, &old.advanced, old.new_projects.start_from_origin)
+            != (&new.workspace.worktree_root, &new.advanced, new.new_projects.start_from_origin);
+        let retention_changed = old.usage_history.retention_days != new.usage_history.retention_days;
         if git_changed {
             self.git = Git::new(git_config(self.store.dir(), new));
         }
+        if retention_changed {
+            self.usage_retention();
+        }
+        let new = self.store.settings();
         let changed: Vec<ProviderKind> =
             ProviderKind::ALL.into_iter().filter(|&kind| old.provider(kind) != new.provider(kind)).collect();
         for &kind in &changed {
@@ -85,6 +92,7 @@ pub(crate) fn git_config(data_dir: &Path, settings: &Settings) -> GitConfig {
     cfg.git = path(&settings.advanced.git_binary);
     cfg.gh = path(&settings.advanced.gh_binary);
     cfg.max_untracked_file = u64::from(settings.advanced.checkpoint_file_limit_mb) * 1024 * 1024;
+    cfg.worktrees_from_origin = settings.new_projects.start_from_origin;
     cfg
 }
 

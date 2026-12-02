@@ -162,6 +162,10 @@ pub struct GitConfig {
     pub port_block: u16,
     /// Diff results kept in memory.
     pub diff_cache: usize,
+    /// New worktree branches start from the remote's copy of their base
+    /// branch, fetched first, when `origin` has one (Settings › Projects ›
+    /// Start from origin). Offline, they start from the local branch.
+    pub worktrees_from_origin: bool,
 }
 
 impl GitConfig {
@@ -177,6 +181,7 @@ impl GitConfig {
             port_last: 60_999,
             port_block: 10,
             diff_cache: 64,
+            worktrees_from_origin: false,
         }
     }
 

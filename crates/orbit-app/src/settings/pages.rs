@@ -7,7 +7,7 @@
 use std::rc::Rc;
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::{IconName, Sizable as _, h_flex};
 use gpui_kit::*;
@@ -33,6 +33,7 @@ pub(super) fn general() -> SettingPage {
                     ),
                 )
                 .description("What an agent may do without asking in a new thread. Full access is always chosen per thread.")
+                .managed("agents.default_access")
                 .keywords(["permission", "approval", "default"]),
             ),
             SettingGroup::new().title("Sessions").items([
@@ -43,6 +44,7 @@ pub(super) fn general() -> SettingPage {
                 .description(
                     "The computer doesn’t go to sleep while a turn runs, and for a minute after the last one ends. The screen can still turn off.",
                 )
+                .managed("sessions.keep_awake")
                 .keywords(["sleep", "awake", "caffeinate", "inhibit", "power"]),
                 SettingItem::new(
                     "Continue turns cut off by a restart",
@@ -51,6 +53,7 @@ pub(super) fn general() -> SettingPage {
                 .description(
                     "When Orbit restarts or updates while an agent works, the agent is asked to continue where it stopped, if Orbit is back within an hour; its queued messages follow. Otherwise, or with this off, queued messages wait until you resume them.",
                 )
+                .managed("sessions.resume_after_restart")
                 .keywords(["restart", "update", "resume", "continue", "crash"]),
                 SettingItem::new(
                     "Stop idle agents after",
@@ -64,7 +67,22 @@ pub(super) fn general() -> SettingPage {
                 .description(
                     "Minutes without activity before an agent’s process is stopped to free memory; the next message resumes its session. Agents with a running turn, a question for you or a background subagent are never stopped. 0 keeps them running.",
                 )
+                .managed("sessions.idle_minutes")
                 .keywords(["memory", "idle", "session", "process"]),
+                SettingItem::new(
+                    "Background activity",
+                    choice(
+                        ActivityProfile::ALL.into_iter().map(|p| (p, activity_name(p).into())).collect(),
+                        |s| s.activity,
+                        |s, v| s.activity = v,
+                        ActivityProfile::Balanced,
+                    ),
+                )
+                .description(
+                    "How often Orbit looks for news nobody asked for: checks on watched pull requests and new agent versions. Performance looks twice as often; Battery saver a quarter as often and leaves agent updates to Check again. Nothing else polls.",
+                )
+                .managed("activity")
+                .keywords(["battery", "power", "performance", "polling", "profile", "energy"]),
             ]),
             SettingGroup::new().title("Confirmations").items([
                 SettingItem::new(
@@ -72,7 +90,29 @@ pub(super) fn general() -> SettingPage {
                     switch(|s| s.general.confirm_delete, |s, v| s.general.confirm_delete = v, true),
                 )
                 .description("Deleting removes the thread’s history, checkpoints and worktree.")
+                .managed("general.confirm_delete")
                 .keywords(["delete", "remove"]),
+                SettingItem::new(
+                    "Confirm before archiving a thread",
+                    switch(|s| s.general.confirm_archive, |s, v| s.general.confirm_archive = v, false),
+                )
+                .description("Archiving only hides a thread and can be undone, so by default it doesn’t ask.")
+                .managed("general.confirm_archive")
+                .keywords(["archive", "hide"]),
+                SettingItem::new(
+                    "Confirm before unpinning a thread",
+                    switch(|s| s.general.confirm_unpin, |s, v| s.general.confirm_unpin = v, false),
+                )
+                .description("Unpinning can be undone too, so by default it doesn’t ask.")
+                .managed("general.confirm_unpin")
+                .keywords(["pin", "unpin"]),
+                SettingItem::new(
+                    "Confirm before closing a terminal",
+                    switch(|s| s.general.confirm_terminal_close, |s, v| s.general.confirm_terminal_close = v, true),
+                )
+                .description("Asks when closing a terminal would stop its shell and whatever runs in it. Hiding the panel never asks: its terminals keep running.")
+                .managed("general.confirm_terminal_close")
+                .keywords(["terminal", "close", "shell", "kill"]),
                 // This computer's choice (`ShellPrefs`), like the window it asks in.
                 SettingItem::new(
                     "Confirm before quitting while agents work",
@@ -103,19 +143,86 @@ pub(super) fn chat() -> SettingPage {
             )
             .description("Width of the conversation, the inbox and the start page.")
             .keywords(["column", "reading width", "narrow", "wide", "layout"]),
+        )
+        .item(
+            SettingItem::new(
+                "Preview width",
+                choice(
+                    vec![
+                        (PreviewWidth::Chat, "Match chat".into()),
+                        (PreviewWidth::Wide, "Wide".into()),
+                        (PreviewWidth::Full, "As wide as it fits".into()),
+                    ],
+                    |s| s.chat.preview_width,
+                    |s, v| s.chat.preview_width = v,
+                    PreviewWidth::Chat,
+                ),
+            )
+            .description("How wide the preview browser opens beside a thread. Dragging its edge changes it until the setting changes.")
+            .keywords(["browser", "html", "preview", "width", "page"]),
         ),
         SettingGroup::new().title("Timeline").items([
             SettingItem::new(
+                "Show replies",
+                choice(
+                    vec![
+                        (StreamingMode::Live, "Word by word".into()),
+                        (StreamingMode::Paragraph, "A paragraph at a time".into()),
+                        (StreamingMode::Turn, "When the turn ends".into()),
+                    ],
+                    |s| s.chat.streaming,
+                    |s, v| s.chat.streaming = v,
+                    StreamingMode::Live,
+                ),
+            )
+            .description(
+                "How a reply appears while the agent writes it: as it arrives, each paragraph or code block once it is complete, or all at once when the agent is done. Tools and questions show as they happen in every mode.",
+            )
+            .managed("chat.streaming")
+            .keywords(["streaming", "stream", "paragraph", "typing", "animation"]),
+            SettingItem::new("Render math", switch(|s| s.chat.math, |s, v| s.chat.math = v, false))
+                .description(
+                    "Writes $…$ and $$…$$ in replies with math symbols (α, ∑, x², √x, a⁄b). Off, they show as the agent wrote them. Code is never touched.",
+                )
+                .managed("chat.math")
+                .keywords(["latex", "katex", "tex", "math", "equations", "formula"]),
+            SettingItem::new(
                 "Clock",
                 choice(
-                    vec![(ClockFormat::H24, "24-hour (14:05)".into()), (ClockFormat::H12, "12-hour (2:05 PM)".into())],
+                    vec![
+                        (ClockFormat::Locale, "As the language writes it".into()),
+                        (ClockFormat::H24, "24-hour (14:05)".into()),
+                        (ClockFormat::H12, "12-hour (2:05 PM)".into()),
+                    ],
                     |s| s.appearance.clock,
                     |s, v| s.appearance.clock = v,
                     ClockFormat::H24,
                 ),
             )
             .description("How times of day are written in the timeline, the inbox and usage-limit resets.")
-            .keywords(["time format", "am pm", "12 hour", "24 hour"]),
+            .keywords(["time format", "timestamp", "am pm", "12 hour", "24 hour", "locale"]),
+            SettingItem::new(
+                "Effort",
+                choice(
+                    vec![(EffortDisplay::Word, "Word".into()), (EffortDisplay::Bars, "Bars".into())],
+                    |s| s.chat.effort,
+                    |s, v| s.chat.effort = v,
+                    EffortDisplay::Word,
+                ),
+            )
+            .description("How the composer shows a model’s reasoning effort: its name (High), or bars that rise with it (▂▄▆▁).")
+            .keywords(["reasoning", "effort", "thinking", "bars"]),
+            SettingItem::new(
+                "Host mark",
+                choice(
+                    vec![(HostMark::Artwork, "Name and artwork".into()), (HostMark::Name, "Name only".into())],
+                    |s| s.chat.host_mark,
+                    |s, v| s.chat.host_mark = v,
+                    HostMark::Artwork,
+                ),
+            )
+            .description("How the title bar shows which host a window drives, when it isn’t this computer: its name with a pattern and color of its own, or just its name.")
+            .keywords(["environment", "host", "remote", "identify", "artwork", "badge", "server"]),
             SettingItem::new(
                 "Name threads after their first turn",
                 switch(|s| s.agents.generate_titles, |s, v| s.agents.generate_titles = v, true),
@@ -123,6 +230,7 @@ pub(super) fn chat() -> SettingPage {
             .description(
                 "A short title written by one quick model call once the first turn ends. Off, a thread keeps the first line of its first message. A title you set yourself is never replaced.",
             )
+            .managed("agents.generate_titles")
             .keywords(["title", "rename", "generate", "name"]),
             // This computer's choice (`ShellPrefs`).
             SettingItem::new(
@@ -142,6 +250,14 @@ pub(super) fn chat() -> SettingPage {
                 .keywords(["tools", "steps", "work log", "zen", "hide", "commands", "quiet", "focus"]),
         ]),
     ])
+}
+
+fn activity_name(profile: ActivityProfile) -> &'static str {
+    match profile {
+        ActivityProfile::Balanced => "Balanced",
+        ActivityProfile::Performance => "Performance",
+        ActivityProfile::BatterySaver => "Battery saver",
+    }
 }
 
 /// The chat width a slider position stands for.
@@ -192,6 +308,7 @@ pub(super) fn composer(cx: &App) -> SettingPage {
                 ),
             )
             .description(format!("What sending does during a turn; {alternate} does the other."))
+            .managed("composer.follow_up")
             .keywords(["steer", "queue", "follow-up"]),
         ]),
     )
@@ -240,22 +357,75 @@ pub(super) fn notifications() -> SettingPage {
             .items([
                 SettingItem::new("Agent needs you", switch(|s| s.notifications.requests, |s, v| s.notifications.requests = v, true))
                     .description("An approval or a question is waiting.")
+                    .managed("notifications.requests")
                     .keywords(["approval", "question", "request"]),
                 SettingItem::new("Turn finished", switch(|s| s.notifications.finished, |s, v| s.notifications.finished = v, true))
                     .description("An agent finished and its result is ready to read.")
+                    .managed("notifications.finished")
                     .keywords(["done", "completion"]),
                 SettingItem::new("Turn failed", switch(|s| s.notifications.failed, |s, v| s.notifications.failed = v, true))
                     .description("A turn failed, or an agent hit its usage limit.")
+                    .managed("notifications.failed")
                     .keywords(["error", "rate limit", "quota"]),
                 SettingItem::new(
-                    "Play a sound",
+                    "Play sounds",
                     SettingField::switch(|cx| crate::prefs::get(cx).sounds, |v, cx| crate::prefs::update(cx, |p| p.sounds = v))
                         .default_value(true),
                 )
-                .description("The system alert sound when an agent needs you or fails while Orbit is in the background. Kept on this computer.")
-                .keywords(["sound", "audio", "beep", "bell"]),
+                .description("A short tone for the notes below while Orbit is in the background, one per kind so you can tell them apart by ear. Kept on this computer.")
+                .keywords(["sound", "audio", "beep", "bell", "chime"]),
             ]),
     )
+    .group(
+        SettingGroup::new()
+            .title("Sounds")
+            .description("Which notes play their tone. Kept on this computer.")
+            .items([
+                sound_item("Agent needs you", crate::sounds::Tone::NeedsYou, "Two rising notes.", |k| &mut k.needs_you, true),
+                sound_item("Turn finished", crate::sounds::Tone::Finished, "One soft chime.", |k| &mut k.finished, false),
+                sound_item("Turn failed", crate::sounds::Tone::Failed, "Two falling, lower notes: not to be mistaken for the others.", |k| &mut k.failed, true),
+            ]),
+    )
+}
+
+/// One kind's sound switch, with a button that plays it.
+fn sound_item(
+    title: &'static str,
+    tone: crate::sounds::Tone,
+    description: &'static str,
+    field: fn(&mut crate::sounds::SoundPrefs) -> &mut bool,
+    default: bool,
+) -> SettingItem {
+    let id = SharedString::from(format!("play-sound-{title}"));
+    let switch_id = SharedString::from(format!("sound-switch-{title}"));
+    SettingItem::new(
+        title,
+        SettingField::render(move |_, _, cx| {
+            let on = *field(&mut crate::prefs::get(cx).sound_kinds.clone());
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new(id.clone())
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Play)
+                        .tooltip("Play it")
+                        .on_click(move |_, window, _| {
+                            if !crate::sounds::play(tone) {
+                                window.play_system_bell();
+                            }
+                        }),
+                )
+                .child(
+                    gpui_kit::component::switch::Switch::new(switch_id.clone()).checked(on).on_click(move |v: &bool, _, cx| {
+                        let v = *v;
+                        crate::prefs::update(cx, |p| *field(&mut p.sound_kinds) = v);
+                    }),
+                )
+        }),
+    )
+    .description(if default { format!("{description} On by default.") } else { format!("{description} Off by default.") })
+    .keywords(["sound", "audio", "tone", "chime", "alert"])
 }
 
 pub(super) fn workspace(cx: &App) -> SettingPage {
@@ -267,6 +437,7 @@ pub(super) fn workspace(cx: &App) -> SettingPage {
                 switch(|s| s.workspace.worktree_by_default, |s, v| s.workspace.worktree_by_default = v, false),
             )
             .description("Each new thread in a project gets its own branch and folder, so parallel agents never edit the same files.")
+            .managed("workspace.worktree_by_default")
             .keywords(["isolation", "branch"]),
             SettingItem::new(
                 "Worktree folder",
@@ -277,8 +448,25 @@ pub(super) fn workspace(cx: &App) -> SettingPage {
             .description(format!(
                 "New worktrees go in <folder>/<project>/<branch>. Leave empty for {default_root}. Existing worktrees stay where they are. Cleanup policies are under Maintenance."
             ))
+            .managed("workspace.worktree_root")
             .keywords(["location", "path", "disk"]),
+            SettingItem::new(
+                "Start worktrees from origin",
+                switch(|s| s.new_projects.start_from_origin, |s, v| s.new_projects.start_from_origin = v, false),
+            )
+            .description("A new worktree’s branch starts from the remote’s copy of the base branch, fetched first, so it begins from what others pushed. Offline or without a remote, it starts from your local branch.")
+            .managed("new_projects.start_from_origin")
+            .keywords(["origin", "fetch", "remote", "base branch", "upstream"]),
         ]),
+        SettingGroup::new().title("New projects").item(
+            SettingItem::new(
+                "Projects folder",
+                path_field("~", |cx| get(cx).new_projects.base_dir.clone(), |v, cx| update(cx, |s| s.new_projects.base_dir = v)),
+            )
+            .description("Where New project offers to make a project. Leave empty to offer the folder your other projects are in, else your home folder.")
+            .managed("new_projects.base_dir")
+            .keywords(["base directory", "folder", "location", "new project", "code"]),
+        ),
         SettingGroup::new().title("Git").items([
             SettingItem::new(
                 "Checkpoint file limit",
@@ -290,12 +478,14 @@ pub(super) fn workspace(cx: &App) -> SettingPage {
                 .default_value(50.),
             )
             .description("New untracked files larger than this many MB are left out of turn checkpoints, so a stray dataset can’t fill the disk. 0 keeps every file.")
+            .managed("advanced.checkpoint_file_limit_mb")
             .keywords(["size", "large files", "MB", "checkpoint"]),
             SettingItem::new(
                 "Git program",
                 path_field("git", |cx| get(cx).advanced.git_binary.clone(), |v, cx| update(cx, |s| s.advanced.git_binary = v)),
             )
             .description("Leave empty to use git from PATH.")
+            .managed("advanced.git_binary")
             .keywords(["binary", "path", "executable"])
             .advanced(),
             SettingItem::new(
@@ -303,6 +493,7 @@ pub(super) fn workspace(cx: &App) -> SettingPage {
                 path_field("gh", |cx| get(cx).advanced.gh_binary.clone(), |v, cx| update(cx, |s| s.advanced.gh_binary = v)),
             )
             .description("Used to open pull requests with your own sign-in. Leave empty to use gh from PATH.")
+            .managed("advanced.gh_binary")
             .keywords(["gh", "pull request", "binary", "path"])
             .advanced(),
         ]),
@@ -351,6 +542,7 @@ pub(super) fn diffs() -> SettingPage {
                 .keywords(["soft wrap", "word wrap"]),
             SettingItem::new("Color-blind palette", switch(|s| s.review.colorblind, |s, v| s.review.colorblind = v, false))
                 .description("Show additions in blue and removals in orange instead of green and red, in every theme.")
+                .managed("review.colorblind")
                 .keywords(["colorblind", "colour", "accessibility", "deuteranopia", "protanopia"]),
             SettingItem::new("Hide test files", switch(|s| s.review.hide_tests, |s, v| s.review.hide_tests = v, false))
                 .description("Leave tests, specs and fixtures out of the file list.")

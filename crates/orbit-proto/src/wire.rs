@@ -529,6 +529,8 @@ pub enum Command {
     KeepSession { thread: ThreadId },
     /// [`WorkflowCommand`]. Replies [`Reply::Workflow`] or `Done`.
     Workflow(WorkflowCommand),
+    /// The managed policy the engine applies. Returns [`Reply::Policy`].
+    Policy,
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -599,6 +601,13 @@ pub enum MaintenanceCommand {
     /// removes the ones whose thread was deleted. Replies
     /// [`Reply::ScratchFolders`].
     ScratchFolders { clean: bool },
+    /// Deletes the logs, crash reports and preview browser caches older
+    /// than `Settings::storage` keeps; with `dry_run`, only says how much.
+    /// Replies [`Reply::StorageCleanup`].
+    CleanStorage { dry_run: bool },
+    /// When each maintenance task last ran and what it did. Replies
+    /// [`Reply::MaintenanceRuns`].
+    LastRuns,
 }
 
 /// The scratch folders [`MaintenanceCommand::ScratchFolders`] found.
@@ -621,6 +630,41 @@ pub struct ScratchFolder {
     pub bytes: u64,
     /// Its thread still exists (a deleted thread's folder is left over).
     pub live: bool,
+}
+
+/// What [`MaintenanceCommand::CleanStorage`] found or did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct StorageCleanupReport {
+    /// Log files and crash reports.
+    pub logs: u32,
+    /// Preview browser cache files.
+    pub artifacts: u32,
+    pub bytes: u64,
+    /// Whether they were deleted (not a dry run).
+    pub removed: bool,
+}
+
+/// One maintenance task's last run.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct MaintenanceRun {
+    pub task: MaintenanceTask,
+    pub ended_ms: u64,
+    /// Run by the engine's own sweep rather than on request.
+    pub automatic: bool,
+    /// Checkpoints pruned, worktrees removed or files deleted.
+    pub items: u32,
+    /// Bytes freed, where known.
+    pub bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum MaintenanceTask {
+    Checkpoints,
+    Worktrees,
+    Storage,
 }
 
 /// What [`MaintenanceCommand::CleanWorktrees`] found or did.
@@ -787,6 +831,10 @@ pub enum Reply {
     /// Scratch folders found or cleaned ([`MaintenanceCommand::ScratchFolders`]).
     ScratchFolders(Box<ScratchReport>),
     Workflow(WorkflowReply),
+    StorageCleanup(StorageCleanupReport),
+    /// The last run of each maintenance task that ever ran.
+    MaintenanceRuns(Vec<MaintenanceRun>),
+    Policy(Box<crate::policy::PolicyState>),
 }
 
 /// A local merge of a thread's branch, previewed or done.

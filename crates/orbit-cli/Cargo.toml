@@ -11,7 +11,7 @@ name = "orbit"
 path = "src/main.rs"
 
 [dependencies]
-orbit-proto = { workspace = true }
+orbit-proto = { workspace = true, features = ["json"] }
 # Checking and packing plugin folders here (`orbit plugin validate|pack`);
 # without the host feature, so no WebAssembly runtime or keychain.
 orbit-plugin = { workspace = true }

@@ -114,3 +114,45 @@ fn new_engines_start_with_the_maintenance_defaults() {
     assert_eq!(h.settings.sessions, SessionSettings::default());
     assert_eq!(h.settings.sessions.idle_minutes, 15);
 }
+
+#[test]
+fn storage_cleanup_deletes_old_logs_on_request_and_keeps_its_last_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("logs/orbit-desktop.1.log");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, vec![b'x'; 300]).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(60 * 24 * 60 * 60);
+    std::fs::File::options().write(true).open(&log).unwrap().set_modified(old).unwrap();
+    let h = Harness::open(dir.path().to_owned());
+    assert_eq!(h.call(Command::Maintenance(MaintenanceCommand::LastRuns)), Reply::MaintenanceRuns(vec![]));
+
+    let Reply::StorageCleanup(preview) = h.call(Command::Maintenance(MaintenanceCommand::CleanStorage { dry_run: true }))
+    else {
+        panic!()
+    };
+    assert_eq!((preview.logs, preview.bytes, preview.removed), (1, 300, false));
+    assert!(log.exists());
+    let Reply::StorageCleanup(done) = h.call(Command::Maintenance(MaintenanceCommand::CleanStorage { dry_run: false }))
+    else {
+        panic!()
+    };
+    assert!(done.removed && !log.exists());
+
+    // The run is recorded once the engine applies it, and survives a restart.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let runs = loop {
+        if let Reply::MaintenanceRuns(runs) = h.call(Command::Maintenance(MaintenanceCommand::LastRuns))
+            && !runs.is_empty()
+        {
+            break runs;
+        }
+        assert!(std::time::Instant::now() < deadline, "the run was never recorded");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!((runs[0].task, runs[0].items, runs[0].bytes, runs[0].automatic), (MaintenanceTask::Storage, 1, 300, false));
+    h.engine.shutdown();
+    drop(h);
+    let h = Harness::open(dir.path().to_owned());
+    let Reply::MaintenanceRuns(again) = h.call(Command::Maintenance(MaintenanceCommand::LastRuns)) else { panic!() };
+    assert_eq!(again, runs);
+}

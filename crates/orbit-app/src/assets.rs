@@ -53,6 +53,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     FaceSlightlySmilingPlus, Tag, Users,
     // Review: files a pull brought in, a diff cut at the size limit.
     GitPullRequestArrow, TriangleAlert,
+    // Settings: rows a managed policy locks.
+    Lock,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

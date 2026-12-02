@@ -86,6 +86,8 @@ and `orbit agent-context` for a short guide written for agents.
 | `plugin new <id> [--name] [--dir]`, `plugin validate [path]`, `plugin pack [path] [--out file]` | Start, check (unknown keys, contrast, panels, module; prints the content hash) and pack a plugin folder, without an engine | |
 | `plugin install <folder\|file\|url> [--commit C --hash H] [--catalog NAME] [--yes]`, `plugin dev [path] [--yes]` | Install or update a plugin (folders are packed and sent, so remote hosts work); load one in place, reloading on change. `--yes` grants what it asks for | |
 | `plugin list`, `plugin enable <id> [--yes]`, `plugin disable <id>`, `plugin remove <id>`, `plugin logs [id] [--limit N]` | Installed plugins; turn on (and approve), off, uninstall; the audit log (see [PLUGINS.md](PLUGINS.md)) | `list_plugins`, `plugin_logs` |
+| `theme show`, `theme set <name> [--for light\|dark\|both] [--scheme system\|light\|dark]`, `theme clear [--for …]` | The host's color scheme and themes, which every window connected to the host shows | |
+| `policy check <file>`, `policy settings`, `policy show` | Check a managed policy file and list what one can manage (without an engine); show what the running engine applies (see [POLICY.md](POLICY.md)) | |
 | `open [thread]` | Bring the desktop app forward (starting it if needed) and show the thread | |
 | `agent-context`, `help [--json]`, `completions <shell>` | Self-description | |
 | `mcp`, `mcp install [--client claude\|codex\|all] [--apply]` | MCP server and its registration | |

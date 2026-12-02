@@ -17,6 +17,7 @@ pub mod json;
 pub mod mcp;
 pub mod pair;
 pub mod plugin;
+pub mod policy;
 pub mod render;
 pub mod select;
 pub mod service;
