@@ -72,6 +72,7 @@ pub fn open_release_sheet(window: &mut Window, cx: &mut App) {
         return;
     };
     let at_risk = host::agents_at_risk(cx);
+    let behind = host::hosts_left_behind(&release.version, cx);
     let title = format!("Orbit {}", release.version);
     let meta = Some(match &release.pub_date {
         Some(date) => format!("{} channel · {}", release.channel.label(), date.split('T').next().unwrap_or(date)),
@@ -95,6 +96,24 @@ pub fn open_release_sheet(window: &mut Window, cx: &mut App) {
                             "{at_risk} agent{} working. Restarting stops {}; each thread keeps everything up to its last step.",
                             if at_risk == 1 { " is" } else { "s are" },
                             if at_risk == 1 { "it" } else { "them" }
+                        )),
+                )
+            })
+            .when(!behind.is_empty(), |el| {
+                let names = behind.iter().map(|h| format!("{} (orbitd {})", h.label, h.version)).collect::<Vec<_>>().join(", ");
+                let one = behind.len() == 1;
+                el.child(
+                    h_flex()
+                        .gap_2()
+                        .items_start()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(Icon::new(IconName::Info).small())
+                        .child(format!(
+                            "This updates Orbit on this computer only. {names} keep{} {} orbitd; when it no longer matches, Orbit offers Update orbitd as you open {}.",
+                            if one { "s" } else { "" },
+                            if one { "its" } else { "their" },
+                            if one { "it" } else { "each" },
                         )),
                 )
             })
