@@ -77,6 +77,34 @@ pub(super) fn update_button(app: &Entity<AppState>, instance: &str, name: &str, 
     )
 }
 
+/// "Sign in" for an ACP agent: runs the agent's own terminal sign-in in a
+/// terminal shown in a dialog (the engine refuses agents without one).
+pub(super) fn sign_in_button(app: &Entity<AppState>, instance: &str, name: &str) -> AnyElement {
+    let id = SharedString::from(format!("sign-in-agent-{instance}"));
+    let (app, instance, name) = (app.clone(), instance.to_owned(), name.to_owned());
+    Button::new(id)
+        .ghost()
+        .small()
+        .icon(Icon::new(Lucide::LogIn))
+        .tooltip(format!("Runs {name}’s own sign-in in a terminal"))
+        .on_click(move |_, window, cx| {
+            let task = app.update(cx, |app, cx| app.call(Command::Providers(ProvidersCommand::SignIn { instance: instance.clone() }), cx));
+            let (app, name, handle) = (app.clone(), name.clone(), window.window_handle());
+            cx.spawn(async move |cx| {
+                let result = task.await;
+                let _ = handle.update(cx, |_, window, cx| match result {
+                    Ok(Reply::Providers(ProvidersReply::SigningIn { term, command })) => {
+                        open_terminal(app, Job::SignIn, term, command, &name, window, cx)
+                    }
+                    Ok(_) => {}
+                    Err(message) => window.push_notification(crate::notify::error(message), cx),
+                });
+            })
+            .detach();
+        })
+        .into_any_element()
+}
+
 fn start_update(app: Entity<AppState>, instance: String, name: String, window: &mut Window, cx: &mut App) {
     let task = app.update(cx, |app, cx| app.call(Command::Providers(ProvidersCommand::Update { instance }), cx));
     let handle = window.window_handle();
@@ -98,9 +126,23 @@ fn start_update(app: Entity<AppState>, instance: String, name: String, window: &
 }
 
 fn open_update(app: Entity<AppState>, term: TermId, command: String, name: &str, window: &mut Window, cx: &mut App) {
-    let view = cx.new(|cx| UpdateView::new(app, term, command, window, cx));
+    open_terminal(app, Job::Update, term, command, name, window, cx);
+}
+
+/// What a terminal dialog runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Job {
+    Update,
+    SignIn,
+}
+
+fn open_terminal(app: Entity<AppState>, job: Job, term: TermId, command: String, name: &str, window: &mut Window, cx: &mut App) {
+    let view = cx.new(|cx| UpdateView::new(app, job, term, command, window, cx));
     let focus = view.read(cx).terminal.focus_handle(cx);
-    let title = format!("Updating {name}");
+    let title = match job {
+        Job::Update => format!("Updating {name}"),
+        Job::SignIn => format!("Signing in to {name}"),
+    };
     crate::ui::open_dialog(window, cx, move |dialog, _, _| dialog.title(title.clone()).w(px(720.)).child(view.clone()));
     window.focus(&focus, cx);
 }
@@ -109,6 +151,7 @@ fn open_update(app: Entity<AppState>, term: TermId, command: String, name: &str,
 /// updater may ask for a password), and how it ended.
 struct UpdateView {
     app: Entity<AppState>,
+    job: Job,
     term: TermId,
     command: String,
     terminal: Entity<TerminalView>,
@@ -120,7 +163,7 @@ struct UpdateView {
 }
 
 impl UpdateView {
-    fn new(app: Entity<AppState>, term: TermId, command: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(app: Entity<AppState>, job: Job, term: TermId, command: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let terminal = cx.new(|cx| TerminalView::new(window, cx));
         let subscriptions = vec![
             cx.subscribe(&terminal, |this, _, event: &TerminalEvent, cx| {
@@ -168,18 +211,24 @@ impl UpdateView {
             });
         })
         .detach();
-        Self { app, term, command, terminal, ended: None, buffered: Some(Vec::new()), _subscriptions: subscriptions }
+        Self { app, job, term, command, terminal, ended: None, buffered: Some(Vec::new()), _subscriptions: subscriptions }
     }
 }
 
 impl Render for UpdateView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let (status, color) = match self.ended {
-            None => ("Updating. Answer in the terminal if the updater asks for anything.".to_owned(), theme.muted_foreground),
-            Some(Some(0)) => ("Done. Orbit checks the agent’s version again.".to_owned(), theme.success),
-            Some(Some(code)) => (format!("The updater failed (exit code {code}). Its output is above."), theme.danger),
-            Some(None) => ("The updater stopped.".to_owned(), theme.muted_foreground),
+        let (status, color) = match (self.job, self.ended) {
+            (Job::Update, None) => ("Updating. Answer in the terminal if the updater asks for anything.".to_owned(), theme.muted_foreground),
+            (Job::Update, Some(Some(0))) => ("Done. Orbit checks the agent’s version again.".to_owned(), theme.success),
+            (Job::Update, Some(Some(code))) => (format!("The updater failed (exit code {code}). Its output is above."), theme.danger),
+            (Job::Update, Some(None)) => ("The updater stopped.".to_owned(), theme.muted_foreground),
+            (Job::SignIn, None) => ("Follow the agent’s sign-in in the terminal.".to_owned(), theme.muted_foreground),
+            (Job::SignIn, Some(Some(0))) => ("Signed in. Orbit checks the agent again.".to_owned(), theme.success),
+            (Job::SignIn, Some(Some(code))) => {
+                (format!("The sign-in failed (exit code {code}). Its output is above and on the agent’s card."), theme.danger)
+            }
+            (Job::SignIn, Some(None)) => ("The sign-in stopped.".to_owned(), theme.muted_foreground),
         };
         v_flex()
             .gap_3()

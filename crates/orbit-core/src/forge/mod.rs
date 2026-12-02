@@ -16,7 +16,7 @@
 //!   its GraphQL quota, #13496).
 //! * Every process is windowless and bounded by one semaphore.
 
-mod cli;
+pub(crate) mod cli;
 mod github;
 mod gitlab;
 /// The shared HTTPS client (also used by the chat bots).

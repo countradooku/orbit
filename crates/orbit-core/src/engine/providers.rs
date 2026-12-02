@@ -126,6 +126,8 @@ pub(crate) struct ProvidersExtra {
     pub(crate) latest: HashMap<String, Latest>,
     /// Update terminals running, with the instance they were started for.
     pub(crate) running: HashMap<TermId, RunningUpdate>,
+    /// Terminal sign-ins running, by instance.
+    pub(crate) signing_in: HashMap<TermId, String>,
     pub(crate) next_check: Option<Instant>,
     /// Packages (and the registry) being read now, so checks don't overlap.
     in_flight: HashSet<String>,
@@ -175,6 +177,7 @@ impl ProvidersExtra {
                 .and_then(|t| sonic_rs::from_str(&t).ok())
                 .unwrap_or_default(),
             running: HashMap::new(),
+            signing_in: HashMap::new(),
             next_check: None,
             in_flight: HashSet::new(),
             started: false,
@@ -367,6 +370,7 @@ impl Orchestrator {
             ProvidersCommand::CheckUpdates { force } => self.check_updates(force),
             ProvidersCommand::Update { instance } => self.update_agent(&instance),
             ProvidersCommand::SetUpdateChecks { on } => Outcome::Ready(self.set_update_checks(on)),
+            ProvidersCommand::SignIn { instance } => self.sign_in(instance),
         }
     }
 
@@ -940,8 +944,74 @@ impl Orchestrator {
         reply(ProvidersReply::Repinned { version })
     }
 
+    /// Runs an ACP agent's terminal sign-in: asks the agent for the method
+    /// (in the background: it starts the agent), then runs the agent's
+    /// command line with the method's arguments in a terminal.
+    fn sign_in(&mut self, id: String) -> Outcome {
+        let Some(instance) = presets::find(&self.store.settings().agents.instances, &id) else {
+            return Outcome::Ready(Err("That agent no longer exists.".into()));
+        };
+        if instance.kind != ProviderKind::Acp {
+            return Outcome::Ready(Err(format!("Sign in to {} with its own command in a terminal.", instance.display_name())));
+        }
+        if let Some((term, _)) = self.providers_extra.signing_in.iter().find(|(_, i)| **i == id) {
+            let command = self.cli.terminals.get(term).map(|r| r.info.command.clone()).unwrap_or_default();
+            return Outcome::Ready(reply(ProvidersReply::SigningIn { term: *term, command }));
+        }
+        let launch = self.launch_of(&instance);
+        let tx = self.internal_tx.clone();
+        Outcome::Deferred(Box::pin(async move {
+            let login = crate::provider::acp::terminal_login(launch.binary.clone(), &launch.args, &launch.env).await?;
+            on_engine(&tx, move |o| o.run_sign_in(id, login, launch.env)).await
+        }))
+    }
+
+    pub(crate) fn run_sign_in(&mut self, id: String, login: crate::provider::acp::TerminalLogin, base_env: Vec<(String, String)>) -> CommandResult {
+        let cwd = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+        // Shown without the environment: it may hold secrets.
+        let command = std::iter::once(login.program.display().to_string())
+            .chain(login.args.iter().cloned())
+            .map(|w| updates::quote(&w))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut shell = crate::terminal::Shell::new(login.program.clone()).args(login.args.iter());
+        // The method's variables override the instance's own.
+        for (name, value) in base_env.iter().filter(|(n, _)| !login.env.iter().any(|(m, _)| m == n)).chain(login.env.iter()) {
+            shell = shell.env(name, value);
+        }
+        let term = self
+            .terminals
+            .open(&cwd, crate::terminal::TermSize::new(120, 30), Some(shell))
+            .map_err(|e| format!("Couldn’t start “{command}”: {e}"))?;
+        self.cli.record(term, command.clone(), cwd.display().to_string());
+        self.providers_extra.signing_in.insert(term, id);
+        reply(ProvidersReply::SigningIn { term, command })
+    }
+
+    /// A sign-in ended: the agent is probed again, and a failure is shown
+    /// on its card with the end of what the sign-in printed.
+    fn sign_in_exited(&mut self, term: TermId, id: String) {
+        let Some(instance) = presets::find(&self.store.settings().agents.instances, &id) else { return };
+        let record = self.cli.terminals.get(&term);
+        let code = record.and_then(|r| r.info.exit_code);
+        if code == Some(0) {
+            self.probe_instance(&instance);
+            return;
+        }
+        let output = record.map(|r| String::from_utf8_lossy(&r.tail.tail(SIGN_IN_TAIL_BYTES)).into_owned()).unwrap_or_default();
+        let message = sign_in_failure(&output);
+        if let Some(info) = self.providers.iter_mut().find(|p| p.instance_id() == id) {
+            info.message = Some(message);
+            self.emit(Event::Providers(self.providers.clone()));
+        }
+    }
+
     /// A terminal ended: when it ran an update, check the agent again.
     pub(crate) fn providers_terminal_exited(&mut self, term: TermId) {
+        if let Some(id) = self.providers_extra.signing_in.remove(&term) {
+            self.sign_in_exited(term, id);
+            return;
+        }
         let Some(done) = self.providers_extra.running.remove(&term) else { return };
         // Every instance of the installation it updated reads its version again.
         let ids: Vec<String> = self.update_targets().into_iter().filter(|t| done.updates(t)).map(|t| t.instance).collect();
@@ -1017,6 +1087,35 @@ impl Drop for Reserved {
             }
         })));
     }
+}
+
+/// Bytes of a failed sign-in's output read for its message (enough for
+/// [`SIGN_IN_TAIL_CHARS`] after escapes are stripped).
+const SIGN_IN_TAIL_BYTES: usize = 16 * 1024;
+/// Chars of a failed sign-in's output kept in its message: the end, where
+/// the error is.
+const SIGN_IN_TAIL_CHARS: usize = 500;
+
+/// The message for a sign-in that ended without success: the end of its
+/// output (escapes stripped, lines joined), cut on a char boundary so a
+/// character split by the cut never shows up as a broken one.
+pub(crate) fn sign_in_failure(output: &str) -> String {
+    const LEAD: &str = "The sign-in didn’t finish successfully.";
+    let plain = crate::forge::cli::strip_ansi(output);
+    let lines: Vec<&str> = plain.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let joined = lines.join(" ");
+    // A character the byte window cut shows as U+FFFD: not part of it.
+    let text = joined.trim_start_matches('\u{FFFD}').trim_start();
+    if text.is_empty() {
+        return LEAD.to_owned();
+    }
+    let count = text.chars().count();
+    if count <= SIGN_IN_TAIL_CHARS {
+        return format!("{LEAD} {text}");
+    }
+    // The tail is counted in chars, so it never starts on half of one.
+    let tail: String = text.chars().skip(count - (SIGN_IN_TAIL_CHARS - 1)).collect();
+    format!("{LEAD} …{}", tail.trim_start())
 }
 
 /// [`on_engine`] for work that returns a value rather than a reply.

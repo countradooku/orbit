@@ -61,6 +61,14 @@ pub enum ProvidersCommand {
     /// (`CheckUpdates { force: true }`, the registry dialog, Update now).
     /// Kept by the engine. Replies `State`.
     SetUpdateChecks { on: bool },
+    /// Signs an ACP agent in with its own terminal sign-in (an auth method
+    /// of type `terminal`): the agent's command line with the method's
+    /// arguments runs in a terminal the user watches
+    /// ([`ProvidersReply::SigningIn`]). When it ends the agent is probed
+    /// again; when it fails, the instance's
+    /// [`crate::ProviderInfo::message`] says so with the end of its output.
+    /// Refused for agents that don't offer one.
+    SignIn { instance: String },
 }
 
 impl std::fmt::Debug for ProvidersCommand {
@@ -81,6 +89,7 @@ impl std::fmt::Debug for ProvidersCommand {
             ProvidersCommand::CheckUpdates { force } => f.debug_struct("CheckUpdates").field("force", force).finish(),
             ProvidersCommand::Update { instance } => f.debug_struct("Update").field("instance", instance).finish(),
             ProvidersCommand::SetUpdateChecks { on } => f.debug_struct("SetUpdateChecks").field("on", on).finish(),
+            ProvidersCommand::SignIn { instance } => f.debug_struct("SignIn").field("instance", instance).finish(),
         }
     }
 }
@@ -98,6 +107,8 @@ pub enum ProvidersReply {
     Updating { term: TermId, command: String },
     /// A registry agent now runs `version`.
     Repinned { version: String },
+    /// The agent's sign-in runs in `term`, like [`Self::Updating`].
+    SigningIn { term: TermId, command: String },
 }
 
 /// Everything about provider instances that is not in the settings.

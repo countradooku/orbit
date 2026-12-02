@@ -355,6 +355,8 @@ fn header(app: &Entity<AppState>, card: &AgentCard) -> SettingItem {
         let detail = status_detail(status, info.as_ref());
         let version = info.as_ref().and_then(|i| i.version.clone());
         let update_now = card.instance.enabled.then(|| providers::update_button(&app, &id, &name, cx)).flatten();
+        let sign_in = (card.instance.enabled && card.instance.kind == ProviderKind::Acp && info.as_ref().is_some_and(|i| i.installed))
+            .then(|| providers::sign_in_button(&app, &id, &name));
         let restore = (card.origin == Origin::Preset && agent_editor::differs_from_preset(&card.instance)).then(|| {
             let id = id.clone();
             Button::new(SharedString::from(format!("restore-agent-{id}")))
@@ -417,6 +419,7 @@ fn header(app: &Entity<AppState>, card: &AgentCard) -> SettingItem {
                     .flex_none()
                     .gap_2()
                     .children(update_now)
+                    .children(sign_in)
                     .children(restore)
                     .children(remove)
                     .child(
