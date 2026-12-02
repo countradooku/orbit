@@ -280,6 +280,7 @@ pub fn settings_groups() -> Vec<SettingGroup> {
         Some(item) => group.item(item),
         None => group,
     };
+    let group = if cfg!(target_os = "macos") { group.item(default_browser_item()) } else { group };
     vec![group.items(page_items())]
 }
 
@@ -371,6 +372,81 @@ fn page_items() -> Vec<SettingItem> {
             .description("The size a freeform viewport starts at, in CSS pixels, such as 1024x768 (200 to 4096 on each side).")
             .keywords(["browser", "preview", "freeform", "viewport", "size", "custom"]),
     ]
+}
+
+/// The bundle id the default-browser setting names.
+const BUNDLE_ID: &str = "dev.orbit.Orbit";
+
+/// macOS: make Orbit the default web browser (the system asks to confirm),
+/// so links from other apps and local HTML files open in the preview.
+fn default_browser_item() -> SettingItem {
+    SettingItem::render(|_, _, _| {
+        let current = default_browser();
+        let is_orbit = current.as_deref() == Some(BUNDLE_ID);
+        use gpui_kit::component::Disableable as _;
+        gpui_kit::component::button::Button::new("preview-default-browser")
+            .label(if is_orbit { "Orbit is the default browser" } else { "Make Orbit the default browser" })
+            .disabled(is_orbit)
+            .on_click(|_, window, cx| {
+                use gpui_kit::component::WindowExt as _;
+                let note = match set_default_browser() {
+                    Ok(()) => gpui_kit::component::notification::Notification::info(
+                        "macOS asks you to confirm. Change it back in System Settings › Desktop & Dock › Default web browser.",
+                    ),
+                    Err(err) => gpui_kit::component::notification::Notification::error(err),
+                };
+                window.push_notification(note, cx);
+            })
+    })
+    .titled("Default web browser")
+    .description(
+        "Links from other apps and local HTML files open in the open thread’s preview, as a new tab (or in a preview window when no thread is open).",
+    )
+    .keywords(["default browser", "links", "http", "html", "preview"])
+}
+
+/// JavaScript for Automation reading or setting the handler of `http` and `https`.
+const DEFAULT_BROWSER_GET: &str =
+    "ObjC.import('CoreServices'); const r = $.LSCopyDefaultHandlerForURLScheme($('http')); r ? ObjC.castRefToObject(r).js : ''";
+const DEFAULT_BROWSER_SET: &str = "ObjC.import('CoreServices'); \
+     [$.LSSetDefaultHandlerForURLScheme($('http'), $('BUNDLE')), $.LSSetDefaultHandlerForURLScheme($('https'), $('BUNDLE'))].join(',')";
+
+/// The bundle id of the default web browser (macOS), asked at most every
+/// few seconds (settings render often).
+fn default_browser() -> Option<String> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static ASKED: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, id)) = asked.as_ref()
+        && at.elapsed() < Duration::from_secs(5)
+    {
+        return id.clone();
+    }
+    let id = ask_default_browser();
+    *asked = Some((Instant::now(), id.clone()));
+    id
+}
+
+fn ask_default_browser() -> Option<String> {
+    let out = std::process::Command::new("osascript").args(["-l", "JavaScript", "-e", DEFAULT_BROWSER_GET]).output().ok()?;
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!id.is_empty()).then(|| if id.eq_ignore_ascii_case(BUNDLE_ID) { BUNDLE_ID.to_owned() } else { id })
+}
+
+/// Asks macOS to make Orbit the handler of web links.
+fn set_default_browser() -> Result<(), String> {
+    let script = DEFAULT_BROWSER_SET.replace("BUNDLE", BUNDLE_ID);
+    let out = std::process::Command::new("osascript")
+        .args(["-l", "JavaScript", "-e", &script])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let codes = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if out.status.success() && codes.split(',').all(|c| c.trim() == "0") {
+        Ok(())
+    } else {
+        Err(format!("macOS didn’t make Orbit the default browser ({codes}). Run Orbit from its app bundle and try again."))
+    }
 }
 
 /// A zoom as a settings key (`1.25`).

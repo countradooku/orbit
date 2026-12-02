@@ -93,6 +93,8 @@ pub struct ShellPrefs {
     pub sound_kinds: crate::sounds::SoundPrefs,
     /// Where web links in replies open (Settings › Chat › Open links).
     pub link_target: LinkTarget,
+    /// SnapShot: the global capture shortcut and its feedback (`crate::snapshot`).
+    pub snapshot: crate::snapshot::SnapshotPrefs,
 }
 
 /// Where a web link clicked in a reply opens.
@@ -260,6 +262,7 @@ impl Default for ShellPrefs {
             preview: Default::default(),
             sound_kinds: Default::default(),
             link_target: LinkTarget::System,
+            snapshot: Default::default(),
         }
     }
 }

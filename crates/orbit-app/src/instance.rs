@@ -292,6 +292,12 @@ pub enum Intent {
     /// `orbit://new?prompt=…`, see [`PromptLink`]. An unreadable link says
     /// why.
     NewThread(Result<PromptLink, &'static str>),
+    /// Capture the window in front into the open thread's draft:
+    /// `orbit://snapshot` (a desktop shortcut runs it on Linux).
+    Snapshot,
+    /// A web page or an HTML file the system handed Orbit as the default
+    /// browser: it opens in the preview.
+    OpenUrl(orbit_browser::Url),
 }
 
 /// The longest prompt a link opens.
@@ -358,6 +364,17 @@ fn is_invisible(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}')
 }
 
+/// A web page (`http`, `https`) or a local HTML file (`file:`) handed to the
+/// default browser.
+fn web_page(arg: &str) -> Option<orbit_browser::Url> {
+    let url = orbit_browser::Url::parse(arg).ok()?;
+    match url.scheme() {
+        "http" | "https" => Some(url),
+        "file" if url.path().ends_with(".html") || url.path().ends_with(".htm") => Some(url),
+        _ => None,
+    }
+}
+
 /// Reads a launch's arguments. Unknown flags are ignored.
 pub fn intents(launch: &Launch) -> Vec<Intent> {
     let mut out = Vec::new();
@@ -367,6 +384,10 @@ pub fn intents(launch: &Launch) -> Vec<Intent> {
             out.push(Intent::Pair { url, code });
         } else if let Some(link) = PromptLink::parse(arg) {
             out.push(Intent::NewThread(link));
+        } else if arg.trim_end_matches('/') == "orbit://snapshot" {
+            out.push(Intent::Snapshot);
+        } else if let Some(url) = web_page(arg) {
+            out.push(Intent::OpenUrl(url));
         } else if let Some(rest) = arg.strip_prefix("orbit://thread/") {
             out.push(Intent::Thread(rest.trim_end_matches('/').to_owned()));
         } else if arg == "--thread" {
@@ -432,6 +453,16 @@ mod tests {
         let link = crate::hosts::share::pair_link("ws://10.0.0.2:7840/", "ABCD-EFGH", "");
         let launch = Launch { args: vec![link], cwd: String::new() };
         assert_eq!(intents(&launch), vec![Intent::Pair { url: "ws://10.0.0.2:7840/".into(), code: "ABCD-EFGH".into() }]);
+        // SnapShot's link, and pages handed over by the system as the default browser.
+        let launch = Launch {
+            args: vec!["orbit://snapshot".into(), "https://example.com/a".into(), "file:///tmp/x.html".into(), "file:///tmp/x.png".into()],
+            cwd: String::new(),
+        };
+        let url = |s: &str| orbit_browser::Url::parse(s).unwrap();
+        assert_eq!(
+            intents(&launch),
+            vec![Intent::Snapshot, Intent::OpenUrl(url("https://example.com/a")), Intent::OpenUrl(url("file:///tmp/x.html"))]
+        );
     }
 
     #[test]

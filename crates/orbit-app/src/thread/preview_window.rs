@@ -18,13 +18,6 @@ pub struct PreviewWindow {
     _events: Subscription,
 }
 
-impl PreviewWindow {
-    /// The tabs shown.
-    pub fn tabs(&self) -> &Entity<BrowserTabs> {
-        &self.tabs
-    }
-}
-
 impl Render for PreviewWindow {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().size_full().child(self.tabs.clone())
@@ -41,7 +34,7 @@ pub fn window_title(thread_title: &str, floating: bool) -> String {
 /// `floating` makes it a small picture-in-picture window above the others.
 /// `main` is the window of the thread's composer.
 pub fn open(
-    thread: ThreadId,
+    thread: Option<ThreadId>,
     thread_title: &str,
     urls: Vec<Url>,
     active: usize,
@@ -69,7 +62,9 @@ pub fn open(
                 tabs.set_visible(true, cx);
             });
             let events = cx.subscribe(&tabs, move |_, _, event: &BrowserEvent, cx| {
-                if let BrowserEvent::Captured(capture) = event {
+                if let BrowserEvent::Captured(capture) = event
+                    && let Some(thread) = thread
+                {
                     let chip = super::browser::capture_chip(capture);
                     let _ = main.update(cx, |_, window, cx| {
                         crate::composer::Composer::add_context_to(thread, vec![chip], window, cx);

@@ -104,6 +104,22 @@ case "$target" in
       <key>CFBundleURLName</key><string>dev.orbit.Orbit</string>
       <key>CFBundleURLSchemes</key><array><string>orbit</string></array>
     </dict>
+    <!-- http and https: Orbit can be chosen as the default web browser
+         (System Settings › Desktop & Dock); pages open in the preview. -->
+    <dict>
+      <key>CFBundleURLName</key><string>Web site URL</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>CFBundleURLSchemes</key><array><string>http</string><string>https</string></array>
+    </dict>
+  </array>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key><string>HTML document</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key><array><string>public.html</string></array>
+    </dict>
   </array>
 </dict>
 </plist>

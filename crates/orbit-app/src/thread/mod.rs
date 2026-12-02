@@ -583,6 +583,19 @@ impl ThreadView {
         }
     }
 
+    /// Opens `url` in a new tab of the preview (a page handed to Orbit as
+    /// the default browser); in the shown tab when it is blank.
+    pub fn open_preview_tab(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
+        let had_page = self.browser_open && self.browser.as_ref().is_some_and(|b| b.read(cx).url(cx).is_some());
+        self.set_browser_open(true, window, cx);
+        let Some(browser) = self.browser.clone() else { return };
+        browser.update(cx, |b, cx| {
+            if !had_page || !b.new_tab(Some(url.clone()), window, cx) {
+                b.navigate(url, window, cx);
+            }
+        });
+    }
+
     /// Opens the preview on `url` (an address the agent or the terminal
     /// printed); in the system browser where pages can't be embedded
     /// (Wayland without Chrome).
@@ -699,7 +712,7 @@ impl ThreadView {
             return;
         }
         let title = self.app.read(cx).state().threads.get(&self.id).map(|t| t.title.clone()).unwrap_or_default();
-        let opened = preview_window::open(self.id, &title, urls, active, floating, window.window_handle(), cx);
+        let opened = preview_window::open(Some(self.id), &title, urls, active, floating, window.window_handle(), cx);
         if let Some(view) = opened {
             self.preview_windows.retain(|w| w.upgrade().is_some());
             self.preview_windows.push(view.downgrade());

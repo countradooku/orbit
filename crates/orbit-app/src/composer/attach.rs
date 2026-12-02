@@ -52,6 +52,9 @@ pub enum ContextChip {
     /// Marks drawn over the preview (strokes, boxes) with a note: the
     /// screenshot with the marks, and the note as text beside it.
     PageAnnotation { url: Option<String>, png: Arc<[u8]>, note: String },
+    /// A SnapShot of another app's window: the image, and its app, title and
+    /// (optionally) accessibility text beside it.
+    WindowCapture { app: String, title: String, png: Arc<[u8]>, text: Option<String> },
 }
 
 /// What a context attachment is, from its mime's `orbit-context` parameter.
@@ -329,6 +332,14 @@ impl Composer {
             ContextChip::PageScreenshot { url, png } => {
                 let name = format!("screenshot-{}.png", page_stem(url.as_deref()));
                 self.store_png(name, &png, cx);
+            }
+            ContextChip::WindowCapture { app, title, png, text } => {
+                let name = if app.trim().is_empty() { "window".to_owned() } else { file_stem(&app) };
+                let stem = format!("snapshot-{name}");
+                let image = format!("{stem}.png");
+                let body = crate::snapshot::digest(&app, &title, &image, text.as_deref());
+                self.store_png(image, &png, cx);
+                self.store_bytes(format!("{stem}.md"), ContextKind::Comment.mime().into(), body.into_bytes(), None, cx);
             }
             ContextChip::PageAnnotation { url, png, note } => {
                 let stem = format!("annotation-{}", page_stem(url.as_deref()));

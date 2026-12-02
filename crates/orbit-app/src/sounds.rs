@@ -34,6 +34,8 @@ impl SoundPrefs {
             Tone::NeedsYou => self.needs_you,
             Tone::Finished => self.finished,
             Tone::Failed => self.failed,
+            // SnapShot has its own switch.
+            Tone::Capture => true,
         }
     }
 }
@@ -43,6 +45,8 @@ pub enum Tone {
     NeedsYou,
     Finished,
     Failed,
+    /// A SnapShot capture: a quick, soft pop.
+    Capture,
 }
 
 /// One note: frequency in Hz, start and length in seconds.
@@ -57,6 +61,8 @@ impl Tone {
             Tone::Finished => &[Note(1046.5, 0.0, 0.35)],
             // A4 then E4, longer: falling, unmistakably not the others.
             Tone::Failed => &[Note(440.0, 0.0, 0.18), Note(329.63, 0.2, 0.32)],
+            // G6 then C7, quick: a pop, not a message.
+            Tone::Capture => &[Note(1567.98, 0.0, 0.05), Note(2093.0, 0.04, 0.07)],
         }
     }
 
