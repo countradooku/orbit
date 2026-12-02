@@ -18,12 +18,52 @@ const KEY_ENTRY: &str = "orbit.cache-key";
 /// Tests and development builds point the app at another folder with this.
 pub const DATA_DIR_ENV: &str = "ORBIT_MOBILE_DATA";
 
-/// Everything the screens share. `Copy`: signals are handles, and the core
-/// is behind an `Arc`.
-#[derive(Clone)]
+/// The app's tabs; the Inbox is home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Inbox,
+    Threads,
+    Computers,
+}
+
+/// A page pushed over the tabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// The tabs.
+    Home,
+    /// A thread's timeline.
+    Thread(u64),
+    /// Pair another computer.
+    Pair,
+}
+
+/// The open thread's timeline as the app holds it: the rows the core sent,
+/// in order, by their stable ids.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TimelineView {
+    pub thread: Option<u64>,
+    pub rows: Vec<TimelineRow>,
+    pub has_earlier: bool,
+    pub from_cache: bool,
+}
+
+/// A thread action that can be undone, offered briefly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UndoOffer {
+    pub thread: u64,
+    pub undo: ThreadAction,
+    /// "Settled “Fix the parser”".
+    pub label: String,
+    /// Tells offers apart, so an old one's timer leaves a newer one.
+    pub serial: u64,
+}
+
+/// Everything the screens share. Cheap to clone: signals are handles, and
+/// the core is behind an `Arc`.
+#[derive(Clone, Copy)]
 pub struct Store {
     /// `None` when the core could not open (the reason is in `fatal`).
-    pub core: Option<Arc<OrbitCore>>,
+    core_cell: Stored<Option<Arc<OrbitCore>>>,
     pub fatal: Signal<Option<String>>,
     pub hosts: Signal<Vec<HostSummary>>,
     pub connection: Signal<ConnectionState>,
@@ -35,6 +75,11 @@ pub struct Store {
     pub notice: Signal<Option<String>>,
     /// The pairing form (a link that opens the app fills it).
     pub pair: crate::pair::PairForm,
+    pub tab: Signal<Tab>,
+    /// The pages, bottom to top; `Home` is always first.
+    pub routes: Signal<Vec<Route>>,
+    pub timeline: Signal<TimelineView>,
+    pub undo: Signal<Option<UndoOffer>>,
 }
 
 impl Store {
@@ -53,8 +98,8 @@ impl Store {
             problem: ConnectionProblem::None,
             fix: String::new(),
         };
-        let mut store = Store {
-            core: None,
+        let store = Store {
+            core_cell: stored(None),
             fatal: signal(None),
             hosts: signal(Vec::new()),
             connection: signal(disconnected),
@@ -64,11 +109,15 @@ impl Store {
             inbox: signal(Vec::new()),
             notice: signal(None),
             pair: crate::pair::PairForm::new(),
+            tab: signal(Tab::Inbox),
+            routes: signal(vec![Route::Home]),
+            timeline: signal(TimelineView::default()),
+            undo: signal(None),
         };
         match open_core() {
             Ok(core) => {
                 let core = Arc::new(core);
-                store.core = Some(core.clone());
+                store.core_cell.replace(Some(core.clone()));
                 store.listen(&core);
                 store.refresh_hosts();
                 // Start on the most recently used host.
@@ -81,15 +130,14 @@ impl Store {
         store
     }
 
-    /// The core; panics when it did not open (screens that need it are
-    /// only shown when it did).
-    pub fn core(&self) -> Arc<OrbitCore> {
-        self.core.clone().expect("the core is open")
+    /// The core, `None` when it did not open.
+    pub fn core(&self) -> Option<Arc<OrbitCore>> {
+        self.core_cell.get()
     }
 
     /// Reads the hosts and their summaries again.
     pub fn refresh_hosts(&self) {
-        if let Some(core) = &self.core {
+        if let Some(core) = &self.core() {
             self.hosts.set(core.host_summaries());
         }
     }
@@ -102,7 +150,7 @@ impl Store {
     /// Drains each of the core's streams into the signals, on the engine
     /// thread: the core never calls into the UI.
     fn listen(&self, core: &Arc<OrbitCore>) {
-        let store = self.clone();
+        let store = *self;
         let connection = core.connection_updates();
         spawn(async move {
             while let Some(state) = connection.next().await {
@@ -114,7 +162,7 @@ impl Store {
             }
         });
 
-        let store = self.clone();
+        let store = *self;
         let threads = core.thread_updates();
         spawn(async move {
             while let Some(diff) = threads.next().await {
@@ -123,7 +171,7 @@ impl Store {
             }
         });
 
-        let store = self.clone();
+        let store = *self;
         let inbox = core.inbox_updates();
         spawn(async move {
             while let Some(update) = inbox.next().await {
@@ -131,12 +179,118 @@ impl Store {
             }
         });
 
-        let store = self.clone();
+        let store = *self;
+        let timelines = core.timeline_updates();
+        spawn(async move {
+            while let Some(diff) = timelines.next().await {
+                store.apply_timeline(diff);
+            }
+        });
+
+        let store = *self;
         let notices = core.notices();
         spawn(async move {
             while let Some(notice) = notices.next().await {
                 store.say(notice.message);
             }
+        });
+    }
+
+    /// Pushes a page.
+    pub fn push(&self, route: Route) {
+        if let Route::Thread(id) = route {
+            self.open_thread(id);
+        }
+        self.routes.update(|r| r.push(route));
+    }
+
+    /// Pops the top page (the tabs stay).
+    pub fn pop(&self) {
+        self.truncate(self.routes.with_untracked(Vec::len).saturating_sub(1));
+    }
+
+    /// Keeps the first `len` pages (at least the tabs), closing the
+    /// timelines of the pages that go.
+    pub fn truncate(&self, len: usize) {
+        let len = len.max(1);
+        let gone: Vec<Route> = self.routes.with_untracked(|r| r.iter().skip(len).cloned().collect());
+        if gone.is_empty() {
+            return;
+        }
+        self.routes.update(|r| r.truncate(len));
+        for route in gone {
+            if let Route::Thread(id) = route {
+                self.close_thread(id);
+            }
+        }
+    }
+
+    /// Opens `thread`'s timeline: the core sends a reset with its rows.
+    fn open_thread(&self, thread: u64) {
+        let Some(core) = &self.core() else { return };
+        let previous = self.timeline.with_untracked(|t| t.thread);
+        if let Some(previous) = previous.filter(|p| *p != thread) {
+            core.close_timeline(previous);
+        }
+        self.timeline.set(TimelineView { thread: Some(thread), ..Default::default() });
+        core.open_timeline(thread);
+        let rows = core.timeline_rows(thread, 0, u32::MAX);
+        if !rows.is_empty() {
+            self.timeline.update(|t| t.rows = rows);
+        }
+        if self.threads.with_untracked(|t| t.iter().any(|r| r.id == thread && r.unread)) {
+            core.act(thread, ThreadAction::MarkRead);
+        }
+    }
+
+    fn close_thread(&self, thread: u64) {
+        if let Some(core) = &self.core() {
+            core.close_timeline(thread);
+        }
+        if self.timeline.with_untracked(|t| t.thread == Some(thread)) {
+            self.timeline.set(TimelineView::default());
+        }
+    }
+
+    /// Does `action` to `thread` and offers its undo for five seconds.
+    pub fn act(&self, thread: u64, action: ThreadAction, label: String) {
+        let Some(core) = &self.core() else { return };
+        let Some(undo) = core.act(thread, action) else { return };
+        let serial = self.undo.with_untracked(|u| u.as_ref().map_or(0, |u| u.serial)) + 1;
+        self.undo.set(Some(UndoOffer { thread, undo, label, serial }));
+        let offers = self.undo;
+        set_timeout(std::time::Duration::from_secs(5), move || {
+            if offers.with_untracked(|u| u.as_ref().is_some_and(|u| u.serial == serial)) {
+                offers.set(None);
+            }
+        });
+    }
+
+    /// Undoes the offered action.
+    pub fn undo_last(&self) {
+        if let (Some(core), Some(offer)) = (&self.core(), self.undo.get_untracked()) {
+            core.act(offer.thread, offer.undo);
+        }
+        self.undo.set(None);
+    }
+
+    fn apply_timeline(&self, diff: TimelineDiff) {
+        if self.timeline.with_untracked(|t| t.thread != Some(diff.thread)) {
+            return;
+        }
+        if diff.reset {
+            let rows = self.core().map(|c| c.timeline_rows(diff.thread, 0, diff.total)).unwrap_or_default();
+            self.timeline.update(|t| {
+                t.rows = rows;
+                t.has_earlier = diff.has_earlier;
+                t.from_cache = diff.from_cache;
+            });
+            return;
+        }
+        self.timeline.update(|t| {
+            apply_row_changes(&mut t.rows, diff.changes);
+            t.has_earlier = diff.has_earlier;
+            t.from_cache = diff.from_cache;
         });
     }
 
@@ -146,6 +300,26 @@ impl Store {
         }
         self.from_cache.set(diff.from_cache);
         self.threads.update(|rows| apply_thread_diff(rows, diff.reset, diff.upserted, &diff.removed));
+    }
+}
+
+/// Applies a timeline's row changes in order (each index is the row's
+/// position after the changes before it).
+pub fn apply_row_changes(rows: &mut Vec<TimelineRow>, changes: Vec<RowChange>) {
+    for change in changes {
+        let at = change.index as usize;
+        match (change.kind, change.row) {
+            (ChangeKind::Inserted, Some(row)) => rows.insert(at.min(rows.len()), row),
+            (ChangeKind::Updated, Some(row)) => {
+                if let Some(slot) = rows.get_mut(at) {
+                    *slot = row;
+                }
+            }
+            (ChangeKind::Removed, _) if at < rows.len() => {
+                rows.remove(at);
+            }
+            _ => {}
+        }
     }
 }
 

@@ -60,6 +60,23 @@ apps/mobile (NSH, Rust) ──▶ orbit-mobile ──┬─ ws:// + Noise + devi
   `keys`), so a diff that changes one row updates that row alone (T3
   #40791 re-renders the whole thread screen on every sync change).
 
+### Screens (`apps/mobile/src`)
+
+Until a computer is paired the app shows **pairing** (`pair.rs`). Then a
+native navigation stack (UINavigationController on iOS, the platform's on
+Android) over three tabs on the system tab bar (`lib.rs`):
+
+| Screen | What it does |
+| --- | --- |
+| Pairing | An `orbit://pair` link (the host's QR code scanned with the system camera opens the app on the filled form; a pasted link fills its code too) or an address and code. While the person at the host allows the phone, the six digits to compare. A wrong code or an unreachable host says what to do. |
+| **Inbox** (home, `inbox.rs`) | Every unanswered approval, question and plan across the host's threads, oldest first, answered in place; the waiting count is the tab's badge. |
+| Threads (`threads.rs`) | Sections with counts (needs you, working, pinned, active, snoozed, settled), search, All / Needs you / Unread and per-project filters, unread dots and the desktop's status colours. A long press or "More" offers pin, settle / wake, snooze, archive and mark read / unread, each with a five-second Undo. |
+| Thread (`thread.rs`) | The timeline as a virtualized list keyed by row id: Markdown with highlighted code, tables and math (NSH's `TextView`, parsed in Rust), tool rows with command, exit code and output, folded reasoning, subagent and plan cards, inline request cards, the turn-end footer, retry folds with their reason, and "Load earlier turns". Opening a thread marks it read. |
+| Computers (`hosts.rs`) | Each paired computer: what waits there, how it is reached (local network, Tailscale, this device, internet), its key's fingerprint, and for the current one the connection's problem with the fix. Switch, reconnect, forget on this phone, or remove from both (the host forgets the phone too); "Pair another computer". |
+
+A strip under the title says when the host isn't connected and what to do.
+Notices (a failed action) and Undo show as a bar above the tab bar.
+
 ### What the core does (`crates/orbit-mobile/src/core.rs`)
 
 | | |
@@ -175,9 +192,16 @@ turn sharing on in Orbit › Settings › Hosts › Share this computer.
   and addresses.
 * **The app, headless** (`apps/mobile/tests/app.rs`, NSH's
   `nsh_testing::Headless`: the real engine without a window): the screens
-  against a real host in process. Pairing by link shows the same six digits
-  as the host and lands on the host's threads; a wrong code says what a code
-  looks like; an `orbit://pair` link that opens the app fills the form.
+  against a real host in process whose agents the test plays. Pairing by
+  link shows the same six digits as the host and lands on the Inbox, with
+  the threads and the computer a tab away; a wrong code says what a code
+  looks like; an `orbit://pair` link that opens the app fills the form; the
+  Inbox answers a command approval and the agent gets it; pinning a thread
+  moves it and Undo puts it back; a thread opens its timeline and goes back;
+  search narrows the list; forgetting the only computer returns to pairing.
+  The tests draw the tab row the desktops use (the system tab bar is a
+  native view the headless driver can't press). Unit tests cover the list's
+  sections and filters, the actions offered, retry folds and row diffs.
 * **The app from TypeScript** (`apps/mobile/App.test.tsx`): the root opened
   headless by `nsh test`, and on a simulator or emulator with
   `nsh test App.test.tsx --target ios` / `--target android`.

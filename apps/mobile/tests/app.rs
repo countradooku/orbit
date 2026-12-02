@@ -3,7 +3,7 @@
 //! WebSocket server on an ephemeral port. Nothing is mocked between the
 //! screens, the core and the wire.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossfire::mpsc;
@@ -17,15 +17,23 @@ use orbit_proto::*;
 
 const WAIT: Duration = Duration::from_secs(20);
 
-fn engine(dir: &std::path::Path) -> EngineHandle {
-    EngineHandle::start_with(
+type Sessions = Arc<Mutex<Vec<(ThreadId, orbit_core::provider::EventSender, crossfire::Rx<mpsc::Array<orbit_core::provider::SessionInput>>)>>>;
+
+/// An engine whose agents the test plays: each session's event sender and
+/// input, by thread.
+fn engine(dir: &std::path::Path) -> (EngineHandle, Sessions) {
+    let sessions: Sessions = Arc::default();
+    let keep = sessions.clone();
+    let engine = EngineHandle::start_with(
         EngineOptions { data_dir: dir.to_owned(), probe_providers: false },
-        Box::new(|_, _, _| {
-            let (input, _rx) = mpsc::bounded_blocking(1);
+        Box::new(move |_, spec, events| {
+            let (input, rx) = mpsc::bounded_blocking(16);
+            keep.lock().unwrap().push((spec.thread, events, rx));
             SessionHandle { input }
         }),
     )
-    .unwrap()
+    .unwrap();
+    (engine, sessions)
 }
 
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
@@ -52,6 +60,7 @@ fn thread(engine: &EngineHandle, title: &str) -> ThreadId {
 struct Host {
     _dir: tempfile::TempDir,
     engine: EngineHandle,
+    sessions: Sessions,
     share: Arc<Share>,
     address: String,
     key: String,
@@ -60,12 +69,12 @@ struct Host {
 impl Host {
     fn start() -> Host {
         let dir = tempfile::tempdir().unwrap();
-        let engine = engine(dir.path());
+        let (engine, sessions) = engine(dir.path());
         let share = Share::start(engine.clone(), Arc::new(HostControl::default()), dir.path());
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let status = share.command(ShareCommand::Enable { listen: format!("127.0.0.1:{port}") }).unwrap();
         assert!(status.error.is_none(), "{status:?}");
-        Host { _dir: dir, engine, share, address: format!("ws://127.0.0.1:{port}/"), key: status.key }
+        Host { _dir: dir, engine, sessions, share, address: format!("ws://127.0.0.1:{port}/"), key: status.key }
     }
 
     fn code(&self) -> String {
@@ -91,12 +100,83 @@ impl Host {
     fn allow(&self, request: &PairRequest) {
         self.share.command(ShareCommand::Confirm { request: request.id, accept: true }).unwrap();
     }
+
+    /// The agent session of `thread`, once the engine started it.
+    fn session(&self, thread: ThreadId) -> orbit_core::provider::EventSender {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some((_, events, _)) = self.sessions.lock().unwrap().iter().find(|(t, _, _)| *t == thread) {
+                return events.clone();
+            }
+            assert!(Instant::now() < deadline, "no session started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The agent in `thread` finishes its turn: the thread goes quiet.
+    fn finish(&self, thread: ThreadId) {
+        use crossfire::BlockingTxTrait as _;
+        use orbit_core::provider::{AgentEvent, TurnOutcome};
+        let events = self.session(thread);
+        events.send((thread, AgentEvent::TurnStarted { prompt: None })).unwrap();
+        events.send((thread, AgentEvent::TurnFinished { outcome: TurnOutcome::Completed, usage: Usage::default(), duration_ms: 5 })).unwrap();
+    }
+
+    /// The agent in `thread` asks to run `command`.
+    fn ask_to_run(&self, thread: ThreadId, command: &str) {
+        use crossfire::BlockingTxTrait as _;
+        use orbit_core::provider::AgentEvent;
+        let events = self.session(thread);
+        events.send((thread, AgentEvent::TurnStarted { prompt: None })).unwrap();
+        events
+            .send((
+                thread,
+                AgentEvent::Request {
+                    provider_ref: "r1".into(),
+                    kind: RequestKind::Command { command: command.into(), cwd: "/work".into(), reason: String::new() },
+                    choices: vec![],
+                },
+            ))
+            .unwrap();
+    }
+
+    /// The answer the agent in `thread` got.
+    fn answer(&self, thread: ThreadId) -> Decision {
+        use orbit_core::provider::SessionInput;
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let got = {
+                let sessions = self.sessions.lock().unwrap();
+                let (_, _, input) = sessions.iter().find(|(t, _, _)| *t == thread).unwrap();
+                input.recv_timeout(Duration::from_millis(100))
+            };
+            if let Ok(SessionInput::Resolve { decision, .. }) = got {
+                return decision;
+            }
+            assert!(Instant::now() < deadline, "the agent never got the answer");
+        }
+    }
+}
+
+/// The app paired with `host` through its link, on the Inbox.
+fn paired_app(host: &Host, data: &std::path::Path) -> Headless {
+    let mut app = app(data);
+    wait(&mut app, "Pair with a computer");
+    app.type_text("id:pair-address", &host.link()).unwrap();
+    app.press("Pair").unwrap();
+    let request = host.pairing_request();
+    host.allow(&request);
+    wait(&mut app, "Inbox");
+    app
 }
 
 /// The app on a fresh data folder.
 fn app(data: &std::path::Path) -> Headless {
     let mut config = EngineConfig::new(Root::of::<orbit_mobile_app::App>());
     config.data_dir = Some(data.to_owned());
+    // The phone layout but the tab row the desktops draw: the system tab
+    // bar is a native view the headless driver cannot press.
+    config.environment.os = nsh_core::platform::Os::Linux;
     Headless::start(config).unwrap()
 }
 
@@ -122,8 +202,76 @@ fn a_link_pairs_with_the_digits_to_compare_and_shows_the_hosts_threads() {
     wait(&mut app, &digits);
     host.allow(&request);
 
+    // Home is the Inbox; the threads are a tab away.
+    wait(&mut app, "Nothing needs you");
+    app.press("Threads").unwrap();
     wait(&mut app, "Fix the parser");
-    wait(&mut app, "Connected to 127.0.0.1");
+    // The computer, how it is reached and what waits there.
+    app.press("Computers").unwrap();
+    wait(&mut app, "This device");
+    wait(&mut app, "1 working");
+}
+
+#[test]
+fn the_inbox_answers_a_request_in_place() {
+    let host = Host::start();
+    let asking = thread(&host.engine, "Needs a yes");
+    host.ask_to_run(asking, "npm test");
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    wait(&mut app, "Run this command?");
+    wait(&mut app, "npm test");
+    app.press("Allow").unwrap();
+    assert_eq!(host.answer(asking), Decision::Allow);
+    wait(&mut app, "Nothing needs you");
+}
+
+#[test]
+fn a_thread_action_offers_undo_and_a_thread_opens_its_timeline() {
+    let host = Host::start();
+    let quiet = thread(&host.engine, "Quiet one");
+    host.finish(quiet);
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    app.press("Threads").unwrap();
+    wait(&mut app, "Quiet one");
+    app.press("More").unwrap();
+    app.press("Pin").unwrap();
+    wait(&mut app, "Pinned “Quiet one”");
+    wait(&mut app, "Pinned · 1");
+    app.press("Undo").unwrap();
+    wait(&mut app, "Active · 1");
+
+    // The timeline: the message the thread started with.
+    app.press("label:Quiet one").unwrap();
+    wait(&mut app, "Hello from Quiet one");
+    app.press("Back").unwrap();
+    wait(&mut app, "Active · 1");
+}
+
+#[test]
+fn search_narrows_the_thread_list() {
+    let host = Host::start();
+    thread(&host.engine, "Fix the parser");
+    thread(&host.engine, "Write the docs");
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    app.press("Threads").unwrap();
+    wait(&mut app, "Write the docs");
+    app.type_text("id:thread-search", "parser").unwrap();
+    app.wait_until("the docs thread hidden", WAIT, |s| !s.shows("Write the docs")).unwrap();
+    assert!(app.shows("Fix the parser"));
+}
+
+#[test]
+fn forgetting_the_only_computer_goes_back_to_pairing() {
+    let host = Host::start();
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    app.press("Computers").unwrap();
+    wait(&mut app, "Forget on this phone");
+    app.press("Forget on this phone").unwrap();
+    wait(&mut app, "Pair with a computer");
 }
 
 #[test]

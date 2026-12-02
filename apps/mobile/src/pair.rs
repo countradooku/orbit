@@ -62,7 +62,7 @@ impl Default for PairForm {
 /// Starts pairing with what the form holds. `done` gets the new host once
 /// the person at the host allowed this device.
 pub fn start_pairing(store: &Store, form: PairForm, done: impl Fn(HostInfo) + 'static) {
-    let Some(core) = store.core.clone() else { return };
+    let Some(core) = store.core() else { return };
     let address = form.address.get_untracked();
     // A pasted link carries its code: keep the typed one only if the link has none.
     let code = form.code.get_untracked();
@@ -78,7 +78,7 @@ pub fn start_pairing(store: &Store, form: PairForm, done: impl Fn(HostInfo) + 's
             form.digits.set(Some(d));
         }
     });
-    let store = store.clone();
+    let store = *store;
     spawn(async move {
         let sender = digits.clone();
         let device = device_name();
