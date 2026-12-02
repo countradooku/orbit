@@ -123,6 +123,9 @@ gpui_kit::actions!(
         PickBaseBranch,
         /// Home's composer: run the next thread on the next host.
         CycleHost,
+        /// Hides the thread's right-hand panels (files, preview), or brings
+        /// back the ones hidden.
+        ToggleRightPanel,
     ]
 );
 
@@ -241,6 +244,7 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("mod-shift-l", UsePreviousWorktree, IN_DRAFT),
         bind("mod-shift-g", PickBaseBranch, IN_DRAFT),
         bind("mod-shift-h", CycleHost, IN_DRAFT),
+        bind("mod-alt-b", ToggleRightPanel, Some("Thread")),
         // The sidebar's rows.
         bind("shift-f10", ShowRowMenu, ON_SIDEBAR_ROW),
         bind("menu", ShowRowMenu, ON_SIDEBAR_ROW),

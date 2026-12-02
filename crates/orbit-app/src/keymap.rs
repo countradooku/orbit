@@ -1239,6 +1239,15 @@ mod tests {
     }
 
     #[test]
+    fn the_right_panel_key_hides_both_and_brings_back_what_it_hid() {
+        use crate::thread::right_panel_toggle as toggle;
+        assert_eq!(toggle((true, true), None), ((false, false), Some((true, true))));
+        assert_eq!(toggle((false, false), Some((true, true))), ((true, true), None));
+        assert_eq!(toggle((false, true), None), ((false, false), Some((false, true))));
+        assert_eq!(toggle((false, false), None), ((true, false), None), "nothing hid: the files");
+    }
+
+    #[test]
     fn every_default_names_known_contexts() {
         for binding in crate::actions::defaults() {
             if let Some(when) = binding.context {

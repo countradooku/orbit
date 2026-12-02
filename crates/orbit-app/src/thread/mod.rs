@@ -114,6 +114,16 @@ pub(crate) fn thread_context(running: bool, terminal: bool, preview: bool, files
     context
 }
 
+/// The right-panel key on (files, preview) open now and what it hid
+/// before: what opens next, and what it remembers.
+pub(crate) fn right_panel_toggle(open: (bool, bool), hidden: Option<(bool, bool)>) -> ((bool, bool), Option<(bool, bool)>) {
+    if open.0 || open.1 {
+        ((false, false), Some(open))
+    } else {
+        (hidden.unwrap_or((true, false)), None)
+    }
+}
+
 /// The open find bar.
 struct Find {
     input: Entity<InputState>,
@@ -196,6 +206,8 @@ pub struct ThreadView {
     /// The preview browser, created the first time it opens.
     browser: Option<Entity<BrowserView>>,
     browser_open: bool,
+    /// The right-hand panels the right-panel key hid: (files, preview).
+    right_hidden: Option<(bool, bool)>,
     browser_split: Entity<ResizableState>,
     /// Dev-server addresses seen in the thread and its terminal.
     urls: browser::Suggestions,
@@ -344,6 +356,7 @@ impl ThreadView {
             split: cx.new(|_| ResizableState::default()),
             browser: None,
             browser_open: false,
+            right_hidden: None,
             browser_split: cx.new(|_| ResizableState::default()),
             urls: browser::Suggestions::default(),
             shown: true,
@@ -471,6 +484,24 @@ impl ThreadView {
     }
 
     // ── Preview browser ──────────────────────────────────────────────────
+
+    /// `mod+alt+b`: hides the files and the preview together, or brings
+    /// back what it hid (the files when nothing was).
+    fn toggle_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = (self.panels.files.read(cx).is_open(), self.browser_open);
+        let (next, hidden) = right_panel_toggle(open, self.right_hidden);
+        self.right_hidden = hidden;
+        if next.0 != open.0 {
+            self.panels.files.update(cx, |files, cx| files.set_open(next.0, window, cx));
+        }
+        if next.1 != open.1 {
+            self.toggle_browser(window, cx);
+        }
+        if !next.0 && !next.1 {
+            Composer::focus(&self.composer.clone(), window, cx);
+        }
+        cx.notify();
+    }
 
     /// Opens the preview browser beside the conversation, or closes it.
     pub fn toggle_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1661,6 +1692,7 @@ impl Render for ThreadView {
                 this.minimap.update(cx, |m, cx| m.step(true, cx));
             }))
             .on_action(cx.listener(|this, _: &ToggleBrowser, window, cx| this.toggle_browser(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::ToggleRightPanel, window, cx| this.toggle_right_panel(window, cx)))
             .on_action(cx.listener(Self::toggle_files))
             .on_action(cx.listener(Self::quick_open))
             .on_action(cx.listener(Self::run_target))
