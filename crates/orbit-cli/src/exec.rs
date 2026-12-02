@@ -151,6 +151,12 @@ pub async fn execute(ctx: &Ctx, spec: &Spec, args: &Map<String, Value>, out: &mu
         ["open"] => open(ctx, args).await,
         ["plugin", "new" | "validate" | "pack"] => crate::plugin::local(ctx, spec.path, args),
         ["service", _] => crate::service::run(ctx, spec.path, args),
+        ["host", "update"] => {
+            if ctx.origin != Origin::Cli || ctx.env.thread.is_some() {
+                return Err(CliError::usage("The host is updated from your own terminal, not from inside an agent's thread."));
+            }
+            crate::service::host_update(args)
+        }
         ["policy", "check" | "settings"] => crate::policy::local(ctx, spec.path, args),
         _ => {
             let conn = ctx.conn().await?;
@@ -385,6 +391,7 @@ async fn run(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Value>, out
         ["events", _] | ["mcp", "sign-ins"] | ["mcp", "revoke"] => crate::outside::run(ctx, conn, spec.path, args).await,
         ["bot", _] => crate::bot::run(ctx, conn, spec.path, args).await,
         ["pair"] => crate::pair::run(ctx, conn, args, out).await,
+        ["host", "status" | "devices" | "revoke"] => crate::pair::host(ctx, conn, spec.path, args).await,
         ["team", _] | ["race"] => crate::teams::run(ctx, conn, spec.path, args).await,
         ["usage"] | ["usage", _] => crate::usage::run(ctx, conn, spec.path, args).await,
         ["plugin", _] => crate::plugin::run(ctx, conn, spec.path, args).await,

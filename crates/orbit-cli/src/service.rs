@@ -50,6 +50,47 @@ pub fn run(ctx: &Ctx, path: &[&str], args: &Map<String, Value>) -> Result<Outcom
     Ok(Outcome::ok(json!({"service": value}), human(&state)))
 }
 
+/// `orbit host update`: runs the app's own updater without a window
+/// (`orbit-desktop --orbit-update …`), from the same folder as this
+/// program, so the host's Orbit updates as one.
+pub fn host_update(args: &Map<String, Value>) -> Result<Outcome, CliError> {
+    let exe = std::env::current_exe().map_err(|e| CliError::engine(format!("Couldn’t find this program: {e}")))?;
+    let name = if cfg!(windows) { "orbit-desktop.exe" } else { "orbit-desktop" };
+    let candidates = [
+        exe.parent().map(|d| d.join(name)),
+        // Inside a macOS bundle the CLI sits beside the app's program.
+        exe.parent().and_then(|d| d.parent()).map(|d| d.join("MacOS").join(name)),
+    ];
+    let app = candidates
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file())
+        .ok_or_else(|| CliError::unavailable(format!("{name} isn’t next to orbit, so this copy can’t update itself.")).hint("Install Orbit from a release (a folder or bundle with orbit-desktop, orbit and orbitd)."))?;
+    let mut command = std::process::Command::new(&app);
+    command.arg("--orbit-update");
+    if let Some(version) = args.get("version").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+        command.arg(version);
+    }
+    if let Some(channel) = args.get("channel").and_then(Value::as_str) {
+        command.args(["--channel", channel]);
+    }
+    if args.get("allow-downgrade").and_then(Value::as_bool) == Some(true) {
+        command.arg("--allow-downgrade");
+    }
+    if args.get("check").and_then(Value::as_bool) == Some(true) {
+        command.arg("--check");
+    }
+    let out = command.output().map_err(|e| CliError::engine(format!("Couldn’t run {}: {e}", app.display())))?;
+    let said = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let error = String::from_utf8_lossy(&out.stderr).trim().trim_start_matches("error: ").to_owned();
+    if !out.status.success() {
+        let code = if out.status.code() == Some(2) { crate::spec::exit::USAGE } else { crate::spec::exit::FAILED };
+        return Err(CliError::new(code, if error.is_empty() { "The update failed.".to_owned() } else { error }));
+    }
+    let said = said.lines().last().unwrap_or_default().to_owned();
+    Ok(Outcome::ok(serde_json::json!({"result": said}), said))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

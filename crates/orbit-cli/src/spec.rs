@@ -148,6 +148,7 @@ pub const ACCESS: &[&str] = &["readonly", "ask", "auto-edit", "auto", "full"];
 pub const SHELLS: &[&str] = &["bash", "zsh", "fish", "powershell", "elvish"];
 pub const CLIENTS: &[&str] = &["claude", "codex", "all"];
 pub const AGENT_LEVELS: &[&str] = &["read-only", "supervised", "full"];
+pub const UPDATE_CHANNELS: &[&str] = &["stable", "beta", "nightly"];
 pub const TASKS: &[&str] = &["title", "commit", "pr", "custom", "branch"];
 pub const PR_FILTERS: &[&str] = &["open", "mine", "merged", "closed"];
 pub const MERGE_METHODS: &[&str] = &["squash", "merge", "rebase"];
@@ -905,6 +906,44 @@ pub static SPECS: &[Spec] = &[
                   the same six digits; elsewhere the request waits in Orbit. Refused inside an agent's thread.",
         examples: &["orbit pair", "orbit pair --no-wait", "orbit pair --json"],
         ..spec(&["pair"], "Pair another device with this computer", &[arg("no-wait", Kind::Flag, "Print the link and code, and don't wait for the device.")])
+    },
+    // ── Administering a headless host from its own terminal ─────────────
+    // Not MCP tools: who may use the host is for the owner.
+    Spec {
+        details: "This host's version and protocol, whether it is shared and on which addresses other devices reach it \
+                  (Tailscale first), its key fingerprint, and its paired devices.",
+        examples: &["orbit host status", "orbit host status --json"],
+        ..spec(&["host", "status"], "Show how devices reach this host", &[])
+    },
+    Spec {
+        details: "Every device paired with this host: when it paired, when it was last seen, and whether it is \
+                  connected now.",
+        examples: &["orbit host devices"],
+        ..spec(&["host", "devices"], "List the devices paired with this host", &[])
+    },
+    Spec {
+        details: "Forgets a paired device: its connections close at once and it has to pair again. Refused inside an \
+                  agent's thread.",
+        examples: &["orbit host revoke \"Radu's iPhone\""],
+        ..spec(&["host", "revoke"], "Remove a paired device", &[pos("device", Kind::Str, "Its id or name, from `orbit host devices`.")])
+    },
+    Spec {
+        details: "Updates this host's Orbit (orbitd, orbit and the app beside them) from the release channel: the newest \
+                  release, or the version given. Downloads are checked against the release key before anything is \
+                  replaced; going back to an older version needs --allow-downgrade. The host restarts on the new \
+                  version once nothing is working.",
+        connects: false,
+        examples: &["orbit host update", "orbit host update 0.4.2 --allow-downgrade", "orbit host update --channel beta"],
+        ..spec(
+            &["host", "update"],
+            "Update this host's Orbit",
+            &[
+                opt_pos("version", Kind::Str, "A version to install instead of the newest."),
+                arg("channel", Kind::Choice(UPDATE_CHANNELS), "stable, beta or nightly.").default("stable"),
+                arg("allow-downgrade", Kind::Flag, "Allow installing an older version."),
+                arg("check", Kind::Flag, "Only say whether there is an update."),
+            ],
+        )
     },
     // ── The login service ────────────────────────────────────────────────
     // Not MCP tools: what starts at login is for the owner.
