@@ -67,6 +67,9 @@ pub enum HostCommand {
     /// `AttachTerminal`. Fails when the terminal is closed. Replies
     /// [`HostReply::Terminal`].
     ReattachTerminal { term: TermId, cols: u16, rows: u16, wake: bool },
+    /// How busy the host's computer is, for choosing where a new thread
+    /// runs (load balancing). Replies [`HostReply::Resources`].
+    Resources,
 }
 
 /// What [`HostCommand::Share`] asks (see `docs/REMOTE.md`, "Share this
@@ -159,6 +162,22 @@ pub enum HostReply {
     Terminals(Vec<TermSession>),
     Dir(DirListing),
     Share(ShareStatus),
+    Resources(HostResources),
+}
+
+/// A computer's load, as [`HostCommand::Resources`] reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct HostResources {
+    /// Logical CPUs.
+    pub cpu_count: u32,
+    /// How busy they are, in thousandths, over the last few seconds;
+    /// `None` until a second sample was taken.
+    pub cpu_busy_permille: Option<u32>,
+    pub memory_total: u64,
+    pub memory_available: u64,
+    /// Turns running on this host now.
+    pub working: u32,
 }
 
 /// A folder on the host, as [`HostCommand::ListDir`] lists it.

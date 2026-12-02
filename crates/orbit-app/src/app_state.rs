@@ -430,6 +430,49 @@ impl AppState {
         cx.notify();
     }
 
+    /// Asks every connected host how busy it is and returns the one load
+    /// balancing picks (`orbit_net::balance`), or `None`.
+    pub fn least_busy(&self, cx: &mut Context<Self>) -> Task<Option<String>> {
+        let asks: Vec<_> = self
+            .sessions()
+            .filter(|s| matches!(s.backend, Backend::Local(_)) || s.state.connection == Some(ConnectionStatus::Connected))
+            .map(|s| {
+                let weight = orbit_net::balance::Weight::from_key(&s.entry.balance);
+                (s.entry.id.clone(), weight, s.backend.call(Command::Host(HostCommand::Resources)))
+            })
+            .collect();
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            let mut candidates = Vec::new();
+            for (id, weight, reply) in asks {
+                let answer = futures::FutureExt::fuse(reply);
+                // A host that doesn't answer in time isn't picked.
+                let timeout = futures::FutureExt::fuse(executor.timer(std::time::Duration::from_secs(3)));
+                futures::pin_mut!(answer, timeout);
+                let resources = futures::select! {
+                    r = answer => match r { Ok(Ok(Reply::Host(HostReply::Resources(r)))) => Some(r), _ => None },
+                    _ = timeout => None,
+                };
+                candidates.push(orbit_net::balance::Candidate { id, resources, weight });
+            }
+            orbit_net::balance::choose(&candidates)
+        })
+    }
+
+    /// Sets how much load balancing uses a host.
+    pub fn set_balance(&mut self, id: &str, weight: orbit_net::balance::Weight, cx: &mut Context<Self>) {
+        let key = if weight == orbit_net::balance::Weight::Normal { String::new() } else { weight.key().to_owned() };
+        let Some(entry) = self.hosts.hosts.iter_mut().find(|h| h.id == id) else { return };
+        entry.balance = key.clone();
+        for session in std::iter::once(&mut self.active).chain(&mut self.parked) {
+            if session.entry.id == id {
+                session.entry.balance = key.clone();
+            }
+        }
+        self.save_hosts();
+        cx.notify();
+    }
+
     /// Sets a direct host's ordered routes and moves its connection to the
     /// best one now (see `orbit_net::routes`).
     pub fn set_routes(&mut self, id: &str, routes: Vec<String>, cx: &mut Context<Self>) {

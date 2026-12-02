@@ -6,6 +6,7 @@
 //! remote host that drops its connection is replayed from the last event the
 //! UI applied instead of being reloaded.
 
+pub mod balance;
 pub mod client;
 pub mod endpoint;
 pub mod host;

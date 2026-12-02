@@ -35,6 +35,18 @@ pub fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
                     .layout(Axis::Vertical)
                     .keywords(["remote", "ssh", "wsl", "server", "orbitd", "connection"]),
             ),
+        SettingGroup::new().title("Load balancing").item(
+            SettingItem::new("How often each computer is picked", SettingField::render({
+                let app = app.clone();
+                move |_, _, cx| balance_list(&app, cx)
+            }))
+            .layout(Axis::Vertical)
+            .description(
+                "Run on › Least busy computer picks the connected computer with the most idle CPU and free memory, \
+                 and fewest agents working, weighted by these.",
+            )
+            .keywords(["load balancing", "balance", "least busy", "cpu", "memory"]),
+        ),
         super::share::group(app, cx),
     ])
 }
@@ -190,6 +202,42 @@ fn rename(app: &Entity<AppState>, id: &str, window: &mut Window, cx: &mut App) {
                 true
             })
     });
+}
+
+fn balance_list(app: &Entity<AppState>, cx: &mut App) -> AnyElement {
+    use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+    use orbit_net::balance::Weight;
+    let hosts = app.read(cx).hosts().hosts.clone();
+    v_flex()
+        .w_full()
+        .gap_1()
+        .children(hosts.into_iter().map(|entry| {
+            let weight = Weight::from_key(&entry.balance);
+            let (app, id) = (app.clone(), entry.id.clone());
+            h_flex()
+                .w_full()
+                .gap_3()
+                .text_sm()
+                .child(Icon::new(kind_icon(&entry)).small().text_color(cx.theme().muted_foreground))
+                .child(div().flex_1().min_w_0().truncate().child(entry.label()))
+                .child(
+                    Button::new(SharedString::from(format!("host-balance-{}", entry.id)))
+                        .outline()
+                        .small()
+                        .label(weight.label())
+                        .dropdown_caret(true)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for w in Weight::ALL {
+                                let (app, id) = (app.clone(), id.clone());
+                                menu = menu.item(PopupMenuItem::new(w.label()).checked(w == weight).on_click(move |_, _, cx| {
+                                    app.update(cx, |app, cx| app.set_balance(&id, w, cx));
+                                }));
+                            }
+                            menu
+                        }),
+                )
+        }))
+        .into_any_element()
 }
 
 /// A direct host's ways to be reached, one per line, best first.

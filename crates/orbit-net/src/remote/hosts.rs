@@ -33,6 +33,10 @@ pub struct HostEntry {
     /// empty: its address alone. See [`crate::routes`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<String>,
+    /// How much load balancing uses this host
+    /// ([`crate::balance::Weight::key`]); empty is normal.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub balance: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +62,7 @@ pub enum HostKind {
 
 impl HostEntry {
     pub fn local() -> Self {
-        Self { id: LOCAL_ID.into(), name: String::new(), kind: HostKind::Local, orbitd: String::new(), data: String::new(), routes: Vec::new() }
+        Self { id: LOCAL_ID.into(), name: String::new(), kind: HostKind::Local, orbitd: String::new(), data: String::new(), routes: Vec::new(), balance: String::new() }
     }
 
     pub fn ssh(target: &str, port: Option<u16>, identity: &str) -> Self {
@@ -74,6 +78,7 @@ impl HostEntry {
             orbitd: String::new(),
             data: String::new(),
             routes: Vec::new(),
+            balance: String::new(),
         }
     }
 
@@ -86,6 +91,7 @@ impl HostEntry {
             orbitd: String::new(),
             data: String::new(),
             routes: Vec::new(),
+            balance: String::new(),
         }
     }
 
@@ -98,6 +104,7 @@ impl HostEntry {
             orbitd: String::new(),
             data: String::new(),
             routes: Vec::new(),
+            balance: String::new(),
         }
     }
 
