@@ -146,6 +146,7 @@ fn start(path: PathBuf, from: f32, cx: &mut App) {
     let millis = Arc::new(AtomicU64::new((from * 1000.) as u64));
     let done = Arc::new(AtomicBool::new(false));
     cx.default_global::<Player>().current = Some(Playing { path: path.clone(), stop: stop.clone(), millis: millis.clone(), done: done.clone() });
+    let ticking = done.clone();
     let (tx, rx) = std::sync::mpsc::channel::<Result<f32, String>>();
     std::thread::spawn(move || {
         let clip = match decode(&path) {
@@ -182,6 +183,22 @@ fn start(path: PathBuf, from: f32, cx: &mut App) {
         }
         drop(stream);
     });
+    // The time on the chip moves four times a second while it plays (a
+    // clock, not an animation: reduced motion leaves it as it is).
+    cx.spawn(async move |cx| {
+        while !ticking.load(Ordering::Relaxed) {
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+            let playing = cx.update(|cx| {
+                cx.refresh_windows();
+                cx.default_global::<Player>().current.as_ref().is_some_and(|c| Arc::ptr_eq(&c.done, &ticking))
+            });
+            if !playing {
+                break;
+            }
+        }
+        cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
     // The length, or why it can't play, once decoded.
     cx.spawn(async move |cx| {
         let result = cx.background_spawn(async move { rx.recv().ok() }).await;
@@ -267,10 +284,7 @@ pub(crate) fn player(id: &str, name: &str, source: Source, window: &mut Window, 
     let is_playing = playing.is_some();
     let length = player.lengths.get(&path).copied();
     let failed = player.failed.get(&path).cloned();
-    if is_playing {
-        // Keep the time moving while it plays.
-        window.request_animation_frame();
-    }
+    let _ = window;
     let time = match length {
         Some(len) => format!("{} / {}", clock(at), clock(len)),
         None if at > 0. => clock(at),
