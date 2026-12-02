@@ -418,6 +418,10 @@ Decided on 2026-12-02: the apps are one **Native Shell** app written in Rust (`n
   - iOS 17+ and iPadOS; Android minSdk 29, targetSdk the latest stable. Material You dynamic colour and Dynamic Type through NSH's device and environment APIs.
   - Keychain (iOS) and Android Keystore hold device tokens and host keys, through NSH's platform modules or a small Rust nshm.
   - **Swift or Kotlin only where the operating system requires a separate native target** that NSH cannot provide: WidgetKit widgets, ActivityKit Live Activities and the Notification Service Extension that decrypts push payloads on iOS; app widgets on Android if NSH has no host for them. Each is a thin shim that calls Rust and holds no logic; say in `docs/MOBILE.md` which ones exist and why.
+- **Design: idiomatic on each platform (decided 2026-12-02).** One app, two native looks, chosen per platform with `platform.select` / platform-only props, never one cross-platform look:
+  - **iOS and iPadOS: Apple's Liquid Glass (iOS 26 and later) and the Human Interface Guidelines.** Floating chrome (tab bar, toolbars, the composer bar, sheets, menus, the Inbox's action bar) uses NSH's `glass_effect(GlassEffect::Regular)` with a `backdrop_blur` + `BackdropMaterial` fallback below iOS 26; the system `TabBar` and navigation stacks with large titles; SF Symbols; sheets and context menus; content scrolls under the glass. Use glass only for floating surfaces over content, never for content itself (NSH design guides).
+  - **Android: Material 3 Expressive.** NSH ships no Material components, so build them as a small Orbit design layer (an nshm in Rust under `apps/mobile`) on NSH Base: Material You dynamic colour read from the system palette (Android 12+, a seed-colour fallback below), the M3 Expressive type scale and emphasized styles, the expanded shape set with shape morphing, spring-based expressive motion, and the components the app needs (navigation bar/rail, top app bars, FAB / FAB menu, button groups, split buttons, cards, chips, lists, bottom sheets, loading indicators), with ripple and elevation from NSH's Android props. Follow m3.material.io.
+  - Both follow the system light/dark mode, Dynamic Type / font scale, Reduce Motion, and the accessibility sizes. Screenshot every screen in both looks.
 - **Build:**
   - `nsh run apps/mobile --target ios|android`, `nsh test`, `nsh package --target ios|android`. Headless UI tests with `cargo test` and `nsh_testing`.
   - CI gains a macOS job (iOS simulator build + tests) and a Linux job (Android build + tests + emulator smoke test).
@@ -483,7 +487,7 @@ Push is impossible without a server that holds the APNs key or the FCM credentia
 
 - iPad and Android tablets get a split view (sidebar, timeline, side panel), drag and drop, multiple windows on iPad, and pointer hover.
 - **Hardware-keyboard shortcuts** match the desktop keymap where they apply, discoverable through the iPad `⌘` overlay and Android's keyboard shortcuts helper.
-- **Themes:** Orbit's themes, with Material You on Android and Dynamic Type and accessibility sizes on iOS.
+- **Themes and design polish:** every screen built in M1–M5 brought fully to the platform design above (Liquid Glass and HIG on iOS, Material 3 Expressive with dynamic colour on Android), Orbit's theme accents layered on top, Dynamic Type and accessibility sizes.
 - Full VoiceOver and TalkBack labels; respect Reduce Motion.
 
 ### M7: Mobile quality bar
