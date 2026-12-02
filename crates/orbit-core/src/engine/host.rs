@@ -118,6 +118,18 @@ pub(crate) fn list_host_dir(path: &str) -> Result<DirListing, String> {
     })
 }
 
+/// [`HostCommand::Servers`]. Blocking: files and short commands.
+pub(crate) fn list_servers(owners: &crate::ports::Owners) -> CommandResult {
+    crate::ports::scan(owners)
+        .map(|servers| Reply::Host(HostReply::Servers(servers)))
+        .map_err(|e| format!("Couldn’t list the local servers: {e}"))
+}
+
+/// [`HostCommand::StopServer`]. Blocking.
+pub(crate) fn stop_server(port: u16, pid: u32, owners: &crate::ports::Owners) -> CommandResult {
+    crate::ports::stop(port, pid, owners).map(|_| Reply::Done)
+}
+
 impl Orchestrator {
     pub(crate) fn host_command(&mut self, command: HostCommand) -> CommandResult {
         match command {
@@ -162,7 +174,27 @@ impl Orchestrator {
                 self.attach_existing(term, TermSize::new(cols.max(2), rows.max(1)), wake)?;
                 Ok(self.attach_reply(term))
             }
+            HostCommand::Servers => list_servers(&self.server_owners()),
+            HostCommand::StopServer { port, pid } => stop_server(port, pid, &self.server_owners()),
         }
+    }
+
+    /// Who runs what, for attributing local servers: the engine's process,
+    /// the terminal shells and their threads, and threads' own worktrees.
+    pub(crate) fn server_owners(&self) -> crate::ports::Owners {
+        let terminals = self
+            .terminals
+            .ids()
+            .into_iter()
+            .filter_map(|term| Some((self.terminals.pid(term)?, self.session_thread(term))))
+            .collect();
+        let worktrees = self
+            .store
+            .threads()
+            .filter(|t| !t.archived)
+            .filter_map(|t| Some((std::path::PathBuf::from(t.workspace.worktree.as_ref()?), t.id)))
+            .collect();
+        crate::ports::Owners { engine: std::process::id(), terminals, worktrees }
     }
 
     /// What would stop if the host exited now. The host process fills in

@@ -67,6 +67,14 @@ pub enum HostCommand {
     /// `AttachTerminal`. Fails when the terminal is closed. Replies
     /// [`HostReply::Terminal`].
     ReattachTerminal { term: TermId, cols: u16, rows: u16, wake: bool },
+    /// The local servers listening on this host's loopback or every
+    /// address, each attributed to the thread that started it where the
+    /// host can tell. Replies [`HostReply::Servers`].
+    Servers,
+    /// Stops the local server process `pid` listening on `port`. Refused
+    /// unless a fresh look finds it still listening there and started by
+    /// Orbit (an agent or a terminal of a thread): never another program.
+    StopServer { port: u16, pid: u32 },
 }
 
 /// What [`HostCommand::Share`] asks (see `docs/REMOTE.md`, "Share this
@@ -156,6 +164,25 @@ pub enum HostReply {
     Terminals(Vec<TermSession>),
     Dir(DirListing),
     Share(ShareStatus),
+    /// Sorted: servers of a thread first, then others Orbit started, then
+    /// the rest, each by port.
+    Servers(Vec<LocalServer>),
+}
+
+/// A process listening for connections on the host's loopback (or every
+/// address), as [`HostCommand::Servers`] finds it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct LocalServer {
+    pub port: u16,
+    pub pid: u32,
+    /// The process's name (`node`, `python3`).
+    pub process: String,
+    /// The thread whose agent or terminal started it, when known.
+    pub thread: Option<ThreadId>,
+    /// Started by Orbit (one of its agents or terminals): it may be stopped
+    /// with [`HostCommand::StopServer`].
+    pub orbit: bool,
 }
 
 /// A folder on the host, as [`HostCommand::ListDir`] lists it.
@@ -324,6 +351,20 @@ mod tests {
             session: TermSession { term: TermId(4), thread: Some(ThreadId(3)), cwd: "/r".into(), cols: 80, rows: 24, sleeping: false, busy: true },
             scrollback: b"hello\r\n".to_vec(),
         });
+        assert_eq!(decode::<Reply>(&encode(&reply)).unwrap(), reply);
+    }
+
+    #[test]
+    fn servers_round_trip() {
+        let cmd = Command::Host(HostCommand::StopServer { port: 5173, pid: 4242 });
+        assert_eq!(decode::<Command>(&encode(&cmd)).unwrap(), cmd);
+        let reply = Reply::Host(HostReply::Servers(vec![LocalServer {
+            port: 5173,
+            pid: 4242,
+            process: "node".into(),
+            thread: Some(ThreadId(9)),
+            orbit: true,
+        }]));
         assert_eq!(decode::<Reply>(&encode(&reply)).unwrap(), reply);
     }
 

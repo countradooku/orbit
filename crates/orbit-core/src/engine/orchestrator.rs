@@ -764,6 +764,22 @@ impl Orchestrator {
                     .map_err(|e| format!("Couldn’t read the folder: {e}"))?
                     .map(|listing| Reply::Host(HostReply::Dir(listing)))
             })),
+            Command::Host(HostCommand::Servers) => {
+                let owners = self.server_owners();
+                Outcome::Deferred(Box::pin(async move {
+                    tokio::task::spawn_blocking(move || super::host::list_servers(&owners))
+                        .await
+                        .map_err(|e| format!("Couldn’t list the local servers: {e}"))?
+                }))
+            }
+            Command::Host(HostCommand::StopServer { port, pid }) => {
+                let owners = self.server_owners();
+                Outcome::Deferred(Box::pin(async move {
+                    tokio::task::spawn_blocking(move || super::host::stop_server(port, pid, &owners))
+                        .await
+                        .map_err(|e| format!("Couldn’t stop the server: {e}"))?
+                }))
+            }
             command if super::forge::pushes(&command) => self.forge_after_push(command),
             Command::Search { query, limit } => Outcome::Deferred(self.search(query, limit as usize)),
             Command::SearchFiles { thread, project, query, limit } => {
