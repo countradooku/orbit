@@ -16,6 +16,7 @@ pub mod activity;
 pub mod branches;
 mod code;
 mod detail;
+mod edit;
 mod glyph;
 pub mod integrations;
 mod issues;
@@ -821,7 +822,12 @@ impl ForgeView {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
                 if let Err(message) = result {
+                    // The merge was pinned to the commit on screen and the
+                    // branch moved: the reload below brings the new commits in.
+                    let moved = label == "merge" && is_head_moved(&message);
+                    let message = if moved { "New commits arrived since this page loaded. They are shown now: review them, then merge again.".to_owned() } else { message };
                     let title = match label {
+                        "merge" if moved => "The branch changed",
                         "merge" => "Couldn’t merge",
                         "rerun" | "rerun-all" => "Couldn’t rerun the checks",
                         "ready" | "draft" => "Couldn’t change the draft state",
@@ -1090,4 +1096,11 @@ impl Render for ForgeView {
             .child(self.render_toolbar(cx))
             .child(body)
     }
+}
+
+/// Whether a merge failed because its pinned head commit is no longer the
+/// branch's (gh's `--match-head-commit`, GitLab's `sha`).
+pub(crate) fn is_head_moved(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("head branch was modified") || lower.contains("sha does not match") || lower.contains("expected head")
 }

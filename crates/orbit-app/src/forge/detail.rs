@@ -84,7 +84,13 @@ pub fn render(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeView>)
             .into_any_element();
     }
     let checks = render_checks(view, &detail, cx);
-    let conversation = render_conversation(&detail, cx);
+    let toolbar = super::edit::toolbar(view, super::edit::Subject::Pr, cx);
+    let tasks = super::edit::task_list(view, super::edit::Subject::Pr, &detail.body, cx);
+    let conversation = render_conversation(&detail, cx).child(toolbar);
+    let conversation = match tasks {
+        Some(tasks) => v_flex().gap_4().child(tasks).child(conversation),
+        None => conversation,
+    };
     v_flex()
         .id(("forge-pr-detail", number))
         .size_full()
@@ -257,7 +263,9 @@ pub fn state_actions(detail: &PullRequestDetail) -> Vec<PrAction> {
 fn render_more(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<ForgeView>) -> impl IntoElement {
     let actions = state_actions(detail);
     let behind = detail.mergeable == Mergeability::Behind;
+    let merged = detail.pr.state == PrState::Merged;
     let (handle, busy) = (cx.weak_entity(), view.busy.is_some());
+    let revert = handle.clone();
     Button::new("forge-pr-more").ghost().small().icon(IconName::Ellipsis).tooltip("More actions").disabled(busy).dropdown_menu(move |mut menu, _, _| {
         menu = menu.min_w(px(220.));
         for action in &actions {
@@ -280,6 +288,12 @@ fn render_more(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<Fo
                     let _ = handle.update(cx, |this, cx| this.update_pr(action, window, cx));
                 });
             menu = menu.item(item);
+        }
+        if merged {
+            let revert = revert.clone();
+            menu = menu.separator().item(PopupMenuItem::new("Revert…").icon(Icon::new(Lucide::Undo2)).on_click(move |_, window, cx| {
+                let _ = revert.update(cx, |this, cx| this.confirm_revert(window, cx));
+            }));
         }
         menu
     })
