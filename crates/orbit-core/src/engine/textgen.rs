@@ -283,6 +283,8 @@ pub(crate) fn task_kind(task: &TextTask) -> Option<TextTaskKind> {
         TextTask::CommitMessage => Some(TextTaskKind::CommitMessage),
         TextTask::PullRequest => Some(TextTaskKind::PullRequest),
         TextTask::BranchName => Some(TextTaskKind::BranchName),
+        // The suggested next prompt is written by the same cheap model as titles.
+        TextTask::NextPrompt => Some(TextTaskKind::ThreadTitle),
         TextTask::Custom { .. } => None,
     }
 }
