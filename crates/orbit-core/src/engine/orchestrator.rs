@@ -1361,8 +1361,9 @@ impl Orchestrator {
         let thread = self.store.thread(thread_id).cloned().ok_or("That thread no longer exists.")?;
         let cwd = self.workspace_dir(&thread);
         let launch = self.launch_of(&self.instance_of(&thread.config));
-        // Never above the managed policy's ceiling.
-        let config = self.within_policy(thread.config.clone());
+        // The model as the agent lists it, never above the managed
+        // policy's ceiling.
+        let config = self.session_config(&thread.config);
         let (binary, args, mut env) = (launch.binary, launch.args, launch.env);
         if let Some(port) = thread.workspace.port_base {
             env.push(("PORT".to_owned(), port.to_string()));

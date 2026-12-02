@@ -156,6 +156,22 @@ impl Orchestrator {
         info
     }
 
+    /// What an agent session is started or reconfigured with: the thread's
+    /// config with its model named as the agent lists it (a saved alias
+    /// such as `opus`, or an older name, becomes the listed slug; see
+    /// [`orbit_proto::resolve_model`]) and its access within the managed
+    /// policy.
+    pub(crate) fn session_config(&self, config: &ThreadConfig) -> ThreadConfig {
+        let mut config = self.within_policy(config.clone());
+        if !config.model.is_empty()
+            && let Some(provider) = self.providers.iter().find(|p| p.serves(&config))
+            && let Some(listed) = resolve_model(config.provider, &config.model, &provider.models)
+        {
+            config.model = listed.slug.clone();
+        }
+        config
+    }
+
     // ── Switching instance ───────────────────────────────────────────────
 
     /// A thread's config changed from `old` to `new`: apply it to the live
@@ -164,7 +180,7 @@ impl Orchestrator {
     pub(crate) fn apply_config_change(&mut self, thread: ThreadId, old: &ThreadConfig, new: &ThreadConfig) {
         if old.same_instance(new) {
             if let Some(session) = self.runtimes.get(&thread).and_then(|r| r.session.as_ref()) {
-                session.send(SessionInput::Configure(self.within_policy(new.clone())));
+                session.send(SessionInput::Configure(self.session_config(new)));
             }
             return;
         }

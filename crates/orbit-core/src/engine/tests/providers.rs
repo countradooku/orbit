@@ -792,3 +792,26 @@ fn a_managed_policy_caps_access_for_every_thread() {
         assert_eq!(r.o.store.thread(id).unwrap().config.access, Access::Ask);
     });
 }
+
+#[test]
+fn a_saved_model_alias_reaches_the_agent_as_the_slug_it_lists() {
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rig::new(dir.path());
+        r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
+        // The agent lists Haiku by its full id; the thread was saved with
+        // the short name.
+        let models = vec![CustomModel { slug: "claude-haiku-5-5".into(), ..Default::default() }];
+        r.ok(ProvidersCommand::SetCustomModels { instance: "claude".into(), models }).await;
+        let config = ThreadConfig { model: "haiku".into(), ..Default::default() };
+        let id = match r.o.handle_command(Command::CreateThread { project: None, config, worktree: false }) {
+            Ok(Reply::Thread(id)) => id,
+            other => panic!("{other:?}"),
+        };
+        r.o.handle_command(Command::Send { thread: id, text: "hi".into(), attachments: vec![], steer: false }).unwrap();
+        r.until("the session", Duration::from_secs(5), |r| !r.specs.lock().unwrap().is_empty()).await;
+        assert_eq!(r.specs.lock().unwrap()[0].config.model, "claude-haiku-5-5");
+        // The thread keeps what the user chose.
+        assert_eq!(r.o.store.thread(id).unwrap().config.model, "haiku");
+    });
+}
