@@ -111,7 +111,9 @@ impl Orchestrator {
 
     /// Starts the fetch loop unless it runs or automatic fetch is off.
     pub(crate) fn ensure_fetch_loop(&mut self) {
-        if self.forge.fetching || !self.source_control().auto_fetch {
+        // Without a runtime (an orchestrator driven by hand in tests) there
+        // is nothing to run the loop on.
+        if self.forge.fetching || !self.source_control().auto_fetch || tokio::runtime::Handle::try_current().is_err() {
             return;
         }
         self.forge.fetching = true;
