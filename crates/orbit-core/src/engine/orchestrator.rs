@@ -172,6 +172,8 @@ pub struct Orchestrator {
     /// Stands in for the clock when [`Self::recover`] dates cut-off turns,
     /// in tests.
     pub(crate) restart_clock: Option<u64>,
+    /// The managed policy, when one is installed (`engine/policy.rs`).
+    pub(crate) policy: super::policy::PolicyHold,
 }
 
 pub type CommandResult = Result<Reply, String>;
@@ -250,6 +252,7 @@ impl Orchestrator {
             host: Default::default(),
             plugins,
             maintenance: Default::default(),
+            policy: Default::default(),
             awake: Default::default(),
             providers_extra,
             probes,
@@ -938,6 +941,7 @@ impl Orchestrator {
             Command::OpenSideChat { parent } => self.open_side_chat(parent),
             Command::CloseSideChat { thread } => self.close_side_chat(thread),
             Command::TurnPrompts { thread } => self.turn_prompts(thread),
+            Command::Policy => Ok(Reply::Policy(Box::new(self.policy.state.clone()))),
             // Its slow work finishes on the engine thread, which blocking
             // here would hold: it runs in a task as `handle` would run it,
             // and what it finds arrives as `Event::ProvidersState`. With no
@@ -992,7 +996,9 @@ impl Orchestrator {
         Ok(Reply::Project(id))
     }
 
-    pub(crate) fn create_thread(&mut self, project: Option<ProjectId>, config: ThreadConfig, worktree: bool) -> CommandResult {
+    pub(crate) fn create_thread(&mut self, project: Option<ProjectId>, mut config: ThreadConfig, worktree: bool) -> CommandResult {
+        // A managed policy's access ceiling.
+        config.access = self.policy.state.cap(config.access);
         if let Some(project) = project
             && self.store.project(project).is_none()
         {
@@ -1046,6 +1052,10 @@ impl Orchestrator {
     pub(crate) fn patch_thread(&mut self, id: ThreadId, patch: ThreadPatch) -> CommandResult {
         if self.store.thread(id).is_none() {
             return Err("That thread no longer exists.".into());
+        }
+        let mut patch = patch;
+        if let Some(config) = &mut patch.config {
+            config.access = self.policy.state.cap(config.access);
         }
         let config = patch.config.clone();
         let previous = self.store.thread(id).map(|t| t.config.clone()).unwrap_or_default();

@@ -640,6 +640,39 @@ fn switched_off_update_checks_reach_the_network_only_when_asked() {
 }
 
 #[test]
+fn a_managed_policy_locks_settings_and_caps_thread_access() {
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rig::new(dir.path());
+        let text = r#"{"schemaVersion":1,"organization":"Example Corp",
+            "settings":{"sessions.keep_awake":{"value":false,"locked":true},"chat.math":{"value":true}},
+            "limits":{"maxAccess":"auto-edit"}}"#;
+        r.o.set_policy(orbit_proto::parse(text, "policy.json").unwrap());
+        let s = r.o.store.settings().clone();
+        assert!(!s.sessions.keep_awake && s.chat.math, "seeded at once");
+        assert!(r.drain().iter().any(|e| matches!(e, Event::SettingsChanged(s) if s.chat.math)), "clients hear of it");
+
+        // The user turns the locked one back on and the default off: only
+        // the default moves.
+        let mut mine = s.clone();
+        mine.sessions.keep_awake = true;
+        mine.chat.math = false;
+        r.o.update_settings(mine).unwrap();
+        let s = r.o.store.settings();
+        assert!(!s.sessions.keep_awake && !s.chat.math);
+
+        // No thread gets more than the ceiling.
+        let config = ThreadConfig { access: Access::Full, ..Default::default() };
+        let Ok(Reply::Thread(id)) = r.o.create_thread(None, config.clone(), false) else { panic!() };
+        assert_eq!(r.o.store.thread(id).unwrap().config.access, Access::AutoEdit);
+        r.o.patch_thread(id, ThreadPatch { config: Some(config), ..Default::default() }).unwrap();
+        assert_eq!(r.o.store.thread(id).unwrap().config.access, Access::AutoEdit);
+        assert_eq!(r.o.policy.state.organization, "Example Corp");
+        assert!(r.o.policy.state.is_locked("sessions.keep_awake"));
+    });
+}
+
+#[test]
 fn battery_saver_checks_for_updates_only_when_asked() {
     run(async || {
         let dir = tempfile::tempdir().unwrap();

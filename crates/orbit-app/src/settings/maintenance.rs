@@ -123,6 +123,7 @@ fn cleanup(app: Entity<AppState>) -> SettingGroup {
                 .default_value(f64::from(defaults.logs_days)),
             )
             .description("Days before older log files and crash reports are deleted. The log being written is kept.")
+            .managed("storage.logs_days")
             .keywords(["logs", "crash reports", "retention", "disk", "cleanup"]),
             SettingItem::new(
                 "Delete preview caches after",
@@ -134,6 +135,7 @@ fn cleanup(app: Entity<AppState>) -> SettingGroup {
                 .default_value(f64::from(defaults.browser_artifacts_days)),
             )
             .description("Days before cached files of the preview browser are deleted. Its sign-ins and site data stay; nothing is deleted while the preview is open.")
+            .managed("storage.browser_artifacts_days")
             .keywords(["browser", "cache", "preview", "artifacts", "chrome", "disk", "cleanup"]),
             SettingItem::new(
                 "Delete now",
@@ -216,6 +218,7 @@ fn checkpoints(app: Entity<AppState>) -> SettingGroup {
         .description(
             "Days after a thread is settled or archived before its turn checkpoints are pruned. Its first checkpoint and the newest ones stay, so the thread’s whole diff still opens; undoing older turns no longer can. 0 never prunes.",
         )
+        .managed("maintenance.prune_checkpoints_days")
         .keywords(["checkpoints", "disk", "git", "refs", "cleanup"]),
         SettingItem::new(
             "Checkpoints to keep",
@@ -227,6 +230,7 @@ fn checkpoints(app: Entity<AppState>) -> SettingGroup {
             .default_value(f64::from(MaintenanceSettings::default().keep_checkpoints)),
         )
         .description("Newest checkpoints a pruned thread keeps besides its first one.")
+        .managed("maintenance.keep_checkpoints")
         .keywords(["checkpoints", "undo"]),
         SettingItem::new(
             "Prune now",
@@ -286,12 +290,14 @@ fn worktrees(app: Entity<AppState>) -> SettingGroup {
                 switch(|s| s.maintenance.worktrees.with_thread, |s, v| s.maintenance.worktrees.with_thread = v, defaults.with_thread),
             )
             .description("Archiving or deleting a thread removes its worktree, unless another thread works in it or it has uncommitted changes. The delete dialog can remove one with changes too.")
+            .managed("maintenance.worktrees.with_thread")
             .keywords(["archive", "delete", "cleanup", "disk"]),
             SettingItem::new(
                 "When settled",
                 switch(|s| s.maintenance.worktrees.after_settle, |s, v| s.maintenance.worktrees.after_settle = v, defaults.after_settle),
             )
             .description("Settling a thread removes its worktree.")
+            .managed("maintenance.worktrees.after_settle")
             .keywords(["settle", "cleanup", "disk"]),
             SettingItem::new(
                 "Settled with no changes",
@@ -302,12 +308,14 @@ fn worktrees(app: Entity<AppState>) -> SettingGroup {
                 ),
             )
             .description("Settled threads whose worktree holds no commits and no uncommitted changes of its own.")
+            .managed("maintenance.worktrees.unchanged_settled")
             .keywords(["settle", "unchanged", "cleanup", "disk"]),
             SettingItem::new(
                 "After the branch is merged",
                 switch(|s| s.maintenance.worktrees.after_merge, |s, v| s.maintenance.worktrees.after_merge = v, defaults.after_merge),
             )
             .description("Once every commit on the thread’s branch is in the base branch. Squash merges aren’t recognized. Never while the thread is open.")
+            .managed("maintenance.worktrees.after_merge")
             .keywords(["merge", "pull request", "cleanup", "disk"]),
             SettingItem::new(
                 "After days without activity",
@@ -319,6 +327,7 @@ fn worktrees(app: Entity<AppState>) -> SettingGroup {
                 .default_value(f64::from(defaults.inactive_days)),
             )
             .description("Days since a thread last did anything before its worktree goes. 0 never removes one for inactivity.")
+            .managed("maintenance.worktrees.inactive_days")
             .keywords(["inactive", "stale", "age", "cleanup", "disk"]),
             crate::project::worktrees::preview_item(app).keywords(["clean up now", "worktrees", "disk", "preview"]),
         ])

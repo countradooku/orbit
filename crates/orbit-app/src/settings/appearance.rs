@@ -26,6 +26,7 @@ pub(super) fn page(cx: &App) -> SettingPage {
                 ),
             )
             .description("With motion reduced, panels and dialogs appear without animating and nothing pulses or spins.")
+            .managed("appearance.motion")
             .keywords(["animation", "accessibility"]),
         ),
     ])

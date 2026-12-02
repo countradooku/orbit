@@ -358,6 +358,45 @@ fn terminal_run_streams_output_and_passes_the_exit_code() {
 }
 
 #[test]
+fn policy_files_are_checked_without_an_engine_and_shown_by_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env { data: Some(dir.path().to_owned()), cwd: dir.path().to_owned(), ..Env::default() };
+    let run = |args: &str| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = orbit_cli::run(&split(args), env.clone(), &mut out, &mut err);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    };
+    std::fs::write(
+        dir.path().join("good.json"),
+        r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"agents.default_access":{"value":"readonly","locked":true}},"limits":{"maxAccess":"ask"}}"#,
+    )
+    .unwrap();
+    let (code, out, _) = run("policy check good.json");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("is a valid policy") && out.contains("Locked: agents.default_access") && out.contains("Ask first"));
+
+    std::fs::write(dir.path().join("bad.json"), r#"{"schemaVersion":1,"organization":"X","settings":{"nope":{"value":1}}}"#).unwrap();
+    let (code, _, err) = run("policy check bad.json");
+    assert_eq!(code, 1);
+    assert!(err.contains("unknown setting \"nope\""), "{err}");
+    let (code, _, err) = run("policy check missing.json");
+    assert_eq!(code, 1);
+    assert!(err.contains("Couldn’t read"), "{err}");
+
+    let (code, out, _) = run("policy settings --json");
+    assert_eq!(code, 0);
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["result"]["settings"]["sessions.idle_minutes"], 15);
+    assert_eq!(v["result"]["settings"]["activity"], "balanced");
+
+    // A running engine without a policy says so.
+    let h = Harness::new();
+    let (code, out, _) = h.run("policy show");
+    assert_eq!(code, 0);
+    assert!(out.starts_with("No managed policy."), "{out}");
+}
+
+#[test]
 fn no_engine_is_exit_3() {
     let dir = tempfile::tempdir().unwrap();
     let env = Env { data: Some(dir.path().to_owned()), ..Env::default() };

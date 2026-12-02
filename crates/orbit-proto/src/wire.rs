@@ -478,6 +478,8 @@ pub enum Command {
     /// read from its whole log, also turns not paged in yet (the review
     /// sheet's turn picker). Returns [`Reply::TurnPrompts`].
     TurnPrompts { thread: ThreadId },
+    /// The managed policy the engine applies. Returns [`Reply::Policy`].
+    Policy,
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -743,6 +745,7 @@ pub enum Reply {
     StorageCleanup(StorageCleanupReport),
     /// The last run of each maintenance task that ever ran.
     MaintenanceRuns(Vec<MaintenanceRun>),
+    Policy(Box<crate::policy::PolicyState>),
 }
 
 /// A local merge of a thread's branch, previewed or done.

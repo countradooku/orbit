@@ -14,7 +14,8 @@ impl Orchestrator {
     /// running keep the binary and environment they started with; the next
     /// session of each thread uses the new ones.
     pub(crate) fn update_settings(&mut self, settings: Settings) -> CommandResult {
-        let settings = settings.sanitized();
+        // A managed policy's locked values win over the update.
+        let settings = self.policy.enforce(settings.sanitized());
         if *self.store.settings() == settings {
             return Ok(Reply::Done);
         }
@@ -24,7 +25,7 @@ impl Orchestrator {
         Ok(Reply::Done)
     }
 
-    fn apply_settings(&mut self, old: &Settings) {
+    pub(crate) fn apply_settings(&mut self, old: &Settings) {
         let new = self.store.settings();
         let git_changed = (&old.workspace.worktree_root, &old.advanced, old.new_projects.start_from_origin)
             != (&new.workspace.worktree_root, &new.advanced, new.new_projects.start_from_origin);

@@ -345,6 +345,8 @@ pub struct SettingItem {
     pub(super) body: ItemBody,
     /// A drawn row's own reset, for the page's Reset all.
     pub(super) drawn_reset: Option<ResetHandler>,
+    /// The settings path a managed policy can lock (`orbit_proto::policy`).
+    pub(super) managed: Option<&'static str>,
 }
 
 impl SettingItem {
@@ -361,6 +363,7 @@ impl SettingItem {
             hidden: false,
             body: ItemBody::Field(Rc::new(field)),
             drawn_reset: None,
+            managed: None,
         }
     }
 
@@ -377,6 +380,7 @@ impl SettingItem {
             hidden: false,
             body: ItemBody::Element(Rc::new(move |options, window, cx| render(options, window, cx).into_any_element())),
             drawn_reset: None,
+            managed: None,
         }
     }
 
@@ -428,6 +432,13 @@ impl SettingItem {
     /// shows no reset of its own.
     pub fn on_reset(mut self, is_dirty: impl Fn(&App) -> bool + 'static, reset: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.drawn_reset = Some((Rc::new(is_dirty), Rc::new(reset)));
+        self
+    }
+
+    /// The settings path behind the row, which a managed policy can lock:
+    /// locked, the row shows a lock and can't be changed.
+    pub fn managed(mut self, path: &'static str) -> Self {
+        self.managed = Some(path);
         self
     }
 

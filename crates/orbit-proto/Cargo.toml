@@ -11,6 +11,11 @@ bitcode = { workspace = true }
 wincode = { workspace = true }
 crc32fast = { workspace = true }
 memchr = { workspace = true }
+# Reading managed policy files (`policy::parse`), for the engine and the CLI.
+sonic-rs = { workspace = true, optional = true }
+
+[features]
+json = ["dep:sonic-rs"]
 
 [dev-dependencies]
 tempfile = "3"

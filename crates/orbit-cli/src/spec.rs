@@ -1127,6 +1127,28 @@ pub static SPECS: &[Spec] = &[
             ],
         )
     },
+    // Managed policy (docs/POLICY.md): checking a file and listing the
+    // paths need no engine; `show` asks the running one what it applies.
+    Spec {
+        details: "Reads a policy file the way the engine will: refuses one that isn't a policy (not JSON, no \
+                  organization, a newer schema) and lists entries it would skip (unknown settings or limits, values \
+                  of the wrong kind). Exits non-zero when anything is wrong.",
+        connects: false,
+        examples: &["orbit policy check policy.json", "orbit policy check /etc/orbit/policy.json --json"],
+        ..spec(&["policy", "check"], "Check a managed policy file", &[pos("file", Kind::Path, "The policy file.")])
+    },
+    Spec {
+        details: "Every settings path a policy can set or lock, with Orbit's default.",
+        connects: false,
+        examples: &["orbit policy settings"],
+        ..spec(&["policy", "settings"], "List the settings a policy can manage", &[])
+    },
+    Spec {
+        details: "The policy the running engine loaded: where from, the organization, locked settings, defaults, the \
+                  access ceiling and anything it could not apply. Policies load when the engine starts.",
+        examples: &["orbit policy show", "orbit policy show --json"],
+        ..spec(&["policy", "show"], "Show the managed policy in effect", &[])
+    },
 ];
 
 /// The spec for a command path, e.g. `["terminal", "run"]`.

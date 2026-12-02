@@ -380,10 +380,42 @@ pub fn storage(cx: &App) -> Option<u64> {
     cx.try_global::<SettingsModel>().and_then(|m| m.storage)
 }
 
+/// The managed policy the host applies (`orbit_proto::policy`), read when
+/// Settings opens.
+#[derive(Default)]
+struct HostPolicy {
+    state: PolicyState,
+    _reading: Option<Task<()>>,
+}
+
+impl Global for HostPolicy {}
+
+/// The host's managed policy, when it has one.
+pub fn policy(cx: &App) -> Option<&PolicyState> {
+    cx.try_global::<HostPolicy>().map(|p| &p.state).filter(|s| s.is_active())
+}
+
+/// Reads the host's managed policy again.
+pub fn refresh_policy(cx: &mut App) {
+    let Some(app) = cx.try_global::<SettingsModel>().map(|m| m.app.clone()) else { return };
+    let task = app.update(cx, |app, cx| app.call(Command::Policy, cx));
+    let reading = cx.spawn(async move |cx| {
+        let reply = task.await;
+        cx.update(|cx| {
+            if let Ok(Reply::Policy(state)) = reply {
+                cx.default_global::<HostPolicy>().state = *state;
+                cx.refresh_windows();
+            }
+        });
+    });
+    cx.default_global::<HostPolicy>()._reading = Some(reading);
+}
+
 /// Measures the data folder in the background.
 pub fn measure_storage(cx: &mut App) {
-    // The cleanup's preview and last runs go with it.
+    // The cleanup's preview and last runs go with it, and the policy.
     maintenance::refresh(cx);
+    refresh_policy(cx);
     let dir = data_dir(cx);
     let task = cx.spawn(async move |cx| {
         let bytes = cx.background_spawn(async move { folder_size(&dir) }).await;

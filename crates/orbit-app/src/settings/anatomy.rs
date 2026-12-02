@@ -101,6 +101,29 @@ pub(super) fn page(page: &SettingPage, frame: &Frame, window: &mut Window, cx: &
             )
         });
     let mut body = v_flex().w_full().max_w(rems(FRAME_REMS)).mx_auto().px_8().pt_6().pb_12().gap_8().child(header);
+    // A managed policy says so on every page, and what it couldn't apply.
+    if let Some(policy) = super::policy(cx) {
+        let mut text = format!("{} manages some of these settings: locked ones show a lock.", policy.organization);
+        if !policy.problems.is_empty() {
+            text.push_str(&format!(" {} part{} of its policy could not be applied ({}).", policy.problems.len(), if policy.problems.len() == 1 { "" } else { "s" }, policy.problems.join("; ")));
+        }
+        if !policy.support_url.is_empty() {
+            text.push_str(&format!(" Questions: {}", policy.support_url));
+        }
+        body = body.child(
+            h_flex()
+                .gap_2()
+                .items_start()
+                .px_3()
+                .py_2()
+                .rounded(theme.radius)
+                .bg(theme.muted)
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(Icon::new(Lucide::Lock).xsmall().mt_0p5())
+                .child(div().flex_1().min_w_0().child(text)),
+        );
+    }
     for (gx, group) in page.groups.iter().enumerate() {
         // A section whose rows a filter hides goes too, gap and all.
         if !group.items.is_empty() && group.items.iter().all(|i| i.hidden) {
@@ -220,8 +243,21 @@ fn row(
     let theme = cx.theme().clone();
     let id = row_id(page, skey, &item_key(item.title.as_ref(), ix));
     let horizontal = item.layout == Axis::Horizontal && !frame.stacked;
-    let options = RenderOptions::new(if horizontal { Axis::Horizontal } else { Axis::Vertical }, item.disabled);
-    let reset = item.is_dirty(cx).then(|| reset_button(item));
+    // A row a managed policy locks: read-only, with a lock saying by whom.
+    let locked_by = item
+        .managed
+        .and_then(|path| super::policy(cx).filter(|p| p.is_locked(path)))
+        .map(|p| p.organization.clone());
+    let options =
+        RenderOptions::new(if horizontal { Axis::Horizontal } else { Axis::Vertical }, item.disabled || locked_by.is_some());
+    let reset = (item.is_dirty(cx) && locked_by.is_none()).then(|| reset_button(item));
+    let lock = locked_by.map(|org| {
+        div()
+            .id("managed-lock")
+            .child(Icon::new(Lucide::Lock).xsmall().text_color(theme.muted_foreground))
+            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(format!("Set by {org}’s policy")).build(window, cx))
+    });
+    let reset = reset.map(|r| r.into_any_element()).or(lock.map(|l| l.into_any_element()));
     let body = match &item.body {
         ItemBody::Field(field) => {
             let place = FieldPlace { key: id.clone(), title: item.title.clone().unwrap_or_default(), options };
