@@ -199,7 +199,7 @@ pub fn take(cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         let result = capturing.await;
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             cx.global_mut::<Snapshot>().busy = false;
             match result {
                 Ok(capture) => {
@@ -232,7 +232,7 @@ fn feedback(captured: &capture::Captured, cx: &mut App) {
     // Repaint once they are over.
     cx.spawn(async move |cx| {
         cx.background_executor().timer(THUMBNAIL_FOR).await;
-        let _ = cx.update(|cx| cx.refresh_windows());
+        cx.update(|cx| cx.refresh_windows());
     })
     .detach();
 }

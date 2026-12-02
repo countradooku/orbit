@@ -72,6 +72,9 @@ pub enum BrowserEvent {
     /// preview to a window of its own (`floating`: a small one that stays
     /// above other windows, picture-in-picture).
     PopOut { floating: bool },
+    /// [`BrowserTabs`](crate::BrowserTabs): the user asked for the running
+    /// simulators and emulators.
+    OpenDevices,
 }
 
 /// A local server the empty page offers: its address, who runs it, and

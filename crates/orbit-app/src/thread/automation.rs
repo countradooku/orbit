@@ -172,7 +172,7 @@ async fn handle(request: Value, cx: &mut AsyncApp) -> Result<Value, String> {
                     args["y"].as_f64().ok_or("Give a selector, or x and y.")?,
                 ),
             };
-            let _ = cx.update(|cx| tab.update(cx, |tab, cx| tab.show_agent_pointer(x as f32, y as f32, cx)));
+            cx.update(|cx| tab.update(cx, |tab, cx| tab.show_agent_pointer(x as f32, y as f32, cx)));
             for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
                 session
                     .call("Input.dispatchMouseEvent", json!({ "type": kind, "x": x, "y": y, "button": "left", "buttons": u8::from(kind == "mousePressed"), "clickCount": 1 }))

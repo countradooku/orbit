@@ -183,7 +183,7 @@ fn system_use(chord: &Chord) -> Option<&'static str> {
     };
     if cfg!(target_os = "macos") {
         match chord.key {
-            Key::Digit(3 | 4 | 5 | 6) if only(true, false, false, true) => Some("screenshots"),
+            Key::Digit(3..=6) if only(true, false, false, true) => Some("screenshots"),
             Key::Digit(3 | 4) if only(true, true, false, true) => Some("screenshots to the clipboard"),
             Key::Space if only(true, false, false, false) || only(true, false, true, false) => Some("Spotlight"),
             Key::Space if only(false, true, false, false) => Some("switching input sources"),

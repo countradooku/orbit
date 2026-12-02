@@ -566,6 +566,16 @@ impl BrowserTabs {
                     })),
             )
             .child(div().flex_1())
+            .when(self.pops_out, |strip| {
+                strip.child(
+                    Button::new("browser-devices")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Smartphone)
+                        .tooltip("Devices: the running iOS Simulators and Android Emulators")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::OpenDevices))),
+                )
+            })
             .when(self.pops_out, |strip| strip.child(
                 Button::new("browser-pop-out")
                     .ghost()

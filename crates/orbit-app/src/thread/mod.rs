@@ -647,6 +647,7 @@ impl ThreadView {
                     tabs.update(cx, |b, cx| b.set_recent_urls(recent, cx));
                 }
                 BrowserEvent::PopOut { floating } => this.pop_out_browser(*floating, window, cx),
+                BrowserEvent::OpenDevices => crate::devices::open(cx),
                 BrowserEvent::SwitchToX11 => crate::display::switch_to_x11(window, cx),
                 // A picked element or a screenshot: context for the next message.
                 BrowserEvent::Captured(capture) => {

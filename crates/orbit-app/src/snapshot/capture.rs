@@ -10,8 +10,8 @@
 //!   the screen (per-monitor DPI aware), its title and process; its text
 //!   from UI Automation.
 //! * **Linux**: by desktop. Hyprland (`hyprctl activewindow` + `grim`),
-//!   Sway (`swaymsg -t get_tree` + `grim`), niri (`niri msg focused-window`
-//!   + `grim`), GNOME (`gnome-screenshot -w`), KDE Plasma (`spectacle -a`)
+//!   Sway (`swaymsg -t get_tree` + `grim`), niri (`niri msg focused-window`,
+//!   then its screenshot action), GNOME (`gnome-screenshot -w`), KDE Plasma (`spectacle -a`)
 //!   and X11 (`xdotool` + `import`). Each says what to install when its tool
 //!   is missing.
 //!
