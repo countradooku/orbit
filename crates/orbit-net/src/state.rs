@@ -312,6 +312,10 @@ pub struct ClientState {
     /// Pages of earlier turns being fetched, held like `fetching` but only
     /// for events about turns not loaded yet (see `try_prepend`).
     paging: HashMap<ThreadId, Fetch>,
+    /// Webhook deliveries received since this client connected, newest
+    /// first, per automation; older ones are read with
+    /// `AutomationCommand::Deliveries`.
+    pub webhook_deliveries: HashMap<AutomationId, Vec<WebhookDelivery>>,
 }
 
 #[derive(Default)]
@@ -787,6 +791,7 @@ impl ClientState {
             Event::AutomationRemoved(id) => {
                 self.automations.retain(|a| a.id != id);
                 self.automation_runs.remove(&id);
+                self.webhook_deliveries.remove(&id);
                 changes.automations = true;
             }
             Event::AutomationRun(run) => {
@@ -798,6 +803,15 @@ impl ClientState {
                         runs.truncate(KEEP_AUTOMATION_RUNS);
                     }
                 }
+                changes.automations = true;
+            }
+            // The delivery log is read on demand
+            // (`AutomationCommand::Deliveries`); this says it grew.
+            Event::WebhookDelivery(delivery) => {
+                let list = self.webhook_deliveries.entry(delivery.automation).or_default();
+                list.retain(|d| d.id != delivery.id);
+                list.insert(0, *delivery);
+                list.truncate(KEEP_AUTOMATION_RUNS);
                 changes.automations = true;
             }
         }

@@ -1122,7 +1122,7 @@ impl Orchestrator {
             .store
             .automations()
             .iter()
-            .filter(|a| a.spec.target == RunTarget::Thread(id))
+            .filter(|a| a.spec.target.thread() == Some(id))
             .map(|a| a.id)
             .collect();
         for automation in continuing {

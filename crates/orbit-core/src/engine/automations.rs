@@ -23,7 +23,8 @@ use orbit_proto::*;
 use super::orchestrator::{CommandResult, Internal, Orchestrator, Outcome};
 use crate::automations::schedule::{self, Schedule};
 use crate::automations::scheduler::{self, Scheduler};
-use crate::automations::{self as auto, template};
+use crate::automations::webhook::{self, View};
+use crate::automations::{self as auto, listener, template};
 use crate::forge::{Forge, ForgeConfig};
 use crate::git::Git;
 
@@ -56,6 +57,13 @@ pub(crate) struct AutomationsState {
     next_sweep_ms: u64,
     /// Stands in for the clock in tests.
     pub(crate) clock: Option<u64>,
+    /// Pending runs that wait for a time (coalesced webhook deliveries):
+    /// (due, automation, run).
+    held: Vec<(u64, AutomationId, RunId)>,
+    /// The webhook listener was started (or failed to start: `Err`).
+    listener: Option<Result<(), String>>,
+    /// Tests keep the listener off.
+    pub(crate) no_listener: bool,
 }
 
 struct Active {
@@ -80,6 +88,8 @@ pub(crate) struct Observed {
     /// Remote branch tips.
     pub branches: Vec<(String, String)>,
     pub watched: Vec<PullRequestDetail>,
+    /// Open issues, any label.
+    pub new_issues: Option<Vec<Issue>>,
 }
 
 /// What a sweep has to fetch.
@@ -91,6 +101,7 @@ struct SweepPlan {
     labels: Vec<String>,
     branches: Vec<String>,
     watch: Vec<u64>,
+    new_issues: bool,
 }
 
 impl Orchestrator {
@@ -124,6 +135,7 @@ impl Orchestrator {
                     return Err("That automation no longer exists.".into());
                 }
                 self.automations.queue.retain(|(a, _)| *a != id);
+                self.automations.held.retain(|(_, a, _)| *a != id);
                 self.emit(Event::AutomationRemoved(id));
                 self.rebuild_watched();
                 Ok(Reply::Done)
@@ -138,6 +150,7 @@ impl Orchestrator {
                     // Runs not started yet are dropped with the pause.
                     let dropped: Vec<RunId> = a.state.pending.drain(..).map(|p| p.id).collect();
                     self.automations.queue.retain(|(_, r)| !dropped.contains(r));
+                    self.automations.held.retain(|(_, _, r)| !dropped.contains(r));
                 } else {
                     // Resuming starts from now: nothing missed while paused runs.
                     a.state.next_ms = next_times(&a.spec, self.auto_now());
@@ -165,6 +178,25 @@ impl Orchestrator {
                 let recipe = auto::recipes::find(&id).ok_or_else(|| format!("There is no recipe “{id}”."))?;
                 Ok(Reply::Automation(AutomationReply::Spec(Box::new(recipe.spec(project, &config)))))
             }
+            AutomationCommand::Deliver { token, request } => {
+                let delivery = self.deliver(&token, *request)?;
+                Ok(Reply::Automation(AutomationReply::Delivered(Box::new(delivery))))
+            }
+            AutomationCommand::RotateToken { id, trigger } => {
+                let mut a = self.automation(id).ok_or("That automation no longer exists.")?;
+                let Some(Trigger::Webhook(hook)) = a.spec.triggers.get_mut(trigger as usize) else {
+                    return Err("That trigger isn't a webhook.".into());
+                };
+                hook.token = webhook::new_token();
+                self.put_automation(a);
+                Ok(Reply::Automation(AutomationReply::Saved(id)))
+            }
+            AutomationCommand::Deliveries { id, limit } => {
+                self.store.automations().get(id).ok_or("That automation no longer exists.")?;
+                let take = if limit == 0 { usize::MAX } else { limit as usize };
+                let list = self.store.automations().deliveries(id).take(take).cloned().collect();
+                Ok(Reply::Automation(AutomationReply::Deliveries(list)))
+            }
         }
     }
 
@@ -176,12 +208,39 @@ impl Orchestrator {
         {
             return Err("That project no longer exists.".into());
         }
-        if let RunTarget::Thread(thread) = spec.target
+        if let Some(thread) = spec.target.thread()
             && self.store.thread(thread).is_none()
         {
             return Err("The thread to continue no longer exists.".into());
         }
         let now = self.auto_now();
+        let before = id.and_then(|id| self.automation(id));
+        for (index, trigger) in spec.triggers.iter_mut().enumerate() {
+            match trigger {
+                Trigger::Once { at_ms } if *at_ms <= now => {
+                    let unchanged = before.as_ref().is_some_and(|a| a.spec.triggers.get(index) == Some(&Trigger::Once { at_ms: *at_ms }));
+                    if !unchanged {
+                        return Err("That time has already passed: pick a later one.".into());
+                    }
+                }
+                Trigger::Webhook(hook) => {
+                    hook.token = hook.token.trim().to_owned();
+                    let taken = self
+                        .store
+                        .automations()
+                        .iter()
+                        .filter(|a| Some(a.id) != id)
+                        .any(|a| a.spec.triggers.iter().any(|t| matches!(t, Trigger::Webhook(h) if h.token == hook.token)));
+                    if hook.token.len() < 16 || taken {
+                        hook.token = webhook::new_token();
+                    }
+                    if hook.coalesce_seconds == 0 && !hook.coalesce_key.trim().is_empty() {
+                        hook.coalesce_seconds = webhook::DEFAULT_COALESCE_SECONDS;
+                    }
+                }
+                _ => {}
+            }
+        }
         let automation = match id {
             Some(id) => {
                 let mut a = self.automation(id).ok_or("That automation no longer exists.")?;
@@ -210,6 +269,7 @@ impl Orchestrator {
         if let Some(project) = automation.spec.project {
             self.automations.swept.remove(&project);
         }
+        self.ensure_webhook_listener();
         Ok(Reply::Automation(AutomationReply::Saved(id)))
     }
 
@@ -255,7 +315,16 @@ impl Orchestrator {
             pending.extend(a.state.pending.iter().map(|p| (p.id, a.id)));
         }
         pending.sort();
+        let held: Vec<(u64, AutomationId, RunId)> = self
+            .store
+            .automations()
+            .iter()
+            .flat_map(|a| a.state.pending.iter().filter(|p| p.due_ms > now).map(|p| (p.due_ms, a.id, p.id)))
+            .collect();
+        pending.retain(|(run, _)| !held.iter().any(|(_, _, r)| r == run));
+        self.automations.held = held;
         self.automations.queue = pending.into_iter().map(|(r, a)| (a, r)).collect();
+        self.ensure_webhook_listener();
         for run in self.store.automations().active_runs() {
             self.settle_interrupted_run(run);
         }
@@ -314,6 +383,14 @@ impl Orchestrator {
         while let Some((id, index, due)) = self.automations.scheduler.pop_due(now) {
             self.trigger_due(id, index, due, now);
         }
+        if self.automations.held.iter().any(|(due, ..)| *due <= now) {
+            let (ready, wait): (Vec<_>, Vec<_>) = self.automations.held.drain(..).partition(|(due, ..)| *due <= now);
+            self.automations.held = wait;
+            for (_, id, run) in ready {
+                self.automations.queue.push_back((id, run));
+            }
+            self.pump_runs();
+        }
         if !self.automations.active.is_empty() {
             self.watch_runs(now);
         }
@@ -334,7 +411,8 @@ impl Orchestrator {
         let Some(Ok(Some(schedule))) = a.spec.triggers.get(index).map(Schedule::of) else { return };
         let plan = scheduler::plan(&schedule, due, now, a.spec.limits.grace_minutes as u64 * MINUTE_MS);
         a.state.next_ms[index] = plan.next_ms;
-        if plan.next_ms == 0 && a.spec.triggers.iter().all(|t| t.is_schedule()) {
+        let others = a.state.next_ms.iter().enumerate().any(|(i, t)| i != index && *t > 0);
+        if plan.next_ms == 0 && !others && a.spec.triggers.iter().all(|t| t.is_schedule()) {
             a.state.note = "Its schedule has no more runs.".into();
         }
         // Persisted before anything starts: a restart from here on neither
@@ -387,7 +465,8 @@ impl Orchestrator {
     }
 
     fn is_running(&self, a: &Automation) -> bool {
-        !a.state.pending.is_empty() || self.automations.active.values().any(|r| r.automation == a.id)
+        let now = self.auto_now();
+        a.state.pending.iter().any(|p| p.due_ms <= now) || self.automations.active.values().any(|r| r.automation == a.id)
     }
 
     /// Records a skipped occurrence; identical skips in a row share one
@@ -456,7 +535,7 @@ impl Orchestrator {
         if a.spec.project.is_some() && project.is_none() {
             return self.finish_run(run, RunStatus::Skipped(Skip::Unavailable("The project was removed.".into())));
         }
-        if let RunTarget::Thread(thread) = a.spec.target
+        if let Some(thread) = a.spec.target.thread()
             && self.store.thread(thread).is_none_or(|t| t.archived)
         {
             return self.finish_run(run, RunStatus::Skipped(Skip::Unavailable("The thread to continue is gone or archived.".into())));
@@ -508,6 +587,10 @@ impl Orchestrator {
         let pr_number = var(&pending.vars, "pr_number").and_then(|n| n.parse::<u64>().ok());
         match (a.spec.target, a.spec.project, pr_number) {
             (RunTarget::Thread(thread), ..) => self.attach_and_send(run, thread, prompt),
+            (RunTarget::FreshSession(thread), ..) => match self.new_session(thread) {
+                Ok(_) => self.attach_and_send(run, thread, prompt),
+                Err(message) => self.finish_run(run, RunStatus::Skipped(Skip::Unavailable(message))),
+            },
             (RunTarget::PullRequest, Some(project), Some(number)) => {
                 match self.forge(ForgeCommand::Checkout { project, number, config: a.spec.config.clone() }) {
                     Outcome::Ready(result) => self.pr_thread_ready(run, result, prompt),
@@ -778,7 +861,12 @@ impl Orchestrator {
             .runs(a.id)
             .find(|r| matches!(r.status, RunStatus::Succeeded | RunStatus::Failed(_)) && !r.summary.is_empty())
             .map(|r| r.summary.clone());
-        template::render(&a.spec.prompt, |name| match name {
+        let request = var(vars, "webhook_request").and_then(|r| webhook::decode(&r));
+        let prompt = match &request {
+            Some(request) => webhook::render(&a.spec.prompt, &View::new(request), true).0,
+            None => a.spec.prompt.clone(),
+        };
+        template::render(&prompt, |name| match name {
             "date" => Some(date.clone()),
             "time" => Some(time.clone()),
             "name" => Some(a.spec.name.clone()),
@@ -880,6 +968,8 @@ impl Orchestrator {
                         plans.entry(project).or_default().branches.push(branch.clone())
                     }
                     EventTrigger::WatchPr { number } => plans.entry(project).or_default().watch.push(*number),
+                    EventTrigger::IssueOpened => plans.entry(project).or_default().new_issues = true,
+                    EventTrigger::PrOpened => plans.entry(project).or_default().open = true,
                     EventTrigger::Finished { .. } => {}
                 }
             }
@@ -1016,6 +1106,19 @@ impl Orchestrator {
                             }
                         }
                     }
+                    EventTrigger::IssueOpened => {
+                        let Some(issues) = &observed.new_issues else { continue };
+                        let items = issues.iter().map(|i| (format!("new-issue:{}", i.key), format!("New issue {}", i.key), issue_vars(i)));
+                        first_seen(&mut a.state.seen, "base:new-issues", items.collect(), &mut fires);
+                    }
+                    EventTrigger::PrOpened => {
+                        let Some(list) = &observed.open else { continue };
+                        let items = list
+                            .iter()
+                            .filter(|p| p.state.is_open())
+                            .map(|p| (format!("new-pr:{}", p.number), format!("New pull request #{}", p.number), pr_vars(p)));
+                        first_seen(&mut a.state.seen, "base:new-prs", items.collect(), &mut fires);
+                    }
                     EventTrigger::Finished { .. } => {}
                 }
             }
@@ -1044,6 +1147,31 @@ impl Orchestrator {
             for (event, mut vars) in fires {
                 vars.push(("event".into(), event.clone()));
                 self.fire(id, RunReason::Event(event), now, vars);
+            }
+        }
+    }
+}
+
+/// An item a look found: its key, the event and its prompt variables.
+type SeenItem = (String, String, Vec<(String, String)>);
+
+/// Fires each item not seen before, except on the first look (`base`), which
+/// only learns what is already there.
+fn first_seen(
+    seen: &mut Vec<String>,
+    base: &str,
+    items: Vec<SeenItem>,
+    fires: &mut Vec<(String, Vec<(String, String)>)>,
+) {
+    let first = !seen.iter().any(|k| k == base);
+    if first {
+        seen.push(base.to_owned());
+    }
+    for (key, event, vars) in items {
+        if !seen.contains(&key) {
+            seen.push(key);
+            if !first {
+                fires.push((event, vars));
             }
         }
     }
@@ -1204,6 +1332,21 @@ async fn sweep(service: &Forge, config: &ForgeConfig, git: &Git, path: &Path, pl
             }
         }
     }
+    if plan.new_issues
+        && let Ok(at) = service.locate(git, path).await
+    {
+        let tracker = match at.repo.kind {
+            ForgeKind::GitLab => TrackerKind::GitLab,
+            _ => TrackerKind::GitHub,
+        };
+        let query = match tracker {
+            TrackerKind::GitHub => "is:open is:issue".to_owned(),
+            _ => String::new(),
+        };
+        if let Ok(list) = service.issues(config, git, Some(path), tracker, &query, false).await {
+            observed.new_issues = Some(list.items.into_iter().filter(|i| i.state != IssueState::Closed).collect());
+        }
+    }
     for branch in plan.branches {
         let reference = format!("refs/heads/{branch}");
         if let Ok(out) = git.git(path, ["ls-remote", "origin", reference.as_str()]).await
@@ -1218,4 +1361,155 @@ async fn sweep(service: &Forge, config: &ForgeConfig, git: &Git, path: &Path, pl
         }
     }
     observed
+}
+
+// ── Webhooks ─────────────────────────────────────────────────────────────
+
+impl Orchestrator {
+    /// Starts the webhook listener once something has a webhook trigger.
+    pub(crate) fn ensure_webhook_listener(&mut self) {
+        if self.automations.no_listener || self.automations.listener.is_some() {
+            return;
+        }
+        let wanted = self
+            .store
+            .automations()
+            .iter()
+            .any(|a| a.spec.triggers.iter().any(|t| matches!(t, Trigger::Webhook(_))));
+        if !wanted {
+            return;
+        }
+        self.automations.listener = Some(Ok(()));
+        let tx = self.internal_tx.clone();
+        let addr = listener::address();
+        tokio::spawn(async move {
+            let socket = match tokio::net::TcpListener::bind(addr).await {
+                Ok(socket) => socket,
+                Err(err) => {
+                    let message = format!("Webhooks can't be received: {addr} is not available ({err}).");
+                    log::warn!("{message}");
+                    let _ = tx.send(Internal::Run(Box::new(move |o| o.automations.listener = Some(Err(message)))));
+                    return;
+                }
+            };
+            log::info!("webhooks listening on {addr}");
+            let handle = move |request: WebhookRequest| {
+                let tx = tx.clone();
+                async move {
+                    let (reply, rx) = tokio::sync::oneshot::channel();
+                    let _ = tx.send(Internal::Run(Box::new(move |o| {
+                        let _ = reply.send(o.webhook_answer(request));
+                    })));
+                    rx.await.unwrap_or_else(|_| listener::Answer::json(503, "unavailable", "Orbit is shutting down."))
+                }
+            };
+            if let Err(err) = listener::serve(socket, handle).await {
+                log::warn!("the webhook listener stopped: {err}");
+            }
+        });
+    }
+
+    /// Answers one request the listener read: `/hooks/<token>` reaches an
+    /// automation, `/hooks/w/<token>` a workflow.
+    pub(crate) fn webhook_answer(&mut self, request: WebhookRequest) -> listener::Answer {
+        let rest = request.path.trim_start_matches("/hooks/").trim_end_matches('/').to_owned();
+        match self.deliver(&rest, request) {
+            Ok(delivery) => {
+                let message = match &delivery.outcome {
+                    DeliveryOutcome::Accepted => "A run was queued.",
+                    DeliveryOutcome::Held => "Held: deliveries that follow soon join this run.",
+                    DeliveryOutcome::Coalesced => "Joined a run that is waiting to start.",
+                    DeliveryOutcome::Duplicate => "Already received: ignored.",
+                    DeliveryOutcome::Filtered(why) | DeliveryOutcome::Refused(why) => why,
+                    DeliveryOutcome::BadSignature => "The signature is missing or wrong.",
+                };
+                listener::Answer::json(delivery.outcome.http_status(), delivery.outcome.label(), message)
+            }
+            Err(message) => listener::Answer::json(404, "not_found", &message),
+        }
+    }
+
+    /// A request to the hook with `token`: checks it, logs it and starts,
+    /// holds or joins a run.
+    pub(crate) fn deliver(&mut self, token: &str, request: WebhookRequest) -> Result<WebhookDelivery, String> {
+        let found = self.store.automations().iter().find_map(|a| {
+            a.spec.triggers.iter().find_map(|t| match t {
+                Trigger::Webhook(hook) if !token.is_empty() && hook.token == token => Some((a.clone(), (**hook).clone())),
+                _ => None,
+            })
+        });
+        let (mut a, hook) = found.ok_or("No hook has this address.")?;
+        let now = self.auto_now();
+        let mut delivery = WebhookDelivery {
+            id: DeliveryId::new(),
+            automation: a.id,
+            received_ms: now,
+            summary: webhook::summary(&request),
+            ..Default::default()
+        };
+        let view = View::new(&request);
+        delivery.outcome = if request.body.len() > webhook::MAX_BODY {
+            DeliveryOutcome::Refused("The body is larger than 1 MB.".into())
+        } else if a.paused {
+            DeliveryOutcome::Refused("The automation is paused, so the delivery was refused.".into())
+        } else if !webhook::signature_ok(&hook, &request) {
+            DeliveryOutcome::BadSignature
+        } else if let Some(why) = webhook::failed_filter(&hook.filters, &view) {
+            DeliveryOutcome::Filtered(why)
+        } else {
+            delivery.dedupe = webhook::key(&hook.dedupe_key, &view);
+            let duplicate = !delivery.dedupe.is_empty()
+                && self.store.automations().deliveries(a.id).any(|d| {
+                    d.dedupe == delivery.dedupe
+                        && now.saturating_sub(d.received_ms) < webhook::DEDUPE_MS
+                        && matches!(d.outcome, DeliveryOutcome::Accepted | DeliveryOutcome::Held | DeliveryOutcome::Coalesced)
+                });
+            if duplicate {
+                DeliveryOutcome::Duplicate
+            } else {
+                let event = format!("Webhook {}", request.method);
+                let mut vars =
+                    vec![("webhook_request".to_owned(), webhook::encode(&request)), ("event".to_owned(), event.clone())];
+                let coalesce = webhook::key(&hook.coalesce_key, &view);
+                if coalesce.is_empty() {
+                    match self.fire(a.id, RunReason::Event(event), now, vars) {
+                        Some(run) => {
+                            delivery.run = Some(run);
+                            DeliveryOutcome::Accepted
+                        }
+                        None => DeliveryOutcome::Refused("The run was skipped: see the automation's history.".into()),
+                    }
+                } else {
+                    vars.push(("coalesce".to_owned(), coalesce.clone()));
+                    let waiting = a
+                        .state
+                        .pending
+                        .iter_mut()
+                        .find(|p| p.due_ms > now && var(&p.vars, "coalesce").as_deref() == Some(coalesce.as_str()));
+                    match waiting {
+                        Some(pending) => {
+                            pending.vars = vars;
+                            delivery.run = Some(pending.id);
+                            self.put_automation(a);
+                            DeliveryOutcome::Coalesced
+                        }
+                        None => {
+                            let seconds =
+                                if hook.coalesce_seconds == 0 { webhook::DEFAULT_COALESCE_SECONDS } else { hook.coalesce_seconds };
+                            let due = now + seconds as u64 * 1000;
+                            let run = RunId::new();
+                            a.state.pending.push(PendingRun { id: run, reason: RunReason::Event(event), due_ms: due, vars });
+                            let id = a.id;
+                            self.put_automation(a);
+                            self.automations.held.push((due, id, run));
+                            delivery.run = Some(run);
+                            DeliveryOutcome::Held
+                        }
+                    }
+                }
+            }
+        };
+        self.emit(Event::WebhookDelivery(Box::new(delivery.clone())));
+        Ok(delivery)
+    }
 }

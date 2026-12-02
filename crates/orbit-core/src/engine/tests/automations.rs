@@ -42,6 +42,7 @@ impl Rig {
         let (exit_tx, _exit_rx) = mpsc::unbounded_async();
         let mut o = Orchestrator::new(store, agent_tx, internal_tx, fake_launcher(), term_tx, exit_tx);
         o.automations.clock = Some(now);
+        o.automations.no_listener = true;
         o.recover();
         Self { o, agent_rx, internal_rx, dir, _keep: None }
     }
@@ -421,4 +422,241 @@ fn bad_specs_are_refused_with_a_reason() {
     let mut worktree = spec("x", every(5));
     worktree.target = RunTarget::Worktree;
     assert!(refuse(&mut r, worktree).contains("worktree needs a project"));
+}
+
+// ── One-off schedules, fresh sessions, new issues and pull requests ──────
+
+#[test]
+fn a_one_off_schedule_runs_once_and_then_has_no_more_runs() {
+    run(async || {
+        let mut r = Rig::new();
+        let refused = r.o.handle_command(Command::Automation(AutomationCommand::Save {
+            id: None,
+            spec: Box::new(spec("x", Trigger::Once { at_ms: T0 - MIN })),
+        }));
+        assert!(refused.unwrap_err().contains("already passed"));
+        let id = r.save(spec("Once", Trigger::Once { at_ms: T0 + 90 * MIN }));
+        assert_eq!(r.automation(id).next_run_ms(), Some(T0 + 90 * MIN));
+        r.at(T0 + 89 * MIN).await;
+        assert!(r.runs(id).is_empty());
+        r.at(T0 + 90 * MIN).await;
+        r.until("the one run", |r| finished(r, id)).await;
+        assert_eq!(r.runs(id)[0].status, RunStatus::Succeeded);
+        let a = r.automation(id);
+        assert_eq!(a.next_run_ms(), None);
+        assert_eq!(a.state.note, "Its schedule has no more runs.");
+        r.at(T0 + 3000 * MIN).await;
+        assert_eq!(r.runs(id).len(), 1);
+        // Saving it again unchanged after its time is fine.
+        let unchanged = r.o.handle_command(Command::Automation(AutomationCommand::Save { id: Some(id), spec: Box::new(a.spec) }));
+        assert!(unchanged.is_ok(), "{unchanged:?}");
+        assert_eq!(crate::automations::describe(&Trigger::Once { at_ms: T0 }).split(',').next(), Some("once"));
+    });
+}
+
+#[test]
+fn fresh_session_runs_post_in_one_thread_with_a_new_session_each_time() {
+    run(async || {
+        let mut r = Rig::new();
+        let first = r.save(spec("Make the thread", every(600)));
+        r.o.handle_command(Command::Automation(AutomationCommand::RunNow { id: first })).unwrap();
+        r.until("the first run", |r| finished(r, first)).await;
+        let thread = r.runs(first)[0].thread.unwrap();
+        assert!(r.o.store.thread(thread).unwrap().session.is_some(), "the fake agent has a session");
+        let mut s = spec("Again {name}", every(600));
+        s.target = RunTarget::FreshSession(thread);
+        let id = r.save(s);
+        r.o.handle_command(Command::Automation(AutomationCommand::RunNow { id })).unwrap();
+        r.until("the fresh run", |r| finished(r, id)).await;
+        let run = r.runs(id)[0].clone();
+        assert_eq!(run.status, RunStatus::Succeeded, "{run:?}");
+        assert_eq!(run.thread, Some(thread), "the same thread");
+        assert_eq!(run.summary, "echo: Again Test");
+        let timeline = r.o.store.load_timeline(thread).unwrap();
+        let notice = timeline.items().iter().any(|i| matches!(&i.body, ItemBody::Notice { text, .. } if text.starts_with("New session")));
+        assert!(notice, "the thread says a new session started");
+        // Deleting the thread deletes the automation that posts into it.
+        r.o.handle_command(Command::DeleteThread { id: thread }).unwrap();
+        assert!(r.o.store.automations().get(id).is_none());
+    });
+}
+
+#[test]
+fn new_issues_and_pull_requests_fire_after_the_first_look() {
+    run(async || {
+        let mut r = Rig::new();
+        let project = r.project();
+        let mut s = spec("Look at {issue}{pr}", Trigger::Event(EventTrigger::IssueOpened));
+        s.project = Some(project);
+        s.triggers.push(Trigger::Event(EventTrigger::PrOpened));
+        s.checks.skip_if_running = false;
+        let id = r.save(s);
+        let issue = |key: &str| Issue {
+            tracker: TrackerKind::GitHub,
+            key: key.into(),
+            title: "New".into(),
+            state: IssueState::Open,
+            status: String::new(),
+            author: "someone".into(),
+            assignee: None,
+            labels: Vec::new(),
+            url: String::new(),
+            updated_ms: 0,
+            comments: 0,
+            branch: None,
+        };
+        let seen = |issues: Vec<Issue>, prs: Vec<PullRequest>| Observed { new_issues: Some(issues), open: Some(prs), ..Default::default() };
+        r.o.automations_observed(project, seen(vec![issue("#1")], vec![pr(5, 0)]));
+        r.pump().await;
+        assert!(r.runs(id).is_empty(), "what is already open is the baseline");
+        r.o.automations_observed(project, seen(vec![issue("#1"), issue("#2")], vec![pr(5, 0), pr(6, 0)]));
+        r.until("both runs", |r| r.runs(id).len() == 2 && r.runs(id).iter().all(|x| !x.status.is_active())).await;
+        let reasons: Vec<RunReason> = r.runs(id).into_iter().map(|x| x.reason).collect();
+        assert!(reasons.contains(&RunReason::Event("New issue #2".into())), "{reasons:?}");
+        assert!(reasons.contains(&RunReason::Event("New pull request #6".into())), "{reasons:?}");
+    });
+}
+
+// ── Webhooks ─────────────────────────────────────────────────────────────
+
+fn hook(trigger: WebhookTrigger) -> Trigger {
+    Trigger::Webhook(Box::new(trigger))
+}
+
+fn post(body: &str, headers: &[(&str, &str)]) -> WebhookRequest {
+    WebhookRequest {
+        method: "POST".into(),
+        path: "/hooks/x".into(),
+        query: String::new(),
+        headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+impl Rig {
+    fn token(&self, id: AutomationId) -> String {
+        match &self.automation(id).spec.triggers[0] {
+            Trigger::Webhook(h) => h.token.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn deliver(&mut self, id: AutomationId, request: WebhookRequest) -> WebhookDelivery {
+        let token = self.token(id);
+        match self.o.handle_command(Command::Automation(AutomationCommand::Deliver { token, request: Box::new(request) })) {
+            Ok(Reply::Automation(AutomationReply::Delivered(d))) => *d,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn deliveries(&mut self, id: AutomationId) -> Vec<WebhookDelivery> {
+        match self.o.handle_command(Command::Automation(AutomationCommand::Deliveries { id, limit: 0 })) {
+            Ok(Reply::Automation(AutomationReply::Deliveries(d))) => d,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_signed_webhook_runs_with_the_request_in_the_prompt() {
+    run(async || {
+        let mut r = Rig::new();
+        let trigger = WebhookTrigger {
+            secret: "s3cret".into(),
+            signature_prefix: "sha256=".into(),
+            filters: vec![WebhookFilter { path: "body.action".into(), op: FilterOp::Equals, value: "opened".into() }],
+            ..Default::default()
+        };
+        let id = r.save(spec("Triage #{{body.issue.number}} from {{headers.x-sender}} ({event})", hook(trigger)));
+        let token = r.token(id);
+        assert_eq!(token.len(), 32, "a token was made");
+        let body = r#"{"action":"opened","issue":{"number":12}}"#;
+        let signature = format!("sha256={}", crate::automations::webhook::sign("s3cret", body.as_bytes()));
+        // Unsigned: refused.
+        let d = r.deliver(id, post(body, &[("x-sender", "gh")]));
+        assert_eq!(d.outcome, DeliveryOutcome::BadSignature);
+        assert_eq!(d.outcome.http_status(), 401);
+        // Signed but filtered out.
+        let closed = r#"{"action":"closed"}"#;
+        let sig = format!("sha256={}", crate::automations::webhook::sign("s3cret", closed.as_bytes()));
+        let d = r.deliver(id, post(closed, &[("x-hub-signature-256", &sig)]));
+        assert_eq!(d.outcome, DeliveryOutcome::Filtered("Filter 1 (body.action) didn't match.".into()));
+        // Signed and matching: a run.
+        let d = r.deliver(id, post(body, &[("x-hub-signature-256", &signature), ("x-sender", "gh")]));
+        assert_eq!(d.outcome, DeliveryOutcome::Accepted);
+        r.until("the hook's run", |r| finished(r, id)).await;
+        let run = r.runs(id)[0].clone();
+        assert_eq!(Some(run.id), d.run);
+        assert_eq!(run.summary, "echo: Triage #12 from gh (Webhook POST)");
+        // The log, newest first, and an unknown token.
+        let log = r.deliveries(id);
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0].outcome, DeliveryOutcome::Accepted);
+        assert!(log[0].summary.starts_with("POST /hooks/…"), "{}", log[0].summary);
+        let unknown = r.o.handle_command(Command::Automation(AutomationCommand::Deliver {
+            token: "nope".into(),
+            request: Box::new(post("{}", &[])),
+        }));
+        assert_eq!(unknown.unwrap_err(), "No hook has this address.");
+        // The listener's answer for the same request.
+        let mut request = post(body, &[("x-hub-signature-256", &signature)]);
+        request.path = format!("/hooks/{token}");
+        let answer = r.o.webhook_answer(request);
+        assert_eq!(answer.status, 202, "{answer:?}");
+    });
+}
+
+#[test]
+fn webhook_dedupe_coalesce_pause_and_rotation() {
+    run(async || {
+        let mut r = Rig::new();
+        let trigger = WebhookTrigger {
+            dedupe_key: "{{headers.x-delivery}}".into(),
+            coalesce_key: "{{body.branch}}".into(),
+            coalesce_seconds: 60,
+            ..Default::default()
+        };
+        let id = r.save(spec("Build {{body.sha}}", hook(trigger)));
+        // Two pushes to main within the window: one run, with the newest body.
+        let d1 = r.deliver(id, post(r#"{"branch":"main","sha":"aaa"}"#, &[("x-delivery", "1")]));
+        assert_eq!(d1.outcome, DeliveryOutcome::Held);
+        let d2 = r.deliver(id, post(r#"{"branch":"main","sha":"bbb"}"#, &[("x-delivery", "2")]));
+        assert_eq!(d2.outcome, DeliveryOutcome::Coalesced);
+        assert_eq!(d1.run, d2.run);
+        // A retry of a delivery already seen is a duplicate.
+        let again = r.deliver(id, post(r#"{"branch":"main","sha":"bbb"}"#, &[("x-delivery", "2")]));
+        assert_eq!(again.outcome, DeliveryOutcome::Duplicate);
+        // Another branch is its own run.
+        let other = r.deliver(id, post(r#"{"branch":"dev","sha":"ccc"}"#, &[("x-delivery", "3")]));
+        assert_eq!(other.outcome, DeliveryOutcome::Held);
+        assert_ne!(other.run, d1.run);
+        r.pump().await;
+        assert!(r.runs(id).is_empty(), "held until the window closes");
+        // A restart keeps the held runs.
+        let mut r = r.restart(T0 + 30_000);
+        r.at(T0 + 30_000).await;
+        assert!(r.runs(id).is_empty());
+        r.at(T0 + 61_000).await;
+        r.until("the coalesced runs", |r| r.runs(id).len() == 2 && r.runs(id).iter().all(|x| !x.status.is_active())).await;
+        let summaries: Vec<String> = r.runs(id).into_iter().map(|x| x.summary).collect();
+        assert!(summaries.contains(&"echo: Build bbb".to_owned()), "{summaries:?}");
+        assert!(summaries.contains(&"echo: Build ccc".to_owned()), "{summaries:?}");
+        // Paused: refused, with a reason.
+        r.o.handle_command(Command::Automation(AutomationCommand::SetPaused { id, paused: true })).unwrap();
+        let d = r.deliver(id, post(r#"{"branch":"main"}"#, &[("x-delivery", "4")]));
+        assert!(matches!(&d.outcome, DeliveryOutcome::Refused(why) if why.contains("paused")), "{d:?}");
+        assert_eq!(d.outcome.http_status(), 409);
+        // Rotating the token retires the old address.
+        let old = r.token(id);
+        r.o.handle_command(Command::Automation(AutomationCommand::RotateToken { id, trigger: 0 })).unwrap();
+        assert_ne!(r.token(id), old);
+        let gone = r.o.handle_command(Command::Automation(AutomationCommand::Deliver { token: old, request: Box::new(post("{}", &[])) }));
+        assert!(gone.is_err());
+        // Request fields are only for webhook prompts.
+        let refused = r.o.handle_command(Command::Automation(AutomationCommand::Save {
+            id: None,
+            spec: Box::new(spec("{{body.x}}", every(5))),
+        }));
+        assert!(refused.unwrap_err().contains("webhook"));
+    });
 }

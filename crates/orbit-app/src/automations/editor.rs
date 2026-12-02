@@ -8,13 +8,14 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use orbit_core::automations::{schedule, template};
+use orbit_core::automations::{schedule, template, webhook};
 use orbit_proto::*;
 
 use super::builder::{Builder, DAY_LETTERS, DAY_NAMES, Repeat};
@@ -31,10 +32,11 @@ enum Where {
     Project,
     PullRequest,
     Thread,
+    FreshSession,
 }
 
 impl Where {
-    const ALL: [Where; 4] = [Where::Worktree, Where::Project, Where::PullRequest, Where::Thread];
+    const ALL: [Where; 5] = [Where::Worktree, Where::Project, Where::PullRequest, Where::Thread, Where::FreshSession];
 
     fn label(self) -> &'static str {
         match self {
@@ -42,6 +44,7 @@ impl Where {
             Where::Project => "Project folder",
             Where::PullRequest => "Pull request branch",
             Where::Thread => "One thread",
+            Where::FreshSession => "One thread, fresh",
         }
     }
 }
@@ -75,6 +78,18 @@ pub struct AutomationEditor {
     pr: Entity<InputState>,
     after: Option<AutomationId>,
     after_when: ChainWhen,
+    new_issue: bool,
+    new_pr: bool,
+    /// The webhook trigger as saved (its token and signature format), and
+    /// whether the form has one.
+    hook: WebhookTrigger,
+    webhook: bool,
+    hook_secret: Entity<InputState>,
+    hook_filters: Entity<InputState>,
+    hook_dedupe: Entity<InputState>,
+    hook_coalesce: Entity<InputState>,
+    hook_window: Entity<InputState>,
+    date: Entity<InputState>,
     place: Where,
     thread: Option<ThreadId>,
     config: ThreadConfig,
@@ -113,7 +128,11 @@ impl AutomationEditor {
         let (mut checks_mine, mut checks_any, mut review, mut issue, mut push, mut watch) = (false, false, false, false, false, false);
         let (mut label, mut branch, mut pr) = (String::new(), String::new(), String::new());
         let (mut after, mut after_when) = (None, ChainWhen::Succeeded);
+        let (mut new_issue, mut new_pr, mut hook) = (false, false, None);
         for trigger in &spec.triggers {
+            if let Trigger::Webhook(h) = trigger {
+                hook = Some((**h).clone());
+            }
             let Trigger::Event(event) = trigger else { continue };
             match event {
                 EventTrigger::ChecksFailed { mine: true } => checks_mine = true,
@@ -136,13 +155,18 @@ impl AutomationEditor {
                     after_when = *when;
                 }
                 EventTrigger::Finished { .. } => kept.push(trigger.clone()),
+                EventTrigger::IssueOpened => new_issue = true,
+                EventTrigger::PrOpened => new_pr = true,
             }
         }
+        let webhook = hook.is_some();
+        let hook = hook.unwrap_or_default();
         let (place, thread) = match spec.target {
             RunTarget::Worktree => (Where::Worktree, None),
             RunTarget::Project => (Where::Project, None),
             RunTarget::PullRequest => (Where::PullRequest, None),
             RunTarget::Thread(t) => (Where::Thread, Some(t)),
+            RunTarget::FreshSession(t) => (Where::FreshSession, Some(t)),
         };
         let name = input(spec.name.clone(), "Nightly dependency updates".into(), window, cx);
         let prompt = cx.new(|cx| {
@@ -161,7 +185,8 @@ impl AutomationEditor {
         let max_day = input(if spec.limits.max_runs_per_day == 0 { String::new() } else { spec.limits.max_runs_per_day.to_string() }, "No limit".into(), window, cx);
         let timeout = input(if spec.limits.timeout_minutes == 0 { String::new() } else { spec.limits.timeout_minutes.to_string() }, "Never".into(), window, cx);
         let grace = input(spec.limits.grace_minutes.to_string(), "0".into(), window, cx);
-        let schedule_inputs = [&time, &minute, &month_day, &every, &cron, &rule, &tz];
+        let date = input(builder.date.clone(), "2026-12-24".into(), window, cx);
+        let schedule_inputs = [&time, &minute, &month_day, &every, &cron, &rule, &tz, &date];
         let mut subscriptions: Vec<Subscription> = schedule_inputs
             .iter()
             .map(|state| {
@@ -206,6 +231,21 @@ impl AutomationEditor {
             pr: input(pr, "42".into(), window, cx),
             after,
             after_when,
+            new_issue,
+            new_pr,
+            hook_secret: input(hook.secret.clone(), "Optional: the key requests are signed with".into(), window, cx),
+            hook_filters: input(webhook::filters_text(&hook.filters), "body.action=opened; body.draft!=true".into(), window, cx),
+            hook_dedupe: input(hook.dedupe_key.clone(), "{{headers.x-github-delivery}}".into(), window, cx),
+            hook_coalesce: input(hook.coalesce_key.clone(), "{{body.ref}}".into(), window, cx),
+            hook_window: input(
+                if hook.coalesce_seconds == 0 { String::new() } else { hook.coalesce_seconds.to_string() },
+                webhook::DEFAULT_COALESCE_SECONDS.to_string().into(),
+                window,
+                cx,
+            ),
+            hook,
+            webhook,
+            date,
             place,
             thread,
             config: spec.config.clone(),
@@ -242,6 +282,7 @@ impl AutomationEditor {
         self.builder.cron = value(&self.cron);
         self.builder.rule = value(&self.rule);
         self.builder.tz = value(&self.tz);
+        self.builder.date = value(&self.date);
     }
 
     fn refresh_preview(&mut self, cx: &mut Context<Self>) {
@@ -290,6 +331,34 @@ impl AutomationEditor {
         if let Some(id) = self.after {
             triggers.push(Trigger::Event(EventTrigger::Finished { source: ChainSource::Automation(id), when: self.after_when }));
         }
+        if self.new_issue {
+            triggers.push(Trigger::Event(EventTrigger::IssueOpened));
+        }
+        if self.new_pr {
+            triggers.push(Trigger::Event(EventTrigger::PrOpened));
+        }
+        if self.webhook {
+            let secret = value(&self.hook_secret);
+            let window = value(&self.hook_window);
+            let coalesce_seconds = if window.is_empty() {
+                0
+            } else {
+                window.parse::<u32>().map_err(|_| "The coalescing window is a whole number of seconds.")?
+            };
+            let mut hook = WebhookTrigger {
+                filters: webhook::parse_filters(&value(&self.hook_filters))?,
+                dedupe_key: value(&self.hook_dedupe),
+                coalesce_key: value(&self.hook_coalesce),
+                coalesce_seconds,
+                ..self.hook.clone()
+            };
+            if !secret.is_empty() && hook.secret.is_empty() && hook.signature_header.is_empty() && hook.signature_prefix.is_empty() {
+                // GitHub's format unless the sender was set up otherwise.
+                hook.signature_prefix = "sha256=".into();
+            }
+            hook.secret = secret;
+            triggers.push(Trigger::Webhook(Box::new(hook)));
+        }
         triggers.extend(self.kept.iter().cloned());
         let minutes = |s: &Entity<InputState>, what: &str| -> Result<u32, String> {
             let text = value(s);
@@ -303,6 +372,7 @@ impl AutomationEditor {
             Where::Project => RunTarget::Project,
             Where::PullRequest => RunTarget::PullRequest,
             Where::Thread => RunTarget::Thread(self.thread.ok_or("Pick the thread runs continue.")?),
+            Where::FreshSession => RunTarget::FreshSession(self.thread.ok_or("Pick the thread runs post in.")?),
         };
         let name = value(&self.name);
         let prompt = self.prompt.read(cx).value().trim().to_owned();
@@ -442,7 +512,7 @@ impl AutomationEditor {
             .dropdown_caret(true)
             .dropdown_menu(move |mut menu, _, _| {
                 for (i, r) in Repeat::MENU.into_iter().enumerate() {
-                    if i == 6 || i == 8 {
+                    if i == 7 || i == 9 {
                         menu = menu.separator();
                     }
                     let view = view.clone();
@@ -494,6 +564,13 @@ impl AutomationEditor {
                         .child(Tab::new().label("minutes"))
                         .child(Tab::new().label("hours")),
                 );
+            }
+            Repeat::Once => {
+                row = row
+                    .child(muted("on", cx))
+                    .child(small_input(&self.date, 7.))
+                    .child(muted("at", cx))
+                    .child(small_input(&self.time, 4.5));
             }
             Repeat::Cron | Repeat::Rule | Repeat::Never => {}
         }
@@ -676,6 +753,49 @@ impl AutomationEditor {
                         .into_any_element()
                 }),
             ))
+            .child(with(check("event-new-issue", "A new issue is opened", self.new_issue, |t, v| t.new_issue = v, cx), None))
+            .child(with(check("event-new-pr", "A new pull request is opened", self.new_pr, |t, v| t.new_pr = v, cx), None))
+            .child(with(check("event-webhook", "A webhook is called", self.webhook, |t, v| t.webhook = v, cx), None))
+            .when(self.webhook, |el| el.child(self.render_webhook(cx)))
+    }
+
+    fn render_webhook(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let address = (!self.hook.token.is_empty()).then(|| super::hook_url(&self.hook.token));
+        let input = |state: &Entity<InputState>| Input::new(state).small();
+        let url_row = match address {
+            Some(url) => h_flex()
+                .gap_1()
+                .child(div().flex_1().min_w_0().truncate().text_xs().font_family(theme.mono_font_family.clone()).child(url.clone()))
+                .child(Clipboard::new("automation-hook-copy").value(url))
+                .into_any_element(),
+            None => help("The address is made when you save. Requests are POSTs; the prompt can use {{body.field}}, {{headers.name}} and {{query.name}}.", cx)
+                .into_any_element(),
+        };
+        v_flex()
+            .ml_6()
+            .gap_2()
+            .child(url_row)
+            .child(field("Signing secret", Some("Checks each request’s HMAC-SHA256 signature (GitHub’s X-Hub-Signature-256)."), input(&self.hook_secret), cx))
+            .child(field(
+                "Filters",
+                Some("Only requests that match all of them: field=value, field!=value, field^=prefix, field~one,two, field?"),
+                input(&self.hook_filters),
+                cx,
+            ))
+            .child(field("Ignore repeats of", Some("A retry with the same value within a week is dropped."), input(&self.hook_dedupe), cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_end()
+                    .child(div().flex_1().child(field(
+                        "Merge deliveries with the same",
+                        Some("They become one run with the newest request."),
+                        input(&self.hook_coalesce),
+                        cx,
+                    )))
+                    .child(div().w(rems(6.)).child(field("Within (s)", None, input(&self.hook_window), cx))),
+            )
     }
 
     fn render_where(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -687,6 +807,7 @@ impl AutomationEditor {
             Where::Project => "Runs work in the project folder itself, beside your own changes.",
             Where::PullRequest => "Runs started by a pull request event work on its branch; others get a new worktree.",
             Where::Thread => "Every run is a new message in the same thread, so the agent remembers earlier runs.",
+            Where::FreshSession => "Every run posts in the same thread but starts a fresh agent session, so earlier runs don’t weigh on it.",
         };
         let threads: Vec<(ThreadId, String)> = {
             let mut list: Vec<&Thread> = state.threads.values().filter(|t| !t.archived && (self.project.is_none() || t.project == self.project)).collect();
@@ -713,7 +834,7 @@ impl AutomationEditor {
                     .children(Where::ALL.iter().map(|w| Tab::new().label(w.label()))),
             )
             .child(div().text_xs().text_color(theme.muted_foreground).child(help))
-            .when(self.place == Where::Thread, |el| {
+            .when(matches!(self.place, Where::Thread | Where::FreshSession), |el| {
                 el.child(
                     h_flex().child(
                         Button::new("automation-thread").outline().small().label(thread_name).dropdown_caret(true).dropdown_menu(

@@ -178,6 +178,9 @@ pub enum Event {
     /// follows Settings › Agents). Ephemeral; the levels are in the
     /// snapshot.
     ProjectAccess { project: ProjectId, access: Option<Access> },
+    /// A request reached an automation's webhook (see
+    /// [`AutomationCommand::Deliveries`]).
+    WebhookDelivery(Box<WebhookDelivery>),
 }
 
 impl Event {
@@ -886,10 +889,19 @@ mod tests {
                 triggers: vec![
                     Trigger::Cron { expr: "0 2 * * *".into(), tz: "Europe/Bucharest".into() },
                     Trigger::Event(EventTrigger::ChecksFailed { mine: true }),
+                    Trigger::Once { at_ms: 99 },
+                    Trigger::Event(EventTrigger::PrOpened),
+                    Trigger::Webhook(Box::new(WebhookTrigger {
+                        token: "t".into(),
+                        filters: vec![WebhookFilter { path: "body.a".into(), op: FilterOp::In, value: "x,y".into() }],
+                        coalesce_seconds: 60,
+                        ..Default::default()
+                    })),
                 ],
+                target: RunTarget::FreshSession(ThreadId(2)),
                 ..Default::default()
             },
-            state: AutomationState { next_ms: vec![42, 0], ..Default::default() },
+            state: AutomationState { next_ms: vec![42, 0, 99, 0, 0], ..Default::default() },
             ..Default::default()
         };
         let run = AutomationRun {
@@ -902,6 +914,13 @@ mod tests {
             Event::AutomationUpserted(Box::new(automation)),
             Event::AutomationRun(Box::new(run)),
             Event::AutomationRemoved(AutomationId(3)),
+            Event::WebhookDelivery(Box::new(WebhookDelivery {
+                id: DeliveryId(5),
+                automation: AutomationId(3),
+                outcome: DeliveryOutcome::Filtered("Filter 1".into()),
+                run: Some(RunId(4)),
+                ..Default::default()
+            })),
         ] {
             assert!(event.is_durable());
             let env = Envelope { seq: 1, event };

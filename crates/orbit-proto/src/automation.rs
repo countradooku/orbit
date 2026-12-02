@@ -13,6 +13,10 @@ use bitcode::{Decode, Encode};
 use crate::ids::*;
 use crate::model::ThreadConfig;
 
+/// The port the webhook listener serves `/hooks/<token>` on (loopback
+/// unless `ORBIT_WEBHOOK_ADDR` says otherwise).
+pub const WEBHOOK_PORT: u16 = 7841;
+
 /// What the user set up. The engine owns [`AutomationState`].
 #[derive(Clone, Debug, Default, PartialEq, Encode, Decode)]
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
@@ -50,6 +54,19 @@ pub enum RunTarget {
     /// worktree for it, or the thread that already has it); a fresh
     /// worktree when the run has no pull request.
     PullRequest,
+    /// One thread, but every run starts a fresh agent session in it: the
+    /// agent doesn't see the earlier runs' messages.
+    FreshSession(ThreadId),
+}
+
+impl RunTarget {
+    /// The thread every run works in, if the target names one.
+    pub fn thread(self) -> Option<ThreadId> {
+        match self {
+            RunTarget::Thread(t) | RunTarget::FreshSession(t) => Some(t),
+            _ => None,
+        }
+    }
 }
 
 /// What starts a run.
@@ -66,12 +83,143 @@ pub enum Trigger {
     Interval { minutes: u32 },
     /// Something happened on the forge or in Orbit.
     Event(EventTrigger),
+    /// Once, at this time (Unix ms).
+    Once { at_ms: u64 },
+    /// An HTTP request to the hook's address (see [`WebhookTrigger`]).
+    Webhook(Box<WebhookTrigger>),
 }
 
 impl Trigger {
+    /// Whether the trigger is a time the scheduler arms.
     pub fn is_schedule(&self) -> bool {
-        !matches!(self, Trigger::Event(_))
+        matches!(self, Trigger::Cron { .. } | Trigger::Rule { .. } | Trigger::Interval { .. } | Trigger::Once { .. })
     }
+}
+
+/// A webhook: `POST /hooks/<token>` on the host's webhook address starts a
+/// run. The request is in the prompt as `{{body.field}}`,
+/// `{{headers.name}}`, `{{query.name}}`, `{{method}}` and `{{path}}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct WebhookTrigger {
+    /// The secret last segment of the hook's address. The engine makes one
+    /// when it is empty; rotating it makes the old address stop working.
+    pub token: String,
+    /// The HMAC-SHA256 key requests are signed with (empty: no check).
+    pub secret: String,
+    /// The header that carries the signature (`X-Hub-Signature-256`).
+    pub signature_header: String,
+    /// What comes before the signature in the header (`sha256=`).
+    pub signature_prefix: String,
+    /// Base64 instead of hex.
+    pub signature_base64: bool,
+    /// Every filter must match, or the delivery is dropped.
+    pub filters: Vec<WebhookFilter>,
+    /// A template (`{{headers.x-github-delivery}}`): a delivery whose key
+    /// was seen in the last seven days is a duplicate (empty: none).
+    pub dedupe_key: String,
+    /// A template: deliveries with the same key within `coalesce_seconds`
+    /// become one run, with the newest request (empty: none).
+    pub coalesce_key: String,
+    pub coalesce_seconds: u32,
+}
+
+/// A condition on a webhook request: `body.action equals opened`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct WebhookFilter {
+    /// `body.pull_request.draft`, `headers.x-github-event`, `query.ref`;
+    /// `body.labels[].name` looks at every element.
+    pub path: String,
+    pub op: FilterOp,
+    /// For [`FilterOp::In`], values separated by commas.
+    pub value: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum FilterOp {
+    #[default]
+    Equals,
+    NotEquals,
+    In,
+    StartsWith,
+    Exists,
+}
+
+/// An HTTP request to a hook, as the listener read it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct WebhookRequest {
+    pub method: String,
+    pub path: String,
+    /// Without the `?`.
+    pub query: String,
+    /// Names in lower case.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// What became of a webhook delivery.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum DeliveryOutcome {
+    /// A run was queued (the delivery's `run`).
+    #[default]
+    Accepted,
+    /// Held to merge with deliveries that follow (coalescing).
+    Held,
+    /// Merged into a run that was already held.
+    Coalesced,
+    /// Its dedupe key was seen before.
+    Duplicate,
+    /// A filter didn't match; which one.
+    Filtered(String),
+    /// The signature was missing or wrong.
+    BadSignature,
+    /// The automation is paused, or the delivery was too large; why.
+    Refused(String),
+}
+
+impl DeliveryOutcome {
+    /// The HTTP status the sender gets.
+    pub fn http_status(&self) -> u16 {
+        match self {
+            DeliveryOutcome::Accepted | DeliveryOutcome::Held | DeliveryOutcome::Coalesced => 202,
+            DeliveryOutcome::Duplicate | DeliveryOutcome::Filtered(_) => 200,
+            DeliveryOutcome::BadSignature => 401,
+            DeliveryOutcome::Refused(_) => 409,
+        }
+    }
+
+    /// A short word for logs and the sender.
+    pub fn label(&self) -> &'static str {
+        match self {
+            DeliveryOutcome::Accepted => "accepted",
+            DeliveryOutcome::Held => "held",
+            DeliveryOutcome::Coalesced => "coalesced",
+            DeliveryOutcome::Duplicate => "duplicate",
+            DeliveryOutcome::Filtered(_) => "filtered",
+            DeliveryOutcome::BadSignature => "bad_signature",
+            DeliveryOutcome::Refused(_) => "refused",
+        }
+    }
+}
+
+/// One request to a hook, for the delivery log.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct WebhookDelivery {
+    pub id: DeliveryId,
+    pub automation: AutomationId,
+    pub received_ms: u64,
+    pub outcome: DeliveryOutcome,
+    /// The run it started or joined.
+    pub run: Option<RunId>,
+    /// A hash of its dedupe key (empty: none).
+    pub dedupe: String,
+    /// `POST /hooks/…`, the body's size and its first characters.
+    pub summary: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -91,6 +239,10 @@ pub enum EventTrigger {
     /// One pull request until it is merged or closed: runs when its checks
     /// fail or a reviewer asks for changes, then the automation pauses.
     WatchPr { number: u64 },
+    /// A new issue was opened (any label).
+    IssueOpened,
+    /// A new pull request was opened.
+    PrOpened,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
@@ -333,6 +485,16 @@ pub enum AutomationCommand {
     /// A built-in recipe's spec for `project` on the agent `config`.
     /// Replies [`AutomationReply::Spec`].
     Recipe { id: String, project: Option<ProjectId>, config: ThreadConfig },
+    /// A request to the hook with this token (the webhook listener sends
+    /// it). Replies [`AutomationReply::Delivered`]; an unknown token is an
+    /// error.
+    Deliver { token: String, request: Box<WebhookRequest> },
+    /// Gives webhook trigger `trigger` a new token; the old address stops
+    /// working. Replies [`AutomationReply::Saved`].
+    RotateToken { id: AutomationId, trigger: u32 },
+    /// The newest webhook deliveries, newest first. Replies
+    /// [`AutomationReply::Deliveries`].
+    Deliveries { id: AutomationId, limit: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -342,4 +504,6 @@ pub enum AutomationReply {
     Run(RunId),
     Runs(Vec<AutomationRun>),
     Spec(Box<AutomationSpec>),
+    Delivered(Box<WebhookDelivery>),
+    Deliveries(Vec<WebhookDelivery>),
 }

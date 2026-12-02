@@ -162,7 +162,7 @@ const LINK_THREAD: Arg = arg("thread", Kind::Thread, "The thread; default: this 
 const KEY: Arg = pos("key", Kind::Str, "The issue (`42`, `ENG-123`, `PROJ-7`).");
 
 pub const AUTOMATION_EVENTS: &[&str] =
-    &["checks-failed", "my-checks-failed", "review-requested", "issue-labeled", "branch-pushed", "watch-pr", "after"];
+    &["checks-failed", "my-checks-failed", "review-requested", "issue-labeled", "branch-pushed", "watch-pr", "after", "new-issue", "new-pr", "webhook"];
 pub const CHAIN_WHEN: &[&str] = &["succeeded", "failed", "finished"];
 pub const TARGETS: &[&str] = &["worktree", "project", "pr"];
 pub const NOTIFY: &[&str] = &["always", "failures", "never"];
@@ -633,14 +633,17 @@ pub static SPECS: &[Spec] = &[
         details: "Starts an agent on a schedule (--cron, --rule, --every) or when something happens (--on). Each run is a \
                   thread: in a new worktree by default, in the project folder (--target project), in the pull request's \
                   branch (--target pr) or as a new message in one thread (--thread). The prompt can use {date}, {time}, \
-                  {branch}, {pr}, {issue}, {event}, {last_run_summary}, {project} and {name}. --recipe starts from a \
-                  built-in recipe; other options change it.",
+                  {branch}, {pr}, {issue}, {event}, {last_run_summary}, {project} and {name}; a webhook's prompt can \
+                  also use the request: {{body.field}}, {{headers.name}}, {{query.name}}. --at runs it once. --recipe \
+                  starts from a built-in recipe; other options change it.",
         tool: write("create_automation", "Create an automation"),
         examples: &[
             "orbit automation create --name \"Nightly deps\" --cron \"0 2 * * *\" --open-pr \"Update outdated dependencies\"",
             "orbit automation create --rule \"FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9\" --target project \"Standup for {date}\"",
             "orbit automation create --on my-checks-failed --target pr \"Fix the failing checks on {pr}\"",
             "orbit automation create --recipe triage-issues --label bug",
+            "orbit automation create --on webhook --secret s3cret --filter \"body.action=opened\" \"Triage {{body.issue.html_url}}\"",
+            "orbit automation create --at \"2026-12-24 09:00\" --target project \"Write the release notes\"",
         ],
         ..spec(
             &["automation", "create"],
@@ -662,6 +665,15 @@ pub static SPECS: &[Spec] = &[
                 arg("when", Kind::Choice(CHAIN_WHEN), "For --on after: which endings count.").default("succeeded"),
                 arg("target", Kind::Choice(TARGETS), "Where each run works; default: a new worktree."),
                 arg("thread", Kind::Thread, "Continue this thread on every run instead.").short('t'),
+                arg("fresh-session", Kind::Flag, "With --thread: start a fresh agent session in it on every run."),
+                arg("at", Kind::Str, "Run once at this local time (`2026-12-24 09:00`)."),
+                arg("secret", Kind::Str, "For --on webhook: check requests' HMAC-SHA256 signature with this key."),
+                arg("signature-header", Kind::Str, "For --on webhook: the header with the signature; default: X-Hub-Signature-256."),
+                arg("signature-prefix", Kind::Str, "For --on webhook: what comes before the signature (`sha256=`)."),
+                arg("filter", Kind::Str, "For --on webhook: only requests where a field matches (`body.action=opened`, `headers.x-github-event^=pull`, `body.draft!=true`, `body.ref~main,dev`, `body.issue?`); separate several with `;`."),
+                arg("dedupe", Kind::Str, "For --on webhook: a template whose value repeats only for retries (`{{headers.x-github-delivery}}`)."),
+                arg("coalesce", Kind::Str, "For --on webhook: deliveries with the same value of this template become one run (`{{body.ref}}`)."),
+                arg("coalesce-window", Kind::Duration, "For --coalesce: how long a run waits for more deliveries; default: 2m."),
                 arg("provider", Kind::Str, "The agent (`claude`, `codex`, or an instance id); default: your last used."),
                 arg("model", Kind::Str, "The model."),
                 arg("effort", Kind::Str, "Reasoning effort (`low`, `medium`, `high`…)."),
@@ -711,6 +723,21 @@ pub static SPECS: &[Spec] = &[
             "Show an automation's runs",
             &[AUTOMATION, arg("limit", Kind::Int, "At most this many (0 for all).").default("20")],
         )
+    },
+    Spec {
+        details: "Each request to an automation's webhook: when it came, what became of it (accepted, held, coalesced, \
+                  duplicate, filtered, bad signature, refused) and the run it started.",
+        tool: read("automation_deliveries", "An automation's webhook deliveries"),
+        ..spec(
+            &["automation", "deliveries"],
+            "Show an automation's webhook deliveries",
+            &[AUTOMATION, arg("limit", Kind::Int, "At most this many (0 for all).").default("20")],
+        )
+    },
+    Spec {
+        details: "Gives the automation's webhook a new address; the old one stops working at once.",
+        tool: write("rotate_automation_hook", "Rotate an automation's webhook address"),
+        ..spec(&["automation", "rotate-hook"], "Give a webhook a new address", &[AUTOMATION])
     },
     Spec {
         tool: read("search", "Search threads"),
@@ -1216,10 +1243,10 @@ mod tests {
     fn every_automation_command_is_an_mcp_tool() {
         let commands: Vec<&Spec> = SPECS.iter().filter(|s| s.path.first() == Some(&"automation")).collect();
         let names: Vec<&str> = commands.iter().map(|s| s.path[1]).collect();
-        assert_eq!(names, ["list", "show", "create", "run", "pause", "resume", "delete", "history"]);
+        assert_eq!(names, ["list", "show", "create", "run", "pause", "resume", "delete", "history", "deliveries", "rotate-hook"]);
         for spec in commands {
             let tool = spec.tool.as_ref().unwrap_or_else(|| panic!("{} has no tool", spec.name()));
-            assert_eq!(tool.read_only, matches!(spec.path[1], "list" | "show" | "history"), "{}", spec.name());
+            assert_eq!(tool.read_only, matches!(spec.path[1], "list" | "show" | "history" | "deliveries"), "{}", spec.name());
             assert_eq!(tool.destructive, spec.path[1] == "delete");
         }
         let create = find(&["automation", "create"]).unwrap();

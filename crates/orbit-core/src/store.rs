@@ -665,7 +665,10 @@ impl Store {
                 }
             }
             Event::SettingsChanged(settings) => self.settings = *settings,
-            event @ (Event::AutomationUpserted(_) | Event::AutomationRemoved(_) | Event::AutomationRun(_)) => {
+            event @ (Event::AutomationUpserted(_)
+            | Event::AutomationRemoved(_)
+            | Event::AutomationRun(_)
+            | Event::WebhookDelivery(_)) => {
                 self.automations.apply(event)
             }
             _ => {}

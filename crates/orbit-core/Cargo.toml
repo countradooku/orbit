@@ -44,8 +44,8 @@ jiff = "1"
 toml = "1"
 
 # SHA-256 names the macOS keychain item of a second Claude account
-# (`usage::claude`); already linked through rustls.
-[target.'cfg(target_os = "macos")'.dependencies]
+# (`usage::claude`), and HMAC-SHA256 checks webhook signatures
+# (`automations::webhook`); already linked through rustls.
 ring = "0.17"
 
 [dev-dependencies]

@@ -587,6 +587,25 @@ fn automations_are_created_run_paused_and_deleted_from_the_command_line() {
     assert_eq!(triage["agent"]["access"], "readonly", "the recipe's own access");
     assert_eq!(triage["recipe"], "triage-issues");
 
+    // A webhook with a signature check, a filter and a dedupe key; its
+    // address rotates.
+    let hook = h.json(
+        "automation create \"Triage {{body.issue.number}}\" --name Hook --target project --on webhook --secret s3 --filter \"body.action=opened;body.draft!=true\" --dedupe \"{{headers.x-github-delivery}}\"",
+        0,
+    );
+    let first = hook["triggers"][0].as_str().unwrap().to_owned();
+    assert!(first.starts_with("webhook http://") && first.contains("/hooks/"), "{first}");
+    assert_eq!(h.json("automation deliveries Hook", 0), json!([]));
+    let rotated = h.json("automation rotate-hook Hook", 0);
+    assert!(rotated["url"].as_str().unwrap().contains("/hooks/"), "{rotated}");
+    assert_ne!(format!("webhook {}", rotated["url"].as_str().unwrap()), first);
+    assert_eq!(h.json("automation rotate-hook Standup", 2)["code"], "usage");
+    assert_eq!(h.json("automation delete Hook", 0)["deleted"], true);
+    // Once, at a local time.
+    let once = h.json("automation create later --name Later --target project --at \"2999-01-01 09:00\"", 0);
+    assert!(once["triggers"][0].as_str().unwrap().starts_with("once "), "{once}");
+    assert_eq!(h.json("automation delete Later", 0)["deleted"], true);
+
     // Pause, resume, delete.
     assert_eq!(h.json(&format!("automation pause {id}"), 0)["paused"], true);
     assert_eq!(h.json("automation list", 0)[0]["paused"], true);

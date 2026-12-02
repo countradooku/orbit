@@ -103,6 +103,7 @@ pub fn plan(schedule: &Schedule, due_ms: u64, now_ms: u64, grace_ms: u64) -> Pla
             let n = (now_ms - due_ms) / every_ms;
             (due_ms + n * every_ms, (n + 1).min(MAX_COUNT as u64) as u32)
         }
+        Schedule::Once { .. } => (due_ms, 1),
         Schedule::Calendar { .. } => {
             let (mut newest, mut count) = (due_ms, 1u32);
             while count < MAX_COUNT {

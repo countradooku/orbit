@@ -15,11 +15,12 @@ mod editor;
 mod gallery;
 mod history;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::switch::Switch;
@@ -48,6 +49,9 @@ pub struct AutomationsView {
     starting: HashSet<AutomationId>,
     split: Entity<ResizableState>,
     scroll: UniformListScrollHandle,
+    /// Webhook deliveries read when an automation was selected; newer ones
+    /// arrive in the client state.
+    deliveries: HashMap<AutomationId, Vec<WebhookDelivery>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -77,6 +81,7 @@ impl AutomationsView {
             starting: HashSet::new(),
             split: cx.new(|_| ResizableState::default()),
             scroll: UniformListScrollHandle::new(),
+            deliveries: HashMap::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -91,7 +96,129 @@ impl AutomationsView {
         if self.selected.is_none() && !self.gallery {
             self.selected = self.ordered(cx).first().copied();
         }
+        if let Some(id) = self.selected {
+            self.load_deliveries(id, cx);
+        }
         cx.notify();
+    }
+
+    /// Reads an automation's webhook deliveries, when it has a webhook.
+    fn load_deliveries(&mut self, id: AutomationId, cx: &mut Context<Self>) {
+        let hooked = self
+            .app
+            .read(cx)
+            .state()
+            .automation(id)
+            .is_some_and(|a| a.spec.triggers.iter().any(|t| matches!(t, Trigger::Webhook(_))));
+        if !hooked {
+            return;
+        }
+        let task = self.app.update(cx, |app, cx| app.call(Command::Automation(AutomationCommand::Deliveries { id, limit: 20 }), cx));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Reply::Automation(AutomationReply::Deliveries(list))) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.deliveries.insert(id, list);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Gives the automation's webhook a new address, after asking.
+    fn confirm_rotate(&mut self, id: AutomationId, trigger: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let app = app.clone();
+            alert
+                .title("Give this webhook a new address?")
+                .description("The current address stops working at once. Update every service that calls it.")
+                .confirm()
+                .ok_text("New address")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    app.update(cx, |app, cx| app.run(Command::Automation(AutomationCommand::RotateToken { id, trigger }), window, cx));
+                    true
+                })
+        });
+    }
+
+    fn render_webhook(&self, id: AutomationId, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = self.app.read(cx).state();
+        let a = state.automation(id)?;
+        let live = state.webhook_deliveries.get(&id).cloned();
+        let (index, hook) = a.spec.triggers.iter().enumerate().find_map(|(i, t)| match t {
+            Trigger::Webhook(h) => Some((i as u32, h.clone())),
+            _ => None,
+        })?;
+        let theme = cx.theme().clone();
+        let url = hook_url(&hook.token);
+        let now = now_ms();
+        let seen = live.is_some();
+        let mut list: Vec<WebhookDelivery> = live.unwrap_or_default();
+        for d in self.deliveries.get(&id).into_iter().flatten() {
+            if !list.iter().any(|x| x.id == d.id) {
+                list.push(d.clone());
+            }
+        }
+        list.sort_by_key(|d| std::cmp::Reverse(d.received_ms));
+        list.truncate(10);
+        let mut notes = Vec::new();
+        if !hook.secret.is_empty() {
+            notes.push("signed".to_owned());
+        }
+        if !hook.filters.is_empty() {
+            notes.push(format!("filters: {}", orbit_core::automations::webhook::filters_text(&hook.filters)));
+        }
+        if !hook.dedupe_key.is_empty() {
+            notes.push(format!("repeats of {} ignored", hook.dedupe_key));
+        }
+        if !hook.coalesce_key.is_empty() {
+            notes.push(format!("same {} merged within {}s", hook.coalesce_key, hook.coalesce_seconds));
+        }
+        let rows = list.into_iter().map(|d| {
+            let (color, word) = match &d.outcome {
+                DeliveryOutcome::Accepted | DeliveryOutcome::Held | DeliveryOutcome::Coalesced => (theme.success, d.outcome.label()),
+                DeliveryOutcome::Duplicate | DeliveryOutcome::Filtered(_) => (theme.muted_foreground, d.outcome.label()),
+                DeliveryOutcome::BadSignature | DeliveryOutcome::Refused(_) => (theme.danger, d.outcome.label()),
+            };
+            let detail = match &d.outcome {
+                DeliveryOutcome::Filtered(why) | DeliveryOutcome::Refused(why) => why.clone(),
+                _ => d.summary.clone(),
+            };
+            h_flex()
+                .gap_3()
+                .text_xs()
+                .child(div().w(rems(5.5)).flex_none().text_color(theme.muted_foreground).child(format::relative_time(d.received_ms, now)))
+                .child(div().w(rems(6.)).flex_none().text_color(color).child(word.replace('_', " ")))
+                .child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(detail))
+        });
+        Some(
+            v_flex()
+                .gap_2()
+                .child(ui::section_label("Webhook", cx).px_0().pt_0())
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().flex_1().min_w_0().truncate().text_sm().font_family(theme.mono_font_family.clone()).child(url.clone()))
+                        .child(Clipboard::new("automation-hook-url").value(url))
+                        .child(
+                            Button::new("automation-hook-rotate")
+                                .ghost()
+                                .small()
+                                .label("New address…")
+                                .on_click(cx.listener(move |this, _, window, cx| this.confirm_rotate(id, index, window, cx))),
+                        ),
+                )
+                .when(!notes.is_empty(), |el| el.child(div().text_xs().text_color(theme.muted_foreground).child(notes.join(" · "))))
+                .child(ui::section_label("Recent deliveries", cx).px_0().pt_1())
+                .child(if self.deliveries.contains_key(&id) || seen {
+                    v_flex().gap_1().children(rows).into_any_element()
+                } else {
+                    div().text_xs().text_color(theme.muted_foreground).child("None yet: POST to the address to start a run.").into_any_element()
+                })
+                .into_any_element(),
+        )
     }
 
     fn ordered(&self, cx: &App) -> Vec<AutomationId> {
@@ -101,6 +228,7 @@ impl AutomationsView {
     pub fn select(&mut self, id: AutomationId, cx: &mut Context<Self>) {
         self.selected = Some(id);
         self.gallery = false;
+        self.load_deliveries(id, cx);
         if let Some(ix) = self.ordered(cx).iter().position(|a| *a == id) {
             self.scroll.scroll_to_item(ix, ScrollStrategy::Top);
         }
@@ -356,6 +484,7 @@ impl AutomationsView {
     }
 
     fn render_detail(&self, id: AutomationId, cx: &mut Context<Self>) -> AnyElement {
+        let webhook = self.render_webhook(id, cx);
         let state = self.app.read(cx).state();
         let Some(a) = state.automation(id).cloned() else { return div().into_any_element() };
         let theme = cx.theme().clone();
@@ -368,6 +497,10 @@ impl AutomationsView {
             RunTarget::Project => "the project folder".to_owned(),
             RunTarget::PullRequest => "the pull request’s branch".to_owned(),
             RunTarget::Thread(t) => format!("“{}”", state.threads.get(&t).map(thread_title).unwrap_or_else(|| "a deleted thread".into())),
+            RunTarget::FreshSession(t) => format!(
+                "“{}”, a fresh session each run",
+                state.threads.get(&t).map(thread_title).unwrap_or_else(|| "a deleted thread".into())
+            ),
         };
         let mut meta = Vec::new();
         if let Some(project) = project {
@@ -496,6 +629,7 @@ impl AutomationsView {
                     .child(header)
                     .children(note)
                     .child(schedule)
+                    .children(webhook)
                     .child(
                         v_flex()
                             .gap_2()
@@ -670,6 +804,11 @@ pub fn trigger_text(trigger: &Trigger, state: &ClientState) -> String {
         }
         other => orbit_core::automations::describe(other),
     }
+}
+
+/// A hook's address on this computer's webhook listener.
+pub fn hook_url(token: &str) -> String {
+    format!("http://{}/hooks/{token}", orbit_core::automations::listener::address())
 }
 
 /// A future time as a day and a time: `Today 09:00`, `Tomorrow 09:00`,
