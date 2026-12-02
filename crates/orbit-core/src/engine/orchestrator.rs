@@ -2068,7 +2068,7 @@ impl Orchestrator {
     /// are searched in memory; the rest are scanned from their logs on the
     /// blocking pool, so a search never stalls streaming.
     pub(crate) fn search(&mut self, query: String, limit: usize) -> Deferred {
-        let needle = query.trim().to_lowercase();
+        let needle = query.trim().to_owned();
         // Side chats are part of their parent's view, not results of their own.
         let mut threads: Vec<(ThreadId, u64)> = self.store.threads().filter(|t| !t.side).map(|t| (t.id, t.updated_ms)).collect();
         threads.sort_by_key(|(_, updated)| std::cmp::Reverse(*updated));
@@ -2091,7 +2091,7 @@ impl Orchestrator {
                         None => Store::scan_timeline(&dir, id).iter().filter_map(searchable).collect(),
                     };
                     for (item, text) in items {
-                        if let Some(excerpt) = excerpt(&text, &needle) {
+                        if let Some(excerpt) = super::search::excerpt(&text, &needle) {
                             hits.push(SearchHit { thread: id, item, excerpt });
                             if hits.len() >= limit {
                                 return Ok(Reply::SearchHits(hits));
@@ -2160,16 +2160,6 @@ fn title_from(text: &str) -> String {
 
 fn display_title(thread: &Thread) -> &str {
     if thread.title.is_empty() { "New thread" } else { &thread.title }
-}
-
-fn excerpt(text: &str, needle: &str) -> Option<String> {
-    let lower = text.to_lowercase();
-    let at = lower.find(needle)?;
-    // Map the byte offset in the lowercase copy back to a char position.
-    let char_at = lower[..at].chars().count();
-    let start = char_at.saturating_sub(40);
-    let snippet: String = text.chars().skip(start).take(needle.chars().count() + 80).collect();
-    Some(format!("{}{}", if start > 0 { "…" } else { "" }, snippet.trim()))
 }
 
 fn merge_file_change(files: &mut Vec<FileChange>, change: FileChange) {

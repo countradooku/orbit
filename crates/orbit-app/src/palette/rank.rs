@@ -116,6 +116,24 @@ pub fn substrings(needle: &str, text: &str) -> Vec<Range<usize>> {
     ranges
 }
 
+/// How a message search hit is highlighted and what the find bar searches
+/// when it is opened: the whole query where the excerpt holds it, else each
+/// word of it where a word starts (the engine matched the words apart), and
+/// the longest word for the find bar.
+pub fn message_ranges(query: &str, excerpt: &str) -> (Vec<Range<usize>>, String) {
+    let whole = substrings(query, excerpt);
+    if !whole.is_empty() || query.split_whitespace().nth(1).is_none() {
+        return (whole, query.trim().to_owned());
+    }
+    let starts_word = |at: usize| excerpt[..at].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+    let mut ranges: Vec<Range<usize>> =
+        query.split_whitespace().flat_map(|word| substrings(word, excerpt)).filter(|r| starts_word(r.start)).collect();
+    ranges.sort_by_key(|r| r.start);
+    ranges.dedup_by(|b, a| b.start < a.end);
+    let longest = query.split_whitespace().max_by_key(|w| w.chars().count()).unwrap_or_default().to_owned();
+    (ranges, longest)
+}
+
 // ── Memory ───────────────────────────────────────────────────────────────
 
 /// Rows remembered at most.
@@ -276,6 +294,19 @@ mod tests {
         memory.record("", "t:9", now);
         assert_eq!(memory.last_pick(""), None, "an empty query is not remembered");
         assert_eq!(memory.picks[0].key, "t:9", "but the pick counts");
+    }
+
+    #[test]
+    fn message_hits_found_by_words_highlight_each_word() {
+        let (ranges, find) = message_ranges("fix ci", "CI broke, fix it");
+        assert_eq!(ranges, vec![0..2, 10..13]);
+        assert_eq!(find, "fix");
+        // The whole query, when the excerpt has it.
+        let (ranges, find) = message_ranges("fix it", "CI broke, fix it");
+        assert_eq!(ranges, vec![10..16]);
+        assert_eq!(find, "fix it");
+        // Not inside a word.
+        assert_eq!(message_ranges("fix ci", "prefix, fix the CI").0, vec![8..11, 16..18]);
     }
 
     #[test]
