@@ -192,6 +192,38 @@ pub fn rank_links(query: &str, links: &[ThreadLink], limit: usize) -> Vec<Sugges
     scored.into_iter().take(limit).map(|(_, _, link)| Suggestion::Link(link.clone())).collect()
 }
 
+/// The project's pull requests for `query`, newest first: by number when
+/// it is digits (`#12` finds 12, 120, 1201), else by title, author or
+/// branch. Each is offered as a pull-request link.
+pub fn rank_pull_requests(query: &str, pulls: &[forge::PullRequest], limit: usize) -> Vec<Suggestion> {
+    let mut newest: Vec<&forge::PullRequest> = pulls.iter().collect();
+    newest.sort_by_key(|p| std::cmp::Reverse(p.number));
+    let picked: Vec<&forge::PullRequest> = if query.is_empty() {
+        newest.into_iter().take(limit).collect()
+    } else if query.chars().all(|c| c.is_ascii_digit()) {
+        newest.into_iter().filter(|p| p.number.to_string().starts_with(query)).take(limit).collect()
+    } else {
+        let scored = newest.into_iter().enumerate().filter_map(|(ix, p)| {
+            let haystack = format!("{} {} {}", p.title, p.author, p.head);
+            // Newer first among equal scores.
+            fuzzy::score(query, &haystack).map(|s| (s.saturating_mul(1_000).saturating_sub(ix as i32), p))
+        });
+        fuzzy::top(scored, limit)
+    };
+    picked
+        .into_iter()
+        .map(|p| {
+            Suggestion::Link(ThreadLink {
+                kind: LinkKind::PullRequest,
+                url: p.url.clone(),
+                key: format!("#{}", p.number),
+                title: p.title.clone(),
+                manual: false,
+            })
+        })
+        .collect()
+}
+
 /// A file match split for display: the name, and the folder it is in.
 pub fn split_path(path: &str) -> (&str, &str) {
     let trimmed = path.trim_end_matches('/');
@@ -249,6 +281,32 @@ mod tests {
         assert_eq!(names(""), vec!["compact", "pr-comments", "review"]);
         assert!(names("debug").is_empty(), "internal commands stay hidden");
         assert_eq!(names("summ"), vec!["compact"], "a description match still finds it");
+    }
+
+    #[test]
+    fn pull_requests_list_newest_first_and_filter_by_number_or_words() {
+        let pr = |number: u64, title: &str| forge::PullRequest {
+            number,
+            title: title.into(),
+            url: format!("https://x/pull/{number}"),
+            ..Default::default()
+        };
+        let pulls = [pr(7, "Fix the login redirect"), pr(120, "Speed up the parser"), pr(12, "Parser errors say where")];
+        let keys = |q: &str| {
+            rank_pull_requests(q, &pulls, 8)
+                .into_iter()
+                .map(|s| match s {
+                    Suggestion::Link(l) => l.key,
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(""), vec!["#120", "#12", "#7"], "newest first");
+        assert_eq!(keys("12"), vec!["#120", "#12"], "number prefix");
+        assert_eq!(keys("7"), vec!["#7"]);
+        assert_eq!(keys("parser").len(), 2, "words match titles");
+        assert_eq!(keys("login"), vec!["#7"]);
+        assert!(keys("zzz").is_empty());
     }
 
     #[test]

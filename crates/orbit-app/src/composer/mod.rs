@@ -257,6 +257,14 @@ pub struct Composer {
     _subscriptions: Vec<Subscription>,
     /// The stash's list is open above the box (`stash`).
     stash_open: bool,
+    /// The project's open pull requests for `#`, once asked for (newest
+    /// first when shown); `None` until the first answer.
+    pull_requests: Option<Vec<PullRequest>>,
+    /// The `#` list's fetch: waits a moment, so a `#` typed in passing
+    /// asks the host nothing.
+    pull_request_fetch: Option<Task<()>>,
+    /// Why the `#` list is empty (no host, signed out), from the last fetch.
+    pull_request_note: Option<SharedString>,
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -381,6 +389,9 @@ impl Composer {
             model_picker,
             _subscriptions: vec![input_sub, app_sub, draft_sub, key_sub],
             stash_open: false,
+            pull_requests: None,
+            pull_request_fetch: None,
+            pull_request_note: None,
         };
         composer._subscriptions.push(cx.on_release(|this, cx| this.flush_draft(cx)));
         crate::voice::register_composer(&composer.input, cx.weak_entity(), composer.voice_scope(), cx);
@@ -448,6 +459,8 @@ impl Composer {
         if self.project != project {
             self.project = project;
             self.files.clear();
+            self.pull_requests = None;
+            self.pull_request_fetch = None;
             crate::voice::set_scope(&self.input, self.voice_scope(), cx);
             cx.notify();
         }
@@ -602,7 +615,11 @@ impl Composer {
         let same_word = previous
             .as_ref()
             .is_some_and(|c| c.trigger.range.start == trigger.range.start && c.trigger.kind == trigger.kind);
-        let searching = trigger.kind == TriggerKind::Mention && self.search_files(&trigger.query, cx);
+        let searching = match trigger.kind {
+            TriggerKind::Mention => self.search_files(&trigger.query, cx),
+            TriggerKind::PullRequest => self.fetch_pull_requests(cx),
+            _ => false,
+        };
         let items = self.suggestions(&trigger, cx);
         let selected = if same_word { previous.map_or(0, |p| p.selected).min(items.len().saturating_sub(1)) } else { 0 };
         self.completion = Some(Completion { trigger, items, selected, searching });
@@ -637,6 +654,9 @@ impl Composer {
                 );
                 items.truncate(menu::MAX_ROWS);
                 items
+            }
+            TriggerKind::PullRequest => {
+                menu::rank_pull_requests(query, self.pull_requests.as_deref().unwrap_or_default(), menu::MAX_ROWS)
             }
             // A bare fence offers "no language" first, so Enter on it just
             // opens the block.
@@ -675,6 +695,63 @@ impl Composer {
                 items
             }
         }
+    }
+
+    /// The project `#` lists pull requests of: the thread's, or Home's pick.
+    fn pull_request_project(&self, cx: &App) -> Option<ProjectId> {
+        match self.thread_id() {
+            Some(id) => self.app.read(cx).state().threads.get(&id).and_then(|t| t.project),
+            None => self.project,
+        }
+    }
+
+    /// Asks the host for the project's open pull requests, once per
+    /// composer and after a short pause (the host serves a recent list
+    /// from its cache). Returns whether the list is on its way.
+    fn fetch_pull_requests(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pull_requests.is_some() || self.pull_request_fetch.is_some() {
+            return self.pull_request_fetch.is_some();
+        }
+        let Some(project) = self.pull_request_project(cx) else {
+            self.pull_request_note = Some("Pick a project to mention its pull requests.".into());
+            return false;
+        };
+        self.pull_request_fetch = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+            let Ok(task) = this.update(cx, |this, cx| {
+                let command = Command::Forge(ForgeCommand::PullRequests { project, filter: PrFilter::Open, refresh: false });
+                this.app.update(cx, |app, cx| app.call(command, cx))
+            }) else {
+                return;
+            };
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pull_request_fetch = None;
+                match result {
+                    Ok(Reply::Forge(ForgeReply::PullRequests(list))) => {
+                        this.pull_request_note = None;
+                        this.pull_requests = Some(list.items);
+                    }
+                    Ok(_) => this.pull_requests = Some(Vec::new()),
+                    Err(err) => {
+                        this.pull_request_note = Some(err.to_string().into());
+                        this.pull_requests = Some(Vec::new());
+                    }
+                }
+                let trigger = match this.completion.as_ref() {
+                    Some(c) if c.trigger.kind == TriggerKind::PullRequest => c.trigger.clone(),
+                    _ => return,
+                };
+                let items = this.suggestions(&trigger, cx);
+                if let Some(completion) = this.completion.as_mut() {
+                    completion.searching = false;
+                    completion.selected = completion.selected.min(items.len().saturating_sub(1));
+                    completion.items = items;
+                }
+                cx.notify();
+            });
+        }));
+        true
     }
 
     /// Asks the host for files matching `query`. Returns whether a search
@@ -1234,6 +1311,12 @@ impl Composer {
                     _ => format!("No skills match “{}”", completion.trigger.query).into(),
                 },
                 TriggerKind::Command => return None,
+                TriggerKind::PullRequest if completion.searching => "Finding pull requests…".into(),
+                TriggerKind::PullRequest => match &self.pull_request_note {
+                    Some(note) => note.clone(),
+                    None if completion.trigger.query.is_empty() => "No open pull requests".into(),
+                    None => format!("No open pull request matches “{}”", completion.trigger.query).into(),
+                },
                 TriggerKind::Fence => {
                     format!("No language matches “{}”; Esc keeps what you typed", completion.trigger.query).into()
                 }
