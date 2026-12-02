@@ -23,6 +23,35 @@ use crate::ui::StatusGlyph;
 /// At most this many tiles: past six a tile is too small to read.
 pub const MAX_TILES: usize = 6;
 
+/// Closed views remembered for Reopen closed view (`mod-shift-t`).
+pub const CLOSED_VIEWS: usize = 20;
+
+/// The threads whose views were closed, newest last, at most
+/// [`CLOSED_VIEWS`], each once.
+#[derive(Default, Debug)]
+pub struct ClosedViews(Vec<orbit_proto::ThreadId>);
+
+impl ClosedViews {
+    pub fn push(&mut self, id: orbit_proto::ThreadId) {
+        self.0.retain(|t| *t != id);
+        self.0.push(id);
+        if self.0.len() > CLOSED_VIEWS {
+            self.0.remove(0);
+        }
+    }
+
+    /// The newest closed view `open` can still show; those it can't are
+    /// dropped on the way.
+    pub fn pop(&mut self, open: impl Fn(orbit_proto::ThreadId) -> bool) -> Option<orbit_proto::ThreadId> {
+        while let Some(id) = self.0.pop() {
+            if open(id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+}
+
 /// Below this window width, five or six tiles stack in two columns.
 const WIDE: f32 = 1500.;
 
@@ -148,6 +177,26 @@ pub fn tile(
         .bg(theme.background)
         .child(bar)
         .child(div().flex_1().min_h_0().child(view.clone()))
+}
+
+#[cfg(test)]
+mod closed_tests {
+    use super::{CLOSED_VIEWS, ClosedViews};
+    use orbit_proto::ThreadId;
+
+    #[test]
+    fn closed_views_reopen_newest_first_and_skip_the_gone() {
+        let mut closed = ClosedViews::default();
+        for n in 1..=25 {
+            closed.push(ThreadId(n));
+        }
+        closed.push(ThreadId(10));
+        assert_eq!(closed.0.len(), CLOSED_VIEWS);
+        assert_eq!(closed.pop(|_| true), Some(ThreadId(10)), "closed again: newest");
+        assert_eq!(closed.pop(|id| id != ThreadId(25)), Some(ThreadId(24)), "a deleted one is skipped");
+        assert_eq!(closed.pop(|_| false), None);
+        assert_eq!(closed.pop(|_| true), None, "and dropped");
+    }
 }
 
 #[cfg(test)]

@@ -179,6 +179,9 @@ pub struct Orchestrator {
     /// Stands in for the clock when [`Self::recover`] dates cut-off turns,
     /// in tests.
     pub(crate) restart_clock: Option<u64>,
+    /// Thread preferences, tags, arranged order and auto-settle
+    /// (`engine/lifecycle.rs`).
+    pub(crate) lifecycle: super::lifecycle::LifecycleState,
 }
 
 pub type CommandResult = Result<Reply, String>;
@@ -227,6 +230,7 @@ impl Orchestrator {
         let plugins = super::plugins::PluginRuntime::open(store.dir());
         let providers_extra = super::providers::ProvidersExtra::open(store.dir());
         let workspaces = super::workspaces::WorkspacesState::open(store.dir());
+        let lifecycle = super::lifecycle::LifecycleState::open(store.dir());
         let mut orchestrator = Self {
             store,
             bus: Bus::new(),
@@ -261,6 +265,7 @@ impl Orchestrator {
             providers_extra,
             probes,
             restart_clock: None,
+            lifecycle,
         };
         orchestrator.plugins_start();
         orchestrator
@@ -532,6 +537,7 @@ impl Orchestrator {
             quota: Box::new(self.usage_board()),
             plugins: Box::new(self.plugins.host.state()),
             project_access: self.project_access_snapshot(),
+            threads_state: Box::new(self.threads_snapshot()),
             ..self.store.snapshot(self.providers.clone())
         }
     }
@@ -613,6 +619,7 @@ impl Orchestrator {
         self.maintenance_tick(Instant::now());
         self.awake_tick(Instant::now());
         self.providers_tick();
+        self.lifecycle_tick(Instant::now());
         if self.last_persist.elapsed() >= STREAM_PERSIST && !self.dirty.is_empty() {
             for (thread, id) in std::mem::take(&mut self.dirty) {
                 if let Some(item) = self.item(thread, id) {
@@ -906,6 +913,7 @@ impl Orchestrator {
             Command::CloseSideChat { thread } => self.close_side_chat(thread),
             Command::TurnPrompts { thread } => self.turn_prompts(thread),
             Command::ReorderProjects { order } => self.reorder_projects(&order),
+            Command::Threads(command) => self.threads_command(command),
             // Its slow work finishes on the engine thread, which blocking
             // here would hold: it runs in a task as `handle` would run it,
             // and what it finds arrives as `Event::ProvidersState`. With no
@@ -1037,12 +1045,20 @@ impl Orchestrator {
     /// main checkout's HEAD).
     /// The setup script then runs in a terminal (`workspaces/worktrees.rs`).
     pub(crate) fn create_worktree_from(&mut self, thread: ThreadId, project: Project, base: Option<String>) {
-        self.spawn_worktree(thread, project, worktree_branch(thread), base, None);
+        let branch = self.new_branch_name(thread);
+        self.spawn_worktree(thread, project, branch, base, None);
     }
 
     pub(crate) fn patch_thread(&mut self, id: ThreadId, patch: ThreadPatch) -> CommandResult {
-        if self.store.thread(id).is_none() {
+        let Some(was) = self.store.thread(id).cloned() else {
             return Err("That thread no longer exists.".into());
+        };
+        // A snooze picked from a menu that sat open past its time is
+        // reported, not dropped without a word.
+        if let Some(Some(until)) = patch.snooze_until
+            && until <= now_ms()
+        {
+            return Err("That time has already passed. Pick a later one.".into());
         }
         let config = patch.config.clone();
         let previous = self.store.thread(id).map(|t| t.config.clone()).unwrap_or_default();
@@ -1081,6 +1097,9 @@ impl Orchestrator {
         // Settling or archiving may let the worktree go (cleanup policies).
         if patch.settled == Some(true) || patch.archived == Some(true) {
             self.worktree_policy_check(id);
+        }
+        if patch.settled == Some(true) && was.settled_ms.is_none() {
+            self.after_settle(id);
         }
         // Side chats are archived and brought back with their thread.
         if let Some(archived) = patch.archived {
@@ -1146,6 +1165,7 @@ impl Orchestrator {
         self.open.remove(&id);
         self.unwatch_workspace(id);
         self.thread_removed(id);
+        self.lifecycle_thread_removed(id);
         self.dirty.retain(|(t, _)| *t != id);
         self.emit(Event::ThreadRemoved(id));
         if let Err(err) = self.store.collect_garbage() {
@@ -1302,7 +1322,7 @@ impl Orchestrator {
         };
         self.put_item(thread_id, item);
         if thread.title.is_empty() {
-            let title = title_from(&text);
+            let title = title_for(&text, &attachments);
             self.note_seeded_title(thread_id, title.clone());
             self.update_thread(thread_id, |t| t.title = title);
         }
@@ -2162,6 +2182,22 @@ pub fn prompt_uuid(item: ItemId) -> String {
 /// the id is mixed before it is cut to six hex digits.
 pub(crate) fn worktree_branch(thread: ThreadId) -> String {
     format!("orbit/{:06x}", thread.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40)
+}
+
+/// A thread's first title: the first line of its first message, or for a
+/// message of attachments only, what was attached.
+fn title_for(text: &str, attachments: &[Attachment]) -> String {
+    if !text.trim().is_empty() {
+        return title_from(text);
+    }
+    let images = attachments.iter().filter(|a| a.mime.starts_with("image/")).count();
+    match (attachments, images) {
+        ([], _) => title_from(text),
+        ([_], 1) => "Attached image".to_owned(),
+        ([one], _) => title_from(&format!("File: {}", one.name)),
+        (all, n) if n == all.len() => format!("Attached {n} images"),
+        (all, _) => format!("Attached {} files", all.len()),
+    }
 }
 
 fn title_from(text: &str) -> String {

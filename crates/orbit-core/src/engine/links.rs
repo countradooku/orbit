@@ -312,6 +312,11 @@ impl Orchestrator {
 
     // ── Watching ─────────────────────────────────────────────────────────
 
+    /// Whether a pull request of this thread is watched.
+    pub(crate) fn watches_any(&mut self, thread: ThreadId) -> bool {
+        self.watched().iter().any(|(t, _)| *t == thread)
+    }
+
     fn watched(&mut self) -> &mut BTreeSet<(ThreadId, String)> {
         if self.forge.links.watched.is_none() {
             self.forge.links.watched = Some(load_watch(&self.store.dir().join(WATCH_FILE)));
@@ -434,10 +439,18 @@ impl Orchestrator {
                 self.set_watch(thread, url, false);
             }
         }
+        let finished = changes.iter().find_map(|c| match c {
+            Change::Merged => Some(true),
+            Change::Closed => Some(false),
+            _ => None,
+        });
         if let Some(text) = wake_message(forge, pr, changes, logs)
             && let Err(e) = self.send(thread, text, Vec::new(), false)
         {
             log::warn!("couldn’t wake the agent about {name}: {e}");
+        }
+        if let Some(merged) = finished {
+            self.settle_after_pull_request(thread, merged);
         }
     }
 }

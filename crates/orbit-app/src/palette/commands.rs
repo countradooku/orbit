@@ -171,6 +171,7 @@ pub fn all(ctx: &Ctx) -> Vec<Def> {
         action("Next thread", IconName::ArrowDown, "", NextThread),
         action("Previous thread", IconName::ArrowUp, "", PreviousThread),
         action("Show or hide the sidebar", IconName::PanelLeft, "toggle", ToggleSidebar),
+        action("Reset sidebar width", IconName::PanelLeft, "sidebar size default narrow wide", ResetSidebarWidth),
         Def { keys: Some(Box::new(ChangeTheme)), ..submenu("Change theme…", IconName::Palette, "appearance dark light mode color colour", Page::Themes) },
         action("Cycle appearance", Lucide::Monitor, "color scheme dark light system mode toggle", CycleAppearance),
         action("Theme editor…", Lucide::Paintbrush, "custom theme colors create edit import vs code", ToggleThemeEditor),

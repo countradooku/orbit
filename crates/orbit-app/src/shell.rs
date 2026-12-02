@@ -80,6 +80,9 @@ struct KeymapNote;
 pub struct Workspace {
     app: Entity<AppState>,
     route: Route,
+    /// The project of the thread on show, as last seen: where to go when
+    /// it is deleted.
+    route_project: Option<Option<ProjectId>>,
     history: Vec<ThreadId>,
     /// Back and forward (`crate::nav_history`).
     nav: crate::nav_history::NavHistory<Route>,
@@ -103,6 +106,8 @@ pub struct Workspace {
     shown_threads: Vec<ThreadId>,
     /// Tiles from least to most recently focused, to pick one to replace.
     tile_recency: Vec<ThreadId>,
+    /// Tiles closed, for Reopen closed view.
+    closed_views: tiles::ClosedViews,
     maximized: bool,
     tile_focus: HashMap<ThreadId, Subscription>,
     focus: FocusHandle,
@@ -139,9 +144,22 @@ impl Workspace {
         let teams = cx.new(|cx| crate::teams::TeamsPage::new(app.clone(), weak.clone(), window, cx));
         let usage = cx.new(|cx| crate::usage::page::UsageView::new(app.clone(), weak.clone(), cx));
         let split = cx.new(|_| ResizableState::default());
+        // The sidebar's width is kept as it is dragged (Reset sidebar width
+        // in the palette puts the default back).
+        let width_sub = cx.subscribe(&split, |this: &mut Self, split, _: &gpui_kit::component::resizable::ResizablePanelEvent, cx| {
+            if !this.sidebar_open {
+                return;
+            }
+            let Some(width) = split.read(cx).sizes().first().map(|w| f32::from(*w)) else { return };
+            let width = width.clamp(prefs::SIDEBAR_MIN, prefs::SIDEBAR_MAX).round();
+            if prefs::get(cx).sidebar_width != Some(width) {
+                prefs::update(cx, |p| p.sidebar_width = Some(width));
+            }
+        });
         let plugin_dock = cx.new(|_| crate::plugins::dock::PluginDock::new(app.clone()));
         let plugin_split = cx.new(|_| ResizableState::default());
         let subs = vec![
+            width_sub,
             cx.observe_window_appearance(window, |_, window, cx| {
                 if settings::get(cx).appearance.mode == ColorMode::System {
                     settings::reapply_appearance(window, cx);
@@ -178,11 +196,21 @@ impl Workspace {
                     for id in gone {
                         this.remove_tile(id, window, cx);
                     }
-                    if let Route::Thread(id) = this.route
-                        && !app.read(cx).state().threads.contains_key(&id)
-                    {
-                        this.threads.retain(|(t, _)| *t != id);
-                        this.route = Route::Home;
+                    if let Route::Thread(id) = this.route {
+                        let state = app.read(cx).state();
+                        match state.threads.get(&id) {
+                            Some(thread) => this.route_project = Some(thread.project),
+                            None => {
+                                // A deleted thread gives way to the newest
+                                // active one of its project, else Home.
+                                let next = this.route_project.and_then(|project| successor(state, project));
+                                this.threads.retain(|(t, _)| *t != id);
+                                this.route = Route::Home;
+                                if let Some(next) = next {
+                                    this.navigate(Route::Thread(next), window, cx);
+                                }
+                            }
+                        }
                     }
                 }
                 this.observe_attention(window, cx);
@@ -236,6 +264,7 @@ impl Workspace {
         Self {
             app,
             route: Route::Home,
+            route_project: None,
             history: Vec::new(),
             nav: Default::default(),
             sidebar,
@@ -254,6 +283,7 @@ impl Workspace {
             tiles: Vec::new(),
             shown_threads: Vec::new(),
             tile_recency: Vec::new(),
+            closed_views: Default::default(),
             maximized: false,
             tile_focus: HashMap::new(),
             focus,
@@ -555,8 +585,9 @@ impl Workspace {
         let state = self.app.read(cx).state();
         // A side chat is on screen when its thread is; only its requests
         // notify (its answers show in the thread's panel).
+        // Threads with a hidden tag (Settings › Threads) are muted too.
         let notes = self.tracker.observe(state.threads.values(), &prefs, |id| {
-            active && visible.contains(&crate::inbox::destination(state, id).0)
+            state.threads_state.hidden(id) || (active && visible.contains(&crate::inbox::destination(state, id).0))
         });
         let notes = side_chat_notes(notes, state);
         let waiting = InboxView::waiting(state);
@@ -1031,11 +1062,31 @@ impl Workspace {
         if let Route::Thread(id) = self.route
             && self.tiles.contains(&id)
         {
+            self.closed_views.push(id);
             self.remove_tile(id, window, cx);
         }
     }
 
+    /// The newest closed tile that still exists, beside the thread on show.
+    fn reopen_closed_view(&mut self, _: &ReopenClosedView, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.app.read(cx).state();
+        let Some(id) = self.closed_views.pop(|id| state.threads.get(&id).is_some_and(|t| !t.archived)) else { return };
+        match self.route {
+            Route::Thread(current) if current != id => self.open_beside(id, window, cx),
+            _ => self.navigate(Route::Thread(id), window, cx),
+        }
+    }
+
     fn close_other_tiles(&mut self, _: &CloseOtherTiles, _: &mut Window, cx: &mut Context<Self>) {
+        let current = match self.route {
+            Route::Thread(id) => Some(id),
+            _ => None,
+        };
+        for id in self.tiles.clone() {
+            if Some(id) != current {
+                self.closed_views.push(id);
+            }
+        }
         self.tiles.clear();
         self.tile_recency.clear();
         self.tile_focus.clear();
@@ -1428,7 +1479,28 @@ impl Workspace {
     }
 
     fn archive_thread(&mut self, _: &ArchiveThread, window: &mut Window, cx: &mut Context<Self>) {
-        self.patch_current(|t| ThreadPatch { archived: Some(!t.archived), ..Default::default() }, window, cx);
+        let Some(thread) = self.current_thread(cx) else { return };
+        if thread.archived {
+            self.patch_current(|_| ThreadPatch { archived: Some(false), ..Default::default() }, window, cx);
+        } else {
+            thread_menu::archive(&self.app, vec![thread], window, cx);
+        }
+    }
+
+    fn reset_sidebar_width(&mut self, _: &ResetSidebarWidth, window: &mut Window, cx: &mut Context<Self>) {
+        prefs::update(cx, |p| p.sidebar_width = None);
+        if self.sidebar_open {
+            self.split.update(cx, |split, cx| split.resize_panel(0, px(prefs::SIDEBAR_WIDTH), window, cx));
+        }
+    }
+
+    fn copy_thread_reference(&mut self, _: &CopyThreadReference, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.current_thread(cx) else { return };
+        let text = thread_menu::reference(&thread);
+        let note = if text.starts_with("orbit://") { "Copied the thread’s link." } else { "Copied the pull request’s link." };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        use gpui_kit::component::WindowExt as _;
+        window.push_notification(gpui_kit::component::notification::Notification::info(note), cx);
     }
 
     /// Next or previous in the sidebar's own order, so the keys walk the
@@ -1788,8 +1860,8 @@ impl Render for Workspace {
                         })
                         .child(
                             resizable_panel()
-                                .size(px(272.))
-                                .size_range(px(208.)..px(440.))
+                                .size(px(prefs::get(cx).sidebar_width()))
+                                .size_range(px(prefs::SIDEBAR_MIN)..px(prefs::SIDEBAR_MAX))
                                 .visible(self.sidebar_open)
                                 .child(self.sidebar.clone()),
                         )
@@ -1880,6 +1952,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::next_attention))
             .on_action(cx.listener(Self::rename_thread))
             .on_action(cx.listener(Self::settle_thread))
+            .on_action(cx.listener(Self::copy_thread_reference))
+            .on_action(cx.listener(Self::reset_sidebar_width))
             .on_action(cx.listener(Self::pin_thread))
             .on_action(cx.listener(Self::copy_reference))
             .on_action(cx.listener(Self::copy_pr_number))
@@ -1888,6 +1962,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_thread_beside))
             .on_action(cx.listener(Self::close_tile))
             .on_action(cx.listener(Self::close_other_tiles))
+            .on_action(cx.listener(Self::reopen_closed_view))
             .on_action(cx.listener(Self::maximize_tile))
             .on_action(cx.listener(|this, _: &FocusTileLeft, window, cx| this.focus_tile_toward(Direction::Left, window, cx)))
             .on_action(cx.listener(|this, _: &FocusTileRight, window, cx| this.focus_tile_toward(Direction::Right, window, cx)))
@@ -2138,8 +2213,44 @@ fn ask_quit(window: &mut Window, cx: &mut App, stopping: Vec<Stopping>) {
     });
 }
 
+/// The newest active thread of `project` (`None`: threads without one):
+/// where the view goes after the thread on show is deleted.
+fn successor(state: &orbit_net::state::ClientState, project: Option<ProjectId>) -> Option<ThreadId> {
+    state
+        .threads
+        .values()
+        .filter(|t| t.project == project && !t.archived && !t.side && t.settled_ms.is_none())
+        .max_by_key(|t| (t.updated_ms, t.id))
+        .map(|t| t.id)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_deleted_thread_gives_way_to_the_newest_active_one_of_its_project() {
+        use orbit_proto::*;
+        let mut state = orbit_net::state::ClientState::default();
+        let thread = |id: u64, project: Option<u64>, updated_ms: u64| Thread {
+            id: ThreadId(id),
+            project: project.map(ProjectId),
+            updated_ms,
+            ..Default::default()
+        };
+        for t in [
+            thread(1, Some(7), 10),
+            thread(2, Some(7), 30),
+            Thread { settled_ms: Some(1), ..thread(3, Some(7), 50) },
+            Thread { archived: true, ..thread(4, Some(7), 60) },
+            thread(5, Some(8), 90),
+            thread(6, None, 5),
+        ] {
+            state.threads.insert(t.id, t);
+        }
+        assert_eq!(super::successor(&state, Some(ProjectId(7))), Some(ThreadId(2)));
+        assert_eq!(super::successor(&state, None), Some(ThreadId(6)));
+        assert_eq!(super::successor(&state, Some(ProjectId(9))), None);
+    }
+
     use orbit_net::state::ClientState;
     use orbit_proto::{Thread, ThreadId};
 

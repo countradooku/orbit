@@ -401,6 +401,36 @@ impl Orchestrator {
     }
 
     /// A thread was deleted: its terminals close with it, awake or asleep.
+    /// Closes the thread's terminals that run nothing (a shell at its
+    /// prompt); a terminal busy with a program is left alone. How many
+    /// closed.
+    pub(crate) fn host_close_idle(&mut self, thread: ThreadId) -> usize {
+        let mut terms: Vec<TermId> = self
+            .host
+            .sessions
+            .keys()
+            .copied()
+            .filter(|t| self.session_thread(*t) == Some(thread) && !self.terminal_working(*t))
+            .collect();
+        terms.sort();
+        for term in &terms {
+            self.host_terminal_closed(*term);
+            self.terminals.close(*term);
+            self.status_terminal_closed(*term);
+        }
+        terms.len()
+    }
+
+    /// Whether one of the thread's terminals runs a program.
+    pub(crate) fn host_thread_busy(&self, thread: ThreadId) -> bool {
+        self.host.sessions.keys().any(|t| self.session_thread(*t) == Some(thread) && self.terminal_working(*t))
+    }
+
+    /// A program or an agent runs in the terminal.
+    fn terminal_working(&self, term: TermId) -> bool {
+        self.terminals.busy(term) || self.status.terminals.get(&term).is_some_and(|w| w.agent().is_some())
+    }
+
     pub(crate) fn host_thread_deleted(&mut self, thread: ThreadId) {
         let mut terms: Vec<TermId> =
             self.host.sessions.keys().copied().filter(|t| self.session_thread(*t) == Some(thread)).collect();

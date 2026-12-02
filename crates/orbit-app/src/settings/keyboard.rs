@@ -68,6 +68,7 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
             ("RenameThread", "Rename"),
             ("SettleThread", "Settle"),
             ("PinThread", "Pin or unpin"),
+            ("CopyThreadReference", "Copy thread or pull request link"),
             ("OpenBeside", "Open beside, as a tile"),
             ("UndoLast", "Undo the last settle, snooze or archive"),
             ("CopyReference", "Copy the pull request’s or thread’s link"),
@@ -113,6 +114,8 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
         "Sidebar",
         &[
             ("ToggleSidebar", "Show or hide the sidebar"),
+            ("ResetSidebarWidth", "Reset sidebar width"),
+            ("ReopenClosedView", "Reopen a closed tile"),
             ("NextRow", "Next row"),
             ("PreviousRow", "Previous row"),
             ("ShowRowMenu", "The row’s menu"),

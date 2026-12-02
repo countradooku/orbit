@@ -136,7 +136,10 @@ impl Orchestrator {
     /// [`Command::GenerateText`].
     pub(crate) fn generate_text(&mut self, thread: Option<ThreadId>, task: TextTask, input: String) -> Deferred {
         let settings = self.source_control().text.clone();
-        let prompt = styled_prompt(&task, &input, &settings);
+        let prompt = match (&task, thread) {
+            (TextTask::ThreadTitle, Some(thread)) => self.title_prompt(thread, &input, &settings),
+            _ => styled_prompt(&task, &input, &settings),
+        };
         let future = self.write_with(thread, task_kind(&task), prompt, &settings);
         Box::pin(async move {
             match future.await? {
@@ -144,6 +147,13 @@ impl Orchestrator {
                 other => Ok(other),
             }
         })
+    }
+
+    /// The title prompt for `thread`, with the title instructions of its
+    /// project or host (Settings › Threads).
+    fn title_prompt(&self, thread: ThreadId, input: &str, settings: &TextGenSettings) -> String {
+        let project = self.store.thread(thread).and_then(|t| t.project);
+        with_title_instructions(styled_prompt(&TextTask::ThreadTitle, input, settings), self.thread_prefs().title_instructions_for(project))
     }
 
     /// Remembers the title seeded from the first message, so a generated
@@ -171,7 +181,7 @@ impl Orchestrator {
         if settings.backend == TextBackend::Agent && settings.own_model(TextTaskKind::ThreadTitle).is_empty() && self.text_launch(Some(thread)).is_none() {
             return;
         }
-        let prompt = styled_prompt(&TextTask::ThreadTitle, &conversation, &settings);
+        let prompt = self.title_prompt(thread, &conversation, &settings);
         let future = self.write_with(Some(thread), Some(TextTaskKind::ThreadTitle), prompt, &settings);
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {
@@ -191,11 +201,16 @@ impl Orchestrator {
         if title.is_empty() {
             return;
         }
+        let mut named = false;
         self.update_thread(thread, |t| {
             if t.title == seed {
                 t.title = title;
+                named = true;
             }
         });
+        if named {
+            self.name_branch_after_title(thread);
+        }
     }
 }
 
@@ -341,6 +356,15 @@ pub fn styled_prompt(task: &TextTask, input: &str, settings: &TextGenSettings) -
     }
 }
 
+/// A title prompt with the user's own instructions added.
+pub fn with_title_instructions(prompt: String, instructions: &str) -> String {
+    let instructions = instructions.trim();
+    if instructions.is_empty() {
+        return prompt;
+    }
+    format!("{prompt}\n\nThe user's instructions for titles, followed where they don't conflict with the above:\n<instructions>\n{instructions}\n</instructions>")
+}
+
 /// The prompt for a task.
 pub fn task_prompt(task: &TextTask, input: &str) -> String {
     let input = cut(input, TASK_INPUT);
@@ -480,6 +504,14 @@ mod tests {
         s.set_own_model(TextTaskKind::BranchName, "");
         assert_eq!(s.model_for(TextTaskKind::BranchName), "gpt-4.1");
         assert_eq!(task_kind(&TextTask::Custom { instructions: String::new() }), None);
+    }
+
+    #[test]
+    fn title_instructions_are_added_only_when_given() {
+        let base = task_prompt(&TextTask::ThreadTitle, "User: hi");
+        assert_eq!(with_title_instructions(base.clone(), "  "), base);
+        let with = with_title_instructions(base.clone(), "Start with the ticket key.");
+        assert!(with.starts_with(&base) && with.contains("<instructions>\nStart with the ticket key.\n</instructions>"), "{with}");
     }
 
     #[test]

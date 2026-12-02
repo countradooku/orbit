@@ -126,6 +126,13 @@ gpui_kit::actions!(
         /// Hides the thread's right-hand panels (files, preview), or brings
         /// back the ones hidden.
         ToggleRightPanel,
+        /// Copies the current thread's pull request address, or its
+        /// `orbit://` link when it has none.
+        CopyThreadReference,
+        /// Puts the sidebar back to its default width.
+        ResetSidebarWidth,
+        /// Opens the latest closed tile again (up to 20 back).
+        ReopenClosedView,
     ]
 );
 
@@ -257,6 +264,7 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("space", ActivateRow, ON_ROW),
         // Tiles.
         bind("mod-w", CloseTile, IN_TILES),
+        bind("mod-shift-t", ReopenClosedView, IN_WORKSPACE),
         bind("mod-alt-enter", MaximizeTile, IN_TILES),
         bind("mod-alt-left", FocusTileLeft, IN_TILES),
         bind("mod-alt-right", FocusTileRight, IN_TILES),

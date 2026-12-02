@@ -632,6 +632,7 @@ impl Store {
             plugins: Default::default(),
             // Kept by the engine beside the log (`engine/workspaces/access.rs`).
             project_access: Vec::new(),
+            threads_state: Default::default(),
         }
     }
 

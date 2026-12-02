@@ -13,6 +13,7 @@ mod diffs;
 mod git_actions;
 mod history;
 mod host;
+mod lifecycle;
 mod maintenance;
 mod providers;
 mod restart;
@@ -24,7 +25,7 @@ mod workspaces;
 mod worktrees;
 mod usage;
 mod projects;
-mod lifecycle;
+mod thread_lifecycle;
 mod textgen;
 
 /// A fake agent whose behavior is chosen by the prompt text:

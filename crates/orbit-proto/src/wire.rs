@@ -82,6 +82,9 @@ pub struct Snapshot {
     /// [`crate::WorkspaceCommand::SetAccess`]); a project not listed
     /// follows Settings › Agents.
     pub project_access: Vec<(ProjectId, Access)>,
+    /// Thread lifecycle and sidebar state (see [`crate::threads`]). Boxed
+    /// like `settings`.
+    pub threads_state: Box<crate::threads::ThreadsState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -185,6 +188,10 @@ pub enum Event {
     /// shell's prompt came back): what its tab is labelled with. Ephemeral;
     /// the latest is in [`crate::TermSession::process`].
     TerminalProcess { term: TermId, name: String },
+    /// Thread preferences, tags, auto-settle choices or the arranged order
+    /// changed (see [`crate::threads`]). Ephemeral; the latest state is in
+    /// the snapshot.
+    Threads(Box<crate::threads::ThreadsState>),
 }
 
 impl Event {
@@ -215,6 +222,7 @@ impl Event {
                 | Event::ProjectAccess { .. }
                 | Event::CloneProgress(_)
                 | Event::TerminalProcess { .. }
+                | Event::Threads(_)
         )
     }
 }
@@ -498,6 +506,9 @@ pub enum Command {
     /// [`crate::review::ReviewCommand`]. Replies [`Reply::Review`] or as
     /// each command says.
     Review(Box<crate::review::ReviewCommand>),
+    /// Thread preferences, tags, auto-settle and the arranged order; see
+    /// [`crate::threads::ThreadsCommand`]. Replies [`Reply::Threads`].
+    Threads(crate::threads::ThreadsCommand),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -564,6 +575,32 @@ pub enum MaintenanceCommand {
     /// worktree kept when its thread was deleted is left alone. Replies
     /// [`Reply::WorktreeCleanup`].
     CleanWorktrees { dry_run: bool },
+    /// The scratch folders of threads without a project, and with `clean`,
+    /// removes the ones whose thread was deleted. Replies
+    /// [`Reply::ScratchFolders`].
+    ScratchFolders { clean: bool },
+}
+
+/// The scratch folders [`MaintenanceCommand::ScratchFolders`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ScratchReport {
+    /// Folders still there, largest first.
+    pub folders: Vec<ScratchFolder>,
+    /// Folders removed by this request.
+    pub removed: u32,
+    /// Bytes they held.
+    pub removed_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ScratchFolder {
+    pub thread: ThreadId,
+    pub path: String,
+    pub bytes: u64,
+    /// Its thread still exists (a deleted thread's folder is left over).
+    pub live: bool,
 }
 
 /// What [`MaintenanceCommand::CleanWorktrees`] found or did.
@@ -721,6 +758,10 @@ pub enum Reply {
     /// Each turn's opening message, oldest first ([`Command::TurnPrompts`]).
     TurnPrompts(Vec<TurnPrompt>),
     Review(Box<crate::review::ReviewReply>),
+    /// The thread lifecycle state now in force ([`Command::Threads`]).
+    Threads(Box<crate::threads::ThreadsState>),
+    /// Scratch folders found or cleaned ([`MaintenanceCommand::ScratchFolders`]).
+    ScratchFolders(Box<ScratchReport>),
 }
 
 /// A local merge of a thread's branch, previewed or done.

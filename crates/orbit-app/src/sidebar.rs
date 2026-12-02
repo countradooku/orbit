@@ -118,20 +118,35 @@ enum Entry {
     Section { section: Section, count: usize, open: bool },
     Project { id: Option<ProjectId>, name: String, count: usize, open: bool },
     /// A thread row; `compact` rows are one line (shelves). `project` rows
-    /// carry their project's line (not under a project header).
-    Thread { id: ThreadId, compact: bool, project: bool },
+    /// carry their project's line (not under a project header); `tall`
+    /// rows give the title two lines (Settings › Threads).
+    Thread { id: ThreadId, compact: bool, project: bool, tall: bool },
+    /// The new-thread composer's unsent message.
+    Draft,
 }
 
 impl Entry {
     /// Row height in rems; the virtual list needs every height up front.
     fn height(&self) -> f32 {
         match self {
-            Entry::Section { .. } | Entry::Project { .. } => 2.0,
+            Entry::Section { .. } | Entry::Project { .. } | Entry::Draft => 2.0,
             Entry::Thread { compact: true, .. } => 2.0,
-            Entry::Thread { compact: false, project: true, .. } => 4.75,
-            Entry::Thread { compact: false, project: false, .. } => 3.5,
+            Entry::Thread { compact: false, project: true, tall, .. } => 4.75 + if *tall { 1.0 } else { 0.0 },
+            Entry::Thread { compact: false, project: false, tall, .. } => 3.5 + if *tall { 1.0 } else { 0.0 },
         }
     }
+}
+
+/// Where a thread sorts in the sidebar: pinned threads as arranged, then
+/// every thread by the order Settings › Threads chose.
+fn thread_sort_key(thread: &Thread, sort: ThreadSort, lifecycle: &ThreadsState) -> (usize, usize, std::cmp::Reverse<u64>, ThreadId) {
+    let pinned = if thread.pinned { lifecycle.rank(ThreadList::Pinned, thread.id).unwrap_or(usize::MAX - 1) } else { usize::MAX };
+    let (arranged, time) = match sort {
+        ThreadSort::Updated => (0, thread.updated_ms),
+        ThreadSort::Created => (0, thread.created_ms),
+        ThreadSort::Manual => (lifecycle.rank(ThreadList::Active, thread.id).unwrap_or(usize::MAX), thread.created_ms),
+    };
+    (pinned, arranged, std::cmp::Reverse(time), thread.id)
 }
 
 /// What a thread needs, in a few words, and the color that carries it.
@@ -216,6 +231,7 @@ enum RowKey {
     Section(Section),
     Project(Option<ProjectId>),
     Thread(ThreadId),
+    Draft,
 }
 
 impl Entry {
@@ -224,6 +240,7 @@ impl Entry {
             Entry::Section { section, .. } => RowKey::Section(*section),
             Entry::Project { id, .. } => RowKey::Project(*id),
             Entry::Thread { id, .. } => RowKey::Thread(*id),
+            Entry::Draft => RowKey::Draft,
         }
     }
 }
@@ -510,14 +527,19 @@ impl Sidebar {
         let shown = prefs::get(cx).sidebar_projects.clone();
         // Side chats belong to their thread's panel; the filter keeps the
         // chosen projects (0: threads without one).
+        let lifecycle = &state.threads_state;
+        let prefs = &lifecycle.prefs;
+        // Threads with a hidden tag stay out (Settings › Threads).
         let mut threads: Vec<&Thread> = state
             .threads
             .values()
-            .filter(|t| !t.archived && !t.side)
+            .filter(|t| !t.archived && !t.side && !lifecycle.hidden(t.id))
             .filter(|t| shown.is_empty() || shown.contains(&t.project.map_or(0, |p| p.0)))
             .collect();
-        // New threads on top; activity never reorders the list.
-        threads.sort_by_key(|t| (std::cmp::Reverse(t.created_ms), t.id));
+        // New threads on top unless Settings › Threads says otherwise;
+        // pinned threads in the order arranged.
+        threads.sort_by_key(|t| thread_sort_key(t, prefs.thread_sort, lifecycle));
+        let tall = prefs.multiline_rows;
 
         // Section changes: those rows fade in as they arrive.
         let now = Instant::now();
@@ -545,7 +567,7 @@ impl Sidebar {
                 search_score(query, t, project).map(|score| (score, t.id))
             });
             let hits = orbit_core::fuzzy::top(scored, 500);
-            entries.extend(hits.into_iter().map(|id| Entry::Thread { id, compact: false, project: true }));
+            entries.extend(hits.into_iter().map(|id| Entry::Thread { id, compact: false, project: true, tall }));
         } else if self.by_project {
             // Archived projects stay out of the sidebar (Settings › Projects).
             let mut groups: Vec<(Option<ProjectId>, String)> = state
@@ -554,8 +576,16 @@ impl Sidebar {
                 .map(|p| (Some(p.id), p.name.clone()))
                 .collect();
             // Pinned projects first (a stable sort keeps the rest in order).
-            let prefs = prefs::get(cx);
-            groups.sort_by_key(|(id, _)| id.map_or(usize::MAX, |p| prefs.pin_rank(p.0)));
+            let shell = prefs::get(cx);
+            let latest = |project: Option<ProjectId>| {
+                threads.iter().filter(|t| t.project == project).map(|t| t.updated_ms).max().unwrap_or(0)
+            };
+            match prefs.project_sort {
+                ProjectSort::Added => {}
+                ProjectSort::Updated => groups.sort_by_key(|(id, _)| std::cmp::Reverse(latest(*id))),
+                ProjectSort::Name => groups.sort_by_key(|(_, name)| name.to_lowercase()),
+            }
+            groups.sort_by_key(|(id, _)| id.map_or(usize::MAX, |p| shell.pin_rank(p.0)));
             groups.push((None, "No project".into()));
             for (project, name) in groups {
                 let in_group: Vec<&&Thread> =
@@ -566,9 +596,10 @@ impl Sidebar {
                 let open = !self.closed_projects.contains(&project);
                 entries.push(Entry::Project { id: project, name, count: in_group.len(), open });
                 if open {
+                    // Pinned first; the rest keep the order sorted above.
                     let mut in_group = in_group;
-                    in_group.sort_by_key(|t| (!t.pinned, std::cmp::Reverse(t.created_ms), t.id));
-                    entries.extend(in_group.iter().map(|t| Entry::Thread { id: t.id, compact: false, project: false }));
+                    in_group.sort_by_key(|t| !t.pinned);
+                    entries.extend(in_group.iter().map(|t| Entry::Thread { id: t.id, compact: false, project: false, tall }));
                 }
             }
         } else {
@@ -581,9 +612,13 @@ impl Sidebar {
                 entries.push(Entry::Section { section, count: in_section.len(), open });
                 if open {
                     let compact = matches!(section, Section::Snoozed | Section::Settled);
-                    entries.extend(in_section.iter().map(|t| Entry::Thread { id: t.id, compact, project: true }));
+                    entries.extend(in_section.iter().map(|t| Entry::Thread { id: t.id, compact, project: true, tall: tall && !compact }));
                 }
             }
+        }
+        // The new-thread composer's unsent message heads the list.
+        if self.query.is_empty() && state.drafts.get(&DraftTarget::Home).is_some_and(|d| !d.is_empty()) {
+            entries.insert(0, Entry::Draft);
         }
         self.track_moves(&entries, &arrived, first_build, now);
         self.row_focus.retain(|key, _| self.places.contains_key(key));
@@ -962,8 +997,12 @@ impl Sidebar {
                     })))
                     .child({
                         let this = cx.weak_entity();
-                        action("bulk-snooze", Icon::new(Lucide::Clock), "Snooze").dropdown_menu(move |mut menu, _, _| {
-                            for (label, until) in thread_menu::snooze_presets() {
+                        action("bulk-snooze", Icon::new(Lucide::Clock), "Snooze").dropdown_menu(move |mut menu, _, cx| {
+                            let presets = this
+                                .upgrade()
+                                .map(|s| s.read(cx).app.read(cx).state().threads_state.prefs.snooze_presets.clone())
+                                .unwrap_or_default();
+                            for (label, until) in thread_menu::snooze_presets(&presets) {
                                 let this = this.clone();
                                 menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                                     let _ = this.update(cx, |this, cx| {
@@ -1006,7 +1045,10 @@ impl Sidebar {
                             .on_click(cx.listener(|this, _, window, cx| this.bulk_regenerate_titles(window, cx))),
                     )
                     .child(action("bulk-archive", Icon::new(Lucide::Archive), "Archive").on_click(cx.listener(|this, _, window, cx| {
-                        this.bulk_undoable(ThreadPatch { archived: Some(true), ..Default::default() }, "Archived", window, cx)
+                        let threads = this.selected_threads(cx);
+                        thread_menu::archive(&this.app, threads, window, cx);
+                        this.selection = Selection::default();
+                        cx.notify();
                     })))
                     .child(div().flex_1())
                     .child(
@@ -1191,6 +1233,42 @@ impl Sidebar {
 
     // ── Rows ─────────────────────────────────────────────────────────────
 
+    /// The new-thread composer's unsent message: opens Home, where it
+    /// waits; its menu discards it, with an undo.
+    fn render_draft_row(&self, key: &RowKey, theme: &gpui_kit::component::Theme, this: WeakEntity<Self>, cx: &App) -> AnyElement {
+        let state = self.app.read(cx).state();
+        let draft = state.drafts.get(&DraftTarget::Home).cloned().unwrap_or_default();
+        let first = draft.text.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_owned);
+        let text = first.unwrap_or_else(|| match draft.attachments.len() {
+            1 => "1 attachment".to_owned(),
+            n => format!("{n} attachments"),
+        });
+        let open = move |window: &mut Window, cx: &mut App| {
+            let _ = this.update(cx, |this, cx| this.navigate(Route::Home, window, cx));
+        };
+        let handle = self.row_focus[key].clone();
+        let app = self.app.clone();
+        ui::focusable_row(h_flex().id("home-draft"), &handle, open.clone(), theme)
+            .h(rems(2.0 - CARD_GAP))
+            .px_2p5()
+            .gap_2()
+            .rounded(theme.radius_lg)
+            .text_sm()
+            .cursor_default()
+            .hover(|s| s.bg(theme.sidebar_accent.opacity(0.55)))
+            .on_click(move |_, window, cx| open(window, cx))
+            .child(Icon::new(Lucide::Pencil).xsmall().text_color(theme.muted_foreground))
+            .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child("Unsent draft"))
+            .child(div().flex_1().min_w_0().truncate().child(text))
+            .context_menu(move |menu, _, _| {
+                let app = app.clone();
+                menu.item(PopupMenuItem::new("Discard draft").icon(Lucide::Trash).on_click(move |_, window, cx| {
+                    thread_menu::discard_home_draft(&app, window, cx)
+                }))
+            })
+            .into_any_element()
+    }
+
     /// A project row's activity strip: how many of its threads need you,
     /// failed, work or have news, as glyphs with counts.
     fn activity_strip(&self, project: Option<ProjectId>, cx: &App) -> Div {
@@ -1236,6 +1314,7 @@ impl Sidebar {
             }
         }
         let theme = cx.theme().clone();
+        let weak = cx.weak_entity();
         let state = self.app.read(cx).state();
         let current = self.current(cx);
         let tiles: Vec<ThreadId> = self.workspace.upgrade().map(|ws| ws.read(cx).tiles().to_vec()).unwrap_or_default();
@@ -1366,7 +1445,8 @@ impl Sidebar {
                         None => row.into_any_element(),
                     }
                 }
-                Entry::Thread { id, compact, project: project_line } => {
+                Entry::Draft => self.render_draft_row(&key, &theme, weak.clone(), cx),
+                Entry::Thread { id, compact, project: project_line, tall } => {
                     let Some(thread) = state.threads.get(&id) else {
                         out.push(div().h(rems(entry.height())).into_any_element());
                         continue;
@@ -1458,7 +1538,8 @@ impl Sidebar {
                             .id(("title", id.0))
                             .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .when(tall, |el| el.line_clamp(2))
+                            .when(!tall, |el| el.truncate())
                             .when(!compact, |el| {
                                 let strong = attention == Attention::Unread || attention == Attention::Waiting;
                                 el.text_sm().font_weight(if strong { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
@@ -1515,6 +1596,7 @@ impl Sidebar {
                         // in its terminals and in the background.
                         let pr = thread.links.iter().find(|l| l.kind == LinkKind::PullRequest).map(|l| l.key.clone());
                         let issues: Vec<String> = thread.links.iter().filter(|l| l.kind == LinkKind::Issue).map(|l| l.key.clone()).collect();
+                        let tags = state.threads_state.tags(id).to_vec();
                         let terminal_agents = live.map_or(0, |l| l.terminals.len());
                         let background = live.map_or(0, |l| l.background);
                         let mark = |icon: Lucide, text: Option<String>| {
@@ -1595,6 +1677,9 @@ impl Sidebar {
                                             let text = if issues.len() == 1 { issues[0].clone() } else { issues.len().to_string() };
                                             el.child(mark(Lucide::CircleDot, Some(text)))
                                         })
+                                        .children(tags.into_iter().take(2).map(|tag| {
+                                            div().flex_none().text_color(theme.muted_foreground).child(format!("#{tag}"))
+                                        }))
                                         .when(terminal_agents > 0, |el| el.child(mark(Lucide::SquareTerminal, None)))
                                         .when(background > 0, |el| el.child(mark(Lucide::Bot, Some(background.to_string())))),
                                 ),
