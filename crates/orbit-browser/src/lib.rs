@@ -96,7 +96,7 @@ pub use options::{
     set_page_defaults, step_zoom, zoom_label,
 };
 pub use url::Url;
-pub use view::{BrowserEvent, BrowserView};
+pub use view::{BrowserEvent, BrowserView, ServerOffer};
 
 use gpui_kit::{App, KeyBinding, actions};
 

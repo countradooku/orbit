@@ -48,6 +48,35 @@ pub enum BrowserEvent {
     /// An element was picked, or the view or a region of it was captured,
     /// for the owner to hand to the composer (Chrome only).
     Captured(Capture),
+    /// The user asked to stop the local server at this address (one
+    /// [offered](BrowserView::set_local_servers) as stoppable).
+    StopServer(Url),
+}
+
+/// A local server the empty page offers: its address, who runs it, and
+/// whether the owner can stop it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerOffer {
+    url: Url,
+    detail: SharedString,
+    stoppable: bool,
+}
+
+impl ServerOffer {
+    /// `detail` says who runs it, such as "node · this thread".
+    pub fn new(url: Url, detail: impl Into<SharedString>) -> Self {
+        Self { url, detail: detail.into(), stoppable: false }
+    }
+
+    /// Offers Stop, which emits [`BrowserEvent::StopServer`].
+    pub fn stoppable(mut self, stoppable: bool) -> Self {
+        self.stoppable = stoppable;
+        self
+    }
+
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
 }
 
 /// What the area below the toolbar shows.
@@ -108,6 +137,8 @@ pub struct BrowserView {
     engine_scheduled: bool,
     visible: bool,
     suggestions: Vec<Url>,
+    /// Servers listening on this computer, offered under the suggestions.
+    servers: Vec<ServerOffer>,
     /// Whether the Wayland explanation offers "Switch to X11 and restart".
     offer_x11: bool,
     /// The page's zoom, colour scheme and screen; new pages start from
@@ -165,6 +196,7 @@ impl BrowserView {
             engine_scheduled: false,
             visible: true,
             suggestions: Vec::new(),
+            servers: Vec::new(),
             offer_x11: false,
             zoom: defaults.zoom,
             appearance: defaults.appearance,
@@ -251,6 +283,21 @@ impl BrowserView {
             self.suggestions = urls;
             cx.notify();
         }
+    }
+
+    /// Offers these local servers (each with Open, and Stop when it is
+    /// stoppable) while no page is open or nothing listens at the address.
+    pub fn set_local_servers(&mut self, servers: Vec<ServerOffer>, cx: &mut Context<Self>) {
+        if self.servers != servers {
+            self.servers = servers;
+            cx.notify();
+        }
+    }
+
+    /// Whether the view shows the local servers now: no page is open, or
+    /// nothing listens at its address. An owner looks for servers only then.
+    pub fn shows_servers(&self) -> bool {
+        self.visible && matches!(self.page, Page::Blank | Page::Unreachable)
     }
 
     /// Shows or hides the page without releasing it. Call it with `false`
@@ -1093,6 +1140,7 @@ impl BrowserView {
                     "Start your dev server, then reload. The preview also opens by itself once the server answers.",
                 )
                 .action(self.reload_button(cx))
+                .when_some(self.render_servers(cx), |state, list| state.child(list))
                 .into_any_element(),
             Page::Failed(error) => EmptyState::new(IconName::TriangleAlert, format!("Couldn’t open {host}"))
                 .description(error.message())
@@ -1212,7 +1260,13 @@ impl BrowserView {
             "Enter an address or a dev server’s port, such as 3000. It opens in your browser: no engine here can show it."
         };
         let state = EmptyState::new(IconName::Globe, "No page open").description(description);
-        self.suggestions.iter().fold(state, |state, url| {
+        let state = match self.render_servers(cx) {
+            Some(list) => state.child(list),
+            None => state,
+        };
+        // Addresses already listed as servers aren't offered twice.
+        let listed = |url: &Url| self.servers.iter().any(|s| s.url.port_or_known_default() == url.port_or_known_default() && is_loopback(url));
+        self.suggestions.iter().filter(|url| !listed(url)).fold(state, |state, url| {
             let target = url.clone();
             state.action(
                 Button::new(SharedString::from(format!("browser-suggestion-{url}")))
@@ -1226,6 +1280,66 @@ impl BrowserView {
                     })),
             )
         })
+    }
+
+    /// The local servers, one row each: the address and who runs it, Open,
+    /// and Stop for one the owner can stop.
+    fn render_servers(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.servers.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let rows = self.servers.iter().map(|server| {
+            let id = SharedString::from(format!("browser-server-{}", server.url));
+            let open = server.url.clone();
+            let stop = server.url.clone();
+            h_flex()
+                .id(id.clone())
+                .w_full()
+                .gap_2()
+                .pl_2()
+                .pr_1()
+                .py_1()
+                .rounded(theme.radius)
+                .hover(|row| row.bg(theme.list_hover))
+                .child(Icon::new(IconName::Network).small().text_color(theme.muted_foreground))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(host_label(&server.url)))
+                        .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(server.detail.clone())),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("{id}-open")))
+                        .outline()
+                        .xsmall()
+                        .label("Open")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.navigate(open.clone(), window, cx);
+                            this.open_outside_if_needed(cx);
+                        })),
+                )
+                .when(server.stoppable, |row| {
+                    row.child(
+                        Button::new(SharedString::from(format!("{id}-stop")))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::CircleStop)
+                            .tooltip(format!("Stop the server on {}", host_label(&server.url)))
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(BrowserEvent::StopServer(stop.clone())))),
+                    )
+                })
+        });
+        Some(
+            v_flex()
+                .w_full()
+                .max_w_96()
+                .gap_0p5()
+                .child(div().px_2().pb_1().text_xs().text_color(theme.muted_foreground).child("Running on this computer"))
+                .children(rows)
+                .into_any_element(),
+        )
     }
 
     fn reload_button(&self, cx: &mut Context<Self>) -> Button {
@@ -1291,11 +1405,13 @@ struct EmptyState {
     title: SharedString,
     description: Option<SharedString>,
     actions: Vec<Button>,
+    /// Under the actions, such as the local servers.
+    extra: Option<AnyElement>,
 }
 
 impl EmptyState {
     fn new(icon: IconName, title: impl Into<SharedString>) -> Self {
-        Self { icon, title: title.into(), description: None, actions: Vec::new() }
+        Self { icon, title: title.into(), description: None, actions: Vec::new(), extra: None }
     }
 
     fn description(mut self, description: impl Into<SharedString>) -> Self {
@@ -1305,6 +1421,11 @@ impl EmptyState {
 
     fn action(mut self, action: Button) -> Self {
         self.actions.push(action);
+        self
+    }
+
+    fn child(mut self, extra: AnyElement) -> Self {
+        self.extra = Some(extra);
         self
     }
 }
@@ -1332,6 +1453,7 @@ impl RenderOnce for EmptyState {
             .when(!self.actions.is_empty(), |this| {
                 this.child(h_flex().flex_wrap().justify_center().gap_2().children(self.actions))
             })
+            .when_some(self.extra, |this, extra| this.child(extra))
     }
 }
 

@@ -380,6 +380,55 @@ async fn debug_until_ready(browser: &Entity<orbit_browser::BrowserView>, cx: &mu
     cx.background_executor().timer(Duration::from_millis(800)).await;
 }
 
+/// How often the preview looks for local servers while it offers them.
+pub const SERVERS_EVERY: Duration = Duration::from_secs(3);
+
+/// The local servers the preview's empty page offers, as `thread` sees
+/// them: who runs each (`title` names another thread), and Stop for those
+/// Orbit started.
+pub fn server_offers(
+    servers: &[LocalServer],
+    thread: ThreadId,
+    title: impl Fn(ThreadId) -> Option<String>,
+) -> Vec<orbit_browser::ServerOffer> {
+    servers
+        .iter()
+        // Orbit's own, and others only when a dev-server runtime runs them:
+        // the system and other apps listen on many ports too.
+        .filter(|server| server.orbit || server.thread.is_some() || is_dev_runtime(&server.process))
+        .take(MAX_SERVERS)
+        .filter_map(|server| {
+            let url = Url::parse(&format!("http://localhost:{}/", server.port)).ok()?;
+            let owner = match server.thread {
+                Some(t) if t == thread => "this thread".to_owned(),
+                Some(t) => title(t).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "another thread".to_owned()),
+                None if server.orbit => "started by Orbit".to_owned(),
+                None => String::new(),
+            };
+            let detail = match (server.process.is_empty(), owner.is_empty()) {
+                (false, false) => format!("{} · {owner}", server.process),
+                (false, true) => server.process.clone(),
+                (true, false) => owner,
+                (true, true) => format!("process {}", server.pid),
+            };
+            Some(orbit_browser::ServerOffer::new(url, detail).stoppable(server.orbit))
+        })
+        .collect()
+}
+
+/// Local servers offered at most.
+const MAX_SERVERS: usize = 6;
+
+/// Whether a process name is a runtime dev servers run on (`node`,
+/// `python3`, `bun`…), for servers Orbit did not start.
+fn is_dev_runtime(process: &str) -> bool {
+    let name = process.to_ascii_lowercase();
+    let name = name.trim_end_matches(".exe");
+    ["node", "bun", "deno", "python", "ruby", "php", "uvicorn", "gunicorn", "hugo", "caddy", "vite", "next-server"]
+        .iter()
+        .any(|runtime| name.starts_with(runtime))
+}
+
 /// Dev-server addresses seen in a thread, newest first.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Suggestions {
@@ -478,7 +527,31 @@ impl OutputScanner {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutputScanner, PreviewPrefs, Suggestions, item_urls};
+    use super::{OutputScanner, PreviewPrefs, Suggestions, item_urls, server_offers};
+
+    #[test]
+    fn servers_say_who_runs_them() {
+        use orbit_proto::{LocalServer, ThreadId};
+        let server = |port, thread, orbit| LocalServer { port, pid: u32::from(port), process: "node".into(), thread, orbit };
+        let here = ThreadId(1);
+        let servers = [
+            server(5173, Some(here), true),
+            server(3000, Some(ThreadId(2)), true),
+            server(4000, Some(ThreadId(3)), true),
+            server(8080, None, true),
+            server(5432, None, false),
+            LocalServer { port: 7000, pid: 7, process: "ControlCenter".into(), thread: None, orbit: false },
+        ];
+        let title = |t: ThreadId| (t == ThreadId(2)).then(|| "Fix the login page".to_owned());
+        let offers = server_offers(&servers, here, title);
+        let summary: Vec<String> = offers.iter().map(|o| format!("{} {o:?}", o.url())).collect();
+        assert!(summary[0].contains("localhost:5173") && summary[0].contains("node · this thread"), "{summary:?}");
+        assert!(summary[1].contains("node · Fix the login page"));
+        assert!(summary[2].contains("node · another thread"));
+        assert!(summary[3].contains("node · started by Orbit") && summary[3].contains("stoppable: true"));
+        assert!(summary[4].contains("detail: \"node\"") && summary[4].contains("stoppable: false"));
+        assert_eq!(offers.len(), 5, "other apps' listeners aren't offered: {summary:?}");
+    }
 
     #[test]
     fn preview_prefs_fall_back_to_defaults() {

@@ -194,6 +194,9 @@ pub struct ThreadView {
     side: Entity<side::SidePanel>,
     /// Releases a hidden page after a while.
     browser_suspend: Task<()>,
+    /// The local servers the preview last found, and the task looking.
+    servers: Vec<LocalServer>,
+    servers_poll: Task<()>,
     /// Where the thread's work stands for shipping (the header's pill).
     ship: Option<ShipState>,
     /// A ship step (push) is running.
@@ -337,6 +340,8 @@ impl ThreadView {
             panels,
             side,
             browser_suspend: Task::ready(()),
+            servers: Vec::new(),
+            servers_poll: Task::ready(()),
             ship: None,
             ship_busy: false,
             ship_fetch: Task::ready(()),
@@ -508,10 +513,12 @@ impl ThreadView {
                     composer.update(cx, |composer, cx| composer.add_context(chip, window, cx));
                     Composer::focus(&composer, window, cx);
                 }
+                BrowserEvent::StopServer(url) => this.stop_server(url, window, cx),
                 _ => {}
             }));
             self.browser = Some(browser);
             self.push_suggestions(cx);
+            self.poll_servers(cx);
         }
         self.browser_open = open;
         let url = self.browser.as_ref().and_then(|b| b.read(cx).url().cloned());
@@ -549,6 +556,68 @@ impl ThreadView {
                 });
             })
         };
+    }
+
+    /// Looks for local servers every few seconds while the preview offers
+    /// them (no page, or nothing at its address) on this computer's host.
+    fn poll_servers(&mut self, cx: &mut Context<Self>) {
+        self.servers_poll = cx.spawn(async move |this, cx| {
+            loop {
+                let call = this
+                    .update(cx, |this, cx| {
+                        let offering = this.shown
+                            && this.browser_open
+                            && this.browser.as_ref().is_some_and(|b| b.read(cx).shows_servers())
+                            && this.app.read(cx).active_entry().is_local();
+                        offering.then(|| this.app.update(cx, |app, cx| app.call(Command::Host(HostCommand::Servers), cx)))
+                    })
+                    .ok();
+                let Some(call) = call else { return };
+                if let Some(call) = call
+                    && let Ok(Reply::Host(HostReply::Servers(servers))) = call.await
+                    && this.update(cx, |this, cx| this.set_servers(servers, cx)).is_err()
+                {
+                    return;
+                }
+                cx.background_executor().timer(browser::SERVERS_EVERY).await;
+            }
+        });
+    }
+
+    fn set_servers(&mut self, servers: Vec<LocalServer>, cx: &mut Context<Self>) {
+        if self.servers == servers {
+            return;
+        }
+        let offers = {
+            let state = self.app.read(cx).state();
+            browser::server_offers(&servers, self.id, |t| state.threads.get(&t).map(|t| t.title.clone()))
+        };
+        self.servers = servers;
+        if let Some(browser) = &self.browser {
+            browser.update(cx, |b, cx| b.set_local_servers(offers, cx));
+        }
+    }
+
+    /// Stops the server the preview offered at `url`, then looks again.
+    fn stop_server(&mut self, url: &Url, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server) = self.servers.iter().find(|s| Some(s.port) == url.port() && s.orbit).cloned() else { return };
+        let call = self.app.update(cx, |app, cx| {
+            app.call(Command::Host(HostCommand::StopServer { port: server.port, pid: server.pid }), cx)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = call.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(_) => window.push_notification(
+                        gpui_kit::component::notification::Notification::success(format!("Stopped {} on port {}.", server.process, server.port)),
+                        cx,
+                    ),
+                    Err(message) => window.push_notification(gpui_kit::component::notification::Notification::error(message), cx),
+                }
+                this.poll_servers(cx);
+            });
+        })
+        .detach();
     }
 
     /// Remembers dev-server addresses seen in the thread or its terminal.
