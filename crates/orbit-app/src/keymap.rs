@@ -114,6 +114,10 @@ struct KeymapState {
     replaced: Vec<Replaced>,
     /// Watches the file's folder while a window listens ([`watch`]).
     watcher: Option<notify::RecommendedWatcher>,
+    /// Built-in bindings taken out of the keymap because the file binds
+    /// their command to the same keys elsewhere ([`load`]); put back on the
+    /// next read.
+    hidden: Vec<KeyBinding>,
 }
 
 /// A default the file gave new keys: a `-command` rule right before a rule
@@ -150,6 +154,7 @@ pub fn install(data_dir: &Path, cx: &mut App) {
         commands: Vec::new(),
         replaced: Vec::new(),
         watcher: None,
+        hidden: Vec::new(),
     });
 }
 
@@ -212,21 +217,26 @@ pub fn reload(cx: &mut App) -> Report {
     let rules = text.as_ref().map(|t| parse(t).0).unwrap_or_default();
     let commands = rules.iter().filter_map(rule_command).map(str::to_owned).collect();
     let replaced = replaced_pairs(&rules);
-    let (bindings, report) = match text {
+    let (bindings, report, hide) = match text {
         Ok(text) => load(&text, cx),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Report::default()),
-        Err(err) => (Vec::new(), Report { applied: 0, problems: vec![format!("Couldn’t read the file: {err}")] }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Report::default(), Vec::new()),
+        Err(err) => (Vec::new(), Report { applied: 0, problems: vec![format!("Couldn’t read the file: {err}")] }, Vec::new()),
     };
-    {
+    let hidden_before = std::mem::take(&mut cx.global_mut::<KeymapState>().hidden);
+    let hidden = {
         let keymap = cx.key_bindings();
         let mut keymap = keymap.borrow_mut();
-        let kept: Vec<KeyBinding> = keymap.bindings().filter(|b| b.meta() != Some(USER_META)).cloned().collect();
+        let all = keymap.bindings().filter(|b| b.meta() != Some(USER_META)).cloned().chain(hidden_before);
+        let (hidden, kept): (Vec<KeyBinding>, Vec<KeyBinding>) =
+            all.partition(|b| hide.iter().any(|(name, keys)| b.action().name() == name && binding_keys(b) == *keys));
         keymap.clear();
         keymap.add_bindings(kept);
         keymap.add_bindings(bindings);
-    }
+        hidden
+    };
     cx.refresh_windows();
     let state = cx.global_mut::<KeymapState>();
+    state.hidden = hidden;
     state.modified = modified;
     state.report = report.clone();
     state.commands = commands;
@@ -455,19 +465,63 @@ pub fn conflicts(bindings: &[LiveBinding]) -> Vec<Vec<SharedString>> {
 /// with a `-command` rule and the new keys added right after it, in the
 /// same context.
 pub fn rebind(command: &str, old: &LiveBinding, keys: &str, cx: &mut App) -> Result<Report, String> {
+    let when = old.when.clone();
+    rewrite(command, old, keys, when, cx)
+}
+
+/// Gives one binding of `command` a new `when` clause (`None`: everywhere),
+/// the same way [`rebind`] gives it new keys. The clause is checked first:
+/// one that doesn't parse or names an unknown context is refused.
+pub fn set_when(command: &str, old: &LiveBinding, when: Option<&str>, cx: &mut App) -> Result<Report, String> {
+    let when = when.map(str::trim).filter(|w| !w.is_empty());
+    if let Some(when) = when {
+        check_when_in(when, &registered_contexts(cx))?;
+    }
+    let keys = old.keys.clone();
+    rewrite(command, old, &keys, when.map(str::to_owned), cx)
+}
+
+/// [`rebind`] and [`set_when`]: the binding `old` becomes `keys` in `when`.
+fn rewrite(command: &str, old: &LiveBinding, keys: &str, when: Option<String>, cx: &mut App) -> Result<Report, String> {
     let (command, keys) = (command.to_owned(), file_keys(keys));
     let old_keys = file_keys(&old.keys);
-    let (user, when) = (old.user, old.when.clone());
+    let (user, old_when) = (old.user, old.when.clone());
     edit(cx, move |text| {
         let new = Rule { keys: keys.clone(), target: Target::Bind(command.clone()), when: when.clone() };
         if user {
-            let (old, when) = (normal_keys(&old_keys), normal_when(when.as_deref()));
+            let (old, old_when) = (normal_keys(&old_keys), normal_when(old_when.as_deref()));
             return replace_rule(text, |rule| {
-                rule.target == Target::Bind(command.clone()) && normal_keys(&rule.keys) == old && normal_when(rule.when.as_deref()) == when
+                rule.target == Target::Bind(command.clone()) && normal_keys(&rule.keys) == old && normal_when(rule.when.as_deref()) == old_when
             }, &new);
         }
         append_rules(text, &[Rule { keys: old_keys.clone(), target: Target::Unbind(command.clone()), when: None }, new])
     })
+}
+
+/// Takes `binding` away from `command` and leaves its keys free: a default
+/// is removed with a `-command` rule (Reset brings it back); one of the
+/// file's own rules is deleted, keeping a removal written before it, so a
+/// default it had replaced stays removed.
+pub fn unassign(command: &str, binding: &LiveBinding, cx: &mut App) -> Result<Report, String> {
+    let (command, keys, when, user) = (command.to_owned(), binding.keys.clone(), binding.when.clone(), binding.user);
+    edit(cx, move |text| unassign_rule(text, &command, &keys, when.as_deref(), user))
+}
+
+/// [`unassign`] on the file's text.
+pub(crate) fn unassign_rule(text: &str, command: &str, keys: &str, when: Option<&str>, user: bool) -> Result<String, String> {
+    if !user {
+        return append_rules(text, &[Rule { keys: file_keys(keys), target: Target::Unbind(command.to_owned()), when: None }]);
+    }
+    let (spans, _) = rule_spans(text).ok_or_else(|| BROKEN.to_owned())?;
+    let (keys, when) = (normal_keys(keys), normal_when(when));
+    let bind = Target::Bind(command.to_owned());
+    let found = spans.iter().rposition(|span| {
+        rule_at(&text[span.clone()]).is_some_and(|r| r.target == bind && normal_keys(&r.keys) == keys && normal_when(r.when.as_deref()) == when)
+    });
+    match found {
+        Some(ix) => Ok(remove_spans(text, &spans, &[ix])),
+        None => Err("That binding isn’t in the bindings file any more.".to_owned()),
+    }
 }
 
 /// Takes one of the user's bindings out again: its rule, and the
@@ -839,11 +893,26 @@ fn identifiers(predicate: &KeyBindingContextPredicate, out: &mut Vec<SharedStrin
     }
 }
 
-/// Resolves rules into bindings against the registered commands.
-fn load(text: &str, cx: &App) -> (Vec<KeyBinding>, Report) {
+/// A binding's keys in [`normal_keys`]'s spelling.
+fn binding_keys(binding: &KeyBinding) -> String {
+    binding
+        .keystrokes()
+        .iter()
+        .map(|k| keys_text(&Keystroke { modifiers: *k.modifiers(), key: k.key().into(), key_char: None }))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Resolves rules into bindings against the registered commands. Also
+/// returns the built-in bindings to take out of the keymap, as (command,
+/// keys): a `-command` rule whose keys a later rule binds to the same
+/// command again (in another `when`) can't be a GPUI unbind, which would
+/// silence the new rule too, so the default goes instead.
+fn load(text: &str, cx: &App) -> (Vec<KeyBinding>, Report, Vec<(String, String)>) {
     let (rules, mut problems) = parse(text);
     let registered = registered_contexts(cx);
     let mut bindings = Vec::new();
+    let mut hide = Vec::new();
     let mut seen: Vec<(String, Option<String>, String)> = Vec::new();
     for (ix, rule) in rules.iter().enumerate() {
         let n = ix + 1;
@@ -868,6 +937,14 @@ fn load(text: &str, cx: &App) -> (Vec<KeyBinding>, Report) {
                     problems.push(format!("Rule {n} ({}): unknown command “{name}”.", rule.keys));
                     continue;
                 }
+                let keys = normal_keys(&rule.keys);
+                let bound_again = rules[ix + 1..]
+                    .iter()
+                    .any(|later| later.target == Target::Bind(name.clone()) && normal_keys(&later.keys) == keys);
+                if bound_again {
+                    hide.push((name.clone(), keys));
+                    continue;
+                }
                 Box::new(Unbind(name.clone().into()))
             }
             Target::Silence => Box::new(NoAction),
@@ -888,8 +965,8 @@ fn load(text: &str, cx: &App) -> (Vec<KeyBinding>, Report) {
             seen.push((keys, rule.when.clone(), name.clone()));
         }
     }
-    let applied = bindings.len();
-    (bindings, Report { applied, problems })
+    let applied = bindings.len() + hide.len();
+    (bindings, Report { applied, problems }, hide)
 }
 
 /// JSON with comments and trailing commas, as editors write keybinding
@@ -1024,6 +1101,19 @@ mod tests {
         assert_eq!(parse(&out).0.len(), 2);
         assert!(out.contains("-orbit::DeckNext") && out.contains("\"x\""), "{out}");
         assert!(reset_rule(text, "orbit::DeckNext", "q", None).is_err(), "a binding the file doesn't have");
+    }
+
+    #[test]
+    fn unassigning_frees_the_keys_and_keeps_a_replaced_default_out() {
+        // A default: a removal is added.
+        let text = "[\n]\n";
+        let out = super::unassign_rule(text, "orbit::GoInbox", "mod-i", None, false).unwrap();
+        assert_eq!(parse(&out).0, vec![Rule { keys: "mod-i".into(), target: Target::Unbind("orbit::GoInbox".into()), when: None }]);
+        // The file's own keys that replaced a default: only they go.
+        let text = "[\n  { \"key\": \"mod-i\", \"command\": \"-orbit::GoInbox\" },\n  { \"key\": \"mod-y\", \"command\": \"orbit::GoInbox\", \"when\": \"Workspace\" },\n]\n";
+        let out = super::unassign_rule(text, "orbit::GoInbox", "mod-y", Some("Workspace"), true).unwrap();
+        assert_eq!(parse(&out).0, vec![Rule { keys: "mod-i".into(), target: Target::Unbind("orbit::GoInbox".into()), when: None }]);
+        assert!(super::unassign_rule(text, "orbit::GoInbox", "mod-z", None, true).is_err());
     }
 
     #[test]
@@ -1341,6 +1431,33 @@ mod ui_tests {
         })
         .unwrap();
         assert_eq!(*log.borrow(), vec!["next", "next"], "j is back, z is gone, y still runs it");
+    }
+
+    #[gpui_kit::test]
+    fn settings_moves_a_binding_elsewhere_and_unassigns_one(cx: &mut TestAppContext) {
+        let (handle, log, _, input, _) = open(cx, "[]");
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| cx.global_mut::<super::KeymapState>().path = dir.path().join(super::FILE_NAME));
+        cx.update(|cx| {
+            let live = super::live_bindings(cx);
+            let j = live.iter().find(|b| b.action == "orbit::DeckNext" && b.keys == "j").unwrap().clone();
+            let err = super::set_when("orbit::DeckNext", &j, Some("Dekc"), cx).unwrap_err();
+            assert!(err.contains("Dekc"), "{err}");
+            // j now works anywhere in the workspace, even in a text field.
+            let report = super::set_when("orbit::DeckNext", &j, Some("Workspace"), cx).unwrap();
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            let down = super::live_bindings(cx).into_iter().find(|b| b.action == "orbit::DeckNext" && b.keys == "down").unwrap();
+            super::unassign("orbit::DeckNext", &down, cx).unwrap();
+            assert!(!super::live_bindings(cx).iter().any(|b| b.action == "orbit::DeckNext" && b.keys == "down"));
+        });
+        cx.update_window(handle, |_, window, cx| {
+            input.focus(window, cx);
+            window.render_frame(cx);
+            window.press("j", cx);
+            window.press("down", cx);
+        })
+        .unwrap();
+        assert_eq!(*log.borrow(), vec!["next"], "j moved to the workspace; down is free");
     }
 
     #[gpui_kit::test]
