@@ -155,8 +155,9 @@ pub const PLATFORMS: &[&str] = &["telegram", "slack", "discord"];
 pub const FAILOVER_POLICIES: &[&str] = &["ask", "auto", "never"];
 pub const USAGE_GROUPS: &[&str] = &["model", "account", "project", "thread", "day"];
 pub const ON_OFF: &[&str] = &["on", "off"];
+pub const STORE_ACTIONS: &[&str] = &["list", "set", "delete"];
 pub const WORKFLOW_STATES: &[&str] =
-    &["open", "needs-you", "running", "waiting", "paused", "succeeded", "failed", "cancelled", "stopped"];
+    &["open", "needs-you", "running", "queued", "waiting", "paused", "succeeded", "failed", "cancelled", "stopped"];
 
 const PROJECT: Arg = arg("project", Kind::Project, "The project; default: the one containing the current folder.").short('p');
 const PR: Arg = pos("number", Kind::Str, "The pull request number (`42`, `#42`).");
@@ -769,6 +770,8 @@ pub static SPECS: &[Spec] = &[
                 pos("workflow", Kind::Str, "The workflow's name (its file name without .toml)."),
                 arg("input", Kind::Str, "Its input: a JSON object, or name=value pairs separated by commas."),
                 arg("key", Kind::Str, "Starts with the same key return the first run instead of starting another."),
+                arg("tag", Kind::Str, "Tags for filtering runs, separated by commas (added to the file's own)."),
+                arg("subject", Kind::Str, "What the run is about: an issue or pull request address, #12, or thread:<id>."),
                 arg("wait", Kind::Flag, "Wait until the run ends or needs you."),
                 TIMEOUT,
             ],
@@ -783,14 +786,17 @@ pub static SPECS: &[Spec] = &[
             &[
                 arg("workflow", Kind::Str, "Only this workflow's runs."),
                 arg("status", Kind::Choice(WORKFLOW_STATES), "Only runs in this state."),
+                arg("tag", Kind::Str, "Only runs with this tag."),
+                arg("subject", Kind::Str, "Only runs about or touching this issue, pull request or thread (#12, an address, thread:<id>)."),
                 arg("limit", Kind::Int, "At most this many (0 for all).").default("20"),
             ],
         )
     },
     Spec {
-        details: "Every question a run is waiting on, with its choices.",
+        details: "Every question a run is waiting on, with its choices, their descriptions and its links. Questions \
+                  have kinds when the file declares `asks`.",
         tool: read("workflow_questions", "Open workflow questions"),
-        ..spec(&["workflow", "questions"], "List open workflow questions", &[])
+        ..spec(&["workflow", "questions"], "List open workflow questions", &[arg("kind", Kind::Str, "Only questions of this kind.")])
     },
     Spec {
         details: "Its status, what started it, its input and each step: status, thread, child run, output and error.",
@@ -798,9 +804,46 @@ pub static SPECS: &[Spec] = &[
         ..spec(&["workflow", "show"], "Show a workflow run", &[WORKFLOW_RUN])
     },
     Spec {
-        details: "Answers the question the run is waiting on; with choices, the answer must be one of them.",
+        details: "Answers the question the run is waiting on; with choices, the answer must be one of them, and a \
+                  choice that requires a reason needs --reason. The answer records who answered and when.",
         tool: write("answer_workflow", "Answer a workflow's question"),
-        ..spec(&["workflow", "answer"], "Answer a run's question", &[WORKFLOW_RUN, pos("answer", Kind::Str, "The answer.")])
+        ..spec(
+            &["workflow", "answer"],
+            "Answer a run's question",
+            &[WORKFLOW_RUN, pos("answer", Kind::Str, "The answer."), arg("reason", Kind::Str, "Why (needed by some choices).")],
+        )
+    },
+    Spec {
+        details: "Sends a payload on a workflow's channel: the run that has waited longest on a `wait = \"<channel>\"` \
+                  step goes on with it as `{{steps.<id>.payload}}`. With no run waiting it is kept for 7 days for the \
+                  next one.",
+        tool: write("signal_workflow", "Signal a workflow channel"),
+        examples: &["orbit workflow signal deploy --channel deploys '{\"env\": \"prod\"}'"],
+        ..spec(
+            &["workflow", "signal"],
+            "Send a signal on a workflow's channel",
+            &[
+                pos("workflow", Kind::Str, "The workflow's name."),
+                Arg { required: true, ..arg("channel", Kind::Str, "The channel its wait step names.") },
+                opt_pos("payload", Kind::Str, "JSON, or text."),
+            ],
+        )
+    },
+    Spec {
+        details: "The store shared between workflow runs: keys and their JSON values. Steps write it with `set` and \
+                  read it as `{{store.<key>}}`. `store list` shows it, `store set <key> <value>` sets a key (JSON, or \
+                  text) and `store delete <key>` removes one.",
+        tool: write("workflow_store", "Read or change the workflows' shared store"),
+        examples: &["orbit workflow store list", "orbit workflow store set last-release '\"1.4\"'", "orbit workflow store delete last-release"],
+        ..spec(
+            &["workflow", "store"],
+            "Read or change the workflows' shared store",
+            &[
+                opt_pos("action", Kind::Choice(STORE_ACTIONS), "list, set or delete.").default("list"),
+                opt_pos("key", Kind::Str, "The key: letters, digits, -, _ and ."),
+                opt_pos("value", Kind::Str, "For set: JSON, or text."),
+            ],
+        )
     },
     Spec {
         details: "Takes the question back: the step answers with nothing and the run goes on.",

@@ -681,6 +681,59 @@ fn workflows_are_listed_started_answered_and_cancelled_from_the_command_line() {
 }
 
 #[test]
+fn workflow_tags_subjects_reasons_signals_and_the_store_from_the_command_line() {
+    let h = Harness::new();
+    let flow = "tags = [\"ops\"]\nasks = { approval = \"Approvals\" }\n\n[[step]]\nid = \"ok\"\nask = \"Deploy?\"\nkind = \"approval\"\nchoices = [\"Go\", { value = \"Hold\", description = \"Not now\", require_reason = true }]\n\n[[step]]\nid = \"wait\"\nwait = \"deploys\"\n\n[[step]]\nid = \"keep\"\nset = { env = \"{{steps.wait.payload}}\" }\n";
+    let dir = h.data.path().join("workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("deploy.toml"), flow).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while h.json("workflow list", 0).as_array().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the file was never read");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let started = h.json("workflow start deploy --tag nightly --subject #12 --wait --timeout 10s", 0);
+    let id = started["id"].as_str().unwrap().to_owned();
+    assert_eq!(started["tags"], json!(["ops", "nightly"]));
+    assert_eq!(started["subjects"], json!(["#12"]));
+    assert_eq!(started["question"]["kind"], "approval");
+    assert_eq!(started["question"]["options"][1]["require_reason"], true);
+    assert_eq!(h.json("workflow runs --tag nightly", 0).as_array().unwrap().len(), 1);
+    assert_eq!(h.json("workflow runs --subject 12", 0).as_array().unwrap().len(), 1);
+    assert_eq!(h.json("workflow runs --tag other", 0).as_array().unwrap().len(), 0);
+    assert_eq!(h.json("workflow questions --kind approval", 0).as_array().unwrap().len(), 1);
+    assert_eq!(h.json("workflow questions --kind other", 0).as_array().unwrap().len(), 0);
+    // Hold needs a reason, and the answer says who gave it.
+    assert!(h.json(&format!("workflow answer {id} Hold"), 1)["message"].as_str().unwrap().contains("reason"));
+    h.json(&format!("workflow answer {id} Go"), 0);
+    // The run waits on its channel until a signal comes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let shown = h.json(&format!("workflow show {id}"), 0);
+        if shown["steps"][1]["status"] == "waiting" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{shown}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let sent = h.json("workflow signal deploy --channel deploys prod", 0);
+    assert!(sent["result"].as_str().unwrap().contains("Delivered"), "{sent}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let store = h.json("workflow store list", 0);
+        if store["env"] == "prod" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{store}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let shown = h.json(&format!("workflow show {id}"), 0);
+    assert_eq!(shown["steps"][0]["output"]["answered_by"], "orbit CLI");
+    assert_eq!(h.json("workflow store set count 3", 0)["count"], 3);
+    assert_eq!(h.json("workflow store delete count", 0).get("count"), None);
+}
+
+#[test]
 fn automations_are_created_run_paused_and_deleted_from_the_command_line() {
     let h = Harness::new();
     h.add_project();

@@ -41,6 +41,8 @@ pub mod telemetry;
 pub mod usage;
 pub mod wire;
 pub mod workflow;
+#[cfg(feature = "json")]
+pub mod workflow_info;
 pub mod workspace;
 
 pub use agent_tools::*;

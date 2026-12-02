@@ -74,11 +74,26 @@ fn step_word(status: StepStatus) -> &'static str {
 }
 
 pub fn run_json(run: &WorkflowRun) -> Value {
+    use orbit_proto::workflow_info as wf;
     let (status, detail) = status_json(&run.status);
-    let question = match &run.status {
-        WorkflowStatus::Waiting(q) => json!({"step": q.step, "title": q.title, "choices": q.choices}),
+    let question = match (&run.status, wf::QuestionInfo::of(run)) {
+        (WorkflowStatus::Waiting(q), Some(info)) => json!({
+            "step": q.step,
+            "title": q.title,
+            "choices": q.choices,
+            "kind": (!info.kind.is_empty()).then_some(&info.kind),
+            "kind_label": (!info.kind_label.is_empty()).then_some(&info.kind_label),
+            "options": info.choices.iter().map(|c| json!({
+                "value": c.value,
+                "description": (!c.description.is_empty()).then_some(&c.description),
+                "require_reason": c.require_reason,
+            })).collect::<Vec<_>>(),
+            "links": info.links.iter().map(|l| json!({"label": l.label, "url": l.url})).collect::<Vec<_>>(),
+        }),
         _ => Value::Null,
     };
+    let info = wf::RunInfo::of(run);
+    let status = if wf::run_queued(run) { "queued" } else { status };
     json!({
         "id": run.id.to_string(),
         "workflow": run.workflow,
@@ -92,7 +107,10 @@ pub fn run_json(run: &WorkflowRun) -> Value {
         "input": serde_json::from_str::<Value>(&run.input).unwrap_or(Value::Null),
         "created_ms": run.created_ms,
         "finished_ms": run.finished_ms,
-        "steps": run.steps.iter().map(|s| json!({
+        "tags": info.tags,
+        "subjects": info.subjects.iter().filter(|s| s.primary).map(|s| &s.reference).collect::<Vec<_>>(),
+        "touched": info.subjects.iter().filter(|s| !s.primary).map(|s| &s.reference).collect::<Vec<_>>(),
+        "steps": run.steps.iter().filter(|s| !wf::is_reserved(&s.id)).map(|s| json!({
             "id": s.id,
             "status": step_word(s.status),
             "thread": s.thread.map(|t| t.to_string()),
@@ -150,12 +168,28 @@ fn run_text(run: &WorkflowRun) -> String {
     let mut out = format!("{}  {} ({})\n", run.id, run.title, run.workflow);
     let (status, detail) = status_json(&run.status);
     let _ = writeln!(out, "  {status}{}  · started by {}", detail.map(|d| format!(": {d}")).unwrap_or_default(), run.reason);
+    let info = orbit_proto::workflow_info::RunInfo::of(run);
+    if !info.tags.is_empty() {
+        let _ = writeln!(out, "  tags: {}", info.tags.join(", "));
+    }
+    for subject in &info.subjects {
+        let _ = writeln!(out, "  {}: {}", if subject.primary { "about" } else { "touched" }, subject.reference);
+    }
     if let WorkflowStatus::Waiting(q) = &run.status
         && !q.choices.is_empty()
     {
         let _ = writeln!(out, "  Answer with one of: {}  (`orbit workflow answer {} <answer>`)", q.choices.join(", "), run.id);
+        if let Some(details) = orbit_proto::workflow_info::QuestionInfo::of(run) {
+            for c in details.choices.iter().filter(|c| !c.description.is_empty() || c.require_reason) {
+                let needs = if c.require_reason { "  (needs --reason)" } else { "" };
+                let _ = writeln!(out, "    {}: {}{needs}", c.value, c.description);
+            }
+            for link in &details.links {
+                let _ = writeln!(out, "    {}: {}", link.label, link.url);
+            }
+        }
     }
-    for step in &run.steps {
+    for step in run.steps.iter().filter(|s| !orbit_proto::workflow_info::is_reserved(&s.id)) {
         let mark = match step.status {
             StepStatus::Done => "✓",
             StepStatus::Skipped => "–",
@@ -173,6 +207,10 @@ fn run_text(run: &WorkflowRun) -> String {
         }
         if !step.error.is_empty() {
             let _ = write!(out, "  {}", crate::json::one_line(&step.error, 80));
+        }
+        if let Some(answered) = orbit_proto::workflow_info::Answered::of(step).filter(|a| !a.by.is_empty()) {
+            let reason = if answered.reason.is_empty() { String::new() } else { format!(" ({})", answered.reason) };
+            let _ = write!(out, "  “{}”{reason} by {} {}", answered.answer, answered.by, ago_or_in(answered.at_ms));
         }
         out.push('\n');
     }
@@ -241,7 +279,14 @@ pub async fn run(_ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Valu
             let workflow = s(args, "workflow").unwrap_or_default().to_owned();
             let input = input_json(s(args, "input").unwrap_or_default())?;
             let key = s(args, "key").unwrap_or_default().to_owned();
-            let Reply::Workflow(WorkflowReply::Started(id)) = call(conn, WorkflowCommand::Start { workflow, input, key }).await? else {
+            let tags: Vec<String> = s(args, "tag").unwrap_or_default().split(',').map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect();
+            let subject = s(args, "subject").unwrap_or_default().to_owned();
+            let command = if tags.is_empty() && subject.is_empty() {
+                WorkflowCommand::Start { workflow, input, key }
+            } else {
+                WorkflowCommand::StartWith { workflow, input, key, tags, subject }
+            };
+            let Reply::Workflow(WorkflowReply::Started(id)) = call(conn, command).await? else {
                 return Err(unexpected());
             };
             if flag(args, "wait") {
@@ -255,6 +300,8 @@ pub async fn run(_ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Valu
             let state = conn.state();
             let workflow = s(args, "workflow");
             let status = s(args, "status");
+            let tag = s(args, "tag");
+            let subject = s(args, "subject");
             let limit = int(args, "limit").unwrap_or(20) as usize;
             let runs: Vec<&WorkflowRun> = state
                 .workflow_runs
@@ -263,9 +310,12 @@ pub async fn run(_ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Valu
                 .filter(|r| match status {
                     Some("needs-you") => r.status.needs_you(),
                     Some("open") => r.status.is_open(),
+                    Some("queued") => orbit_proto::workflow_info::run_queued(r),
                     Some(word) => r.status.label() == word,
                     None => true,
                 })
+                .filter(|r| tag.is_none_or(|t| orbit_proto::workflow_info::RunInfo::of(r).has_tag(t)))
+                .filter(|r| subject.is_none_or(|x| orbit_proto::workflow_info::RunInfo::of(r).concerns(x)))
                 .take(if limit == 0 { usize::MAX } else { limit })
                 .collect();
             let human = if runs.is_empty() { "No runs.".to_owned() } else { runs.iter().map(|r| run_line(r)).collect::<Vec<_>>().join("\n") };
@@ -273,7 +323,13 @@ pub async fn run(_ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Valu
         }
         ["workflow", "questions"] => {
             let state = conn.state();
-            let open: Vec<&WorkflowRun> = state.workflow_runs.iter().filter(|r| matches!(r.status, WorkflowStatus::Waiting(_))).collect();
+            let kind = s(args, "kind");
+            let open: Vec<&WorkflowRun> = state
+                .workflow_runs
+                .iter()
+                .filter(|r| matches!(r.status, WorkflowStatus::Waiting(_)))
+                .filter(|r| kind.is_none_or(|k| orbit_proto::workflow_info::QuestionInfo::of(r).is_some_and(|q| q.kind == k)))
+                .collect();
             let human = if open.is_empty() {
                 "No questions.".to_owned()
             } else {
@@ -296,7 +352,9 @@ pub async fn run(_ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Valu
         ["workflow", "answer"] => {
             let id = pick(args)?;
             let answer = s(args, "answer").unwrap_or_default().to_owned();
-            call(conn, WorkflowCommand::Answer { run: id, answer }).await?;
+            let reason = s(args, "reason").unwrap_or_default().to_owned();
+            let by = if matches!(_ctx.origin, crate::exec::Origin::Tool) { "an agent (MCP)" } else { "orbit CLI" };
+            call(conn, WorkflowCommand::AnswerWith { run: id, answer, reason, by: by.into() }).await?;
             Ok(Outcome::ok(json!({"id": id.to_string(), "answered": true}), format!("Answered {id}.")))
         }
         ["workflow", "withdraw"] => {
@@ -326,6 +384,38 @@ pub async fn run(_ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Valu
                 defs.iter().map(|d| format!("{:<20} {}", d.name, hook_url(&d.hook))).collect::<Vec<_>>().join("\n")
             };
             Ok(Outcome::ok(json!(value), human))
+        }
+        ["workflow", "signal"] => {
+            let workflow = s(args, "workflow").unwrap_or_default().to_owned();
+            let channel = s(args, "channel").unwrap_or_default().to_owned();
+            let payload = s(args, "payload").unwrap_or_default().to_owned();
+            let Reply::Text(said) = call(conn, WorkflowCommand::Signal { workflow, channel, payload }).await? else {
+                return Err(unexpected());
+            };
+            Ok(Outcome::ok(json!({"result": said}), said))
+        }
+        ["workflow", "store"] => {
+            let command = match s(args, "action").unwrap_or("list") {
+                "set" => WorkflowCommand::StoreSet {
+                    key: s(args, "key").unwrap_or_default().to_owned(),
+                    value: s(args, "value").unwrap_or_default().to_owned(),
+                },
+                "delete" => WorkflowCommand::StoreDelete { key: s(args, "key").unwrap_or_default().to_owned() },
+                _ => WorkflowCommand::StoreList,
+            };
+            let Reply::Workflow(WorkflowReply::Store(entries)) = call(conn, command).await? else {
+                return Err(unexpected());
+            };
+            let mut object = Map::new();
+            for (k, v) in &entries {
+                object.insert(k.clone(), serde_json::from_str(v).unwrap_or(Value::Null));
+            }
+            let human = if entries.is_empty() {
+                "The store is empty.".to_owned()
+            } else {
+                entries.iter().map(|(k, v)| format!("{k:<24} {}", crate::json::one_line(v, 80))).collect::<Vec<_>>().join("\n")
+            };
+            Ok(Outcome::ok(Value::Object(object), human))
         }
         _ => Err(CliError::usage("Unknown workflow command.")),
     }
