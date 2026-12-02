@@ -27,13 +27,13 @@ const SCATTERED: i32 = 40;
 /// letters in order ("pst" finds "Parser streams tokens"); letters spread
 /// too far apart do not count. Case is ignored.
 pub fn find(query: &str, text: &str) -> Option<Match> {
-    let query: Vec<char> = query.trim().chars().flat_map(char::to_lowercase).collect();
+    let query: Vec<char> = query.trim().chars().map(fold).collect();
     if query.is_empty() {
         return Some(Match { score: 0, ranges: Vec::new() });
     }
     // Each char of the text, lowercased (its first lowercase char: enough to
     // compare letters), with where it starts.
-    let chars: Vec<(usize, char)> = text.char_indices().map(|(at, c)| (at, c.to_lowercase().next().unwrap_or(c))).collect();
+    let chars: Vec<(usize, char)> = text.char_indices().map(|(at, c)| (at, fold(c))).collect();
     let byte = |ix: usize| chars.get(ix).map_or(text.len(), |(at, _)| *at);
     let matches_at = |ix: usize| query.iter().enumerate().all(|(j, q)| chars.get(ix + j).is_some_and(|(_, c)| c == q));
     let run = |ix: usize| {
@@ -75,6 +75,16 @@ pub fn find(query: &str, text: &str) -> Option<Match> {
     Some(Match { score: (SCATTERED - spread as i32).max(1), ranges })
 }
 
+/// A char as compared: its first lowercase char (enough to compare
+/// letters), with Greek final sigma `ς` read as `σ`, so a query typed with
+/// `ς` finds a title in capitals (`ΣΣ` lowercases to `σσ`) and the reverse.
+pub fn fold(c: char) -> char {
+    match c.to_lowercase().next().unwrap_or(c) {
+        'ς' => 'σ',
+        lower => lower,
+    }
+}
+
 /// The best match of `query` among `words` (a space-separated list of
 /// search terms), with the word it matched: why a row was found.
 pub fn find_word<'a>(query: &str, words: &'a str) -> Option<(Match, &'a str)> {
@@ -87,11 +97,11 @@ pub fn find_word<'a>(query: &str, words: &'a str) -> Option<(Match, &'a str)> {
 /// Byte ranges of `text` that contain `needle`, ignoring case: how the
 /// engine's message search matched.
 pub fn substrings(needle: &str, text: &str) -> Vec<Range<usize>> {
-    let needle: Vec<char> = needle.trim().chars().flat_map(char::to_lowercase).collect();
+    let needle: Vec<char> = needle.trim().chars().map(fold).collect();
     if needle.is_empty() {
         return Vec::new();
     }
-    let chars: Vec<(usize, char)> = text.char_indices().map(|(at, c)| (at, c.to_lowercase().next().unwrap_or(c))).collect();
+    let chars: Vec<(usize, char)> = text.char_indices().map(|(at, c)| (at, fold(c))).collect();
     let byte = |ix: usize| chars.get(ix).map_or(text.len(), |(at, _)| *at);
     let mut ranges = Vec::new();
     let mut ix = 0;
@@ -266,6 +276,20 @@ mod tests {
         memory.record("", "t:9", now);
         assert_eq!(memory.last_pick(""), None, "an empty query is not remembered");
         assert_eq!(memory.picks[0].key, "t:9", "but the pick counts");
+    }
+
+    #[test]
+    fn greek_final_sigma_matches_capital_sigma() {
+        // A prefix typed ending in final sigma finds the title in capitals.
+        let m = find("βας", "ΒΑΣΗ").expect("found");
+        assert_eq!(m.score, AT_START);
+        assert_eq!(m.ranges, vec![0.."ΒΑΣ".len()]);
+        assert!(find("οδυσσεας", "ΟΔΥΣΣΕΑΣ").is_some());
+        // And the reverse: a capital query finds a word ending in ς.
+        assert!(find("ΟΔΥΣΣΕΑΣ", "Οδυσσέας").is_none(), "accents still count");
+        assert!(find("λογος", "ο λόγος μας").is_none());
+        assert!(find("μας", "ο λόγος μαΣ").is_some());
+        assert_eq!(substrings("βας", "ΒΑΣΗ ΒΑΣ"), vec![0.."ΒΑΣ".len(), "ΒΑΣΗ ".len().."ΒΑΣΗ ΒΑΣ".len()]);
     }
 
     #[test]

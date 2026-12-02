@@ -26,7 +26,9 @@ impl Needle {
             return None;
         }
         let exact_case = query.chars().any(char::is_uppercase);
-        let text = if exact_case { query.to_owned() } else { query.to_lowercase() };
+        // Greek final sigma is folded to `σ` on both sides, so `βας` finds
+        // `ΒΑΣΗ` (whose `Σ` lowercases to `σ`).
+        let text = if exact_case { query.to_owned() } else { query.to_lowercase().replace('ς', "σ") };
         Some(Self { text, exact_case })
     }
 
@@ -46,7 +48,7 @@ impl Needle {
         let mut origin = Vec::with_capacity(haystack.len() + 1);
         for (at, ch) in haystack.char_indices() {
             let start = folded.len();
-            folded.extend(ch.to_lowercase());
+            folded.extend(ch.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c }));
             origin.extend(std::iter::repeat_n(at, folded.len() - start));
         }
         origin.push(haystack.len());
@@ -151,6 +153,13 @@ mod tests {
         for range in Needle::new("stanbul").unwrap().find_all(text) {
             assert!(text.is_char_boundary(range.start) && text.is_char_boundary(range.end));
         }
+    }
+
+    #[test]
+    fn greek_final_sigma_is_folded() {
+        assert_eq!(found("βας", "ΒΑΣΗ και βάση"), vec!["ΒΑΣ"]);
+        assert_eq!(found("οδυσσεας", "ο Οδυσσεας ήρθε"), vec!["Οδυσσεας"]);
+        assert_eq!(found("σ", "ας"), vec!["ς"]);
     }
 
     #[test]
