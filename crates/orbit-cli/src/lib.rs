@@ -16,6 +16,7 @@ pub mod forge;
 pub mod help;
 pub mod json;
 pub mod mcp;
+pub mod outside;
 pub mod pair;
 pub mod plugin;
 pub mod policy;
@@ -55,7 +56,8 @@ pub fn run(argv: &[String], env: Env, out: &mut dyn Write, err: &mut dyn Write) 
         }
     };
     if parsed.spec.path == ["mcp"] {
-        return mcp::run_stdio(env, parsed.global);
+        let grant = parsed.args.get("grant").and_then(Value::as_str).map(str::to_owned);
+        return mcp::run_stdio(env, parsed.global, grant);
     }
     let json_out = parsed.global.get("json").and_then(Value::as_bool).unwrap_or(false);
     let streamed = parsed.spec.path == ["tail"]

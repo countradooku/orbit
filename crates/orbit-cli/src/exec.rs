@@ -28,6 +28,9 @@ pub struct Ctx {
     pub env: Env,
     pub global: Map<String, Value>,
     pub origin: Origin,
+    /// An outside agent's sign-in (`orbit mcp --grant`): its calls are held
+    /// to the sign-in's level.
+    pub grant: Option<String>,
     conn: tokio::sync::Mutex<Option<Arc<Conn>>>,
 }
 
@@ -52,7 +55,7 @@ const SETTLE: Duration = Duration::from_millis(200);
 
 impl Ctx {
     pub fn new(env: Env, global: Map<String, Value>, origin: Origin) -> Self {
-        Self { env, global, origin, conn: tokio::sync::Mutex::new(None) }
+        Self { env, global, origin, grant: None, conn: tokio::sync::Mutex::new(None) }
     }
 
     pub fn json(&self) -> bool {
@@ -138,10 +141,22 @@ pub async fn execute(ctx: &Ctx, spec: &Spec, args: &Map<String, Value>, out: &mu
             let shell = s(args, "shell").unwrap_or("bash");
             Ok(Outcome { value: Value::Null, exit: exit::OK, human: Some(crate::help::completions(shell)?) })
         }
-        ["mcp", "install"] => crate::mcp::install(s(args, "client").unwrap_or("all"), flag(args, "apply"), ctx.json()),
+        ["mcp", "install"] => {
+            let level = match s(args, "level") {
+                Some(id) => Some(AgentLevel::from_id(id).ok_or_else(|| CliError::usage(format!("“{id}” isn't read-only, supervised or full.")))?),
+                None => None,
+            };
+            crate::mcp::install(ctx, s(args, "client").unwrap_or("all"), flag(args, "apply"), level).await
+        }
         ["open"] => open(ctx, args).await,
         ["plugin", "new" | "validate" | "pack"] => crate::plugin::local(ctx, spec.path, args),
         ["service", _] => crate::service::run(ctx, spec.path, args),
+        ["host", "update"] => {
+            if ctx.origin != Origin::Cli || ctx.env.thread.is_some() {
+                return Err(CliError::usage("The host is updated from your own terminal, not from inside an agent's thread."));
+            }
+            crate::service::host_update(args)
+        }
         ["policy", "check" | "settings"] => crate::policy::local(ctx, spec.path, args),
         ["browser", _] => crate::browser::run(ctx, spec.path, args).await,
         _ => {
@@ -374,13 +389,42 @@ async fn run(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Value>, out
         ["pr", _] | ["issue", _] | ["ship"] => crate::forge::run(ctx, conn, spec.path, args).await,
         ["automation", _] => crate::automation::run(ctx, conn, spec.path, args).await,
         ["workflow", _] => crate::workflow::run(ctx, conn, spec.path, args).await,
+        ["events", _] | ["mcp", "sign-ins"] | ["mcp", "revoke"] => crate::outside::run(ctx, conn, spec.path, args).await,
         ["bot", _] => crate::bot::run(ctx, conn, spec.path, args).await,
         ["pair"] => crate::pair::run(ctx, conn, args, out).await,
+        ["host", "status" | "devices" | "revoke"] => crate::pair::host(ctx, conn, spec.path, args).await,
+        ["guest", _] | ["host", "tailscale"] => crate::pair::guests(ctx, conn, spec.path, args).await,
         ["team", _] | ["race"] => crate::teams::run(ctx, conn, spec.path, args).await,
         ["usage"] | ["usage", _] => crate::usage::run(ctx, conn, spec.path, args).await,
         ["plugin", _] => crate::plugin::run(ctx, conn, spec.path, args).await,
         ["policy", "show"] => crate::policy::show(conn).await,
-        ["tell" | "attach" | "render" | "secret" | "link-machine"] => agent_tool(ctx, conn, spec, args, thread_arg("thread")?).await,
+        ["tell" | "attach" | "render" | "secret" | "link-machine" | "continue-elsewhere"] => {
+            agent_tool(ctx, conn, spec, args, thread_arg("thread")?).await
+        }
+        ["move"] => {
+            let thread = thread_arg("thread")?;
+            let machine = s(args, "to").unwrap_or_default().to_owned();
+            let reply = conn.call(Command::Host(HostCommand::ContinueElsewhere { thread, machine: machine.clone() })).await?;
+            let there = match reply {
+                Reply::Text(id) => id,
+                _ => String::new(),
+            };
+            Ok(Outcome::ok(
+                json!({"thread": thread.to_string(), "machine": machine, "continued_as": there}),
+                format!("{thread} continues on {machine} as {there}. This one is settled."),
+            ))
+        }
+        ["linked"] => {
+            let Reply::Host(HostReply::Linked(list)) = conn.call(Command::Host(HostCommand::Linked)).await? else {
+                return Err(CliError::engine("Unexpected reply."));
+            };
+            let human = if list.is_empty() {
+                "No machine is linked. Link one in Settings › Hosts, or let an agent ask (`orbit link-machine`).".to_owned()
+            } else {
+                list.iter().map(|m| format!("{:<16} {}", m.name, m.address)).collect::<Vec<_>>().join("\n")
+            };
+            Ok(Outcome::ok(json!(list.iter().map(|m| json!({"name": m.name, "address": m.address, "linked_ms": m.linked_ms})).collect::<Vec<_>>()), human))
+        }
         ["theme", _] => crate::policy::theme(conn, spec.path, args).await,
         ["trace", "summary"] => crate::trace::summary(conn, args).await,
         ["terminal", "read"] => {
@@ -1326,9 +1370,17 @@ async fn agent_tool(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Valu
             machine: s(args, "machine").unwrap_or_default().to_owned(),
             reason: s(args, "why").unwrap_or_default().to_owned(),
         },
+        ["continue-elsewhere"] => AgentToolCommand::ProposeContinue {
+            thread,
+            machine: s(args, "machine").unwrap_or_default().to_owned(),
+            reason: s(args, "why").unwrap_or_default().to_owned(),
+        },
         _ => return Err(CliError::usage("Not an agent tool.")),
     };
-    let waits = matches!(command, AgentToolCommand::RequestSecret { .. } | AgentToolCommand::RequestLink { .. });
+    let waits = matches!(
+        command,
+        AgentToolCommand::RequestSecret { .. } | AgentToolCommand::RequestLink { .. } | AgentToolCommand::ProposeContinue { .. }
+    );
     let call = conn.call(Command::AgentTool(command));
     let reply = if waits {
         match duration(s(args, "timeout").unwrap_or("10m"))? {
@@ -1343,6 +1395,7 @@ async fn agent_tool(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Valu
     Ok(match (spec.path, reply) {
         (["secret"], Reply::Text(value)) => Outcome::ok(json!({"thread": thread.to_string(), "value": value}), value),
         (["link-machine"], Reply::Text(text)) => Outcome::ok(json!({"thread": thread.to_string(), "linked": text}), text),
+        (["continue-elsewhere"], Reply::Text(text)) => Outcome::ok(json!({"thread": thread.to_string(), "agreed": true, "next": text}), text),
         _ => Outcome::ok(json!({"thread": thread.to_string(), "sent": true}), format!("Shown in {thread}")),
     })
 }

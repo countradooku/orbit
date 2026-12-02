@@ -36,6 +36,7 @@ mod keyboard;
 pub mod kit;
 mod maintenance;
 mod nav;
+mod outside;
 mod pages;
 mod providers;
 mod threads;
@@ -275,6 +276,7 @@ fn build_page(title: &str, app: &Entity<AppState>, cx: &mut App) -> kit::Setting
         crate::hosts::page::PAGE_TITLE => crate::hosts::page::page(app, cx),
         nav::INTEGRATIONS => pages::integrations(cx),
         crate::bots::page::PAGE_TITLE => crate::bots::page::page(app, cx),
+        outside::PAGE_TITLE => outside::page(),
         crate::plugins::page::PAGE_TITLE => crate::plugins::page::page(app, cx),
         nav::MAINTENANCE => maintenance::page(app, cx),
         nav::DATA => pages::data(cx),

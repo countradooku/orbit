@@ -39,6 +39,12 @@ pub enum AgentToolCommand {
     /// [`crate::Reply::Text`] with the linked machine's name once linked,
     /// or fails when the user declines.
     RequestLink { thread: ThreadId, machine: String, reason: String },
+    /// `continue_elsewhere`: proposes moving the thread to a linked
+    /// machine. The user sees a confirm card, and on Allow the thread
+    /// continues there ([`crate::HostCommand::ContinueElsewhere`]). Replies
+    /// [`crate::Reply::Text`] saying where it went, or fails when the user
+    /// declines.
+    ProposeContinue { thread: ThreadId, machine: String, reason: String },
 }
 
 impl AgentToolCommand {
@@ -48,7 +54,8 @@ impl AgentToolCommand {
             | AgentToolCommand::SendFiles { thread, .. }
             | AgentToolCommand::RenderHtml { thread, .. }
             | AgentToolCommand::RequestSecret { thread, .. }
-            | AgentToolCommand::RequestLink { thread, .. } => *thread,
+            | AgentToolCommand::RequestLink { thread, .. }
+            | AgentToolCommand::ProposeContinue { thread, .. } => *thread,
         }
     }
 }

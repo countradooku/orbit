@@ -58,6 +58,7 @@ pub(super) const PAGES: &[NavPage] = &[
     page(crate::hosts::page::PAGE_TITLE, "Connections", Lucide::Server),
     page(INTEGRATIONS, "Connections", Lucide::Plug),
     page(crate::bots::page::PAGE_TITLE, "Connections", Lucide::MessagesSquare),
+    page(super::outside::PAGE_TITLE, "Connections", Lucide::KeyRound),
     page(crate::plugins::page::PAGE_TITLE, "More", Lucide::Puzzle),
     page(MAINTENANCE, "More", Lucide::Wrench),
     page(DATA, "More", Lucide::HardDrive),

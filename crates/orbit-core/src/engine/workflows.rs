@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use crossfire::BlockingTxTrait;
 use orbit_proto::*;
-use sonic_rs::{JsonValueTrait, Value};
+use sonic_rs::{JsonValueMutTrait, JsonValueTrait, Value};
 
 use super::automations::{Observed, SWEEP_EVERY_MS, SweepPlan, issue_vars, pr_vars, shell_command, sweep};
 use super::orchestrator::{CommandResult, Internal, Orchestrator};
@@ -59,7 +59,37 @@ pub(crate) struct WorkflowsState {
     sweeping: HashSet<PathBuf>,
     hook_key: String,
     hook_times: VecDeque<u64>,
+    /// The store shared between runs (`workflow-store.json`), once read.
+    shared: Option<sonic_rs::Object>,
+    /// Signals sent while no run waited on their channel
+    /// (`workflow-signals.json`), once read.
+    signals: Option<Vec<Buffered>>,
+    /// Re-entry guard for [`Orchestrator::drain_pools`].
+    draining: bool,
+    /// Forge steps waiting on a pull request: when each looks again.
+    pr_waits: HashMap<(WorkflowRunId, String), u64>,
 }
+
+/// A signal kept for a run that hasn't reached its wait yet.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Buffered {
+    workflow: String,
+    channel: String,
+    payload: String,
+    at_ms: u64,
+}
+
+/// The shared store's file in the data folder.
+const STORE_FILE: &str = "workflow-store.json";
+/// Buffered signals' file in the data folder.
+const SIGNALS_FILE: &str = "workflow-signals.json";
+/// How long a signal waits for a run to reach its channel.
+const SIGNAL_KEEP_MS: u64 = 7 * 24 * 60 * MINUTE_MS;
+/// Keys of the shared store, and the size of a value.
+const STORE_KEYS_MAX: usize = 1_000;
+const STORE_VALUE_MAX: usize = 256 * 1024;
+/// How often a `pr.wait` step looks at its pull request.
+const PR_WAIT_EVERY_MS: u64 = 2 * MINUTE_MS;
 
 fn trigger_key(name: &str, index: usize, trigger: &WorkflowTrigger) -> String {
     format!("{name}#{index}#{}", trigger.describe())
@@ -153,6 +183,8 @@ impl Orchestrator {
             defs.push(def);
         }
         let changed = defs != self.workflows.defs;
+        let kept = parsed.iter().map(|(name, w)| (name.clone(), w.skipped_kept as usize)).collect();
+        self.store.set_skipped_kept(kept);
         self.workflows.defs = defs;
         self.workflows.parsed = parsed;
         self.arm_workflow_triggers();
@@ -262,29 +294,27 @@ impl Orchestrator {
     pub(crate) fn workflow_command(&mut self, command: WorkflowCommand) -> CommandResult {
         match command {
             WorkflowCommand::List => Ok(Reply::Workflow(WorkflowReply::Defs(self.workflow_defs()))),
-            WorkflowCommand::Start { workflow, input, key } => {
-                let def = self.workflows.parsed.get(&workflow).cloned();
-                let def = match def {
-                    Some(def) => def,
-                    None => {
-                        let broken = self.workflows.defs.iter().find(|d| d.name == workflow).map(|d| d.error.clone());
-                        return Err(match broken {
-                            Some(error) => format!("“{workflow}” doesn't load: {error}"),
-                            None => format!("There is no workflow “{workflow}”."),
-                        });
-                    }
-                };
-                let input = if input.trim().is_empty() { "{}".to_owned() } else { input };
-                let value: Value = sonic_rs::from_str(&input).map_err(|_| "The input isn't JSON.".to_owned())?;
-                if !value.is_object() {
-                    return Err("The input is a JSON object, such as {\"version\": \"1.2\"}.".into());
-                }
-                wf::check_input(&def, &value)?;
-                let id = self.start_workflow(&workflow, input, "Manual".into(), None, key, true)?;
-                Ok(Reply::Workflow(WorkflowReply::Started(id)))
+            WorkflowCommand::Start { workflow, input, key } => self.start_command(workflow, input, key, Vec::new(), String::new()),
+            WorkflowCommand::StartWith { workflow, input, key, tags, subject } => {
+                self.start_command(workflow, input, key, tags, subject)
             }
-            WorkflowCommand::Answer { run, answer } => self.answer_workflow(run, answer, false),
-            WorkflowCommand::Withdraw { run } => self.answer_workflow(run, String::new(), true),
+            WorkflowCommand::Answer { run, answer } => self.answer_workflow(run, answer, false, String::new(), String::new()),
+            WorkflowCommand::AnswerWith { run, answer, reason, by } => self.answer_workflow(run, answer, false, reason, by),
+            WorkflowCommand::Withdraw { run } => self.answer_workflow(run, String::new(), true, String::new(), String::new()),
+            WorkflowCommand::Signal { workflow, channel, payload } => self.signal_workflow(workflow, channel, payload),
+            WorkflowCommand::StoreList => Ok(self.store_reply()),
+            WorkflowCommand::StoreSet { key, value } => {
+                self.store_set(&key, &value)?;
+                Ok(self.store_reply())
+            }
+            WorkflowCommand::StoreDelete { key } => {
+                let key = key.trim().to_owned();
+                if self.shared_store().remove(&key.as_str()).is_none() {
+                    return Err(format!("The store has no “{key}”."));
+                }
+                self.save_shared_store()?;
+                Ok(self.store_reply())
+            }
             WorkflowCommand::Pause { run } => self.pause_workflow(run),
             WorkflowCommand::Resume { run } => self.resume_workflow(run),
             WorkflowCommand::Cancel { run, reason } => {
@@ -333,6 +363,27 @@ impl Orchestrator {
         }
     }
 
+    fn start_command(&mut self, workflow: String, input: String, key: String, tags: Vec<String>, subject: String) -> CommandResult {
+        let def = match self.workflows.parsed.get(&workflow).cloned() {
+            Some(def) => def,
+            None => {
+                let broken = self.workflows.defs.iter().find(|d| d.name == workflow).map(|d| d.error.clone());
+                return Err(match broken {
+                    Some(error) => format!("“{workflow}” doesn't load: {error}"),
+                    None => format!("There is no workflow “{workflow}”."),
+                });
+            }
+        };
+        let input = if input.trim().is_empty() { "{}".to_owned() } else { input };
+        let value: Value = sonic_rs::from_str(&input).map_err(|_| "The input isn't JSON.".to_owned())?;
+        if !value.is_object() {
+            return Err("The input is a JSON object, such as {\"version\": \"1.2\"}.".into());
+        }
+        wf::check_input(&def, &value)?;
+        let id = self.start_workflow_with(&workflow, input, "Manual".into(), None, key, true, tags, subject)?;
+        Ok(Reply::Workflow(WorkflowReply::Started(id)))
+    }
+
     /// Creates a run of `workflow` (logged), and starts it unless the caller
     /// starts it later (a child run, once its parent knows it).
     fn start_workflow(
@@ -344,6 +395,23 @@ impl Orchestrator {
         key: String,
         advance: bool,
     ) -> Result<WorkflowRunId, String> {
+        self.start_workflow_with(workflow, input, reason, parent, key, advance, Vec::new(), String::new())
+    }
+
+    /// [`Self::start_workflow`] with tags and a subject, besides the ones
+    /// the file gives.
+    #[allow(clippy::too_many_arguments)]
+    fn start_workflow_with(
+        &mut self,
+        workflow: &str,
+        input: String,
+        reason: String,
+        parent: Option<WorkflowRunId>,
+        key: String,
+        advance: bool,
+        tags: Vec<String>,
+        subject: String,
+    ) -> Result<WorkflowRunId, String> {
         let def = self.workflows.parsed.get(workflow).cloned().ok_or_else(|| format!("There is no workflow “{workflow}”."))?;
         let source = self.workflows.defs.iter().find(|d| d.name == workflow).map(|d| d.source.clone()).unwrap_or_default();
         let key = key.trim().to_owned();
@@ -353,7 +421,7 @@ impl Orchestrator {
             return Ok(existing.id);
         }
         let now = self.wf_now();
-        let run = WorkflowRun {
+        let mut run = WorkflowRun {
             id: WorkflowRunId::new(),
             workflow: workflow.to_owned(),
             title: def.title.clone(),
@@ -367,6 +435,30 @@ impl Orchestrator {
             created_ms: now,
             ..Default::default()
         };
+        // Tags and subjects ride in a reserved leading record.
+        let mut info = wf::RunInfo::default();
+        for tag in def.tags.iter().chain(&tags) {
+            let tag = tag.trim();
+            if !tag.is_empty() && !info.has_tag(tag) {
+                info.tags.push(tag.to_owned());
+            }
+        }
+        if !def.subject.trim().is_empty() {
+            let rendered = wf::render(&def.subject, &wf::context(&run));
+            info.add(&rendered, true);
+        }
+        info.add(&subject, true);
+        if info != wf::RunInfo::default() {
+            let record = StepRecord {
+                id: wf::RUN_RECORD.into(),
+                status: StepStatus::Done,
+                output: info.to_output(),
+                started_ms: now,
+                finished_ms: now,
+                ..Default::default()
+            };
+            run.steps.insert(0, record);
+        }
         let id = run.id;
         self.workflows.run_defs.insert(id, def);
         self.put_wf_run(run);
@@ -376,12 +468,14 @@ impl Orchestrator {
         Ok(id)
     }
 
-    fn answer_workflow(&mut self, id: WorkflowRunId, answer: String, withdrawn: bool) -> CommandResult {
+    fn answer_workflow(&mut self, id: WorkflowRunId, answer: String, withdrawn: bool, reason: String, by: String) -> CommandResult {
         let mut run = self.wf_run(id).ok_or("That run no longer exists.")?;
         let WorkflowStatus::Waiting(question) = run.status.clone() else {
             return Err("That run isn't waiting for an answer.".into());
         };
+        let details = wf::QuestionInfo::of(&run).unwrap_or_default();
         let answer = answer.trim().to_owned();
+        let reason = reason.trim().to_owned();
         let answer = if withdrawn || question.choices.is_empty() {
             answer
         } else {
@@ -395,11 +489,20 @@ impl Orchestrator {
         if !withdrawn && answer.is_empty() {
             return Err("Write an answer.".into());
         }
+        if !withdrawn && reason.is_empty() && details.choices.iter().any(|c| c.value == answer && c.require_reason) {
+            return Err(format!("“{answer}” needs a reason: say why."));
+        }
         let now = self.wf_now();
         if let Some(step) = run.steps.iter_mut().find(|s| s.id == question.step) {
             let mut out = sonic_rs::Object::new();
             out.insert("answer", answer.as_str());
             out.insert("withdrawn", withdrawn);
+            if !reason.is_empty() {
+                out.insert("reason", reason.as_str());
+            }
+            let by = by.trim();
+            out.insert("answered_by", if by.is_empty() { "you" } else { by });
+            out.insert("answered_at", now);
             step.output = sonic_rs::to_string(&out).unwrap_or_default();
             step.status = StepStatus::Done;
             step.finished_ms = now;
@@ -434,6 +537,7 @@ impl Orchestrator {
         for child in children {
             let _ = self.pause_workflow(child);
         }
+        self.drain_pools();
         Ok(Reply::Done)
     }
 
@@ -475,6 +579,7 @@ impl Orchestrator {
             }
         }
         self.advance_workflow(id);
+        self.drain_pools();
         Ok(Reply::Done)
     }
 
@@ -503,6 +608,7 @@ impl Orchestrator {
         for child in children {
             self.cancel_workflow(child, "Its parent run was cancelled.".into());
         }
+        self.drain_pools();
     }
 
     // ── Advancing ────────────────────────────────────────────────────────
@@ -522,24 +628,33 @@ impl Orchestrator {
                     return self.finish_workflow(run);
                 }
             };
-            let Some(index) = run.steps.iter().position(|s| !matches!(s.status, StepStatus::Done | StepStatus::Skipped)) else {
+            let Some(index) = wf::current_step(&run).map(|(i, _)| i) else {
                 run.status = WorkflowStatus::Succeeded;
                 return self.finish_workflow(run);
             };
             if run.steps[index].status != StepStatus::Pending {
-                return; // running, or waiting for a retry
+                return; // running, waiting for a retry, or queued
             }
             let Some(step) = def.steps.iter().find(|s| s.id == run.steps[index].id).cloned() else {
                 run.status = WorkflowStatus::Failed(format!("Step “{}” is gone from its definition.", run.steps[index].id));
                 return self.finish_workflow(run);
             };
-            let context = wf::context(&run);
+            let shared = self.shared_value();
+            let context = wf::context_with(&run, Some(&shared));
             let now = self.wf_now();
             if !wf::holds(&step.when, &context) {
                 run.steps[index].status = StepStatus::Skipped;
                 run.steps[index].finished_ms = now;
                 self.put_wf_run(run);
                 continue;
+            }
+            // Room in its pools, in the order runs asked for it.
+            if let Some(full) = self.full_pool(&run, index, &def, &step) {
+                let record = &mut run.steps[index];
+                record.status = StepStatus::Waiting;
+                record.started_ms = now;
+                record.error = format!("{}: {full}", wf::QUEUED);
+                return self.put_wf_run(run);
             }
             let record = &mut run.steps[index];
             record.status = StepStatus::Running;
@@ -559,16 +674,84 @@ impl Orchestrator {
                     self.put_wf_run(run);
                     return self.start_shell_step(id, step_id, attempt, command, &def, step.timeout);
                 }
-                StepKind::Ask { question, choices } => {
+                StepKind::Ask { question, choices, kind, links } => {
                     record.status = StepStatus::Waiting;
+                    let choices: Vec<wf::Choice> = choices
+                        .iter()
+                        .map(|c| wf::Choice {
+                            value: wf::render(&c.value, &context),
+                            description: wf::render(&c.description, &context),
+                            require_reason: c.require_reason,
+                        })
+                        .collect();
+                    let details = wf::QuestionInfo {
+                        kind: kind.clone(),
+                        kind_label: if kind.is_empty() { String::new() } else { def.kind_label(kind) },
+                        choices: choices.clone(),
+                        links: links
+                            .iter()
+                            .map(|l| wf::Link { label: wf::render(&l.label, &context), url: wf::render(&l.url, &context) })
+                            .filter(|l| !l.url.trim().is_empty())
+                            .collect(),
+                    };
+                    record.output = details.to_output();
                     let question = Question {
                         step: record.id.clone(),
                         title: wf::render(question, &context),
-                        choices: choices.iter().map(|c| wf::render(c, &context)).collect(),
+                        choices: choices.into_iter().map(|c| c.value).collect(),
                         asked_ms: now,
                     };
                     run.status = WorkflowStatus::Waiting(question);
                     return self.put_wf_run(run);
+                }
+                StepKind::Wait(channel) => {
+                    record.status = StepStatus::Waiting;
+                    let mut out = sonic_rs::Object::new();
+                    out.insert("waiting_for", channel.as_str());
+                    record.output = sonic_rs::to_string(&out).unwrap_or_default();
+                    let step_id = record.id.clone();
+                    let workflow = run.workflow.clone();
+                    self.put_wf_run(run);
+                    // A signal sent before the run got here.
+                    if let Some(payload) = self.take_buffered(&workflow, channel) {
+                        self.step_done(id, index, signal_output(channel, &payload));
+                    } else {
+                        log::debug!("workflow run {id} step {step_id} waits on {channel}");
+                    }
+                    return;
+                }
+                StepKind::Set(pairs) => {
+                    let mut written = sonic_rs::Object::new();
+                    let mut failure = None;
+                    for (key, template) in pairs {
+                        let text = wf::render(template, &context);
+                        match self.store_set(key, &text) {
+                            Ok(()) => {
+                                written.insert(key, json_or_text(&text));
+                            }
+                            Err(e) => {
+                                failure = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    self.put_wf_run(run);
+                    match failure {
+                        Some(message) => return self.fail_step(id, index, message),
+                        None => {
+                            let mut out = sonic_rs::Object::new();
+                            out.insert("set", Value::from(written));
+                            self.step_done(id, index, sonic_rs::to_string(&out).unwrap_or_default());
+                            return;
+                        }
+                    }
+                }
+                StepKind::Forge { op, args } => {
+                    let args: Vec<(String, String)> = args.iter().map(|(k, v)| (k.clone(), wf::render(v, &context))).collect();
+                    let attempt = record.attempts;
+                    let step_id = record.id.clone();
+                    self.put_wf_run(run);
+                    return self.start_forge_step(id, step_id, attempt, op.clone(), args, &def);
                 }
                 StepKind::Stop(message) => {
                     record.status = StepStatus::Done;
@@ -613,6 +796,7 @@ impl Orchestrator {
         if let Some(parent) = parent {
             self.child_finished(parent, &child);
         }
+        self.drain_pools();
     }
 
     /// A step failed for good: the run pauses for you to resume it.
@@ -625,6 +809,7 @@ impl Orchestrator {
         let step_id = step.id.clone();
         run.status = WorkflowStatus::Paused(format!("Step “{step_id}” failed: {message}"));
         self.put_wf_run(run);
+        self.drain_pools();
     }
 
     fn step_done(&mut self, id: WorkflowRunId, index: usize, output: String) {
@@ -637,6 +822,7 @@ impl Orchestrator {
         step.error.clear();
         self.put_wf_run(run);
         self.advance_workflow(id);
+        self.drain_pools();
     }
 
     fn child_finished(&mut self, parent: WorkflowRunId, child: &WorkflowRun) {
@@ -672,7 +858,13 @@ impl Orchestrator {
     /// The project a workflow names (by path or name), and the folder its
     /// shell steps run in.
     fn workflow_place(&self, def: &Workflow) -> (Option<ProjectId>, PathBuf) {
-        let wanted = def.project.trim();
+        self.place_of(&def.project)
+    }
+
+    /// A project named by path or name, and its folder; the workflows
+    /// folder for none.
+    fn place_of(&self, wanted: &str) -> (Option<ProjectId>, PathBuf) {
+        let wanted = wanted.trim();
         if wanted.is_empty() {
             return (None, self.workflows_dir());
         }
@@ -684,7 +876,12 @@ impl Orchestrator {
             .store
             .projects()
             .iter()
-            .find(|p| std::path::Path::new(&p.path) == expanded || p.name.eq_ignore_ascii_case(wanted));
+            .find(|p| std::path::Path::new(&p.path) == expanded || p.name.eq_ignore_ascii_case(wanted))
+            .or_else(|| {
+                // `/tmp/x` and `/private/tmp/x` are one folder.
+                let canonical = std::fs::canonicalize(&expanded).ok()?;
+                self.store.projects().iter().find(|p| std::fs::canonicalize(&p.path).ok().as_ref() == Some(&canonical))
+            });
         match project {
             Some(p) => (Some(p.id), PathBuf::from(&p.path)),
             None => (None, expanded),
@@ -702,14 +899,23 @@ impl Orchestrator {
             }
             return;
         }
-        let (project, _) = self.workflow_place(def);
-        let mut config = self.store.defaults().clone();
+        let (project, _) = if step.agent.workspace.is_empty() { self.workflow_place(def) } else { self.place_of(&step.agent.workspace) };
+        let mut config = match self.agent_step_config(&step.agent) {
+            Ok(config) => config,
+            Err(message) => {
+                self.put_wf_run(run);
+                return self.fail_step(id, index, message);
+            }
+        };
         config.access = match step.access.as_str() {
             "readonly" => Access::Readonly,
             "ask" => Access::Ask,
             "full" => Access::Full,
             _ => Access::AutoEdit,
         };
+        if !step.agent.host.is_empty() {
+            return self.start_remote_agent_step(run, index, def, step, prompt, config);
+        }
         let title = if step.title.is_empty() { format!("{} · {}", def.title, step.id) } else { step.title.clone() };
         let start = ThreadStart { project, config, worktree: project.is_some() && step.worktree, parent: None, title, prompt: Some(prompt) };
         match self.cli_command(Command::StartThread(start)) {
@@ -947,6 +1153,9 @@ impl Orchestrator {
         }
         if !self.workflows.open.is_empty() {
             self.watch_agent_steps(now);
+            self.watch_waits(now);
+            self.watch_pr_waits(now);
+            self.drain_pools();
         }
         self.sweep_workflow_forges(now);
     }
@@ -988,7 +1197,7 @@ impl Orchestrator {
 
     /// Starts runs for issues and pull requests opened since the first look.
     pub(crate) fn workflows_observed(&mut self, path: PathBuf, observed: Observed) {
-        let mut starts: Vec<(String, String, String)> = Vec::new();
+        let mut starts: Vec<(String, String, String, String)> = Vec::new();
         let workflows: Vec<Workflow> = self.workflows.parsed.values().cloned().collect();
         for w in workflows {
             if self.workflow_place(&w).1 != path {
@@ -1019,13 +1228,14 @@ impl Orchestrator {
                         for (k, v) in &vars {
                             input.insert(k, v.as_str());
                         }
-                        starts.push((w.name.clone(), sonic_rs::to_string(&input).unwrap_or_default(), reason));
+                        let url = vars.iter().find(|(k, _)| k == "url").map(|(_, v)| v.clone()).unwrap_or_default();
+                        starts.push((w.name.clone(), sonic_rs::to_string(&input).unwrap_or_default(), reason, url));
                     }
                 }
             }
         }
-        for (name, input, reason) in starts {
-            if let Err(e) = self.start_workflow(&name, input, reason, None, String::new(), true) {
+        for (name, input, reason, subject) in starts {
+            if let Err(e) = self.start_workflow_with(&name, input, reason, None, String::new(), true, Vec::new(), subject) {
                 log::warn!("workflow {name}: {e}");
             }
         }
@@ -1065,6 +1275,689 @@ impl Orchestrator {
             Ok(id) => Answer::json(202, "started", &id.to_string()),
             Err(message) => Answer::json(409, "refused", &message),
         }
+    }
+}
+
+// ── Pools, the shared store, signals, forge steps, other machines ──────────
+
+impl Orchestrator {
+    /// The config an agent step's thread starts with: the defaults, with
+    /// its agent, model and mode.
+    fn agent_step_config(&self, options: &wf::AgentOptions) -> Result<ThreadConfig, String> {
+        let mut config = self.store.defaults().clone();
+        if !options.provider.is_empty() {
+            let wanted = options.provider.as_str();
+            let info = self.providers.iter().find(|p| p.instance_id().eq_ignore_ascii_case(wanted));
+            let (kind, instance) = match (info, wanted.to_ascii_lowercase().as_str()) {
+                (Some(info), _) => (info.kind, info.instance.clone()),
+                (None, "claude") => (ProviderKind::Claude, String::new()),
+                (None, "codex") => (ProviderKind::Codex, String::new()),
+                (None, _) => {
+                    let known: Vec<&str> = self.providers.iter().map(|p| p.instance_id()).collect();
+                    return Err(format!("There is no agent “{wanted}” here; there is {}.", known.join(", ")));
+                }
+            };
+            let switched = ThreadConfig { provider: kind, instance, ..Default::default() };
+            if !config.same_instance(&switched) {
+                config = ThreadConfig { mode: config.mode, access: config.access, ..switched };
+            }
+        }
+        if !options.model.is_empty() {
+            config.model = options.model.clone();
+        }
+        match options.mode.as_str() {
+            "plan" => config.mode = Mode::Plan,
+            "default" | "code" => config.mode = Mode::Build,
+            _ => {}
+        }
+        Ok(config)
+    }
+
+    /// An agent step on a linked machine: its thread starts there, and the
+    /// run follows it from here.
+    fn start_remote_agent_step(&mut self, run: WorkflowRun, index: usize, _def: &Workflow, step: &wf::Step, prompt: String, config: ThreadConfig) {
+        let id = run.id;
+        let machine = step.agent.host.clone();
+        let Some(delegate) = self.delegate.clone() else {
+            self.put_wf_run(run);
+            return self.fail_step(id, index, format!("This host can't reach other machines, so “{machine}” can't run the step."));
+        };
+        let title = if step.title.is_empty() { format!("{} · {}", run.title, step.id) } else { step.title.clone() };
+        let workspace = step.agent.workspace.clone();
+        let step_id = step.id.clone();
+        let attempt = run.steps[index].attempts;
+        let returns = step.returns.clone();
+        self.put_wf_run(run);
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let request = crate::delegate::DelegateTask { machine, workspace, title, prompt, config };
+            let result = delegate.run_task(request).await;
+            let result = match result {
+                Ok(reply) => wf::agent_output(&reply.text, &returns).map(|out| (out, reply)),
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(Internal::Run(Box::new(move |o: &mut Orchestrator| o.remote_step_done(id, step_id, attempt, result))));
+        });
+    }
+
+    fn remote_step_done(&mut self, id: WorkflowRunId, step: String, attempt: u32, result: Result<(String, crate::delegate::DelegateReply), String>) {
+        let Some(run) = self.wf_run(id) else { return };
+        let Some(index) = run.steps.iter().position(|s| s.id == step) else { return };
+        let record = &run.steps[index];
+        if run.status != WorkflowStatus::Running || record.status != StepStatus::Running || record.attempts != attempt {
+            return;
+        }
+        match result {
+            Ok((output, reply)) => {
+                // Where the thread is, for "Open thread" on the other machine.
+                let mut value: Value = sonic_rs::from_str(&output).unwrap_or_else(|_| Value::new_object());
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("machine", reply.machine.as_str());
+                    object.insert("remote_thread", reply.thread.as_str());
+                }
+                self.step_done(id, index, sonic_rs::to_string(&value).unwrap_or(output));
+            }
+            Err(message) => self.fail_step(id, index, message),
+        }
+    }
+
+    // ── Pools ────────────────────────────────────────────────────────────
+
+    /// Whether run `r` holds `pool` now: it is going or asking (a paused run
+    /// lets go), and the step it is at uses the pool and isn't queued.
+    fn holds_pool(&mut self, r: &WorkflowRun, pool: &str) -> bool {
+        if !matches!(r.status, WorkflowStatus::Running | WorkflowStatus::Waiting(_)) {
+            return false;
+        }
+        let Some((_, record)) = wf::current_step(r) else { return false };
+        if wf::is_queued(record) || record.status == StepStatus::Pending {
+            return false;
+        }
+        let Ok(def) = self.run_def(r) else { return false };
+        let Some(step) = def.steps.iter().find(|s| s.id == record.id) else { return false };
+        def.pools_of(step).iter().any(|(name, _)| name == pool)
+    }
+
+    /// A pool step `index` of `run` needs that is full, in words; `None`
+    /// when it may go. The step before it in the same pool keeps the pool
+    /// (a section), and runs queued earlier go first.
+    fn full_pool(&mut self, run: &WorkflowRun, index: usize, def: &Workflow, step: &wf::Step) -> Option<String> {
+        let pools = def.pools_of(step);
+        if pools.is_empty() {
+            return None;
+        }
+        let previous = run.steps[..index]
+            .iter()
+            .rev()
+            .find(|s| !wf::is_reserved(&s.id) && s.status == StepStatus::Done)
+            .and_then(|s| def.steps.iter().find(|d| d.id == s.id))
+            .map(|s| def.pools_of(s))
+            .unwrap_or_default();
+        let queued_since = run.steps[index].started_ms;
+        let others: Vec<WorkflowRun> = self
+            .workflows
+            .open
+            .iter()
+            .filter(|r| **r != run.id)
+            .filter_map(|r| self.store.workflow_runs().get(*r).cloned())
+            .collect();
+        for (pool, limit) in pools {
+            if previous.iter().any(|(p, _)| *p == pool) {
+                continue; // held since the step before
+            }
+            let mut holders = 0;
+            let mut ahead = false;
+            for other in &others {
+                if self.holds_pool(other, &pool) {
+                    holders += 1;
+                    continue;
+                }
+                // Queued earlier for the same pool: it goes first.
+                if let Some((_, record)) = wf::current_step(other)
+                    && wf::is_queued(record)
+                    && (queued_since == 0 || record.started_ms < queued_since || (record.started_ms == queued_since && other.id < run.id))
+                    && let Ok(other_def) = self.run_def(other)
+                    && let Some(s) = other_def.steps.iter().find(|s| s.id == record.id)
+                    && other_def.pools_of(s).iter().any(|(p, _)| *p == pool)
+                {
+                    ahead = true;
+                }
+            }
+            if holders >= limit as usize || (ahead && run.steps[index].status != StepStatus::Waiting) {
+                let name = pool.strip_prefix('@').map(|w| format!("“{w}” already runs {limit} at once")).unwrap_or_else(|| format!("pool “{pool}” is full ({holders} of {limit})"));
+                return Some(name);
+            }
+        }
+        None
+    }
+
+    /// Lets queued runs go, oldest first, while their pools have room.
+    pub(crate) fn drain_pools(&mut self) {
+        if self.workflows.draining {
+            return;
+        }
+        self.workflows.draining = true;
+        for _ in 0..64 {
+            let mut queued: Vec<(u64, WorkflowRunId, usize)> = self
+                .workflows
+                .open
+                .iter()
+                .filter_map(|id| self.store.workflow_runs().get(*id))
+                .filter(|r| r.status == WorkflowStatus::Running)
+                .filter_map(|r| wf::current_step(r).filter(|(_, s)| wf::is_queued(s)).map(|(i, s)| (s.started_ms, r.id, i)))
+                .collect();
+            if queued.is_empty() {
+                break;
+            }
+            queued.sort();
+            let mut moved = false;
+            for (_, id, index) in queued {
+                let Some(mut run) = self.wf_run(id) else { continue };
+                let Ok(def) = self.run_def(&run) else { continue };
+                let Some(step) = def.steps.iter().find(|s| s.id == run.steps[index].id).cloned() else { continue };
+                if self.full_pool(&run, index, &def, &step).is_some() {
+                    continue;
+                }
+                run.steps[index].status = StepStatus::Pending;
+                run.steps[index].error.clear();
+                self.put_wf_run(run);
+                self.advance_workflow(id);
+                moved = true;
+                break;
+            }
+            if !moved {
+                break;
+            }
+        }
+        self.workflows.draining = false;
+    }
+
+    // ── The shared store ─────────────────────────────────────────────────
+
+    fn shared_store(&mut self) -> &mut sonic_rs::Object {
+        if self.workflows.shared.is_none() {
+            let path = self.store.dir().join(STORE_FILE);
+            let object = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|t| sonic_rs::from_str::<Value>(&t).ok())
+                .and_then(|v| v.into_object())
+                .unwrap_or_default();
+            self.workflows.shared = Some(object);
+        }
+        self.workflows.shared.get_or_insert_default()
+    }
+
+    fn shared_value(&mut self) -> Value {
+        Value::from(self.shared_store().clone())
+    }
+
+    fn save_shared_store(&mut self) -> Result<(), String> {
+        let text = sonic_rs::to_string_pretty(self.shared_store()).map_err(|e| e.to_string())?;
+        let path = self.store.dir().join(STORE_FILE);
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| format!("Couldn't save the store: {e}"))
+    }
+
+    /// Sets `key` to `value` (JSON when it parses, else text).
+    fn store_set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let key = key.trim();
+        if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+            return Err(format!("“{key}” can't be a store key: use letters, digits, -, _ and ., up to 128."));
+        }
+        if value.len() > STORE_VALUE_MAX {
+            return Err(format!("“{key}”'s value is over {} KB.", STORE_VALUE_MAX / 1024));
+        }
+        let store = self.shared_store();
+        if store.get(&key).is_none() && store.len() >= STORE_KEYS_MAX {
+            return Err(format!("The store holds {STORE_KEYS_MAX} keys: delete some first."));
+        }
+        store.insert(&key, json_or_text(value));
+        self.save_shared_store()
+    }
+
+    fn store_reply(&mut self) -> Reply {
+        let mut entries: Vec<(String, String)> =
+            self.shared_store().iter().map(|(k, v)| (k.to_owned(), sonic_rs::to_string(v).unwrap_or_default())).collect();
+        entries.sort();
+        Reply::Workflow(WorkflowReply::Store(entries))
+    }
+
+    // ── Signals ──────────────────────────────────────────────────────────
+
+    fn buffered(&mut self) -> &mut Vec<Buffered> {
+        if self.workflows.signals.is_none() {
+            let path = self.store.dir().join(SIGNALS_FILE);
+            let list: Vec<Buffered> = std::fs::read_to_string(path).ok().and_then(|t| sonic_rs::from_str(&t).ok()).unwrap_or_default();
+            self.workflows.signals = Some(list);
+        }
+        let now = self.wf_now();
+        let list = self.workflows.signals.get_or_insert_default();
+        list.retain(|b| now.saturating_sub(b.at_ms) < SIGNAL_KEEP_MS);
+        list
+    }
+
+    fn save_buffered(&mut self) {
+        let text = sonic_rs::to_string(self.buffered()).unwrap_or_default();
+        let path = self.store.dir().join(SIGNALS_FILE);
+        let tmp = path.with_extension("json.tmp");
+        if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)) {
+            log::warn!("workflows: couldn't keep the signals: {e}");
+        }
+    }
+
+    /// The oldest signal kept for `workflow`'s `channel`, taken.
+    fn take_buffered(&mut self, workflow: &str, channel: &str) -> Option<String> {
+        let list = self.buffered();
+        let index = list.iter().position(|b| b.workflow == workflow && b.channel == channel)?;
+        let payload = list.remove(index).payload;
+        self.save_buffered();
+        Some(payload)
+    }
+
+    fn signal_workflow(&mut self, workflow: String, channel: String, payload: String) -> CommandResult {
+        let (workflow, channel) = (workflow.trim().to_owned(), channel.trim().to_owned());
+        if channel.is_empty() {
+            return Err("Name the channel.".into());
+        }
+        let known = self.workflows.defs.iter().any(|d| d.name == workflow);
+        if !known {
+            return Err(format!("There is no workflow “{workflow}”."));
+        }
+        if payload.len() > STORE_VALUE_MAX {
+            return Err(format!("The payload is over {} KB.", STORE_VALUE_MAX / 1024));
+        }
+        // The run that has waited longest gets it.
+        let mut waiting: Vec<(u64, WorkflowRunId, usize)> = Vec::new();
+        for id in self.workflows.open.clone() {
+            let Some(run) = self.wf_run(id) else { continue };
+            if run.workflow != workflow || run.status != WorkflowStatus::Running {
+                continue;
+            }
+            let Some((index, record)) = wf::current_step(&run) else { continue };
+            if record.status != StepStatus::Waiting {
+                continue;
+            }
+            let Ok(def) = self.run_def(&run) else { continue };
+            if def.steps.iter().any(|s| s.id == record.id && s.kind == StepKind::Wait(channel.clone())) {
+                waiting.push((record.started_ms, id, index));
+            }
+        }
+        waiting.sort();
+        if let Some((_, id, index)) = waiting.first().copied() {
+            self.step_done(id, index, signal_output(&channel, &payload));
+            return Ok(Reply::Text(format!("Delivered to run {id}.")));
+        }
+        let now = self.wf_now();
+        self.buffered().push(Buffered { workflow, channel, payload, at_ms: now });
+        self.save_buffered();
+        Ok(Reply::Text("No run waits on it yet: kept for 7 days for the next one.".into()))
+    }
+
+    /// Wait steps past their timeout fail (the run pauses).
+    fn watch_waits(&mut self, now: u64) {
+        for id in self.workflows.open.clone() {
+            let Some(run) = self.wf_run(id) else { continue };
+            if run.status != WorkflowStatus::Running {
+                continue;
+            }
+            let Some((index, record)) = wf::current_step(&run) else { continue };
+            if record.status != StepStatus::Waiting || wf::is_queued(record) || record.retry_ms > 0 {
+                continue;
+            }
+            let Ok(def) = self.run_def(&run) else { continue };
+            let Some(step) = def.steps.iter().find(|s| s.id == record.id) else { continue };
+            if !matches!(step.kind, StepKind::Wait(_)) || step.timeout == 0 {
+                continue;
+            }
+            if now >= record.started_ms + step.timeout as u64 * MINUTE_MS {
+                self.fail_step(id, index, format!("No signal came within {} min.", step.timeout));
+            }
+        }
+    }
+
+    // ── Forge steps ──────────────────────────────────────────────────────
+
+    fn start_forge_step(&mut self, id: WorkflowRunId, step: String, attempt: u32, op: String, args: Vec<(String, String)>, def: &Workflow) {
+        let (project, path) = self.workflow_place(def);
+        if project.is_none() || !path.is_dir() {
+            let index = self.wf_run(id).and_then(|r| r.steps.iter().position(|s| s.id == step)).unwrap_or(0);
+            return self.fail_step(id, index, "Forge steps need the workflow's project: set project to one Orbit has.".into());
+        }
+        let (service, config, git, tx) = (self.forge.service.clone(), self.forge_config(), self.git.clone(), self.internal_tx.clone());
+        tokio::spawn(async move {
+            let result = forge_step(&service, &config, &git, &path, &op, &args).await;
+            let _ = tx.send(Internal::Run(Box::new(move |o: &mut Orchestrator| o.forge_step_done(id, step, attempt, result))));
+        });
+    }
+
+    fn forge_step_done(&mut self, id: WorkflowRunId, step: String, attempt: u32, result: ForgeStep) {
+        let Some(mut run) = self.wf_run(id) else { return };
+        let Some(index) = run.steps.iter().position(|s| s.id == step) else { return };
+        let record = &run.steps[index];
+        if run.status != WorkflowStatus::Running || record.status != StepStatus::Running || record.attempts != attempt {
+            return;
+        }
+        match result {
+            ForgeStep::Done { output, touched } => {
+                if !touched.is_empty() {
+                    let mut info = wf::RunInfo::of(&run);
+                    for reference in &touched {
+                        info.add(reference, false);
+                    }
+                    let now = self.wf_now();
+                    match run.steps.iter_mut().find(|s| s.id == wf::RUN_RECORD) {
+                        Some(record) => record.output = info.to_output(),
+                        None => run.steps.insert(
+                            0,
+                            StepRecord {
+                                id: wf::RUN_RECORD.into(),
+                                status: StepStatus::Done,
+                                output: info.to_output(),
+                                started_ms: now,
+                                finished_ms: now,
+                                ..Default::default()
+                            },
+                        ),
+                    }
+                    self.put_wf_run(run.clone());
+                }
+                let index = run.steps.iter().position(|s| s.id == step).unwrap_or(index);
+                self.workflows.pr_waits.remove(&(id, step));
+                self.step_done(id, index, output);
+            }
+            ForgeStep::NotYet(note) => {
+                // `pr.wait`: look again later.
+                let at = self.wf_now() + PR_WAIT_EVERY_MS;
+                run.steps[index].error = note;
+                self.put_wf_run(run);
+                self.workflows.pr_waits.insert((id, step), at);
+            }
+            ForgeStep::Failed(message) => {
+                self.workflows.pr_waits.remove(&(id, step));
+                self.fail_step(id, index, message);
+            }
+        }
+    }
+
+    /// `pr.wait` steps due to look again.
+    fn watch_pr_waits(&mut self, now: u64) {
+        let due: Vec<(WorkflowRunId, String)> = self.workflows.pr_waits.iter().filter(|(_, at)| **at <= now).map(|(k, _)| k.clone()).collect();
+        for (id, step) in due {
+            self.workflows.pr_waits.remove(&(id, step.clone()));
+            let Some(run) = self.wf_run(id) else { continue };
+            let Some(record) = run.step(&step) else { continue };
+            if run.status != WorkflowStatus::Running || record.status != StepStatus::Running {
+                continue;
+            }
+            let Ok(def) = self.run_def(&run) else { continue };
+            let Some(StepKind::Forge { op, args }) = def.steps.iter().find(|s| s.id == step).map(|s| s.kind.clone()) else { continue };
+            let shared = self.shared_value();
+            let context = wf::context_with(&run, Some(&shared));
+            let args: Vec<(String, String)> = args.iter().map(|(k, v)| (k.clone(), wf::render(v, &context))).collect();
+            self.start_forge_step(id, step, record.attempts, op, args, &def);
+        }
+    }
+}
+
+/// How a forge step ended.
+enum ForgeStep {
+    Done { output: String, touched: Vec<String> },
+    /// `pr.wait` before what it waits for: why.
+    NotYet(String),
+    Failed(String),
+}
+
+fn arg<'a>(args: &'a [(String, String)], key: &str) -> &'a str {
+    args.iter().find(|(k, _)| k == key).map(|(_, v)| v.trim()).unwrap_or_default()
+}
+
+fn pr_number(text: &str) -> Result<u64, String> {
+    let t = text.trim().trim_start_matches(['#', '!']);
+    let t = t.rsplit('/').next().unwrap_or(t);
+    t.parse::<u64>().map_err(|_| format!("“{text}” isn't a pull request number or address."))
+}
+
+fn issue_json(issue: &Issue) -> Value {
+    let mut o = sonic_rs::Object::new();
+    o.insert("key", issue.key.as_str());
+    o.insert("title", issue.title.as_str());
+    o.insert("state", if issue.state == IssueState::Closed { "closed" } else { "open" });
+    o.insert("status", issue.status.as_str());
+    o.insert("author", issue.author.as_str());
+    o.insert("assignee", issue.assignee.clone().unwrap_or_default().as_str());
+    let labels: Vec<Value> = issue.labels.iter().map(|l| Value::from(l.as_str())).collect();
+    o.insert("labels", Value::from(labels));
+    o.insert("url", issue.url.as_str());
+    o.insert("comments", issue.comments as u64);
+    o.into()
+}
+
+fn pr_json(pr: &PullRequest) -> Value {
+    let mut o = sonic_rs::Object::new();
+    o.insert("number", pr.number);
+    o.insert("title", pr.title.as_str());
+    o.insert("author", pr.author.as_str());
+    o.insert("state", pr.state.label());
+    o.insert("head", pr.head.as_str());
+    o.insert("base", pr.base.as_str());
+    o.insert("url", pr.url.as_str());
+    o.insert("checks_failed", pr.checks.failed as u64);
+    o.insert("checks_pending", pr.checks.pending as u64);
+    let labels: Vec<Value> = pr.labels.iter().map(|l| Value::from(l.as_str())).collect();
+    o.insert("labels", Value::from(labels));
+    o.into()
+}
+
+fn object_text(pairs: Vec<(&str, Value)>) -> String {
+    let mut o = sonic_rs::Object::new();
+    for (k, v) in pairs {
+        o.insert(&k, v);
+    }
+    sonic_rs::to_string(&o).unwrap_or_default()
+}
+
+/// Runs one forge operation for a workflow step.
+async fn forge_step(
+    service: &crate::forge::Forge,
+    config: &crate::forge::ForgeConfig,
+    git: &crate::git::Git,
+    path: &std::path::Path,
+    op: &str,
+    args: &[(String, String)],
+) -> ForgeStep {
+    match forge_op(service, config, git, path, op, args).await {
+        Ok(step) => step,
+        Err(message) => ForgeStep::Failed(message),
+    }
+}
+
+async fn forge_op(
+    service: &crate::forge::Forge,
+    config: &crate::forge::ForgeConfig,
+    git: &crate::git::Git,
+    path: &std::path::Path,
+    op: &str,
+    args: &[(String, String)],
+) -> Result<ForgeStep, String> {
+    let tracker = || async {
+        match arg(args, "tracker").to_ascii_lowercase().as_str() {
+            "github" => Ok(TrackerKind::GitHub),
+            "gitlab" => Ok(TrackerKind::GitLab),
+            "linear" => Ok(TrackerKind::Linear),
+            "jira" => Ok(TrackerKind::Jira),
+            "" => match service.info(config, git, path).await.repo.map(|r| r.kind) {
+                Some(ForgeKind::GitHub) => Ok(TrackerKind::GitHub),
+                Some(ForgeKind::GitLab) => Ok(TrackerKind::GitLab),
+                _ => Err("The project isn't on GitHub or GitLab: set args.tracker.".to_owned()),
+            },
+            other => Err(format!("“{other}” isn't a tracker (github, gitlab, linear or jira).")),
+        }
+    };
+    let done = |output: String, touched: Vec<String>| Ok(ForgeStep::Done { output, touched });
+    let e = |e: crate::forge::ForgeError| e.to_string();
+    match op {
+        "issues.list" => {
+            let kind = tracker().await?;
+            let list = service.issues(config, git, Some(path), kind, arg(args, "query"), true).await.map_err(e)?;
+            let state = arg(args, "state").to_ascii_lowercase();
+            let limit = arg(args, "limit").parse::<usize>().unwrap_or(50);
+            let items: Vec<Value> = list
+                .items
+                .iter()
+                .filter(|i| match state.as_str() {
+                    "closed" => i.state == IssueState::Closed,
+                    "all" => true,
+                    _ => i.state != IssueState::Closed,
+                })
+                .take(limit)
+                .map(issue_json)
+                .collect();
+            done(object_text(vec![("count", Value::from(items.len() as u64)), ("issues", Value::from(items))]), Vec::new())
+        }
+        "issue.read" => {
+            let kind = tracker().await?;
+            let detail = service.issue(config, git, Some(path), kind, arg(args, "issue"), true).await.map_err(e)?;
+            let mut value = issue_json(&detail.issue);
+            if let Some(o) = value.as_object_mut() {
+                o.insert("body", detail.body.as_str());
+                let comments: Vec<Value> =
+                    detail.comments.iter().map(|c| Value::from(format!("{}: {}", c.author, c.body).as_str())).collect();
+                o.insert("comment_texts", Value::from(comments));
+            }
+            done(sonic_rs::to_string(&value).unwrap_or_default(), Vec::new())
+        }
+        "issue.comment" | "issue.set_state" => {
+            let kind = tracker().await?;
+            let key = arg(args, "issue");
+            let edit = if op == "issue.comment" {
+                IssueEdit::Comment { body: arg(args, "body").to_owned() }
+            } else {
+                match arg(args, "state").to_ascii_lowercase().as_str() {
+                    "closed" | "close" => IssueEdit::Close,
+                    "open" | "opened" | "reopen" => IssueEdit::Reopen,
+                    other => return Err(format!("“{other}” isn't open or closed.")),
+                }
+            };
+            service.edit_issue(config, git, Some(path), kind, key, edit).await.map_err(e)?;
+            let url = service.issue(config, git, Some(path), kind, key, false).await.map(|d| d.issue.url).unwrap_or_else(|_| key.to_owned());
+            done(object_text(vec![("issue", Value::from(key)), ("url", Value::from(url.as_str()))]), vec![url])
+        }
+        "issue.create" => {
+            let kind = tracker().await?;
+            let new = orbit_proto::forge::NewIssue { title: arg(args, "title").to_owned(), body: arg(args, "body").to_owned(), ..Default::default() };
+            let (key, url) = service.create_issue(config, git, Some(path), kind, new).await.map_err(e)?;
+            match service.issue(config, git, Some(path), kind, &key, false).await {
+                Ok(d) => done(sonic_rs::to_string(&issue_json(&d.issue)).unwrap_or_default(), vec![url]),
+                Err(_) => done(object_text(vec![("key", Value::from(key.as_str())), ("url", Value::from(url.as_str()))]), vec![url]),
+            }
+        }
+        "prs.list" => {
+            let filter = match arg(args, "state").to_ascii_lowercase().as_str() {
+                "merged" => PrFilter::Merged,
+                "closed" => PrFilter::Closed,
+                "mine" => PrFilter::Mine,
+                _ => PrFilter::Open,
+            };
+            let list = service.pull_requests(config, git, path, filter, true).await.map_err(e)?;
+            let limit = arg(args, "limit").parse::<usize>().unwrap_or(50);
+            let items: Vec<Value> = list.items.iter().take(limit).map(pr_json).collect();
+            done(object_text(vec![("count", Value::from(items.len() as u64)), ("prs", Value::from(items))]), Vec::new())
+        }
+        "pr.read" | "pr.wait" => {
+            let number = pr_number(arg(args, "pr"))?;
+            let detail = service.pull_request(config, git, path, number, true).await.map_err(e)?.value;
+            let mut value = pr_json(&detail.pr);
+            if let Some(o) = value.as_object_mut() {
+                o.insert("body", detail.body.as_str());
+            }
+            if op == "pr.wait" {
+                let until = arg(args, "until").to_ascii_lowercase();
+                let pr = &detail.pr;
+                let reached = match until.as_str() {
+                    "closed" => matches!(pr.state, PrState::Closed | PrState::Merged),
+                    "checks" => pr.checks.pending == 0 && pr.checks.total() > 0,
+                    "approved" => pr.review == ReviewDecision::Approved,
+                    _ => pr.state == PrState::Merged,
+                };
+                if !reached {
+                    if (until.is_empty() || until == "merged") && pr.state == PrState::Closed {
+                        return Err(format!("#{number} was closed without merging."));
+                    }
+                    let what = if until.is_empty() { "merged" } else { until.as_str() };
+                    return Ok(ForgeStep::NotYet(format!("Waiting for #{number} to be {what} (it is {}).", pr.state.label())));
+                }
+            }
+            done(sonic_rs::to_string(&value).unwrap_or_default(), Vec::new())
+        }
+        "pr.comment" => {
+            let number = pr_number(arg(args, "pr"))?;
+            service
+                .edit_pull_request(config, git, path, number, PrEdit::Comment { body: arg(args, "body").to_owned() })
+                .await
+                .map_err(e)?;
+            let url = service.pull_request(config, git, path, number, false).await.map(|f| f.value.pr.url).unwrap_or_else(|_| format!("#{number}"));
+            done(object_text(vec![("pr", Value::from(number)), ("url", Value::from(url.as_str()))]), vec![url])
+        }
+        "pr.act" => {
+            let number = pr_number(arg(args, "pr"))?;
+            let action = arg(args, "action").to_ascii_lowercase();
+            let action = match action.as_str() {
+                "ready" | "mark_ready" => PrAction::MarkReady,
+                "draft" | "mark_draft" => PrAction::MarkDraft,
+                "close" => PrAction::Close,
+                "reopen" => PrAction::Reopen,
+                "update_branch" | "update" => PrAction::UpdateBranch,
+                "delete_branch" => PrAction::DeleteBranch,
+                "merge" | "squash" | "rebase" => {
+                    let method = match action.as_str() {
+                        "squash" => MergeMethod::Squash,
+                        "rebase" => MergeMethod::Rebase,
+                        _ => MergeMethod::Merge,
+                    };
+                    let detail = service.pull_request(config, git, path, number, true).await.map_err(e)?.value;
+                    let request = crate::forge::MergeRequest {
+                        number,
+                        method,
+                        auto: false,
+                        delete_branch: false,
+                        head_sha: detail.head_sha.clone(),
+                        head: detail.pr.head.clone(),
+                        cross_repo: detail.pr.cross_repo,
+                        remove_credits: false,
+                    };
+                    service.merge(config, git, path, request).await.map_err(e)?;
+                    return done(
+                        object_text(vec![("pr", Value::from(number)), ("action", Value::from("merged")), ("url", Value::from(detail.pr.url.as_str()))]),
+                        vec![detail.pr.url.clone()],
+                    );
+                }
+                other => {
+                    return Err(format!(
+                        "“{other}” isn't something Orbit does to a pull request (ready, draft, close, reopen, update_branch, delete_branch, merge, squash, rebase)."
+                    ));
+                }
+            };
+            service.update(config, git, path, number, action).await.map_err(e)?;
+            let url = service.pull_request(config, git, path, number, false).await.map(|f| f.value.pr.url).unwrap_or_else(|_| format!("#{number}"));
+            done(
+                object_text(vec![("pr", Value::from(number)), ("action", Value::from(action.label())), ("url", Value::from(url.as_str()))]),
+                vec![url],
+            )
+        }
+        other => Err(format!("“{other}” isn't a forge operation.")),
+    }
+}
+
+/// A wait step's output once its signal came.
+fn signal_output(channel: &str, payload: &str) -> String {
+    object_text(vec![("channel", Value::from(channel)), ("payload", json_or_text(payload))])
+}
+
+/// `text` as JSON when it parses, else as a string.
+fn json_or_text(text: &str) -> Value {
+    match sonic_rs::from_str::<Value>(text.trim()) {
+        Ok(v) if !text.trim().is_empty() => v,
+        _ => Value::from(text),
     }
 }
 

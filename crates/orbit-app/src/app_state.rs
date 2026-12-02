@@ -104,7 +104,11 @@ pub fn connect(entry: &HostEntry, data_dir: &Path, tools: &Tools) -> std::io::Re
     Ok(match &entry.kind {
         HostKind::Local => {
             let data = data_dir.to_owned();
-            let in_process = move || EngineHandle::start(EngineOptions { data_dir: data, probe_providers: true });
+            let in_process = move || {
+                let engine = EngineHandle::start(EngineOptions { data_dir: data.clone(), probe_providers: true })?;
+                engine.set_delegate(std::sync::Arc::new(orbit_net::linked::LinkedMachines::new(data)));
+                Ok(engine)
+            };
             if in_process_requested() {
                 only(Backend::Local(in_process()?))
             } else {

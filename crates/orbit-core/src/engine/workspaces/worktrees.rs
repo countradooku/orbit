@@ -223,6 +223,7 @@ impl Orchestrator {
         match result {
             Ok(workspace) => {
                 self.update_thread(thread, |t| t.workspace = workspace.clone());
+                self.continuation_ready(thread, workspace.worktree.clone());
                 if let Some(line) = copied_notice(&copied) {
                     self.notice(thread, NoticeLevel::Info, line);
                 }

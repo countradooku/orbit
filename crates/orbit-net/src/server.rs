@@ -388,6 +388,16 @@ async fn connection(
                         HostCommand::Signal { .. } if from_device => {
                             Some(Err("Processes are stopped on that computer itself.".into()))
                         }
+                        // Guests are let in, and Tailscale set up, at the computer itself.
+                        HostCommand::Guest(GuestCommand::Create { .. }) | HostCommand::Tailscale(TailscaleCommand::Serve { .. }) if from_device => {
+                            Some(Err("That is done on that computer itself.".into()))
+                        }
+                        // Machines are linked at the computer itself.
+                        HostCommand::Link { .. } if from_device => Some(Err("Machines are linked on that computer itself.".into())),
+                        // Outside agents are signed in at the computer itself.
+                        HostCommand::Outside(OutsideCommand::Grant { .. }) if from_device => {
+                            Some(Err("Outside agents are signed in on that computer itself.".into()))
+                        }
                         HostCommand::Share(share) => Some(match control.share() {
                             Some(sharing) => sharing.command(share.clone()).map(|s| Reply::Host(HostReply::Share(s))),
                             None => Err("This host doesn’t share.".into()),

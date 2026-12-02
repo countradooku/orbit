@@ -147,6 +147,9 @@ pub const MODES: &[&str] = &["build", "plan"];
 pub const ACCESS: &[&str] = &["readonly", "ask", "auto-edit", "auto", "full"];
 pub const SHELLS: &[&str] = &["bash", "zsh", "fish", "powershell", "elvish"];
 pub const CLIENTS: &[&str] = &["claude", "codex", "all"];
+pub const AGENT_LEVELS: &[&str] = &["read-only", "supervised", "full"];
+pub const UPDATE_CHANNELS: &[&str] = &["stable", "beta", "nightly"];
+pub const ON_OFF_STATUS: &[&str] = &["on", "off", "status"];
 pub const TASKS: &[&str] = &["title", "commit", "pr", "custom", "branch"];
 pub const PR_FILTERS: &[&str] = &["open", "mine", "merged", "closed"];
 pub const MERGE_METHODS: &[&str] = &["squash", "merge", "rebase"];
@@ -158,8 +161,9 @@ pub const PLATFORMS: &[&str] = &["telegram", "slack", "discord"];
 pub const FAILOVER_POLICIES: &[&str] = &["ask", "auto", "never"];
 pub const USAGE_GROUPS: &[&str] = &["model", "account", "project", "thread", "day"];
 pub const ON_OFF: &[&str] = &["on", "off"];
+pub const STORE_ACTIONS: &[&str] = &["list", "set", "delete"];
 pub const WORKFLOW_STATES: &[&str] =
-    &["open", "needs-you", "running", "waiting", "paused", "succeeded", "failed", "cancelled", "stopped"];
+    &["open", "needs-you", "running", "queued", "waiting", "paused", "succeeded", "failed", "cancelled", "stopped"];
 
 const PROJECT: Arg = arg("project", Kind::Project, "The project; default: the one containing the current folder.").short('p');
 const PR: Arg = pos("number", Kind::Str, "The pull request number (`42`, `#42`).");
@@ -877,6 +881,17 @@ pub static SPECS: &[Spec] = &[
         )
     },
     Spec {
+        details: "One webhook delivery in full: its headers (credentials masked), query and body, the prompt it \
+                  renders, the template fields it lacked and whether its signature checked out. The newest 100 \
+                  requests of each automation are kept.",
+        tool: read("automation_delivery", "Inspect a webhook delivery"),
+        ..spec(
+            &["automation", "delivery"],
+            "Inspect one webhook delivery",
+            &[AUTOMATION, pos("delivery", Kind::Str, "The delivery's id (dlv_…), from `orbit automation deliveries`.")],
+        )
+    },
+    Spec {
         details: "Gives the automation's webhook a new address; the old one stops working at once.",
         tool: write("rotate_automation_hook", "Rotate an automation's webhook address"),
         ..spec(&["automation", "rotate-hook"], "Give a webhook a new address", &[AUTOMATION])
@@ -903,6 +918,8 @@ pub static SPECS: &[Spec] = &[
                 pos("workflow", Kind::Str, "The workflow's name (its file name without .toml)."),
                 arg("input", Kind::Str, "Its input: a JSON object, or name=value pairs separated by commas."),
                 arg("key", Kind::Str, "Starts with the same key return the first run instead of starting another."),
+                arg("tag", Kind::Str, "Tags for filtering runs, separated by commas (added to the file's own)."),
+                arg("subject", Kind::Str, "What the run is about: an issue or pull request address, #12, or thread:<id>."),
                 arg("wait", Kind::Flag, "Wait until the run ends or needs you."),
                 TIMEOUT,
             ],
@@ -917,14 +934,17 @@ pub static SPECS: &[Spec] = &[
             &[
                 arg("workflow", Kind::Str, "Only this workflow's runs."),
                 arg("status", Kind::Choice(WORKFLOW_STATES), "Only runs in this state."),
+                arg("tag", Kind::Str, "Only runs with this tag."),
+                arg("subject", Kind::Str, "Only runs about or touching this issue, pull request or thread (#12, an address, thread:<id>)."),
                 arg("limit", Kind::Int, "At most this many (0 for all).").default("20"),
             ],
         )
     },
     Spec {
-        details: "Every question a run is waiting on, with its choices.",
+        details: "Every question a run is waiting on, with its choices, their descriptions and its links. Questions \
+                  have kinds when the file declares `asks`.",
         tool: read("workflow_questions", "Open workflow questions"),
-        ..spec(&["workflow", "questions"], "List open workflow questions", &[])
+        ..spec(&["workflow", "questions"], "List open workflow questions", &[arg("kind", Kind::Str, "Only questions of this kind.")])
     },
     Spec {
         details: "Its status, what started it, its input and each step: status, thread, child run, output and error.",
@@ -932,9 +952,46 @@ pub static SPECS: &[Spec] = &[
         ..spec(&["workflow", "show"], "Show a workflow run", &[WORKFLOW_RUN])
     },
     Spec {
-        details: "Answers the question the run is waiting on; with choices, the answer must be one of them.",
+        details: "Answers the question the run is waiting on; with choices, the answer must be one of them, and a \
+                  choice that requires a reason needs --reason. The answer records who answered and when.",
         tool: write("answer_workflow", "Answer a workflow's question"),
-        ..spec(&["workflow", "answer"], "Answer a run's question", &[WORKFLOW_RUN, pos("answer", Kind::Str, "The answer.")])
+        ..spec(
+            &["workflow", "answer"],
+            "Answer a run's question",
+            &[WORKFLOW_RUN, pos("answer", Kind::Str, "The answer."), arg("reason", Kind::Str, "Why (needed by some choices).")],
+        )
+    },
+    Spec {
+        details: "Sends a payload on a workflow's channel: the run that has waited longest on a `wait = \"<channel>\"` \
+                  step goes on with it as `{{steps.<id>.payload}}`. With no run waiting it is kept for 7 days for the \
+                  next one.",
+        tool: write("signal_workflow", "Signal a workflow channel"),
+        examples: &["orbit workflow signal deploy --channel deploys '{\"env\": \"prod\"}'"],
+        ..spec(
+            &["workflow", "signal"],
+            "Send a signal on a workflow's channel",
+            &[
+                pos("workflow", Kind::Str, "The workflow's name."),
+                Arg { required: true, ..arg("channel", Kind::Str, "The channel its wait step names.") },
+                opt_pos("payload", Kind::Str, "JSON, or text."),
+            ],
+        )
+    },
+    Spec {
+        details: "The store shared between workflow runs: keys and their JSON values. Steps write it with `set` and \
+                  read it as `{{store.<key>}}`. `store list` shows it, `store set <key> <value>` sets a key (JSON, or \
+                  text) and `store delete <key>` removes one.",
+        tool: write("workflow_store", "Read or change the workflows' shared store"),
+        examples: &["orbit workflow store list", "orbit workflow store set last-release '\"1.4\"'", "orbit workflow store delete last-release"],
+        ..spec(
+            &["workflow", "store"],
+            "Read or change the workflows' shared store",
+            &[
+                opt_pos("action", Kind::Choice(STORE_ACTIONS), "list, set or delete.").default("list"),
+                opt_pos("key", Kind::Str, "The key: letters, digits, -, _ and ."),
+                opt_pos("value", Kind::Str, "For set: JSON, or text."),
+            ],
+        )
     },
     Spec {
         details: "Takes the question back: the step answers with nothing and the run goes on.",
@@ -984,6 +1041,77 @@ pub static SPECS: &[Spec] = &[
                   the same six digits; elsewhere the request waits in Orbit. Refused inside an agent's thread.",
         examples: &["orbit pair", "orbit pair --no-wait", "orbit pair --json"],
         ..spec(&["pair"], "Pair another device with this computer", &[arg("no-wait", Kind::Flag, "Print the link and code, and don't wait for the device.")])
+    },
+    // ── Administering a headless host from its own terminal ─────────────
+    // Not MCP tools: who may use the host is for the owner.
+    Spec {
+        details: "This host's version and protocol, whether it is shared and on which addresses other devices reach it \
+                  (Tailscale first), its key fingerprint, and its paired devices.",
+        examples: &["orbit host status", "orbit host status --json"],
+        ..spec(&["host", "status"], "Show how devices reach this host", &[])
+    },
+    Spec {
+        details: "Every device paired with this host: when it paired, when it was last seen, and whether it is \
+                  connected now.",
+        examples: &["orbit host devices"],
+        ..spec(&["host", "devices"], "List the devices paired with this host", &[])
+    },
+    Spec {
+        details: "Forgets a paired device: its connections close at once and it has to pair again. Refused inside an \
+                  agent's thread.",
+        examples: &["orbit host revoke \"Radu's iPhone\""],
+        ..spec(&["host", "revoke"], "Remove a paired device", &[pos("device", Kind::Str, "Its id or name, from `orbit host devices`.")])
+    },
+    Spec {
+        details: "Updates this host's Orbit (orbitd, orbit and the app beside them) from the release channel: the newest \
+                  release, or the version given. Downloads are checked against the release key before anything is \
+                  replaced; going back to an older version needs --allow-downgrade. The host restarts on the new \
+                  version once nothing is working.",
+        connects: false,
+        examples: &["orbit host update", "orbit host update 0.4.2 --allow-downgrade", "orbit host update --channel beta"],
+        ..spec(
+            &["host", "update"],
+            "Update this host's Orbit",
+            &[
+                opt_pos("version", Kind::Str, "A version to install instead of the newest."),
+                arg("channel", Kind::Choice(UPDATE_CHANNELS), "stable, beta or nightly.").default("stable"),
+                arg("allow-downgrade", Kind::Flag, "Allow installing an older version."),
+                arg("check", Kind::Flag, "Only say whether there is an update."),
+            ],
+        )
+    },
+    // Guests and the tailnet: who may read a thread is for the owner.
+    Spec {
+        details: "A link that shows one thread to someone in a browser, live, and lets them write to it unless \
+                  --view-only. It expires after --hours (default 24, at most 720) and can be revoked. With Tailscale \
+                  serve on (`orbit host tailscale on`) the link is an https:// address on your tailnet; otherwise it \
+                  works on this computer only.",
+        examples: &["orbit guest create thr_1a2b --label Dana --hours 4", "orbit guest create thr_1a2b --view-only"],
+        ..spec(
+            &["guest", "create"],
+            "Share a thread with a browser guest",
+            &[
+                pos("thread", Kind::Thread, "The thread."),
+                arg("label", Kind::Str, "Who it is for (shown with their messages)."),
+                arg("view-only", Kind::Flag, "The guest only reads."),
+                arg("hours", Kind::Int, "How long it works.").default("24"),
+            ],
+        )
+    },
+    Spec {
+        details: "The guest links still working: their thread, who they are for, whether they can write, and when they \
+                  were last opened.",
+        ..spec(&["guest", "list"], "List guest links", &[opt_pos("thread", Kind::Thread, "Only this thread's links.")])
+    },
+    Spec {
+        details: "Stops a guest link at once.",
+        ..spec(&["guest", "revoke"], "Revoke a guest link", &[pos("id", Kind::Str, "The link's id (gst_…).")])
+    },
+    Spec {
+        details: "Tailscale HTTPS serve of this host's web listener (guest links and webhooks): on, off, or its status \
+                  (whether Tailscale runs, this machine's tailnet name, and the https:// address).",
+        examples: &["orbit host tailscale on", "orbit host tailscale status"],
+        ..spec(&["host", "tailscale"], "Serve guest links and webhooks on your tailnet over HTTPS", &[opt_pos("action", Kind::Choice(ON_OFF_STATUS), "on, off or status.").default("status")])
     },
     // ── The login service ────────────────────────────────────────────────
     // Not MCP tools: what starts at login is for the owner.
@@ -1384,7 +1512,66 @@ pub static SPECS: &[Spec] = &[
                   worktrees, send messages, wait and read results. Inside an Orbit thread (ORBIT_THREAD, or \
                   ORBIT_PARENT_THREAD) the threads it starts are linked to that thread.",
         connects: false,
-        ..spec(&["mcp"], "Run the MCP server on standard input and output", &[])
+        ..spec(
+            &["mcp"],
+            "Run the MCP server on standard input and output",
+            &[arg("grant", Kind::Str, "An outside agent's sign-in (from `orbit mcp install --level`): its calls are held to its level. Also ORBIT_MCP_GRANT.")],
+        )
+    },
+    Spec {
+        details: "Outside agents signed in with `orbit mcp install --level`: their app, level (read only, supervised, \
+                  full access), when they were last used and when the sign-in expires (after 30 days).",
+        ..spec(&["mcp", "sign-ins"], "List outside agents' sign-ins", &[])
+    },
+    Spec {
+        details: "Ends an outside agent's sign-in at once: its next call is refused.",
+        ..spec(&["mcp", "revoke"], "Revoke an outside agent's sign-in", &[pos("id", Kind::Str, "The sign-in's id (agt_…).")])
+    },
+    // ── The milestone feed for outside agents ───────────────────────────
+    Spec {
+        details: "The host's latest milestones (it keeps 1,000): turns that finished or failed, approvals and questions \
+                  waiting, threads created, workflow runs that need you or ended. Poll with --after set to the last \
+                  `seq` seen; --follow keeps printing new ones.",
+        tool: read("milestones", "Recent milestones"),
+        examples: &["orbit events list --after 120 --kind turn.,workflow.waiting", "orbit events list --follow"],
+        ..spec(
+            &["events", "list"],
+            "List the host's latest milestones",
+            &[
+                arg("after", Kind::Int, "Only milestones after this seq."),
+                arg("kind", Kind::Str, "Only these kinds, separated by commas; `turn.` matches every turn milestone."),
+                arg("limit", Kind::Int, "At most this many (0 for all)."),
+                arg("follow", Kind::Flag, "Keep printing new milestones (not for tools).").cli(),
+            ],
+        )
+    },
+    Spec {
+        details: "Posts each milestone as JSON to the address until the lease ends (at most an hour; renew it with \
+                  --renew). https:// only, or http:// to this computer. With --secret each POST carries \
+                  X-Orbit-Signature: sha256=<HMAC of the body>.",
+        tool: write("subscribe_milestones", "Subscribe a webhook to milestones"),
+        examples: &["orbit events subscribe https://bot.example.com/orbit --kind workflow. --secret s3cret --lease 1h"],
+        ..spec(
+            &["events", "subscribe"],
+            "Post milestones to a webhook",
+            &[
+                opt_pos("url", Kind::Str, "Where to post."),
+                arg("kind", Kind::Str, "Only these kinds, separated by commas."),
+                arg("secret", Kind::Str, "Signs each post."),
+                arg("lease", Kind::Str, "How long, up to 1h.").default("1h"),
+                arg("renew", Kind::Str, "Extend this subscription's lease instead (sub_…)."),
+            ],
+        )
+    },
+    Spec {
+        details: "Stops posting milestones to a subscription's address.",
+        tool: write("unsubscribe_milestones", "End a milestone subscription"),
+        ..spec(&["events", "unsubscribe"], "End a milestone subscription", &[pos("id", Kind::Str, "The subscription (sub_…).")])
+    },
+    Spec {
+        details: "The webhooks milestones are posted to, with their leases and failed posts.",
+        tool: read("milestone_subscriptions", "Milestone subscriptions"),
+        ..spec(&["events", "subscriptions"], "List milestone subscriptions", &[])
     },
     Spec {
         details: "Prints the commands that register `orbit mcp` with Claude Code and Codex. --apply runs `claude mcp add` and \
@@ -1397,6 +1584,7 @@ pub static SPECS: &[Spec] = &[
             &[
                 arg("client", Kind::Choice(CLIENTS), "Which agent.").default("all"),
                 arg("apply", Kind::Flag, "Change the agents' configuration instead of printing it."),
+                arg("level", Kind::Choice(AGENT_LEVELS), "Sign the agent in at this level (needs Orbit running); without it the agent runs unrestricted, as any program of yours."),
             ],
         )
     },
@@ -1604,6 +1792,44 @@ pub static SPECS: &[Spec] = &[
         examples: &["orbit browser tabs"],
         ..spec(&["browser", "tabs"], "List the thread's preview tabs", &[BROWSER_THREAD])
     },
+    Spec {
+        details: "Proposes moving this thread to a linked machine: the user sees a confirm card. When they agree, end \
+                  your turn: the conversation, unpushed commits, uncommitted edits and new files then go there, and \
+                  the thread continues on that machine. Fails when the user declines.",
+        tool: write("continue_elsewhere", "Propose continuing on another machine"),
+        examples: &["orbit continue-elsewhere --machine studio --why \"The GPU tests need its card\""],
+        ..spec(
+            &["continue-elsewhere"],
+            "Propose continuing this thread on a linked machine",
+            &[
+                Arg { required: true, ..arg("machine", Kind::Str, "The linked machine's name.") },
+                arg("why", Kind::Str, "Why, shown to the user."),
+                arg("thread", Kind::Thread, "The thread; default: the one this runs in.").default("self"),
+                TIMEOUT,
+            ],
+        )
+    },
+    Spec {
+        details: "Moves a thread to a linked machine now: its conversation (as a handoff), unpushed commits, \
+                  uncommitted edits and new files. It continues there on a worktree of the same repository; this \
+                  thread settles with a note saying where it went. Not while it works.",
+        tool: Some(Tool { name: "move_thread", title: "Continue a thread on another machine", read_only: false, destructive: true, idempotent: false }),
+        examples: &["orbit move thr_1a2b --to studio"],
+        ..spec(
+            &["move"],
+            "Continue a thread on a linked machine",
+            &[
+                pos("thread", Kind::Thread, "The thread."),
+                Arg { required: true, ..arg("to", Kind::Str, "The linked machine's name (see `orbit linked`).") },
+            ],
+        )
+    },
+    Spec {
+        details: "The machines linked to this host: other Orbit hosts it can hand work to (`--host <name>`, workflow \
+                  steps with host = \"<name>\", `orbit move`).",
+        tool: read("linked_machines", "Linked machines"),
+        ..spec(&["linked"], "List linked machines", &[])
+    },
 ];
 
 const BROWSER_THREAD: Arg =
@@ -1723,10 +1949,10 @@ mod tests {
     fn every_automation_command_is_an_mcp_tool() {
         let commands: Vec<&Spec> = SPECS.iter().filter(|s| s.path.first() == Some(&"automation")).collect();
         let names: Vec<&str> = commands.iter().map(|s| s.path[1]).collect();
-        assert_eq!(names, ["list", "show", "create", "run", "pause", "resume", "delete", "history", "deliveries", "rotate-hook"]);
+        assert_eq!(names, ["list", "show", "create", "run", "pause", "resume", "delete", "history", "deliveries", "delivery", "rotate-hook"]);
         for spec in commands {
             let tool = spec.tool.as_ref().unwrap_or_else(|| panic!("{} has no tool", spec.name()));
-            assert_eq!(tool.read_only, matches!(spec.path[1], "list" | "show" | "history" | "deliveries"), "{}", spec.name());
+            assert_eq!(tool.read_only, matches!(spec.path[1], "list" | "show" | "history" | "deliveries" | "delivery"), "{}", spec.name());
             assert_eq!(tool.destructive, spec.path[1] == "delete");
         }
         let create = find(&["automation", "create"]).unwrap();

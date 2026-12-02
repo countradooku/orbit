@@ -6,14 +6,22 @@
 //! status, output, thread and child run, the open question with its
 //! choices, and Pause, Resume and Cancel. A file's detail is its editor,
 //! with Save and Start.
+//!
+//! The run list can be narrowed to a tag, a question kind or a subject (an
+//! issue, pull request or thread); a run shows its tags and what it is
+//! about, a question its kind, each choice's description and its links,
+//! and an answer who gave it and when. Runs waiting for room in a pool show
+//! as Queued.
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use orbit_proto::workflow_info::{self as wf, Answered, QuestionInfo, RunInfo};
 use orbit_proto::*;
 
 use crate::app_state::AppState;
@@ -47,6 +55,79 @@ impl Filter {
             Filter::Files => false,
         }
     }
+}
+
+/// Whether a run matches the narrowing text: a tag, a question kind (or its
+/// label), a subject (`#12`, an address, `thread:<id>`), or a word of its
+/// workflow's name or title. Empty matches everything.
+pub fn narrows(run: &WorkflowRun, text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return true;
+    }
+    let info = RunInfo::of(run);
+    let lower = text.to_lowercase();
+    info.has_tag(text)
+        || info.concerns(text)
+        || QuestionInfo::of(run).is_some_and(|q| q.kind.eq_ignore_ascii_case(text) || q.kind_label.eq_ignore_ascii_case(text))
+        || run.workflow.to_lowercase().contains(&lower)
+        || run.title.to_lowercase().contains(&lower)
+}
+
+/// The runs about or touching `reference` (an issue or pull request
+/// address, `#12`), newest first: what issue and pull request pages show.
+pub fn runs_concerning<'a>(runs: &'a [WorkflowRun], reference: &str) -> Vec<&'a WorkflowRun> {
+    runs.iter().filter(|r| RunInfo::of(r).concerns(reference)).collect()
+}
+
+/// "Workflow runs" for an issue or pull request page: each run about or
+/// touching it, with its state; clicking one opens it on the Workflows
+/// page. `None` when no run concerns it.
+pub fn runs_section(
+    runs: &[WorkflowRun],
+    reference: &str,
+    workspace: WeakEntity<Workspace>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let found = runs_concerning(runs, reference);
+    if found.is_empty() {
+        return None;
+    }
+    let theme = cx.theme().clone();
+    let now = now_ms();
+    let rows = found.into_iter().take(10).map(|run| {
+        let id = run.id;
+        let info = RunInfo::of(run);
+        let touched = !info.subjects.iter().any(|s| s.primary && wf::same_subject(&s.reference, reference));
+        let line = format!(
+            "{} · {}{} · {}",
+            run.workflow,
+            status_text(run),
+            if touched { " · touched it" } else { "" },
+            format::relative_time(run.created_ms, now)
+        );
+        let workspace = workspace.clone();
+        h_flex()
+            .id(("subject-run", id.0))
+            .gap_2()
+            .px_2()
+            .py_1p5()
+            .rounded(theme.radius)
+            .cursor_default()
+            .hover(|s| s.bg(theme.list_hover))
+            .on_click(move |_, window, cx| {
+                let _ = workspace.update(cx, |w, cx| w.open_workflow_run(id, window, cx));
+            })
+            .child(status_icon_of(run, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().text_sm().child(run.title.clone()))
+                    .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(line)),
+            )
+    });
+    Some(v_flex().gap_1().child(ui::section_label("Workflow runs", cx).px_0().pt_0()).children(rows).into_any_element())
 }
 
 /// A new workflow's starting text.
@@ -89,6 +170,12 @@ pub struct WorkflowsView {
     name: Entity<InputState>,
     input: Entity<InputState>,
     answer: Entity<InputState>,
+    /// Why, for a choice that needs a reason.
+    reason: Entity<InputState>,
+    /// The choice picked that waits for its reason.
+    reasoned: Option<String>,
+    /// Narrows the run list to a tag, question kind or subject.
+    narrow: Entity<InputState>,
     /// The file the editor holds (`None`: a new one).
     editing: Option<String>,
     error: Option<String>,
@@ -102,6 +189,8 @@ impl WorkflowsView {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("release"));
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Input, a JSON object: {\"version\": \"1.4\"}"));
         let answer = cx.new(|cx| InputState::new(window, cx).placeholder("Your answer"));
+        let reason = cx.new(|cx| InputState::new(window, cx).placeholder("Why"));
+        let narrow = cx.new(|cx| InputState::new(window, cx).placeholder("Tag, kind or subject (#12)"));
         let subscriptions = vec![cx.observe(&app, |this, app, cx| {
             if let Some(id) = this.selected
                 && app.read(cx).state().workflow_run(id).is_none()
@@ -122,6 +211,9 @@ impl WorkflowsView {
             name,
             input,
             answer,
+            reason,
+            reasoned: None,
+            narrow,
             editing: None,
             error: None,
             busy: false,
@@ -235,9 +327,25 @@ impl WorkflowsView {
     }
 
     fn answer(&mut self, run: WorkflowRunId, answer: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.call(WorkflowCommand::Answer { run, answer }, window, cx, |this, _, window, cx| {
+        let reason = if self.reasoned.as_deref() == Some(answer.as_str()) { self.reason.read(cx).value().trim().to_owned() } else { String::new() };
+        let command = WorkflowCommand::AnswerWith { run, answer, reason, by: String::new() };
+        self.call(command, window, cx, |this, _, window, cx| {
+            this.reasoned = None;
             this.answer.update(cx, |state, cx| state.set_value("", window, cx));
+            this.reason.update(cx, |state, cx| state.set_value("", window, cx));
         });
+    }
+
+    /// A choice that needs a reason asks for it first.
+    fn pick_choice(&mut self, run: WorkflowRunId, choice: wf::Choice, window: &mut Window, cx: &mut Context<Self>) {
+        if choice.require_reason {
+            self.reasoned = Some(choice.value);
+            self.error = None;
+            self.reason.update(cx, |state, cx| state.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        self.answer(run, choice.value, window, cx);
     }
 
     fn simple(&mut self, command: WorkflowCommand, window: &mut Window, cx: &mut Context<Self>) {
@@ -337,24 +445,38 @@ impl WorkflowsView {
         let theme = cx.theme().clone();
         let state = self.app.read(cx).state();
         let now = now_ms();
-        let runs: Vec<WorkflowRun> = state.workflow_runs.iter().filter(|r| self.filter.shows(r)).cloned().collect();
+        let narrow = self.narrow.read(cx).value().to_string();
+        let runs: Vec<WorkflowRun> = state.workflow_runs.iter().filter(|r| self.filter.shows(r) && narrows(r, &narrow)).cloned().collect();
+        let search = div().px_2().pt_2().pb_1().child(Input::new(&self.narrow).small().cleanable(true).prefix(Icon::new(IconName::Search).xsmall()));
         if runs.is_empty() {
             let text = match self.filter {
+                _ if !narrow.trim().is_empty() => "No run has that tag, question kind or subject.",
                 Filter::NeedsYou => "Nothing needs you. Questions and paused runs show up here.",
                 Filter::Running => "No run is going.",
                 _ => "No runs yet. Start one from Files.",
             };
-            return div().p_4().text_sm().text_color(theme.muted_foreground).child(text).into_any_element();
+            return v_flex()
+                .child(search)
+                .child(div().p_4().text_sm().text_color(theme.muted_foreground).child(text))
+                .into_any_element();
         }
-        v_flex()
+        let list = v_flex()
             .id("workflow-runs")
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
             .py_1()
             .children(runs.into_iter().map(|run| {
                 let id = run.id;
                 let selected = self.selected == Some(id);
-                let line = format!("{} · {} · {}", run.workflow, status_text(&run.status), format::relative_time(run.created_ms, now));
+                let info = RunInfo::of(&run);
+                let mut parts = vec![run.workflow.clone(), status_text(&run).to_owned()];
+                if let Some(kind) = QuestionInfo::of(&run).map(|q| q.kind_label).filter(|k| !k.is_empty()) {
+                    parts.push(kind);
+                }
+                parts.extend(info.tags.iter().map(|t| format!("#{t}")));
+                parts.push(format::relative_time(run.created_ms, now));
+                let line = parts.join(" · ");
                 div().px_1p5().py_0p5().child(
                     h_flex()
                         .id(("workflow-run", id.0))
@@ -367,7 +489,7 @@ impl WorkflowsView {
                         .when(selected, |el| el.bg(theme.list_active))
                         .when(!selected, |el| el.hover(|s| s.bg(theme.list_hover)))
                         .on_click(cx.listener(move |this, _, _, cx| this.select_run(id, cx)))
-                        .child(status_icon(&run.status, cx))
+                        .child(status_icon_of(&run, cx))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -377,8 +499,8 @@ impl WorkflowsView {
                                 .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(line)),
                         ),
                 )
-            }))
-            .into_any_element()
+            }));
+        v_flex().size_full().child(search).child(list).into_any_element()
     }
 
     fn render_files(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -587,7 +709,7 @@ impl WorkflowsView {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(status_icon(&run.status, cx))
+                    .child(status_icon_of(&run, cx))
                     .child(div().flex_1().min_w_0().truncate().text_lg().font_weight(FontWeight::SEMIBOLD).child(run.title.clone()))
                     .child(buttons),
             )
@@ -597,6 +719,7 @@ impl WorkflowsView {
                 run.reason,
                 format::relative_time(run.created_ms, now)
             )))
+            .children(self.render_labels(&run, cx))
             .when_some(parent, |el, (pid, ptitle)| {
                 el.child(
                     h_flex().child(
@@ -610,7 +733,22 @@ impl WorkflowsView {
                 )
             });
         let banner = match &run.status {
-            WorkflowStatus::Waiting(question) => Some(self.render_question(id, question, cx)),
+            WorkflowStatus::Waiting(question) => Some(self.render_question(id, question, QuestionInfo::of(&run).unwrap_or_default(), cx)),
+            WorkflowStatus::Running if wf::run_queued(&run) => {
+                let why = wf::current_step(&run).map(|(_, s)| s.error.clone()).unwrap_or_default();
+                Some(
+                    h_flex()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(theme.radius)
+                        .bg(theme.muted)
+                        .text_sm()
+                        .child(Icon::new(Lucide::Hourglass).small().text_color(theme.muted_foreground))
+                        .child(div().flex_1().child(format!("{why}. It goes when there is room, in the order runs asked.")))
+                        .into_any_element(),
+                )
+            }
             WorkflowStatus::Paused(why) | WorkflowStatus::Failed(why) | WorkflowStatus::Cancelled(why) | WorkflowStatus::Stopped(why) => {
                 let danger = matches!(run.status, WorkflowStatus::Failed(_));
                 Some(
@@ -631,7 +769,7 @@ impl WorkflowsView {
         let input = (!run.input.trim().is_empty() && run.input.trim() != "{}").then(|| {
             v_flex().gap_1().child(ui::section_label("Input", cx).px_0().pt_0()).child(code_block(&run.input, cx))
         });
-        let steps = v_flex().gap_1().children(run.steps.iter().map(|step| self.render_step(step, cx)));
+        let steps = v_flex().gap_1().children(run.steps.iter().filter(|s| !wf::is_reserved(&s.id)).map(|step| self.render_step(step, cx)));
         v_flex()
             .id("workflow-run-detail")
             .size_full()
@@ -652,7 +790,34 @@ impl WorkflowsView {
             .into_any_element()
     }
 
-    fn render_question(&self, id: WorkflowRunId, question: &Question, cx: &mut Context<Self>) -> AnyElement {
+    /// A run's tags and what it is about or touched; a subject that is an
+    /// address opens in the browser, a thread opens in Orbit.
+    fn render_labels(&self, run: &WorkflowRun, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let info = RunInfo::of(run);
+        if info.tags.is_empty() && info.subjects.is_empty() {
+            return None;
+        }
+        let mut row = h_flex().gap_1().flex_wrap().items_center();
+        for tag in &info.tags {
+            row = row.child(Tag::secondary().small().child(tag.clone()));
+        }
+        for (i, subject) in info.subjects.iter().enumerate() {
+            let reference = subject.reference.clone();
+            let label = format!("{}{}", if subject.primary { "About " } else { "Touched " }, short_subject(&reference));
+            let button = Button::new(("workflow-subject", i)).ghost().xsmall().label(label).tooltip(reference.clone());
+            let button = if let Some(thread) = reference.strip_prefix("thread:").and_then(|t| t.trim().parse::<ThreadId>().ok()) {
+                button.icon(Lucide::MessageSquare).on_click(cx.listener(move |this, _, window, cx| this.open_thread(thread, window, cx)))
+            } else if reference.contains("://") {
+                button.icon(IconName::ExternalLink).on_click(move |_, _, cx| cx.open_url(&reference))
+            } else {
+                button.disabled(true)
+            };
+            row = row.child(button);
+        }
+        Some(row.into_any_element())
+    }
+
+    fn render_question(&self, id: WorkflowRunId, question: &Question, details: QuestionInfo, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let mut answers = h_flex().gap_1().flex_wrap();
         if question.choices.is_empty() {
@@ -668,13 +833,63 @@ impl WorkflowsView {
                     })),
             );
         } else {
-            for (i, choice) in question.choices.iter().enumerate() {
+            for (i, choice) in details.choices.iter().enumerate() {
                 let choice = choice.clone();
-                let button = Button::new(SharedString::from(format!("workflow-choice-{i}"))).small().label(choice.clone());
+                let mut button = Button::new(SharedString::from(format!("workflow-choice-{i}")))
+                    .small()
+                    .label(if choice.require_reason { format!("{}…", choice.value) } else { choice.value.clone() })
+                    .selected(self.reasoned.as_deref() == Some(choice.value.as_str()));
+                if !choice.description.is_empty() {
+                    button = button.tooltip(choice.description.clone());
+                }
                 let button = if i == 0 { button.primary() } else { button.outline() };
-                answers = answers.child(button.on_click(cx.listener(move |this, _, window, cx| this.answer(id, choice.clone(), window, cx))));
+                answers = answers.child(button.on_click(cx.listener(move |this, _, window, cx| this.pick_choice(id, choice.clone(), window, cx))));
             }
         }
+        // What each choice means, when the file says.
+        let described: Vec<&wf::Choice> = details.choices.iter().filter(|c| !c.description.is_empty()).collect();
+        let descriptions = (!described.is_empty()).then(|| {
+            v_flex().gap_0p5().children(described.into_iter().map(|c| {
+                h_flex()
+                    .gap_1p5()
+                    .text_xs()
+                    .child(div().font_weight(FontWeight::MEDIUM).child(c.value.clone()))
+                    .child(div().text_color(theme.muted_foreground).child(c.description.clone()))
+            }))
+        });
+        let reason_row = self.reasoned.clone().map(|choice| {
+            let label = format!("Answer “{choice}”");
+            h_flex()
+                .gap_2()
+                .child(div().w(rems(20.)).child(Input::new(&self.reason).small()))
+                .child(Button::new("workflow-answer-reason").small().primary().label(label).loading(self.busy).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        let choice = choice.clone();
+                        if this.reason.read(cx).value().trim().is_empty() {
+                            this.error = Some(format!("“{choice}” needs a reason: say why."));
+                            cx.notify();
+                            return;
+                        }
+                        this.answer(id, choice, window, cx);
+                    },
+                )))
+                .child(Button::new("workflow-answer-reason-cancel").small().ghost().label("Cancel").on_click(cx.listener(|this, _, _, cx| {
+                    this.reasoned = None;
+                    cx.notify();
+                })))
+        });
+        let links = (!details.links.is_empty()).then(|| {
+            h_flex().gap_1().flex_wrap().children(details.links.iter().enumerate().map(|(i, link)| {
+                let url = link.url.clone();
+                Button::new(("workflow-link", i))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ExternalLink)
+                    .label(if link.label.is_empty() { link.url.clone() } else { link.label.clone() })
+                    .tooltip(link.url.clone())
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+            }))
+        });
         v_flex()
             .gap_2()
             .px_3()
@@ -687,8 +902,11 @@ impl WorkflowsView {
                 h_flex()
                     .gap_2()
                     .child(Icon::new(Lucide::MessageCircleQuestionMark).small().text_color(theme.primary))
-                    .child(div().flex_1().text_sm().font_weight(FontWeight::MEDIUM).child(question.title.clone())),
+                    .child(div().flex_1().text_sm().font_weight(FontWeight::MEDIUM).child(question.title.clone()))
+                    .when(!details.kind_label.is_empty(), |el| el.child(Tag::secondary().small().child(details.kind_label.clone()))),
             )
+            .children(links)
+            .children(descriptions)
             .child(
                 h_flex().gap_2().child(answers).child(div().flex_1()).child(
                     Button::new("workflow-withdraw")
@@ -699,6 +917,7 @@ impl WorkflowsView {
                         .on_click(cx.listener(move |this, _, window, cx| this.simple(WorkflowCommand::Withdraw { run: id }, window, cx))),
                 ),
             )
+            .children(reason_row)
             .into_any_element()
     }
 
@@ -714,12 +933,26 @@ impl WorkflowsView {
         };
         let thread = step.thread;
         let child = step.child;
+        // An agent step that ran on a linked machine.
+        let remote = sonic_rs::from_str::<sonic_rs::Value>(&step.output).ok().and_then(|v| {
+            use sonic_rs::JsonValueTrait as _;
+            let machine = v.get("machine")?.as_str()?.to_owned();
+            let thread = v.get("remote_thread")?.as_str()?.to_owned();
+            Some((machine, thread))
+        });
         let output = summary_of(&step.output);
+        let answered = Answered::of(step).filter(|a| !a.by.is_empty() && !a.withdrawn);
         let note = match step.status {
             StepStatus::Waiting if step.retry_ms > 0 => Some(format!("Retrying {}", crate::automations::in_text(step.retry_ms, now_ms()))),
+            StepStatus::Waiting if wf::is_queued(step) => Some("Queued".to_owned()),
+            StepStatus::Done if answered.is_some() => {
+                answered.as_ref().map(|a| format!("Answered by {} {}", a.by, format::relative_time(a.at_ms, now_ms())))
+            }
             _ if step.attempts > 1 => Some(format!("attempt {}", step.attempts)),
             _ => None,
         };
+        // A waiting question's own details aren't output.
+        let output = if step.status == StepStatus::Waiting { String::new() } else { output };
         v_flex()
             .gap_1()
             .px_3()
@@ -744,6 +977,21 @@ impl WorkflowsView {
                                 .on_click(cx.listener(move |this, _, window, cx| this.open_thread(thread, window, cx))),
                         )
                     })
+                    .when_some(remote, |el, (machine, remote_thread)| {
+                        let label = format!("Open on {machine}");
+                        el.child(
+                            Button::new(SharedString::from(format!("workflow-remote-{}", step.id)))
+                                .ghost()
+                                .xsmall()
+                                .icon(Lucide::Link)
+                                .label(label)
+                                .tooltip("Read-only: the thread runs on that machine")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let app = this.app.clone();
+                                    crate::hosts::linked::open_thread(&app, machine.clone(), remote_thread.clone(), window, cx);
+                                })),
+                        )
+                    })
                     .when_some(child, |el, child| {
                         el.child(
                             Button::new(SharedString::from(format!("workflow-child-{}", step.id)))
@@ -755,7 +1003,9 @@ impl WorkflowsView {
                         )
                     }),
             )
-            .when(!step.error.is_empty(), |el| el.child(div().pl_6().text_xs().text_color(theme.danger).child(step.error.clone())))
+            .when(!step.error.is_empty() && !wf::is_queued(step), |el| {
+                el.child(div().pl_6().text_xs().text_color(theme.danger).child(step.error.clone()))
+            })
             .when(!output.is_empty(), |el| el.child(div().pl_6().child(code_block(&output, cx))))
             .into_any_element()
     }
@@ -767,7 +1017,34 @@ impl Filter {
     }
 }
 
-fn status_text(status: &WorkflowStatus) -> &'static str {
+/// `#12` for an issue or pull request address, else the reference.
+fn short_subject(reference: &str) -> String {
+    let last = reference.trim_end_matches('/').rsplit('/').next().unwrap_or(reference);
+    if reference.contains("://") && last.bytes().all(|b| b.is_ascii_digit()) && !last.is_empty() {
+        format!("#{last}")
+    } else if let Some(thread) = reference.strip_prefix("thread:") {
+        format!("thread {}", thread.trim())
+    } else {
+        reference.to_owned()
+    }
+}
+
+/// A run's state in words: Queued when it waits for room in a pool.
+fn status_text(run: &WorkflowRun) -> &'static str {
+    if wf::run_queued(run) {
+        return "Queued";
+    }
+    status_word(&run.status)
+}
+
+fn status_icon_of(run: &WorkflowRun, cx: &App) -> AnyElement {
+    if wf::run_queued(run) {
+        return Icon::new(Lucide::Hourglass).small().text_color(cx.theme().muted_foreground).into_any_element();
+    }
+    status_icon(&run.status, cx).into_any_element()
+}
+
+fn status_word(status: &WorkflowStatus) -> &'static str {
     match status {
         WorkflowStatus::Running => "Running",
         WorkflowStatus::Waiting(_) => "Needs your answer",
@@ -808,7 +1085,11 @@ pub fn summary_of(output: &str) -> String {
         } else {
             sonic_rs::to_string(v).unwrap_or_default()
         };
-        if text.is_empty() || (key == "withdrawn" && text == "false") || (key == "code" && text == "0") {
+        if text.is_empty()
+            || (key == "withdrawn" && text == "false")
+            || (key == "code" && text == "0")
+            || matches!(key, "answered_by" | "answered_at")
+        {
             continue;
         }
         let text = if text.chars().count() > 400 { format!("{}…", text.chars().take(400).collect::<String>()) } else { text };
@@ -875,7 +1156,7 @@ impl Render for WorkflowsView {
 mod tests {
     use orbit_proto::*;
 
-    use super::{Filter, TEMPLATE, summary_of};
+    use super::{Filter, TEMPLATE, narrows, short_subject, summary_of};
 
     #[test]
     fn filters_sort_runs_by_what_they_need() {
@@ -896,8 +1177,26 @@ mod tests {
         assert_eq!(summary_of(r#"{"label":"bug","urgent":true,"text":""}"#), "label: bug\nurgent: true");
         assert_eq!(summary_of(r#"{"stdout":"ok","stderr":"","code":0}"#), "stdout: ok");
         assert_eq!(summary_of(r#"{"answer":"Ship","withdrawn":false}"#), "answer: Ship");
+        assert_eq!(summary_of(r#"{"answer":"Hold","reason":"red","answered_by":"you","answered_at":5}"#), "answer: Hold\nreason: red");
         assert_eq!(summary_of(""), "");
         // The template parses.
         assert!(orbit_core::workflows::parse("new", TEMPLATE).is_ok());
+    }
+
+    #[test]
+    fn the_list_narrows_to_tags_kinds_and_subjects() {
+        let info = orbit_proto::workflow_info::RunInfo {
+            tags: vec!["release".into()],
+            subjects: vec![orbit_proto::workflow_info::Subject { reference: "https://github.com/a/b/pull/12".into(), primary: true }],
+        };
+        let record = StepRecord { id: "@run".into(), status: StepStatus::Done, output: info.to_output(), ..Default::default() };
+        let run = WorkflowRun { workflow: "ship".into(), title: "Ship it".into(), steps: vec![record], ..Default::default() };
+        assert!(narrows(&run, ""));
+        assert!(narrows(&run, "Release"), "tags ignore case");
+        assert!(narrows(&run, "#12") && narrows(&run, "12"));
+        assert!(narrows(&run, "ship"), "the workflow's name");
+        assert!(!narrows(&run, "#13") && !narrows(&run, "nightly"));
+        assert_eq!(short_subject("https://github.com/a/b/pull/12"), "#12");
+        assert_eq!(short_subject("thread:thr_1"), "thread thr_1");
     }
 }

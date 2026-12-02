@@ -42,6 +42,8 @@ pub(crate) struct AgentToolsState {
     waits: HashMap<RequestId, Waiting>,
     /// Requests subagents raised, per thread.
     origins: HashMap<ThreadId, Vec<RequestOrigin>>,
+    /// Threads the user agreed to move, once their turn ends: the machine.
+    pub(crate) moves: Vec<(ThreadId, String)>,
 }
 
 struct Waiting {
@@ -53,6 +55,7 @@ struct Waiting {
 enum Asked {
     Secret { scope: String, name: String },
     Link,
+    Continue { machine: String },
 }
 
 /// Whether `name` can name a secret: letters, digits, `_`, `-` and `.`,
@@ -109,7 +112,7 @@ pub struct LinkedRecord {
     pub linked_ms: u64,
 }
 
-fn save_linked(dir: &Path, machines: &[LinkedRecord]) -> Result<(), String> {
+pub(crate) fn save_linked(dir: &Path, machines: &[LinkedRecord]) -> Result<(), String> {
     let text = sonic_rs::to_string_pretty(machines).map_err(|e| e.to_string())?;
     let path = dir.join(LINKED_FILE);
     let tmp = path.with_extension("json.tmp");
@@ -184,6 +187,16 @@ impl Orchestrator {
             AgentToolCommand::RequestLink { machine, reason, .. } => {
                 let kind = RequestKind::Link { machine: machine.trim().to_owned(), reason: reason.trim().to_owned() };
                 self.ask_user(thread, kind, Vec::new(), Asked::Link)
+            }
+            AgentToolCommand::ProposeContinue { machine, reason, .. } => {
+                if machine.trim().is_empty() {
+                    return Outcome::Ready(Err("Name the linked machine to continue on.".into()));
+                }
+                if !read_linked(self.store.dir()).iter().any(|m| m.name.eq_ignore_ascii_case(machine.trim())) {
+                    return Outcome::Ready(Err(format!("No machine is linked as “{}”: ask for one with request_link first.", machine.trim())));
+                }
+                let kind = self.propose_continue(thread, &machine, &reason);
+                self.ask_user(thread, kind, Vec::new(), Asked::Continue { machine: machine.trim().to_owned() })
             }
         }
     }
@@ -275,6 +288,18 @@ impl Orchestrator {
                     };
                     let _ = reply.send(value);
                 });
+            }
+            (Asked::Continue { .. }, Decision::Deny { .. } | Decision::Cancel) => {
+                let _ = waiting.reply.send(Err(declined("to continue on another machine", &decision)));
+            }
+            (Asked::Continue { machine }, Decision::Allow | Decision::AllowAlways) => {
+                // The turn that asked must end before the thread can move:
+                // the move starts once it has.
+                let reply = waiting.reply;
+                let _ = reply.send(Ok(Reply::Text(format!(
+                    "The user agreed. End your turn now: the thread then moves to {machine} with its work, and continues there."
+                ))));
+                self.agent_tools.moves.push((thread, machine));
             }
             (Asked::Link, Decision::Deny { .. } | Decision::Cancel) => {
                 let _ = waiting.reply.send(Err(declined("to link a machine", &decision)));

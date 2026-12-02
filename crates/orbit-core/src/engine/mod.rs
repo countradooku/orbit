@@ -50,6 +50,9 @@ mod timeline;
 mod workspaces;
 mod usage;
 mod workflows;
+mod outside;
+mod continuation;
+mod guests;
 mod storage;
 mod processes;
 mod telemetry;
@@ -91,6 +94,7 @@ enum Call {
     Shutdown { done: TxOneshot<()> },
     AttachBots(BotLink),
     PublishBots(BotsState),
+    SetDelegate(std::sync::Arc<dyn crate::delegate::Delegate>),
 }
 
 pub struct EngineOptions {
@@ -174,6 +178,13 @@ impl EngineHandle {
         let _ = self.calls.send(Call::PublishBots(state));
     }
 
+    /// Lets the engine reach the machines the user linked (agent steps on
+    /// another machine, continuing a thread elsewhere, read-only linked
+    /// threads); see [`crate::delegate`].
+    pub fn set_delegate(&self, delegate: std::sync::Arc<dyn crate::delegate::Delegate>) {
+        let _ = self.calls.send(Call::SetDelegate(delegate));
+    }
+
     /// Persists everything, stops every agent session and waits (up to two
     /// seconds) for the engine to finish.
     pub fn shutdown(&self) {
@@ -219,6 +230,7 @@ async fn run(store: Store, calls: crossfire::AsyncRx<mpsc::List<Call>>, launcher
                 }
                 Ok(Call::AttachBots(link)) => orchestrator.attach_bots(link),
                 Ok(Call::PublishBots(state)) => orchestrator.emit(Event::Bots(Box::new(state))),
+                Ok(Call::SetDelegate(delegate)) => orchestrator.delegate = Some(delegate),
                 Ok(Call::Shutdown { done }) => {
                     orchestrator.shutdown();
                     // Release the data folder before saying we are done.

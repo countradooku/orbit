@@ -16,6 +16,7 @@
 
 pub mod download;
 pub mod everything;
+pub mod headless;
 #[cfg(test)]
 mod fixture;
 pub mod host;
@@ -458,7 +459,7 @@ impl Updater {
 }
 
 /// Keeps a file name to letters, digits, dots and dashes.
-fn sanitize(name: &str) -> String {
+pub(crate) fn sanitize(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect()
 }
 
@@ -480,6 +481,10 @@ pub fn handle_launch(data_dir: &Path) -> bool {
     if args.first().map(String::as_str) == Some(install::HELPER_FLAG) {
         let code = args.get(1).map_or(2, |plan| install::run_helper(Path::new(plan)));
         std::process::exit(code);
+    }
+    // `orbit host update`: a headless host updates itself, no window.
+    if args.first().map(String::as_str) == Some(headless::FLAG) {
+        std::process::exit(headless::run(&args[1..], data_dir));
     }
     install::boot_guard(data_dir, VERSION) == install::Boot::RolledBack
 }

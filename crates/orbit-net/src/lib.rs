@@ -11,6 +11,8 @@ pub mod client;
 pub mod endpoint;
 pub mod host;
 #[cfg(feature = "engine")]
+pub mod linked;
+#[cfg(feature = "engine")]
 pub mod server;
 pub mod state;
 pub mod remote;

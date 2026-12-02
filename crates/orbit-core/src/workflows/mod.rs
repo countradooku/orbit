@@ -36,8 +36,55 @@
 //! Hand-written TOML instead of T3's TypeScript scripts: Orbit runs no
 //! JavaScript, and a list of steps is enough for triage → fix → approval →
 //! release pipelines; agents do the open-ended part.
+//!
+//! More keys, for bigger pipelines:
+//!
+//! ```toml
+//! concurrency = 2                   # at most two runs at once; more queue
+//! tags = ["release"]                # labels for filtering runs
+//! subject = "{{input.url}}"         # the issue, PR or thread a run is about
+//! skipped_runs_kept = 500           # stopped runs kept, apart from the rest
+//! asks = { approval = "Approvals" } # question kinds, for filtering
+//! pools = { builders = 4 }          # step pools (limit 1 is a lock)
+//!
+//! [[step]]
+//! id = "build"
+//! pool = "builders"                 # consecutive steps in a pool hold it
+//! run = "make"
+//!
+//! [[step]]
+//! id = "ship"
+//! ask = "Ship it?"
+//! kind = "approval"
+//! choices = ["Ship", { value = "Hold", description = "Wait a day", require_reason = true }]
+//! links = [{ label = "Pull request", url = "{{input.url}}" }]
+//!
+//! [[step]]
+//! id = "fix"
+//! agent = "Fix it."
+//! provider = "codex"                # agent, model, plan mode, folder, machine
+//! model = "gpt-5"
+//! mode = "plan"
+//! workspace = "~/code/other"
+//! host = "build-box"                # a linked machine
+//!
+//! [[step]]
+//! id = "deploy"
+//! wait = "deploys"                  # waits for `orbit workflow signal --channel deploys`
+//!
+//! [[step]]
+//! id = "remember"
+//! set = { last = "{{steps.build.stdout}}" }   # the store shared between runs ({{store.last}})
+//!
+//! [[step]]
+//! id = "comment"
+//! forge = "issue.comment"           # issues.list, issue.read, issue.comment, issue.set_state,
+//! args = { issue = "#4", body = "Done." }     # issue.create, prs.list, pr.read, pr.comment, pr.act, pr.wait
+//! ```
 
 pub mod records;
+
+pub use orbit_proto::workflow_info::*;
 
 use std::collections::BTreeMap;
 
@@ -58,6 +105,15 @@ struct FileDef {
     project: Option<String>,
     #[serde(default)]
     input: BTreeMap<String, String>,
+    concurrency: Option<u32>,
+    #[serde(default)]
+    tags: Vec<String>,
+    subject: Option<String>,
+    skipped_runs_kept: Option<u32>,
+    #[serde(default)]
+    asks: BTreeMap<String, String>,
+    #[serde(default)]
+    pools: BTreeMap<String, u32>,
     #[serde(default, rename = "trigger")]
     triggers: Vec<TriggerDef>,
     #[serde(default, rename = "step")]
@@ -85,7 +141,7 @@ struct StepDef {
     stop: Option<String>,
     workflow: Option<String>,
     #[serde(default)]
-    choices: Vec<String>,
+    choices: Vec<ChoiceDef>,
     input: Option<String>,
     #[serde(default)]
     returns: BTreeMap<String, String>,
@@ -95,7 +151,89 @@ struct StepDef {
     worktree: bool,
     access: Option<String>,
     title: Option<String>,
+    pool: Option<String>,
+    kind: Option<String>,
+    #[serde(default)]
+    links: Vec<LinkDef>,
+    provider: Option<String>,
+    model: Option<String>,
+    mode: Option<String>,
+    workspace: Option<String>,
+    host: Option<String>,
+    wait: Option<String>,
+    set: Option<BTreeMap<String, String>>,
+    forge: Option<String>,
+    #[serde(default)]
+    args: BTreeMap<String, String>,
 }
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ChoiceDef {
+    Plain(String),
+    Rich {
+        value: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        require_reason: bool,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkDef {
+    label: String,
+    url: String,
+}
+
+/// What an agent step runs with, besides the prompt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentOptions {
+    /// An agent (`claude`, `codex`, an instance's name); empty: the
+    /// default.
+    pub provider: String,
+    pub model: String,
+    /// `plan` starts in plan mode; empty: the default mode.
+    pub mode: String,
+    /// A folder or project name to work in instead of the workflow's
+    /// project.
+    pub workspace: String,
+    /// A linked machine's name: the step's thread runs there.
+    pub host: String,
+}
+
+/// The forge operations a `forge` step can do.
+pub const FORGE_OPS: &[&str] = &[
+    "issues.list",
+    "issue.read",
+    "issue.comment",
+    "issue.set_state",
+    "issue.create",
+    "prs.list",
+    "pr.read",
+    "pr.comment",
+    "pr.act",
+    "pr.wait",
+];
+
+/// The arguments each forge operation needs.
+fn forge_needs(op: &str) -> &'static [&'static str] {
+    match op {
+        "issue.read" => &["issue"],
+        "issue.comment" => &["issue", "body"],
+        "issue.set_state" => &["issue", "state"],
+        "issue.create" => &["title"],
+        "pr.read" | "pr.wait" => &["pr"],
+        "pr.comment" => &["pr", "body"],
+        "pr.act" => &["pr", "action"],
+        _ => &[],
+    }
+}
+
+/// The stopped runs of a workflow kept by default, counted apart from its
+/// other finished runs.
+pub const DEFAULT_SKIPPED_KEPT: u32 = 500;
 
 /// A value's type, for inputs and agent returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,11 +310,17 @@ pub enum StepKind {
     /// A shell command.
     Run(String),
     /// A question for you.
-    Ask { question: String, choices: Vec<String> },
+    Ask { question: String, choices: Vec<Choice>, kind: String, links: Vec<Link> },
     /// Ends the run early.
     Stop(String),
     /// Another workflow, with an input template.
     Workflow { name: String, input: String },
+    /// Waits for a signal on a channel (`orbit workflow signal --channel`).
+    Wait(String),
+    /// Writes keys of the store shared between runs (value templates).
+    Set(Vec<(String, String)>),
+    /// A forge operation ([`FORGE_OPS`]) with its argument templates.
+    Forge { op: String, args: Vec<(String, String)> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,6 +340,10 @@ pub struct Step {
     /// auto-edit, since nobody watches.
     pub access: String,
     pub title: String,
+    /// The step pool it holds while it runs; consecutive steps in one pool
+    /// hold it throughout.
+    pub pool: String,
+    pub agent: AgentOptions,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,6 +356,39 @@ pub struct Workflow {
     pub input: Vec<(String, Kind)>,
     pub triggers: Vec<WorkflowTrigger>,
     pub steps: Vec<Step>,
+    /// At most this many runs at once (0: no limit); more queue in order.
+    pub concurrency: u32,
+    pub tags: Vec<String>,
+    /// A template naming what a run is about (an issue or pull request
+    /// address, `#12`, `thread:<id>`).
+    pub subject: String,
+    pub skipped_kept: u32,
+    /// Question kinds and their labels.
+    pub asks: Vec<(String, String)>,
+    /// Step pools and their limits.
+    pub pools: Vec<(String, u32)>,
+}
+
+impl Workflow {
+    /// The pools a step holds while it runs: the workflow's own (when it
+    /// has a concurrency limit) and the step's, with their limits.
+    pub fn pools_of(&self, step: &Step) -> Vec<(String, u32)> {
+        let mut out = Vec::new();
+        if self.concurrency > 0 {
+            out.push((format!("@{}", self.name), self.concurrency));
+        }
+        if !step.pool.is_empty()
+            && let Some((name, limit)) = self.pools.iter().find(|(n, _)| *n == step.pool)
+        {
+            out.push((name.clone(), *limit));
+        }
+        out
+    }
+
+    /// The label of a question kind (the kind itself when undeclared).
+    pub fn kind_label(&self, kind: &str) -> String {
+        self.asks.iter().find(|(k, _)| k == kind).map(|(_, l)| l.clone()).unwrap_or_else(|| kind.to_owned())
+    }
 }
 
 /// Whether a file name (without `.toml`) can name a workflow.
@@ -286,7 +467,53 @@ pub fn parse(name: &str, text: &str) -> Result<Workflow, String> {
             kinds.push(StepKind::Run(command));
         }
         if let Some(question) = s.ask {
-            kinds.push(StepKind::Ask { question, choices: s.choices.clone() });
+            let choices: Vec<Choice> = s
+                .choices
+                .iter()
+                .map(|c| match c {
+                    ChoiceDef::Plain(value) => Choice { value: value.clone(), ..Default::default() },
+                    ChoiceDef::Rich { value, description, require_reason } => {
+                        Choice { value: value.clone(), description: description.clone(), require_reason: *require_reason }
+                    }
+                })
+                .collect();
+            if choices.iter().any(|c| c.value.trim().is_empty()) {
+                return Err(format!("Step “{id}” has a choice with no value."));
+            }
+            let kind = s.kind.clone().unwrap_or_default();
+            if !kind.is_empty() && !file.asks.contains_key(&kind) {
+                return Err(format!("Step “{id}” asks a “{kind}” question: declare it under asks, such as asks = {{ {kind} = \"Label\" }}."));
+            }
+            let links = s.links.iter().map(|l| Link { label: l.label.clone(), url: l.url.clone() }).collect();
+            kinds.push(StepKind::Ask { question, choices, kind, links });
+        } else if !s.choices.is_empty() || s.kind.is_some() || !s.links.is_empty() {
+            return Err(format!("Step “{id}”: choices, kind and links go with ask."));
+        }
+        if let Some(channel) = s.wait {
+            if channel.trim().is_empty() {
+                return Err(format!("Step “{id}” waits on a channel with no name."));
+            }
+            kinds.push(StepKind::Wait(channel.trim().to_owned()));
+        }
+        if let Some(set) = s.set {
+            if set.is_empty() {
+                return Err(format!("Step “{id}” sets nothing."));
+            }
+            kinds.push(StepKind::Set(set.into_iter().collect()));
+        }
+        if let Some(op) = s.forge {
+            let op = op.trim().to_owned();
+            if !FORGE_OPS.contains(&op.as_str()) {
+                return Err(format!("Step “{id}”: “{op}” isn't a forge operation ({}).", FORGE_OPS.join(", ")));
+            }
+            for need in forge_needs(&op) {
+                if !s.args.contains_key(*need) {
+                    return Err(format!("Step “{id}”: {op} needs args.{need}."));
+                }
+            }
+            kinds.push(StepKind::Forge { op, args: s.args.clone().into_iter().collect() });
+        } else if !s.args.is_empty() {
+            return Err(format!("Step “{id}”: args go with forge."));
         }
         if let Some(message) = s.stop {
             kinds.push(StepKind::Stop(message));
@@ -296,7 +523,7 @@ pub fn parse(name: &str, text: &str) -> Result<Workflow, String> {
         }
         let kind = match kinds.len() {
             1 => kinds.remove(0),
-            0 => return Err(format!("Step “{id}” needs one of agent, run, ask, stop or workflow.")),
+            0 => return Err(format!("Step “{id}” needs one of agent, run, ask, stop, workflow, wait, set or forge.")),
             _ => return Err(format!("Step “{id}” does more than one thing: split it.")),
         };
         let mut returns = Vec::new();
@@ -306,6 +533,23 @@ pub fn parse(name: &str, text: &str) -> Result<Workflow, String> {
         }
         if !returns.is_empty() && !matches!(kind, StepKind::Agent(_)) {
             return Err(format!("Only agent steps have typed returns (step “{id}”)."));
+        }
+        let agent = AgentOptions {
+            provider: s.provider.unwrap_or_default().trim().to_owned(),
+            model: s.model.unwrap_or_default().trim().to_owned(),
+            mode: s.mode.unwrap_or_default().trim().to_ascii_lowercase(),
+            workspace: s.workspace.unwrap_or_default().trim().to_owned(),
+            host: s.host.unwrap_or_default().trim().to_owned(),
+        };
+        if agent != AgentOptions::default() && !matches!(kind, StepKind::Agent(_)) {
+            return Err(format!("Step “{id}”: provider, model, mode, workspace and host go with agent."));
+        }
+        if !matches!(agent.mode.as_str(), "" | "plan" | "default" | "code") {
+            return Err(format!("Step “{id}”: mode is plan or default."));
+        }
+        let pool = s.pool.unwrap_or_default().trim().to_owned();
+        if !pool.is_empty() && !file.pools.contains_key(&pool) {
+            return Err(format!("Step “{id}” uses pool “{pool}”: declare it under pools, such as pools = {{ {pool} = 2 }}."));
         }
         let access = s.access.unwrap_or_default();
         if !matches!(access.as_str(), "" | "readonly" | "ask" | "auto-edit" | "full") {
@@ -325,8 +569,18 @@ pub fn parse(name: &str, text: &str) -> Result<Workflow, String> {
             worktree: s.worktree,
             access,
             title: s.title.unwrap_or_default(),
+            pool,
+            agent,
         });
     }
+    if let Some((pool, _)) = file.pools.iter().find(|(name, limit)| **limit == 0 || name.starts_with('@')) {
+        return Err(format!("Pool “{pool}” needs a limit of 1 or more and a name that doesn't start with @."));
+    }
+    if file.concurrency == Some(0) {
+        return Err("concurrency is at least 1 (leave it out for no limit).".into());
+    }
+    let mut tags: Vec<String> = file.tags.iter().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect();
+    tags.dedup();
     Ok(Workflow {
         name: name.to_owned(),
         title: file.title.unwrap_or_else(|| name.to_owned()),
@@ -335,6 +589,12 @@ pub fn parse(name: &str, text: &str) -> Result<Workflow, String> {
         input,
         triggers,
         steps,
+        concurrency: file.concurrency.unwrap_or(0),
+        tags,
+        subject: file.subject.unwrap_or_default(),
+        skipped_kept: file.skipped_runs_kept.unwrap_or(DEFAULT_SKIPPED_KEPT),
+        asks: file.asks.into_iter().collect(),
+        pools: file.pools.into_iter().collect(),
     })
 }
 
@@ -453,10 +713,17 @@ pub fn check_input(workflow: &Workflow, input: &Value) -> Result<(), String> {
 
 /// A run's template context.
 pub fn context(run: &orbit_proto::WorkflowRun) -> Value {
+    context_with(run, None)
+}
+
+/// A run's template context with the shared store as `{{store.…}}`.
+pub fn context_with(run: &orbit_proto::WorkflowRun, store: Option<&Value>) -> Value {
     let input: Value = sonic_rs::from_str(&run.input).unwrap_or_else(|_| Value::new_object());
     let mut steps = sonic_rs::Object::new();
     for step in &run.steps {
         if !step.output.is_empty()
+            && !is_reserved(&step.id)
+            && step.status == orbit_proto::StepStatus::Done
             && let Ok(v) = sonic_rs::from_str::<Value>(&step.output)
         {
             steps.insert(&step.id, v);
@@ -469,6 +736,9 @@ pub fn context(run: &orbit_proto::WorkflowRun) -> Value {
     root.insert("input", input);
     root.insert("steps", Value::from(steps));
     root.insert("run", Value::from(run_info));
+    if let Some(store) = store {
+        root.insert("store", store.clone());
+    }
     root.into()
 }
 

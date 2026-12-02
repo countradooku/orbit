@@ -529,6 +529,78 @@ pub fn move_to_project(app: Entity<AppState>, thread: &Thread, window: &mut Wind
     });
 }
 
+/// Moves a thread to a linked machine, after picking which: its
+/// conversation, unpushed commits, uncommitted edits and new files go too.
+pub fn continue_elsewhere(app: Entity<AppState>, thread: &Thread, window: &mut Window, cx: &mut App) {
+    let id = thread.id;
+    let title = format!("Continue “{}” on another machine", crate::thread::display_title(thread));
+    let task = app.update(cx, |app, cx| app.call(Command::Host(HostCommand::Linked), cx));
+    window
+        .spawn(cx, async move |cx| {
+            let machines = match task.await {
+                Ok(Reply::Host(HostReply::Linked(list))) => list,
+                Ok(_) => Vec::new(),
+                Err(e) => {
+                    let _ = cx.update(|window, cx| {
+                        use gpui_kit::component::WindowExt as _;
+                        window.push_notification(e, cx)
+                    });
+                    return;
+                }
+            };
+            let _ = cx.update(|window, cx| {
+                crate::ui::open_dialog(window, cx, move |dialog, _, cx| {
+                    let theme = cx.theme().clone();
+                    let mut list = v_flex().gap_0p5();
+                    if machines.is_empty() {
+                        list = list.child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("No machine is linked yet. Link one in Settings › Hosts › Linked machines."),
+                        );
+                    }
+                    for (ix, m) in machines.iter().enumerate() {
+                        let (app, name) = (app.clone(), m.name.clone());
+                        list = list.child(
+                            Button::new(("continue-on", ix))
+                                .ghost()
+                                .w_full()
+                                .justify_start()
+                                .child(
+                                    v_flex()
+                                        .items_start()
+                                        .child(div().text_sm().child(m.name.clone()))
+                                        .child(div().text_xs().text_color(theme.muted_foreground).child(orbit_net::noise::split_key(&m.address).0.to_owned())),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    use gpui_kit::component::WindowExt as _;
+                                    let command = Command::Host(HostCommand::ContinueElsewhere { thread: id, machine: name.clone() });
+                                    app.update(cx, |app, cx| app.run(command, window, cx));
+                                    window.push_notification(format!("Moving the thread to {name}…"), cx);
+                                    window.close_dialog(cx);
+                                }),
+                        );
+                    }
+                    dialog
+                        .title(title.clone())
+                        .w(px(460.))
+                        .child(
+                            v_flex()
+                                .gap_3()
+                                .child(div().text_sm().text_color(theme.muted_foreground).child(
+                                    "The conversation, unpushed commits, uncommitted edits and new files go to the machine you pick, \
+                                     on a worktree of the same repository there. This thread then settles with a note saying where it went.",
+                                ))
+                                .child(list),
+                        )
+                        .footer(h_flex().justify_end().child(DialogClose::new().child(Button::new("cancel").outline().label("Cancel"))))
+                });
+            });
+        })
+        .detach();
+}
+
 /// Brings what a fork did back into the thread it was forked from.
 pub fn merge_back(app: &Entity<AppState>, fork: ThreadId, window: &mut Window, cx: &mut App) {
     let task = app.update(cx, |app, cx| app.call(Command::Threads(ThreadsCommand::MergeBack { fork }), cx));
@@ -864,6 +936,22 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
             PopupMenuItem::new("Move to project…")
                 .icon(Lucide::FolderInput)
                 .on_click(move |_, window, cx| move_to_project(a.clone(), &t, window, cx)),
+        );
+    }
+    if !thread.side && !thread.archived {
+        let (a, t) = (app.clone(), t.clone());
+        menu = menu.item(
+            PopupMenuItem::new("Share with a guest…")
+                .icon(Lucide::Share2)
+                .on_click(move |_, window, cx| crate::hosts::guests::share_dialog(a.clone(), &t, window, cx)),
+        );
+    }
+    if !thread.side && !thread.archived && !thread.status.is_busy() && thread.project.is_some() {
+        let (a, t) = (app.clone(), t.clone());
+        menu = menu.item(
+            PopupMenuItem::new("Continue on another machine…")
+                .icon(Lucide::Laptop)
+                .on_click(move |_, window, cx| continue_elsewhere(a.clone(), &t, window, cx)),
         );
     }
     if !thread.side && thread.turns > 0 {

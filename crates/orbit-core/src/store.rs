@@ -618,6 +618,11 @@ impl Store {
         &self.workflow_runs
     }
 
+    /// How many stopped runs each workflow keeps (its `skipped_runs_kept`).
+    pub fn set_skipped_kept(&mut self, kept: std::collections::HashMap<String, usize>) {
+        self.workflow_runs.set_skipped_kept(kept);
+    }
+
     /// A project's configuration; `None` when it was never set.
     pub fn project_config(&self, id: ProjectId) -> Option<&ProjectConfig> {
         self.project_configs.get(&id)

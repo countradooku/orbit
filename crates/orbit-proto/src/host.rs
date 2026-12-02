@@ -10,6 +10,7 @@
 use bitcode::{Decode, Encode};
 
 use crate::ids::*;
+use crate::model::{Item, Thread};
 
 /// What [`Command::Host`](crate::Command::Host) asks.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -97,6 +98,79 @@ pub enum HostCommand {
     /// `docs/RELAY.md`); handled by the background host. Replies
     /// [`HostReply::Push`].
     Push(PushCommand),
+    /// Outside agents: their sign-ins and the milestone feed (see
+    /// [`crate::outside`]). Replies [`HostReply::Outside`].
+    Outside(crate::outside::OutsideCommand),
+    /// The machines linked to this host (another Orbit host each, with a
+    /// name; see `linked-machines.json`). Replies [`HostReply::Linked`].
+    Linked,
+    /// One of a linked machine's threads with its timeline, read now for a
+    /// read-only view here. Replies [`HostReply::LinkedThread`].
+    LinkedThread { machine: String, thread: String },
+    /// Links another Orbit host as `name` (its address and a token it
+    /// accepts), replacing a link of that name. Replies
+    /// [`HostReply::Linked`].
+    Link { name: String, address: String, token: String },
+    /// Forgets a linked machine. Replies [`HostReply::Linked`].
+    Unlink { name: String },
+    /// Moves a thread to a linked machine: its conversation (as a handoff)
+    /// with its unpushed commits, uncommitted edits and new files. The
+    /// thread there starts on its own worktree of the same repository; this
+    /// one settles with a note saying where it went. Refused while the
+    /// thread works. Replies `Reply::Text` with the new thread's id.
+    ContinueElsewhere { thread: ThreadId, machine: String },
+    /// A thread continued from another machine (what `ContinueElsewhere`
+    /// sends). Replies `Reply::Thread`.
+    ReceiveContinuation(Box<Continuation>),
+    /// Guest links: one thread shared with a browser guest. Replies
+    /// [`HostReply::Guest`].
+    Guest(crate::guest::GuestCommand),
+    /// Tailscale HTTPS serve of the web listener. Replies
+    /// [`HostReply::Tailscale`].
+    Tailscale(crate::guest::TailscaleCommand),
+}
+
+/// A thread on its way to another machine ([`HostCommand::ContinueElsewhere`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct Continuation {
+    /// The machine it comes from.
+    pub from: String,
+    pub title: String,
+    /// The repository's `origin`, to find the same project there.
+    pub remote_url: String,
+    /// The project's name, when no project there has that remote.
+    pub project: String,
+    pub branch: String,
+    /// The commit the work is on.
+    pub head: String,
+    /// `git bundle` of the commits not on any remote (empty: none).
+    pub bundle: Vec<u8>,
+    /// `git diff --binary HEAD`: uncommitted edits (empty: none).
+    pub patch: Vec<u8>,
+    /// Files git doesn't track yet, by path in the repository.
+    pub files: Vec<(String, Vec<u8>)>,
+    /// The conversation, as a handoff for the agent there.
+    pub handoff: String,
+    pub handoff_turns: u32,
+}
+
+/// A machine linked to this host.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct LinkedMachine {
+    pub name: String,
+    pub address: String,
+    pub linked_ms: u64,
+}
+
+/// A linked machine's thread, read-only ([`HostCommand::LinkedThread`]).
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct LinkedThreadView {
+    pub machine: String,
+    pub thread: Thread,
+    pub items: Vec<Item>,
 }
 
 /// What [`HostCommand::Signal`] sends.
@@ -251,7 +325,7 @@ pub struct PairedDevice {
     pub read_only: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
 pub enum HostReply {
     Activity(HostActivity),
@@ -269,6 +343,11 @@ pub enum HostReply {
     /// the rest, each by port.
     Servers(Vec<LocalServer>),
     Push(PushStatus),
+    Outside(crate::outside::OutsideReply),
+    Linked(Vec<LinkedMachine>),
+    LinkedThread(Box<LinkedThreadView>),
+    Guest(crate::guest::GuestReply),
+    Tailscale(crate::guest::TailscaleStatus),
 }
 
 /// A computer's load, as [`HostCommand::Resources`] reports it.

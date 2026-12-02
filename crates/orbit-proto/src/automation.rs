@@ -495,6 +495,11 @@ pub enum AutomationCommand {
     /// The newest webhook deliveries, newest first. Replies
     /// [`AutomationReply::Deliveries`].
     Deliveries { id: AutomationId, limit: u32 },
+    /// One delivery in full, for the inspector: its request (headers,
+    /// query, body), the prompt it renders, the template fields it lacks and
+    /// whether its signature checked out. Replies
+    /// [`AutomationReply::Delivery`]; an error when it is too old to keep.
+    Delivery { id: AutomationId, delivery: DeliveryId },
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -506,4 +511,50 @@ pub enum AutomationReply {
     Spec(Box<AutomationSpec>),
     Delivered(Box<WebhookDelivery>),
     Deliveries(Vec<WebhookDelivery>),
+    Delivery(Box<DeliveryDetail>),
+}
+
+/// A webhook delivery in full ([`AutomationCommand::Delivery`]). Not
+/// logged: the engine keeps the newest requests per automation beside the
+/// log.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct DeliveryDetail {
+    pub delivery: WebhookDelivery,
+    pub method: String,
+    pub path: String,
+    /// Without the `?`.
+    pub query: String,
+    /// Names in lower case; credentials (`authorization`, `cookie`, the
+    /// signature) shown masked.
+    pub headers: Vec<(String, String)>,
+    /// The body as text (lossy), cut at 256 KB.
+    pub body: String,
+    pub body_bytes: u64,
+    /// The prompt this request renders with the automation as it is now.
+    pub prompt: String,
+    /// `{{…}}` fields of the prompt the request doesn't have.
+    pub missing: Vec<String>,
+    pub signature: SignatureCheck,
+}
+
+/// Whether a delivery's signature was checked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum SignatureCheck {
+    /// The hook has no secret.
+    #[default]
+    NotChecked,
+    Verified,
+    Failed,
+}
+
+impl SignatureCheck {
+    pub fn label(self) -> &'static str {
+        match self {
+            SignatureCheck::NotChecked => "Not checked (the hook has no secret)",
+            SignatureCheck::Verified => "Verified",
+            SignatureCheck::Failed => "Didn't match",
+        }
+    }
 }

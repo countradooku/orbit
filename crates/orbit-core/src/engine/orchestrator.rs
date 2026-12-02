@@ -208,6 +208,16 @@ pub struct Orchestrator {
     /// skills, per-project agents and power pauses
     /// (`engine/agent_prefs.rs`).
     pub(crate) agent_prefs: super::agent_prefs::AgentPrefsEngine,
+    /// Reaches linked machines, when whoever runs the engine installed it
+    /// ([`crate::delegate`]).
+    pub(crate) delegate: Option<std::sync::Arc<dyn crate::delegate::Delegate>>,
+    /// Outside agents' sign-ins and the milestone feed
+    /// (`engine/outside.rs`).
+    pub(crate) outside: super::outside::OutsideState,
+    /// Threads arriving from another machine (`engine/continuation.rs`).
+    pub(crate) continuation: super::continuation::ContinuationState,
+    /// Guest links and Tailscale serve (`engine/guests.rs`).
+    pub(crate) guests: super::guests::GuestState,
 }
 
 pub type CommandResult = Result<Reply, String>;
@@ -300,6 +310,10 @@ impl Orchestrator {
             telemetry: Default::default(),
             agent_tools: Default::default(),
             agent_prefs: Default::default(),
+            delegate: None,
+            outside: Default::default(),
+            continuation: Default::default(),
+            guests: Default::default(),
         };
         orchestrator.plugins_start();
         // Read now, so the snapshot carries them.
@@ -603,6 +617,7 @@ impl Orchestrator {
     // ── Emission helpers ─────────────────────────────────────────────────
 
     pub(crate) fn emit(&mut self, event: Event) {
+        self.observe_milestones(&event);
         if event.is_durable() {
             match self.store.commit(event.clone()) {
                 Ok(env) => self.bus.publish(env),
@@ -663,6 +678,7 @@ impl Orchestrator {
         self.status_tick();
         self.automations_tick();
         self.workflows_tick();
+        self.run_agreed_moves();
         self.teams_tick();
         self.usage_tick();
         self.host_tick();
@@ -792,6 +808,19 @@ impl Orchestrator {
                     .map_err(|e| format!("Couldn’t read the folder: {e}"))?
                     .map(|listing| Reply::Host(HostReply::Dir(listing)))
             })),
+            Command::Host(HostCommand::ContinueElsewhere { thread, machine }) => self.continue_elsewhere(thread, machine),
+            Command::Host(HostCommand::Tailscale(command)) => self.tailscale_command(command),
+            Command::Host(HostCommand::ReceiveContinuation(c)) => self.receive_continuation(*c),
+            Command::Host(HostCommand::LinkedThread { machine, thread }) => {
+                let Some(delegate) = self.delegate.clone() else {
+                    return Outcome::Ready(Err("This host can't reach other machines.".into()));
+                };
+                Outcome::Deferred(Box::pin(async move {
+                    let linked = delegate.read_thread(&machine, &thread).await?;
+                    let view = LinkedThreadView { machine: linked.machine, thread: linked.thread, items: linked.items };
+                    Ok(Reply::Host(HostReply::LinkedThread(Box::new(view))))
+                }))
+            }
             Command::Host(HostCommand::Servers) => {
                 let owners = self.server_owners();
                 Outcome::Deferred(Box::pin(async move {

@@ -44,7 +44,7 @@ symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav
 # "Copy as PNG" for reply tables: the SVG drawn with system fonts, the
 # version GPUI already builds.
 # (Declared once below, with its default features, which include these.)
-orbit-proto = { workspace = true }
+orbit-proto = { workspace = true, features = ["json"] }
 orbit-core = { workspace = true }
 orbit-net = { workspace = true }
 orbit-bots = { workspace = true }

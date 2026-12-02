@@ -149,6 +149,12 @@ One JSON document per channel at `MANIFEST_URL` with `{channel}` replaced:
 The manifest itself needn't be signed: every byte installed is checked
 against the SHA-256 and the signature, both made with the offline key.
 
+**Every release also keeps its own manifest** at `MANIFEST_URL` with
+`{channel}` replaced by `versions/<version>` (`versions/0.4.0.json`), in the
+same format. `orbit host update <version>` (a headless host updating itself,
+`orbit-desktop --orbit-update`) reads it to install that exact version, and
+going back to an older one needs `--allow-downgrade`.
+
 ## Cutting a release
 
 1. Bump `version` in the root `Cargo.toml`, commit, tag `vX.Y.Z`, push the

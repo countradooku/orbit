@@ -33,14 +33,25 @@ pub fn address() -> SocketAddr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
     pub status: u16,
-    /// A JSON object.
+    /// A JSON object, or a page.
     pub body: String,
+    /// `application/json` unless a page says otherwise.
+    pub content_type: &'static str,
 }
 
 impl Answer {
     pub fn json(status: u16, outcome: &str, message: &str) -> Self {
         let body = sonic_rs::to_string(&sonic_rs::json!({"status": outcome, "message": message})).unwrap_or_default();
-        Self { status, body }
+        Self { status, body, content_type: "application/json" }
+    }
+
+    /// A JSON body as it is.
+    pub fn raw_json(status: u16, body: String) -> Self {
+        Self { status, body, content_type: "application/json" }
+    }
+
+    pub fn html(status: u16, body: String) -> Self {
+        Self { status, body, content_type: "text/html; charset=utf-8" }
     }
 }
 
@@ -67,7 +78,10 @@ where
     let read = tokio::time::timeout(std::time::Duration::from_secs(30), read_request(&mut stream)).await;
     let answer = match read {
         Ok(Ok(request)) => {
-            if request.method != "POST" {
+            if request.path.starts_with("/guest/") && matches!(request.method.as_str(), "GET" | "POST") {
+                // Guest pages: the engine checks the link.
+                handle(request).await
+            } else if request.method != "POST" {
                 Answer::json(405, "method_not_allowed", "Hooks take POST requests.")
             } else if !request.path.starts_with("/hooks/") {
                 Answer::json(404, "not_found", "No hook has this address.")
@@ -92,8 +106,9 @@ where
         _ => "Status",
     };
     let response = format!(
-        "HTTP/1.1 {} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {reason}\r\ncontent-type: {}\r\ncache-control: no-store\r\nx-content-type-options: nosniff\r\nreferrer-policy: no-referrer\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
         answer.status,
+        answer.content_type,
         answer.body.len(),
         answer.body
     );

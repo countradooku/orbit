@@ -681,6 +681,59 @@ fn workflows_are_listed_started_answered_and_cancelled_from_the_command_line() {
 }
 
 #[test]
+fn workflow_tags_subjects_reasons_signals_and_the_store_from_the_command_line() {
+    let h = Harness::new();
+    let flow = "tags = [\"ops\"]\nasks = { approval = \"Approvals\" }\n\n[[step]]\nid = \"ok\"\nask = \"Deploy?\"\nkind = \"approval\"\nchoices = [\"Go\", { value = \"Hold\", description = \"Not now\", require_reason = true }]\n\n[[step]]\nid = \"wait\"\nwait = \"deploys\"\n\n[[step]]\nid = \"keep\"\nset = { env = \"{{steps.wait.payload}}\" }\n";
+    let dir = h.data.path().join("workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("deploy.toml"), flow).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while h.json("workflow list", 0).as_array().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the file was never read");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let started = h.json("workflow start deploy --tag nightly --subject #12 --wait --timeout 10s", 0);
+    let id = started["id"].as_str().unwrap().to_owned();
+    assert_eq!(started["tags"], json!(["ops", "nightly"]));
+    assert_eq!(started["subjects"], json!(["#12"]));
+    assert_eq!(started["question"]["kind"], "approval");
+    assert_eq!(started["question"]["options"][1]["require_reason"], true);
+    assert_eq!(h.json("workflow runs --tag nightly", 0).as_array().unwrap().len(), 1);
+    assert_eq!(h.json("workflow runs --subject 12", 0).as_array().unwrap().len(), 1);
+    assert_eq!(h.json("workflow runs --tag other", 0).as_array().unwrap().len(), 0);
+    assert_eq!(h.json("workflow questions --kind approval", 0).as_array().unwrap().len(), 1);
+    assert_eq!(h.json("workflow questions --kind other", 0).as_array().unwrap().len(), 0);
+    // Hold needs a reason, and the answer says who gave it.
+    assert!(h.json(&format!("workflow answer {id} Hold"), 1)["message"].as_str().unwrap().contains("reason"));
+    h.json(&format!("workflow answer {id} Go"), 0);
+    // The run waits on its channel until a signal comes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let shown = h.json(&format!("workflow show {id}"), 0);
+        if shown["steps"][1]["status"] == "waiting" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{shown}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let sent = h.json("workflow signal deploy --channel deploys prod", 0);
+    assert!(sent["result"].as_str().unwrap().contains("Delivered"), "{sent}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let store = h.json("workflow store list", 0);
+        if store["env"] == "prod" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{store}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let shown = h.json(&format!("workflow show {id}"), 0);
+    assert_eq!(shown["steps"][0]["output"]["answered_by"], "orbit CLI");
+    assert_eq!(h.json("workflow store set count 3", 0)["count"], 3);
+    assert_eq!(h.json("workflow store delete count", 0).get("count"), None);
+}
+
+#[test]
 fn automations_are_created_run_paused_and_deleted_from_the_command_line() {
     let h = Harness::new();
     h.add_project();
@@ -798,4 +851,68 @@ fn plugins_are_started_checked_installed_approved_and_removed() {
     let e = h.json("plugin enable guard-rm", 4);
     assert_eq!(e["code"], "not_found");
     assert!(h.json("plugin install https://example.invalid/x", 2)["message"].as_str().unwrap().contains("--commit"));
+}
+
+#[test]
+fn a_signed_in_agent_is_held_to_its_level_until_revoked_and_reads_the_feed() {
+    let h = Harness::new();
+    h.json("new hello", 0);
+    let granted = h.engine.call(Command::Host(HostCommand::Outside(OutsideCommand::Grant { name: "Codex".into(), level: AgentLevel::ReadOnly })));
+    let Ok(Reply::Host(HostReply::Outside(OutsideReply::Granted { grant, token }))) = granted.recv().unwrap() else { panic!() };
+    let listed = h.json("mcp sign-ins", 0);
+    assert_eq!(listed[0]["level"], "read-only");
+    assert_eq!(listed[0]["name"], "Codex");
+    let env = h.env();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let local = tokio::task::LocalSet::new();
+    let id = grant.id.clone();
+    let engine = h.engine.clone();
+    let revoke = move || {
+        let done = engine.call(Command::Host(HostCommand::Outside(OutsideCommand::Revoke { id: id.clone() }))).recv().unwrap();
+        assert!(done.is_ok());
+    };
+    local.block_on(&rt, async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let mut ctx = orbit_cli::exec::Ctx::new(env, Default::default(), orbit_cli::exec::Origin::Tool);
+        ctx.grant = Some(token);
+        tokio::task::spawn_local(orbit_cli::mcp::serve(ctx, server_read, server_write));
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut lines = tokio::io::BufReader::new(client_read).lines();
+        let mut call = async |id: u32, name: &str, arguments: Value| -> Value {
+            let message = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+            client_write.write_all(format!("{message}\n").as_bytes()).await.unwrap();
+            let reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            reply["result"].clone()
+        };
+        let read = call(1, "list_threads", json!({})).await;
+        assert_eq!(read["isError"], false, "{read}");
+        let refused = call(2, "start_thread", json!({"prompt": "go"})).await;
+        assert_eq!(refused["isError"], true);
+        assert!(refused["content"][0]["text"].as_str().unwrap().contains("read only"), "{refused}");
+        // The feed: the thread made above and its turn.
+        let feed = call(3, "milestones", json!({"kind": "thread."})).await;
+        assert_eq!(feed["structuredContent"]["milestones"][0]["kind"], "thread.created", "{feed}");
+        // Revoked: the next call is refused.
+        revoke();
+        let gone = call(4, "list_threads", json!({})).await;
+        assert_eq!(gone["isError"], true);
+        assert!(gone["content"][0]["text"].as_str().unwrap().contains("revoked"), "{gone}");
+    });
+    assert_eq!(h.json("mcp sign-ins", 0), json!([]));
+}
+
+#[test]
+fn guest_links_are_made_listed_and_revoked_from_the_command_line() {
+    let h = Harness::new();
+    let thread = h.json("new hello", 0)["thread"].as_str().unwrap().to_owned();
+    let made = h.json(&format!("guest create {thread} --label Dana --hours 3 --view-only"), 0);
+    assert!(made["url"].as_str().unwrap().contains("/guest/"), "{made}");
+    assert_eq!(made["reply"], false);
+    assert_eq!(made["label"], "Dana");
+    let id = made["id"].as_str().unwrap().to_owned();
+    assert_eq!(h.json(&format!("guest list {thread}"), 0).as_array().unwrap().len(), 1);
+    h.json(&format!("guest revoke {id}"), 0);
+    assert_eq!(h.json("guest list", 0), json!([]));
 }
