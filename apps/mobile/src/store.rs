@@ -24,6 +24,8 @@ pub enum Tab {
     Inbox,
     Threads,
     Computers,
+    /// Workflows, usage and the rest.
+    More,
 }
 
 /// A page pushed over the tabs.
@@ -47,6 +49,10 @@ pub enum Route {
     Files(u64, String),
     /// A file of a thread.
     File(u64, String),
+    /// Workflow runs, workflows and schedules.
+    Workflows,
+    /// Limits and usage.
+    Usage,
 }
 
 /// The open thread's timeline as the app holds it: the rows the core sent,
@@ -102,6 +108,10 @@ pub struct Store {
     pub terminal_ended: Signal<bool>,
     /// Bumped when terminals open, end or change program.
     pub terminals_changed: Signal<u64>,
+    pub workflow_runs: Signal<Vec<WorkflowRunRow>>,
+    pub workflow_defs: Signal<Vec<WorkflowDefRow>>,
+    pub schedules: Signal<Vec<ScheduleRow>>,
+    pub usage: Signal<Vec<AccountRow>>,
 }
 
 impl Store {
@@ -141,6 +151,10 @@ impl Store {
             terminal_output: signal(Vec::new()),
             terminal_ended: signal(false),
             terminals_changed: signal(0),
+            workflow_runs: signal(Vec::new()),
+            workflow_defs: signal(Vec::new()),
+            schedules: signal(Vec::new()),
+            usage: signal(Vec::new()),
         };
         match open_core() {
             Ok(core) => {
@@ -332,6 +346,22 @@ impl Store {
         });
     }
 
+    /// Reads the workflow runs, workflows and schedules again.
+    pub fn refresh_workflows(&self) {
+        if let Some(core) = &self.core() {
+            self.workflow_runs.set(core.workflow_runs());
+            self.workflow_defs.set(core.workflows());
+            self.schedules.set(core.schedules());
+        }
+    }
+
+    /// Reads the accounts' limits again.
+    pub fn refresh_usage(&self) {
+        if let Some(core) = &self.core() {
+            self.usage.set(core.usage_accounts());
+        }
+    }
+
     /// Shows terminal `term`: its output goes to `terminal_output`.
     pub fn attach_terminal(&self, term: u64) {
         self.attached_terminal.set(Some(term));
@@ -367,6 +397,8 @@ impl Store {
                 self.terminals_changed.update(|n| *n += 1);
             }
             CodeUpdate::Terminals => self.terminals_changed.update(|n| *n += 1),
+            CodeUpdate::Workflows => self.refresh_workflows(),
+            CodeUpdate::Usage => self.refresh_usage(),
             _ => {}
         }
     }

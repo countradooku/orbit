@@ -231,7 +231,7 @@ fn queue_view(thread: u64) -> impl IntoElement {
         card()
             .test_id("queue")
             .child(caption(move || format!("Queued · {}", queue().len())))
-            .child(each(queue, |q: &QueuedRow| q.id, move |q, index| queued_row(thread, q.get_untracked(), index)))
+            .child(each(queue, |q: &QueuedRow| format!("{}:{}:{}", q.id, q.attachments, q.text), move |q, index| queued_row(thread, q.get_untracked(), index)))
     })
 }
 

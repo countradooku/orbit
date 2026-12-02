@@ -25,7 +25,8 @@ pub enum CodeUpdate {
     TerminalExited { term: u64, code: Option<i32> },
     /// Terminals opened, closed or changed program: read the list again.
     Terminals,
-    /// Workflow runs or definitions changed: read them again.
+    /// Workflow runs or definitions, or schedules, changed: read them
+    /// again.
     Workflows,
     /// The usage board (quota windows) changed: read it again.
     Usage,
@@ -101,7 +102,7 @@ pub(crate) fn collect(view: &mut View, changes: &Changes, out: &mut Vec<CodeUpda
     if !changes.terminal_agents.is_empty() || !changes.exited_terminals.is_empty() || !changes.terminal_processes.is_empty() {
         out.push(CodeUpdate::Terminals);
     }
-    if changes.workflows {
+    if changes.workflows || changes.automations || changes.reset {
         out.push(CodeUpdate::Workflows);
     }
     if changes.quota {

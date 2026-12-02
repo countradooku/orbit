@@ -12,6 +12,7 @@ pub mod composer;
 pub mod files;
 pub mod hosts;
 pub mod inbox;
+pub mod more;
 pub mod pair;
 pub mod request;
 pub mod review;
@@ -41,13 +42,14 @@ fn native(registry: &mut Registry) {
     registry.register::<App>();
 }
 
-const TABS: [Tab; 3] = [Tab::Inbox, Tab::Threads, Tab::Computers];
+const TABS: [Tab; 4] = [Tab::Inbox, Tab::Threads, Tab::Computers, Tab::More];
 
 fn tab_title(tab: Tab) -> &'static str {
     match tab {
         Tab::Inbox => "Inbox",
         Tab::Threads => "Threads",
         Tab::Computers => "Computers",
+        Tab::More => "More",
     }
 }
 
@@ -118,6 +120,8 @@ fn main_view() -> impl IntoElement {
                         Route::Review(id) => review_page(id),
                         Route::Terminals(id) => simple_page("Terminals", crate::terminal::terminals_view(id).into_element()),
                         Route::Terminal(term) => simple_page("Terminal", crate::terminal::terminal_view(term).into_element()),
+                        Route::Workflows => simple_page("Workflows", crate::more::workflows_view().into_element()),
+                        Route::Usage => simple_page("Usage", crate::more::usage_view().into_element()),
                         Route::Files(id, path) => {
                             let title = if path.is_empty() { "Files".to_owned() } else { path.clone() };
                             simple_page(title, crate::files::folder_view(id, path).into_element())
@@ -154,6 +158,7 @@ fn home_page() -> NavPage {
                     Tab::Inbox => inbox_view().into_element(),
                     Tab::Threads => threads_view().into_element(),
                     Tab::Computers => hosts_view().into_element(),
+                    Tab::More => crate::more::more_view().into_element(),
                 })),
         )
 }
@@ -256,9 +261,11 @@ fn tab_bar() -> impl IntoElement {
                     (nsh_core::platform::Os::Ios, Tab::Inbox) => "tray",
                     (nsh_core::platform::Os::Ios, Tab::Threads) => "bubble.left.and.bubble.right",
                     (nsh_core::platform::Os::Ios, Tab::Computers) => "desktopcomputer",
+                    (nsh_core::platform::Os::Ios, Tab::More) => "ellipsis.circle",
                     (_, Tab::Inbox) => "android:ic_menu_agenda",
                     (_, Tab::Threads) => "android:ic_menu_view",
                     (_, Tab::Computers) => "android:ic_menu_manage",
+                    (_, Tab::More) => "android:ic_menu_more",
                 });
                 if *tab == Tab::Inbox && waiting > 0 { item.badge(waiting.to_string()) } else { item }
             })
@@ -270,7 +277,7 @@ fn tab_bar() -> impl IntoElement {
             .items(items)
             .selected_index(move || TABS.iter().position(|t| *t == store.tab.get()).unwrap_or(0) as u32)
             .hidden(hidden)
-            .on_change(move |index: &u32| store.tab.set(TABS[(*index as usize).min(2)]))
+            .on_change(move |index: &u32| store.tab.set(TABS[(*index as usize).min(TABS.len() - 1)]))
             .into_element()
     } else {
         when(move || !hidden(), move || {

@@ -235,7 +235,7 @@ fn a_thread_action_offers_undo_and_a_thread_opens_its_timeline() {
     let mut app = paired_app(&host, data.path());
     app.press("Threads").unwrap();
     wait(&mut app, "Quiet one");
-    app.press("More").unwrap();
+    app.press("label:More for Quiet one").unwrap();
     app.press("Pin").unwrap();
     wait(&mut app, "Pinned “Quiet one”");
     wait(&mut app, "Pinned · 1");
@@ -454,6 +454,46 @@ fn files_browse_folders_find_by_name_and_show_highlighted_text() {
     app.press("Back").unwrap();
     app.type_text("id:file-search", "lib").unwrap();
     wait(&mut app, "label:src/lib.rs");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_more_tab_answers_a_workflow_and_shows_usage() {
+    use crossfire::BlockingTxTrait as _;
+    use orbit_core::provider::{AgentEvent, TurnOutcome};
+    let host = Host::start();
+    let spender = thread(&host.engine, "Spender");
+    let events = host.session(spender);
+    events.send((spender, AgentEvent::TurnStarted { prompt: None })).unwrap();
+    let usage = Usage { input_tokens: 2000, output_tokens: 500, cost_micros: 120_000, ..Default::default() };
+    events.send((spender, AgentEvent::TurnFinished { outcome: TurnOutcome::Completed, usage, duration_ms: 5 })).unwrap();
+    let gate = "title = \"Gate\"\n\n[[step]]\nid = \"ask\"\nask = \"Ship it?\"\nchoices = [\"Ship\", \"Hold\"]\n";
+    call(&host.engine, Command::Workflow(WorkflowCommand::Save { name: "gate".into(), source: gate.into() }));
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    let Reply::Workflow(WorkflowReply::Started(run)) =
+        call(&host.engine, Command::Workflow(WorkflowCommand::Start { workflow: "gate".into(), input: String::new(), key: String::new() }))
+    else {
+        panic!()
+    };
+
+    app.press("More").unwrap();
+    wait(&mut app, "1 need you");
+    app.press("Workflows").unwrap();
+    wait(&mut app, "Ship it?");
+    app.press("Ship").unwrap();
+    wait_on_host("the answer", || {
+        let Reply::Workflow(WorkflowReply::Runs(runs)) = call(&host.engine, Command::Workflow(WorkflowCommand::Runs { workflow: "gate".into(), limit: 5 }))
+        else {
+            return false;
+        };
+        runs.iter().any(|r| r.id == run && r.status == WorkflowStatus::Succeeded)
+    });
+    wait(&mut app, "succeeded");
+    app.press("Back").unwrap();
+
+    app.press("Usage").unwrap();
+    wait(&mut app, "2.5k tokens · $0.12");
 }
 
 #[cfg(unix)]

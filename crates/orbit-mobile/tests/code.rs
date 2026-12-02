@@ -336,6 +336,68 @@ fn files_list_read_and_search_in_the_threads_folder() {
     assert!(block_on(phone.core.read_file(thread.0, "../outside".into())).is_err());
 }
 
+/// Waits until `done` holds of what the core says now.
+fn eventually(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+const SLOW: &str = "[[step]]\nid = \"wait\"\nrun = \"sleep 30\"\n";
+
+const GATE: &str = "title = \"Gate\"\n\n[[step]]\nid = \"ask\"\nask = \"Go on?\"\nchoices = [\"Go\", \"Stop\"]\n\n[[step]]\nid = \"after\"\nrun = \"echo went\"\n";
+
+#[cfg(unix)]
+#[test]
+fn workflow_runs_need_you_first_and_are_answered_paused_resumed_and_cancelled() {
+    let phone = Phone::start();
+    call(&phone.engine, Command::Workflow(WorkflowCommand::Save { name: "gate".into(), source: GATE.into() }));
+    block_on(phone.core.refresh_workflows()).unwrap();
+    assert!(phone.core.workflows().iter().any(|w| w.name == "gate" && w.title == "Gate" && w.error.is_empty()), "{:?}", phone.core.workflows());
+
+    // A run waits on its question: the feed shows it first, with its choices.
+    let first = block_on(phone.core.start_workflow("gate".into(), String::new())).unwrap();
+    phone.heard.wait("the workflow changed", |u| u.contains(&CodeUpdate::Workflows));
+    eventually("the question", || {
+        phone.core.workflow_runs().first().is_some_and(|r| r.id == first && r.needs_you && r.question.as_ref().is_some_and(|q| q.choices == ["Go", "Stop"]))
+    });
+    phone.core.answer_workflow(first, "Go".into());
+    eventually("the run to finish", || phone.core.workflow_runs().iter().any(|r| r.id == first && r.status == "succeeded"));
+
+    // A running one is paused, resumed, then cancelled.
+    call(&phone.engine, Command::Workflow(WorkflowCommand::Save { name: "slow".into(), source: SLOW.into() }));
+    let second = block_on(phone.core.start_workflow("slow".into(), String::new())).unwrap();
+    eventually("the slow run", || phone.core.workflow_runs().iter().any(|r| r.id == second && r.status == "running"));
+    phone.core.pause_workflow(second);
+    eventually("paused", || phone.core.workflow_runs().iter().any(|r| r.id == second && r.paused));
+    phone.core.resume_workflow(second);
+    eventually("resumed", || phone.core.workflow_runs().iter().any(|r| r.id == second && !r.paused && r.open));
+    phone.core.cancel_workflow(second);
+    eventually("cancelled", || phone.core.workflow_runs().iter().any(|r| r.id == second && r.status == "cancelled" && !r.open));
+}
+
+#[test]
+fn usage_sums_the_turns_tokens_and_cost() {
+    use crossfire::BlockingTxTrait as _;
+    use orbit_core::provider::TurnOutcome;
+    let phone = Phone::start();
+    let thread = phone.thread("Spender");
+    let agent = session(&phone.sessions, thread);
+    agent.send((thread, AgentEvent::TurnStarted { prompt: None })).unwrap();
+    let usage = Usage { input_tokens: 1200, output_tokens: 300, cost_micros: 25_000, ..Default::default() };
+    agent.send((thread, AgentEvent::TurnFinished { outcome: TurnOutcome::Completed, usage, duration_ms: 5 })).unwrap();
+    eventually("the turn's usage", || {
+        block_on(phone.core.usage_summary(7)).is_ok_and(|s| s.total.tokens == 1500 && s.total.cost_micros == 25_000 && s.total.turns == 1)
+    });
+    let summary = block_on(phone.core.usage_summary(7)).unwrap();
+    assert!(summary.days.iter().any(|d| d.tokens == 1500), "{summary:?}");
+    // No account reports limits on this host; the board is empty, not an error.
+    assert!(phone.core.usage_accounts().is_empty());
+    phone.core.refresh_usage();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_terminal_opens_on_the_host_takes_input_and_shows_its_output_on_the_grid() {

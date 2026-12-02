@@ -143,7 +143,7 @@ pub fn terminals_view(thread: u64) -> impl IntoElement {
             .child(when(move || list.with(Vec::is_empty), || caption("No terminals are open.").px_4()))
             .child(each(
                 move || list.get(),
-                |row: &TerminalRow| row.id,
+                |row: &TerminalRow| format!("{row:?}"),
                 move |row, _| {
                     let row = row.get_untracked();
                     let id = row.id;

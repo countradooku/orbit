@@ -54,7 +54,7 @@ pub fn button(
 }
 
 /// A small text button (a link-like action in a row or a header).
-pub fn text_button(label: impl IntoReactive<SharedString> + Clone, on_press: impl Fn() + 'static) -> impl IntoElement {
+pub fn text_button(label: impl IntoReactive<SharedString> + Clone, on_press: impl Fn() + 'static) -> Text {
     text(label.clone())
         .role(AccessibilityRole::Button)
         .label(label)

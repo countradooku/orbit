@@ -229,6 +229,7 @@ fn thread_row(row: ThreadRow) -> impl IntoElement {
     let open = signal(false);
     let id = row.id;
     let title = row.title.clone();
+    let more_label = format!("More for {title}");
     let status = if row.pending > 0 {
         format!("{} · {} waiting", row.status_label, row.pending)
     } else if row.queued > 0 {
@@ -268,7 +269,8 @@ fn thread_row(row: ThreadRow) -> impl IntoElement {
                         .child(caption(SharedString::from(status)).number_of_lines(1)),
                 )
                 .child(unread.then(|| view().w(px(8.0)).h(px(8.0)).rounded_full().bg(move || theme().primary).label("Unread")))
-                .child(text_button("More", move || open.update(|o| *o = !*o))),
+                // Named for its thread: the More tab is "More" too.
+                .child(text_button("More", move || open.update(|o| *o = !*o)).label(more_label)),
         )
         .child(when(move || open.get(), move || {
             let row_actions = row_actions.clone();
