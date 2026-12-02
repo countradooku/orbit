@@ -781,6 +781,7 @@ pub(crate) fn parse_notes(notes: &Value) -> Vec<Comment> {
             reactions: Vec::new(),
             editable: false,
             internal: b(n, "internal") || b(n, "confidential"),
+            anchor: format!("note_{}", u(n, "id")),
         })
         .collect()
 }
@@ -877,6 +878,7 @@ mod tests {
         assert_eq!(d.comments.len(), 1, "system notes are dropped");
         assert_eq!(d.comments[0].path.as_deref(), Some("src/lib.rs"));
         assert_eq!(d.comments[0].line, Some(42));
+        assert_eq!(d.comments[0].anchor, format!("note_{}", d.comments[0].id), "a merge request address names a note as #note_<id>");
         assert_eq!(d.reviews.len(), 1);
         assert_eq!(d.pr.review, ReviewDecision::Approved);
         assert_eq!(d.auto_merge, Some(MergeMethod::Squash));

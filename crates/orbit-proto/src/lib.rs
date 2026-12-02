@@ -161,7 +161,10 @@ pub use workspace::*;
 /// `ProvidersReply::SigningIn`).
 /// Version 48, the T3 file preview package (`FileBody::Text::not_utf8`)
 /// and the T3 git package (`expected`, the branch the user confirmed, on
-/// `GitCommand::Commit`, `Sync` and `Publish`).
+/// `GitCommand::Commit`, `Sync` and `Publish`). The pull requests beside
+/// the thread package adds `Comment::anchor` (the fragment a comment's
+/// address names, so a link to it opens on it); it leaves the number to
+/// the merge.
 pub const PROTOCOL_VERSION: u16 = 48;
 
 /// WebSocket subprotocol name negotiated during the upgrade.

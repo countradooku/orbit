@@ -403,6 +403,11 @@ pub struct Comment {
     pub editable: bool,
     /// Visible to the team only (a Jira Service Management internal note).
     pub internal: bool,
+    /// The fragment that names it in the host's web address
+    /// (`issuecomment-12`, GitLab's `note_5`), lower-case; empty when the
+    /// host gave none. An address pointing at it opens the conversation
+    /// scrolled to it.
+    pub anchor: String,
 }
 
 /// How many people reacted one way, and whether the user did.

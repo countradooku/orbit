@@ -341,6 +341,7 @@ pub(crate) fn parse_detail(v: &Value) -> IssueDetail {
                 .collect(),
             editable: json::b(c, "user/isMe"),
             internal: false,
+            anchor: String::new(),
         })
         .collect::<Vec<_>>();
     let mut comments = comments;
