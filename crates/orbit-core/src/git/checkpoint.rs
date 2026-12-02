@@ -308,7 +308,7 @@ impl Git {
         if pathspecs.is_some() {
             argv.extend(["--pathspec-from-file=-", "--pathspec-file-nul"]);
         }
-        let out = self.git_output(&info.root, &argv, Opts { env: &env, stdin: pathspecs.as_deref() }).await?;
+        let out = self.git_output(&info.root, &argv, Opts { env: &env, stdin: pathspecs.as_deref(), ..Opts::default() }).await?;
         match out.code {
             Some(0) => {}
             // --ignore-errors: unreadable files (locked on Windows) are

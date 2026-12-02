@@ -933,6 +933,7 @@ mod tests {
                 compacting: true,
                 background: 2,
                 turn_started_ms: 7,
+                missing_folder: Some("/gone".into()),
                 fresh_session: true,
             }),
         };

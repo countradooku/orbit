@@ -6,8 +6,11 @@
 //! The state lives in `<data>/threads.bin`: one version byte, then the
 //! [`ThreadsState`] in Orbit's wire format. It is not logged, so the logged
 //! [`Thread`] and [`Settings`] keep their layouts; it goes out as
-//! [`Event::Threads`] and in the snapshot.
+//! [`Event::Threads`] and in the snapshot. Version 1 files (before scripts,
+//! worktree preferences and "keep threads with a pull request") are read
+//! through the frozen [`v1`] copy.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -16,7 +19,7 @@ use orbit_proto::*;
 use super::orchestrator::{CommandResult, Orchestrator};
 
 pub(crate) const FILE: &str = "threads.bin";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const DAY_MS: u64 = 86_400_000;
 /// How often the auto-settle sweep runs.
 const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
@@ -25,29 +28,111 @@ pub(crate) struct LifecycleState {
     pub(crate) state: ThreadsState,
     /// When the auto-settle sweep runs next.
     next_sweep: Instant,
+    /// Targets that run because their thread settled, waiting their turn:
+    /// they run one at a time across the host.
+    settle_queue: VecDeque<(ThreadId, String)>,
+    /// The settle run going now.
+    settle_running: Option<(ThreadId, String)>,
 }
 
 impl LifecycleState {
     pub(crate) fn open(dir: &Path) -> Self {
         // The first sweep waits a minute, so a restart settles nothing
         // before its clients connect.
-        Self { state: load(&dir.join(FILE)), next_sweep: Instant::now() + Duration::from_secs(60) }
+        Self {
+            state: load(&dir.join(FILE)),
+            next_sweep: Instant::now() + Duration::from_secs(60),
+            settle_queue: VecDeque::new(),
+            settle_running: None,
+        }
     }
 }
 
 fn load(path: &Path) -> ThreadsState {
     let Ok(bytes) = std::fs::read(path) else { return ThreadsState::default() };
-    match bytes.split_first() {
-        Some((&VERSION, rest)) => decode::<ThreadsState>(rest)
-            .map(|mut s| {
-                s.prefs = s.prefs.sanitized();
-                s
-            })
-            .unwrap_or_else(|e| {
-                log::warn!("{}: unreadable ({e}); thread preferences start over", path.display());
-                ThreadsState::default()
-            }),
-        _ => ThreadsState::default(),
+    let decoded = match bytes.split_first() {
+        Some((&VERSION, rest)) => decode::<ThreadsState>(rest),
+        Some((&1, rest)) => decode::<v1::ThreadsState>(rest).map(ThreadsState::from),
+        _ => return ThreadsState::default(),
+    };
+    decoded
+        .map(|mut s| {
+            s.prefs = s.prefs.sanitized();
+            s
+        })
+        .unwrap_or_else(|e| {
+            log::warn!("{}: unreadable ({e}); thread preferences start over", path.display());
+            ThreadsState::default()
+        })
+}
+
+/// The file's layout at version 1, frozen.
+mod v1 {
+    use orbit_proto::*;
+
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub(super) struct ThreadPrefs {
+        pub auto_settle_days: u16,
+        pub settle_on_merge: bool,
+        pub settle_on_close: bool,
+        pub confirm_archive: bool,
+        pub snooze_presets: Vec<SnoozePreset>,
+        pub thread_sort: ThreadSort,
+        pub project_sort: ProjectSort,
+        pub multiline_rows: bool,
+        pub hidden_tags: Vec<String>,
+        pub title_instructions: String,
+        pub branch_naming: BranchNaming,
+        pub branch_prefix: String,
+        pub branch_instructions: String,
+        pub linked_open: LinkedOpen,
+        pub project_title_instructions: Vec<(ProjectId, String)>,
+        pub settle_scripts: Vec<(ProjectId, String)>,
+    }
+
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub(super) struct ThreadMeta {
+        pub tags: Vec<String>,
+        pub auto_settle: AutoSettle,
+    }
+
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub(super) struct ThreadsState {
+        pub prefs: ThreadPrefs,
+        pub meta: Vec<(ThreadId, ThreadMeta)>,
+        pub pinned_order: Vec<ThreadId>,
+        pub active_order: Vec<ThreadId>,
+    }
+
+    impl From<ThreadsState> for orbit_proto::ThreadsState {
+        fn from(old: ThreadsState) -> Self {
+            let p = old.prefs;
+            let prefs = orbit_proto::ThreadPrefs {
+                auto_settle_days: p.auto_settle_days,
+                settle_on_merge: p.settle_on_merge,
+                settle_on_close: p.settle_on_close,
+                confirm_archive: p.confirm_archive,
+                snooze_presets: p.snooze_presets,
+                thread_sort: p.thread_sort,
+                project_sort: p.project_sort,
+                multiline_rows: p.multiline_rows,
+                hidden_tags: p.hidden_tags,
+                title_instructions: p.title_instructions,
+                branch_naming: p.branch_naming,
+                branch_prefix: p.branch_prefix,
+                branch_instructions: p.branch_instructions,
+                linked_open: p.linked_open,
+                project_title_instructions: p.project_title_instructions,
+                settle_scripts: p.settle_scripts,
+                ..Default::default()
+            };
+            let meta = old
+                .meta
+                .into_iter()
+                .map(|(id, m)| (id, orbit_proto::ThreadMeta { tags: m.tags, auto_settle: m.auto_settle, ..Default::default() }))
+                .collect();
+            Self { prefs, meta, pinned_order: old.pinned_order, active_order: old.active_order }
+        }
     }
 }
 
@@ -68,11 +153,14 @@ pub(crate) struct Holds {
     pub(crate) watched: bool,
     /// One of its terminals runs a program or an agent.
     pub(crate) terminal: bool,
+    /// It has a linked pull request and "Keep threads with a pull request"
+    /// is on: inactivity doesn't settle it.
+    pub(crate) pull_request: bool,
 }
 
 impl Holds {
     fn any(self) -> bool {
-        self.working || self.watched || self.terminal
+        self.working || self.watched || self.terminal || self.pull_request
     }
 }
 
@@ -147,6 +235,30 @@ impl Orchestrator {
                 next.active_order.retain(exists);
             }
             ThreadsCommand::TurnIntoProject { thread, folder } => return self.turn_into_project(thread, &folder),
+            ThreadsCommand::MoveToProject { thread, project } => return self.move_to_project(thread, project),
+            ThreadsCommand::Fork { thread, at, strategy } => return self.fork_with(thread, at, strategy),
+            ThreadsCommand::MergeBack { fork } => return self.merge_back(fork),
+            ThreadsCommand::Relocate { thread, to } => return self.relocate(thread, to),
+            ThreadsCommand::SetProjectWorktrees { project, overrides } => {
+                self.store.project(project).ok_or("That project no longer exists.")?;
+                next.prefs.worktrees.set_project(project, *overrides);
+                next.prefs = next.prefs.sanitized();
+            }
+            ThreadsCommand::ApproveLayout { project, kind, command, approve } => {
+                self.store.project(project).ok_or("That project no longer exists.")?;
+                next.prefs.worktrees.approvals.retain(|a| !(a.project == project && a.kind == kind));
+                if approve {
+                    next.prefs.worktrees.approvals.push(LayoutApproval { project, kind, command, approved_ms: now_ms() });
+                }
+                next.prefs = next.prefs.sanitized();
+            }
+            ThreadsCommand::ApproveHook { thread, hook, digest, approve } => {
+                let repo = self.hook_repo_key(thread)?;
+                next.prefs.worktrees.hooks.retain(|h| !(h.repo == repo && h.hook == hook));
+                if approve {
+                    next.prefs.worktrees.hooks.push(HookApproval { repo, hook, digest, approved_ms: now_ms() });
+                }
+            }
             ThreadsCommand::SettleInactive => {
                 let candidates = self.auto_settle_candidates();
                 for id in candidates {
@@ -159,11 +271,12 @@ impl Orchestrator {
         Ok(Reply::Threads(Box::new(self.lifecycle.state.clone())))
     }
 
-    fn set_threads_state(&mut self, next: ThreadsState) -> Result<(), String> {
+    pub(crate) fn set_threads_state(&mut self, next: ThreadsState) -> Result<(), String> {
         if next == self.lifecycle.state {
             return Ok(());
         }
         save(&self.store.dir().join(FILE), &next).map_err(|e| format!("Couldn’t save the thread preferences: {e}"))?;
+        self.git.set_hook_approvals(next.prefs.worktrees.hooks.clone());
         self.lifecycle.state = next;
         self.emit(Event::Threads(Box::new(self.lifecycle.state.clone())));
         Ok(())
@@ -186,7 +299,9 @@ impl Orchestrator {
             .runtimes
             .get(&thread)
             .is_some_and(|r| r.turn.is_some() || r.held_prompt.is_some() || !r.background.is_empty() || !r.queue.is_empty());
-        Holds { working, watched: self.watches_any(thread), terminal: self.host_thread_busy(thread) }
+        let pull_request = self.lifecycle.state.prefs.keep_with_pull_request
+            && self.store.thread(thread).is_some_and(|t| t.links.iter().any(|l| l.kind == LinkKind::PullRequest));
+        Holds { working, watched: self.watches_any(thread), terminal: self.host_thread_busy(thread), pull_request }
     }
 
     /// Threads auto-settle may settle, whatever their days.
@@ -250,7 +365,9 @@ impl Orchestrator {
         let Some(record) = self.store.thread(thread).cloned() else { return };
         let meta = self.lifecycle.state.meta(thread).cloned();
         // The watch that just ended no longer holds it; another one would.
-        let holds = self.holds(thread);
+        // Its pull request settles it now, whatever keeps it from
+        // inactivity.
+        let holds = Holds { pull_request: false, ..self.holds(thread) };
         // A pin keeps a thread on purpose; a snooze only defers inactivity.
         let record = Thread { snoozed_until: None, ..record };
         if may_auto_settle(&record, meta.as_ref(), holds) {
@@ -325,11 +442,12 @@ impl Orchestrator {
     }
 
     /// The branch a new worktree of `thread` gets: the prefix from
-    /// Settings › Threads and a short id.
+    /// Settings › Threads (or its project's own) and a short id.
     pub(crate) fn new_branch_name(&self, thread: ThreadId) -> String {
         let id = super::orchestrator::worktree_branch(thread);
         let id = id.strip_prefix("orbit/").unwrap_or(&id);
-        format!("{}{id}", self.lifecycle.state.prefs.branch_prefix)
+        let project = self.store.thread(thread).and_then(|t| t.project);
+        format!("{}{id}", self.lifecycle.state.prefs.branch_prefix_for(project))
     }
 
     /// With [`BranchNaming::Model`], a thread whose worktree is still on the
@@ -337,26 +455,26 @@ impl Orchestrator {
     /// once its title is written: from the title, or by its agent when
     /// there are branch instructions.
     pub(crate) fn name_branch_after_title(&mut self, thread: ThreadId) {
-        let prefs = self.lifecycle.state.prefs.clone();
-        if prefs.branch_naming != BranchNaming::Model {
+        let Some(record) = self.store.thread(thread).cloned() else { return };
+        let prefs = &self.lifecycle.state.prefs;
+        if prefs.branch_naming_for(record.project) != BranchNaming::Model {
             return;
         }
-        let Some(record) = self.store.thread(thread).cloned() else { return };
+        let (instructions, prefix) = (prefs.branch_instructions_for(record.project), prefs.branch_prefix_for(record.project));
         let (Some(worktree), Some(branch)) = (record.workspace.worktree.clone(), record.workspace.branch.clone()) else { return };
         if branch != self.new_branch_name(thread) {
             return;
         }
-        let naming = (!prefs.branch_instructions.is_empty()).then(|| {
+        let naming = (!instructions.is_empty()).then(|| {
             let task = TextTask::Custom {
                 instructions: format!(
                     "Name a git branch for this task: two to five lower-case words joined by hyphens, no prefix. \
-                     Reply with the name only. {}",
-                    prefs.branch_instructions
+                     Reply with the name only. {instructions}"
                 ),
             };
             self.generate_text(Some(thread), task, record.title.clone())
         });
-        let (git, tx, title, prefix) = (self.git.clone(), self.internal_tx.clone(), record.title.clone(), prefs.branch_prefix);
+        let (git, tx, title) = (self.git.clone(), self.internal_tx.clone(), record.title.clone());
         tokio::spawn(async move {
             let named = match naming {
                 Some(future) => match future.await {
@@ -394,16 +512,102 @@ impl Orchestrator {
     }
 
     /// A thread was settled (by hand or by itself): its idle terminals
-    /// close and its project's settle script runs in its folder.
-    pub(crate) fn after_settle(&mut self, thread: ThreadId) {
+    /// close, its project's settle script runs in its folder, targets set to
+    /// stop on settle stop, and targets set to run on settle queue up (in a
+    /// worktree only). Returns whether settle runs were queued: the
+    /// worktree's cleanup then waits for them.
+    pub(crate) fn after_settle(&mut self, thread: ThreadId) -> bool {
         self.host_close_idle(thread);
-        let Some(record) = self.store.thread(thread).cloned() else { return };
-        let Some(script) = self.lifecycle.state.prefs.settle_script(record.project).map(str::to_owned) else { return };
+        let Some(record) = self.store.thread(thread).cloned() else { return false };
+        let mut queued = false;
+        if let Some(project) = record.project {
+            let config = self.store.project_config(project).cloned();
+            let scripts = &self.lifecycle.state.prefs.scripts;
+            let targets: Vec<(String, TargetFlags)> = scripts
+                .targets(project, config.as_ref())
+                .iter()
+                .map(|t| (t.name.clone(), scripts.flags(project, config.as_ref(), &t.name)))
+                .collect();
+            for (name, flags) in &targets {
+                if flags.stop_on_settle {
+                    self.stop_settled_target(thread, name);
+                }
+            }
+            // Not in a worktree an agent below Full access asked for.
+            if record.workspace.worktree.is_some() && !self.scripts_refused(thread) {
+                for (name, flags) in targets {
+                    if flags.run_on_settle {
+                        self.lifecycle.settle_queue.push_back((thread, name));
+                        queued = true;
+                    }
+                }
+                self.next_settle_run();
+            }
+        }
+        // The queue may have run dry at once (targets gone).
+        queued &= self.settle_runs_pending(thread);
+        let Some(script) = self.lifecycle.state.prefs.settle_script(record.project).map(str::to_owned) else { return queued };
         let cwd = self.workspace_dir(&record).display().to_string();
         let run = Command::RunInTerminal { cwd, command: script, cols: 120, rows: 30 };
         if let Err(e) = self.cli_command(run) {
             log::warn!("the settle script of {thread} didn’t start: {e}");
         }
+        queued
+    }
+
+    /// Whether `thread` has a settle run going or waiting.
+    fn settle_runs_pending(&self, thread: ThreadId) -> bool {
+        self.lifecycle.settle_running.as_ref().is_some_and(|(t, _)| *t == thread)
+            || self.lifecycle.settle_queue.iter().any(|(t, _)| *t == thread)
+    }
+
+    /// Starts the next queued settle run when none is going. A thread whose
+    /// settle runs are all done gets its worktree's cleanup check.
+    fn next_settle_run(&mut self) {
+        while self.lifecycle.settle_running.is_none() {
+            let Some((thread, name)) = self.lifecycle.settle_queue.pop_front() else { return };
+            // Brought back meanwhile: it isn't settling any more.
+            if self.store.thread(thread).is_none_or(|t| t.settled_ms.is_none()) {
+                continue;
+            }
+            match self.run_settle_target(thread, &name) {
+                Ok(true) => self.lifecycle.settle_running = Some((thread, name)),
+                Ok(false) => {}
+                Err(e) => {
+                    if self.store.load_timeline(thread).is_ok() {
+                        self.notice(thread, NoticeLevel::Warning, format!("“{name}” didn’t run on settle: {e}"));
+                    }
+                }
+            }
+            if !self.settle_runs_pending(thread) {
+                self.worktree_policy_check(thread);
+            }
+        }
+    }
+
+    /// A run ended: when it was the settle run, its terminal closes if it
+    /// succeeded (it stays for its output when it failed) and the next one
+    /// starts.
+    pub(crate) fn settle_run_exited(&mut self, thread: ThreadId, name: &str, term: Option<TermId>, code: Option<i32>, stopped: bool) {
+        if self.lifecycle.settle_running.as_ref().is_none_or(|(t, n)| *t != thread || n != name) {
+            return;
+        }
+        self.lifecycle.settle_running = None;
+        if stopped {
+            // Stopped by hand: nothing to report.
+        } else if code == Some(0) {
+            if let Some(term) = term {
+                self.terminals.close(term);
+                self.status_terminal_closed(term);
+            }
+        } else if self.store.load_timeline(thread).is_ok() {
+            let how = code.map_or_else(|| "ended without an exit code".to_owned(), |c| format!("failed with exit code {c}"));
+            self.notice(thread, NoticeLevel::Warning, format!("“{name}” {how} on settle. Its output is in its tab."));
+        }
+        if !self.settle_runs_pending(thread) {
+            self.worktree_policy_check(thread);
+        }
+        self.next_settle_run();
     }
 }
 
@@ -499,7 +703,7 @@ pub(crate) fn branch_slug(text: &str) -> String {
     out
 }
 
-fn set_meta(state: &mut ThreadsState, thread: ThreadId, f: impl FnOnce(&mut ThreadMeta)) {
+pub(crate) fn set_meta(state: &mut ThreadsState, thread: ThreadId, f: impl FnOnce(&mut ThreadMeta)) {
     let mut meta = state.meta(thread).cloned().unwrap_or_default();
     f(&mut meta);
     state.meta.retain(|(t, _)| *t != thread);
@@ -597,7 +801,7 @@ mod tests {
         assert_eq!(load(&path), ThreadsState::default());
         let state = ThreadsState {
             prefs: ThreadPrefs { auto_settle_days: 3, ..Default::default() },
-            meta: vec![(ThreadId(4), ThreadMeta { tags: vec!["later".into()], auto_settle: AutoSettle::Never })],
+            meta: vec![(ThreadId(4), ThreadMeta { tags: vec!["later".into()], auto_settle: AutoSettle::Never, scripts_refused: true })],
             pinned_order: vec![ThreadId(9)],
             active_order: vec![],
         };
@@ -605,5 +809,46 @@ mod tests {
         assert_eq!(load(&path), state);
         std::fs::write(&path, [VERSION, 0xff]).unwrap();
         assert_eq!(load(&path), ThreadsState::default());
+    }
+
+    #[test]
+    fn a_version_1_file_keeps_its_preferences_and_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let defaults = ThreadPrefs::default();
+        let old = v1::ThreadsState {
+            prefs: v1::ThreadPrefs {
+                auto_settle_days: 3,
+                settle_on_merge: false,
+                settle_on_close: true,
+                confirm_archive: true,
+                snooze_presets: defaults.snooze_presets.clone(),
+                thread_sort: ThreadSort::Manual,
+                project_sort: ProjectSort::Name,
+                multiline_rows: true,
+                hidden_tags: vec!["later".into()],
+                title_instructions: "Short.".into(),
+                branch_naming: BranchNaming::Model,
+                branch_prefix: "me/".into(),
+                branch_instructions: String::new(),
+                linked_open: LinkedOpen::Main,
+                project_title_instructions: vec![],
+                settle_scripts: vec![(ProjectId(2), "make clean".into())],
+            },
+            meta: vec![(ThreadId(5), v1::ThreadMeta { tags: vec!["bug".into()], auto_settle: AutoSettle::Never })],
+            pinned_order: vec![ThreadId(9)],
+            active_order: vec![],
+        };
+        let mut bytes = vec![1u8];
+        encode_into(&old, &mut bytes);
+        std::fs::write(&path, bytes).unwrap();
+        let state = load(&path);
+        assert_eq!(state.prefs.auto_settle_days, 3);
+        assert_eq!(state.prefs.branch_prefix, "me/");
+        assert_eq!(state.prefs.settle_script(Some(ProjectId(2))), Some("make clean"));
+        assert!(state.prefs.keep_with_pull_request, "new preferences start at their defaults");
+        assert_eq!(state.tags(ThreadId(5)), ["bug".to_owned()]);
+        assert!(!state.meta(ThreadId(5)).unwrap().scripts_refused);
+        assert_eq!(state.pinned_order, vec![ThreadId(9)]);
     }
 }

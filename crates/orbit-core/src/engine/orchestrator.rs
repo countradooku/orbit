@@ -125,9 +125,15 @@ pub(crate) struct Runtime {
     /// ended (none when there was none) and its notice, so
     /// [`Command::KeepSession`] can take them back.
     pub(crate) cleared: Option<(Option<String>, ItemId)>,
+    /// The folder the thread works in is gone; its messages wait for
+    /// [`ThreadsCommand::Relocate`] (`engine/relocate.rs`).
+    pub(crate) missing: Option<String>,
 }
 
 pub struct Orchestrator {
+    /// While a [`GitCommand::InRepo`] is dispatched: the nested repository
+    /// its thread's git action runs in.
+    pub(crate) repo_override: Option<(ThreadId, PathBuf)>,
     pub(crate) store: Store,
     pub(crate) bus: Bus,
     pub(crate) providers: Vec<ProviderInfo>,
@@ -242,7 +248,9 @@ impl Orchestrator {
         let providers_extra = super::providers::ProvidersExtra::open(store.dir());
         let workspaces = super::workspaces::WorkspacesState::open(store.dir());
         let lifecycle = super::lifecycle::LifecycleState::open(store.dir());
+        git.set_hook_approvals(lifecycle.state.prefs.worktrees.hooks.clone());
         let mut orchestrator = Self {
+            repo_override: None,
             store,
             bus: Bus::new(),
             providers,
@@ -295,6 +303,13 @@ impl Orchestrator {
     }
 
     pub(crate) fn repo_for(&self, thread: ThreadId) -> Result<PathBuf, String> {
+        // A git action aimed at one repository of a multi-repo workspace
+        // (`GitCommand::InRepo`).
+        if let Some((t, path)) = &self.repo_override
+            && *t == thread
+        {
+            return Ok(path.clone());
+        }
         let t = self.store.thread(thread).ok_or("That thread no longer exists.")?;
         self.repo_of(t).ok_or_else(|| "This thread isn’t in a project, so it has no changes to show.".into())
     }
@@ -490,7 +505,8 @@ impl Orchestrator {
                 }
                 self.update_thread(id, |t| t.pending.clear());
             }
-            if let Some(until) = thread.snoozed_until {
+            // An indefinite snooze has no timer: only a wake ends it.
+            if let Some(until) = thread.snoozed_until.filter(|u| *u != SNOOZE_INDEFINITELY) {
                 let wait = Duration::from_millis(until.saturating_sub(now_ms()));
                 let tx = self.internal_tx.clone();
                 tokio::spawn(async move {
@@ -1082,7 +1098,9 @@ impl Orchestrator {
     }
 
     pub(crate) fn create_worktree(&mut self, thread: ThreadId, project: Project) {
-        if self.source_control().worktrees_from_remote {
+        // The project's own choice wins over Settings › Source control.
+        let from_remote = self.thread_prefs().worktrees.project(Some(project.id)).start_from_origin;
+        if from_remote.unwrap_or(self.source_control().worktrees_from_remote) {
             return self.create_worktree_from_remote(thread, project);
         }
         let base = project.base_branch.clone();
@@ -1149,18 +1167,18 @@ impl Orchestrator {
                 t.woke = false;
             }
         });
+        // Targets that run on settle go first; the worktree's cleanup then
+        // waits for them.
+        let settle_runs = patch.settled == Some(true) && was.settled_ms.is_none() && self.after_settle(id);
         // Settling or archiving may let the worktree go (cleanup policies).
-        if patch.settled == Some(true) || patch.archived == Some(true) {
+        if (patch.settled == Some(true) || patch.archived == Some(true)) && !settle_runs {
             self.worktree_policy_check(id);
-        }
-        if patch.settled == Some(true) && was.settled_ms.is_none() {
-            self.after_settle(id);
         }
         // Side chats are archived and brought back with their thread.
         if let Some(archived) = patch.archived {
             self.archive_side_chats(id, archived);
         }
-        if let Some(Some(until)) = patch.snooze_until {
+        if let Some(Some(until)) = patch.snooze_until.filter(|u| *u != Some(SNOOZE_INDEFINITELY)) {
             let wait = Duration::from_millis(until.saturating_sub(now_ms()));
             let tx = self.internal_tx.clone();
             tokio::spawn(async move {
@@ -1357,11 +1375,15 @@ impl Orchestrator {
         }
         self.store.load_timeline(thread_id).map_err(|e| e.to_string())?;
         let in_turn = self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some());
+        // A folder that is gone for good waits for the user to say where
+        // to work (`engine/relocate.rs`).
+        let missing = !in_turn && self.pause_if_folder_missing(&thread);
         // A worktree folder that went away is made again first.
-        let restoring = !in_turn && self.restore_worktree_if_missing(&thread);
+        let restoring = !in_turn && !missing && self.restore_worktree_if_missing(&thread);
         // Between a turn's end and its snapshot nothing can be steered; new
         // messages queue behind the snapshot instead.
         let busy = in_turn
+            || missing
             || restoring
             || self.runtimes.get(&thread_id).is_some_and(|r| r.checkpointing)
             || thread.status == ThreadStatus::Starting;
@@ -1550,7 +1572,8 @@ impl Orchestrator {
         // A worktree being made (or set up) holds the queue until it's ready.
         let starting = self.store.thread(thread_id).is_some_and(|t| t.status == ThreadStatus::Starting);
         // A Stop or a restart holds it until the user resumes it.
-        let held = self.runtimes.get(&thread_id).is_some_and(|r| r.queue_held);
+        // A folder that is gone holds it until the user says where to work.
+        let held = self.runtimes.get(&thread_id).is_some_and(|r| r.queue_held || r.missing.is_some());
         if limited || starting || held || self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some()) {
             return;
         }
@@ -2309,7 +2332,7 @@ fn title_from(text: &str) -> String {
     title
 }
 
-fn display_title(thread: &Thread) -> &str {
+pub(crate) fn display_title(thread: &Thread) -> &str {
     if thread.title.is_empty() { "New thread" } else { &thread.title }
 }
 

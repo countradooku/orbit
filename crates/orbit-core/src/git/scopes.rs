@@ -165,7 +165,7 @@ impl Git {
     pub(crate) async fn write_meta(&self, info: &RepoInfo, tree: &TreeId, nested: &[(String, TreeId)]) -> Result<String> {
         let message = meta_message(nested);
         let env: Vec<(&str, &std::ffi::OsStr)> = COMMIT_ENV.iter().map(|(k, v)| (*k, std::ffi::OsStr::new(*v))).collect();
-        let opts = Opts { env: &env, stdin: Some(message.as_bytes()) };
+        let opts = Opts { env: &env, stdin: Some(message.as_bytes()), ..Opts::default() };
         let out = self.git_output(&info.root, ["commit-tree", tree.as_str(), "-p", "HEAD"], opts).await?;
         if out.ok() {
             return Ok(first_line(&out.stdout));

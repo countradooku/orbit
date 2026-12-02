@@ -57,6 +57,13 @@ pub struct WorktreeExtras {
     /// size) held outside the registry, by threads that work in a project's
     /// own checkout: the new worktree's block avoids them too.
     pub reserved: Vec<(u16, u16)>,
+    /// Start a new branch from the remote's copy of its base; `None`
+    /// follows [`GitConfig::worktrees_from_origin`].
+    pub from_origin: Option<bool>,
+    /// How submodules are checked out.
+    pub submodules: orbit_proto::Submodules,
+    /// Sparse-checkout patterns (non-cone); empty checks out everything.
+    pub sparse: Vec<String>,
 }
 
 /// A worktree Orbit created, as persisted in `<data>/worktrees.json`.
@@ -134,6 +141,9 @@ pub struct WorktreeInfo {
     pub copied: Vec<String>,
     /// The setup script's result; `None` when the project has none.
     pub setup: Option<ScriptResult>,
+    /// What went wrong without undoing the worktree (submodules that didn't
+    /// check out), for the thread to say.
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -282,27 +292,27 @@ impl Git {
             .await?
             .ok();
         let path_arg = path.as_os_str().to_owned();
-        let base = if !exists && self.inner.cfg.worktrees_from_origin && spec.base.is_some() {
+        let sparse = !extras.sparse.is_empty();
+        let from_origin = extras.from_origin.unwrap_or(self.inner.cfg.worktrees_from_origin);
+        let base = if !exists && from_origin && spec.base.is_some() {
             self.origin_base(&root, &base).await
         } else {
             base
         };
-        let added = if exists {
-            self.git(&root, [std::ffi::OsStr::new("worktree"), "add".as_ref(), &path_arg, spec.branch.as_ref()]).await
+        // A sparse worktree is made empty, narrowed, then checked out.
+        let mut argv: Vec<std::ffi::OsString> = vec!["worktree".into(), "add".into()];
+        if sparse {
+            argv.push("--no-checkout".into());
+        }
+        if exists {
+            argv.extend([path_arg.clone(), spec.branch.clone().into()]);
         } else {
-            self.git(
-                &root,
-                [
-                    std::ffi::OsStr::new("worktree"),
-                    "add".as_ref(),
-                    "-b".as_ref(),
-                    spec.branch.as_ref(),
-                    &path_arg,
-                    base.as_ref(),
-                ],
-            )
-            .await
-        };
+            argv.extend(["-b".into(), spec.branch.clone().into(), path_arg.clone(), base.clone().into()]);
+        }
+        let mut added = self.git(&root, &argv).await.map(|_| ());
+        if added.is_ok() && sparse {
+            added = self.narrow(&root, &path, &extras.sparse).await;
+        }
         if let Err(e) = added {
             // Leave nothing behind: a half-made worktree or a branch created
             // before the checkout failed (T3 Code #11735).
@@ -339,6 +349,10 @@ impl Git {
         // Registered first, so a failed copy still leaves a worktree that
         // remove_worktree knows how to clean up.
         let copied = self.copy_includes(&root, &path, &extras.include).await?;
+        let mut notes = Vec::new();
+        if let Err(e) = self.update_submodules_in(&path, extras.submodules).await {
+            notes.push(format!("Submodules didn’t check out ({e}). Run `git submodule update --init` in the thread’s folder."));
+        }
 
         let setup = match spec.setup.as_deref().filter(|s| !s.trim().is_empty()) {
             Some(script) => {
@@ -348,7 +362,7 @@ impl Git {
             }
             None => None,
         };
-        Ok(WorktreeInfo { record, copied, setup })
+        Ok(WorktreeInfo { record, copied, setup, notes })
     }
 
     /// Runs teardown, removes the worktree, optionally deletes its branch and
@@ -361,6 +375,25 @@ impl Git {
     ) -> Result<RemovedWorktree> {
         let path = std::path::absolute(path)?;
         let record = self.worktrees()?.into_iter().find(|r| same_path(&r.path, &path));
+        // A thread folder of a project holding several repositories.
+        if let Some(record) = record.as_ref().filter(|r| !r.project_root.join(".git").exists() && !path.join(".git").exists()) {
+            let teardown = match (opts.teardown.as_deref().filter(|s| !s.trim().is_empty()), path.is_dir()) {
+                (Some(script), true) => {
+                    let mut env = record.env();
+                    env.extend(opts.env.iter().cloned());
+                    Some(run_script(script, &path, &env, on_output).await?)
+                }
+                _ => None,
+            };
+            let branch = (opts.branch != BranchCleanup::Keep).then_some(record.branch.as_str());
+            self.remove_multi_worktree(&record.project_root, &path, branch, opts.force).await?;
+            self.repos_forget(&path);
+            let _guard = self.inner.registry.lock().await;
+            let mut records = self.load_registry()?;
+            records.retain(|r| !same_path(&r.path, &path));
+            self.save_registry(&records)?;
+            return Ok(RemovedWorktree { teardown, deleted_branch: None, branch_error: None });
+        }
         let project_root = match &record {
             Some(r) => r.project_root.clone(),
             None => {
@@ -425,10 +458,50 @@ impl Git {
         Ok(RemovedWorktree { teardown, deleted_branch, branch_error })
     }
 
+    /// Limits a worktree made with `--no-checkout` to `patterns` (non-cone
+    /// sparse checkout, in its own configuration) and checks it out.
+    async fn narrow(&self, root: &Path, path: &Path, patterns: &[String]) -> Result<()> {
+        self.git(root, ["config", "extensions.worktreeConfig", "true"]).await?;
+        let mut argv: Vec<String> = vec!["sparse-checkout".into(), "set".into(), "--no-cone".into()];
+        argv.extend(patterns.iter().cloned());
+        self.git(path, &argv).await?;
+        self.git(path, ["read-tree", "-mu", "HEAD"]).await?;
+        Ok(())
+    }
+
+    /// Checks out a new worktree's submodules as `mode` says, when it has
+    /// any.
+    pub(super) async fn update_submodules_in(&self, path: &Path, mode: orbit_proto::Submodules) -> Result<()> {
+        if mode == orbit_proto::Submodules::Skip || !path.join(".gitmodules").is_file() {
+            return Ok(());
+        }
+        let mut argv = vec!["submodule", "update", "--init"];
+        if mode == orbit_proto::Submodules::Recursive {
+            argv.push("--recursive");
+        }
+        // Local submodule clones use the file transport, which recent git
+        // refuses unless asked.
+        let env: [(&str, &std::ffi::OsStr); 1] = [("GIT_ALLOW_PROTOCOL", std::ffi::OsStr::new("file:git:http:https:ssh"))];
+        self.git_with(path, argv, super::cmd::Opts { env: &env, ..Default::default() }).await?;
+        Ok(())
+    }
+
     /// A worktree's changes and commits against `base`, for deciding
     /// whether it can go.
     pub async fn worktree_state(&self, path: &Path, base: Option<&str>) -> Result<WorktreeState> {
+        self.worktree_state_keeping(path, base, orbit_proto::KeepWorktrees::Uncommitted).await
+    }
+
+    /// [`Self::worktree_state`], counting as changes what `keep` protects:
+    /// tracked edits and untracked files, also ignored files (but
+    /// `node_modules`), or tracked edits only.
+    pub async fn worktree_state_keeping(&self, path: &Path, base: Option<&str>, keep: orbit_proto::KeepWorktrees) -> Result<WorktreeState> {
         let status = self.status(path).await?;
+        let changed = match keep {
+            orbit_proto::KeepWorktrees::Uncommitted => status.files.len() as u32,
+            orbit_proto::KeepWorktrees::EditedTracked => self.tracked_changes(path).await?,
+            orbit_proto::KeepWorktrees::AnyLocalFiles => status.files.len() as u32 + self.ignored_files(path).await?,
+        };
         let ahead = match base {
             Some(base) => self.ahead_behind(path, base).await?.map(|(ahead, _)| ahead),
             None => None,
@@ -443,7 +516,23 @@ impl Git {
             }
             None => false,
         };
-        Ok(WorktreeState { branch: status.branch, changed: status.files.len() as u32, ahead, moved })
+        Ok(WorktreeState { branch: status.branch, changed, ahead, moved })
+    }
+
+    /// Tracked files with changes, staged or not (untracked ones left out).
+    async fn tracked_changes(&self, path: &Path) -> Result<u32> {
+        let out = self.git(path, ["status", "--porcelain=v1", "--untracked-files=no"]).await?;
+        Ok(String::from_utf8_lossy(&out).lines().filter(|l| l.len() > 3).count() as u32)
+    }
+
+    /// Ignored files and folders, `node_modules` left out.
+    async fn ignored_files(&self, path: &Path) -> Result<u32> {
+        let out = self.git(path, ["status", "--porcelain=v1", "--ignored=matching", "--untracked-files=normal"]).await?;
+        Ok(String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|l| l.strip_prefix("!! "))
+            .filter(|f| !f.trim_matches('"').split('/').any(|part| part == "node_modules"))
+            .count() as u32)
     }
 
     /// Every worktree Orbit created and has not removed.
@@ -517,7 +606,7 @@ impl Git {
         self.inner.cfg.data_dir.join(REGISTRY)
     }
 
-    fn load_registry(&self) -> Result<Vec<WorktreeRecord>> {
+    pub(super) fn load_registry(&self) -> Result<Vec<WorktreeRecord>> {
         match std::fs::read(self.registry_path()) {
             Ok(bytes) => sonic_rs::from_slice::<Vec<StoredRecord>>(&bytes)
                 .map(|v| v.into_iter().map(WorktreeRecord::from).collect())
@@ -528,7 +617,7 @@ impl Git {
     }
 
     /// Atomic replace: write a temp file, then rename over the old one.
-    fn save_registry(&self, records: &[WorktreeRecord]) -> Result<()> {
+    pub(super) fn save_registry(&self, records: &[WorktreeRecord]) -> Result<()> {
         let path = self.registry_path();
         std::fs::create_dir_all(&self.inner.cfg.data_dir)?;
         let stored: Vec<StoredRecord> = records.iter().map(StoredRecord::from).collect();
@@ -573,13 +662,13 @@ pub async fn disk_usage(path: &Path) -> std::io::Result<u64> {
 }
 
 /// The port blocks worktrees in the registry hold.
-fn registry_blocks(records: &[WorktreeRecord]) -> Vec<(u16, u16)> {
+pub(super) fn registry_blocks(records: &[WorktreeRecord]) -> Vec<(u16, u16)> {
     records.iter().map(|r| (r.port_base, r.port_count)).collect()
 }
 
 /// The lowest free port block that is also bindable right now; `taken` are
 /// (`base`, `count`) blocks in use, a count of 0 being the configured size.
-fn allocate_ports(cfg: &super::GitConfig, ports: Option<u16>, taken: &[(u16, u16)]) -> Result<(u16, u16)> {
+pub(super) fn allocate_ports(cfg: &super::GitConfig, ports: Option<u16>, taken: &[(u16, u16)]) -> Result<(u16, u16)> {
     let block = ports.filter(|p| *p > 0).unwrap_or(cfg.port_block).max(1);
     let mut base = cfg.port_first;
     while u32::from(base) + u32::from(block) - 1 <= u32::from(cfg.port_last) {
@@ -601,7 +690,7 @@ fn port_free(port: u16) -> bool {
 }
 
 /// Turns a branch or project name into one safe path component.
-fn sanitize(name: &str) -> String {
+pub(super) fn sanitize(name: &str) -> String {
     let s: String = name
         .chars()
         .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
@@ -611,7 +700,7 @@ fn sanitize(name: &str) -> String {
 }
 
 /// `path`, or `path-2`, `path-3`, … if it is taken.
-fn unused_dir(path: &Path) -> PathBuf {
+pub(super) fn unused_dir(path: &Path) -> PathBuf {
     if !path.exists() {
         return path.to_owned();
     }
@@ -645,7 +734,7 @@ fn read_worktree_branch(path: &Path) -> Option<String> {
 
 /// Runs a project script through the platform shell inside `cwd`,
 /// streaming each output line.
-async fn run_script(
+pub(super) async fn run_script(
     script: &str,
     cwd: &Path,
     env: &[(String, String)],

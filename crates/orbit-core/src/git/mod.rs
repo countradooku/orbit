@@ -29,7 +29,10 @@ mod checkpoint;
 mod cmd;
 mod conflicts;
 mod diff;
+mod hooks;
 mod merge;
+mod multi;
+mod publish;
 mod remote;
 mod scopes;
 mod status;
@@ -50,7 +53,10 @@ use tokio::sync::{OnceCell, Semaphore};
 pub use checkpoint::{Checkpoint, Restored};
 pub use conflicts::{Conflict, LiveWorktree};
 pub use diff::DiffResult;
+pub use hooks::{HookFile, PUSH_HOOKS, common_dir};
 pub use merge::MergePlan;
+pub use multi::{LayoutRun, layout_env};
+pub use publish::repo_name_error;
 pub use remote::{CommitResult, OnLine, PushResult, parse_pr_url};
 pub use scopes::{CheckpointMeta, is_imported};
 pub use status::{Branch, Status};
@@ -95,6 +101,9 @@ pub enum GitError {
     DetachedHead,
     NoRemote,
     Invalid(String),
+    /// The repository has this push hook and nobody approved it at its
+    /// current contents.
+    HookNotApproved(String),
 }
 
 impl fmt::Display for GitError {
@@ -104,6 +113,11 @@ impl fmt::Display for GitError {
                 f.write_str("GitHub CLI (gh) is not installed; install it from https://cli.github.com and run `gh auth login`")
             }
             GitError::NotInstalled(name) => write!(f, "{name} is not installed or not on PATH"),
+            GitError::HookNotApproved(hook) => write!(
+                f,
+                "This repository’s {hook} hook {}. Review it to push.",
+                orbit_proto::HOOK_NOT_APPROVED
+            ),
             GitError::Io(e) => write!(f, "{e}"),
             GitError::Failed { command, code, stderr } => {
                 write!(f, "`{command}` failed")?;
@@ -254,6 +268,8 @@ struct Inner {
     diffs: Memo<(TreeId, TreeId), Arc<DiffResult>>,
     names: Memo<(TreeId, TreeId), Arc<Vec<String>>>,
     registry: tokio::sync::Mutex<()>,
+    /// Hooks a person approved to run on Orbit's pushes (see `hooks.rs`).
+    hook_approvals: Mutex<Vec<orbit_proto::HookApproval>>,
 }
 
 impl Git {
@@ -275,6 +291,7 @@ impl Git {
                 diffs: Memo::new(cache),
                 names: Memo::new(cache * 4),
                 registry: tokio::sync::Mutex::new(()),
+                hook_approvals: Mutex::default(),
                 cfg,
             }),
         }

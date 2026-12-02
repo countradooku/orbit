@@ -79,7 +79,15 @@ impl Orchestrator {
                     }
                 });
             }
-            if super::workspaces::worktrees::policies_on(&self.store.settings().maintenance.worktrees) {
+            if self.thread_prefs().worktrees.scratch {
+                let future = self.clean_scratch_folders();
+                tokio::spawn(async move {
+                    if let Err(err) = future.await {
+                        log::debug!("scratch folder cleanup: {err}");
+                    }
+                });
+            }
+            if self.any_cleanup_on() {
                 let future = self.clean_worktrees(false, None);
                 let future = self.recorded(future, true);
                 tokio::spawn(async move {
@@ -194,6 +202,15 @@ impl Orchestrator {
                 Outcome::Deferred(self.recorded(work, false))
             }
             MaintenanceCommand::CleanWorktrees { dry_run } => {
+                // "Delete now" also takes the scratch folders the rules let go.
+                if !dry_run && self.thread_prefs().worktrees.scratch {
+                    let future = self.clean_scratch_folders();
+                    tokio::spawn(async move {
+                        if let Err(err) = future.await {
+                            log::debug!("scratch folder cleanup: {err}");
+                        }
+                    });
+                }
                 let work = self.clean_worktrees(dry_run, None);
                 Outcome::Deferred(if dry_run { work } else { self.recorded(work, false) })
             }

@@ -25,6 +25,9 @@ const SCRUBBED_ENV: &[&str] = &[
 pub(crate) struct Opts<'a> {
     pub env: &'a [(&'a str, &'a OsStr)],
     pub stdin: Option<&'a [u8]>,
+    /// Run the repository's hooks; off, git uses an empty hooks folder
+    /// (see `hooks.rs`).
+    pub hooks: bool,
 }
 
 pub(crate) struct Output {
@@ -119,11 +122,26 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.git_lines_with(cwd, argv, Opts::default(), on_line).await
+    }
+
+    /// [`Self::git_lines`] with options.
+    pub(crate) async fn git_lines_with<I, S>(
+        &self,
+        cwd: &Path,
+        argv: I,
+        opts: Opts<'_>,
+        on_line: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         use tokio::io::AsyncReadExt as _;
         let git = self.inner.git.clone().ok_or(GitError::NotInstalled("git"))?;
         let argv = args(argv);
         let _permit = self.inner.permits.acquire().await.expect("semaphore is never closed");
-        let mut child = self.spawn("git", &git, cwd, &argv, &Opts::default())?;
+        let mut child = self.spawn("git", &git, cwd, &argv, &opts)?;
         let (mut out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let (mut out_line, mut err_line) = (Vec::new(), Vec::new());
@@ -161,6 +179,10 @@ impl Git {
     fn spawn(&self, name: &'static str, program: &Path, cwd: &Path, argv: &[OsString], opts: &Opts<'_>) -> Result<tokio::process::Child> {
         self.inner.spawned.fetch_add(1, Ordering::Relaxed);
         let mut cmd = tokio::process::Command::new(program);
+        // Orbit's own git commands run no repository hooks.
+        if name == "git" && !opts.hooks {
+            cmd.arg("-c").arg(format!("core.hooksPath={}", self.no_hooks_dir().display()));
+        }
         cmd.args(argv)
             .current_dir(cwd)
             .stdin(if opts.stdin.is_some() { Stdio::piped() } else { Stdio::null() })

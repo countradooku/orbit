@@ -85,6 +85,10 @@ pub struct ThreadLive {
     /// next message starts without the conversation above, unless
     /// [`crate::Command::KeepSession`] takes the old session back.
     pub fresh_session: bool,
+    /// The folder the thread works in is gone (a moved or deleted project
+    /// checkout, a worktree whose project is gone too): messages wait until
+    /// [`crate::ThreadsCommand::Relocate`] says where to work.
+    pub missing_folder: Option<String>,
 }
 
 impl ThreadLive {

@@ -112,6 +112,19 @@ pub(crate) struct OrbitToml {
     scripts: Option<ScriptsToml>,
     targets: Option<Vec<TargetToml>>,
     agent: Option<AgentToml>,
+    /// Read when a worktree is made (`workspaces/layout.rs`), not imported.
+    worktree_submodules: Option<String>,
+    worktree_sparse: Option<String>,
+    worktree_layout: Option<LayoutToml>,
+    ignore_repositories: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[allow(dead_code)]
+struct LayoutToml {
+    create: Option<String>,
+    remove: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -387,7 +400,7 @@ fn devcontainer(root: &Path, merged: &mut Merge) {
 
 /// `//` and `/* */` comments removed outside strings (JSON with comments,
 /// as dev containers allow), and trailing commas before `}` or `]`.
-fn strip_json_comments(text: &str) -> String {
+pub(crate) fn strip_json_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut in_string = false;

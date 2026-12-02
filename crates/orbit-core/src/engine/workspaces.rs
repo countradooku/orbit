@@ -28,7 +28,8 @@ mod clone;
 pub(crate) mod contents;
 pub(crate) mod fs;
 mod history;
-mod import;
+pub(crate) mod import;
+pub(crate) mod layout;
 mod paths;
 mod save;
 mod try_command;
@@ -449,12 +450,33 @@ impl Orchestrator {
             return self.start_setup(thread_id).map(|run| Reply::Workspace(WorkspaceReply::Run(Box::new(run))));
         }
         let project = thread.project.ok_or("This thread has no project, so it has no run targets.")?;
-        let config = self.project_config(project);
-        let target = config.target(&name).cloned().ok_or_else(|| format!("The project has no target named “{name}”."))?;
+        let target = self.project_target(project, &name).ok_or_else(|| format!("The project has no target named “{name}”."))?;
         let size = TermSize::new(if cols == 0 { 160 } else { cols.max(2) }, if rows == 0 { 40 } else { rows.max(1) });
         let url = expand_port(&target.url, thread.workspace.port_base);
         let state = self.open_run_sized(thread_id, name, target.command, url, size)?;
         Ok(Reply::Workspace(WorkspaceReply::Run(Box::new(state))))
+    }
+
+    /// One of the targets `project` runs (its own, else the environment's
+    /// defaults), by name.
+    pub(crate) fn project_target(&self, project: ProjectId, name: &str) -> Option<ProjectTarget> {
+        let config = self.store.project_config(project);
+        self.thread_prefs().scripts.target(project, config, name).cloned()
+    }
+
+    /// Runs a target because its thread settled; `false` when the project
+    /// has no such target any more.
+    pub(crate) fn run_settle_target(&mut self, thread: ThreadId, name: &str) -> Result<bool, String> {
+        let record = self.store.thread(thread).cloned().ok_or("That thread no longer exists.")?;
+        let Some(target) = record.project.and_then(|p| self.project_target(p, name)) else { return Ok(false) };
+        let url = expand_port(&target.url, record.workspace.port_base);
+        let run = self.open_run(thread, name.to_owned(), target.command, url)?;
+        Ok(run.status.is_running())
+    }
+
+    /// Stops a target because its thread settled.
+    pub(crate) fn stop_settled_target(&mut self, thread: ThreadId, name: &str) {
+        self.stop_target(thread, name);
     }
 
     /// Runs `command` in the thread's workspace in an engine-owned terminal,
@@ -519,6 +541,7 @@ impl Orchestrator {
             self.status_terminal_closed(term);
         }
         self.emit(Event::RunChanged(Box::new(state)));
+        self.settle_run_exited(thread, name, None, None, true);
         true
     }
 
@@ -545,6 +568,7 @@ impl Orchestrator {
         if key.1 == SETUP_TARGET {
             self.setup_ended(key.0, code, false);
         }
+        self.settle_run_exited(key.0, &key.1, Some(term), code, false);
     }
 
     // ── Git status ───────────────────────────────────────────────────────

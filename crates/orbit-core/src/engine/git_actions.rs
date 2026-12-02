@@ -109,6 +109,13 @@ impl Orchestrator {
             }
             GitCommand::Switch { thread, branch, create, from } => {
                 let repo = self.repo_for(thread)?;
+                // Threads sharing a checkout share its branch: never switch
+                // it under one that works.
+                if let Some(other) = self.running_in_checkout(&repo, thread) {
+                    return Err(format!(
+                        "“{other}” is working in this checkout. Switching branches would change its files under it; wait for it to finish, or start this thread on a worktree."
+                    ));
+                }
                 let (tx, service) = (self.internal_tx.clone(), self.forge.service.clone());
                 activity.start(thread, GitStep::Branch);
                 Ok(deferred(async move {
@@ -197,6 +204,97 @@ impl Orchestrator {
                     }))))
                 }))
             }
+            GitCommand::Hooks { thread } => {
+                let repo = self.repo_for(thread)?;
+                let approvals = self.thread_prefs().worktrees.hooks.clone();
+                Ok(deferred(async move {
+                    let key = crate::git::common_dir(&repo).map(|d| d.display().to_string()).unwrap_or_default();
+                    let hooks = git.hooks(&repo, &crate::git::PUSH_HOOKS).await.map_err(|e| e.to_string())?;
+                    let list = hooks
+                        .into_iter()
+                        .map(|h| RepoHook {
+                            approved: approvals.iter().any(|a| a.repo == key && a.hook == h.name && a.digest == h.digest),
+                            name: h.name,
+                            path: h.path.display().to_string(),
+                            contents: h.contents,
+                            digest: h.digest,
+                        })
+                        .collect();
+                    Ok(Reply::Git(GitReply::Hooks(list)))
+                }))
+            }
+            GitCommand::InRepo { thread, repo, action } => {
+                let record = self.store.thread(thread).cloned().ok_or("That thread no longer exists.")?;
+                let workspace = self.workspace_dir(&record);
+                let root = super::diffs::nested_root(&workspace, &repo)?;
+                self.repo_override = Some((thread, root));
+                let outcome = self.git_action_inner(action.for_thread(thread));
+                self.repo_override = None;
+                outcome
+            }
+            GitCommand::Repos { thread } => {
+                let record = self.store.thread(thread).cloned().ok_or("That thread no longer exists.")?;
+                let workspace = self.workspace_dir(&record);
+                Ok(deferred(async move {
+                    let found = tokio::task::spawn_blocking({
+                        let workspace = workspace.clone();
+                        move || workspace_repos(&workspace)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    let mut list = Vec::new();
+                    for rel in found {
+                        let root = if rel.is_empty() { workspace.clone() } else { workspace.join(&rel) };
+                        let Ok(status) = git.status(&root).await else { continue };
+                        let has_remote = git.git(&root, ["remote"]).await.is_ok_and(|out| out.iter().any(|b| !b.is_ascii_whitespace()));
+                        list.push(WorkspaceRepo {
+                            path: rel,
+                            branch: status.branch,
+                            upstream: status.upstream,
+                            ahead: status.ahead,
+                            behind: status.behind,
+                            changed: status.files.len() as u32,
+                            has_remote,
+                        });
+                    }
+                    Ok(Reply::Git(GitReply::Repos(list)))
+                }))
+            }
+            GitCommand::PublishRepo { thread, repo: spec } => {
+                let repo = self.repo_for(thread)?;
+                let service = self.forge.service.clone();
+                activity.start(thread, GitStep::Push);
+                Ok(deferred(async move {
+                    let mut sink = activity.sink(thread);
+                    let result = git.publish_repo(&repo, &spec, &mut sink).await.map(Reply::Text).map_err(|e| e.to_string());
+                    activity.finish(thread, &result);
+                    service.invalidate_path(&repo);
+                    result
+                }))
+            }
+            GitCommand::PullRequest { thread, title, body } => {
+                let repo = self.repo_for(thread)?;
+                let (tx, service) = (self.internal_tx.clone(), self.forge.service.clone());
+                activity.start(thread, GitStep::PullRequest);
+                Ok(deferred(async move {
+                    let result = git
+                        .create_pull_request(&repo, &title, &body, None)
+                        .await
+                        .map(|url| Reply::PullRequest { url })
+                        .map_err(|e| e.to_string());
+                    activity.finish(thread, &result);
+                    service.invalidate_path(&repo);
+                    if let Ok(Reply::PullRequest { url }) = &result {
+                        let url = url.clone();
+                        let _ = super::forge::on_engine(&tx, move |o| {
+                            o.link_pr_url(thread, &url, "");
+                            Ok(Reply::Done)
+                        })
+                        .await;
+                    }
+                    result
+                }))
+            }
             GitCommand::FileContext { thread, scope, path, context } => {
                 let repo = self.repo_for(thread)?;
                 let range = self.scope_trees(thread, &scope);
@@ -223,6 +321,23 @@ impl Orchestrator {
         }
     }
 
+    /// What a hook approval of the thread's repository is kept by: its
+    /// shared git folder.
+    pub(crate) fn hook_repo_key(&self, thread: ThreadId) -> Result<String, String> {
+        let repo = self.repo_for(thread)?;
+        crate::git::common_dir(&repo).map(|d| d.display().to_string()).ok_or_else(|| "This thread’s folder isn’t a git repository.".into())
+    }
+
+    /// The title of a thread other than `thread` that works in the checkout
+    /// at `repo` and runs, if one does.
+    pub(crate) fn running_in_checkout(&self, repo: &Path, thread: ThreadId) -> Option<String> {
+        self.store
+            .threads()
+            .filter(|t| t.id != thread && !t.archived && self.repo_of(t).as_deref() == Some(repo))
+            .find(|t| t.status.is_busy() || self.runtimes.get(&t.id).is_some_and(|r| r.turn.is_some() || !r.background.is_empty()))
+            .map(|t| super::orchestrator::display_title(t).to_owned())
+    }
+
     /// The default branch of the thread's project, when known.
     pub(crate) fn default_branch(&self, thread: ThreadId) -> Option<String> {
         let t = self.store.thread(thread)?;
@@ -235,6 +350,42 @@ impl Orchestrator {
         self.forge.git.start(thread, step);
         self.forge.git.clone()
     }
+}
+
+/// Folders that are never searched for repositories.
+const SKIPPED_DIRS: [&str; 6] = ["node_modules", "target", "dist", "build", "vendor", ".venv"];
+
+/// The repositories of a workspace, relative to it: itself when it is one
+/// (`""`), and those one folder down, or two down inside a folder that is
+/// not a repository (`packages/api`). Hidden folders are skipped.
+pub(crate) fn workspace_repos(workspace: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if workspace.join(".git").exists() {
+        out.push(String::new());
+    }
+    let children = |dir: &Path| -> Vec<(String, PathBuf)> {
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        let mut list: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|k| k.is_dir()))
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .filter(|(name, _)| !name.starts_with('.') && !SKIPPED_DIRS.contains(&name.as_str()))
+            .collect();
+        list.sort();
+        list
+    };
+    for (name, path) in children(workspace) {
+        if path.join(".git").exists() {
+            out.push(name);
+        } else if !workspace.join(".git").exists() {
+            for (inner, inner_path) in children(&path) {
+                if inner_path.join(".git").exists() {
+                    out.push(format!("{name}/{inner}"));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The branch checked out in `folder`'s own repository, read from
@@ -330,6 +481,19 @@ mod tests {
         sort_branches(&mut list);
         let names: Vec<&str> = list.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, ["topic", "main", "new", "old", "origin/zeta"]);
+    }
+
+    #[test]
+    fn repositories_are_found_one_or_two_folders_down() {
+        let dir = tempfile::tempdir().unwrap();
+        for repo in ["api", "packages/web", "packages/docs", ".hidden", "node_modules/x"] {
+            std::fs::create_dir_all(dir.path().join(repo).join(".git")).unwrap();
+        }
+        std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+        assert_eq!(workspace_repos(dir.path()), vec!["api", "packages/docs", "packages/web"]);
+        // In a repository, only repositories right under it count.
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        assert_eq!(workspace_repos(dir.path()), vec!["", "api"]);
     }
 
     #[test]
