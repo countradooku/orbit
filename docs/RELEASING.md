@@ -115,6 +115,7 @@ One JSON document per channel at `MANIFEST_URL` with `{channel}` replaced:
   "channel": "stable",
   "pub_date": "2026-11-25T12:00:00Z",
   "notes": "## Orbit 0.4.0\n\n- Markdown release notes, shown before restarting and as What's new after.",
+  "schema": 7,
   "platforms": {
     "x86_64-pc-windows-msvc": {
       "url": "https://…/orbit-0.4.0-x86_64-pc-windows-msvc.zip",
@@ -134,6 +135,10 @@ One JSON document per channel at `MANIFEST_URL` with `{channel}` replaced:
   running from an AppImage (`$APPIMAGE` is set) looks for
   `<triple>.appimage` and replaces the AppImage file itself; otherwise Linux
   uses the tarball. A platform missing from a release simply isn't offered it.
+- **`schema`** (optional) is the newest data schema the release reads
+  (`orbit_proto::legacy::META_VERSION`). A build that wrote a newer one never
+  offers the release, so switching to a channel whose newest build is behind
+  the data can't break it.
 - **`signature`** is the whole `.minisig` file. Its **trusted comment must be
   `orbit <version> <platform key>`**: it is covered by the signature, so an
   older signed bundle can't be replayed as a newer version or another
