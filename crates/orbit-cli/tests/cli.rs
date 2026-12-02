@@ -902,3 +902,17 @@ fn a_signed_in_agent_is_held_to_its_level_until_revoked_and_reads_the_feed() {
     });
     assert_eq!(h.json("mcp sign-ins", 0), json!([]));
 }
+
+#[test]
+fn guest_links_are_made_listed_and_revoked_from_the_command_line() {
+    let h = Harness::new();
+    let thread = h.json("new hello", 0)["thread"].as_str().unwrap().to_owned();
+    let made = h.json(&format!("guest create {thread} --label Dana --hours 3 --view-only"), 0);
+    assert!(made["url"].as_str().unwrap().contains("/guest/"), "{made}");
+    assert_eq!(made["reply"], false);
+    assert_eq!(made["label"], "Dana");
+    let id = made["id"].as_str().unwrap().to_owned();
+    assert_eq!(h.json(&format!("guest list {thread}"), 0).as_array().unwrap().len(), 1);
+    h.json(&format!("guest revoke {id}"), 0);
+    assert_eq!(h.json("guest list", 0), json!([]));
+}

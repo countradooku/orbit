@@ -194,6 +194,78 @@ pub async fn host(ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Valu
     }
 }
 
+/// `orbit guest …` and `orbit host tailscale`.
+pub async fn guests(ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Value>) -> Result<Outcome, CliError> {
+    if ctx.origin != Origin::Cli || ctx.env.thread.is_some() {
+        return Err(CliError::usage("Guests are let in from your own terminal, not from inside an agent's thread."));
+    }
+    let link_json = |l: &GuestLink| {
+        json!({"id": l.id, "thread": l.thread.to_string(), "label": l.label, "reply": l.reply, "created_ms": l.created_ms, "expires_ms": l.expires_ms, "last_seen_ms": (l.last_seen_ms > 0).then_some(l.last_seen_ms)})
+    };
+    let s = |name: &str| args.get(name).and_then(Value::as_str).filter(|v| !v.is_empty());
+    match path {
+        ["guest", "create"] => {
+            let thread = crate::select::thread(&conn.state(), &ctx.env, s("thread").unwrap_or_default())?;
+            let hours = args.get("hours").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|t| t.parse().ok()))).unwrap_or(24) as u32;
+            let reply = args.get("view-only").and_then(Value::as_bool) != Some(true);
+            let command = GuestCommand::Create { thread, label: s("label").unwrap_or_default().to_owned(), reply, hours };
+            let Reply::Host(HostReply::Guest(GuestReply::Created { link, url })) = conn.call(Command::Host(HostCommand::Guest(command))).await? else {
+                return Err(CliError::engine("Unexpected reply from the engine."));
+            };
+            let reach = if url.starts_with("https://") { "Anyone on your tailnet with it can open it." } else { "It works on this computer only: turn on `orbit host tailscale on` to reach guests on your tailnet." };
+            let human = format!("{url}\n\n{} · {} · expires {}. {reach}", link.id, if link.reply { "can write" } else { "view only" }, ago_or_in(link.expires_ms));
+            let mut value = link_json(&link);
+            value["url"] = json!(url);
+            Ok(Outcome::ok(value, human))
+        }
+        ["guest", "list"] => {
+            let thread = match s("thread") {
+                Some(t) => Some(crate::select::thread(&conn.state(), &ctx.env, t)?),
+                None => None,
+            };
+            let Reply::Host(HostReply::Guest(GuestReply::Links(list))) = conn.call(Command::Host(HostCommand::Guest(GuestCommand::List { thread }))).await? else {
+                return Err(CliError::engine("Unexpected reply from the engine."));
+            };
+            let human = if list.is_empty() {
+                "No guest links.".to_owned()
+            } else {
+                list.iter()
+                    .map(|l| format!("{}  {}  {:<12} {}  expires {}", l.id, l.thread, if l.label.is_empty() { "—" } else { &l.label }, if l.reply { "can write" } else { "view only" }, ago_or_in(l.expires_ms)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Ok(Outcome::ok(json!(list.iter().map(link_json).collect::<Vec<_>>()), human))
+        }
+        ["guest", "revoke"] => {
+            let id = s("id").unwrap_or_default().to_owned();
+            conn.call(Command::Host(HostCommand::Guest(GuestCommand::Revoke { id: id.clone() }))).await?;
+            Ok(Outcome::ok(json!({"id": id, "revoked": true}), format!("Revoked {id}.")))
+        }
+        ["host", "tailscale"] => {
+            let command = match s("action").unwrap_or("status") {
+                "on" => TailscaleCommand::Serve { on: true },
+                "off" => TailscaleCommand::Serve { on: false },
+                _ => TailscaleCommand::Status,
+            };
+            let Reply::Host(HostReply::Tailscale(t)) = conn.call(Command::Host(HostCommand::Tailscale(command))).await? else {
+                return Err(CliError::engine("Unexpected reply from the engine."));
+            };
+            let human = if !t.error.is_empty() {
+                t.error.clone()
+            } else if t.serving {
+                format!("Serving on {} (guest links and webhooks, HTTPS on your tailnet).", t.url)
+            } else {
+                format!("Tailscale runs as {}; not serving. `orbit host tailscale on` turns it on.", t.dns_name)
+            };
+            Ok(Outcome::ok(
+                json!({"installed": t.installed, "running": t.running, "dns_name": t.dns_name, "serving": t.serving, "url": t.url, "error": (!t.error.is_empty()).then_some(&t.error)}),
+                human,
+            ))
+        }
+        _ => Err(CliError::usage("Unknown command.")),
+    }
+}
+
 /// The address a device would use: `ws://ip:port/`.
 fn share_url(ip: &str, listen: &str) -> String {
     let port = listen.rsplit(':').next().unwrap_or_default();

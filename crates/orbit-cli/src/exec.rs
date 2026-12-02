@@ -392,6 +392,7 @@ async fn run(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Value>, out
         ["bot", _] => crate::bot::run(ctx, conn, spec.path, args).await,
         ["pair"] => crate::pair::run(ctx, conn, args, out).await,
         ["host", "status" | "devices" | "revoke"] => crate::pair::host(ctx, conn, spec.path, args).await,
+        ["guest", _] | ["host", "tailscale"] => crate::pair::guests(ctx, conn, spec.path, args).await,
         ["team", _] | ["race"] => crate::teams::run(ctx, conn, spec.path, args).await,
         ["usage"] | ["usage", _] => crate::usage::run(ctx, conn, spec.path, args).await,
         ["plugin", _] => crate::plugin::run(ctx, conn, spec.path, args).await,

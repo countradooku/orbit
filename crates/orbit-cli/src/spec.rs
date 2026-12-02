@@ -149,6 +149,7 @@ pub const SHELLS: &[&str] = &["bash", "zsh", "fish", "powershell", "elvish"];
 pub const CLIENTS: &[&str] = &["claude", "codex", "all"];
 pub const AGENT_LEVELS: &[&str] = &["read-only", "supervised", "full"];
 pub const UPDATE_CHANNELS: &[&str] = &["stable", "beta", "nightly"];
+pub const ON_OFF_STATUS: &[&str] = &["on", "off", "status"];
 pub const TASKS: &[&str] = &["title", "commit", "pr", "custom", "branch"];
 pub const PR_FILTERS: &[&str] = &["open", "mine", "merged", "closed"];
 pub const MERGE_METHODS: &[&str] = &["squash", "merge", "rebase"];
@@ -944,6 +945,39 @@ pub static SPECS: &[Spec] = &[
                 arg("check", Kind::Flag, "Only say whether there is an update."),
             ],
         )
+    },
+    // Guests and the tailnet: who may read a thread is for the owner.
+    Spec {
+        details: "A link that shows one thread to someone in a browser, live, and lets them write to it unless \
+                  --view-only. It expires after --hours (default 24, at most 720) and can be revoked. With Tailscale \
+                  serve on (`orbit host tailscale on`) the link is an https:// address on your tailnet; otherwise it \
+                  works on this computer only.",
+        examples: &["orbit guest create thr_1a2b --label Dana --hours 4", "orbit guest create thr_1a2b --view-only"],
+        ..spec(
+            &["guest", "create"],
+            "Share a thread with a browser guest",
+            &[
+                pos("thread", Kind::Thread, "The thread."),
+                arg("label", Kind::Str, "Who it is for (shown with their messages)."),
+                arg("view-only", Kind::Flag, "The guest only reads."),
+                arg("hours", Kind::Int, "How long it works.").default("24"),
+            ],
+        )
+    },
+    Spec {
+        details: "The guest links still working: their thread, who they are for, whether they can write, and when they \
+                  were last opened.",
+        ..spec(&["guest", "list"], "List guest links", &[opt_pos("thread", Kind::Thread, "Only this thread's links.")])
+    },
+    Spec {
+        details: "Stops a guest link at once.",
+        ..spec(&["guest", "revoke"], "Revoke a guest link", &[pos("id", Kind::Str, "The link's id (gst_…).")])
+    },
+    Spec {
+        details: "Tailscale HTTPS serve of this host's web listener (guest links and webhooks): on, off, or its status \
+                  (whether Tailscale runs, this machine's tailnet name, and the https:// address).",
+        examples: &["orbit host tailscale on", "orbit host tailscale status"],
+        ..spec(&["host", "tailscale"], "Serve guest links and webhooks on your tailnet over HTTPS", &[opt_pos("action", Kind::Choice(ON_OFF_STATUS), "on, off or status.").default("status")])
     },
     // ── The login service ────────────────────────────────────────────────
     // Not MCP tools: what starts at login is for the owner.
