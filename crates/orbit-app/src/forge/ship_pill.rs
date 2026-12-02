@@ -49,6 +49,10 @@ pub enum ShipAction {
     Publish,
     /// Make the project folder a git repository.
     Init,
+    /// Create a repository on a host for a checkout with no remote.
+    PublishRepo,
+    /// The git actions of each repository in a workspace holding several.
+    Repositories,
 }
 
 impl ShipAction {
@@ -67,6 +71,8 @@ impl ShipAction {
             ShipAction::Sync => "Sync".into(),
             ShipAction::Publish => "Publish branch".into(),
             ShipAction::Init => "Create repository".into(),
+            ShipAction::PublishRepo => "Publish repository…".into(),
+            ShipAction::Repositories => "Other repositories…".into(),
         }
     }
 }
@@ -116,6 +122,17 @@ pub fn perform(app: &Entity<AppState>, thread: ThreadId, state: &ShipState, acti
     if let Some(command) = git {
         run_git(app, thread, command, window, cx);
         return true;
+    }
+    match action {
+        ShipAction::PublishRepo => {
+            super::repo_actions::publish_repository(app.clone(), thread, window, cx);
+            return true;
+        }
+        ShipAction::Repositories => {
+            super::repo_actions::other_repositories(app.clone(), thread, window, cx);
+            return true;
+        }
+        _ => {}
     }
     // Pushing the default branch skips review: ask first.
     if action == ShipAction::Push && state.on_default {
@@ -194,15 +211,8 @@ pub(super) fn run_git(app: &Entity<AppState>, thread: ThreadId, command: GitComm
         GitCommand::Init { .. } => "Couldn’t create the repository",
         _ => "Couldn’t run git",
     };
-    let task = app.update(cx, |app, cx| app.call(Command::Git(command), cx));
-    super::activity::track(app, thread, cx);
-    window
-        .spawn(cx, async move |cx| {
-            if let Err(message) = task.await {
-                let _ = cx.update(|window, cx| window.push_notification(crate::notify::error(message).title(title), cx));
-            }
-        })
-        .detach();
+    // A push refused for an unapproved hook offers to review it.
+    super::repo_actions::run_or_review_hooks(app, thread, command, title, window, cx);
 }
 
 /// The git actions the pill's menu offers in `state`, with whether each
@@ -223,6 +233,8 @@ pub fn menu_actions(state: &ShipState) -> Vec<(ShipAction, bool)> {
         (ShipAction::Sync, pushed),
         (ShipAction::Publish, !pushed && state.branch.is_some()),
         (ShipAction::CreatePullRequest, can_pr),
+        (ShipAction::PublishRepo, !state.has_remote && !state.detached),
+        (ShipAction::Repositories, true),
     ]
     .into_iter()
     .map(|(action, enabled)| (action, enabled && disabled_reason(state, action).is_none()))
@@ -240,6 +252,11 @@ pub fn disabled_reason(state: &ShipState, action: ShipAction) -> Option<String> 
         _ if remote_needed && state.detached => "HEAD is detached: check out a branch first".into(),
         _ if remote_needed && !state.has_remote => "No remote: add one to share this branch".into(),
         Push if state.ahead == 0 => "Nothing to push".into(),
+        Push if state.upstream && state.behind > 0 => format!(
+            "The branch has diverged from its upstream ({} behind): sync to rebase first",
+            state.behind
+        ),
+        PublishRepo if state.has_remote => "Already has a remote".into(),
         Pull | Sync if !state.upstream && state.pr.is_none() => "Not on the remote yet: publish the branch first".into(),
         Publish if state.upstream => "Already on the remote".into(),
         CreatePullRequest if state.on_default => format!("Can’t open a {noun} from the default branch"),
@@ -419,7 +436,7 @@ impl RenderOnce for ShipPill {
                         menu = menu.min_w(px(220.));
                         for (a, enabled) in &actions {
                             let (a, handler) = (*a, handler.clone());
-                            if a == ShipAction::CreatePullRequest {
+                            if matches!(a, ShipAction::CreatePullRequest | ShipAction::Repositories) {
                                 menu = menu.separator();
                             }
                             // A disabled item says why (behind, no remote, detached).
@@ -458,6 +475,8 @@ fn action_icon(action: ShipAction) -> Icon {
         ShipAction::Merge => Icon::new(Lucide::GitMerge),
         ShipAction::FixChecks => Icon::new(Lucide::Wrench),
         ShipAction::Init => Icon::new(Lucide::GitBranch),
+        ShipAction::PublishRepo => Icon::new(IconName::ArrowUp),
+        ShipAction::Repositories => Icon::new(Lucide::FolderTree),
     }
 }
 
@@ -515,15 +534,32 @@ mod tests {
         s.files = 2;
         s.branch = Some("topic".into());
         let enabled = |s: &ShipState| -> Vec<ShipAction> { menu_actions(s).into_iter().filter(|(_, on)| *on).map(|(a, _)| a).collect() };
-        assert_eq!(enabled(&s), [ShipAction::Commit, ShipAction::Publish, ShipAction::CreatePullRequest]);
+        assert_eq!(enabled(&s), [ShipAction::Commit, ShipAction::Publish, ShipAction::CreatePullRequest, ShipAction::Repositories]);
         s.stage = ShipStage::Pushed;
         s.files = 0;
         s.behind = 2;
         s.upstream = true;
-        assert_eq!(enabled(&s), [ShipAction::Pull, ShipAction::Sync, ShipAction::CreatePullRequest]);
+        assert_eq!(enabled(&s), [ShipAction::Pull, ShipAction::Sync, ShipAction::CreatePullRequest, ShipAction::Repositories]);
         s.on_default = true;
         assert!(!enabled(&s).contains(&ShipAction::CreatePullRequest), "no pull request from the default branch");
         assert_eq!(enabled(&with(ShipStage::NoRepo)), [ShipAction::Init]);
+        // No remote: the repository can be published.
+        let mut local = with(ShipStage::Committed);
+        local.branch = Some("main".into());
+        local.has_remote = false;
+        assert!(enabled(&local).contains(&ShipAction::PublishRepo));
+    }
+
+    #[test]
+    fn push_is_held_back_while_the_branch_has_diverged() {
+        let mut s = with(ShipStage::Committed);
+        s.branch = Some("topic".into());
+        (s.ahead, s.behind, s.upstream) = (2, 3, true);
+        let why = disabled_reason(&s, ShipAction::Push).unwrap();
+        assert!(why.contains("diverged") && why.contains("3 behind"), "{why}");
+        assert!(menu_actions(&s).iter().any(|(a, on)| *a == ShipAction::Push && !on));
+        assert_eq!(disabled_reason(&s, ShipAction::Sync), None, "sync is the way out");
+        assert_eq!(disabled_reason(&s, ShipAction::PublishRepo).as_deref(), Some("Already has a remote"));
     }
 
     #[test]
