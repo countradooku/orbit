@@ -33,6 +33,7 @@ mod menu;
 mod model_picker;
 mod queue;
 mod send;
+mod stash;
 mod trigger;
 
 use std::collections::HashMap;
@@ -103,8 +104,15 @@ gpui_kit::actions!(
         OpenModelPicker,
         /// Home: start the thread and stay, with a fresh draft.
         SendBackground,
+        /// Set the prompt aside in the stash, or bring a stashed one back.
+        StashPrompt,
     ]
 );
+
+/// The stash key as the user presses it.
+fn stash_keys() -> &'static str {
+    crate::actions::platform("⌘S", "Ctrl+S")
+}
 
 /// The composer's own keys, bound once.
 fn bind_keys(cx: &mut App) {
@@ -123,6 +131,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(platform("cmd-alt-]", "ctrl-alt-]"), IncreaseEffort, Some("Composer")),
         KeyBinding::new(platform("cmd-alt-[", "ctrl-alt-["), DecreaseEffort, Some("Composer")),
         KeyBinding::new(platform("cmd-alt-enter", "ctrl-alt-enter"), SendBackground, Some(DRAFT_KEYS)),
+        KeyBinding::new(platform("cmd-s", "ctrl-s"), StashPrompt, Some("Composer")),
     ]);
 }
 
@@ -201,6 +210,8 @@ pub struct Composer {
     queue_edit: Option<queue::QueueEdit>,
     model_picker: model_picker::ModelPicker,
     _subscriptions: Vec<Subscription>,
+    /// The stash's list is open above the box (`stash`).
+    stash_open: bool,
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -324,6 +335,7 @@ impl Composer {
             queue_edit: None,
             model_picker,
             _subscriptions: vec![input_sub, app_sub, draft_sub, key_sub],
+            stash_open: false,
         };
         composer._subscriptions.push(cx.on_release(|this, cx| this.flush_draft(cx)));
         crate::voice::register_composer(&composer.input, cx.weak_entity(), composer.voice_scope(), cx);
@@ -428,7 +440,7 @@ impl Composer {
     fn thread_id(&self) -> Option<ThreadId> {
         match self.target {
             DraftTarget::Thread(id) => Some(id),
-            DraftTarget::Home => None,
+            DraftTarget::Home | DraftTarget::Stash(_) => None,
         }
     }
 
@@ -825,7 +837,7 @@ impl Composer {
     /// everything sent in this session.
     fn history_entries(&self, cx: &App) -> Vec<String> {
         match self.target {
-            DraftTarget::Home => history::session_prompts(cx),
+            DraftTarget::Home | DraftTarget::Stash(_) => history::session_prompts(cx),
             DraftTarget::Thread(id) => self
                 .app
                 .read(cx)
@@ -934,6 +946,10 @@ impl Composer {
             self.dismissed = Some(completion.trigger.range.start);
             cx.stop_propagation();
             cx.notify();
+        } else if self.stash_open {
+            self.stash_open = false;
+            cx.stop_propagation();
+            cx.notify();
         }
     }
 
@@ -963,6 +979,10 @@ impl Composer {
 
     fn on_open_model_picker(&mut self, _: &OpenModelPicker, window: &mut Window, cx: &mut Context<Self>) {
         self.open_model_picker(window, cx);
+    }
+
+    fn on_stash(&mut self, _: &StashPrompt, window: &mut Window, cx: &mut Context<Self>) {
+        self.stash_or_restore(window, cx);
     }
 
     fn on_press_enter(&mut self, shift: bool, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1702,6 +1722,7 @@ impl Render for Composer {
                             .on_click(cx.listener(|this, _, window, cx| this.attach_files(window, cx))),
                     )
                     .children(self.render_plan_toggle(cx))
+                    .children(self.render_stash_button(cx))
                     .children(self.race.clone())
                     .child(div().flex_1())
                     .children(self.render_status(blocker.as_deref(), cx))
@@ -1730,10 +1751,12 @@ impl Render for Composer {
             .on_action(cx.listener(Self::on_open_model_picker))
             .on_action(cx.listener(Self::on_send_alternate))
             .on_action(cx.listener(Self::on_send_background))
+            .on_action(cx.listener(Self::on_stash))
             // The primary button shows what a click does with the modifier
             // held, so it redraws when the modifier changes.
             .on_modifiers_changed(cx.listener(|_, _: &ModifiersChangedEvent, _, cx| cx.notify()))
             .children(self.render_own_banners(cx))
+            .children(self.render_stash(cx))
             .child(div().relative().w_full().child(surface).children(completion))
             .child(self.render_context_bar(cx))
     }

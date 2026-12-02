@@ -33,7 +33,31 @@ impl Orchestrator {
             return Ok(Reply::Done);
         }
         draft.updated_ms = if draft.is_empty() { 0 } else { now_ms() };
+        let stashing = matches!(target, DraftTarget::Stash(_)) && !draft.is_empty();
         self.emit(Event::DraftSaved { target, draft: Box::new(draft) });
+        if stashing {
+            self.trim_stash();
+        }
         Ok(Reply::Done)
+    }
+
+    /// Keeps the newest [`MAX_STASHED`] stashed prompts; older ones go
+    /// (and their blobs with the next garbage collection).
+    fn trim_stash(&mut self) {
+        let mut stashed: Vec<u64> = self
+            .store
+            .draft_targets()
+            .filter_map(|target| match target {
+                DraftTarget::Stash(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        if stashed.len() <= MAX_STASHED {
+            return;
+        }
+        stashed.sort_unstable();
+        for id in &stashed[..stashed.len() - MAX_STASHED] {
+            self.emit(Event::DraftSaved { target: DraftTarget::Stash(*id), draft: Box::default() });
+        }
     }
 }

@@ -591,6 +591,11 @@ impl Store {
         self.drafts.get(&target)
     }
 
+    /// Every composer that has a draft, the stash's entries included.
+    pub fn draft_targets(&self) -> impl Iterator<Item = DraftTarget> + '_ {
+        self.drafts.keys().copied()
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
     }

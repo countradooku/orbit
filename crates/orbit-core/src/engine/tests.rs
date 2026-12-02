@@ -1249,6 +1249,53 @@ fn drafts_persist_across_restarts_and_go_with_their_thread() {
 }
 
 #[test]
+fn the_stash_keeps_the_newest_prompts_with_their_attachments_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let stashed = |h: &Harness| -> Vec<(u64, Draft)> {
+        let snapshot = h.engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap();
+        let mut out: Vec<(u64, Draft)> = snapshot
+            .drafts
+            .into_iter()
+            .filter_map(|(target, draft)| match target {
+                DraftTarget::Stash(id) => Some((id, draft)),
+                _ => None,
+            })
+            .collect();
+        out.sort_by_key(|(id, _)| *id);
+        out
+    };
+    {
+        let h = Harness::open(dir.path().to_owned());
+        let blob = match h.call(Command::PutBlob { name: "notes.txt".into(), mime: "text/plain".into(), data: b"keep me".to_vec() }) {
+            Reply::Blob(attachment) => attachment,
+            other => panic!("{other:?}"),
+        };
+        let first = Draft { text: "Idea 1".into(), attachments: vec![blob.clone()], updated_ms: 0 };
+        h.call(Command::SaveDraft { target: DraftTarget::Stash(1), draft: first });
+        for n in 2..=(MAX_STASHED as u64 + 1) {
+            let draft = Draft { text: format!("Idea {n}"), ..Default::default() };
+            h.call(Command::SaveDraft { target: DraftTarget::Stash(n), draft });
+        }
+        let kept = stashed(&h);
+        assert_eq!(kept.len(), MAX_STASHED, "the oldest goes once the stash is full");
+        assert_eq!(kept[0].0, 2);
+        assert_eq!(kept.last().unwrap().1.text, format!("Idea {}", MAX_STASHED + 1));
+        // Stashing the first again (with its attachment) keeps it now.
+        let again = Draft { text: "Idea 1".into(), attachments: vec![blob], updated_ms: 0 };
+        h.call(Command::SaveDraft { target: DraftTarget::Stash(100), draft: again });
+        // Restoring an entry takes it out of the stash.
+        h.call(Command::SaveDraft { target: DraftTarget::Stash(5), draft: Draft::default() });
+        h.engine.shutdown();
+    }
+    let h = Harness::open(dir.path().to_owned());
+    let kept = stashed(&h);
+    assert_eq!(kept.len(), MAX_STASHED - 1);
+    assert!(!kept.iter().any(|(id, _)| *id == 5));
+    let (_, last) = kept.last().unwrap();
+    assert_eq!(last.attachments.len(), 1, "stashed attachments come back with the prompt");
+}
+
+#[test]
 fn file_mentions_search_the_project_fuzzily_and_respect_gitignore() {
     let h = Harness::new();
     let project_dir = tempfile::tempdir().unwrap();

@@ -842,7 +842,15 @@ pub enum DraftTarget {
     /// The composer that starts a new thread.
     Home,
     Thread(ThreadId),
+    /// A prompt set aside in the stash (`mod+s`), by its id: when it was
+    /// stashed (Unix ms, made unique). Kept on the host like any draft, so
+    /// its attachments stay and every client sees the same stash; the
+    /// host keeps the newest [`MAX_STASHED`].
+    Stash(u64),
 }
+
+/// Prompts the stash keeps; stashing one more drops the oldest.
+pub const MAX_STASHED: usize = 20;
 
 /// An unsent message, kept on the host so it survives restarts and follows
 /// the user to every client of that host.
