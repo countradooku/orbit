@@ -1168,6 +1168,8 @@ impl Sidebar {
             RequestKind::Plan { plan } => crate::inbox::clip(plan, 240),
             RequestKind::FileChange { path, .. } => path.clone(),
             RequestKind::Tool { input, .. } => crate::inbox::clip(input, 200),
+            RequestKind::Secret { name, prompt } => crate::inbox::clip(&format!("The secret {name}: {prompt}"), 200),
+            RequestKind::Link { reason, .. } => crate::inbox::clip(reason, 200),
         });
         v_flex()
             .w(rems(22.))

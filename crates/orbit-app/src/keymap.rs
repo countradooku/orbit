@@ -52,7 +52,7 @@ const KNOWN_CONTEXTS: &[&str] = &[
     "Combobox", "Tree", "Sheet", "NumberInput", "TimeField", "ColorPicker", "Questionnaire", "SettingsHost",
     "GridLayout", "Carousel", "AppMenuBar", "FocusRow", "BrowserPage", "BrowserView", "Review", "FileViewer",
     "Automations", "Constellation", "FilesPanel", "Forge", "MessageEdit", "ModelPicker", "Onboarding",
-    "SearchFiles", "Usage",
+    "SearchFiles", "Usage", "RightPanel",
 ];
 
 /// Context keys Orbit's views add while a state holds, for `when`:
@@ -1239,12 +1239,16 @@ mod tests {
     }
 
     #[test]
-    fn the_right_panel_key_hides_both_and_brings_back_what_it_hid() {
-        use crate::thread::right_panel_toggle as toggle;
-        assert_eq!(toggle((true, true), None), ((false, false), Some((true, true))));
-        assert_eq!(toggle((false, false), Some((true, true))), ((true, true), None));
-        assert_eq!(toggle((false, true), None), ((false, false), Some((false, true))));
-        assert_eq!(toggle((false, false), None), ((true, false), None), "nothing hid: the files");
+    fn the_right_panel_key_hides_the_panel_and_brings_back_its_tabs() {
+        use crate::thread::right_panel::{Surface, Tabs};
+        let mut tabs = Tabs::default();
+        tabs.open(Surface::Files);
+        tabs.open(Surface::Browser);
+        tabs.toggle();
+        assert!(!tabs.shown(), "hidden");
+        tabs.toggle();
+        assert!(tabs.showing(&Surface::Browser), "back on the tab it showed");
+        assert_eq!(tabs.tabs().len(), 2);
     }
 
     #[test]

@@ -612,6 +612,9 @@ pub fn request_line(kind: &RequestKind) -> String {
             line.to_owned()
         }
         RequestKind::Plan { .. } => "Has a plan for you to approve".into(),
+        RequestKind::Secret { name, .. } => format!("Asks for the secret {name}"),
+        RequestKind::Link { machine, .. } if machine.is_empty() => "Asks to link a machine".into(),
+        RequestKind::Link { machine, .. } => format!("Asks to link {machine}"),
     }
 }
 
@@ -623,6 +626,9 @@ pub enum RequestClass {
     Tool,
     Question,
     Plan,
+    /// A secret value or a machine to link: answered in the thread only.
+    Secret,
+    Link,
 }
 
 impl RequestClass {
@@ -633,6 +639,8 @@ impl RequestClass {
             RequestKind::Tool { .. } => RequestClass::Tool,
             RequestKind::Question { .. } => RequestClass::Question,
             RequestKind::Plan { .. } => RequestClass::Plan,
+            RequestKind::Secret { .. } => RequestClass::Secret,
+            RequestKind::Link { .. } => RequestClass::Link,
         }
     }
 
@@ -649,6 +657,8 @@ impl RequestClass {
             RequestClass::Tool => "tool uses",
             RequestClass::Question => "questions",
             RequestClass::Plan => "plans",
+            RequestClass::Secret => "secrets",
+            RequestClass::Link => "machine links",
         }
     }
 }

@@ -58,11 +58,14 @@ fn chats(parent: ThreadId, state: &orbit_net::state::ClientState) -> Vec<&Thread
     out
 }
 
-/// A thread's view with its side chat panel at the right; the panel draws
-/// nothing while closed, so it opens without the thread drawing again.
-pub fn beside(main: AnyElement, panel: &Entity<SidePanel>, _: &App) -> AnyElement {
-    h_flex().size_full().child(div().flex_1().min_w_0().h_full().child(main)).child(panel.clone()).into_any_element()
+/// What the panel asks of its thread's view.
+pub enum SideEvent {
+    /// "Add to chat": the side chat becomes context in the thread's
+    /// composer, a digest its agent reads.
+    AddToChat { chat: ThreadId, title: String },
 }
+
+impl EventEmitter<SideEvent> for SidePanel {}
 
 pub struct SidePanel {
     parent: ThreadId,
@@ -168,6 +171,24 @@ impl SidePanel {
         let latest = chats(self.parent, self.app.read(cx).state()).first().map(|t| t.id);
         if let Some(id) = latest {
             self.show_chat(id, window, cx);
+        }
+    }
+
+    /// The thread shown, while the panel is open.
+    pub fn shown(&self) -> Option<ThreadId> {
+        self.chat.as_ref().filter(|_| self.open).map(|(id, _)| *id)
+    }
+
+    /// Shows thread `id` (a side chat, or any linked thread) with its
+    /// composer.
+    pub fn show_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_chat(id, window, cx);
+    }
+
+    /// Its tab closed: stop showing `id`.
+    pub fn let_go(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        if self.chat.as_ref().is_some_and(|(shown, _)| *shown == id) {
+            self.close(cx);
         }
     }
 
@@ -317,17 +338,16 @@ impl Render for SidePanel {
         let Some(thread) = state.threads.get(&id).cloned() else { return div().into_any_element() };
         let timeline: Vec<Item> = state.timeline(id).map(|t| t.items().to_vec()).unwrap_or_default();
         let count = chats(self.parent, state).len();
+        let is_side = thread.side && thread.parent == Some(self.parent);
         let items: Vec<AnyElement> = timeline.iter().filter_map(|item| self.render_item(item, cx)).collect();
         let working = thread.status.is_busy();
         let empty = thread.turns == 0 && !working;
         let request = self.render_request(&thread, cx);
+        let add = is_side && thread.turns > 0;
+        let (chat_id, chat_title) = (thread.id, crate::thread::display_title(&thread).to_owned());
         v_flex()
             .id("side-chat")
-            .w(rems(24.))
-            .flex_none()
-            .h_full()
-            .border_l_1()
-            .border_color(theme.border)
+            .size_full()
             .bg(theme.background)
             .child(
                 h_flex()
@@ -337,7 +357,7 @@ impl Render for SidePanel {
                     .border_b_1()
                     .border_color(theme.border)
                     .child(Icon::new(Lucide::MessagesSquare).small().text_color(theme.muted_foreground))
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Side chat"))
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(if is_side { "Side chat" } else { "Thread" }))
                     .child(
                         div()
                             .flex_1()
@@ -345,14 +365,35 @@ impl Render for SidePanel {
                             .truncate()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(if count > 1 { format!("{} · {count} side chats", crate::thread::display_title(&thread)) } else { crate::thread::display_title(&thread).to_owned() }),
+                            .child(if is_side && count > 1 {
+                                format!("{} · {count} side chats", crate::thread::display_title(&thread))
+                            } else {
+                                crate::thread::display_title(&thread).to_owned()
+                            }),
                     )
+                    // The side chat's conversation, as context the thread's
+                    // agent reads (also `@` in the thread's composer).
+                    .when(add, |el| {
+                        el.child(
+                            Button::new("side-add-to-chat")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .label("Add to chat")
+                                .tooltip("Add this side chat to the thread’s next message")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(SideEvent::AddToChat { chat: chat_id, title: chat_title.clone() })
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("side-close")
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
-                            .tooltip(if empty {
+                            .tooltip(if !is_side {
+                                "Close"
+                            } else if empty {
                                 "Close (nothing was asked, so the chat is deleted)"
                             } else {
                                 "Close (the chat is kept: Show side chat brings it back)"
@@ -371,7 +412,7 @@ impl Render for SidePanel {
                         v_flex()
                             .p_3()
                             .gap_3()
-                            .when(empty, |el| {
+                            .when(empty && is_side, |el| {
                                 el.child(
                                     div()
                                         .pt_2()
@@ -410,7 +451,11 @@ impl Render for SidePanel {
                             .px_1()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("Same folder, agent and access as the thread; the thread keeps going."),
+                            .child(if is_side {
+                                "Same folder, agent and access as the thread; the thread keeps going."
+                            } else {
+                                "Messages go to this thread; yours keeps going."
+                            }),
                     ),
             )
             .into_any_element()

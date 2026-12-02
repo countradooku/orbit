@@ -91,6 +91,13 @@ pub struct ShellPrefs {
     pub preview: crate::thread::browser::PreviewPrefs,
     /// Which kinds of note play their tone (`crate::sounds`).
     pub sound_kinds: crate::sounds::SoundPrefs,
+    /// Where subagents, side chats and linked threads open (Settings ›
+    /// Chat).
+    pub side_thread_target: crate::thread::view_prefs::SideThreadTarget,
+    /// What the screen reader hears about the open thread (Settings › Chat).
+    pub announcements: crate::thread::view_prefs::Announcements,
+    /// The thread details card's items and order (Settings › Chat).
+    pub thread_details: crate::thread::view_prefs::DetailsPrefs,
 }
 
 /// Threads whose last visit is remembered.
@@ -247,6 +254,9 @@ impl Default for ShellPrefs {
             suggest_prompts: false,
             preview: Default::default(),
             sound_kinds: Default::default(),
+            side_thread_target: Default::default(),
+            announcements: Default::default(),
+            thread_details: Default::default(),
         }
     }
 }

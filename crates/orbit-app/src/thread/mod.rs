@@ -43,6 +43,13 @@ pub(crate) mod terminal;
 mod transcript;
 mod parent_bar;
 mod background;
+mod agent_requests;
+pub(crate) mod view_prefs;
+pub(crate) mod right_panel;
+mod details;
+mod linked;
+mod viewed;
+pub(crate) mod delivery;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -62,7 +69,7 @@ use orbit_proto::*;
 use crate::app_state::{AppEvent, AppState};
 use crate::assets::Lucide;
 use crate::composer::{Composer, ComposerEvent};
-use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
+use gpui_kit::component::resizable::ResizableState;
 use orbit_browser::{BrowserEvent, BrowserTabs, Url};
 use minimap::{Mark, Minimap};
 use questions::Questions;
@@ -115,16 +122,6 @@ pub(crate) fn thread_context(running: bool, terminal: bool, preview: bool, files
         }
     }
     context
-}
-
-/// The right-panel key on (files, preview) open now and what it hid
-/// before: what opens next, and what it remembers.
-pub(crate) fn right_panel_toggle(open: (bool, bool), hidden: Option<(bool, bool)>) -> ((bool, bool), Option<(bool, bool)>) {
-    if open.0 || open.1 {
-        ((false, false), Some(open))
-    } else {
-        (hidden.unwrap_or((true, false)), None)
-    }
 }
 
 /// The open find bar.
@@ -228,12 +225,6 @@ pub struct ThreadView {
     /// The preview browser and its tabs, created the first time it opens.
     browser: Option<Entity<BrowserTabs>>,
     browser_open: bool,
-    /// The right-hand panels the right-panel key hid: (files, preview).
-    right_hidden: Option<(bool, bool)>,
-    browser_split: Entity<ResizableState>,
-    /// The width setting `browser_split` was sized for; when it changes the
-    /// split starts again at the new width.
-    browser_width: (PreviewWidth, ChatWidth),
     /// Dev-server addresses seen in the thread and its terminal.
     urls: browser::Suggestions,
     /// Whether the shell shows this thread (it keeps a few views alive).
@@ -282,6 +273,16 @@ pub struct ThreadView {
     /// When the view was made, for `ORBIT_TIMELINE_PERF`.
     created: Instant,
     busy: bool,
+    /// The right panel's tabs (`right_panel.rs`), its split and its focus.
+    right: right_panel::Tabs,
+    right_split: Entity<ResizableState>,
+    right_focus: FocusHandle,
+    /// The panels that were open at the last look, to add or drop their tab.
+    seen_open: Vec<right_panel::Surface>,
+    /// The host's load for the details card, and the task reading it.
+    machine_load: Option<HostResources>,
+    load_polling: bool,
+    _load_poll: Task<()>,
     _ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -353,6 +354,15 @@ impl ThreadView {
         let panels = panels::Panels::new(&app, id, window, cx);
         subscriptions.extend(panels.subscribe(window, cx));
         let side = cx.new(|cx| side::SidePanel::new(id, app.clone(), window, cx));
+        // "Add to chat": the side chat's conversation becomes context here.
+        subscriptions.push(cx.subscribe_in(&side, window, |this, _, event: &side::SideEvent, window, cx| match event {
+            side::SideEvent::AddToChat { chat, title } => {
+                let chip = crate::composer::ContextChip::Thread { id: *chat, title: title.clone() };
+                let composer = this.composer.clone();
+                composer.update(cx, |composer, cx| composer.add_context(chip, window, cx));
+                Composer::focus(&composer, window, cx);
+            }
+        }));
         let mut view = Self {
             id,
             app,
@@ -400,9 +410,6 @@ impl ThreadView {
             split: cx.new(|_| ResizableState::default()),
             browser: None,
             browser_open: false,
-            right_hidden: None,
-            browser_split: cx.new(|_| ResizableState::default()),
-            browser_width: Default::default(),
             urls: browser::Suggestions::default(),
             shown: true,
             panels,
@@ -428,6 +435,13 @@ impl ThreadView {
             restore_paged: false,
             created: Instant::now(),
             busy: false,
+            right: Default::default(),
+            right_split: cx.new(|_| ResizableState::default()),
+            right_focus: cx.focus_handle(),
+            seen_open: Vec::new(),
+            machine_load: None,
+            load_polling: false,
+            _load_poll: Task::ready(()),
             _ticker: None,
             _subscriptions: subscriptions,
         };
@@ -534,22 +548,6 @@ impl ThreadView {
 
     /// `mod+alt+b`: hides the files and the preview together, or brings
     /// back what it hid (the files when nothing was).
-    fn toggle_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let open = (self.panels.files.read(cx).is_open(), self.browser_open);
-        let (next, hidden) = right_panel_toggle(open, self.right_hidden);
-        self.right_hidden = hidden;
-        if next.0 != open.0 {
-            self.panels.files.update(cx, |files, cx| files.set_open(next.0, window, cx));
-        }
-        if next.1 != open.1 {
-            self.toggle_browser(window, cx);
-        }
-        if !next.0 && !next.1 {
-            Composer::focus(&self.composer.clone(), window, cx);
-        }
-        cx.notify();
-    }
-
     /// Opens the preview browser beside the conversation, or closes it.
     pub fn toggle_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let open = !self.browser_open;
@@ -568,7 +566,7 @@ impl ThreadView {
     /// Opens the preview on `url` (an address the agent or the terminal
     /// printed); in the system browser where pages can't be embedded
     /// (Wayland without Chrome).
-    fn open_preview(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_preview(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
         if !orbit_browser::embeds_pages(cx) {
             cx.open_url(url.as_str());
             return;
@@ -648,7 +646,7 @@ impl ThreadView {
     /// released after [`browser::SUSPEND_AFTER`].
     fn sync_browser_visibility(&mut self, cx: &mut Context<Self>) {
         let Some(browser) = self.browser.clone() else { return };
-        let visible = self.shown && self.browser_open;
+        let visible = self.shown && self.browser_open && self.right.showing(&right_panel::Surface::Browser);
         browser.update(cx, |b, cx| b.set_visible(visible, cx));
         self.browser_suspend = if visible || browser.read(cx).is_suspended(cx) {
             Task::ready(())
@@ -656,7 +654,7 @@ impl ThreadView {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(browser::SUSPEND_AFTER).await;
                 let _ = this.update(cx, |this, cx| {
-                    if !(this.shown && this.browser_open)
+                    if !(this.shown && this.browser_open && this.right.showing(&right_panel::Surface::Browser))
                         && let Some(browser) = &this.browser
                     {
                         browser.update(cx, |b, cx| b.suspend(cx));
@@ -969,7 +967,7 @@ impl ThreadView {
     fn rebuild(&mut self, full: bool, cx: &mut Context<Self>) {
         // Read the timeline in place (no copy of every item per new step);
         // collect only what needs a mutable context afterwards.
-        let (layout, item_row, marks, texts, live, urls, sent, replies, ended_turns, steer_badges, authors, big_turns) = {
+        let (layout, item_row, marks, texts, live, urls, sent, viewed, replies, ended_turns, steer_badges, authors, big_turns) = {
             let state = self.app.read(cx).state();
             let Some(timeline) = state.timeline(self.id) else { return };
             let items = timeline.items();
@@ -1028,11 +1026,22 @@ impl ThreadView {
             let sent: Vec<Attachment> = items
                 .iter()
                 .filter_map(|i| match &i.body {
-                    ItemBody::User(m) if !m.attachments.is_empty() => Some(m.attachments.iter().filter(|a| !self.blobs.contains_key(&a.hash))),
+                    ItemBody::User(m) if !m.attachments.is_empty() => Some(&m.attachments),
+                    // Pictures the agent sent show as thumbnails too.
+                    ItemBody::Delivery(d) if d.kind == DeliveryKind::Files => Some(&d.attachments),
                     _ => None,
                 })
                 .flatten()
+                .filter(|a| !self.blobs.contains_key(&a.hash))
                 .cloned()
+                .collect();
+            // Pictures the agent looked at, for their thumbnails.
+            let viewed: Vec<String> = items
+                .iter()
+                .filter_map(|i| match &i.body {
+                    ItemBody::Tool(call) => viewed::viewed_image_path(call),
+                    _ => None,
+                })
                 .collect();
             let urls: Vec<Url> = if full { items.iter().flat_map(browser::item_urls).collect() } else { Vec::new() };
             let replies = rows::reply_meta(items);
@@ -1044,7 +1053,7 @@ impl ThreadView {
                     _ => None,
                 })
                 .collect();
-            (layout, item_row, marks, texts, live, urls, sent, replies, ended_turns, steer_badges, authors, big_turns)
+            (layout, item_row, marks, texts, live, urls, sent, viewed, replies, ended_turns, steer_badges, authors, big_turns)
         };
         self.replies = replies;
         self.steer_badges = steer_badges;
@@ -1060,6 +1069,7 @@ impl ThreadView {
         }
         self.big_turns_seen = true;
         self.read_thumbnails(&sent, cx);
+        self.read_viewed(viewed, cx);
         if !urls.is_empty() {
             self.offer_urls(urls, cx);
         }
@@ -1907,6 +1917,7 @@ impl Render for ThreadView {
             }))
             .on_action(cx.listener(|this, _: &ToggleBrowser, window, cx| this.toggle_browser(window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::ToggleRightPanel, window, cx| this.toggle_right_panel(window, cx)))
+            .on_action(cx.listener(Self::toggle_details))
             .on_action(cx.listener(Self::toggle_files))
             .on_action(cx.listener(Self::quick_open))
             .on_action(cx.listener(Self::run_target))
@@ -1918,35 +1929,12 @@ impl Render for ThreadView {
             .child(self.render_header(cx))
             .children(self.parent_bar(cx))
             .child({
-                let main = side::beside(self.panels.wrap(conversation.into_any_element(), &self.split, cx), &self.side, cx);
-                // Settings › Chat › Preview width: the preview's first width.
-                let settings = crate::settings::get(cx);
-                let width_setting = (settings.chat.preview_width, settings.appearance.chat_width);
-                if width_setting != self.browser_width {
-                    self.browser_width = width_setting;
-                    self.browser_split = cx.new(|_| ResizableState::default());
-                }
-                let preview_width = match width_setting.0.rems(width_setting.1) {
-                    Some(rems) => (window.rem_size() * rems).clamp(px(320.), px(1600.)),
-                    None => px(1600.),
-                };
-                let body = div().flex_1().min_h_0();
-                match self.browser.as_ref().filter(|_| self.browser_open) {
-                    None => body.child(main),
-                    // The page beside the thread, so the reply and its
-                    // result are seen together.
-                    Some(browser) => body.child(
-                        h_resizable("thread-browser-split")
-                            .with_state(&self.browser_split)
-                            .child(resizable_panel().size_range(px(360.)..Pixels::MAX).child(main))
-                            .child(
-                                resizable_panel()
-                                    .size(preview_width)
-                                    .size_range(px(320.)..px(1600.))
-                                    .child(div().size_full().border_l_1().border_color(theme.border).child(browser.clone())),
-                            ),
-                    ),
-                }
+                self.sync_right(window, cx);
+                // The dock shows in the right panel while its tab does.
+                let dock_here = !self.right.showing(&right_panel::Surface::Terminal);
+                let main = self.panels.wrap(conversation.into_any_element(), &self.split, dock_here, cx);
+                let body = self.render_right(main, window, cx);
+                div().flex_1().min_h_0().child(body)
             })
     }
 }

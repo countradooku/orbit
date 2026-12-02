@@ -170,6 +170,11 @@ fn options(thread: &Thread, picked: Option<&BTreeSet<usize>>) -> Vec<Opt> {
                 opt("Allow for this session", Choice::Decide(Decision::AllowForSession), false),
                 opt("Deny", Choice::Decide(Decision::Deny { feedback: String::new() }), false),
             ],
+            // The value or the machine is given in the thread itself.
+            RequestKind::Secret { .. } | RequestKind::Link { .. } => vec![
+                opt("Open thread", Choice::Open, true),
+                opt("Decline", Choice::Decide(Decision::Deny { feedback: String::new() }), false),
+            ],
             RequestKind::Plan { .. } => vec![
                 opt("Approve plan", Choice::Decide(Decision::Allow), true),
                 opt("Keep planning", Choice::Decide(Decision::Deny { feedback: String::new() }), false),
@@ -785,6 +790,14 @@ impl InboxView {
                         .child(div().text_sm().line_clamp(4).child(clip(question, 280)))
                         .when_some(preview, |el, o| el.child(muted(format!("Preview · {}", o.label))).child(code(clip(&o.preview, 400), 6)))
                 }
+                RequestKind::Secret { name, prompt } => v_flex()
+                    .gap_1p5()
+                    .child(caption(format!("Asks for the secret {name}")))
+                    .when(!prompt.is_empty(), |el| el.child(muted(clip(prompt, 200)))),
+                RequestKind::Link { machine, reason } => v_flex()
+                    .gap_1p5()
+                    .child(caption(if machine.is_empty() { "Asks to link a machine".into() } else { format!("Asks to link {machine}") }))
+                    .when(!reason.is_empty(), |el| el.child(muted(clip(reason, 200)))),
                 RequestKind::Plan { plan } => v_flex()
                     .gap_1p5()
                     .child(caption("Has a plan for you to approve".into()))

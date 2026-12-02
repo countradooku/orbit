@@ -1393,7 +1393,7 @@ impl ThreadView {
         }
     }
 
-    fn terminal_open(&self, cx: &App) -> bool {
+    pub(super) fn terminal_open(&self, cx: &App) -> bool {
         self.terminal.as_ref().is_some_and(|t| t.read(cx).is_open())
     }
 
