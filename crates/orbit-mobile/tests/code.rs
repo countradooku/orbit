@@ -1,0 +1,227 @@
+//! The mobile core's code surfaces against a real host in process (the
+//! engine and its WebSocket server on an ephemeral port): the composer and
+//! its queue, attachments, the pickers, and the other surfaces as they land.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crossfire::mpsc;
+use orbit_core::provider::{AgentEvent, EventSender, SessionHandle, SessionInput};
+use orbit_core::{EngineHandle, EngineOptions};
+use orbit_mobile::*;
+use orbit_proto::*;
+
+const WAIT: Duration = Duration::from_secs(15);
+
+type Sessions = Arc<Mutex<Vec<(ThreadId, EventSender, crossfire::Rx<mpsc::Array<SessionInput>>)>>>;
+
+/// An engine whose agent sessions the test drives.
+fn engine(dir: &std::path::Path) -> (EngineHandle, Sessions) {
+    let sessions: Sessions = Arc::default();
+    let keep = sessions.clone();
+    let engine = EngineHandle::start_with(
+        EngineOptions { data_dir: dir.to_owned(), probe_providers: false },
+        Box::new(move |_, spec, events| {
+            let (input, rx) = mpsc::bounded_blocking(16);
+            keep.lock().unwrap().push((spec.thread, events, rx));
+            SessionHandle { input }
+        }),
+    )
+    .unwrap();
+    (engine, sessions)
+}
+
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+}
+
+fn call(engine: &EngineHandle, command: Command) -> Reply {
+    block_on(engine.call(command)).unwrap().unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn session(sessions: &Sessions, thread: ThreadId) -> EventSender {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some((_, events, _)) = sessions.lock().unwrap().iter().find(|(t, _, _)| *t == thread) {
+            return events.clone();
+        }
+        assert!(Instant::now() < deadline, "no session started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A host on an ephemeral port with a fixed token.
+fn token_host(engine: EngineHandle, token: &str) -> String {
+    let token = token.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(listener.local_addr().unwrap()).unwrap();
+            orbit_net::server::serve_on(engine, listener, token).await.unwrap();
+        })
+    });
+    format!("ws://{}/", rx.recv().unwrap())
+}
+
+/// What the code stream said, kept for waiting on.
+#[derive(Default)]
+struct Heard {
+    updates: Mutex<Vec<CodeUpdate>>,
+    notices: Mutex<Vec<String>>,
+    changed: Condvar,
+}
+
+impl Heard {
+    fn wait(&self, what: &str, done: impl Fn(&[CodeUpdate]) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        let mut guard = self.updates.lock().unwrap();
+        while !done(&guard) {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| panic!("timed out waiting for {what}; heard {:#?}; notices {:?}", guard, self.notices.lock().unwrap()));
+            guard = self.changed.wait_timeout(guard, left).unwrap().0;
+        }
+    }
+
+    /// The newest composer heard for `thread`.
+    fn composer(updates: &[CodeUpdate], thread: ThreadId) -> Option<&ComposerState> {
+        updates.iter().rev().find_map(|u| match u {
+            CodeUpdate::Composer(c) if c.thread == thread.0 => Some(c),
+            _ => None,
+        })
+    }
+}
+
+/// A phone connected to a fresh host, reading the code stream.
+struct Phone {
+    _dirs: (tempfile::TempDir, tempfile::TempDir),
+    engine: EngineHandle,
+    sessions: Sessions,
+    core: Arc<OrbitCore>,
+    heard: Arc<Heard>,
+}
+
+impl Phone {
+    fn start() -> Phone {
+        let host_dir = tempfile::tempdir().unwrap();
+        let phone_dir = tempfile::tempdir().unwrap();
+        let (engine, sessions) = engine(host_dir.path());
+        let address = token_host(engine.clone(), "secret");
+        let core = Arc::new(OrbitCore::new(phone_dir.path().to_string_lossy().into_owned(), new_cache_key()).unwrap());
+        let heard = Arc::new(Heard::default());
+        {
+            let (updates, heard) = (core.code_updates(), heard.clone());
+            std::thread::spawn(move || {
+                block_on(async {
+                    while let Some(update) = updates.next().await {
+                        heard.updates.lock().unwrap().push(update);
+                        heard.changed.notify_all();
+                    }
+                })
+            });
+        }
+        {
+            let (notices, heard) = (core.notices(), heard.clone());
+            std::thread::spawn(move || {
+                block_on(async {
+                    while let Some(notice) = notices.next().await {
+                        heard.notices.lock().unwrap().push(notice.message);
+                    }
+                })
+            });
+        }
+        let host = core.add_host(address, "secret".into(), "Desk".into()).unwrap();
+        core.connect(host.id).unwrap();
+        let deadline = Instant::now() + WAIT;
+        while core.connection().phase != ConnectionPhase::Connected {
+            assert!(Instant::now() < deadline, "never connected");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Phone { _dirs: (host_dir, phone_dir), engine, sessions, core, heard }
+    }
+
+    /// A thread the phone knows, with one message sent.
+    fn thread(&self, title: &str) -> ThreadId {
+        let Reply::Thread(id) = call(&self.engine, Command::CreateThread { project: None, config: ThreadConfig::default(), worktree: false })
+        else {
+            panic!("no thread")
+        };
+        call(&self.engine, Command::UpdateThread { id, patch: ThreadPatch { title: Some(title.into()), ..Default::default() } });
+        call(&self.engine, Command::Send { thread: id, text: format!("Hello from {title}"), attachments: vec![], steer: false });
+        let deadline = Instant::now() + WAIT;
+        while self.core.composer(id.0).is_none() {
+            assert!(Instant::now() < deadline, "the phone never heard of the thread");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        id
+    }
+}
+
+#[test]
+fn the_composer_queues_reorders_edits_and_stops() {
+    use crossfire::BlockingTxTrait as _;
+    let phone = Phone::start();
+    let thread = phone.thread("Busy");
+    let agent = session(&phone.sessions, thread);
+    agent.send((thread, AgentEvent::TurnStarted { prompt: None })).unwrap();
+    phone.core.open_timeline(thread.0);
+    phone.heard.wait("a running composer", |u| Heard::composer(u, thread).is_some_and(|c| c.running));
+
+    // While the turn runs, messages queue, in order.
+    phone.core.send(thread.0, "first".into(), vec![]);
+    phone.core.send(thread.0, "second".into(), vec![]);
+    let queued = |u: &[CodeUpdate]| Heard::composer(u, thread).map(|c| c.queue.iter().map(|q| q.text.clone()).collect::<Vec<_>>());
+    phone.heard.wait("two queued", |u| queued(u) == Some(vec!["first".into(), "second".into()]));
+
+    // Reorder: the second goes first.
+    let second = Heard::composer(&phone.heard.updates.lock().unwrap(), thread).unwrap().queue[1].id;
+    phone.core.move_queued(thread.0, second, 0);
+    phone.heard.wait("reordered", |u| queued(u) == Some(vec!["second".into(), "first".into()]));
+
+    // Edit one, remove the other.
+    let queue = Heard::composer(&phone.heard.updates.lock().unwrap(), thread).unwrap().queue.clone();
+    phone.core.edit_queued(thread.0, queue[0].id, "second, edited".into());
+    phone.core.remove_queued(thread.0, queue[1].id);
+    phone.heard.wait("edited and removed", |u| queued(u) == Some(vec!["second, edited".into()]));
+
+    // Stop asks the agent; Force stop ends the turn.
+    phone.core.stop(thread.0);
+    phone.core.force_stop(thread.0);
+    phone.heard.wait("stopped", |u| Heard::composer(u, thread).is_some_and(|c| !c.running));
+}
+
+#[test]
+fn attachments_upload_and_pickers_change_the_thread() {
+    let phone = Phone::start();
+    let thread = phone.thread("Quiet");
+    phone.core.open_timeline(thread.0);
+    phone.heard.wait("the composer", |u| Heard::composer(u, thread).is_some());
+
+    let attachment = block_on(phone.core.upload(Upload { name: "shot.png".into(), mime: "image/png".into(), data: vec![1, 2, 3] })).unwrap();
+    assert_eq!((attachment.name.as_str(), attachment.size), ("shot.png", 3));
+    let too_big = Upload { name: "huge.bin".into(), mime: "application/octet-stream".into(), data: vec![0; MAX_UPLOAD_BYTES + 1] };
+    assert!(block_on(phone.core.upload(too_big)).unwrap_err().message.contains("huge.bin"));
+    phone.core.send(thread.0, "Look at this".into(), vec![attachment]);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let rows = phone.core.timeline_rows(thread.0, 0, 100);
+        if rows.iter().any(|r| r.text == "Look at this" && r.title == "1 attachment") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the message never arrived: {rows:#?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    phone.core.set_config(thread.0, ConfigChange::Access("full".into()));
+    phone.core.set_config(thread.0, ConfigChange::Mode("plan".into()));
+    phone.heard.wait("the new access and mode", |u| {
+        Heard::composer(u, thread).is_some_and(|c| c.access_label() == "Full access" && c.mode_label() == "Plan")
+    });
+    phone.core.set_config(thread.0, ConfigChange::Access("root".into()));
+    let deadline = Instant::now() + WAIT;
+    while !phone.heard.notices.lock().unwrap().iter().any(|n| n.contains("isn’t offered")) {
+        assert!(Instant::now() < deadline, "no notice for an unknown choice");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

@@ -35,6 +35,8 @@ pub enum Route {
     Thread(u64),
     /// Pair another computer.
     Pair,
+    /// A thread's settings: model, options, mode, access.
+    Settings(u64),
 }
 
 /// The open thread's timeline as the app holds it: the rows the core sent,
@@ -80,6 +82,8 @@ pub struct Store {
     pub routes: Signal<Vec<Route>>,
     pub timeline: Signal<TimelineView>,
     pub undo: Signal<Option<UndoOffer>>,
+    /// The open thread's composer.
+    pub composer: Signal<Option<ComposerState>>,
 }
 
 impl Store {
@@ -113,6 +117,7 @@ impl Store {
             routes: signal(vec![Route::Home]),
             timeline: signal(TimelineView::default()),
             undo: signal(None),
+            composer: signal(None),
         };
         match open_core() {
             Ok(core) => {
@@ -188,6 +193,14 @@ impl Store {
         });
 
         let store = *self;
+        let code = core.code_updates();
+        spawn(async move {
+            while let Some(update) = code.next().await {
+                store.apply_code(update);
+            }
+        });
+
+        let store = *self;
         let notices = core.notices();
         spawn(async move {
             while let Some(notice) = notices.next().await {
@@ -233,6 +246,7 @@ impl Store {
             core.close_timeline(previous);
         }
         self.timeline.set(TimelineView { thread: Some(thread), ..Default::default() });
+        self.composer.set(core.composer(thread));
         core.open_timeline(thread);
         let rows = core.timeline_rows(thread, 0, u32::MAX);
         if !rows.is_empty() {
@@ -249,6 +263,7 @@ impl Store {
         }
         if self.timeline.with_untracked(|t| t.thread == Some(thread)) {
             self.timeline.set(TimelineView::default());
+            self.composer.set(None);
         }
     }
 
@@ -292,6 +307,14 @@ impl Store {
             t.has_earlier = diff.has_earlier;
             t.from_cache = diff.from_cache;
         });
+    }
+
+    fn apply_code(&self, update: CodeUpdate) {
+        if let CodeUpdate::Composer(state) = update
+            && self.timeline.with_untracked(|t| t.thread == Some(state.thread))
+        {
+            self.composer.set(Some(state));
+        }
     }
 
     fn apply_threads(&self, diff: ThreadListDiff) {

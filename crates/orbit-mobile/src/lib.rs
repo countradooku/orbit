@@ -12,15 +12,20 @@
 //! GPUI are linked into the app.
 
 pub mod cache;
+pub mod code;
+pub mod composer;
 pub mod core;
 pub mod events;
 pub mod hosts;
+pub mod markdown;
 pub mod model;
 pub mod requests;
 
 pub use crate::core::{
     InboxUpdate, Notice, OrbitCore, PairLink, ThreadAction, new_cache_key, normalize_address, parse_pair_link,
 };
+pub use crate::code::CodeUpdate;
+pub use crate::composer::*;
 pub use crate::events::Subscription;
 pub use crate::hosts::{ConnectionProblem, HostRoute, HostSummary, host_route};
 pub use crate::model::*;

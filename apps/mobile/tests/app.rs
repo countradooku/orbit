@@ -294,3 +294,80 @@ fn an_orbit_pair_link_that_opens_the_app_fills_the_form() {
     app.send_url_scheme("orbit://pair?host=127.0.0.1:7841&code=ABCD-EFGH");
     wait(&mut app, "ABCD-EFGH");
 }
+
+/// The agent in `thread` starts a turn and keeps it running.
+fn start_turn(host: &Host, thread: ThreadId) {
+    use crossfire::BlockingTxTrait as _;
+    use orbit_core::provider::AgentEvent;
+    host.session(thread).send((thread, AgentEvent::TurnStarted { prompt: None })).unwrap();
+}
+
+/// `thread`'s items on the host.
+fn host_items(host: &Host, thread: ThreadId) -> Vec<Item> {
+    match call(&host.engine, Command::ReadTimeline { id: thread, after: None, limit: 0 }) {
+        Reply::Timeline { items, .. } => items,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn wait_on_host(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Opens `title` from the Threads tab.
+fn open_thread(app: &mut Headless, title: &str) {
+    app.press("Threads").unwrap();
+    wait(app, title);
+    app.press(&format!("label:{title}")).unwrap();
+}
+
+#[test]
+fn the_composer_continues_lists_queues_stops_and_changes_settings() {
+    let host = Host::start();
+    let busy = thread(&host.engine, "Busy one");
+    start_turn(&host, busy);
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    open_thread(&mut app, "Busy one");
+    wait(&mut app, "Hello from Busy one");
+
+    // A new line in a list starts the next item, as on the desktop.
+    app.type_text("id:composer-input", "- first\n").unwrap();
+    app.type_text("id:composer-input", "second").unwrap();
+    app.press("Send").unwrap();
+    // The turn runs: the message waits in the queue.
+    wait(&mut app, "Queued · 1");
+    wait_on_host("the queued message", || {
+        host_items(&host, busy)
+            .iter()
+            .any(|i| i.status == ItemStatus::Queued && matches!(&i.body, ItemBody::User(m) if m.text == "- first\n- second"))
+    });
+    app.press("Remove").unwrap();
+    app.wait_for_gone("Queued · 1", WAIT).unwrap_or_else(|e| panic!("{e}"));
+
+    // A photo from the system's picker goes with the next message.
+    app.on_pick(|_| vec![nsh_core::picker::PickedFile::new("shot.png", "image/png", nsh_core::ImageData::new(vec![137u8, 80, 78, 71]))]);
+    app.press("Photo").unwrap();
+    wait(&mut app, "shot.png");
+    app.type_text("id:composer-input", "See this").unwrap();
+    app.press("Send").unwrap();
+    wait_on_host("the message with its photo", || {
+        host_items(&host, busy).iter().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == "See this" && m.attachments.len() == 1))
+    });
+
+    // Stop, then Force stop once the agent hasn't stopped for a while.
+    app.press("Stop").unwrap();
+    wait(&mut app, "Force stop");
+    app.press("Force stop").unwrap();
+    app.wait_for_gone("Stop", WAIT).unwrap_or_else(|e| panic!("{e}"));
+
+    // The chips open the thread's settings; the host takes the change.
+    app.press("label:Thread settings").unwrap();
+    wait(&mut app, "Full access");
+    app.press("label:Full access").unwrap();
+    wait(&mut app, "label:Full access, selected");
+}

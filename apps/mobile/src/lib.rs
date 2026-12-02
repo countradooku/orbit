@@ -8,6 +8,7 @@
 //! and Computers (the paired hosts). Threads open as pages on a native
 //! navigation stack.
 
+pub mod composer;
 pub mod hosts;
 pub mod inbox;
 pub mod pair;
@@ -110,6 +111,7 @@ fn main_view() -> impl IntoElement {
                         Route::Home => home_page(),
                         Route::Thread(id) => thread_page(id),
                         Route::Pair => pair_page(),
+                        Route::Settings(id) => settings_page(id),
                     };
                     // The user went back natively: drop this page and those above.
                     page.on_dismiss(move || store.truncate(index.get_untracked()))
@@ -151,7 +153,15 @@ fn thread_page(id: u64) -> NavPage {
         .title(move || SharedString::from(title()))
         .hides_bottom_bar_when_pushed(true)
         .header(back_header(move || SharedString::from(title())))
-        .child(thread_view(id))
+        .child(view().flex_1().child(thread_view(id)).child(crate::composer::composer_bar(id)))
+}
+
+fn settings_page(id: u64) -> NavPage {
+    nav_page()
+        .title("Thread settings")
+        .hides_bottom_bar_when_pushed(true)
+        .header(back_header("Thread settings"))
+        .child(crate::composer::settings_view(id))
 }
 
 fn pair_page() -> NavPage {

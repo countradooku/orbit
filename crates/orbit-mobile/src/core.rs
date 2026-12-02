@@ -70,12 +70,14 @@ const TIMELINE_BUFFER: usize = 4096;
 const SMALL_BUFFER: usize = 256;
 
 /// What the app hears, one stream each.
-struct Events {
+pub(crate) struct Events {
     connection: Hub<ConnectionState>,
     threads: Hub<ThreadListDiff>,
     timelines: Hub<TimelineDiff>,
     inbox: Hub<InboxUpdate>,
     notices: Hub<Notice>,
+    /// The code surfaces' changes (`crate::code`).
+    pub(crate) code: Hub<crate::code::CodeUpdate>,
 }
 
 impl Events {
@@ -86,10 +88,11 @@ impl Events {
             timelines: Hub::new(TIMELINE_BUFFER),
             inbox: Hub::new(SMALL_BUFFER),
             notices: Hub::new(SMALL_BUFFER),
+            code: Hub::new(TIMELINE_BUFFER),
         }
     }
 
-    fn notice(&self, message: String) {
+    pub(crate) fn notice(&self, message: String) {
         self.notices.push(Notice { message });
     }
 
@@ -99,6 +102,7 @@ impl Events {
         self.timelines.close();
         self.inbox.close();
         self.notices.close();
+        self.code.close();
     }
 }
 
@@ -226,24 +230,24 @@ pub fn normalize_address(text: &str) -> Result<String, MobileError> {
 pub struct OrbitCore {
     /// Dropped with the core, from the app's thread: tasks stop with it.
     runtime: Option<tokio::runtime::Runtime>,
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
 }
 
-struct Inner {
-    handle: tokio::runtime::Handle,
+pub(crate) struct Inner {
+    pub(crate) handle: tokio::runtime::Handle,
     cache: Mutex<Cache>,
-    events: Events,
+    pub(crate) events: Events,
     shared: Mutex<Shared>,
 }
 
 #[derive(Default)]
-struct Shared {
-    host: Option<HostRecord>,
-    client: Option<RemoteClient>,
+pub(crate) struct Shared {
+    pub(crate) host: Option<HostRecord>,
+    pub(crate) client: Option<RemoteClient>,
     /// Bumped whenever the connection is replaced: work for an older one
     /// stops.
-    serial: u64,
-    view: View,
+    pub(crate) serial: u64,
+    pub(crate) view: View,
     /// Stopped retrying: the host doesn't know this device any more. The
     /// reason it gave.
     halted: Option<String>,
@@ -263,14 +267,14 @@ struct CachedList {
 }
 
 #[derive(Default)]
-struct View {
-    state: ClientState,
+pub(crate) struct View {
+    pub(crate) state: ClientState,
     rows: HashMap<u64, ThreadRow>,
     projects: Vec<ProjectRow>,
     /// The rows came from the cache and the host has not sent its own yet.
     from_cache: bool,
     /// Timelines the app shows.
-    open: HashSet<ThreadId>,
+    pub(crate) open: HashSet<ThreadId>,
     /// Cached rows of open timelines not loaded from the host yet.
     cached: HashMap<u64, Vec<TimelineRow>>,
     dirty_list: bool,
@@ -281,6 +285,8 @@ struct View {
     /// Per open timeline, each row's attempt and fold as last sent, so a
     /// retry that folds earlier rows sends them as updates.
     folds: HashMap<ThreadId, Vec<(u32, String)>>,
+    /// What the code surfaces last sent (`crate::code`).
+    pub(crate) code: crate::code::Sent,
 }
 
 /// What a batch produced for the streams, sent once the lock is released.
@@ -290,6 +296,7 @@ struct Out {
     threads: Option<ThreadListDiff>,
     timelines: Vec<TimelineDiff>,
     inbox: Option<Vec<InboxItem>>,
+    code: Vec<crate::code::CodeUpdate>,
 }
 
 impl Out {
@@ -308,6 +315,9 @@ impl Out {
         }
         for diff in self.timelines {
             events.timelines.push_or(diff, || inner.timeline_resync());
+        }
+        for update in self.code {
+            events.code.push(update);
         }
     }
 }
@@ -398,6 +408,13 @@ impl OrbitCore {
     /// Failures of what the user asked for, to show briefly.
     pub fn notices(&self) -> Arc<Subscription<Notice>> {
         self.inner.events.notices.subscribe(Vec::new())
+    }
+
+    /// The code surfaces' changes: open threads' composers, terminal
+    /// output, workflow runs, usage (see [`crate::code::CodeUpdate`]).
+    pub fn code_updates(&self) -> Arc<Subscription<crate::code::CodeUpdate>> {
+        let initial = crate::code::initial(&self.inner.lock().view);
+        self.inner.events.code.subscribe(initial)
     }
 
     // ── Hosts ────────────────────────────────────────────────────────────
@@ -712,6 +729,7 @@ impl OrbitCore {
             if shared.client.is_some() {
                 self.inner.fetch(&mut shared, id);
             }
+            out.code.extend(crate::code::refresh(&mut shared.view, id));
             // Opening it is reading it.
             if shared.view.state.threads.get(&id).is_some_and(|t| t.unread) {
                 let client = shared.client.clone();
@@ -920,7 +938,7 @@ fn incremental(view: &mut View, thread: ThreadId, changes: &[ItemChange]) -> Opt
 }
 
 impl Inner {
-    fn lock(&self) -> MutexGuard<'_, Shared> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -1067,6 +1085,7 @@ impl Inner {
             }
             out.connection = Some(connection_state(shared));
         }
+        crate::code::collect(&mut shared.view, &changes, &mut out.code);
         let view = &mut shared.view;
         for &thread in changes.loaded.iter().chain(&changes.earlier) {
             if view.open.contains(&thread) {
@@ -1139,6 +1158,7 @@ impl Inner {
         let inner = self.clone();
         self.handle.spawn(async move {
             let result = reply.await;
+            let mut composer = None;
             let diff = {
                 let mut shared = inner.lock();
                 if shared.serial != serial || !shared.view.open.contains(&thread) {
@@ -1149,6 +1169,7 @@ impl Inner {
                         if shared.view.state.finish_fetch_page(thread, page) {
                             shared.view.cached.remove(&thread.0);
                             shared.view.dirty_timelines.insert(thread);
+                            composer = crate::code::refresh(&mut shared.view, thread);
                             Some(reset_diff(&mut shared.view, thread))
                         } else {
                             None
@@ -1163,6 +1184,9 @@ impl Inner {
             };
             if let Some(diff) = diff {
                 inner.events.timelines.push_or(diff, || inner.timeline_resync());
+            }
+            if let Some(update) = composer {
+                inner.events.code.push(update);
             }
         });
     }
@@ -1189,6 +1213,27 @@ impl Inner {
                 inner.events.notice(format!("{failed}: {error}"));
             }
         });
+    }
+
+    /// Sends `command` on the current connection without waiting; a
+    /// failure reaches the notices as `failed: why`.
+    pub(crate) fn send_command(self: &Arc<Self>, command: Command, failed: &str) {
+        let client = self.lock().client.clone();
+        self.send(client, command, failed);
+    }
+
+    /// Sends `command` and waits for the host's reply, on any executor.
+    pub(crate) async fn ask(&self, command: Command) -> Result<Reply, MobileError> {
+        let reply = {
+            let shared = self.lock();
+            let client = shared.client.as_ref().ok_or_else(|| MobileError::host("Not connected to the computer."))?;
+            client.call(command)
+        };
+        match reply.await {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(message)) => Err(MobileError::host(message)),
+            Err(_) => Err(MobileError::host("The connection closed before the computer answered.")),
+        }
     }
 
     /// Writes what changed to the cache: at most every [`FLUSH_EVERY`],
