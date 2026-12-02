@@ -91,6 +91,9 @@ pub struct ShellPrefs {
     pub preview: crate::thread::browser::PreviewPrefs,
     /// Which kinds of note play their tone (`crate::sounds`).
     pub sound_kinds: crate::sounds::SoundPrefs,
+    /// What other machines may do through this one's host sign-in, by
+    /// machine (`crate::forge::hosts::Routing`).
+    pub pr_routing: Vec<(String, crate::forge::hosts::Routing)>,
 }
 
 /// Threads whose last visit is remembered.
@@ -247,6 +250,7 @@ impl Default for ShellPrefs {
             suggest_prompts: false,
             preview: Default::default(),
             sound_kinds: Default::default(),
+            pr_routing: Vec::new(),
         }
     }
 }

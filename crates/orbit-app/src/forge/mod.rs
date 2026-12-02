@@ -19,6 +19,7 @@ mod detail;
 pub mod drafts;
 mod edit;
 mod glyph;
+pub mod hosts;
 pub mod integrations;
 mod issues;
 pub mod links;
@@ -199,6 +200,9 @@ pub struct ForgeView {
     pub(crate) comment_page: u32,
     /// The pull request the merge method was last chosen for.
     method_for: Option<u64>,
+    /// Another machine that reads (or acts on) the project's host for
+    /// this one, which can't (pull request routing).
+    pub(crate) route: Option<RouteVia>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -294,6 +298,7 @@ impl ForgeView {
             older_comments: Vec::new(),
             comment_page: 0,
             method_for: None,
+            route: None,
             _subscriptions: subscriptions,
         }
     }
@@ -337,8 +342,56 @@ impl ForgeView {
         }
     }
 
+    /// Asks the machines this device routes pull requests through, in
+    /// turn, whether they can reach `repo`'s host; the first that can
+    /// serves the page.
+    fn try_route(&mut self, repo: ForgeRepo, cx: &mut Context<Self>) {
+        let machines: Vec<(String, String, hosts::Routing)> = self
+            .app
+            .read(cx)
+            .connected_hosts()
+            .into_iter()
+            .skip(1)
+            .map(|(id, name, _)| (id.clone(), name, hosts::routing(&id, cx)))
+            .filter(|(_, _, r)| *r != hosts::Routing::Off)
+            .collect();
+        if machines.is_empty() {
+            return;
+        }
+        let asks: Vec<(String, String, bool, Task<Result<Reply, String>>)> = machines
+            .into_iter()
+            .map(|(id, name, r)| {
+                let command = Command::ForgeOnRepo { repo: Box::new(repo.clone()), command: Box::new(ForgeCommand::Info { project: ProjectId(0) }) };
+                let task = self.app.update(cx, |app, cx| app.call_on(&id, command, cx));
+                (id, name, r == hosts::Routing::ReadWrite, task)
+            })
+            .collect();
+        cx.spawn(async move |this, cx| {
+            for (id, name, write, task) in asks {
+                if let Ok(Reply::Forge(ForgeReply::Info(info))) = task.await
+                    && let ForgeAuth::Ready { account } = info.auth
+                {
+                    let _ = this.update(cx, |this, cx| {
+                        this.route = Some(RouteVia { host: id, label: name.clone(), repo: repo.clone(), write });
+                        if let Some(i) = this.info.value.as_mut() {
+                            i.auth = ForgeAuth::Ready { account: if account.is_empty() { format!("via {name}") } else { format!("{account} via {name}") } };
+                        }
+                        match this.page {
+                            Page::PullRequests => this.load_prs(true, cx),
+                            Page::Issues => this.load_issues(true, cx),
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Clears everything and loads the project's host from scratch.
     fn reset(&mut self, cx: &mut Context<Self>) {
+        self.route = None;
         self.info.clear();
         self.prs.clear();
         self.pr.clear();
@@ -378,6 +431,15 @@ impl ForgeView {
     // ── Loading ──────────────────────────────────────────────────────────
 
     fn call(&self, command: ForgeCommand, cx: &mut Context<Self>) -> Task<Result<Reply, String>> {
+        if let Some(route) = &self.route
+            && !matches!(command, ForgeCommand::Info { .. } | ForgeCommand::Issues { .. } | ForgeCommand::ListIssues { .. } | ForgeCommand::Issue { .. })
+        {
+            if !route.write && changes_host(&command) {
+                return Task::ready(Err(format!("{} lets this machine read pull requests only (Settings › Source control › Pull request routing).", route.label)));
+            }
+            let (id, repo) = (route.host.clone(), route.repo.clone());
+            return self.app.update(cx, |app, cx| app.call_on(&id, Command::ForgeOnRepo { repo: Box::new(repo), command: Box::new(command) }, cx));
+        }
         self.app.update(cx, |app, cx| app.call(Command::Forge(command), cx))
     }
 
@@ -392,6 +454,14 @@ impl ForgeView {
             });
             let _ = this.update(cx, |this, cx| {
                 if this.info.finish(generation, result) {
+                    // This machine can't reach the host: try the machines it
+                    // routes pull requests through.
+                    if let Some(info) = &this.info.value
+                        && !matches!(info.auth, ForgeAuth::Ready { .. })
+                        && let Some(repo) = info.repo.clone()
+                    {
+                        this.try_route(repo, cx);
+                    }
                     if let Some(info) = &this.info.value {
                         // Default to the project's own tracker.
                         if this.tracker.is_forge() {
@@ -1286,6 +1356,37 @@ impl ForgeView {
         };
         Some(element.into_any_element())
     }
+}
+
+/// A machine that reaches the project's host for this one.
+#[derive(Clone, Debug)]
+pub(crate) struct RouteVia {
+    pub host: String,
+    pub label: String,
+    pub repo: ForgeRepo,
+    /// It may act (merge, comment, review), not only read.
+    pub write: bool,
+}
+
+/// Commands that change something on the host.
+pub(crate) fn changes_host(command: &ForgeCommand) -> bool {
+    !matches!(
+        command,
+        ForgeCommand::Info { .. }
+            | ForgeCommand::PullRequests { .. }
+            | ForgeCommand::ListPullRequests { .. }
+            | ForgeCommand::PullRequestCounts { .. }
+            | ForgeCommand::PullRequest { .. }
+            | ForgeCommand::PullRequestDiff { .. }
+            | ForgeCommand::CommitDiff { .. }
+            | ForgeCommand::CheckLog { .. }
+            | ForgeCommand::Candidates { .. }
+            | ForgeCommand::Issues { .. }
+            | ForgeCommand::ListIssues { .. }
+            | ForgeCommand::Issue { .. }
+            | ForgeCommand::IssueComments { .. }
+            | ForgeCommand::ReviewGuide { .. }
+    )
 }
 
 /// The busy label of a state change, for its spinner and error title.

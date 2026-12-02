@@ -1781,7 +1781,9 @@ impl IntegrationSettings {
             h.token = h.token.trim().to_owned();
             h.email = h.email.trim().to_owned();
         }
-        self.hosts.retain(|h| !h.host.is_empty() && *h != HostSettings { kind: h.kind, host: h.host.clone(), ..Default::default() });
+        self.hosts.retain(|h| !h.host.is_empty());
+        let mut seen = std::collections::HashSet::new();
+        self.hosts.retain(|h| seen.insert((h.kind, h.host.clone())));
         for a in self.linear_accounts.iter_mut().chain(self.jira_sites.iter_mut()) {
             a.id = a.id.trim().to_owned();
             a.name = a.name.trim().to_owned();
@@ -1925,7 +1927,7 @@ mod tests {
         i.host_mut(ForgeKind::Gitea, " Codeberg.org/ ").token = " tok-SECRET ".into();
         i.host_mut(ForgeKind::GitHub, "github.com");
         let i = i.sanitized();
-        assert_eq!(i.hosts.len(), 1, "a host with nothing set is dropped");
+        assert_eq!(i.hosts.len(), 2, "a host added by hand stays, to say its kind");
         assert_eq!((i.hosts[0].host.as_str(), i.hosts[0].token.as_str()), ("codeberg.org", "tok-SECRET"));
         assert!(i.host(ForgeKind::Gitea, "codeberg.org").is_some());
         assert!(!format!("{i:?}").contains("SECRET"));

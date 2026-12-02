@@ -53,6 +53,12 @@ pub struct SourceControl {
 
 impl Global for SourceControl {}
 
+impl SourceControl {
+    pub fn app(&self) -> Entity<AppState> {
+        self.app.clone()
+    }
+}
+
 pub fn init(app: Entity<AppState>, cx: &mut App) {
     cx.set_global(SourceControl { app, current: SourceControlSettings::default(), save: None, samples: HashMap::new(), scan: None });
     reload(cx);
@@ -156,7 +162,7 @@ fn rescan(cx: &mut App) {
 
 // ── The page ─────────────────────────────────────────────────────────────
 
-pub fn page(_: &Entity<AppState>, cx: &mut App) -> SettingPage {
+pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
     let text = get(cx).text.clone();
     let api = text.backend != TextBackend::Agent;
     let custom = text.style == WritingStyle::Custom;
@@ -187,6 +193,7 @@ pub fn page(_: &Entity<AppState>, cx: &mut App) -> SettingPage {
                  People’s trailers stay.",
             )
             .keywords(["co-authored-by", "credits", "merge", "squash", "trailer"]),
+            super::hosts::merge_method_item(),
         ]),
         SettingGroup::new().title("Hosts").item(
             SettingItem::new("Detected hosts", SettingField::render(|_, _, cx| hosts(cx)))
@@ -194,6 +201,9 @@ pub fn page(_: &Entity<AppState>, cx: &mut App) -> SettingPage {
                 .description("Where your projects’ remotes live, and whether the host’s CLI is installed and signed in.")
                 .keywords(["github", "gitlab", "gh", "glab", "rescan", "detect", "sign in"]),
         ),
+    ])
+    .groups(host_sections(app, cx))
+    .groups([
         SettingGroup::new().title("Text generation").items(
             [
                 SettingItem::new("Written by", backend_field())
@@ -251,7 +261,20 @@ pub fn page(_: &Entity<AppState>, cx: &mut App) -> SettingPage {
             .description("Fill in the repository’s pull request template when it has one.")
             .keywords(["template", "pull request", "pr"]),
         ]),
+        super::hosts::generators_group(cx),
     ])
+}
+
+/// Per-host settings, adding a host, and pull request routing.
+fn host_sections(app: &Entity<AppState>, cx: &App) -> Vec<SettingGroup> {
+    let scan = match &cx.global::<SourceControl>().scan {
+        Some(Scan::Found(hosts)) => hosts.clone(),
+        _ => Vec::new(),
+    };
+    let mut groups = super::hosts::host_groups(&scan, cx);
+    groups.push(super::hosts::add_group());
+    groups.extend(super::hosts::routing_group(app, cx));
+    groups
 }
 
 /// A task's own model, with Test and its last sample under it.
