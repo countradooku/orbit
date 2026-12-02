@@ -306,6 +306,17 @@ fn main() {
         item(1, ItemBody::User(UserMessage { text: "The release script keeps going after a failed build. Make it stop at the first error.".into(), ..Default::default() })),
         item(1, ItemBody::Assistant { text: "Added `set -euo pipefail` and a trap that prints the failing step. A failed build now stops the release before anything is tagged.".into() }),
         item(1, ItemBody::TurnEnd(TurnSummary { duration_ms: 31_000, ..Default::default() })),
+        // Lifecycle rows, steer badges, a chat bot's message and an empty
+        // reply (the timeline's dividers and labels).
+        item(1, ItemBody::Lifecycle(Lifecycle::ForkedInto { thread: ThreadId(1), title: "Make the release script fail fast (fork)".into() })),
+        item(1, ItemBody::Notice { level: NoticeLevel::Info, text: "Sent via Slack by ana".into() }),
+        item(2, ItemBody::User(UserMessage { text: "Also run /review on the trap before tagging.".into(), ..Default::default() })),
+        item(2, tool(ToolKind::Command, "Bash", "bash scripts/release.sh --dry-run", "ok\n", vec![])),
+        item(2, ItemBody::Lifecycle(Lifecycle::Compacted { before: 27_445, after: 1_192, auto: true })),
+        item(2, ItemBody::Lifecycle(Lifecycle::FromQueue)),
+        item(2, ItemBody::User(UserMessage { text: "Keep the dry run quiet.".into(), steer: true, ..Default::default() })),
+        item(2, tool(ToolKind::Read, "Read", "scripts/release.sh", "", vec![])),
+        item(2, ItemBody::TurnEnd(TurnSummary { duration_ms: 9_000, ..Default::default() })),
     ];
     for item in codex_items {
         store.commit(Event::ItemUpserted { thread: codex.id, item: Box::new(item) }).unwrap();
