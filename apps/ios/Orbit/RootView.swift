@@ -26,11 +26,11 @@ struct RootView: View {
                 NavigationStack { PairView() }
             } else {
                 TabView(selection: $tab) {
-                    NavigationStack { InboxView() }
+                    NavigationStack { InboxView().threadDestination() }
                         .tabItem { Label("Inbox", systemImage: "tray.full") }
                         .badge(model.inbox.count)
                         .tag(HomeTab.inbox)
-                    NavigationStack { ThreadsView() }
+                    NavigationStack { ThreadsView().threadDestination() }
                         .tabItem { Label("Threads", systemImage: "bubble.left.and.bubble.right") }
                         .tag(HomeTab.threads)
                     NavigationStack { HostsView() }
@@ -142,6 +142,15 @@ struct ToastView: View {
             .transition(.move(edge: .bottom).combined(with: .opacity))
             .id(toast.id)
             .accessibilityElement(children: .combine)
+        }
+    }
+}
+
+extension View {
+    /// Opens a thread's timeline from any list.
+    func threadDestination() -> some View {
+        navigationDestination(for: ThreadRoute.self) { route in
+            ThreadView(id: route.id)
         }
     }
 }

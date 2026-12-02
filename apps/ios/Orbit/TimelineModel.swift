@@ -74,6 +74,9 @@ final class TimelineModel {
         if diff.reset {
             loadingEarlier = false
             reset(ids: core?.timelineIds(thread: thread) ?? [])
+            // The newest rows are the ones on screen: read them now so the
+            // cells there don't wait to reappear.
+            if !ids.isEmpty { load(around: ids.count - 1) }
             return
         }
         for change in diff.changes {

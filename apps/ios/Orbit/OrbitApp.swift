@@ -17,6 +17,8 @@ struct OrbitApp: App {
         WindowGroup {
             RootView()
                 .environment(model)
+                // A scanned pairing QR code or an `orbit://pair` link.
+                .onOpenURL { model.open(url: $0) }
         }
         .onChange(of: scenePhase) { _, phase in
             // No connection while in the background: nothing polls, and the
