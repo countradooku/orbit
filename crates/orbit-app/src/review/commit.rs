@@ -267,6 +267,7 @@ fn dialog(app: Entity<AppState>, thread: ThreadId, context: String, status: GitS
                     paths: commit_paths(&status.files, &skipped),
                     branch: new_branch,
                     push: choices.push.get(),
+                    expected: status.branch.clone(),
                     context: context.clone(),
                 };
                 if on_default && plan.branch.is_none() {
@@ -290,6 +291,9 @@ struct Plan {
     paths: Vec<String>,
     branch: Option<String>,
     push: bool,
+    /// The branch the dialog showed: nothing is committed or pushed if the
+    /// checkout has moved off it since.
+    expected: Option<String>,
     context: String,
 }
 
@@ -351,7 +355,7 @@ fn run(app: Entity<AppState>, plan: Plan, after: AfterGit, window: &mut Window, 
 }
 
 fn commit(app: Entity<AppState>, plan: Plan, after: AfterGit, window: &mut Window, cx: &mut App) {
-    let command = GitCommand::Commit { thread: plan.thread, message: plan.message, paths: plan.paths, branch: plan.branch.clone(), push: plan.push };
+    let command = GitCommand::Commit { thread: plan.thread, message: plan.message, paths: plan.paths, branch: plan.branch.clone(), push: plan.push, expected: plan.expected };
     let task = app.update(cx, |app, cx| app.call(Command::Git(command), cx));
     // The ship pill shows the progress; this says how it ended.
     crate::forge::activity::track(&app, plan.thread, cx);

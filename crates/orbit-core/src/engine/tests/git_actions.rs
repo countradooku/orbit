@@ -73,6 +73,7 @@ fn chosen_files_commit_on_a_new_branch_and_push_with_progress() {
         paths: vec!["keep.txt".into(), "README.md".into()],
         branch: Some("orbit/keep".into()),
         push: true,
+        expected: None,
     };
     assert_eq!(git_call(&h, commit), Ok(Reply::Text("origin/orbit/keep".into())));
     assert_eq!(git(&work, &["branch", "--show-current"]), "orbit/keep");
@@ -88,7 +89,7 @@ fn chosen_files_commit_on_a_new_branch_and_push_with_progress() {
     assert!(progress.finished_ms >= progress.started_ms);
 
     // A bad branch name fails before anything changes, and says so.
-    let bad = GitCommand::Commit { thread, message: "x".into(), paths: vec!["later.txt".into()], branch: Some("no..dots".into()), push: false };
+    let bad = GitCommand::Commit { thread, message: "x".into(), paths: vec!["later.txt".into()], branch: Some("no..dots".into()), push: false, expected: None };
     let err = git_call(&h, bad).unwrap_err();
     assert!(err.contains("isn’t a valid branch name"), "{err}");
     let Ok(Reply::Git(GitReply::Progress(Some(progress)))) = git_call(&h, GitCommand::Progress { thread }) else { panic!() };
@@ -104,7 +105,7 @@ fn a_failed_commit_on_a_new_branch_leaves_the_checkout_as_it_was() {
     let (_, thread) = project_thread(&h, &work);
     // README.md hasn't changed, so there is nothing of it to commit.
     let commit =
-        GitCommand::Commit { thread, message: "Nothing".into(), paths: vec!["README.md".into()], branch: Some("orbit/empty".into()), push: false };
+        GitCommand::Commit { thread, message: "Nothing".into(), paths: vec!["README.md".into()], branch: Some("orbit/empty".into()), push: false, expected: None };
     assert!(git_call(&h, commit).is_err());
     assert_eq!(git(&work, &["branch", "--show-current"]), "main", "back on the branch it was on");
     assert_eq!(git(&work, &["branch", "--list", "orbit/empty"]), "", "the empty branch is gone");
@@ -176,7 +177,7 @@ fn pull_fast_forwards_and_sync_rebases_then_pushes() {
     git(&work, &["commit", "-q", "-m", "ours"]);
     let pull = git_call(&h, GitCommand::Pull { thread }).unwrap_err();
     assert!(pull.contains("pull"), "a fast-forward-only pull refuses diverged branches: {pull}");
-    assert_eq!(git_call(&h, GitCommand::Sync { thread }), Ok(Reply::Text("origin/main".into())));
+    assert_eq!(git_call(&h, GitCommand::Sync { thread, expected: None }), Ok(Reply::Text("origin/main".into())));
     assert_eq!(git(&bare, &["log", "--format=%s", "-3", "main"]), "ours\ntheirs 2\ntheirs");
 
     // Sync onto conflicting commits changes nothing, instead of stopping
@@ -188,7 +189,7 @@ fn pull_fast_forwards_and_sync_rebases_then_pushes() {
     std::fs::write(work.join("README.md"), "ours\n").unwrap();
     git(&work, &["commit", "-q", "-am", "our readme"]);
     let head = git(&work, &["rev-parse", "HEAD"]);
-    let err = git_call(&h, GitCommand::Sync { thread }).unwrap_err();
+    let err = git_call(&h, GitCommand::Sync { thread, expected: None }).unwrap_err();
     assert!(err.contains("conflict"), "{err}");
     assert_eq!(git(&work, &["rev-parse", "HEAD"]), head);
     assert_eq!(git(&work, &["branch", "--show-current"]), "main", "not left mid-rebase");
@@ -198,7 +199,7 @@ fn pull_fast_forwards_and_sync_rebases_then_pushes() {
     // Publish a branch the remote doesn't have yet.
     git(&work, &["switch", "-q", "-c", "fresh"]);
     assert!(git_call(&h, GitCommand::Pull { thread }).unwrap_err().contains("publish it first"));
-    assert_eq!(git_call(&h, GitCommand::Publish { thread }), Ok(Reply::Text("origin/fresh".into())));
+    assert_eq!(git_call(&h, GitCommand::Publish { thread, expected: None }), Ok(Reply::Text("origin/fresh".into())));
     assert_eq!(git(&work, &["rev-parse", "--abbrev-ref", "@{upstream}"]), "origin/fresh");
 }
 
@@ -265,4 +266,99 @@ fn a_pull_request_the_agent_opens_is_linked_to_its_thread() {
     };
     assert!(states.is_empty());
     h.wait("the unlink", |h| h.thread(thread).links.is_empty());
+}
+
+#[test]
+fn a_confirmed_branch_that_is_no_longer_checked_out_changes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = repo_with_remote(tmp.path());
+    let bare = tmp.path().join("origin.git");
+    let h = Harness::new();
+    let (_, thread) = project_thread(&h, &work);
+    // The dialog showed `main`; the checkout moved to `other` since.
+    git(&work, &["switch", "-q", "-c", "other"]);
+    git(&work, &["push", "-q", "-u", "origin", "other"]);
+    std::fs::write(work.join("new.txt"), "new\n").unwrap();
+    let commit = GitCommand::Commit {
+        thread,
+        message: "On main".into(),
+        paths: vec![],
+        branch: None,
+        push: true,
+        expected: Some("main".into()),
+    };
+    let err = git_call(&h, commit).unwrap_err();
+    assert!(err.contains("main is no longer checked out"), "{err}");
+    assert_eq!(git(&work, &["log", "--format=%s", "-1"]), "init", "nothing committed");
+    assert_eq!(git(&work, &["status", "--porcelain"]), "?? new.txt");
+    let err = git_call(&h, GitCommand::Sync { thread, expected: Some("main".into()) }).unwrap_err();
+    assert!(err.contains("nothing was changed"), "{err}");
+    let err = git_call(&h, GitCommand::Publish { thread, expected: Some("main".into()) }).unwrap_err();
+    assert!(err.contains("nothing was changed"), "{err}");
+    assert_eq!(git(&bare, &["log", "--format=%s", "-1", "other"]), "init");
+    // On the branch it expects, the same commit goes through.
+    let commit = GitCommand::Commit {
+        thread,
+        message: "On other".into(),
+        paths: vec![],
+        branch: None,
+        push: true,
+        expected: Some("other".into()),
+    };
+    assert_eq!(git_call(&h, commit), Ok(Reply::Text("origin/other".into())));
+    assert_eq!(git(&bare, &["log", "--format=%s", "-1", "other"]), "On other");
+}
+
+#[test]
+fn a_named_branch_is_pushed_by_name_not_whatever_is_checked_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = repo_with_remote(tmp.path());
+    let bare = tmp.path().join("origin.git");
+    std::fs::write(work.join("main.txt"), "main\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "on main"]);
+    // The checkout moves to `other`, with a commit of its own.
+    git(&work, &["switch", "-q", "-c", "other"]);
+    git(&work, &["push", "-q", "-u", "origin", "other"]);
+    std::fs::write(work.join("other.txt"), "other\n").unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "on other"]);
+
+    let client = crate::git::Git::new(crate::git::GitConfig::new(tmp.path().join("data")));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let pushed = runtime.block_on(client.push_branch_with(&work, Some("main"), &mut |_| {})).unwrap();
+    assert_eq!((pushed.remote.as_str(), pushed.branch.as_str()), ("origin", "main"));
+    assert_eq!(git(&bare, &["log", "--format=%s", "-1", "main"]), "on main");
+    assert_eq!(git(&bare, &["log", "--format=%s", "-1", "other"]), "on main", "the checked-out branch stays unpushed");
+}
+
+#[test]
+fn committing_on_a_new_branch_waits_for_a_thread_working_in_the_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = repo_with_remote(tmp.path());
+    let mut h = Harness::new();
+    let (project, thread) = project_thread(&h, &work);
+    let Reply::Thread(busy) = h.call(Command::CreateThread { project: Some(project), config: ThreadConfig::default(), worktree: false })
+    else {
+        panic!()
+    };
+    h.send(busy, "slow");
+    h.wait("running", |h| h.thread(busy).status == ThreadStatus::Running);
+    std::fs::write(work.join("new.txt"), "new\n").unwrap();
+    let commit = GitCommand::Commit {
+        thread,
+        message: "Branch it".into(),
+        paths: vec![],
+        branch: Some("orbit/new".into()),
+        push: false,
+        expected: Some("main".into()),
+    };
+    let err = git_call(&h, commit.clone()).unwrap_err();
+    assert!(err.contains("is working in this checkout"), "{err}");
+    assert_eq!(git(&work, &["branch", "--show-current"]), "main");
+    h.call(Command::Interrupt { thread: busy });
+    h.wait("stopped", |h| !h.thread(busy).status.is_busy());
+    std::thread::sleep(Duration::from_millis(100));
+    git_call(&h, commit).unwrap();
+    assert_eq!(git(&work, &["branch", "--show-current"]), "orbit/new");
 }

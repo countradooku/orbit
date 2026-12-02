@@ -274,24 +274,24 @@ fn repository_hooks_run_only_when_approved() {
     let git_call = |h: &Harness, command: GitCommand| h.engine.call(Command::Git(command)).recv().unwrap();
 
     // A failing pre-commit hook doesn't stop Orbit's commit: it never runs.
-    let commit = GitCommand::Commit { thread: id, message: "add".into(), paths: vec![], branch: None, push: false };
+    let commit = GitCommand::Commit { thread: id, message: "add".into(), paths: vec![], branch: None, push: false, expected: None };
     git_call(&h, commit).unwrap();
 
-    let refused = git_call(&h, GitCommand::Publish { thread: id }).unwrap_err();
+    let refused = git_call(&h, GitCommand::Publish { thread: id, expected: None }).unwrap_err();
     assert!(is_hook_refusal(&refused), "{refused}");
     assert!(!ran.exists());
     let Ok(Reply::Git(GitReply::Hooks(hooks))) = git_call(&h, GitCommand::Hooks { thread: id }) else { panic!() };
     assert_eq!(hooks.len(), 1);
     assert!(!hooks[0].approved && hooks[0].contents.contains("touch"));
     threads(&h, ThreadsCommand::ApproveHook { thread: id, hook: "pre-push".into(), digest: hooks[0].digest.clone(), approve: true }).unwrap();
-    git_call(&h, GitCommand::Publish { thread: id }).unwrap();
+    git_call(&h, GitCommand::Publish { thread: id, expected: None }).unwrap();
     assert!(ran.exists(), "the approved hook ran");
 
     // A changed hook asks again.
     hook("pre-push", "#!/bin/sh\necho changed\n");
     std::fs::write(repo.join("more.txt"), "y\n").unwrap();
-    git_call(&h, GitCommand::Commit { thread: id, message: "more".into(), paths: vec![], branch: None, push: false }).unwrap();
-    assert!(is_hook_refusal(&git_call(&h, GitCommand::Sync { thread: id }).unwrap_err()));
+    git_call(&h, GitCommand::Commit { thread: id, message: "more".into(), paths: vec![], branch: None, push: false, expected: None }).unwrap();
+    assert!(is_hook_refusal(&git_call(&h, GitCommand::Sync { thread: id, expected: None }).unwrap_err()));
     h.wait("idle", |_| true);
 }
 
