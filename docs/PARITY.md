@@ -15,15 +15,15 @@ Every user-facing T3 Code feature from `docs/research/t3code.md` §1, one row ea
 The table is computed from the rows by `scripts/parity-summary.sh` (run it after changing a row; `--check` fails when it is stale).
 
 <!-- summary:start -->
-623 feature rows (sections A to D).
+625 feature rows (sections A to D).
 
 | Status | Rows | P0 | P1 | P2 |
 |---|---:|---:|---:|---:|
 | Done | 301 | 57 | 198 | 46 |
-| Partial | 66 | 0 | 2 | 64 |
+| Partial | 68 | 0 | 2 | 66 |
 | Missing | 243 | 0 | 0 | 243 |
 | N/A | 13 | 0 | 0 | 13 |
-| **Total** | **623** | **57** | **200** | **366** |
+| **Total** | **625** | **57** | **200** | **368** |
 <!-- summary:end -->
 
 Where the gaps are (2026-11-30):
@@ -308,6 +308,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Mermaid diagrams | web/components/ChatMarkdown.tsx | Missing | | | P2 |
 | Tables, details, toggling task lists, heading anchors | web/components/ChatMarkdown.tsx | Partial | app/thread/rows.rs:189 | Tables render; task lists are read-only. | P2 |
 | File links open in an in-app viewer (read-only outside the workspace, "not found on {machine}") | web/components/ChatMarkdown.tsx | Done | app/thread/file_links.rs, app/files/viewer.rs | Links to files in the thread's folder (relative, absolute or file://, with #L42 or :42) open the in-app viewer at the line; files outside open with the system. | P1 |
+| File paths in inline code (Markdown and raw HTML `<code>`) shown as file chips and found by Find in thread | web/components/ChatMarkdown.tsx, sh/threadFindText.ts | Partial | app/thread/find.rs (`searchable`), app/thread/file_links.rs | Find in thread searches a reply as gpui-component's Markdown view renders it (`rendered_text`), and Markdown links to files open in the viewer. Inline code paths are not chips yet, from Markdown or from raw `<code>`, so there is no chip label for Find to miss (T3 7edc88f3). Missing: the chips themselves, which come with Orbit's own Markdown preparation crate (orbit-markdown, not on this branch); when they land, index the chip label and skip `<code>` inside links. | P2 |
 | Thread links as chips; context menu on external links | web/components/MarkdownThreadLink.tsx | Missing | | | P2 |
 | PR links can be linked or unlinked from the thread | web/components/ChatMarkdown.tsx | Missing | | | P2 |
 | Inline images, audio, media gallery | web/components/chat/markdownImageGallery.ts | Missing | | | P2 |
@@ -688,6 +689,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Webhook options (HMAC check, filters, `{{body.x}}` templates, dedupe, coalesce, delivery log, token rotation) | srv/scheduledTasks/* | Missing | | | P2 |
 | Relay holds webhook deliveries while the environment is offline | ct/scheduledTask.ts | N/A | | Depends on T3 Connect's hosted relay. | P2 |
 | Run now, enable / pause, last and next run status | web/components/settings/ScheduledTasksSettings.tsx | Done | app/automations/mod.rs:338, app/automations/history.rs:1 | Pause switch, last outcome, next run; detail has Run now, Resume, next 5 runs, history linked to threads. | P2 |
+| Base branch picker for a scheduled task's worktree (closes, and stays closed, when the host disconnects) | web/components/WorktreeBaseBranchPicker.tsx | Partial | core/engine/automations.rs:527, app/automations/editor.rs | A run in a new worktree starts from the project's base branch (`start_thread` with a worktree); there is no per-task base-branch picker, so T3's reopen-after-reconnect bug can't happen (T3 fc20fd8a). Missing: a base branch kept on `AutomationSpec`, which changes how the automation log is encoded on disk and needs a format migration decided first. | P2 |
 
 ### Open in editor
 
