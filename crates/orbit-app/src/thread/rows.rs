@@ -1183,6 +1183,12 @@ fn render_assistant(
                     .separator()
                     .item(PopupMenuItem::new("Fork from here").on_click(move |_, window, cx| {
                         let _ = fork.update(cx, |this, cx| this.fork_at(id, window, cx));
+                    }))
+                    .item(PopupMenuItem::new("Fork from here with a summary").on_click({
+                        let fork = weak.clone();
+                        move |_, window, cx| {
+                            let _ = fork.update(cx, |this, cx| this.fork_with(Some(id), ForkStrategy::Handoff, window, cx));
+                        }
                     }));
                 link_items(menu, &weak, &links, cx)
             }
@@ -1642,6 +1648,10 @@ fn render_lifecycle(weak: &WeakEntity<ThreadView>, id: ItemId, lifecycle: &Lifec
         Lifecycle::ForkedInto { thread, .. } => (Icon::new(Lucide::GitFork), lifecycle.label().into(), Some(*thread)),
         Lifecycle::Compacted { .. } => (Icon::new(Lucide::ListCollapse), lifecycle.label().into(), None),
         Lifecycle::FromQueue => return div().into_any_element(),
+        Lifecycle::MergedFrom { thread, .. } | Lifecycle::MergedInto { thread, .. } => {
+            (Icon::new(Lucide::GitMerge), lifecycle.label().into(), Some(*thread))
+        }
+        Lifecycle::MovedProject { .. } => (Icon::new(Lucide::FolderInput), lifecycle.label().into(), None),
     };
     h_flex()
         .pt_4()

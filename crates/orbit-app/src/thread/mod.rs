@@ -29,6 +29,7 @@ mod history;
 mod inspector;
 mod jump;
 mod message_edit;
+mod missing;
 mod minimap;
 pub(crate) mod panels;
 mod plan_menu;
@@ -1199,9 +1200,18 @@ impl ThreadView {
         Composer::append_to_draft(&self.composer, &transcript::quote(&text), window, cx);
     }
 
-    /// A new thread with the history up to `item`, opened when ready.
+    /// A new thread with the history up to `item`, opened when ready: the
+    /// provider's own fork when it has one, else a summary. A running thread
+    /// forks too, without its running turn.
     pub(crate) fn fork_at(&mut self, item: ItemId, window: &mut Window, cx: &mut Context<Self>) {
-        let task = self.app.update(cx, |app, cx| app.call(Command::ForkThread { id: self.id, at: item }, cx));
+        self.fork_with(Some(item), ForkStrategy::Auto, window, cx);
+    }
+
+    /// [`Self::fork_at`] with a chosen strategy (`at`: `None` is the newest
+    /// finished point).
+    pub(crate) fn fork_with(&mut self, at: Option<ItemId>, strategy: ForkStrategy, window: &mut Window, cx: &mut Context<Self>) {
+        let command = Command::Threads(ThreadsCommand::Fork { thread: self.id, at, strategy });
+        let task = self.app.update(cx, |app, cx| app.call(command, cx));
         cx.spawn_in(window, async move |this, cx| match task.await {
             Ok(Reply::Thread(fork)) => {
                 let _ = this.update(cx, |_, cx| cx.emit(ThreadViewEvent::Open(fork)));
@@ -1700,6 +1710,12 @@ impl ThreadView {
 
     fn render_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let thread = self.thread(cx)?.clone();
+        // A folder that is gone comes first: nothing runs until it's sorted.
+        let missing = self.app.read(cx).state().live.get(&self.id).and_then(|l| l.missing_folder.clone());
+        if let Some(folder) = missing {
+            let app = self.app.clone();
+            return Some(missing::render(&thread, &folder, &app, cx));
+        }
         let Some(banner) = banners::banner(&thread.status, self.stop_requested.map(|at| at.elapsed())) else {
             return self.render_cache_chip(&thread, cx);
         };

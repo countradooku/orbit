@@ -1128,6 +1128,10 @@ impl Workspace {
         }
     }
 
+    fn open_thread_action(&mut self, action: &crate::actions::OpenThread, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Route::Thread(ThreadId(action.thread)), window, cx);
+    }
+
     fn open_thread_beside(&mut self, action: &OpenThreadBeside, window: &mut Window, cx: &mut Context<Self>) {
         self.open_beside(ThreadId(action.thread), window, cx);
     }
@@ -2000,6 +2004,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::archive_thread))
             .on_action(cx.listener(Self::open_beside_action))
             .on_action(cx.listener(Self::open_thread_beside))
+            .on_action(cx.listener(Self::open_thread_action))
             .on_action(cx.listener(Self::close_tile))
             .on_action(cx.listener(Self::close_other_tiles))
             .on_action(cx.listener(Self::reopen_closed_view))

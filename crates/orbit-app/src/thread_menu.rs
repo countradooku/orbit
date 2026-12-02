@@ -124,8 +124,12 @@ pub fn parse_preset(text: &str) -> Option<SnoozePreset> {
     preset.is_valid().then_some(preset)
 }
 
-/// "until 18:00" today, "until Tue 09:00" within the week, the date after.
+/// "until 18:00" today, "until Tue 09:00" within the week, the date after;
+/// "until woken" for an indefinite snooze.
 pub fn until_label(until_ms: u64) -> String {
+    if until_ms == SNOOZE_INDEFINITELY {
+        return "until woken".into();
+    }
     let Some(at) = Local.timestamp_millis_opt(until_ms as i64).single() else { return String::new() };
     let days = (at.date_naive() - Local::now().date_naive()).num_days();
     if days == 0 {
@@ -451,10 +455,116 @@ fn patch_one(app: &Entity<AppState>, id: ThreadId, change: ThreadPatch, window: 
 /// What to share for a thread: its pull request's address when it has
 /// one, otherwise its `orbit://` link.
 pub fn reference(thread: &Thread) -> String {
-    match thread.links.iter().find(|l| l.kind == LinkKind::PullRequest) {
-        Some(link) => link.url.clone(),
-        None => format!("orbit://thread/{}", thread.id),
+    match pull_request_url(thread) {
+        Some(url) => url.to_owned(),
+        None => thread_link(thread.id),
     }
+}
+
+/// The thread's own `orbit://` link.
+pub fn thread_link(thread: ThreadId) -> String {
+    format!("orbit://thread/{thread}")
+}
+
+/// The address of the thread's pull request, when one is linked.
+pub fn pull_request_url(thread: &Thread) -> Option<&str> {
+    thread.links.iter().find(|l| l.kind == LinkKind::PullRequest).map(|l| l.url.as_str())
+}
+
+/// Moves `thread` to another project, chosen in a dialog: its conversation
+/// and link stay, its next turn runs in that project's folder, files stay
+/// where they are.
+pub fn move_to_project(app: Entity<AppState>, thread: &Thread, window: &mut Window, cx: &mut App) {
+    let id = thread.id;
+    let mut projects: Vec<(ProjectId, String, String)> = app
+        .read(cx)
+        .state()
+        .projects
+        .iter()
+        .filter(|p| Some(p.id) != thread.project)
+        .map(|p| (p.id, p.name.clone(), p.path.clone()))
+        .collect();
+    projects.sort_by_key(|(_, name, _)| name.to_lowercase());
+    let title = format!("Move “{}” to…", crate::thread::display_title(thread));
+    crate::ui::open_dialog(window, cx, move |dialog, _, cx| {
+        let theme = cx.theme().clone();
+        let mut list = v_flex().gap_0p5();
+        if projects.is_empty() {
+            list = list.child(div().text_sm().text_color(theme.muted_foreground).child("There is no other project to move it to."));
+        }
+        for (project, name, path) in &projects {
+            let (app, project) = (app.clone(), *project);
+            list = list.child(
+                Button::new(("move-to", project.0))
+                    .ghost()
+                    .w_full()
+                    .justify_start()
+                    .child(
+                        v_flex()
+                            .items_start()
+                            .child(div().text_sm().child(name.clone()))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(path.clone())),
+                    )
+                    .on_click(move |_, window, cx| {
+                        use gpui_kit::component::WindowExt as _;
+                        let command = Command::Threads(ThreadsCommand::MoveToProject { thread: id, project });
+                        app.update(cx, |app, cx| app.run(command, window, cx));
+                        window.close_dialog(cx);
+                    }),
+            );
+        }
+        dialog
+            .title(title.clone())
+            .w(px(460.))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(
+                        "The conversation and its link stay. The next turn runs in the chosen project’s folder; files already changed stay where they are.",
+                    ))
+                    .child(list),
+            )
+            .footer(h_flex().justify_end().child(DialogClose::new().child(Button::new("cancel").outline().label("Cancel"))))
+    });
+}
+
+/// Brings what a fork did back into the thread it was forked from.
+pub fn merge_back(app: &Entity<AppState>, fork: ThreadId, window: &mut Window, cx: &mut App) {
+    let task = app.update(cx, |app, cx| app.call(Command::Threads(ThreadsCommand::MergeBack { fork }), cx));
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let result = task.await;
+        let _ = handle.update(cx, |_, window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            match result {
+                Ok(Reply::Thread(parent)) => {
+                    window.dispatch_action(Box::new(crate::actions::OpenThread { thread: parent.0 }), cx);
+                }
+                Err(message) => window.push_notification(crate::notify::error(message).title("Couldn’t merge back"), cx),
+                Ok(_) => {}
+            }
+        });
+    })
+    .detach();
+}
+
+/// Forks the thread at its newest finished point.
+pub fn fork(app: &Entity<AppState>, thread: ThreadId, strategy: ForkStrategy, window: &mut Window, cx: &mut App) {
+    let command = Command::Threads(ThreadsCommand::Fork { thread, at: None, strategy });
+    let task = app.update(cx, |app, cx| app.call(command, cx));
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let result = task.await;
+        let _ = handle.update(cx, |_, window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            match result {
+                Ok(Reply::Thread(fork)) => window.dispatch_action(Box::new(crate::actions::OpenThread { thread: fork.0 }), cx),
+                Err(message) => window.push_notification(crate::notify::error(message).title("Couldn’t fork"), cx),
+                Ok(_) => {}
+            }
+        });
+    })
+    .detach();
 }
 
 /// The pinned threads in the order the sidebar lists them: as arranged,
@@ -704,6 +814,13 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
     }
     {
         let (a, t) = (app.clone(), t.clone());
+        menu = menu.item(
+            PopupMenuItem::new("Until woken")
+                .on_click(move |_, window, cx| snooze(&a, std::slice::from_ref(&t), SNOOZE_INDEFINITELY, window, cx)),
+        );
+    }
+    {
+        let (a, t) = (app.clone(), t.clone());
         menu = menu.item(PopupMenuItem::new("Custom…").on_click(move |_, window, cx| custom_snooze(a.clone(), vec![t.clone()], window, cx)));
     }
     menu = menu.separator();
@@ -733,6 +850,32 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
                 .on_click(move |_, window, cx| crate::project::settings::open(Some(project), window, cx)),
         );
     }
+    if !thread.side && !thread.archived && !thread.status.is_busy() && !state.projects.is_empty() {
+        let (a, t) = (app.clone(), t.clone());
+        menu = menu.item(
+            PopupMenuItem::new("Move to project…")
+                .icon(Lucide::FolderInput)
+                .on_click(move |_, window, cx| move_to_project(a.clone(), &t, window, cx)),
+        );
+    }
+    if !thread.side && thread.turns > 0 {
+        let a = app.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Fork")
+                .icon(Lucide::GitFork)
+                .on_click(move |_, window, cx| fork(&a, id, ForkStrategy::Auto, window, cx)),
+        );
+        let a = app.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Fork with a summary")
+                .on_click(move |_, window, cx| fork(&a, id, ForkStrategy::Handoff, window, cx)),
+        );
+    }
+    if let Some(parent) = thread.parent.filter(|_| !thread.side).and_then(|p| state.threads.get(&p)) {
+        let a = app.clone();
+        let label = format!("Merge back into “{}”", crate::thread::display_title(parent));
+        menu = menu.item(PopupMenuItem::new(label).icon(Lucide::GitMerge).on_click(move |_, window, cx| merge_back(&a, id, window, cx)));
+    }
     if thread.project.is_none() && !thread.side && !thread.archived {
         let (a, t) = (app.clone(), t.clone());
         menu = menu.item(
@@ -741,11 +884,23 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
                 .on_click(move |_, window, cx| turn_into_project(a.clone(), &t, window, cx)),
         );
     }
-    let reference_text = reference(thread);
-    let reference_label = if reference_text.starts_with("orbit://") { "Copy thread link" } else { "Copy pull request link" };
-    menu = menu.item(PopupMenuItem::new(reference_label).icon(Lucide::Link).action(Box::new(crate::actions::CopyThreadReference)).on_click(
-        move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(reference_text.clone())),
-    ));
+    // Copy reference (its shortcut) copies the pull request's address when
+    // there is one; the thread's own link is always there too.
+    let link_text = thread_link(id);
+    match pull_request_url(thread).map(str::to_owned) {
+        Some(url) => {
+            menu = menu
+                .item(PopupMenuItem::new("Copy pull request link").icon(Lucide::Link).action(Box::new(crate::actions::CopyThreadReference)).on_click(
+                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(url.clone())),
+                ))
+                .item(PopupMenuItem::new("Copy thread link").on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(link_text.clone()))));
+        }
+        None => {
+            menu = menu.item(PopupMenuItem::new("Copy thread link").icon(Lucide::Link).action(Box::new(crate::actions::CopyThreadReference)).on_click(
+                move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(link_text.clone())),
+            ));
+        }
+    }
     let id_text = id.to_string();
     menu = menu.item(PopupMenuItem::new("Copy thread ID").icon(gpui_kit::component::IconName::Copy).on_click(
         move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(id_text.clone())),

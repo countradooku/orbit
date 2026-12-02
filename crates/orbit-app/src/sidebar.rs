@@ -176,6 +176,7 @@ fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &g
         // Seen: ready again, the failure still named.
         ThreadStatus::Failed { .. } => ("Ready · the last turn failed".into(), muted),
         ThreadStatus::RateLimited { resets_ms } => (format::resets_at(*resets_ms, now_ms()), theme.warning),
+        _ if thread.snoozed_until == Some(SNOOZE_INDEFINITELY) => ("Snoozed until woken".into(), muted),
         _ if thread.snoozed_until.is_some() => {
             let until = thread.snoozed_until.unwrap_or_default();
             let local = chrono::Local
@@ -1260,11 +1261,36 @@ impl Sidebar {
             .child(Icon::new(Lucide::Pencil).xsmall().text_color(theme.muted_foreground))
             .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child("Unsent draft"))
             .child(div().flex_1().min_w_0().truncate().child(text))
-            .context_menu(move |menu, _, _| {
-                let app = app.clone();
-                menu.item(PopupMenuItem::new("Discard draft").icon(Lucide::Trash).on_click(move |_, window, cx| {
-                    thread_menu::discard_home_draft(&app, window, cx)
-                }))
+            .context_menu({
+                let workspace = self.workspace.clone();
+                move |mut menu, _, cx| {
+                    // The project Home's composer will start the thread in.
+                    let project = workspace.upgrade().and_then(|ws| ws.read(cx).home().read(cx).project(cx));
+                    let state = app.read(cx).state();
+                    let path = project.and_then(|p| state.projects.iter().find(|r| r.id == p)).map(|p| p.path.clone());
+                    let branch = project.and_then(|p| state.git.get(&WorkspaceRoot::Project(p))).and_then(|g| g.branch.clone());
+                    if let Some(path) = path {
+                        menu = menu.item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
+                        }));
+                    }
+                    if let Some(branch) = branch {
+                        menu = menu.item(PopupMenuItem::new("Copy branch").on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(branch.clone()))
+                        }));
+                    }
+                    if let Some(project) = project {
+                        menu = menu.item(
+                            PopupMenuItem::new("Project settings…")
+                                .icon(gpui_kit::component::IconName::Settings2)
+                                .on_click(move |_, window, cx| crate::project::settings::open(Some(project), window, cx)),
+                        );
+                    }
+                    let app = app.clone();
+                    menu.separator().item(PopupMenuItem::new("Discard draft").icon(Lucide::Trash).on_click(move |_, window, cx| {
+                        thread_menu::discard_home_draft(&app, window, cx)
+                    }))
+                }
             })
             .into_any_element()
     }
