@@ -547,6 +547,10 @@ impl Session {
             self.start_compaction(uuid, dropped);
             return;
         }
+        if let Some(arguments) = goal_command(&text, &attachments) {
+            self.start_goal_command(uuid, arguments.to_owned());
+            return;
+        }
         let message = message_id();
         let mut parts = vec![json!({"type": "text", "text": text})];
         for a in &attachments {
@@ -602,6 +606,31 @@ impl Session {
                 Ok(r) => Summarized::Failed(format!("OpenCode couldn’t compact the conversation ({}): {}", r.status, r.body)),
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Summarized::StillRunning,
                 Err(e) => Summarized::Failed(format!("OpenCode couldn’t compact the conversation: {e}")),
+            };
+            let _ = tx.send((seq, result));
+        });
+    }
+
+    /// `/goal …`: OpenCode's own command (2.2.5 and later), run through its
+    /// command call; its events carry the turn and the goal.
+    fn start_goal_command(&mut self, uuid: String, arguments: String) {
+        self.turn_seq += 1;
+        let seq = self.turn_seq;
+        self.turn = Some(Turn::new(seq, String::new(), false));
+        self.emit(AgentEvent::TurnStarted { prompt: Some(uuid) });
+        let mut body = json!({"command": "goal", "arguments": arguments});
+        if let Some((provider, model)) = self.spec.config.model.split_once('/') {
+            body.as_object_mut().unwrap().insert("model", json!(format!("{provider}/{model}")));
+        }
+        let body = sonic_rs::to_string(&body).unwrap_or_default();
+        let tx = self.summarized.clone();
+        let (client, path) = (self.client.clone(), format!("/session/{}/command", self.session_id));
+        tokio::spawn(async move {
+            let result = match client.request("POST", &path, Some(&body)).await {
+                Ok(r) if r.ok() => Summarized::Done,
+                Ok(r) => Summarized::Failed(format!("OpenCode couldn’t run /goal ({}): {}", r.status, r.body)),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Summarized::StillRunning,
+                Err(e) => Summarized::Failed(format!("OpenCode couldn’t run /goal: {e}")),
             };
             let _ = tx.send((seq, result));
         });
@@ -732,6 +761,12 @@ impl Session {
                 {
                     self.emit(AgentEvent::TitleChanged(title));
                 }
+            }
+            // OpenCode's goals (2.2.5 and later): `{goal: {objective,
+            // status, rounds, reason}}`, or none once cleared.
+            kind if kind.ends_with("goal.changed") || kind.ends_with("goal.updated") || kind.ends_with("goal.cleared") => {
+                let goal = if kind.ends_with("goal.cleared") { None } else { opencode_goal(props) };
+                self.emit(AgentEvent::Goal(goal));
             }
             "session.compacted" => {
                 let asked = self.turn.as_ref().is_some_and(|t| t.compaction);
@@ -946,9 +981,49 @@ fn tool_call(call_id: &str, tool: &str, state: &Value) -> ToolCall {
     }
 }
 
+/// `/goal …` at the very start of a message without attachments: its
+/// arguments (empty shows the goal).
+fn goal_command<'a>(text: &'a str, attachments: &[PromptAttachment]) -> Option<&'a str> {
+    if !attachments.is_empty() {
+        return None;
+    }
+    let rest = text.trim_start().strip_prefix("/goal")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// The goal in an OpenCode goal event: `{goal: {objective, status, rounds,
+/// reason}}`.
+fn opencode_goal(props: &Value) -> Option<Goal> {
+    let goal = props.get("goal").filter(|g| !g.is_null())?;
+    let objective = str_of(goal, "objective").unwrap_or_default().trim().to_owned();
+    if objective.is_empty() {
+        return None;
+    }
+    Some(Goal {
+        objective,
+        status: str_of(goal, "status").as_deref().and_then(GoalStatus::parse).unwrap_or_default(),
+        checks: u64_of(goal, "rounds").min(u32::MAX as u64) as u32,
+        last_check: str_of(goal, "reason").filter(|r| !r.trim().is_empty()),
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goal_commands_and_events_are_read() {
+        assert_eq!(goal_command("/goal ship it", &[]), Some("ship it"));
+        assert_eq!(goal_command("/goal", &[]), Some(""));
+        assert_eq!(goal_command("/goals", &[]), None);
+        assert_eq!(goal_command("set a /goal", &[]), None);
+        let props = json!({"sessionID": "s", "goal": {"id": "g", "objective": "Write proof.txt", "status": "active", "rounds": 2, "reason": "Checked proof.txt"}});
+        let goal = opencode_goal(&props).unwrap();
+        assert_eq!((goal.objective.as_str(), goal.status, goal.checks), ("Write proof.txt", GoalStatus::Active, 2));
+        assert_eq!(goal.last_check.as_deref(), Some("Checked proof.txt"));
+        assert_eq!(opencode_goal(&json!({"goal": null})), None);
+    }
 
     #[test]
     fn models_come_from_every_provider() {
