@@ -9,6 +9,7 @@ use super::*;
 use crate::provider::{AgentEvent, BlockKind, SessionHandle, SessionInput, SessionSpec, TurnOutcome};
 
 mod automations;
+mod diffs;
 mod git_actions;
 mod history;
 mod host;
@@ -134,6 +135,21 @@ fn fake_launcher() -> Launcher {
                             "write" => {
                                 std::fs::write(spec.cwd.join("written-by-agent.txt"), "hello
 ").unwrap();
+                                emit(AgentEvent::BlockDone { block: block.clone(), kind: BlockKind::Text, text: "wrote it".into() });
+                                finish(&emit);
+                            }
+                            // Runs git in the workspace (a pull or merge during a turn).
+                            t if t.starts_with("git ") => {
+                                let args: Vec<&str> = t["git ".len()..].split_whitespace().collect();
+                                let out = std::process::Command::new("git").args(&args).current_dir(&spec.cwd).output().unwrap();
+                                let text = format!("git: {}", String::from_utf8_lossy(&out.stderr));
+                                emit(AgentEvent::BlockDone { block: block.clone(), kind: BlockKind::Text, text });
+                                finish(&emit);
+                            }
+                            // Writes a file inside a folder of the workspace (a nested repository).
+                            t if t.starts_with("write-in ") => {
+                                let dir = spec.cwd.join(t["write-in ".len()..].trim());
+                                std::fs::write(dir.join("written-by-agent.txt"), "nested\n").unwrap();
                                 emit(AgentEvent::BlockDone { block: block.clone(), kind: BlockKind::Text, text: "wrote it".into() });
                                 finish(&emit);
                             }

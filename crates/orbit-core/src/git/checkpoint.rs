@@ -53,11 +53,27 @@ impl Git {
         let lock = self.index_lock(&index);
         let _guard = lock.lock().await;
         let known = self.load_checkpoints(&info, thread).await?;
-        let tree = self.write_tree(&info, &index).await?;
+        let (tree, scopes) = self.write_tree(&info, &index).await?;
         let n = known.last().map_or(0, |(n, _)| n + 1);
-        self.git(&info.root, ["update-ref", &checkpoint_ref(thread, n), tree.as_str()]).await?;
+        // Nested repositories are their own scopes, checkpointed beside
+        // this one under the same thread.
+        let mut nested = Vec::new();
+        for rel in scopes {
+            match Box::pin(self.checkpoint(&info.root.join(&rel), thread)).await {
+                Ok(cp) => nested.push((rel, cp.tree)),
+                Err(err) => log::debug!("no checkpoint of nested {rel}: {err}"),
+            }
+        }
+        let mut script = format!("update {} {}\n", checkpoint_ref(thread, n), tree.as_str());
+        match self.write_meta(&info, &tree, &nested).await {
+            Ok(commit) => script.push_str(&format!("update {} {commit}\n", super::scopes::meta_ref(thread, n))),
+            Err(err) => log::debug!("checkpoint {n} of {thread} without its record: {err}"),
+        }
+        self.git_with(&info.root, ["update-ref", "--stdin"], Opts { stdin: Some(script.as_bytes()), ..Opts::default() }).await?;
         let key = (info.common_dir.clone(), thread);
         self.inner.checkpoints.lock().unwrap().entry(key).or_default().push((n, tree.clone()));
+        // Read again (with HEAD and the time) when next asked for.
+        self.forget_metas(&info, Some(thread));
         Ok(Checkpoint { thread, n, tree })
     }
 
@@ -85,7 +101,7 @@ impl Git {
         let index = info.orbit_dir().join("index-live");
         let lock = self.index_lock(&index);
         let _guard = lock.lock().await;
-        self.write_tree(&info, &index).await
+        Ok(self.write_tree(&info, &index).await?.0)
     }
 
     /// Deletes all but the baseline and the newest `keep_last` checkpoints
@@ -101,8 +117,10 @@ impl Git {
         if doomed.is_empty() {
             return Ok(0);
         }
-        let refs: Vec<String> = doomed.iter().map(|&n| checkpoint_ref(thread, n)).collect();
+        let mut refs: Vec<String> = doomed.iter().map(|&n| checkpoint_ref(thread, n)).collect();
+        refs.extend(doomed.iter().map(|&n| super::scopes::meta_ref(thread, n)));
         self.delete_refs(&info, &refs).await?;
+        self.forget_metas(&info, Some(thread));
         let key = (info.common_dir.clone(), thread);
         if let Some(list) = self.inner.checkpoints.lock().unwrap().get_mut(&key) {
             list.retain(|(n, _)| !doomed.contains(n));
@@ -117,9 +135,24 @@ impl Git {
         let index = thread_index(&info, thread);
         let lock = self.index_lock(&index);
         let _guard = lock.lock().await;
+        // Nested repositories' checkpoints of the thread go too.
+        let nested: HashSet<String> = self
+            .load_metas(&info, thread)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|m| m.nested.iter().map(|(p, _)| p.clone()))
+            .collect();
+        for rel in nested {
+            if let Err(err) = Box::pin(self.delete_thread(&info.root.join(&rel), thread)).await {
+                log::debug!("checkpoints of nested {rel} stay: {err}");
+            }
+        }
         let mut refs: Vec<String> = self.list_refs(&info, &format!("{CHECKPOINTS}/{thread}/")).await?;
+        refs.extend(self.list_refs(&info, &format!("{}/{thread}/", super::scopes::META)).await?);
         refs.extend(self.list_refs(&info, &format!("{UNDO}/{thread}")).await?);
         self.delete_refs(&info, &refs).await?;
+        self.forget_metas(&info, Some(thread));
         self.inner.checkpoints.lock().unwrap().remove(&(info.common_dir.clone(), thread));
         remove_index_files(&index);
         Ok(())
@@ -137,9 +170,12 @@ impl Git {
             .filter(|r| ref_thread(r).is_some_and(|t| !live.contains(&t)))
             .collect();
         self.delete_refs(&info, &dead).await?;
+        // A checkpoint's record is part of it, not a checkpoint of its own.
+        let records = dead.iter().filter(|r| r.starts_with(super::scopes::META)).count();
         let mut cache = self.inner.checkpoints.lock().unwrap();
         cache.retain(|(dir, t), _| dir != &info.common_dir || live.contains(t));
         drop(cache);
+        self.forget_metas(&info, None);
         if let Ok(entries) = std::fs::read_dir(info.orbit_dir()) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
@@ -151,7 +187,7 @@ impl Git {
                     }
             }
         }
-        Ok(dead.len())
+        Ok(dead.len() - records)
     }
 
     /// Makes the working tree match `tree`: tracked content is restored and
@@ -167,7 +203,7 @@ impl Git {
         // Refreshes the private index to exactly the current state, which is
         // what `read-tree --reset -u` diffs against to decide what to write
         // and what to delete.
-        let current = self.write_tree(&info, &index).await?;
+        let current = self.write_tree(&info, &index).await?.0;
         self.git(&info.root, ["update-ref", &format!("{UNDO}/{thread}"), current.as_str()]).await?;
         if current != *tree {
             let env = [("GIT_INDEX_FILE", index.as_os_str())];
@@ -225,32 +261,39 @@ impl Git {
         Ok(())
     }
 
-    /// Writes the working tree into `index` and returns its tree. The caller
-    /// holds the index's lock.
-    async fn write_tree(&self, info: &RepoInfo, index: &Path) -> Result<TreeId> {
+    /// Writes the working tree into `index` and returns its tree, with the
+    /// nested repositories to snapshot as their own scopes (left out of this
+    /// tree when untracked here). The caller holds the index's lock.
+    async fn write_tree(&self, info: &RepoInfo, index: &Path) -> Result<(TreeId, Vec<String>)> {
         prepare_index(info, index)?;
         let env = [("GIT_INDEX_FILE", index.as_os_str())];
         let opts = Opts { env: &env, ..Opts::default() };
 
-        // Leave out new untracked files over the size cap.
+        // Leave out new untracked files over the size cap, and nested
+        // repositories (their own scopes).
         let cap = self.inner.cfg.max_untracked_file;
-        let mut pathspecs = None;
-        if cap > 0 {
-            let out = self.git_with(&info.root, ["ls-files", "-z", "-o", "--exclude-standard"], opts).await?;
+        let out = self.git_with(&info.root, ["ls-files", "-z", "-o", "--exclude-standard"], opts).await?;
+        let (embedded, submodules) = super::scopes::nested_repos(info, &out);
+        let big = if cap > 0 {
             let root = info.root.clone();
-            let big = tokio::task::spawn_blocking(move || oversized(&root, &out, cap))
+            tokio::task::spawn_blocking(move || oversized(&root, &out, cap))
                 .await
-                .map_err(|e| GitError::Invalid(e.to_string()))?;
-            if !big.is_empty() {
-                log::info!("checkpoint skips {} untracked file(s) over {cap} bytes", big.len());
-                let mut spec = b":/\0".to_vec();
-                for path in big {
-                    spec.extend_from_slice(b":(top,literal,exclude)");
-                    spec.extend_from_slice(path.as_bytes());
-                    spec.push(0);
-                }
-                pathspecs = Some(spec);
+                .map_err(|e| GitError::Invalid(e.to_string()))?
+        } else {
+            Vec::new()
+        };
+        if !big.is_empty() {
+            log::info!("checkpoint skips {} untracked file(s) over {cap} bytes", big.len());
+        }
+        let mut pathspecs = None;
+        if !big.is_empty() || !embedded.is_empty() {
+            let mut spec = b":/\0".to_vec();
+            for path in big.iter().chain(&embedded) {
+                spec.extend_from_slice(b":(top,literal,exclude)");
+                spec.extend_from_slice(path.as_bytes());
+                spec.push(0);
             }
+            pathspecs = Some(spec);
         }
 
         let mut argv: Vec<&str> = vec![
@@ -274,7 +317,9 @@ impl Git {
             _ => return Err(super::cmd::failed("git", &super::cmd::args(&argv), &out)),
         }
         let tree = self.git_with(&info.root, ["write-tree"], opts).await?;
-        Ok(TreeId::new(first_line(&tree)))
+        let mut scopes = embedded;
+        scopes.extend(submodules);
+        Ok((TreeId::new(first_line(&tree)), scopes))
     }
 
     async fn load_checkpoints(&self, info: &RepoInfo, thread: ThreadId) -> Result<Vec<(u32, TreeId)>> {

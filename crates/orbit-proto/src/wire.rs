@@ -235,6 +235,9 @@ pub enum DiffScope {
     /// Everything from before the given turn to the working tree now: what
     /// restoring to before that turn would undo.
     SinceTurn(u32),
+    /// One commit (by id or any revision git resolves) against its first
+    /// parent; a root commit against the empty tree.
+    Commit(String),
 }
 
 /// A field-wise update to a thread; `None` leaves the field unchanged.
@@ -478,6 +481,10 @@ pub enum Command {
     /// read from its whole log, also turns not paged in yet (the review
     /// sheet's turn picker). Returns [`Reply::TurnPrompts`].
     TurnPrompts { thread: ThreadId },
+    /// Diffs with options, a branch's commits and nested repositories; see
+    /// [`crate::review::ReviewCommand`]. Replies [`Reply::Review`] or as
+    /// each command says.
+    Review(Box<crate::review::ReviewCommand>),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -698,6 +705,7 @@ pub enum Reply {
     TimelinePage(TimelinePage),
     /// Each turn's opening message, oldest first ([`Command::TurnPrompts`]).
     TurnPrompts(Vec<TurnPrompt>),
+    Review(Box<crate::review::ReviewReply>),
 }
 
 /// A local merge of a thread's branch, previewed or done.

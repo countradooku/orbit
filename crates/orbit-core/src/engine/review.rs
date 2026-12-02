@@ -259,7 +259,7 @@ impl Orchestrator {
             Command::UndoRestore { thread } => match self.repo_for(thread) {
                 Err(e) => Outcome::Ready(Err(e)),
                 Ok(repo) => Outcome::Deferred(Box::pin(async move {
-                    git.undo_restore(&repo, thread).await.map(|_| Reply::Done).map_err(|e| match e {
+                    git.undo_restore_scopes(&repo, thread).await.map(|_| Reply::Done).map_err(|e| match e {
                         crate::git::GitError::Invalid(_) => "There is no restore to undo.".to_owned(),
                         e => e.to_string(),
                     })
