@@ -1293,6 +1293,21 @@ pub static SPECS: &[Spec] = &[
         examples: &["orbit theme clear", "orbit theme clear --for dark"],
         ..spec(&["theme", "clear"], "Go back to Orbit's own theme", &[arg("for", Kind::Choice(THEME_MODES), "Which mode.").default("both")])
     },
+    // What went wrong lately, from the engine's own spans and warnings.
+    Spec {
+        details: "The engine's latest and most common failures, its slowest spans, the span names seen most and \
+                  recent warnings and errors, each failure with the logs of its span. One span per finished turn, \
+                  kept in memory since the engine started, whether or not telemetry is exported.",
+        examples: &["orbit trace summary", "orbit trace summary --since 1h --limit 5", "orbit trace summary --json"],
+        ..spec(
+            &["trace", "summary"],
+            "Summarize recent failures and slow spans",
+            &[
+                arg("since", Kind::Duration, "How far back (`30m`, `2h`, `1d`; `0` for everything kept).").default("24h"),
+                arg("limit", Kind::Int, "Rows per list.").default("10"),
+            ],
+        )
+    },
     // Managed policy (docs/POLICY.md): checking a file and listing the
     // paths need no engine; `show` asks the running one what it applies.
     Spec {

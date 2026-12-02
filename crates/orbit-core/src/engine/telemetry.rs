@@ -18,6 +18,9 @@ const FLUSH_EVERY: Duration = Duration::from_secs(10);
 /// Records held at most between flushes (a receiver that is down doesn't
 /// grow memory).
 const MAX_PENDING: usize = 1_000;
+/// Spans and logs kept in memory for the trace summary, newest last.
+const KEEP_SPANS: usize = 2_000;
+const KEEP_LOGS: usize = 1_000;
 
 #[derive(Default)]
 pub(crate) struct TelemetryState {
@@ -28,6 +31,10 @@ pub(crate) struct TelemetryState {
     /// Metrics cover the time since this (Unix ms).
     window_from_ms: u64,
     last_flush: Option<Instant>,
+    /// The recent spans and warnings for [`TelemetryCommand::Summary`],
+    /// kept whether or not anything is exported.
+    recent_spans: std::collections::VecDeque<TraceSpan>,
+    recent_logs: std::collections::VecDeque<TraceLog>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -86,6 +93,12 @@ impl Orchestrator {
                 Outcome::Ready(Ok(Reply::Telemetry(TelemetryReply::Settings(settings))))
             }
             TelemetryCommand::Set(settings) => Outcome::Ready(self.telemetry_set(settings)),
+            TelemetryCommand::Summary { since_ms, limit } => {
+                let state = self.telemetry_state();
+                let (spans, logs) = (state.recent_spans.make_contiguous().to_vec(), state.recent_logs.make_contiguous().to_vec());
+                let summary = TraceSummary::build(&spans, &logs, since_ms, limit.clamp(1, 100) as usize);
+                Outcome::Ready(Ok(Reply::Telemetry(TelemetryReply::Summary(Box::new(summary)))))
+            }
             TelemetryCommand::Test { url } => {
                 let url = url.trim().to_owned();
                 if let Err(e) = telemetry::check_url(&url).and_then(|()| if url.is_empty() { Err("Enter an address first.".into()) } else { Ok(()) }) {
@@ -116,6 +129,19 @@ impl Orchestrator {
     /// didn't complete.
     pub(crate) fn telemetry_turn(&mut self, record: TurnRecord) {
         let state = self.telemetry_state();
+        if state.recent_spans.len() >= KEEP_SPANS {
+            state.recent_spans.pop_front();
+        }
+        state.recent_spans.push_back(TraceSpan {
+            name: format!("turn {}", record.provider.id()),
+            thread: record.thread,
+            turn: record.turn,
+            model: record.model.clone(),
+            started_ms: record.started_ms,
+            duration_ms: record.ended_ms.saturating_sub(record.started_ms),
+            error: record.error.clone(),
+            logs: Vec::new(),
+        });
         if !state.settings.enabled() || state.turns.len() >= MAX_PENDING {
             return;
         }
@@ -139,6 +165,16 @@ impl Orchestrator {
             return;
         }
         let state = self.telemetry_state();
+        if state.recent_logs.len() >= KEEP_LOGS {
+            state.recent_logs.pop_front();
+        }
+        state.recent_logs.push_back(TraceLog {
+            at_ms: now_ms(),
+            error: level == NoticeLevel::Error,
+            text: text.to_owned(),
+            thread: Some(thread),
+            turn: (turn > 0).then_some(turn),
+        });
         if state.settings.logs_url.is_empty() || state.logs.len() >= MAX_PENDING {
             return;
         }

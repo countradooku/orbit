@@ -690,6 +690,7 @@ pub(super) fn data(cx: &App) -> SettingPage {
                 .keywords(["analytics", "tracking", "privacy"]),
         ),
         super::telemetry::group(),
+        super::trace::group(),
     ])
 }
 

@@ -381,6 +381,7 @@ async fn run(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Value>, out
         ["policy", "show"] => crate::policy::show(conn).await,
         ["tell" | "attach" | "render" | "secret" | "link-machine"] => agent_tool(ctx, conn, spec, args, thread_arg("thread")?).await,
         ["theme", _] => crate::policy::theme(conn, spec.path, args).await,
+        ["trace", "summary"] => crate::trace::summary(conn, args).await,
         ["terminal", "read"] => {
             let raw = s(args, "terminal").unwrap_or_default();
             let term: TermId = raw.parse().map_err(|_| CliError::usage(format!("“{raw}” is not a terminal id.")))?;

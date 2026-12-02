@@ -43,6 +43,7 @@ pub mod search;
 pub mod themes;
 mod view;
 mod telemetry;
+mod trace;
 mod thread_view;
 
 use std::path::{Path, PathBuf};

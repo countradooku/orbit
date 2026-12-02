@@ -30,6 +30,7 @@ mod usage;
 mod projects;
 mod thread_lifecycle;
 mod thread_moves;
+mod trace;
 mod worktree_prefs;
 mod textgen;
 mod workflows;
