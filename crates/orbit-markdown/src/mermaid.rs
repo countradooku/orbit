@@ -85,8 +85,16 @@ fn theme(palette: &Palette) -> Theme {
     t.pie_section_text_color = palette.foreground.hex();
     t.pie_stroke_color = palette.background.hex();
     t.pie_outer_stroke_color = palette.border.hex();
+    // Mid-tone slices that stand apart from each other and from the page in
+    // either look (the renderer's dark theme has slices close to black).
+    t.pie_colors = PIE.map(str::to_owned);
     t
 }
+
+/// Twelve distinct mid tones, readable under light or dark labels.
+const PIE: [&str; 12] = [
+    "#5B8DEF", "#E0815E", "#4FB39A", "#C7A33F", "#A07BE0", "#D9668F", "#4EA8C4", "#8FB35A", "#C98A5A", "#7A8BD6", "#C46FC4", "#6FA88F",
+];
 
 /// `source` laid out and drawn in `palette`. An error says what Mermaid
 /// could not read; show the source with it.
@@ -108,6 +116,16 @@ pub fn render(source: &str, palette: &Palette) -> Result<Diagram, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pie_slices_never_sink_into_the_page() {
+        for hex in super::PIE {
+            let v = u32::from_str_radix(&hex[1..], 16).unwrap();
+            let (r, g, b) = ((v >> 16) & 255, (v >> 8) & 255, v & 255);
+            let luma = (299 * r + 587 * g + 114 * b) / 1000;
+            assert!((90..=190).contains(&luma), "{hex} is a mid tone");
+        }
+    }
+
     use super::*;
 
     fn palette(dark: bool) -> Palette {
