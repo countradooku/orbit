@@ -52,6 +52,7 @@ use orbit_proto::*;
 pub use branch::banner as branch_banner;
 pub use dialogs::{confirm_restore, resend_edited};
 pub use scopes::ReviewShellPrefs;
+pub(crate) use model::breakdown_text;
 use model::{Comment, ReviewData};
 use state::{ReviewMarks, prefs, update_prefs};
 
@@ -1133,7 +1134,10 @@ impl ReviewView {
     /// closes the sheet so the viewer shows.
     fn open_in_viewer(&mut self, path: &str, file: usize, window: &mut Window, cx: &mut Context<Self>) {
         let line = self.data.hunk_anchor(file, 0).and_then(|(side, line)| (side == Side::New).then_some(line));
-        if crate::files::open_in_viewer(self.thread, path, line, window, cx) {
+        // The viewer reads paths from the workspace; a nested repository's
+        // diff names them from that repository.
+        let path = workspace_path(&self.repo, path);
+        if crate::files::open_in_viewer(self.thread, &path, line, window, cx) {
             window.close_sheet(cx);
             cx.set_global(OpenSheet(None));
         } else {
@@ -2363,6 +2367,13 @@ impl ReviewView {
     }
 }
 
+/// A diff path of the repository `repo` (relative to the workspace, empty
+/// for the workspace's own) as a path relative to the workspace.
+fn workspace_path(repo: &str, path: &str) -> String {
+    let repo = repo.trim_matches('/');
+    if repo.is_empty() { path.to_owned() } else { format!("{repo}/{path}") }
+}
+
 fn file_menu(
     id: impl Into<ElementId>,
     file: usize,
@@ -2376,7 +2387,7 @@ fn file_menu(
         let target = view.upgrade().and_then(|v| {
             let v = v.read(cx);
             let line = v.data.hunk_anchor(file, 0).and_then(|(side, line)| (side == Side::New).then_some(line));
-            v.root(cx).map(|root| (root.join(path.as_ref()), line))
+            v.root(cx).map(|root| (root.join(workspace_path(&v.repo, path.as_ref())), line))
         });
         let v = view.clone();
         let p = path.clone();
@@ -2766,7 +2777,7 @@ fn missing_prompts(turns: u32, loaded: &HashMap<u32, String>, fetched: &HashMap<
 mod picker_tests {
     use std::collections::HashMap;
 
-    use super::{missing_prompts, turn_labels};
+    use super::{missing_prompts, turn_labels, workspace_path};
 
     fn prompts(pairs: &[(u32, &str)]) -> HashMap<u32, String> {
         pairs.iter().map(|(n, p)| (*n, (*p).to_owned())).collect()
@@ -2783,5 +2794,12 @@ mod picker_tests {
         assert!(!missing_prompts(4, &loaded, &fetched));
         let long = prompts(&[(1, &"x".repeat(60))]);
         assert_eq!(turn_labels(1, &long, &HashMap::new())[0].1.to_string(), format!("Turn 1 · {}…", "x".repeat(48)));
+    }
+
+    #[test]
+    fn a_nested_repositorys_files_open_from_the_workspace() {
+        assert_eq!(workspace_path("", "src/lib.rs"), "src/lib.rs");
+        assert_eq!(workspace_path("libs/inner", "src/lib.rs"), "libs/inner/src/lib.rs");
+        assert_eq!(workspace_path("libs/inner/", "src/lib.rs"), "libs/inner/src/lib.rs");
     }
 }

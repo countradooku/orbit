@@ -250,6 +250,28 @@ fn a_folder_of_repositories_gets_a_thread_folder_with_the_chosen_ones() {
 }
 
 #[test]
+fn a_repository_with_no_commits_is_left_out_of_a_thread_folder() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let api = dir.path().join("api");
+    std::fs::create_dir_all(&api).unwrap();
+    init_repo(&api);
+    let empty = dir.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    git(&empty, &["init", "-q", "-b", "main"]);
+    let project = add_project(&h, dir.path());
+    let Ok(Reply::Git(GitReply::ProjectWorktree(info))) = h.engine.call(Command::Git(GitCommand::ProjectWorktree { project })).recv().unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(info.repos.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), vec!["api"], "the checklist leaves it out");
+    // Chosen by default all the same: the others still get their worktree.
+    let (_, folder) = new_worktree(&mut h, project);
+    assert!(folder.join("api/.git").is_file(), "api is a worktree of its own");
+    assert!(!folder.join("empty/.git").is_file(), "the empty repository is not");
+}
+
+#[test]
 fn an_agent_below_full_access_gets_a_worktree_without_the_projects_scripts() {
     let mut h = Harness::new();
     let dir = tempfile::tempdir().unwrap();

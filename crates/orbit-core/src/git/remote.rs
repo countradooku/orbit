@@ -57,13 +57,31 @@ impl Git {
 
     /// [`Self::push`], handing each line git prints to `on_line`.
     pub async fn push_with(&self, repo: &Path, on_line: OnLine<'_>) -> Result<PushResult> {
+        self.push_branch_with(repo, None, on_line).await
+    }
+
+    /// Pushes `branch` by name (the current branch when `None`), setting
+    /// its upstream on first push. A named branch is pushed to where its
+    /// own upstream says, never with a plain `git push`, which would send
+    /// whatever is checked out by then.
+    pub async fn push_branch_with(&self, repo: &Path, branch: Option<&str>, on_line: OnLine<'_>) -> Result<PushResult> {
         let info = self.repo(repo).await?;
         let root = &info.root;
-        let branch = self.current_branch(repo).await?.ok_or(GitError::DetachedHead)?;
+        let named = branch.is_some();
+        let branch = match branch {
+            Some(name) => name.to_owned(),
+            None => self.current_branch(repo).await?.ok_or(GitError::DetachedHead)?,
+        };
         // A pre-push hook runs only once approved; without one, none runs.
         let hooks = self.push_hooks_allowed(root).await?;
         let opts = Opts { hooks, ..Opts::default() };
-        if let Some(up) = self.upstream(root).await? {
+        if named {
+            if let Some((remote, dest)) = self.push_target(root, &branch).await? {
+                let refspec = format!("refs/heads/{branch}:{dest}");
+                self.run_lines_with(root, &["push", "--progress", "--porcelain", &remote, &refspec], opts, on_line).await?;
+                return Ok(PushResult { remote, branch, set_upstream: false });
+            }
+        } else if let Some(up) = self.upstream(root).await? {
             let remote = up.split('/').next().unwrap_or("origin").to_owned();
             self.run_lines_with(root, &["push", "--progress", "--porcelain"], opts, on_line).await?;
             return Ok(PushResult { remote, branch, set_upstream: false });
@@ -132,6 +150,33 @@ impl Git {
         let commit = format!("refs/remotes/{remote}/{branch}^{{commit}}");
         let out = self.git_output(root, ["rev-parse", "--verify", "--quiet", commit.as_str()], Opts::default()).await?;
         Ok(out.ok().then(|| out.stdout_text()).filter(|sha| !sha.is_empty()))
+    }
+
+    /// Where a plain `git push` would send `branch` if it were checked
+    /// out: its push remote (`branch.<b>.pushRemote`, else
+    /// `remote.pushDefault`, else its upstream's remote) and the ref there
+    /// (its upstream's, or its own name on a separate push remote).
+    /// `None` when the branch has no upstream. A local upstream (`.`) is
+    /// refused rather than guessed.
+    pub async fn push_target(&self, root: &Path, branch: &str) -> Result<Option<(String, String)>> {
+        let config = |key: String| async move {
+            let out = self.git_output(root, ["config", "--get", key.as_str()], Opts::default()).await?;
+            Ok::<_, GitError>(out.ok().then(|| first_line(&out.stdout)).filter(|v| !v.is_empty()))
+        };
+        let (Some(remote), Some(merge)) = (config(format!("branch.{branch}.remote")).await?, config(format!("branch.{branch}.merge")).await?) else {
+            return Ok(None);
+        };
+        let push_remote = match config(format!("branch.{branch}.pushRemote")).await? {
+            Some(r) => Some(r),
+            None => config("remote.pushDefault".to_owned()).await?,
+        };
+        if let Some(push_remote) = push_remote.filter(|r| *r != remote && r != ".") {
+            return Ok(Some((push_remote, format!("refs/heads/{branch}"))));
+        }
+        if remote == "." {
+            return Err(GitError::Invalid(format!("{branch} tracks a local branch; there is no remote to push it to")));
+        }
+        Ok(Some((remote, merge)))
     }
 
     /// The branch's upstream (`origin/topic`), if it has one.

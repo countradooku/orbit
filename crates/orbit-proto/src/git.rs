@@ -36,17 +36,23 @@ pub enum GitCommand {
     /// Fast-forwards the branch from its upstream (`git pull --ff-only`).
     Pull { thread: ThreadId },
     /// Pulls (rebasing local commits onto the upstream), then pushes.
-    Sync { thread: ThreadId },
+    /// With `expected`, the branch the user saw: the action fails, changing
+    /// nothing, when the checkout is on another branch by now, and pushes
+    /// that branch by name rather than whatever is checked out.
+    Sync { thread: ThreadId, expected: Option<String> },
     /// Pushes a branch that has no upstream yet and sets one.
     /// Replies `Reply::Text` naming where it went (`origin/topic`).
-    Publish { thread: ThreadId },
+    /// `expected` as for [`GitCommand::Sync`].
+    Publish { thread: ThreadId, expected: Option<String> },
     /// Turns the project's folder into a git repository with a first
     /// commit of what is there.
     Init { project: ProjectId },
     /// Commits `paths` (every change when empty) with `message`. With
     /// `branch`, a new branch is created from the current commit first and
-    /// the commit lands there. Pushes afterwards when `push`.
-    Commit { thread: ThreadId, message: String, paths: Vec<String>, branch: Option<String>, push: bool },
+    /// the commit lands there. Pushes afterwards when `push`. With
+    /// `expected`, the branch the user confirmed: nothing is committed when
+    /// the checkout has moved off it, and the push names the branch.
+    Commit { thread: ThreadId, message: String, paths: Vec<String>, branch: Option<String>, push: bool, expected: Option<String> },
     /// The checkout's branch and changed files, for the commit dialog.
     /// Replies [`GitReply::Status`].
     Status { thread: ThreadId },
@@ -106,8 +112,8 @@ impl GitCommand {
             GitCommand::Branches { thread }
             | GitCommand::Switch { thread, .. }
             | GitCommand::Pull { thread }
-            | GitCommand::Sync { thread }
-            | GitCommand::Publish { thread }
+            | GitCommand::Sync { thread, .. }
+            | GitCommand::Publish { thread, .. }
             | GitCommand::Commit { thread, .. }
             | GitCommand::Status { thread }
             | GitCommand::Progress { thread }
@@ -141,10 +147,10 @@ impl RepoAction {
     pub fn for_thread(self, thread: ThreadId) -> GitCommand {
         match self {
             RepoAction::Status => GitCommand::Status { thread },
-            RepoAction::Commit { message, paths, branch, push } => GitCommand::Commit { thread, message, paths, branch, push },
+            RepoAction::Commit { message, paths, branch, push } => GitCommand::Commit { thread, message, paths, branch, push, expected: None },
             RepoAction::Pull => GitCommand::Pull { thread },
-            RepoAction::Sync => GitCommand::Sync { thread },
-            RepoAction::Publish => GitCommand::Publish { thread },
+            RepoAction::Sync => GitCommand::Sync { thread, expected: None },
+            RepoAction::Publish => GitCommand::Publish { thread, expected: None },
             RepoAction::PullRequest { title, body } => GitCommand::PullRequest { thread, title, body },
             RepoAction::Hooks => GitCommand::Hooks { thread },
         }
@@ -306,6 +312,7 @@ mod tests {
             paths: vec!["src/a.rs".into()],
             branch: Some("fix".into()),
             push: true,
+            expected: Some("main".into()),
         };
         assert_eq!(decode::<GitCommand>(&encode(&command)).unwrap(), command);
         let reply = GitReply::Progress(Some(GitProgress { step: GitStep::Push, started_ms: 5, line: "Writing objects: 100%".into(), ..Default::default() }));

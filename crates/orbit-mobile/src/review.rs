@@ -230,22 +230,21 @@ impl LoadedDiff {
         Some(DiffRow { kind, hunk: Some(at.hunk), old_no: line.old_no, new_no: line.new_no, text, ..base })
     }
 
-    /// The patch text of rows `from..=to` (one file), for a comment's quote.
+    /// The patch text of rows `from..=to` (one file), for a comment's quote:
+    /// each run of lines of one hunk under its own `@@` header, so a range
+    /// that spans hunks keeps its line numbers.
     fn excerpt(&self, from: usize, to: usize) -> String {
-        let mut out = String::new();
-        for index in from..=to.min(self.rows.len().saturating_sub(1)) {
-            let Some(row) = self.row(index) else { continue };
-            let marker = match row.kind {
-                DiffRowKind::Added => "+",
-                DiffRowKind::Removed => "-",
-                DiffRowKind::Context => " ",
-                _ => continue,
-            };
-            out.push_str(marker);
-            out.push_str(&row.text);
-            out.push('\n');
-        }
-        out
+        let Some(file) = self.rows.get(from).map(|at| at.file) else { return String::new() };
+        let picked: Vec<(usize, usize)> = self
+            .rows
+            .get(from..=to.min(self.rows.len().saturating_sub(1)))
+            .unwrap_or_default()
+            .iter()
+            .filter(|at| at.file == file && at.hunk != HEADING && at.line != HEADING)
+            .filter(|at| self.files[file as usize].hunks[at.hunk as usize].lines[at.line as usize].kind != LineKind::NoNewline)
+            .map(|at| (at.hunk as usize, at.line as usize))
+            .collect();
+        diff::excerpt_lines(&self.files[file as usize], &picked)
     }
 }
 
@@ -439,7 +438,7 @@ index 0000000..3333333
         assert_eq!(rows[3], (DiffRowKind::Removed, "two".into()));
         assert_eq!(rows[4], (DiffRowKind::Added, "TWO".into()));
         assert_eq!(rows[9].0, DiffRowKind::NoNewline);
-        assert_eq!(diff.excerpt(2, 4), " one\n-two\n+TWO\n");
+        assert_eq!(diff.excerpt(2, 4), "@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n");
         assert!(diff.row(10).is_none());
     }
 

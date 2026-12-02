@@ -131,9 +131,13 @@ impl Orchestrator {
                     Ok(Reply::Done)
                 }))
             }
-            GitCommand::Pull { thread } | GitCommand::Sync { thread } | GitCommand::Publish { thread } => {
+            GitCommand::Pull { thread } | GitCommand::Sync { thread, .. } | GitCommand::Publish { thread, .. } => {
                 let repo = self.repo_for(thread)?;
                 let service = self.forge.service.clone();
+                let expected = match &command {
+                    GitCommand::Sync { expected, .. } | GitCommand::Publish { expected, .. } => expected.clone(),
+                    _ => None,
+                };
                 let (pull, push, rebase) = match command {
                     GitCommand::Pull { .. } => (true, false, false),
                     GitCommand::Sync { .. } => (true, true, true),
@@ -141,7 +145,7 @@ impl Orchestrator {
                 };
                 activity.start(thread, if pull { GitStep::Pull } else { GitStep::Push });
                 Ok(deferred(async move {
-                    let result = remote_action(&git, &activity, thread, &repo, pull, push, rebase).await;
+                    let result = remote_action(&git, &activity, thread, &repo, pull, push, rebase, expected.as_deref()).await;
                     activity.finish(thread, &result);
                     service.invalidate_path(&repo);
                     result
@@ -171,12 +175,22 @@ impl Orchestrator {
                     Ok(Reply::Done)
                 }))
             }
-            GitCommand::Commit { thread, message, paths, branch, push } => {
+            GitCommand::Commit { thread, message, paths, branch, push, expected } => {
                 let repo = self.repo_for(thread)?;
+                // A new branch switches the shared checkout: never under a
+                // thread that works there, as with `Switch`.
+                if branch.is_some()
+                    && let Some(other) = self.running_in_checkout(&repo, thread)
+                {
+                    return Err(format!(
+                        "“{other}” is working in this checkout. Committing on a new branch would switch its files under it; wait for it to finish, or start this thread on a worktree."
+                    ));
+                }
                 let (tx, service) = (self.internal_tx.clone(), self.forge.service.clone());
                 activity.start(thread, if branch.is_some() { GitStep::Branch } else { GitStep::Commit });
                 Ok(deferred(async move {
-                    let result = commit_action(&git, &activity, thread, &repo, &message, &paths, branch.as_deref(), push).await;
+                    let result =
+                        commit_action(&git, &activity, thread, &repo, &message, &paths, branch.as_deref(), push, expected.as_deref()).await;
                     activity.finish(thread, &result);
                     service.invalidate_path(&repo);
                     if let (Ok(_), Some(branch)) = (&result, branch) {
@@ -243,6 +257,11 @@ impl Orchestrator {
                     .map_err(|e| e.to_string())?;
                     let mut repos = Vec::new();
                     for rel in found.into_iter().filter(|r| !r.is_empty()) {
+                        // A repository with no commit has nothing a worktree
+                        // could start from: the checklist leaves it out.
+                        if !git.has_commits(&root.join(&rel)).await {
+                            continue;
+                        }
                         let status = git.status(&root.join(&rel)).await.ok();
                         repos.push(WorkspaceRepo {
                             branch: status.as_ref().and_then(|s| s.branch.clone()),
@@ -444,6 +463,18 @@ pub(crate) fn sort_branches(list: &mut [BranchInfo]) {
     });
 }
 
+/// Fails, before anything changes, when the checkout at `repo` is no
+/// longer on `expected`, the branch the user confirmed.
+async fn check_expected(git: &Git, repo: &Path, expected: Option<&str>) -> Result<(), String> {
+    let Some(expected) = expected else { return Ok(()) };
+    let now = git.current_branch(repo).await.map_err(|e| e.to_string())?;
+    if now.as_deref() == Some(expected) {
+        return Ok(());
+    }
+    Err(format!("{expected} is no longer checked out here; nothing was changed."))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn remote_action(
     git: &Git,
     activity: &GitActivity,
@@ -452,7 +483,9 @@ async fn remote_action(
     pull: bool,
     push: bool,
     rebase: bool,
+    expected: Option<&str>,
 ) -> CommandResult {
+    check_expected(git, repo, expected).await?;
     let mut sink = activity.sink(thread);
     if pull {
         git.pull(repo, rebase, &mut sink).await.map_err(|e| e.to_string())?;
@@ -461,7 +494,7 @@ async fn remote_action(
         return Ok(Reply::Done);
     }
     activity.step(thread, GitStep::Push);
-    let pushed = git.push_with(repo, &mut sink).await.map_err(|e| e.to_string())?;
+    let pushed = git.push_branch_with(repo, expected, &mut sink).await.map_err(|e| e.to_string())?;
     Ok(Reply::Text(format!("{}/{}", pushed.remote, pushed.branch)))
 }
 
@@ -475,7 +508,9 @@ async fn commit_action(
     paths: &[String],
     branch: Option<&str>,
     push: bool,
+    expected: Option<&str>,
 ) -> CommandResult {
+    check_expected(git, repo, expected).await?;
     if branch.is_some() {
         activity.line(thread, &format!("git switch -c {}", branch.unwrap_or_default()));
     }
@@ -487,7 +522,9 @@ async fn commit_action(
     }
     activity.step(thread, GitStep::Push);
     let mut sink = activity.sink(thread);
-    let pushed = git.push_with(repo, &mut sink).await.map_err(|e| e.to_string())?;
+    // The branch the commit landed on, by name: the checkout may have
+    // moved since.
+    let pushed = git.push_branch_with(repo, branch.or(expected), &mut sink).await.map_err(|e| e.to_string())?;
     Ok(Reply::Text(format!("{}/{}", pushed.remote, pushed.branch)))
 }
 

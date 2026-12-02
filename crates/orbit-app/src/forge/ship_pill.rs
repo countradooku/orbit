@@ -111,8 +111,8 @@ pub fn fetch(app: &Entity<AppState>, thread: ThreadId, refresh: bool, cx: &mut A
 pub fn perform(app: &Entity<AppState>, thread: ThreadId, state: &ShipState, action: ShipAction, window: &mut Window, cx: &mut App) -> bool {
     let git = match action {
         ShipAction::Pull => Some(GitCommand::Pull { thread }),
-        ShipAction::Sync => Some(GitCommand::Sync { thread }),
-        ShipAction::Publish => Some(GitCommand::Publish { thread }),
+        ShipAction::Sync => Some(GitCommand::Sync { thread, expected: state.branch.clone() }),
+        ShipAction::Publish => Some(GitCommand::Publish { thread, expected: state.branch.clone() }),
         ShipAction::Init => {
             let project = app.read(cx).state().threads.get(&thread).and_then(|t| t.project);
             project.map(|project| GitCommand::Init { project })

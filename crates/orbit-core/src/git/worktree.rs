@@ -394,13 +394,24 @@ impl Git {
             self.save_registry(&records)?;
             return Ok(RemovedWorktree { teardown, deleted_branch: None, branch_error: None });
         }
-        let project_root = match &record {
-            Some(r) => r.project_root.clone(),
-            None => {
-                let info = self.repo(&path).await?;
-                info.common_dir.parent().map(Path::to_path_buf).ok_or_else(|| GitError::NotARepo(path.clone()))?
-            }
+        // The repository's shared folder, read from the worktree itself
+        // while it is there.
+        let common = match self.repo(&path).await {
+            Ok(info) => Some(info.common_dir.clone()),
+            Err(_) if record.is_some() => None,
+            Err(e) => return Err(e),
         };
+        // A bare repository is named with `--git-dir`: under
+        // `safe.bareRepository=explicit` git refuses to find one from its
+        // own folder, and the folder above it is not the repository.
+        let bare = common.clone().or_else(|| record.as_ref().map(|r| r.project_root.clone())).filter(|d| is_bare_dir(d));
+        let project_root = match (&bare, &record, &common) {
+            (Some(dir), _, _) => dir.clone(),
+            (None, Some(r), _) => r.project_root.clone(),
+            (None, None, Some(common)) => common.parent().map(Path::to_path_buf).ok_or_else(|| GitError::NotARepo(path.clone()))?,
+            (None, None, None) => return Err(GitError::NotARepo(path.clone())),
+        };
+        let git_dir: Vec<std::ffi::OsString> = bare.iter().map(|d| format!("--git-dir={}", d.display()).into()).collect();
 
         let teardown = match (opts.teardown.as_deref().filter(|s| !s.trim().is_empty()), path.is_dir()) {
             (Some(script), true) => {
@@ -415,7 +426,8 @@ impl Git {
         // created with.
         let branch = read_worktree_branch(&path).or_else(|| record.as_ref().map(|r| r.branch.clone()));
 
-        let mut argv = vec![std::ffi::OsString::from("worktree"), "remove".into()];
+        let mut argv = git_dir.clone();
+        argv.extend([std::ffi::OsString::from("worktree"), "remove".into()]);
         if opts.force {
             argv.push("--force".into());
         }
@@ -433,14 +445,18 @@ impl Git {
                     .await
                     .map_err(|e| GitError::Invalid(e.to_string()))??;
             }
-            self.git(&project_root, ["worktree", "prune"]).await?;
+            let mut prune = git_dir.clone();
+            prune.extend(["worktree".into(), "prune".into()]);
+            self.git(&project_root, &prune).await?;
         }
         self.repos_forget(&path);
 
         let (mut deleted_branch, mut branch_error) = (None, None);
         if let Some(branch) = branch.filter(|_| opts.branch != BranchCleanup::Keep) {
             let flag = if opts.branch == BranchCleanup::Delete { "-D" } else { "-d" };
-            let out = self.git_output(&project_root, ["branch", flag, "--", branch.as_str()], Opts::default()).await?;
+            let mut delete = git_dir.clone();
+            delete.extend(["branch".into(), flag.into(), "--".into(), branch.as_str().into()]);
+            let out = self.git_output(&project_root, &delete, Opts::default()).await?;
             if out.ok() {
                 deleted_branch = Some(branch);
             } else {
@@ -810,6 +826,19 @@ pub(super) async fn run_script(
         tail.drain(..cut);
     }
     Ok(ScriptResult { code: status.code(), tail })
+}
+
+
+/// `dir` is a bare repository's own folder: git's files with no working
+/// tree around them (`HEAD`, `objects`, no `.git`) and named so in its
+/// configuration.
+fn is_bare_dir(dir: &Path) -> bool {
+    if dir.file_name().is_some_and(|n| n == ".git") || !dir.join("HEAD").is_file() || !dir.join("objects").is_dir() {
+        return false;
+    }
+    std::fs::read_to_string(dir.join("config")).is_ok_and(|text| {
+        text.lines().map(|l| l.split(['#', ';']).next().unwrap_or("").replace([' ', '\t'], "").to_ascii_lowercase()).any(|l| l == "bare=true")
+    })
 }
 
 #[cfg(test)]

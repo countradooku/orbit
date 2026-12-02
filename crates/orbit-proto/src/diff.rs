@@ -799,16 +799,18 @@ pub enum Side {
 
 /// The diff lines from `start` through `end` (1-based line numbers on the
 /// given sides), in patch order, each with its `+`, `-` or space marker: the
-/// excerpt a review comment quotes. Only lines the patch carries are known.
+/// excerpt a review comment quotes. Only lines the patch carries are known,
+/// so each run of lines from one hunk starts with its own `@@` header: a
+/// selection that spans hunks keeps its real line numbers across the gap.
 pub fn excerpt(file: &FileDiff, start: (Side, u32), end: (Side, u32)) -> String {
     let number = |line: &DiffLine, side: Side| match side {
         Side::Old => line.old_no,
         Side::New => line.new_no,
     };
-    let mut out = String::new();
+    let mut picked = Vec::new();
     let mut inside = false;
-    for hunk in &file.hunks {
-        for line in &hunk.lines {
+    'hunks: for (h, hunk) in file.hunks.iter().enumerate() {
+        for (l, line) in hunk.lines.iter().enumerate() {
             if !inside {
                 if number(line, start.0).is_some_and(|n| n >= start.1) {
                     inside = true;
@@ -817,8 +819,45 @@ pub fn excerpt(file: &FileDiff, start: (Side, u32), end: (Side, u32)) -> String 
                 }
             }
             if number(line, end.0).is_some_and(|n| n > end.1) {
-                return out;
+                break 'hunks;
             }
+            picked.push((h, l));
+            if number(line, end.0) == Some(end.1) {
+                break 'hunks;
+            }
+        }
+    }
+    excerpt_lines(file, &picked)
+}
+
+/// Formats chosen lines of `file`, given as `(hunk, line)` indices in patch
+/// order, as a unified diff: each run of consecutive lines of one hunk gets
+/// its own `@@ -old,count +new,count @@` header.
+pub fn excerpt_lines(file: &FileDiff, picked: &[(usize, usize)]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < picked.len() {
+        let (h, first) = picked[i];
+        let mut last = first;
+        while picked.get(i + 1).is_some_and(|&(nh, nl)| nh == h && nl == last + 1) {
+            i += 1;
+            last += 1;
+        }
+        i += 1;
+        let Some(hunk) = file.hunks.get(h) else { continue };
+        let Some(run) = hunk.lines.get(first..=last) else { continue };
+        // Where the run starts on each side. A side the hunk has no lines on
+        // names the line before it, as unified diffs do.
+        let (mut old_pos, mut new_pos) = (hunk.old_start + u32::from(hunk.old_len == 0), hunk.new_start + u32::from(hunk.new_len == 0));
+        for line in &hunk.lines[..first] {
+            old_pos += u32::from(line.old_no.is_some());
+            new_pos += u32::from(line.new_no.is_some());
+        }
+        let old_count = run.iter().filter(|l| l.old_no.is_some()).count() as u32;
+        let new_count = run.iter().filter(|l| l.new_no.is_some()).count() as u32;
+        let at = |pos: u32, count: u32| if count == 0 { pos.saturating_sub(1) } else { pos };
+        out.push_str(&format!("@@ -{},{old_count} +{},{new_count} @@\n", at(old_pos, old_count), at(new_pos, new_count)));
+        for line in run {
             out.push(match line.kind {
                 LineKind::Added => '+',
                 LineKind::Removed => '-',
@@ -827,9 +866,6 @@ pub fn excerpt(file: &FileDiff, start: (Side, u32), end: (Side, u32)) -> String 
             });
             out.push_str(file.line_text(line));
             out.push('\n');
-            if number(line, end.0) == Some(end.1) {
-                return out;
-            }
         }
     }
     out
@@ -1384,11 +1420,27 @@ diff --git \"a/\\346\\227\\245\\346\\234\\254.md\" \"b/\\346\\227\\245\\346\\234
     #[test]
     fn excerpts_quote_the_selected_lines_with_markers() {
         let f = &parse(MODIFY)[0];
-        assert_eq!(excerpt(f, (Side::New, 2), (Side::New, 3)), "+deux\n+zwei\n");
-        assert_eq!(excerpt(f, (Side::Old, 2), (Side::New, 3)), "-two\n+deux\n+zwei\n");
-        assert_eq!(excerpt(f, (Side::New, 4), (Side::New, 4)), " three\n");
-        assert_eq!(excerpt(f, (Side::New, 12), (Side::New, 12)), "+onze\n");
+        assert_eq!(excerpt(f, (Side::New, 2), (Side::New, 3)), "@@ -2,0 +2,2 @@\n+deux\n+zwei\n");
+        assert_eq!(excerpt(f, (Side::Old, 2), (Side::New, 3)), "@@ -2,1 +2,2 @@\n-two\n+deux\n+zwei\n");
+        assert_eq!(excerpt(f, (Side::New, 4), (Side::New, 4)), "@@ -3,1 +4,1 @@\n three\n");
+        assert_eq!(excerpt(f, (Side::New, 12), (Side::New, 12)), "@@ -11,0 +12,1 @@\n+onze\n");
         assert_eq!(excerpt(f, (Side::New, 99), (Side::New, 120)), "");
+    }
+
+    #[test]
+    fn an_excerpt_across_hunks_keeps_each_hunks_line_numbers() {
+        let f = &parse(MODIFY)[0];
+        assert_eq!(
+            excerpt(f, (Side::New, 3), (Side::New, 12)),
+            "@@ -3,2 +3,3 @@\n+zwei\n three\n four\n@@ -10,2 +11,2 @@\n ten\n-eleven\n+onze\n"
+        );
+        // Zero-context hunks on either side keep their boundaries.
+        let zero = "diff --git a/n.txt b/n.txt\n--- a/n.txt\n+++ b/n.txt\n@@ -5,0 +6,1 @@\n+inserted\n@@ -20,1 +20,0 @@\n-line 20\n@@ -32,1 +32,1 @@\n-line 32\n+changed 32\n";
+        let z = &parse(zero)[0];
+        assert_eq!(
+            excerpt(z, (Side::New, 6), (Side::New, 32)),
+            "@@ -5,0 +6,1 @@\n+inserted\n@@ -20,1 +20,0 @@\n-line 20\n@@ -32,1 +32,1 @@\n-line 32\n+changed 32\n"
+        );
     }
 
     #[test]

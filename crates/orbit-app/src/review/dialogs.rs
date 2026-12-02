@@ -94,7 +94,7 @@ pub fn push(app: Entity<AppState>, thread: ThreadId, after: super::AfterGit, win
                     Ok(Reply::Text(target)) => window.push_notification(Notification::success(format!("Pushed to {target}")), cx),
                     Ok(_) => window.push_notification(Notification::success("Pushed"), cx),
                     Err(message) if is_hook_refusal(&message) => {
-                        crate::forge::repo_actions::review_hooks(app.clone(), thread, Some(GitCommand::Publish { thread }), window, cx)
+                        crate::forge::repo_actions::review_hooks(app.clone(), thread, Some(GitCommand::Publish { thread, expected: None }), window, cx)
                     }
                     Err(message) => notify_error(window, "Couldn’t push", message, cx),
                 }

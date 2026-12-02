@@ -732,3 +732,22 @@ async fn home_and_drive_roots_are_never_shadowed() {
     let root = Path::new(if cfg!(windows) { "C:\\" } else { "/" });
     assert!(git.checkpoint(root, ThreadId::new()).await.is_err());
 }
+
+#[tokio::test]
+async fn a_worktree_of_a_bare_repository_is_removed_from_the_repository_itself() {
+    let (tmp, dir) = repo(&[("a.txt", "a\n")]);
+    let bare = tmp.path().join("project.git");
+    sh(tmp.path(), &["clone", "-q", "--bare", dir.to_str().unwrap(), bare.to_str().unwrap()]);
+    let wt = tmp.path().join("wt");
+    sh(&bare, &["worktree", "add", "-q", "-b", "topic", wt.to_str().unwrap(), "main"]);
+    let git = layer(&tmp);
+    // Not in Orbit's registry: the repository comes from the worktree, and
+    // the folder above the bare repository is not it.
+    let removed = git
+        .remove_worktree(&wt, RemoveWorktree { branch: BranchCleanup::Delete, force: true, ..Default::default() }, &mut |_, _| {})
+        .await
+        .unwrap();
+    assert!(!wt.exists(), "the worktree is gone");
+    assert_eq!(removed.deleted_branch.as_deref(), Some("topic"));
+    assert_eq!(sh(&bare, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1, "only the bare repository is left");
+}

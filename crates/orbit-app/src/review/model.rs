@@ -388,6 +388,53 @@ pub fn starts_collapsed(path: &str, changed_lines: u32) -> Option<&'static str> 
     (changed_lines > LARGE_FILE_LINES).then_some("Large diff")
 }
 
+/// Documentation by extension, or anything under a `docs` folder.
+pub fn is_doc_file(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
+    matches!(ext, "md" | "mdx" | "markdown" | "rst" | "adoc" | "txt" | "org")
+        || lower.split('/').rev().skip(1).any(|dir| matches!(dir, "docs" | "doc" | "documentation"))
+        || matches!(name, "readme" | "changelog" | "license" | "contributing")
+}
+
+/// One kind of change in [`change_breakdown`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KindTotal {
+    pub label: &'static str,
+    pub files: usize,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+/// The changed files split into code, tests and docs (kinds with no file
+/// left out), read from the file list itself, so an edit that moves from
+/// one kind of file to another moves in the breakdown too.
+pub fn change_breakdown(files: &[orbit_proto::FileChange]) -> Vec<KindTotal> {
+    let mut kinds = ["Code", "Tests", "Docs"].map(|label| KindTotal { label, files: 0, additions: 0, deletions: 0 });
+    for f in files {
+        let k = if is_test_file(&f.path) {
+            1
+        } else if is_doc_file(&f.path) {
+            2
+        } else {
+            0
+        };
+        kinds[k].files += 1;
+        kinds[k].additions += f.additions;
+        kinds[k].deletions += f.deletions;
+    }
+    kinds.into_iter().filter(|k| k.files > 0).collect()
+}
+
+/// The breakdown as lines for a tooltip: one per kind, then the total.
+pub fn breakdown_text(files: &[orbit_proto::FileChange]) -> String {
+    let row = |label: &str, n: usize, add: u32, del: u32| format!("{label}: {n} file{} +{add} −{del}", if n == 1 { "" } else { "s" });
+    let mut lines: Vec<String> = change_breakdown(files).iter().map(|k| row(k.label, k.files, k.additions, k.deletions)).collect();
+    lines.push(row("Total", files.len(), files.iter().map(|f| f.additions).sum(), files.iter().map(|f| f.deletions).sum()));
+    lines.join("\n")
+}
+
 /// "3 test files hidden".
 pub fn hidden_tests_label(n: usize) -> String {
     if n == 1 { "1 test file hidden".into() } else { format!("{n} test files hidden") }
@@ -505,6 +552,19 @@ mod tests {
         assert_eq!(hidden_tests_label(4), "4 test files hidden");
     }
 
+    #[test]
+    fn the_breakdown_follows_an_edit_that_moves_from_code_to_docs() {
+        let change = |path: &str, additions, deletions| orbit_proto::FileChange { path: path.into(), kind: orbit_proto::ChangeKind::Modified, additions, deletions };
+        // Same totals before and after: only the file list tells them apart.
+        let before = [change("app.ts", 1, 0)];
+        let after = [change("README.md", 1, 0)];
+        assert_eq!(change_breakdown(&before).iter().map(|k| k.label).collect::<Vec<_>>(), ["Code"]);
+        assert_eq!(change_breakdown(&after).iter().map(|k| k.label).collect::<Vec<_>>(), ["Docs"]);
+        let mixed = [change("src/lib.rs", 4, 1), change("tests/git.rs", 2, 0), change("docs/guide.md", 3, 3), change("src/main.rs", 1, 1)];
+        assert_eq!(breakdown_text(&mixed), "Code: 2 files +5 −2\nTests: 1 file +2 −0\nDocs: 1 file +3 −3\nTotal: 4 files +10 −5");
+        assert!(is_doc_file("LICENSE") && is_doc_file("docs/api.rs") && !is_doc_file("src/doc.rs"));
+    }
+
     const PATCH: &str = "diff --git a/src/b.rs b/src/b.rs
 --- a/src/b.rs
 +++ b/src/b.rs
@@ -605,7 +665,7 @@ new file mode 100644
         let one = comments_message(std::slice::from_ref(&c1));
         assert_eq!(
             one,
-            "I reviewed your changes and left a comment. Please address it.\n\n`src/b.rs:2` (line 2 (before) to line 2)\n```diff\n-two\n+deux\n```\nKeep it in English.\n"
+            "I reviewed your changes and left a comment. Please address it.\n\n`src/b.rs:2` (line 2 (before) to line 2)\n```diff\n@@ -2,1 +2,1 @@\n-two\n+deux\n```\nKeep it in English.\n"
         );
         let both = comments_message(&[c1, c2]);
         assert!(both.contains("1. `src/b.rs:2`"));
