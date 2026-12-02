@@ -486,7 +486,7 @@ fn render_conversation(detail: &PullRequestDetail, cx: &App) -> Div {
     let body = if detail.body.trim().is_empty() {
         div().text_sm().text_color(theme.muted_foreground).child("No description.").into_any_element()
     } else {
-        TextView::markdown(SharedString::from(format!("forge-pr-body-{number}")), detail.body.clone()).selectable(true).into_any_element()
+        super::media::render(&format!("forge-pr-body-{number}"), &detail.body, cx)
     };
     let items = entries.into_iter().enumerate().map(|(i, (at, entry))| {
         let (author, verdict, body, location) = match entry {

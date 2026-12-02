@@ -34,7 +34,7 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     // Terminal: splits, the drawer, jump to latest.
     SquareSplitHorizontal, SquareSplitVertical, PanelBottomClose, ArrowDownToLine,
     // Git and pull requests: thread links, whole-file diffs.
-    Link, UnfoldVertical,
+    Link, UnfoldVertical, Video,
     // Composer: what the send button does, starred models.
     ListPlus, CornerUpRight, Play, MessageSquareX, SendToBack, Star,
     // Timeline: attachments and context, the image viewer, code blocks.

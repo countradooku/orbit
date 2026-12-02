@@ -19,12 +19,15 @@ mod detail;
 mod glyph;
 pub mod integrations;
 mod issues;
+mod link_thread;
 pub mod links;
 mod list;
+mod media;
+mod query;
 pub mod ship_pill;
 pub mod viewed;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -32,6 +35,7 @@ use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::resizable::ResizableState;
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -147,6 +151,14 @@ pub struct ForgeView {
     pub(crate) involvement: PrFilter,
     /// The client-side narrowing of the list.
     pub(crate) refine: list::Refine,
+    /// The search above the pull request list, and what it parsed to.
+    pub(crate) pr_query: Entity<InputState>,
+    pub(crate) pr_search: query::PrQuery,
+    /// A pull request address of this repository typed in the search: the
+    /// list shows it alone and it stays selected.
+    pub(crate) url_target: Option<u64>,
+    /// Pull requests ticked for a change to all of them at once.
+    pub(crate) checked: BTreeSet<u64>,
     pub(crate) prs: Slot<PullRequestList>,
     pub(crate) selected_pr: Option<u64>,
     pub(crate) pr: Slot<PullRequestDetail>,
@@ -161,6 +173,9 @@ pub struct ForgeView {
     pub(crate) issues: Slot<IssueList>,
     pub(crate) selected_issue: Option<String>,
     pub(crate) issue: Slot<IssueDetail>,
+    /// The issue page's "Link to thread" button, which focus returns to
+    /// when its picker closes.
+    pub(crate) link_trigger: FocusHandle,
     /// The action running now (`merge`, `checkout`…), for its spinner.
     pub(crate) busy: Option<&'static str>,
     pub(crate) method: MergeMethod,
@@ -168,14 +183,48 @@ pub struct ForgeView {
     pub(crate) split: Entity<ResizableState>,
     pub(crate) scroll: UniformListScrollHandle,
     search: Option<Task<()>>,
+    /// The project picker once there are more projects than a menu shows
+    /// well: a list with a search field, by the projects it was made for.
+    project_select: Option<ProjectSelect>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// More projects than this, and the picker gets a search field.
+const PROJECT_SEARCH_THRESHOLD: usize = 8;
+
+type ProjectSelectState = SelectState<SearchableVec<SharedString>>;
+
+struct ProjectSelect {
+    ids: Vec<ProjectId>,
+    labels: Vec<SharedString>,
+    state: Entity<ProjectSelectState>,
+    _confirm: Subscription,
+}
+
+/// The picker's labels: a project's name, with its folder when another
+/// project has the same name, so every label is one project.
+fn project_labels(projects: &[(ProjectId, String, String)]) -> Vec<SharedString> {
+    projects
+        .iter()
+        .map(|(_, name, path)| {
+            let twins = projects.iter().filter(|(_, n, _)| n == name).count();
+            if twins > 1 { SharedString::from(format!("{name} · {path}")) } else { SharedString::from(name.clone()) }
+        })
+        .collect()
 }
 
 impl ForgeView {
     pub fn new(app: Entity<AppState>, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search issues"));
         crate::voice::register_field(crate::voice::Field::input(&query), cx);
+        let pr_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search, or label:bug author:@me is:draft"));
+        crate::voice::register_field(crate::voice::Field::input(&pr_query), cx);
         let subscriptions = vec![
+            cx.subscribe(&pr_query, |this, _, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    this.on_pr_query(cx);
+                }
+            }),
             cx.subscribe_in(&query, window, |this, _, event: &InputEvent, _, cx| match event {
                 InputEvent::Change => this.search_soon(cx),
                 InputEvent::PressEnter { .. } => this.load_issues(true, cx),
@@ -228,6 +277,10 @@ impl ForgeView {
             filter,
             involvement: if filter.open_only() { filter } else { PrFilter::Open },
             refine,
+            pr_query,
+            pr_search: query::PrQuery::default(),
+            url_target: None,
+            checked: BTreeSet::new(),
             prs: Slot::default(),
             selected_pr,
             pr: Slot::default(),
@@ -240,12 +293,14 @@ impl ForgeView {
             issues: Slot::default(),
             selected_issue: None,
             issue: Slot::default(),
+            link_trigger: cx.focus_handle(),
             busy: None,
             method: MergeMethod::Squash,
             on_worktree,
             split: cx.new(|_| ResizableState::default()),
             scroll: UniformListScrollHandle::new(),
             search: None,
+            project_select: None,
             _subscriptions: subscriptions,
         }
     }
@@ -300,6 +355,8 @@ impl ForgeView {
         self.issue.clear();
         self.selected_pr = None;
         self.selected_issue = None;
+        self.checked.clear();
+        self.url_target = None;
         self.load_info(cx);
         cx.notify();
     }
@@ -502,6 +559,7 @@ impl ForgeView {
     pub(crate) fn set_filter(&mut self, filter: PrFilter, cx: &mut Context<Self>) {
         if self.filter != filter {
             self.filter = filter;
+            self.checked.clear();
             self.prs.clear();
             self.load_prs(false, cx);
         }
@@ -509,7 +567,115 @@ impl ForgeView {
 
     /// The fetched pull requests the client-side filters keep, in order.
     pub(crate) fn visible_prs(&self) -> Vec<&PullRequest> {
-        self.prs.value.as_ref().map(|l| l.items.iter().filter(|p| self.refine.matches(p)).collect()).unwrap_or_default()
+        let shown = |p: &&PullRequest| match self.url_target {
+            Some(number) => p.number == number,
+            None => self.pr_search.shows(&self.refine, p),
+        };
+        self.prs.value.as_ref().map(|l| l.items.iter().filter(shown).collect()).unwrap_or_default()
+    }
+
+    /// The search changed: a pull request address of this repository opens
+    /// it on the part the address points at (its changes open the Code
+    /// tab); anything else narrows the list.
+    fn on_pr_query(&mut self, cx: &mut Context<Self>) {
+        let raw = self.pr_query.read(cx).value().to_string();
+        let info = self.info.value.as_ref();
+        let me = match info.map(|i| &i.auth) {
+            Some(ForgeAuth::Ready { account }) => account.clone(),
+            _ => String::new(),
+        };
+        let repo = info.and_then(|i| i.repo.as_ref());
+        let target = orbit_core::forge::links::parse_pr_url(&raw).filter(|u| repo.is_some_and(|r| u.is_in(r)));
+        self.url_target = target.as_ref().map(|u| u.number);
+        self.pr_search = if target.is_some() { query::PrQuery::default() } else { query::PrQuery::parse(&raw, &me) };
+        if let Some(target) = target {
+            self.select_pr(target.number, cx);
+            let tab = match orbit_core::forge::links::pr_anchor(&raw) {
+                Some(orbit_core::forge::links::PrAnchor::Changes(_)) => PrTab::Code,
+                _ => PrTab::Overview,
+            };
+            self.set_pr_tab(tab, cx);
+        }
+        self.keep_selection_visible(cx);
+        cx.notify();
+    }
+
+    /// Empties the search and the Filters menu.
+    pub(crate) fn clear_pr_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pr_query.update(cx, |input, cx| input.set_value("", window, cx));
+        self.pr_search = query::PrQuery::default();
+        self.url_target = None;
+        self.set_refine(list::Refine::default(), cx);
+        self.keep_selection_visible(cx);
+        cx.notify();
+    }
+
+    /// Ticks or unticks a pull request for a change to several at once.
+    pub(crate) fn toggle_checked(&mut self, number: u64, cx: &mut Context<Self>) {
+        if !self.checked.remove(&number) {
+            self.checked.insert(number);
+        }
+        cx.notify();
+    }
+
+    /// Closes every ticked pull request after one confirmation, then says
+    /// how many closed in one notification ("Closed 1 of 2 pull requests").
+    pub(crate) fn close_checked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.project else { return };
+        let numbers: Vec<u64> = self.checked.iter().copied().collect();
+        if numbers.is_empty() || self.busy.is_some() {
+            return;
+        }
+        let (noun, sigil) = (self.forge_kind().review_noun(), self.forge_kind().review_sigil());
+        let title = match numbers.as_slice() {
+            [one] => format!("Close {sigil}{one}?"),
+            many => format!("Close {} {noun}s?", many.len()),
+        };
+        let description = if numbers.len() == 1 {
+            "It is closed without merging. It can be reopened later.".to_owned()
+        } else {
+            "They are closed without merging, one after another. Each can be reopened later.".to_owned()
+        };
+        let view = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (view, numbers) = (view.clone(), numbers.clone());
+            alert.title(title.clone()).description(description.clone()).show_cancel(true).ok_text("Close").on_ok(move |_, window, cx| {
+                let numbers = numbers.clone();
+                let _ = view.update(cx, |this, cx| this.run_batch(project, numbers, PrAction::Close, noun, window, cx));
+                true
+            })
+        });
+    }
+
+    fn run_batch(&mut self, project: ProjectId, numbers: Vec<u64>, action: PrAction, noun: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.busy = Some("batch");
+        let task = self.call(ForgeCommand::UpdateMany { project, numbers, action }, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                match result {
+                    Ok(Reply::Forge(ForgeReply::Batch(outcome))) => {
+                        let title = outcome.title(noun);
+                        if outcome.failed.is_empty() {
+                            window.push_notification(gpui_kit::component::notification::Notification::success(title), cx);
+                        } else {
+                            let sigil = this.forge_kind().review_sigil();
+                            let lines: Vec<String> = outcome.failed.iter().map(|(n, why)| format!("{sigil}{n}: {why}")).collect();
+                            window.push_notification(crate::notify::error(lines.join("\n")).title(title), cx);
+                        }
+                        // The ones that failed stay ticked, to try again.
+                        this.checked.retain(|n| outcome.failed.iter().any(|(f, _)| f == n));
+                    }
+                    Ok(_) => {}
+                    Err(message) => window.push_notification(crate::notify::error(message).title("Couldn’t close them"), cx),
+                }
+                this.load_prs(true, cx);
+                this.load_pr(true, cx);
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(crate) fn set_refine(&mut self, refine: list::Refine, cx: &mut Context<Self>) {
@@ -525,7 +691,7 @@ impl ForgeView {
     fn keep_selection_visible(&mut self, cx: &mut Context<Self>) {
         let shown: Vec<u64> = self.visible_prs().iter().map(|p| p.number).collect();
         let keep = self.selected_pr.filter(|n| shown.contains(n));
-        let next = keep.or(shown.first().copied());
+        let next = self.url_target.or(keep).or(shown.first().copied());
         if next != self.selected_pr || (next.is_some() && self.pr.value.is_none() && !self.pr.loading) {
             self.selected_pr = next;
             self.pr.clear();
@@ -690,6 +856,23 @@ impl ForgeView {
         self.run_to_thread("start", command, window, cx);
     }
 
+    /// Opens the picker that links the shown issue to one of the project's
+    /// threads.
+    pub(crate) fn link_issue_to_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = self.issue.value.as_ref() else { return };
+        let issue = &detail.issue;
+        let target = link_thread::Target {
+            // Linear and Jira issues aren't the project's: any thread.
+            project: if self.tracker.is_forge() { self.project } else { None },
+            tracker: self.tracker,
+            key: issue.key.clone(),
+            url: issue.url.clone(),
+        };
+        // The dialog gives focus back to what had it; make that the button.
+        self.link_trigger.focus(window, cx);
+        link_thread::open(self.app.clone(), target, self.link_trigger.clone(), window, cx);
+    }
+
     /// Merges after a confirmation naming the pull request and the method.
     pub(crate) fn confirm_merge(&mut self, method: MergeMethod, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(project), Some(detail)) = (self.project, self.pr.value.clone()) else { return };
@@ -847,14 +1030,52 @@ impl ForgeView {
 
     // ── Rendering ────────────────────────────────────────────────────────
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+    /// The project picker: a menu, or past [`PROJECT_SEARCH_THRESHOLD`]
+    /// projects a list whose search field takes the keyboard as it opens
+    /// (from a click or from the keyboard alike).
+    fn project_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let state = self.app.read(cx).state();
-        let projects: Vec<(ProjectId, String)> = state.projects.iter().map(|p| (p.id, p.name.clone())).collect();
+        let all: Vec<(ProjectId, String, String)> = state.projects.iter().map(|p| (p.id, p.name.clone(), p.path.clone())).collect();
+        if all.len() <= PROJECT_SEARCH_THRESHOLD {
+            self.project_select = None;
+            let projects: Vec<(ProjectId, String)> = all.into_iter().map(|(id, name, _)| (id, name)).collect();
+            return self.project_menu(projects, cx).into_any_element();
+        }
+        let ids: Vec<ProjectId> = all.iter().map(|(id, ..)| *id).collect();
+        let labels = project_labels(&all);
+        let current = self.project.and_then(|id| ids.iter().position(|p| *p == id));
+        let stale = self.project_select.as_ref().is_none_or(|s| s.ids != ids || s.labels != labels);
+        if stale {
+            let selected = current.map(|row| gpui_kit::component::IndexPath::default().row(row));
+            let items = SearchableVec::new(labels.clone());
+            let select = cx.new(|cx| ProjectSelectState::new(items, selected, window, cx).searchable(true));
+            let (pick_ids, pick_labels) = (ids.clone(), labels.clone());
+            let confirm = cx.subscribe(&select, move |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                let SelectEvent::Confirm(Some(label)) = event else { return };
+                if let Some(ix) = pick_labels.iter().position(|l| l == label) {
+                    this.select_project(pick_ids[ix], cx);
+                }
+            });
+            self.project_select = Some(ProjectSelect { ids, labels, state: select, _confirm: confirm });
+        } else if let (Some(picker), Some(row)) = (&self.project_select, current) {
+            let label = picker.labels[row].clone();
+            picker.state.update(cx, |s, cx| s.set_selected_value(&label, window, cx));
+        }
+        let picker = self.project_select.as_ref().expect("made above");
+        Select::new(&picker.state)
+            .small()
+            .w(rems(14.))
+            .menu_width(rems(20.))
+            .placeholder("Pick a project")
+            .search_placeholder("Search projects")
+            .into_any_element()
+    }
+
+    fn project_menu(&self, projects: Vec<(ProjectId, String)>, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.project;
         let name = current.and_then(|id| projects.iter().find(|(p, _)| *p == id)).map(|(_, n)| n.clone()).unwrap_or_else(|| "Pick a project".into());
         let view = cx.weak_entity();
-        let picker = Button::new("forge-project")
+        Button::new("forge-project")
             .ghost()
             .small()
             .icon(Icon::new(IconName::Folder))
@@ -869,7 +1090,12 @@ impl ForgeView {
                     }));
                 }
                 menu
-            });
+            })
+    }
+
+    fn render_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let picker = self.project_picker(window, cx);
         let (fetched, stale, loading) = match self.page {
             Page::PullRequests => (
                 self.prs.value.as_ref().map(|l| l.fetched_ms),
@@ -1085,7 +1311,25 @@ impl Render for ForgeView {
             .on_action(cx.listener(|this, _: &RefreshForge, _, cx| this.refresh(true, cx)))
             .on_action(cx.listener(|this, _: &SelectNextItem, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &SelectPreviousItem, _, cx| this.step(-1, cx)))
-            .child(self.render_toolbar(cx))
+            .child(self.render_toolbar(window, cx))
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use orbit_proto::ProjectId;
+
+    use super::{PROJECT_SEARCH_THRESHOLD, project_labels};
+
+    #[test]
+    fn every_project_label_names_one_project() {
+        let (a, b, c) = (ProjectId::new(), ProjectId::new(), ProjectId::new());
+        let projects =
+            [(a, "api".to_owned(), "/work/api".to_owned()), (b, "web".to_owned(), "/work/web".to_owned()), (c, "api".to_owned(), "/old/api".to_owned())];
+        let labels: Vec<String> = project_labels(&projects).into_iter().map(|l| l.to_string()).collect();
+        assert_eq!(labels, ["api · /work/api", "web", "api · /old/api"]);
+        // T3 Code's Projects filter searches past eight projects; so does the picker.
+        assert_eq!(PROJECT_SEARCH_THRESHOLD, 8);
     }
 }

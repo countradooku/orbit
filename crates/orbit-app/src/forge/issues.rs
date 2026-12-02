@@ -238,6 +238,19 @@ fn render_detail(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeVie
                                 .when(view.on_worktree, |el| el.child(branch_hint)),
                         )
                         .child(
+                            // Focus comes back here when the picker closes.
+                            div().track_focus(&view.link_trigger).child(
+                                Button::new("forge-link-thread")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(crate::assets::Lucide::Link))
+                                    .label("Link to thread")
+                                    .tooltip("Add the issue to the links of a thread already working on it")
+                                    .disabled(detail.issue.url.is_empty())
+                                    .on_click(cx.listener(|this, _, window, cx| this.link_issue_to_thread(window, cx))),
+                            ),
+                        )
+                        .child(
                             Button::new("forge-open-issue")
                                 .ghost()
                                 .small()
