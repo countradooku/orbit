@@ -478,4 +478,97 @@ mod live_relay {
         assert!(push.command(Some(("dev1", "Phone")), PushCommand::Unregister).unwrap().devices.is_empty());
         engine.shutdown();
     }
+
+    /// Posts `body` to `url` (`http://127.0.0.1:port/path`) and returns the
+    /// status code.
+    async fn post(url: &str, body: &str, headers: &[(&str, &str)]) -> String {
+        let (host_port, path) = url.trim_start_matches("http://").split_once('/').unwrap();
+        let mut s = tokio::net::TcpStream::connect(host_port).await.unwrap();
+        let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+        let req = format!("POST /{path} HTTP/1.1\r\nhost: {host_port}\r\ncontent-length: {}\r\n{extra}connection: close\r\n\r\n{body}", body.len());
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out).await;
+        String::from_utf8_lossy(&out).split(' ').nth(1).unwrap_or_default().to_owned()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_relay_holds_webhook_deliveries_until_the_host_hands_them_to_the_automation() {
+        let relay_dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            data: relay_dir.path().to_owned(),
+            hosts: vec![HostEntry { name: "test".into(), token_sha256: sha256_hex(TOKEN.as_bytes()) }],
+            ..Config::default()
+        };
+        let relay = Relay::new(&config).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(relay.serve(listener, std::future::pending()));
+
+        let data = tempfile::tempdir().unwrap();
+        let engine = EngineHandle::start(EngineOptions { data_dir: data.path().to_owned(), probe_providers: false }).unwrap();
+        let hook_token = "relay-held-hook-0123456789abcdef";
+        let spec = AutomationSpec {
+            name: "On push".into(),
+            target: RunTarget::Project,
+            prompt: "Look at {{body.ref}}".into(),
+            triggers: vec![Trigger::Webhook(Box::new(WebhookTrigger { token: hook_token.into(), ..Default::default() }))],
+            ..Default::default()
+        };
+        let Ok(Reply::Automation(AutomationReply::Saved(id))) =
+            engine.call(Command::Automation(AutomationCommand::Save { id: None, spec: Box::new(spec) })).await.unwrap()
+        else {
+            panic!()
+        };
+        let deliveries = |engine: &EngineHandle| {
+            let engine = engine.clone();
+            async move {
+                match engine.call(Command::Automation(AutomationCommand::Deliveries { id, limit: 0 })).await.unwrap() {
+                    Ok(Reply::Automation(AutomationReply::Deliveries(list))) => list,
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+
+        // The box's address says nothing of the hook's own.
+        let drop_url = webhook_drop_url(&relay_url, hook_token);
+        assert!(!drop_url.contains(hook_token) && drop_url.starts_with(&format!("{relay_url}/v1/drop/")), "{drop_url}");
+        // The box was opened while the host was online; now nothing polls
+        // it: the relay holds what arrives.
+        let open = orbit_core::forge::http::send(
+            "PUT",
+            &format!("{relay_url}/v1/boxes/{}", webhook_box(hook_token)),
+            &[("authorization", format!("Bearer {TOKEN}")), ("content-type", "application/json".to_owned())],
+            Some(br#"{"kind":"webhook","label":"automation webhook"}"#.to_vec()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(open.status, 204);
+        assert_eq!(post(&drop_url, r#"{"ref":"main"}"#, &[("x-github-event", "push"), ("cookie", "secret")]).await, "202");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(deliveries(&engine).await.is_empty(), "held, not delivered");
+
+        // The host comes back with the relay set up: it takes the held
+        // delivery and hands it to the automation.
+        let push = Push::start(engine.clone(), data.path());
+        let config = PushConfig { enabled: false, relay_url: relay_url.clone(), relay_token: TOKEN.into() };
+        push.command(None, PushCommand::Configure(config)).unwrap();
+        wait_for("the held delivery", || push.held_delivered() == 1).await;
+        let list = deliveries(&engine).await;
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].outcome, DeliveryOutcome::Accepted, "{list:?}");
+        let detail = match engine.call(Command::Automation(AutomationCommand::Delivery { id, delivery: list[0].id })).await.unwrap() {
+            Ok(Reply::Automation(AutomationReply::Delivery(detail))) => detail,
+            other => panic!("{other:?}"),
+        };
+        let headers = format!("{:?}", detail.headers);
+        assert!(headers.contains("x-github-event") && headers.contains("x-orbit-relay-received-ms"), "{headers}");
+        assert!(!headers.contains("cookie"), "the relay keeps only identifying headers: {headers}");
+
+        // While it is online, a delivery through the relay arrives at once.
+        assert_eq!(post(&drop_url, r#"{"ref":"dev"}"#, &[]).await, "202");
+        wait_for("the live delivery", || push.held_delivered() == 2).await;
+        assert_eq!(deliveries(&engine).await.len(), 2);
+        engine.shutdown();
+    }
 }

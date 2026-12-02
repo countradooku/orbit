@@ -13,6 +13,20 @@ pub mod webhook;
 
 use orbit_proto::*;
 
+/// Whether `name` can be a git branch (or `origin/…`) name: no spaces,
+/// control characters, `..`, or characters git refuses, and not an option.
+pub fn branch_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with(['-', '/', '.'])
+        && !name.ends_with(['/', '.'])
+        && !name.ends_with(".lock")
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.contains("@{")
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+}
+
 /// Checks a spec before it is saved; the message says what to fix.
 pub fn validate(spec: &AutomationSpec) -> Result<(), String> {
     if spec.name.trim().is_empty() {
@@ -49,6 +63,14 @@ pub fn validate(spec: &AutomationSpec) -> Result<(), String> {
     }
     if matches!(spec.target, RunTarget::Worktree | RunTarget::PullRequest) && spec.project.is_none() {
         return Err("A worktree needs a project: pick one.".into());
+    }
+    if !spec.base_branch.trim().is_empty() {
+        if !matches!(spec.target, RunTarget::Worktree | RunTarget::PullRequest) {
+            return Err("Only runs in a new worktree start from a base branch.".into());
+        }
+        if !branch_name_ok(spec.base_branch.trim()) {
+            return Err(format!("“{}” isn't a branch name.", spec.base_branch.trim()));
+        }
     }
     let unknown = template::unknown(&spec.prompt);
     if !unknown.is_empty() {

@@ -92,6 +92,11 @@ pub struct AutomationEditor {
     date: Entity<InputState>,
     place: Where,
     thread: Option<ThreadId>,
+    /// The branch a run's new worktree starts from; empty: the project's.
+    base_branch: String,
+    /// The project's branches for the base branch picker: the project they
+    /// were read for, and them (`None` while they load).
+    branches: Option<(ProjectId, Option<Vec<String>>)>,
     config: ThreadConfig,
     only_changed: bool,
     only_clean: bool,
@@ -248,6 +253,8 @@ impl AutomationEditor {
             date,
             place,
             thread,
+            base_branch: spec.base_branch.clone(),
+            branches: None,
             config: spec.config.clone(),
             only_changed: spec.checks.changes_since_last_run,
             only_clean: spec.checks.clean_repo,
@@ -396,7 +403,81 @@ impl AutomationEditor {
             },
             on_finish: OnFinish { notify: self.notify, settle_if_unchanged: self.settle, open_pr: self.open_pr },
             recipe: self.recipe.clone(),
+            base_branch: match self.place {
+                Where::Worktree | Where::PullRequest if self.project.is_some() => self.base_branch.trim().to_owned(),
+                _ => String::new(),
+            },
         })
+    }
+
+    /// Reads the project's branches for the base branch picker, once per
+    /// project.
+    fn ensure_branches(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.project else { return };
+        if !matches!(self.place, Where::Worktree | Where::PullRequest) || self.branches.as_ref().is_some_and(|(p, _)| *p == project) {
+            return;
+        }
+        self.branches = Some((project, None));
+        let task = self.app.update(cx, |app, cx| app.call(Command::Branches { project }, cx));
+        cx.spawn(async move |this, cx| {
+            let branches = match task.await {
+                Ok(Reply::Branches { all, .. }) => all,
+                _ => Vec::new(),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.branches.as_ref().is_some_and(|(p, _)| *p == project) {
+                    this.branches = Some((project, Some(branches)));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// "Start from": the base branch of a run's new worktree.
+    fn render_base_branch(&self, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.app.read(cx).state();
+        let default = self
+            .project
+            .and_then(|p| state.projects.iter().find(|x| x.id == p))
+            .and_then(|p| p.base_branch.clone())
+            .filter(|b| !b.trim().is_empty());
+        let default_label = match &default {
+            Some(b) => format!("The project’s base branch ({b})"),
+            None => "The project’s base branch".to_owned(),
+        };
+        let chosen = self.base_branch.trim().to_owned();
+        let label = if chosen.is_empty() { default_label.clone() } else { chosen.clone() };
+        let branches = self.branches.as_ref().and_then(|(_, b)| b.clone());
+        let view = cx.weak_entity();
+        let pick = move |view: &WeakEntity<Self>, branch: String, cx: &mut App| {
+            let _ = view.update(cx, |this, cx| {
+                this.base_branch = branch;
+                cx.notify();
+            });
+        };
+        let control = Button::new("automation-base-branch")
+            .outline()
+            .small()
+            .icon(Lucide::GitBranch)
+            .label(label)
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                let v = view.clone();
+                menu = menu.item(PopupMenuItem::new(default_label.clone()).checked(chosen.is_empty()).on_click(move |_, _, cx| pick(&v, String::new(), cx)));
+                match &branches {
+                    None => menu = menu.item(PopupMenuItem::new("Reading the branches…").disabled(true)),
+                    Some(list) => {
+                        menu = menu.separator();
+                        for branch in list.iter().take(200) {
+                            let (v, b) = (view.clone(), branch.clone());
+                            menu = menu.item(PopupMenuItem::new(branch.clone()).checked(*branch == chosen).on_click(move |_, _, cx| pick(&v, b.clone(), cx)));
+                        }
+                    }
+                }
+                menu
+            });
+        field("Start from", Some("The branch each run’s new worktree is made from."), h_flex().child(control), cx).into_any_element()
     }
 
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -763,6 +844,17 @@ impl AutomationEditor {
         let theme = cx.theme().clone();
         let address = (!self.hook.token.is_empty()).then(|| super::hook_url(&self.hook.token));
         let input = |state: &Entity<InputState>| Input::new(state).small();
+        let relay = crate::hosts::push::relay_hook_url(&self.hook.token, cx).map(|url| {
+            v_flex()
+                .gap_0p5()
+                .child(help("Through your relay, which holds deliveries while this computer is offline:", cx))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().flex_1().min_w_0().truncate().text_xs().font_family(theme.mono_font_family.clone()).child(url.clone()))
+                        .child(Clipboard::new("automation-hook-relay-copy").value(url)),
+                )
+        });
         let url_row = match address {
             Some(url) => h_flex()
                 .gap_1()
@@ -776,6 +868,7 @@ impl AutomationEditor {
             .ml_6()
             .gap_2()
             .child(url_row)
+            .children(relay)
             .child(field("Signing secret", Some("Checks each request’s HMAC-SHA256 signature (GitHub’s X-Hub-Signature-256)."), input(&self.hook_secret), cx))
             .child(field(
                 "Filters",
@@ -819,6 +912,7 @@ impl AutomationEditor {
             .and_then(|id| state.threads.get(&id))
             .map(super::thread_title)
             .unwrap_or_else(|| "Pick a thread".into());
+        let base = self.render_base_branch(cx);
         let view = cx.weak_entity();
         v_flex()
             .gap_2()
@@ -834,6 +928,7 @@ impl AutomationEditor {
                     .children(Where::ALL.iter().map(|w| Tab::new().label(w.label()))),
             )
             .child(div().text_xs().text_color(theme.muted_foreground).child(help))
+            .when(matches!(self.place, Where::Worktree | Where::PullRequest) && self.project.is_some(), |el| el.child(base))
             .when(matches!(self.place, Where::Thread | Where::FreshSession), |el| {
                 el.child(
                     h_flex().child(
@@ -1109,6 +1204,7 @@ impl AutomationEditor {
 
 impl Render for AutomationEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_branches(cx);
         // Debug builds: `ORBIT_DEBUG_EDITOR_SKIP=n` leaves out the first n
         // sections, so screenshots reach the lower ones without scrolling.
         let skip: usize = if cfg!(debug_assertions) {

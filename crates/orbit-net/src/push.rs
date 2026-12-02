@@ -21,6 +21,16 @@
 //!
 //! Registrations live in `<data>/push.json` (owner-only), apart from
 //! `share.json`; revoking a device forgets its registration.
+//!
+//! **Webhooks held while the host is offline.** With a relay set up, the
+//! host also opens a webhook drop box for each automation's webhook
+//! ([`webhook_box`]: derived from the hook's token, so the relay never
+//! sees the token). A forge pointed at the box's address
+//! ([`webhook_drop_url`]) delivers to the relay, which holds what arrives
+//! while this computer is off (7 days, 500 per host). The host long-polls
+//! the webhook inbox and hands each delivery to the automation exactly as
+//! if it had reached `/hooks/<token>` (signature, filters, dedupe and
+//! coalescing apply), then acknowledges it.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -142,6 +152,47 @@ impl PushFile {
 /// Where a device drops its answers.
 pub fn mailbox_url(relay: &str, mailbox: &str) -> String {
     format!("{}/v1/drop/{mailbox}", relay.trim_end_matches('/'))
+}
+
+/// The relay drop box of the webhook with `token`: 32 hex characters of a
+/// SHA-256 of the token, so the box's address doesn't give the hook's own
+/// address away, and a rotated token gets a new box.
+pub fn webhook_box(token: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(format!("orbit-webhook-box:{token}").as_bytes());
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Where a forge posts to have the relay hold deliveries for the webhook
+/// with `token` while this computer is offline.
+pub fn webhook_drop_url(relay: &str, token: &str) -> String {
+    mailbox_url(relay, &webhook_box(token))
+}
+
+/// The tokens of the automations' webhooks, sorted.
+pub fn webhook_tokens(automations: &[Automation]) -> Vec<String> {
+    let mut tokens: Vec<String> = automations
+        .iter()
+        .flat_map(|a| a.spec.triggers.iter())
+        .filter_map(|t| match t {
+            Trigger::Webhook(hook) if !hook.token.is_empty() => Some(hook.token.clone()),
+            _ => None,
+        })
+        .collect();
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
+/// A delivery the relay held, as the webhook listener would have read it:
+/// a POST to `/hooks/<token>` with the headers the relay kept, and when
+/// the relay received it (`x-orbit-relay-received-ms`).
+pub fn held_request(token: &str, item: &orbit_relay::api::InboxItem) -> Option<WebhookRequest> {
+    let body = orbit_relay::seal::unb64(&item.body).ok()?;
+    let mut headers: Vec<(String, String)> = item.headers.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect();
+    headers.retain(|(k, _)| k != "x-orbit-relay-received-ms");
+    headers.push(("x-orbit-relay-received-ms".to_owned(), item.at_ms.to_string()));
+    Some(WebhookRequest { method: "POST".into(), path: format!("/hooks/{token}"), query: String::new(), headers, body })
 }
 
 /// The relay's form of a registration's service.
@@ -625,6 +676,9 @@ mod serve {
         /// Settings or registrations changed: open mailboxes, restart the
         /// inbox poll.
         Changed,
+        /// The automations' webhooks changed (their tokens): open and close
+        /// their drop boxes, restart the webhook inbox poll.
+        Hooks(Vec<String>),
         Test,
         Answer { device: String, answer: Answer },
     }
@@ -645,6 +699,12 @@ mod serve {
         started: HashSet<(String, u64)>,
         /// The last answers acted on (request, result), newest last.
         answered: VecDeque<(RequestId, Result<(), String>)>,
+        /// The automations' webhook tokens, and the drop boxes open for
+        /// them on the relay (box → token).
+        hooks: Vec<String>,
+        hook_boxes: HashMap<String, String>,
+        /// Held deliveries handed to automations (tests, diagnostics).
+        held_delivered: u64,
     }
 
     impl Push {
@@ -660,6 +720,9 @@ mod serve {
                     nonces: VecDeque::new(),
                     started: HashSet::new(),
                     answered: VecDeque::new(),
+                    hooks: Vec::new(),
+                    hook_boxes: HashMap::new(),
+                    held_delivered: 0,
                 }),
                 ctl,
             });
@@ -693,6 +756,51 @@ mod serve {
         /// The answers acted on lately (tests, diagnostics).
         pub fn answered(&self) -> Vec<(RequestId, Result<(), String>)> {
             self.lock().answered.iter().cloned().collect()
+        }
+
+        /// How many deliveries the relay held were handed to automations
+        /// (tests, diagnostics).
+        pub fn held_delivered(&self) -> u64 {
+            self.lock().held_delivered
+        }
+
+        /// The relay's address and token when webhooks can be held there.
+        fn relay(&self) -> Option<(String, String)> {
+            let inner = self.lock();
+            (!inner.file.relay_url.is_empty() && !inner.file.relay_token.is_empty())
+                .then(|| (inner.file.relay_url.clone(), inner.file.relay_token.clone()))
+        }
+
+        /// Opens a webhook drop box for every hook that has none, and
+        /// closes the boxes of hooks that are gone. Returns whether any box
+        /// is open.
+        async fn sync_webhook_boxes(&self) -> bool {
+            let Some((relay, token)) = self.relay() else {
+                self.lock().hook_boxes.clear();
+                return false;
+            };
+            let (wanted, open): (HashMap<String, String>, HashMap<String, String>) = {
+                let inner = self.lock();
+                (inner.hooks.iter().map(|t| (webhook_box(t), t.clone())).collect(), inner.hook_boxes.clone())
+            };
+            let auth = format!("Bearer {token}");
+            for id in open.keys().filter(|id| !wanted.contains_key(*id)) {
+                let url = format!("{relay}/v1/boxes/{id}");
+                let _ = http::send("DELETE", &url, &[("authorization", auth.clone())], None).await;
+                self.lock().hook_boxes.remove(id);
+            }
+            for (id, hook) in wanted.iter().filter(|(id, _)| !open.contains_key(*id)) {
+                let spec = serde_json::to_vec(&BoxSpec { kind: BoxKind::Webhook, label: "automation webhook".into() }).unwrap_or_default();
+                let headers = [("authorization", auth.clone()), ("content-type", "application/json".to_owned())];
+                match http::send("PUT", &format!("{relay}/v1/boxes/{id}"), &headers, Some(spec)).await {
+                    Ok(r) if r.status == 204 => {
+                        self.lock().hook_boxes.insert(id.clone(), hook.clone());
+                    }
+                    Ok(r) => self.lock().error = Some(relay_error(r.status, &r.body)),
+                    Err(err) => self.lock().error = Some(err.to_string()),
+                }
+            }
+            !self.lock().hook_boxes.is_empty()
         }
 
         /// A command from the computer itself (`device` is `None`) or from a
@@ -1027,10 +1135,69 @@ mod serve {
         }
     }
 
+    /// Long-polls the relay for webhook deliveries it held and hands each
+    /// to its automation, as the webhook listener would.
+    async fn poll_webhooks(push: Arc<Push>, engine: EngineHandle) {
+        let mut backoff = Duration::from_secs(2);
+        loop {
+            let Some((relay, token)) = push.relay() else { return };
+            if push.lock().hook_boxes.is_empty() {
+                return;
+            }
+            let url = format!("{relay}/v1/inbox?kind=webhook&wait=25");
+            let auth = [("authorization", format!("Bearer {token}"))];
+            let inbox = match http::send_with("GET", &url, &auth, None, Duration::from_secs(40)).await {
+                Ok(r) if r.status == 200 => serde_json::from_slice::<Inbox>(&r.body).map_err(|_| "The relay’s inbox wasn’t understood.".to_owned()),
+                Ok(r) => Err(relay_error(r.status, &r.body)),
+                Err(err) => Err(err.to_string()),
+            };
+            let inbox = match inbox {
+                Ok(inbox) => {
+                    backoff = Duration::from_secs(2);
+                    inbox
+                }
+                Err(err) => {
+                    push.lock().error = Some(err);
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(60));
+                    continue;
+                }
+            };
+            let mut ids = Vec::new();
+            for item in inbox.items {
+                let hook = push.lock().hook_boxes.get(&item.box_id).cloned();
+                let request = hook.as_deref().and_then(|hook| held_request(hook, &item).map(|r| (hook.to_owned(), r)));
+                let Some((hook, request)) = request else {
+                    // A box no hook owns any more, or a body that isn't base64.
+                    ids.push(item.id);
+                    continue;
+                };
+                let command = Command::Automation(AutomationCommand::Deliver { token: hook, request: Box::new(request) });
+                match engine.call(command).await {
+                    Ok(result) => {
+                        if let Err(err) = result {
+                            log::info!("push: a held webhook delivery was refused: {err}");
+                        }
+                        push.lock().held_delivered += 1;
+                        ids.push(item.id);
+                    }
+                    // The engine stopped: leave the rest held for next time.
+                    Err(_) => break,
+                }
+            }
+            if !ids.is_empty() {
+                let body = serde_json::to_vec(&Ack { ids }).unwrap_or_default();
+                let headers = [("authorization", format!("Bearer {token}")), ("content-type", "application/json".to_owned())];
+                let _ = http::send("POST", &format!("{relay}/v1/inbox/ack"), &headers, Some(body)).await;
+            }
+        }
+    }
+
     async fn run(push: Arc<Push>, engine: EngineHandle, mut ctl: UnboundedReceiver<Ctl>) {
         let mut watcher = Watcher::new(push.host.clone());
         let mut feed = Backend::Local(engine.clone()).feed();
         let mut poller: Option<tokio::task::JoinHandle<()>> = None;
+        let mut hook_poller: Option<tokio::task::JoinHandle<()>> = None;
         let mut due: Option<tokio::time::Instant> = None;
         loop {
             due = match (watcher.busy(), due) {
@@ -1043,6 +1210,10 @@ mod serve {
                     Some(updates) => {
                         let notices = watcher.apply(updates, now_ms());
                         push.deliver(notices);
+                        let hooks = webhook_tokens(&watcher.state.automations);
+                        if hooks != push.lock().hooks {
+                            let _ = push.ctl.send(Ctl::Hooks(hooks));
+                        }
                     }
                     None => break,
                 },
@@ -1052,7 +1223,12 @@ mod serve {
                     push.deliver(notices);
                 }
                 message = ctl.recv() => match message {
+                    Some(Ctl::Hooks(hooks)) => {
+                        push.lock().hooks = hooks;
+                        restart_hooks(&push, &engine, &mut hook_poller).await;
+                    }
                     Some(Ctl::Changed) => {
+                        restart_hooks(&push, &engine, &mut hook_poller).await;
                         push.open_mailboxes().await;
                         let wanted = {
                             let inner = push.lock();
@@ -1114,6 +1290,20 @@ mod serve {
         }
         if let Some(p) = poller {
             p.abort();
+        }
+        if let Some(p) = hook_poller {
+            p.abort();
+        }
+    }
+
+    /// Opens and closes webhook boxes to match the hooks, and (re)starts
+    /// the webhook inbox poll while any is open.
+    async fn restart_hooks(push: &Arc<Push>, engine: &EngineHandle, poller: &mut Option<tokio::task::JoinHandle<()>>) {
+        if let Some(p) = poller.take() {
+            p.abort();
+        }
+        if push.sync_webhook_boxes().await {
+            *poller = Some(tokio::spawn(poll_webhooks(push.clone(), engine.clone())));
         }
     }
 

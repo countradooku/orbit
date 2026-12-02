@@ -343,3 +343,38 @@ fn create_and_clone_and_the_repository_picker_go_through_the_users_gh() {
     assert!(calls.contains("repo create me/fresh --private"), "private unless asked: {calls}");
     assert!(calls.contains(&format!("repo clone me/fresh {}", parent.path().join("fresh").display())), "{calls}");
 }
+
+#[test]
+fn an_automations_runs_start_their_worktrees_from_its_base_branch() {
+    let folder = tempfile::tempdir().unwrap();
+    init_repo(folder.path());
+    git(folder.path(), &["checkout", "-q", "-b", "release"]);
+    std::fs::write(folder.path().join("RELEASE.md"), "only on release\n").unwrap();
+    git(folder.path(), &["add", "."]);
+    git(folder.path(), &["commit", "-q", "-m", "release"]);
+    git(folder.path(), &["checkout", "-q", "main"]);
+    let mut h = Harness::new();
+    let project = add_project(&h, folder.path());
+    let automation = |base: &str, target: RunTarget| AutomationSpec {
+        name: "Release notes".into(),
+        project: Some(project),
+        target,
+        prompt: "Write the release notes".into(),
+        triggers: vec![Trigger::Interval { minutes: 60 }],
+        base_branch: base.into(),
+        ..Default::default()
+    };
+    let save = |h: &Harness, spec: AutomationSpec| h.engine.call(Command::Automation(AutomationCommand::Save { id: None, spec: Box::new(spec) })).recv().unwrap();
+    // A base branch is for runs in a new worktree, and must be a branch name.
+    assert!(save(&h, automation("release", RunTarget::Project)).unwrap_err().contains("new worktree"));
+    assert!(save(&h, automation("bad name", RunTarget::Worktree)).unwrap_err().contains("isn't a branch name"));
+    let Ok(Reply::Automation(AutomationReply::Saved(id))) = save(&h, automation(" release ", RunTarget::Worktree)) else { panic!() };
+    let Reply::Automation(AutomationReply::Run(_)) = h.call(Command::Automation(AutomationCommand::RunNow { id })) else { panic!() };
+    h.wait_for("the run's worktree", Duration::from_secs(20), |h| {
+        h.threads.values().any(|t| t.title.starts_with("Release notes") && t.workspace.worktree.is_some() && t.status != ThreadStatus::Starting)
+    });
+    let thread = h.threads.values().find(|t| t.title.starts_with("Release notes")).unwrap().clone();
+    let worktree = std::path::PathBuf::from(thread.workspace.worktree.unwrap());
+    assert!(worktree.join("RELEASE.md").exists(), "made from release, not main");
+    assert!(!folder.path().join("RELEASE.md").exists(), "the checkout stays on main");
+}

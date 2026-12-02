@@ -626,9 +626,12 @@ impl Orchestrator {
                     title,
                     prompt: Some(prompt),
                 };
+                // "Start from": the automation's base branch, else the
+                // project's (as any new worktree).
+                let base = Some(a.spec.base_branch.trim().to_owned()).filter(|b| !b.is_empty() && start.worktree);
                 // The run's thread starts on the automation's pinned account.
                 self.usage_pin_automation(Some(id));
-                let started = self.cli_command(Command::StartThread(start));
+                let started = self.start_thread_from(start, base);
                 self.usage_pin_automation(None);
                 match started {
                     Ok(Reply::Thread(thread)) => self.attach(run, thread, 0),

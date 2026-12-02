@@ -273,6 +273,7 @@ pub fn automation_json(state: &ClientState, a: &Automation) -> Value {
         "project": project.map(|p| p.name.clone()),
         "paused": a.paused,
         "target": target,
+        "base_branch": (!a.spec.base_branch.is_empty()).then_some(&a.spec.base_branch),
         "triggers": a.spec.triggers.iter().map(|t| trigger_text(state, t)).collect::<Vec<_>>(),
         "next_run_ms": a.next_run_ms(),
         "pending": a.state.pending.len(),
@@ -687,6 +688,9 @@ async fn create(ctx: &Ctx, conn: &Conn, args: &Map<String, Value>) -> Result<Out
             "pr" => RunTarget::PullRequest,
             _ => RunTarget::Worktree,
         };
+    }
+    if let Some(base) = s(args, "base") {
+        spec.base_branch = base.trim().to_owned();
     }
     if given("only-if-changed") {
         spec.checks.changes_since_last_run = true;

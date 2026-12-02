@@ -37,6 +37,10 @@ pub struct AutomationSpec {
     pub on_finish: OnFinish,
     /// The recipe it was made from, if any (its id).
     pub recipe: String,
+    /// The branch a run's new worktree starts from (`RunTarget::Worktree`,
+    /// and `PullRequest` runs without a pull request); empty: the
+    /// project's base branch. Schema 8.
+    pub base_branch: String,
 }
 
 /// Where a run works.

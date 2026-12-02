@@ -17,7 +17,11 @@ all: the host posts to the phone's endpoint itself.
 * **Holds deliveries for an offline host.** Drop boxes take webhook deliveries
   from forges (GitHub, GitLab, Linear) and the sealed answers a phone sends from
   a notification's buttons. The host long-polls its inbox and acknowledges what
-  it handled. Deliveries are kept for 7 days (`hold_days`), at most 500 per
+  it handled. With a relay set up, the host opens a webhook box for each
+  automation's webhook (its id is a hash of the hook's token, so the relay
+  never learns the hook's own address); the automation editor shows the box's
+  address beside the direct one. Each held delivery reaches its automation as
+  if it had come to `/hooks/<token>`. Deliveries are kept for 7 days (`hold_days`), at most 500 per
   host (`max_held`).
 * **Carries guest links.** A host keeps connections waiting on a link id; a
   guest that connects to the same id is joined to one of them byte for byte
@@ -195,7 +199,9 @@ group) and in an Android Keystore-wrapped store.
   failures, glances and limits, throttling), what each phone gets, and the
   publisher end to end with a real engine and an in-process relay: a sealed
   test alert reaches a UnifiedPush endpoint, a phone's answer comes back through
-  its mailbox, a replay and a forged answer are ignored.
+  its mailbox, a replay and a forged answer are ignored; and a webhook delivery
+  the relay held while no host polled reaches its automation once the host is
+  back (`the_relay_holds_webhook_deliveries_until_the_host_hands_them_to_the_automation`).
 * `crates/orbit-push-shim`: the C functions open and answer.
 * The Swift shims typecheck against the iOS 17 simulator SDK. The Kotlin shims
   are not built here (no Android SDK in CI yet).
@@ -205,7 +211,5 @@ group) and in an Android Keystore-wrapped store.
 * The NSH app (`apps/mobile`) doesn't yet register with hosts, store keys for
   the shims or forward notification responses to `OrbitNotificationActions`;
   the extension targets aren't wired into `nsh package` yet.
-* The host doesn't yet consume held webhook deliveries (the drop boxes and
-  inbox exist; webhook triggers are the workflows package's).
 * Guest links reach the relay's tunnel, but the host side that keeps
   connections waiting is the sharing package's.
