@@ -25,6 +25,7 @@ pub mod ui;
 pub mod lifecycle;
 pub mod offline;
 pub mod layout;
+pub mod shortcuts;
 
 use nsh_base::{nav_page, nav_stack, theme};
 use nsh_core::element::desktop::window as app_window;
@@ -113,6 +114,7 @@ fn listen_for_links(store: Store) {
 fn main_view() -> impl IntoElement {
     let store = Store::get();
     crate::layout::follow(store);
+    crate::shortcuts::bind(store);
     view()
         .flex_1()
         .child(
@@ -156,6 +158,7 @@ fn main_view() -> impl IntoElement {
             )),
         )
         .child(tab_bar())
+        .child(crate::shortcuts::shortcuts_sheet())
 }
 
 fn back_header(title: impl IntoReactive<SharedString>) -> impl IntoElement {

@@ -49,7 +49,20 @@ pub fn more_view() -> impl IntoElement {
             .child(link("Pull requests", String::new, Route::PullRequests))
             .child(link("Issues", String::new, Route::Issues))
             .child(link("Usage", String::new, Route::Usage))
-            .child(link("Diagnostics", String::new, Route::Diagnostics)),
+            .child(link("Diagnostics", String::new, Route::Diagnostics))
+            .child(
+                view()
+                    .role(AccessibilityRole::Button)
+                    .label("Keyboard shortcuts")
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(move || theme().border)
+                    .hover(|s| s.bg(move || theme().accent))
+                    .active(|s| s.opacity(0.7))
+                    .on_press(move || store.shortcuts_open.set(true))
+                    .child(text("Keyboard shortcuts").text_size(px(16.0)).text_color(move || theme().foreground)),
+            ),
     )
 }
 

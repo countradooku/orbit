@@ -671,3 +671,43 @@ fn a_tablet_splits_the_thread_beside_the_list_and_keeps_it_open_through_resizes(
     wait(&mut app, "Hello from Quiet one");
     assert!(!app.shows("Back"));
 }
+
+#[test]
+fn a_hardware_keyboard_drives_the_app_with_the_desktop_keys_and_lists_them() {
+    let host = Host::start();
+    let quiet = thread(&host.engine, "Quiet one");
+    host.finish(quiet);
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+
+    // ⌘2 (Ctrl+2 here): the Threads tab.
+    app.press_key("mod+2").unwrap();
+    wait(&mut app, "Active · 1");
+    // ⇧⌘]: the next thread opens.
+    app.press_key("shift+mod+]").unwrap();
+    wait(&mut app, "Hello from Quiet one");
+    // ⌥⌘P pins the open thread, with its Undo.
+    app.press_key("alt+mod+p").unwrap();
+    wait(&mut app, "Pinned “Quiet one”");
+    // ⌘[ goes back.
+    app.press_key("mod+[").unwrap();
+    wait(&mut app, "Pinned · 1");
+    // ⌘1 / ⌘I: the Inbox.
+    app.press_key("mod+i").unwrap();
+    wait(&mut app, "Nothing needs you");
+
+    // ⌘/ lists them, as this keyboard prints them; Escape closes the list.
+    app.press_key("mod+/").unwrap();
+    wait(&mut app, "id:shortcuts");
+    wait(&mut app, "Ctrl+Shift+]");
+    assert!(app.shows("Next thread that needs you"));
+    app.press_key("escape").unwrap();
+    app.wait_until("the list closed", WAIT, |s| !s.shows("id:shortcuts")).unwrap();
+
+    // Also from More, for those who don't know ⌘/.
+    app.press("More").unwrap();
+    app.press("Keyboard shortcuts").unwrap();
+    wait(&mut app, "id:shortcuts");
+    app.press("Done").unwrap();
+    app.wait_until("the list closed", WAIT, |s| !s.shows("id:shortcuts")).unwrap();
+}
