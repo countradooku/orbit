@@ -38,6 +38,38 @@ pub struct VoicePrefs {
     /// Off by default: the words leave this computer for the host's text
     /// generation model.
     pub llm_cleanup: bool,
+    /// Vocabulary for one project (by its folder), set in its settings: its
+    /// entries win over `vocabulary`, 100 in all.
+    pub project_vocabulary: Vec<ProjectVocabulary>,
+}
+
+/// A project's own dictation vocabulary, written as `vocabulary` is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectVocabulary {
+    /// The project's folder.
+    pub project: String,
+    pub text: String,
+}
+
+impl VoicePrefs {
+    /// The vocabulary written for the project in `folder`.
+    pub fn project_vocabulary(&self, folder: &str) -> &str {
+        self.project_vocabulary.iter().find(|v| v.project == folder).map_or("", |v| v.text.as_str())
+    }
+
+    #[cfg(test)]
+    fn project_vocabulary_len(&self) -> usize {
+        self.project_vocabulary.len()
+    }
+
+    /// Sets it; empty text removes the entry.
+    pub fn set_project_vocabulary(&mut self, folder: &str, text: String) {
+        self.project_vocabulary.retain(|v| v.project != folder);
+        if !text.trim().is_empty() {
+            self.project_vocabulary.push(ProjectVocabulary { project: folder.to_owned(), text });
+        }
+    }
 }
 
 impl Default for VoicePrefs {
@@ -58,6 +90,7 @@ impl Default for VoicePrefs {
             gpu: true,
             unload_minutes: 5,
             llm_cleanup: false,
+            project_vocabulary: Vec::new(),
         }
     }
 }
@@ -65,6 +98,16 @@ impl Default for VoicePrefs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_project_keeps_its_own_vocabulary() {
+        let mut prefs = VoicePrefs::default();
+        prefs.set_project_vocabulary("/code/api", "Sockudo".into());
+        prefs.set_project_vocabulary("/code/web", "Remix".into());
+        assert_eq!(prefs.project_vocabulary("/code/api"), "Sockudo");
+        prefs.set_project_vocabulary("/code/api", "  ".into());
+        assert_eq!((prefs.project_vocabulary("/code/api"), prefs.project_vocabulary_len()), ("", 1), "emptied: gone");
+    }
 
     #[test]
     fn missing_fields_take_defaults() {

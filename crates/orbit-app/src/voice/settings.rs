@@ -399,6 +399,41 @@ fn vocabulary_field() -> SettingField<SharedString> {
     })
 }
 
+/// A project's own dictation vocabulary (its settings page): `folder`
+/// names the project shown. Its entries win over Settings › Voice's.
+pub fn project_vocabulary_field(folder: impl Fn(&App) -> Option<String> + 'static) -> SettingField<SharedString> {
+    SettingField::render(move |options: &RenderOptions, window, cx| {
+        let folder = folder(cx).unwrap_or_default();
+        let current = prefs(cx).project_vocabulary(&folder).to_owned();
+        let key = SharedString::from(format!("voice-project-vocabulary-{folder}"));
+        let state = window.use_keyed_state(key, cx, {
+            let (current, folder) = (current.clone(), folder.clone());
+            move |window, cx| {
+                let input = cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .auto_grow(2, 8)
+                        .placeholder("Terms this project uses\nheard => written")
+                        .default_value(current)
+                });
+                super::register_field(super::Field::textarea(&input), cx);
+                let _change = cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) && !folder.is_empty() {
+                        let text = input.read(cx).value().to_string();
+                        update_prefs(cx, |p| p.set_project_vocabulary(&folder, text));
+                    }
+                });
+                VocabularyState { input, _change }
+            }
+        });
+        let input = state.read(cx).input.clone();
+        let focused = input.read(cx).presentation().focus_handle().is_focused(window);
+        if !focused && input.read(cx).value().as_ref() != current {
+            input.update(cx, |input, cx| input.set_value(current.clone(), window, cx));
+        }
+        div().w_full().child(Textarea::new(&input).disabled(options.is_disabled() || folder.is_empty()))
+    })
+}
+
 // ── Microphone ───────────────────────────────────────────────────────────
 
 /// The device list, read off the UI thread and refreshed at most every

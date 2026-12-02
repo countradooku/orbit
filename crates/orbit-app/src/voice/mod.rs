@@ -419,7 +419,10 @@ pub fn send_after_transcript(input: EntityId, cx: &mut App) -> bool {
 fn session_config(scope: Scope, cx: &App) -> orbit_voice::stream::SessionConfig {
     let prefs = &crate::prefs::get(cx).voice;
     let model = selected_model(cx);
-    let vocabulary = orbit_voice::prompt::Vocabulary::parse(&prefs.vocabulary);
+    let device = orbit_voice::prompt::Vocabulary::parse(&prefs.vocabulary);
+    // The project's own entries win.
+    let own = scope_folder(scope, cx).map(|folder| prefs.project_vocabulary(&folder).to_owned()).unwrap_or_default();
+    let vocabulary = orbit_voice::prompt::Vocabulary::merged(&orbit_voice::prompt::Vocabulary::parse(&own), &device);
     let (project, files) = if prefs.project_terms { project_terms(scope, cx) } else { (Vec::new(), Vec::new()) };
     let language = if model.english_only || prefs.language == "auto" { None } else { Some(prefs.language.clone()) };
     orbit_voice::stream::SessionConfig {
@@ -433,6 +436,18 @@ fn session_config(scope: Scope, cx: &App) -> orbit_voice::stream::SessionConfig 
             replacements: vocabulary.replacements,
         },
     }
+}
+
+/// The folder of the project a dictation's scope is in.
+fn scope_folder(scope: Scope, cx: &App) -> Option<String> {
+    let voice = voice(cx)?;
+    let state = voice.app.read(cx).state();
+    let project = match scope {
+        Scope::Thread(id) => state.threads.get(&id).and_then(|t| t.project),
+        Scope::Project(id) => Some(id),
+        Scope::None => None,
+    }?;
+    state.projects.iter().find(|p| p.id == project).map(|p| p.path.clone())
 }
 
 /// Names from the project: the project, its threads' titles and branches,
