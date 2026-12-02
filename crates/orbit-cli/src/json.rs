@@ -63,12 +63,7 @@ pub fn provider_id(kind: ProviderKind) -> &'static str {
 }
 
 pub fn access_id(access: Access) -> &'static str {
-    match access {
-        Access::Readonly => "readonly",
-        Access::Ask => "ask",
-        Access::AutoEdit => "auto-edit",
-        Access::Full => "full",
-    }
+    access.id()
 }
 
 pub fn mode_id(mode: Mode) -> &'static str {

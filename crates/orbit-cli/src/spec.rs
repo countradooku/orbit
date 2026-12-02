@@ -144,7 +144,7 @@ const fn spec(path: &'static [&'static str], about: &'static str, args: &'static
 pub const STATES: &[&str] = &["working", "needs-you", "idle", "unread", "failed", "rate-limited", "starting"];
 pub const UNTIL: &[&str] = &["finished", "idle", "needs-you"];
 pub const MODES: &[&str] = &["build", "plan"];
-pub const ACCESS: &[&str] = &["readonly", "ask", "auto-edit", "full"];
+pub const ACCESS: &[&str] = &["readonly", "ask", "auto-edit", "auto", "full"];
 pub const SHELLS: &[&str] = &["bash", "zsh", "fish", "powershell", "elvish"];
 pub const CLIENTS: &[&str] = &["claude", "codex", "all"];
 pub const TASKS: &[&str] = &["title", "commit", "pr", "custom", "branch"];

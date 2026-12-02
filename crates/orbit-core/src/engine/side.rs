@@ -47,21 +47,11 @@ fn is_unused(thread: &Thread) -> bool {
     thread.turns == 0 && thread.queued == 0 && !thread.status.is_busy()
 }
 
-/// How much an access level lets an agent do, least first.
-fn rank(access: Access) -> u8 {
-    match access {
-        Access::Readonly => 0,
-        Access::Ask => 1,
-        Access::AutoEdit => 2,
-        Access::Full => 3,
-    }
-}
-
 /// A side chat's config after its parent's became `parent`: never more
 /// access than the parent, and in plan mode while the parent is.
 fn restricted(side: &ThreadConfig, parent: &ThreadConfig) -> ThreadConfig {
     let mut out = side.clone();
-    if rank(parent.access) < rank(side.access) {
+    if Access::rank(parent.access) < Access::rank(side.access) {
         out.access = parent.access;
     }
     if parent.mode == Mode::Plan {

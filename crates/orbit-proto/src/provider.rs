@@ -18,6 +18,7 @@
 use bitcode::{Decode, Encode};
 
 use crate::ids::TermId;
+use crate::model::Access;
 use crate::settings::EnvVar;
 
 /// Provider instance extras, the ACP registry and update checks. Replies
@@ -61,6 +62,11 @@ pub enum ProvidersCommand {
     /// (`CheckUpdates { force: true }`, the registry dialog, Update now).
     /// Kept by the engine. Replies `State`.
     SetUpdateChecks { on: bool },
+    /// Updates every agent with a newer version: registry agents move to
+    /// the registry's version at once; the others' updaters run one after
+    /// another in terminals (two package installs at the same time can
+    /// break each other). Replies [`ProvidersReply::UpdatingAll`].
+    UpdateAll,
 }
 
 impl std::fmt::Debug for ProvidersCommand {
@@ -81,6 +87,7 @@ impl std::fmt::Debug for ProvidersCommand {
             ProvidersCommand::CheckUpdates { force } => f.debug_struct("CheckUpdates").field("force", force).finish(),
             ProvidersCommand::Update { instance } => f.debug_struct("Update").field("instance", instance).finish(),
             ProvidersCommand::SetUpdateChecks { on } => f.debug_struct("SetUpdateChecks").field("on", on).finish(),
+            ProvidersCommand::UpdateAll => f.write_str("UpdateAll"),
         }
     }
 }
@@ -98,6 +105,30 @@ pub enum ProvidersReply {
     Updating { term: TermId, command: String },
     /// A registry agent now runs `version`.
     Repinned { version: String },
+    /// What "Update all" did, per instance.
+    UpdatingAll(Vec<UpdateStarted>),
+}
+
+/// One agent's part of "Update all".
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct UpdateStarted {
+    pub instance: String,
+    pub outcome: UpdateOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum UpdateOutcome {
+    /// Its updater runs in this terminal.
+    Running { term: TermId, command: String },
+    /// It waits for the updater before it to end
+    /// ([`AgentUpdate::queued`]).
+    Queued,
+    /// A registry agent now runs this version.
+    Repinned { version: String },
+    /// It couldn't be updated: why.
+    Failed { message: String },
 }
 
 /// Everything about provider instances that is not in the settings.
@@ -114,6 +145,8 @@ pub struct ProvidersState {
     /// Whether the engine checks for new agent versions by itself (on
     /// unless the user switched it off).
     pub auto_update_checks: bool,
+    /// The organization's managed policy, when this computer has one.
+    pub policy: Option<ManagedPolicy>,
 }
 
 impl ProvidersState {
@@ -156,6 +189,10 @@ pub struct CustomModel {
     pub name: String,
     /// Context window in tokens; 0 when unknown.
     pub context_window: u64,
+    /// What can be set for it, as the agent's own models describe theirs
+    /// (an effort level, fast mode, thinking): shown in the picker and sent
+    /// with the model. Empty: none.
+    pub options: Vec<crate::model::OptionDescriptor>,
 }
 
 impl CustomModel {
@@ -168,6 +205,8 @@ impl CustomModel {
 pub const CUSTOM_MODEL_SLUG_MAX: usize = 200;
 /// Custom models per instance.
 pub const CUSTOM_MODELS_MAX: usize = 64;
+/// Options per custom model.
+pub const CUSTOM_MODEL_OPTIONS_MAX: usize = 8;
 
 /// Which registry agent an instance runs, and the version it is pinned to.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
@@ -190,6 +229,50 @@ pub enum SecretStorage {
     /// A file in the data folder only the user can read: there is no usable
     /// keychain.
     File,
+}
+
+// ── Managed policy ───────────────────────────────────────────────────────
+
+/// What an administrator decided for every user of this computer, read
+/// from a policy file only administrators can write (see
+/// `docs/POLICY.md`). The engine enforces it for every
+/// client, local or remote.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ManagedPolicy {
+    /// Shown wherever the policy limits something ("Example Corp allows at
+    /// most Auto-edit").
+    pub organization: String,
+    /// Where users ask for an exception.
+    pub support_url: Option<String>,
+    /// The most an agent may do without asking, on every thread. `None`
+    /// allows every level.
+    pub max_access: Option<Access>,
+    /// The file it was read from.
+    pub source: String,
+    /// Why the file could not be read as written. The engine then allows at
+    /// most [`Access::Ask`] until it is fixed: a broken policy never grants
+    /// more than a working one could.
+    pub problem: Option<String>,
+}
+
+impl ManagedPolicy {
+    /// `access` when the policy allows it, else the highest level it does.
+    pub fn cap(&self, access: Access) -> Access {
+        access.capped(self.max_access)
+    }
+
+    /// Whether `access` is above the policy's ceiling.
+    pub fn forbids(&self, access: Access) -> bool {
+        self.cap(access) != access
+    }
+
+    /// Why `access` is not allowed, as one sentence.
+    pub fn refusal(&self, access: Access) -> String {
+        let cap = self.max_access.unwrap_or(Access::Ask);
+        let org = if self.organization.trim().is_empty() { "Your organization" } else { self.organization.trim() };
+        format!("{org}’s policy allows at most {} here, not {}.", cap.label(), access.label())
+    }
 }
 
 // ── Update checks ────────────────────────────────────────────────────────
@@ -215,6 +298,8 @@ pub struct AgentUpdate {
     pub command: Option<String>,
     /// The terminal an update runs in now.
     pub running: Option<TermId>,
+    /// Waiting for another agent's updater to end ("Update all").
+    pub queued: bool,
 }
 
 impl AgentUpdate {
@@ -422,11 +507,22 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_caps_access_and_says_who_decided() {
+        let policy = ManagedPolicy { organization: "Example Corp".into(), max_access: Some(Access::AutoEdit), ..Default::default() };
+        assert_eq!(policy.cap(Access::Full), Access::AutoEdit);
+        assert_eq!(policy.cap(Access::Auto), Access::AutoEdit);
+        assert_eq!(policy.cap(Access::Ask), Access::Ask);
+        assert!(policy.forbids(Access::Auto) && !policy.forbids(Access::AutoEdit));
+        assert_eq!(policy.refusal(Access::Full), "Example Corp’s policy allows at most Auto-edit here, not Full access.");
+        assert!(!ManagedPolicy::default().forbids(Access::Full), "no ceiling allows every level");
+    }
+
+    #[test]
     fn state_round_trips() {
         let state = ProvidersState {
             instances: vec![InstanceExtras {
                 instance: "claude".into(),
-                models: vec![CustomModel { slug: "claude-next".into(), name: "Next".into(), context_window: 1_000_000 }],
+                models: vec![CustomModel { slug: "claude-next".into(), name: "Next".into(), context_window: 1_000_000, options: vec![] }],
                 secrets: vec!["ANTHROPIC_API_KEY".into()],
                 registry: None,
             }],
@@ -439,9 +535,11 @@ mod tests {
                 problem: None,
                 command: Some("claude update".into()),
                 running: Some(TermId(3)),
+                queued: false,
             }],
             secret_storage: SecretStorage::Keychain,
             auto_update_checks: true,
+            policy: Some(ManagedPolicy { organization: "Example".into(), max_access: Some(Access::AutoEdit), ..Default::default() }),
         };
         let reply = crate::Reply::Providers(ProvidersReply::State(Box::new(state)));
         let back: crate::Reply = decode(&encode(&reply)).unwrap();

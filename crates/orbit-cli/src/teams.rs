@@ -75,12 +75,7 @@ fn with_provider(state: &orbit_net::state::ClientState, mut config: ThreadConfig
 }
 
 fn access(s: &str) -> Access {
-    match s {
-        "readonly" => Access::Readonly,
-        "auto-edit" => Access::AutoEdit,
-        "full" => Access::Full,
-        _ => Access::Ask,
-    }
+    Access::from_id(s).unwrap_or(Access::Ask)
 }
 
 fn word(debug: impl std::fmt::Debug) -> String {

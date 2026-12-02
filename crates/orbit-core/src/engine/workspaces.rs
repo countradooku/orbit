@@ -30,6 +30,7 @@ pub(crate) mod fs;
 mod history;
 mod import;
 mod paths;
+mod save;
 mod try_command;
 pub(crate) mod worktrees;
 
@@ -170,6 +171,9 @@ impl Orchestrator {
             }
             WorkspaceCommand::Clone { source, parent, name } => self.start_clone(source, parent, name),
             WorkspaceCommand::CancelClone { clone } => self.cancel_clone(clone).into(),
+            WorkspaceCommand::WriteFile { root, path, contents, overwrite } => self.blocking(root, move |dir| {
+                save::write_text(&dir, &path, &contents, overwrite).map(|path| WorkspaceReply::Saved { path })
+            }),
         }
     }
 

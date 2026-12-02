@@ -165,6 +165,9 @@ impl SessionConfig {
         let by_access = match config.access {
             Access::Full => find(&["bypasspermissions", "yolo", "full-access", "full_access", "autopilot"]),
             Access::AutoEdit => find(&["acceptedits", "autoedit", "auto_edit", "auto-edit"]),
+            // The agent's own reviewed mode where it has one; otherwise it
+            // asks, as in Ask first.
+            Access::Auto => find(&["auto", "auto-review", "auto_review", "autoreview"]),
             Access::Readonly => find(&["read-only", "readonly", "read_only"]),
             Access::Ask => None,
         };

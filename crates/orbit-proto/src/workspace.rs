@@ -397,6 +397,11 @@ pub enum WorkspaceCommand {
     Clone { source: String, parent: String, name: String },
     /// Stops a running clone and removes what it wrote.
     CancelClone { clone: u64 },
+    /// Writes a text file the user asked to save (a plan as Markdown) at
+    /// `path` under the root, making its folders. Refused when the path
+    /// leaves the root, or names an existing file and `overwrite` is off.
+    /// Replies [`WorkspaceReply::Saved`].
+    WriteFile { root: WorkspaceRoot, path: String, contents: String, overwrite: bool },
 }
 
 /// A clone that printed nothing new for this long is reported stalled.
@@ -659,6 +664,8 @@ pub enum WorkspaceReply {
     Paths(Box<PathCompletion>),
     /// The clone's id, for its progress events and Cancel.
     CloneStarted(u64),
+    /// The absolute path a file was saved to.
+    Saved { path: String },
 }
 
 /// Replaces `$PORT` / `${PORT}` in a target's address with the worktree's

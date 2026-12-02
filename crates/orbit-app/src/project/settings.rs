@@ -555,12 +555,7 @@ fn access_field(app: Entity<AppState>, global: Access) -> SettingField<SharedStr
 }
 
 fn access_key(access: Access) -> &'static str {
-    match access {
-        Access::Readonly => "readonly",
-        Access::Ask => "ask",
-        Access::AutoEdit => "auto-edit",
-        Access::Full => "full",
-    }
+    access.id()
 }
 
 fn ports_field(app: Entity<AppState>) -> SettingField<f64> {

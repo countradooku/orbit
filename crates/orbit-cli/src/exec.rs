@@ -524,22 +524,8 @@ fn threads(ctx: &Ctx, conn: &Conn, args: &Map<String, Value>) -> Result<Outcome,
 
 // ── Starting threads ────────────────────────────────────────────────────
 
-fn access_rank(a: Access) -> u8 {
-    match a {
-        Access::Readonly => 0,
-        Access::Ask => 1,
-        Access::AutoEdit => 2,
-        Access::Full => 3,
-    }
-}
-
 fn parse_access(s: &str) -> Access {
-    match s {
-        "readonly" => Access::Readonly,
-        "auto-edit" => Access::AutoEdit,
-        "full" => Access::Full,
-        _ => Access::Ask,
-    }
+    Access::from_id(s).unwrap_or(Access::Ask)
 }
 
 /// The thread acting through this process, if it exists.
@@ -603,7 +589,7 @@ async fn new_thread(ctx: &Ctx, conn: &Conn, args: &Map<String, Value>) -> Result
         let mut capped = false;
         if ctx.origin == Origin::Tool
             && let Some(caller) = &caller
-            && access_rank(config.access) > access_rank(caller.config.access)
+            && config.access.rank() > caller.config.access.rank()
         {
             config.access = caller.config.access;
             capped = true;

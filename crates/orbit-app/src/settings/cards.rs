@@ -331,6 +331,9 @@ pub(super) fn group(app: &Entity<AppState>, card: AgentCard, cx: &mut App) -> Se
     });
     items.push(secrets(app, &id, card.instance.display_name(), dim));
     items.push(models(app, &id, dim));
+    if card.instance.kind == ProviderKind::Claude {
+        items.push(compaction(&card, dim));
+    }
     if let Some(var) = card.instance.kind.config_dir_env() {
         items.push(match card.origin {
             Origin::Builtin => builtin_config_dir(card.instance.kind, var, dim),
@@ -465,7 +468,8 @@ fn builtin_program(app: &Entity<AppState>, kind: ProviderKind, dim: bool) -> Set
 /// Config folder row edits.
 fn runtime_env(kind: ProviderKind, cx: &App) -> Vec<EnvVar> {
     let var = kind.config_dir_env();
-    get(cx).provider(kind).env.into_iter().filter(|v| Some(v.name.as_str()) != var).collect()
+    // The compaction window has its own field.
+    super::compaction::without(get(cx).provider(kind).env.into_iter().filter(|v| Some(v.name.as_str()) != var).collect())
 }
 
 fn builtin_environment(kind: ProviderKind, dim: bool) -> SettingItem {
@@ -479,6 +483,7 @@ fn builtin_environment(kind: ProviderKind, dim: bool) -> SettingItem {
                 // The folder stays unless the lines name it themselves.
                 let folder: Vec<EnvVar> = runtime.env.iter().filter(|v| Some(v.name.as_str()) == var).cloned().collect();
                 let names_folder = env.iter().any(|v| Some(v.name.as_str()) == var);
+                let env = super::compaction::keep(&runtime.env, env);
                 runtime.env = env;
                 if !names_folder {
                     runtime.env.extend(folder);
@@ -615,7 +620,9 @@ fn instance_environment(id: &str, dim: bool) -> SettingItem {
     let id = id.to_owned();
     let read: EnvRead = {
         let id = id.clone();
-        Rc::new(move |cx| agent_editor::effective(&get(cx).agents.instances, &id).map(|i| i.env).unwrap_or_default())
+        Rc::new(move |cx| {
+            super::compaction::without(agent_editor::effective(&get(cx).agents.instances, &id).map(|i| i.env).unwrap_or_default())
+        })
     };
     let summary: Summary = {
         let read = read.clone();
@@ -626,7 +633,7 @@ fn instance_environment(id: &str, dim: bool) -> SettingItem {
         let id = id.clone();
         let write: EnvWrite = Rc::new(move |env, cx| {
             let id = id.clone();
-            update(cx, move |s| edit_instance(s, &id, |i| i.env = env))
+            update(cx, move |s| edit_instance(s, &id, |i| i.env = super::compaction::keep(&i.env, env)))
         });
         let editor = env_editor(key.clone(), read.clone(), write, window, cx);
         bare(
@@ -695,6 +702,61 @@ fn secrets(app: &Entity<AppState>, id: &str, name: &str, dim: bool) -> SettingIt
     fold(&key, "Secret variables", dim, summary, body).keywords(["secret", "api key", "token", "keychain", "env"])
 }
 
+/// Claude Code's auto-compact window: how many tokens of context before it
+/// compacts by itself (`super::compaction`).
+fn compaction(card: &AgentCard, dim: bool) -> SettingItem {
+    let builtin = card.origin == Origin::Builtin;
+    let id = card.instance.id.clone();
+    let env = {
+        let id = id.clone();
+        move |cx: &App| {
+            if builtin {
+                super::compaction::builtin(get(cx))
+            } else {
+                agent_editor::effective(&get(cx).agents.instances, &id).map(|i| i.env).unwrap_or_default()
+            }
+        }
+    };
+    let read = {
+        let env = env.clone();
+        move |cx: &App| super::compaction::shown(&env(cx))
+    };
+    let summary: Summary = {
+        let read = read.clone();
+        Rc::new(move |cx| Some(read(cx)).filter(|v| !v.is_empty()).map(|v| format!("after {v} tokens")))
+    };
+    let key = id.clone();
+    let body: Body = Rc::new(move |window, cx| {
+        let id = id.clone();
+        let input = text(
+            format!("agent-compact-{id}"),
+            "Auto-compact after",
+            "Claude Code’s default",
+            read.clone(),
+            move |v, cx| {
+                // Only a valid size is saved; the help says what is.
+                let Ok(tokens) = super::compaction::parse_window(&v) else { return };
+                let id = id.clone();
+                update(cx, move |s| {
+                    if builtin {
+                        let runtime = s.provider_mut(ProviderKind::Claude);
+                        runtime.env = super::compaction::with_window(std::mem::take(&mut runtime.env), tokens);
+                    } else {
+                        edit_instance(s, &id, |i| i.env = super::compaction::with_window(std::mem::take(&mut i.env), tokens));
+                    }
+                })
+            },
+            window,
+            cx,
+        );
+        let help = "Tokens of context before Claude Code compacts the conversation by itself: 100k to 1m (300000, 300k). \
+                    Empty keeps Claude Code’s default. Sessions started from now on use it."
+            .to_owned();
+        field("Auto-compact after", Some(help), input, cx).into_any_element()
+    });
+    fold(&key, "Compaction", dim, summary, body).keywords(["compact", "compaction", "context", "window", "tokens", "auto-compact"])
+}
+
 fn models(app: &Entity<AppState>, id: &str, dim: bool) -> SettingItem {
     let (app, id) = (app.clone(), SharedString::from(id.to_owned()));
     let summary: Summary = {
@@ -705,8 +767,14 @@ fn models(app: &Entity<AppState>, id: &str, dim: bool) -> SettingItem {
     let body: Body = Rc::new(move |window, cx| {
         let options = RenderOptions::new(Axis::Vertical, false);
         let editor = providers::custom_models_editor(&app, id.clone(), &options, window, cx);
-        bare("One model ID per line, for models the agent accepts but doesn’t list. They join the model picker.".into(), editor, cx)
-            .into_any_element()
+        bare(
+            "One model per line, for models the agent accepts but doesn’t list: its ID, then optionally | a name | what can be set \
+             (effort=low/medium*/high, fast, thinking, context=200k). They join the model picker with those controls."
+                .into(),
+            editor,
+            cx,
+        )
+        .into_any_element()
     });
     fold(&key, "Custom models", dim, summary, body).keywords(["model", "custom", "picker"])
 }

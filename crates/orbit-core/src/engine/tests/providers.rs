@@ -318,8 +318,8 @@ fn custom_models_join_the_instances_models_and_survive_new_probes() {
         let dir = tempfile::tempdir().unwrap();
         let mut r = Rig::new(dir.path());
         r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
-        let next = CustomModel { slug: "claude-next".into(), name: "Claude Next".into(), context_window: 1_000_000 };
-        let dup = CustomModel { slug: "default".into(), name: "Already listed".into(), context_window: 0 };
+        let next = CustomModel { slug: "claude-next".into(), name: "Claude Next".into(), context_window: 1_000_000, options: vec![] };
+        let dup = CustomModel { slug: "default".into(), name: "Already listed".into(), context_window: 0, options: vec![] };
         r.ok(ProvidersCommand::SetCustomModels { instance: "claude".into(), models: vec![next.clone(), dup] }).await;
         let slugs = |r: &Rig| r.provider("claude").models.iter().map(|m| m.slug.clone()).collect::<Vec<_>>();
         assert_eq!(slugs(&r), ["default", "claude-next"]);
@@ -358,6 +358,7 @@ fn custom_models_join_the_instances_models_and_survive_new_probes() {
         r.o.handle_command(Command::Send { thread: id, text: "hi".into(), attachments: vec![], steer: false }).unwrap();
         r.until("the session", Duration::from_secs(5), |r| !r.specs.lock().unwrap().is_empty()).await;
         assert_eq!(r.specs.lock().unwrap()[0].config.model, "claude-other");
+        assert_eq!(r.specs.lock().unwrap()[0].models.iter().map(|m| m.slug.as_str()).collect::<Vec<_>>(), ["claude-other"]);
 
         // They are kept across restarts.
         drop(r);
@@ -754,5 +755,139 @@ fn a_switched_off_instance_leaves_the_picker_and_keeps_its_extras() {
         r.o.handle_command(on).unwrap();
         r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
         assert!(r.provider("claude").installed);
+    });
+}
+
+#[test]
+fn a_managed_policy_caps_access_for_every_thread() {
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rig::new(dir.path());
+        // A thread at full access from before the policy came.
+        let full = ThreadConfig { access: Access::Full, ..Default::default() };
+        let id = match r.o.handle_command(Command::CreateThread { project: None, config: full.clone(), worktree: false }) {
+            Ok(Reply::Thread(id)) => id,
+            other => panic!("{other:?}"),
+        };
+        r.o.providers_extra.policy =
+            Some(ManagedPolicy { organization: "Example Corp".into(), max_access: Some(Access::AutoEdit), ..Default::default() });
+        assert_eq!(r.state().await.policy.unwrap().organization, "Example Corp", "clients see the policy");
+
+        // Raising a thread above the ceiling is refused, with who decided.
+        let auto = ThreadConfig { access: Access::Auto, ..Default::default() };
+        let refused = r.o.handle_command(Command::UpdateThread { id, patch: ThreadPatch { config: Some(auto), ..Default::default() } });
+        assert_eq!(refused.unwrap_err(), "Example Corp’s policy allows at most Auto-edit here, not Auto.");
+        // Defaults are lowered to it.
+        r.o.handle_command(Command::SetDefaults { config: full }).unwrap();
+        assert!(r.drain().iter().any(|e| matches!(e, Event::DefaultsChanged(c) if c.access == Access::AutoEdit)));
+
+        // The thread set before is lowered before its next turn, and its
+        // agent never starts above the ceiling.
+        r.o.handle_command(Command::Send { thread: id, text: "hi".into(), attachments: vec![], steer: false }).unwrap();
+        r.until("the session", Duration::from_secs(5), |r| !r.specs.lock().unwrap().is_empty()).await;
+        assert_eq!(r.specs.lock().unwrap()[0].config.access, Access::AutoEdit);
+        assert_eq!(r.o.store.thread(id).unwrap().config.access, Access::AutoEdit);
+        // Within the ceiling, changes go through.
+        let ask = ThreadConfig { access: Access::Ask, ..Default::default() };
+        r.o.handle_command(Command::UpdateThread { id, patch: ThreadPatch { config: Some(ask), ..Default::default() } }).unwrap();
+        assert_eq!(r.o.store.thread(id).unwrap().config.access, Access::Ask);
+    });
+}
+
+#[test]
+fn a_saved_model_alias_reaches_the_agent_as_the_slug_it_lists() {
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rig::new(dir.path());
+        r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
+        // The agent lists Haiku by its full id; the thread was saved with
+        // the short name.
+        let models = vec![CustomModel { slug: "claude-haiku-5-5".into(), ..Default::default() }];
+        r.ok(ProvidersCommand::SetCustomModels { instance: "claude".into(), models }).await;
+        let config = ThreadConfig { model: "haiku".into(), ..Default::default() };
+        let id = match r.o.handle_command(Command::CreateThread { project: None, config, worktree: false }) {
+            Ok(Reply::Thread(id)) => id,
+            other => panic!("{other:?}"),
+        };
+        r.o.handle_command(Command::Send { thread: id, text: "hi".into(), attachments: vec![], steer: false }).unwrap();
+        r.until("the session", Duration::from_secs(5), |r| !r.specs.lock().unwrap().is_empty()).await;
+        assert_eq!(r.specs.lock().unwrap()[0].config.model, "claude-haiku-5-5");
+        // The thread keeps what the user chose.
+        assert_eq!(r.o.store.thread(id).unwrap().config.model, "haiku");
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn update_all_runs_each_updater_after_the_one_before() {
+    use std::os::unix::fs::PermissionsExt as _;
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        // Stand-ins for `claude update` and `opencode upgrade`.
+        let script = |name: &str| {
+            let bin = dir.path().join(name);
+            std::fs::write(&bin, format!("#!/bin/sh\nsleep 0.2\necho \"{name} ran $1\"\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin.display().to_string()
+        };
+        let (claude, opencode) = (script("claude"), script("opencode"));
+        let mut r = Rig::new(dir.path());
+        // Nothing to update yet.
+        let err = r.run(ProvidersCommand::UpdateAll).await.unwrap_err();
+        assert!(err.contains("up to date"), "{err}");
+
+        r.probed(ProviderKind::Claude, "claude", &claude, "2.1.3");
+        r.probed(ProviderKind::OpenCode, "opencode", &opencode, "1.0.0");
+        r.net.answer(&crate::provider::updates::npm_latest_url("@anthropic-ai/claude-code"), 200, NPM_CLAUDE);
+        r.net.answer(&crate::provider::updates::npm_latest_url("opencode-ai"), 200, r#"{"name":"opencode-ai","version":"1.2.0"}"#);
+        r.ok(ProvidersCommand::CheckUpdates { force: true }).await;
+        let state = r.state().await;
+        assert!(state.update("claude").unwrap().available() && state.update("opencode").unwrap().available());
+
+        // The first updater runs, the second waits for it.
+        let ProvidersReply::UpdatingAll(started) = r.ok(ProvidersCommand::UpdateAll).await else { panic!() };
+        assert_eq!(started.len(), 2, "{started:?}");
+        let first = match &started[0].outcome {
+            UpdateOutcome::Running { term, command } => {
+                assert_eq!(command, &format!("{claude} update"));
+                *term
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(started[1], UpdateStarted { instance: "opencode".into(), outcome: UpdateOutcome::Queued });
+        let state = r.state().await;
+        assert!(state.update("opencode").unwrap().queued);
+        // Asking again while they run starts nothing more.
+        assert!(r.run(ProvidersCommand::UpdateAll).await.unwrap_err().contains("up to date"));
+
+        // When the first ends, the second starts, and then ends too.
+        r.until("the second updater", Duration::from_secs(20), |r| {
+            r.o.providers_extra.running.values().any(|i| i == "opencode")
+        })
+        .await;
+        assert!(!r.state().await.update("opencode").unwrap().queued);
+        r.until("both updaters", Duration::from_secs(20), |r| r.o.providers_extra.running.is_empty()).await;
+        let Ok(Reply::TerminalTail { data, .. }) = r.o.handle_command(Command::ReadTerminal { term: first, max_bytes: 0 }) else { panic!() };
+        assert!(String::from_utf8_lossy(&data).contains("claude ran update"));
+    });
+}
+
+#[test]
+fn a_custom_model_carries_the_options_it_was_given() {
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rig::new(dir.path());
+        r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
+        let fast = OptionDescriptor { id: "fast".into(), label: "Fast mode".into(), description: None, kind: OptionKind::Toggle { default: false } };
+        let model = CustomModel { slug: "claude-next".into(), options: vec![fast.clone()], ..Default::default() };
+        r.ok(ProvidersCommand::SetCustomModels { instance: "claude".into(), models: vec![model] }).await;
+        let listed = r.provider("claude").models.into_iter().find(|m| m.slug == "claude-next").unwrap();
+        assert_eq!(listed.options, std::slice::from_ref(&fast), "the picker shows its options");
+        assert_eq!(r.state().await.extras("claude").unwrap().models[0].options, [fast]);
+        // Bad options are refused with the model named.
+        let bad = OptionDescriptor { id: "no good".into(), label: String::new(), description: None, kind: OptionKind::Toggle { default: false } };
+        let model = CustomModel { slug: "claude-bad".into(), options: vec![bad], ..Default::default() };
+        let err = r.run(ProvidersCommand::SetCustomModels { instance: "claude".into(), models: vec![model] }).await.unwrap_err();
+        assert!(err.starts_with("claude-bad:"), "{err}");
     });
 }

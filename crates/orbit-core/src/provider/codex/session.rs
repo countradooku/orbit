@@ -460,8 +460,14 @@ impl Session {
         let config = &self.spec.config;
         let model = self.effective_model();
         let options = &config.options;
-        let effort = model.and_then(|m| map::option_choice(&self.models, m, options, map::EFFORT));
-        let service_tier = model.and_then(|m| map::service_tier(&self.models, m, options));
+        // A custom model Codex doesn't list carries the options the user
+        // gave it.
+        let listed = match model {
+            Some(m) if !self.models.iter().any(|x| x.slug == m) && self.spec.models.iter().any(|x| x.slug == m) => &self.spec.models,
+            _ => &self.models,
+        };
+        let effort = model.and_then(|m| map::option_choice(listed, m, options, map::EFFORT));
+        let service_tier = model.and_then(|m| map::service_tier(listed, m, options));
         let mode = self.mode_override.unwrap_or(config.mode);
         // Send the mode only to servers that reported modes, and always both
         // ways so leaving plan mode clears it.
@@ -483,7 +489,7 @@ impl Session {
             service_tier,
             summary: self.reasoning_summary.as_deref().unwrap_or("auto"),
             approval_policy,
-            approvals_reviewer: "user",
+            approvals_reviewer: map::reviewer(config.access),
             sandbox_policy,
             collaboration_mode,
         };
@@ -979,7 +985,7 @@ impl Session {
             cwd: &cwd,
             model,
             approval_policy,
-            approvals_reviewer: "user",
+            approvals_reviewer: map::reviewer(self.spec.config.access),
             sandbox,
         };
         // A thread this session already opened wins over the spec: after a

@@ -469,3 +469,24 @@ fn idle_sessions_are_released_unless_something_still_needs_them() {
         assert_eq!(r.o.store.thread(idle).unwrap().turns, 2);
     });
 }
+
+#[test]
+fn a_question_skipped_without_an_answer_stops_the_wait() {
+    run(async || {
+        let mut r = Rig::new();
+        let id = r.thread();
+        r.send(id, "hello").await;
+        let kind = RequestKind::Question { header: String::new(), question: "Which one?".into(), options: vec!["A".into()], multi_select: false };
+        r.agent_tx.send((id, AgentEvent::Request { provider_ref: "q1".into(), kind, choices: Vec::new() })).unwrap();
+        r.pump().await;
+        assert_eq!(r.status(id), ThreadStatus::Waiting);
+        // What the question panel's Skip sends: no answer, a reason.
+        let request = r.o.store.thread(id).unwrap().pending[0].request.id;
+        let decision = Decision::Deny { feedback: "The user chose not to answer.".into() };
+        r.o.handle_command(Command::Resolve { thread: id, request, decision }).unwrap();
+        r.pump().await;
+        let thread = r.o.store.thread(id).unwrap();
+        assert!(thread.pending.is_empty(), "nothing left to answer");
+        assert_ne!(thread.status, ThreadStatus::Waiting);
+    });
+}

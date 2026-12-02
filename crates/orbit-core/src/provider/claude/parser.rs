@@ -1486,6 +1486,9 @@ pub fn access_mode(access: Access) -> &'static str {
     match access {
         Access::Readonly | Access::Ask => "default",
         Access::AutoEdit => "acceptEdits",
+        // Claude Code's own classifier approves routine actions and sends
+        // the rest to the permission prompt.
+        Access::Auto => "auto",
         Access::Full => "bypassPermissions",
     }
 }

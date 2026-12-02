@@ -36,9 +36,11 @@ use crate::provider::registry::{self, Entry, Host};
 use crate::provider::{presets, updates};
 
 const EXTRAS_FILE: &str = "providers.bin";
-const EXTRAS_VERSION: u8 = 2;
+const EXTRAS_VERSION: u8 = 3;
 /// `providers.bin` before the update-check switch: the instances alone.
 const EXTRAS_VERSION_1: u8 = 1;
+/// `providers.bin` before custom models had options.
+const EXTRAS_VERSION_2: u8 = 2;
 const SECRETS_DIR: &str = "provider-secrets";
 const REGISTRY_FILE: &str = "acp-registry.json";
 const VERSIONS_FILE: &str = "agent-versions.json";
@@ -94,11 +96,53 @@ struct RegistryCopy {
     fetched_ms: u64,
 }
 
-/// `providers.bin` (version 2).
+/// `providers.bin` (version 3).
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
 struct ExtrasFile {
     instances: Vec<InstanceExtras>,
     auto_update_checks: bool,
+}
+
+/// `providers.bin` as versions 1 and 2 wrote it: custom models without
+/// options.
+mod v2 {
+    use orbit_proto::{InstanceExtras, RegistryOrigin};
+
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub(super) struct CustomModel {
+        pub slug: String,
+        pub name: String,
+        pub context_window: u64,
+    }
+
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub(super) struct Extras {
+        pub instance: String,
+        pub models: Vec<CustomModel>,
+        pub secrets: Vec<String>,
+        pub registry: Option<RegistryOrigin>,
+    }
+
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub(super) struct ExtrasFile {
+        pub instances: Vec<Extras>,
+        pub auto_update_checks: bool,
+    }
+
+    impl From<Extras> for InstanceExtras {
+        fn from(e: Extras) -> Self {
+            InstanceExtras {
+                instance: e.instance,
+                models: e
+                    .models
+                    .into_iter()
+                    .map(|m| orbit_proto::CustomModel { slug: m.slug, name: m.name, context_window: m.context_window, options: Vec::new() })
+                    .collect(),
+                secrets: e.secrets,
+                registry: e.registry,
+            }
+        }
+    }
 }
 
 pub(crate) struct ProvidersExtra {
@@ -126,6 +170,8 @@ pub(crate) struct ProvidersExtra {
     pub(crate) latest: HashMap<String, Latest>,
     /// Update terminals running, by instance.
     pub(crate) running: HashMap<TermId, String>,
+    /// Instances whose updater waits for the one running ("Update all").
+    pub(crate) update_queue: Vec<String>,
     pub(crate) next_check: Option<Instant>,
     /// Packages (and the registry) being read now, so checks don't overlap.
     in_flight: HashSet<String>,
@@ -133,6 +179,9 @@ pub(crate) struct ProvidersExtra {
     last_state: Option<ProvidersState>,
     pub(crate) fetch: Fetcher,
     pub(crate) host: HostProbe,
+    /// The managed policy, read when the engine starts
+    /// (`engine/policy.rs`).
+    pub(crate) policy: Option<ManagedPolicy>,
 }
 
 impl ProvidersExtra {
@@ -158,12 +207,14 @@ impl ProvidersExtra {
                 .and_then(|t| sonic_rs::from_str(&t).ok())
                 .unwrap_or_default(),
             running: HashMap::new(),
+            update_queue: Vec::new(),
             next_check: None,
             in_flight: HashSet::new(),
             started: false,
             last_state: None,
             fetch: http_fetcher(),
             host: Arc::new(Host::here),
+            policy: super::policy::load(),
         }
     }
 
@@ -304,7 +355,12 @@ fn load_extras(path: &Path) -> (Vec<InstanceExtras>, bool) {
     let Ok(bytes) = std::fs::read(path) else { return (Vec::new(), true) };
     let read = match bytes.split_first() {
         Some((&EXTRAS_VERSION, rest)) => decode::<ExtrasFile>(rest).map(|f| (f.instances, f.auto_update_checks)),
-        Some((&EXTRAS_VERSION_1, rest)) => decode::<Vec<InstanceExtras>>(rest).map(|instances| (instances, true)),
+        Some((&EXTRAS_VERSION_2, rest)) => {
+            decode::<v2::ExtrasFile>(rest).map(|f| (f.instances.into_iter().map(Into::into).collect(), f.auto_update_checks))
+        }
+        Some((&EXTRAS_VERSION_1, rest)) => {
+            decode::<Vec<v2::Extras>>(rest).map(|instances| (instances.into_iter().map(Into::into).collect(), true))
+        }
         _ => return (Vec::new(), true),
     };
     read.unwrap_or_else(|e| {
@@ -350,6 +406,7 @@ impl Orchestrator {
             ProvidersCommand::CheckUpdates { force } => self.check_updates(force),
             ProvidersCommand::Update { instance } => self.update_agent(&instance),
             ProvidersCommand::SetUpdateChecks { on } => Outcome::Ready(self.set_update_checks(on)),
+            ProvidersCommand::UpdateAll => Outcome::Ready(self.update_all()),
         }
     }
 
@@ -375,7 +432,18 @@ impl Orchestrator {
                     UpdateSource::Unknown => (None, 0, None),
                 };
                 let running = self.providers_extra.running.iter().find(|(_, i)| **i == t.instance).map(|(term, _)| *term);
-                AgentUpdate { instance: t.instance, installed: t.installed, latest, source: t.source, checked_ms, problem, command: t.command, running }
+                let queued = self.providers_extra.update_queue.contains(&t.instance);
+                AgentUpdate {
+                    instance: t.instance,
+                    installed: t.installed,
+                    latest,
+                    source: t.source,
+                    checked_ms,
+                    problem,
+                    command: t.command,
+                    running,
+                    queued,
+                }
             })
             .collect();
         ProvidersState {
@@ -383,6 +451,7 @@ impl Orchestrator {
             updates,
             secret_storage: self.providers_extra.secret_storage(),
             auto_update_checks: self.providers_extra.auto_checks,
+            policy: self.providers_extra.policy.clone(),
         }
     }
 
@@ -445,20 +514,22 @@ impl Orchestrator {
                 continue;
             }
             added.push(m.slug.clone());
-            info.models.push(ModelInfo {
-                name: m.display_name().to_owned(),
-                slug: m.slug,
-                description: Some(CUSTOM_MODEL_NOTE.into()),
-                context_window: m.context_window,
-                is_default: false,
-                options: Vec::new(),
-            });
+            info.models.push(custom_model_info(m));
         }
         if added.is_empty() {
             self.providers_extra.overlaid.remove(&id);
         } else {
             self.providers_extra.overlaid.insert(id, added);
         }
+    }
+
+    /// The custom models of the instance `config` runs on, as a session
+    /// gets them ([`crate::provider::SessionSpec::models`]).
+    pub(crate) fn custom_model_infos(&self, config: &ThreadConfig) -> Vec<ModelInfo> {
+        self.providers_extra
+            .extras_of(config.instance_id())
+            .map(|e| e.models.iter().cloned().map(custom_model_info).collect())
+            .unwrap_or_default()
     }
 
     fn set_custom_models(&mut self, instance: &str, models: Vec<CustomModel>) -> CommandResult {
@@ -918,13 +989,65 @@ impl Orchestrator {
         reply(ProvidersReply::Repinned { version })
     }
 
-    /// A terminal ended: when it ran an update, check the agent again.
+    /// A terminal ended: when it ran an update, check the agent again and
+    /// start the next updater "Update all" queued.
     pub(crate) fn providers_terminal_exited(&mut self, term: TermId) {
         let Some(id) = self.providers_extra.running.remove(&term) else { return };
         if let Some(instance) = presets::find(&self.store.settings().agents.instances, &id) {
             self.probe_instance(&instance);
         }
+        self.start_queued_update();
         self.providers_state_changed();
+    }
+
+    /// "Update all": registry agents move to the registry's newest
+    /// version now; the others' updaters run one at a time.
+    fn update_all(&mut self) -> CommandResult {
+        let due: Vec<AgentUpdate> =
+            self.providers_state().updates.into_iter().filter(|u| u.available() && u.running.is_none() && !u.queued).collect();
+        if due.is_empty() {
+            return Err("Every agent is up to date.".into());
+        }
+        let entries = self.providers_extra.registry_copy().map(|c| c.entries.clone()).unwrap_or_default();
+        let mut out = Vec::new();
+        for update in due {
+            let outcome = match update.source {
+                UpdateSource::Registry { .. } => match self.repin_to(&update.instance, &entries) {
+                    Ok(Reply::Providers(ProvidersReply::Repinned { version })) => UpdateOutcome::Repinned { version },
+                    Ok(_) => UpdateOutcome::Failed { message: "The agent didn’t move to the new version.".into() },
+                    Err(message) => UpdateOutcome::Failed { message },
+                },
+                _ => {
+                    self.providers_extra.update_queue.push(update.instance.clone());
+                    UpdateOutcome::Queued
+                }
+            };
+            out.push(UpdateStarted { instance: update.instance, outcome });
+        }
+        // The first queued updater starts now unless one already runs.
+        if let Some((term, instance)) = self.start_queued_update()
+            && let Some(entry) = out.iter_mut().find(|e| e.instance == instance)
+        {
+            let command = self.providers_state().update(&instance).and_then(|u| u.command.clone()).unwrap_or_default();
+            entry.outcome = UpdateOutcome::Running { term, command };
+        }
+        self.providers_state_changed();
+        reply(ProvidersReply::UpdatingAll(out))
+    }
+
+    /// Starts the next queued updater when none runs: its terminal and
+    /// instance. One that can't start is skipped (with a warning).
+    fn start_queued_update(&mut self) -> Option<(TermId, String)> {
+        while self.providers_extra.running.is_empty() && !self.providers_extra.update_queue.is_empty() {
+            let instance = self.providers_extra.update_queue.remove(0);
+            let Some(target) = self.update_targets().into_iter().find(|t| t.instance == instance) else { continue };
+            match self.run_updater(&target) {
+                Ok(Reply::Providers(ProvidersReply::Updating { term, .. })) => return Some((term, instance)),
+                Ok(_) => {}
+                Err(e) => log::warn!("agents: the update of {instance} didn’t start: {e}"),
+            }
+        }
+        None
     }
 
     /// Background work: the secrets are read once, and every hour the
@@ -1007,6 +1130,59 @@ async fn on_engine_value<T: Send + 'static>(
 }
 
 /// Trims, drops blanks and duplicates, and bounds the list.
+/// A custom model as the model list shows it.
+fn custom_model_info(m: CustomModel) -> ModelInfo {
+    ModelInfo {
+        name: m.display_name().to_owned(),
+        slug: m.slug,
+        description: Some(CUSTOM_MODEL_NOTE.into()),
+        context_window: m.context_window,
+        is_default: false,
+        options: m.options,
+    }
+}
+
+/// A custom model's options: ids are one word, each at most once; a choice
+/// list has choices with distinct ids and at most one default.
+fn sanitize_options(options: Vec<OptionDescriptor>) -> Result<Vec<OptionDescriptor>, String> {
+    if options.len() > CUSTOM_MODEL_OPTIONS_MAX {
+        return Err(format!("a model can have at most {CUSTOM_MODEL_OPTIONS_MAX} options."));
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for mut option in options {
+        option.id = option.id.trim().to_owned();
+        if option.id.is_empty() || option.id.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+            return Err(format!("“{}” isn’t an option id: use letters, digits, - and _.", option.id));
+        }
+        if !seen.insert(option.id.clone()) {
+            return Err(format!("the option {} is given twice.", option.id));
+        }
+        if option.label.trim().is_empty() {
+            option.label = humanize_id(&option.id);
+        }
+        if let OptionKind::Select { choices } = &mut option.kind {
+            let mut ids = HashSet::new();
+            choices.retain(|c| !c.id.trim().is_empty() && ids.insert(c.id.clone()));
+            if choices.is_empty() {
+                return Err(format!("the option {} has no choices.", option.id));
+            }
+            let mut defaulted = false;
+            for c in choices.iter_mut() {
+                if c.is_default {
+                    c.is_default = !defaulted;
+                    defaulted = true;
+                }
+                if c.label.trim().is_empty() {
+                    c.label = humanize_id(&c.id);
+                }
+            }
+        }
+        out.push(option);
+    }
+    Ok(out)
+}
+
 fn sanitize_models(models: Vec<CustomModel>) -> Result<Vec<CustomModel>, String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -1019,7 +1195,8 @@ fn sanitize_models(models: Vec<CustomModel>) -> Result<Vec<CustomModel>, String>
             return Err(format!("“{slug}” isn’t a model id: it must be one word of at most {CUSTOM_MODEL_SLUG_MAX} characters."));
         }
         if seen.insert(slug.clone()) {
-            out.push(CustomModel { slug, name: m.name.trim().to_owned(), context_window: m.context_window });
+            let options = sanitize_options(m.options).map_err(|e| format!("{slug}: {e}"))?;
+            out.push(CustomModel { slug, name: m.name.trim().to_owned(), context_window: m.context_window, options });
         }
     }
     if out.len() > CUSTOM_MODELS_MAX {
@@ -1038,7 +1215,7 @@ mod tests {
         let mut extra = ProvidersExtra::open(dir.path());
         extra
             .edit("claude", |e| {
-                e.models.push(CustomModel { slug: "claude-next".into(), name: String::new(), context_window: 0 });
+                e.models.push(CustomModel { slug: "claude-next".into(), name: String::new(), context_window: 0, options: vec![] });
                 e.secrets.push("ANTHROPIC_API_KEY".into());
             })
             .unwrap();
@@ -1076,8 +1253,52 @@ mod tests {
     }
 
     #[test]
+    fn custom_models_from_before_options_keep_their_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(EXTRAS_FILE);
+        let old = v2::ExtrasFile {
+            instances: vec![v2::Extras {
+                instance: "claude".into(),
+                models: vec![v2::CustomModel { slug: "claude-next".into(), name: "Next".into(), context_window: 9 }],
+                secrets: vec![],
+                registry: None,
+            }],
+            auto_update_checks: false,
+        };
+        let mut bytes = vec![EXTRAS_VERSION_2];
+        encode_into(&old, &mut bytes);
+        std::fs::write(&path, bytes).unwrap();
+        let extra = ProvidersExtra::open(dir.path());
+        assert_eq!(
+            extra.extras[0].models,
+            [CustomModel { slug: "claude-next".into(), name: "Next".into(), context_window: 9, options: vec![] }]
+        );
+        assert!(!extra.auto_checks);
+    }
+
+    #[test]
+    fn custom_model_options_are_checked() {
+        let choice = |id: &str, default: bool| OptionChoice { id: id.into(), label: String::new(), description: None, is_default: default };
+        let effort = OptionDescriptor {
+            id: "effort".into(),
+            label: String::new(),
+            description: None,
+            kind: OptionKind::Select { choices: vec![choice("low", true), choice("high", true), choice("low", false), choice(" ", false)] },
+        };
+        let out = sanitize_options(vec![effort.clone()]).unwrap();
+        let OptionKind::Select { choices } = &out[0].kind else { panic!() };
+        assert_eq!(out[0].label, "Effort");
+        assert_eq!(choices.iter().map(|c| (c.id.as_str(), c.label.as_str(), c.is_default)).collect::<Vec<_>>(), [("low", "Low", true), ("high", "High", false)]);
+        assert!(sanitize_options(vec![effort.clone(), effort.clone()]).unwrap_err().contains("twice"));
+        let bad = OptionDescriptor { id: "two words".into(), ..effort.clone() };
+        assert!(sanitize_options(vec![bad]).is_err());
+        let empty = OptionDescriptor { kind: OptionKind::Select { choices: vec![] }, ..effort };
+        assert!(sanitize_options(vec![empty]).unwrap_err().contains("no choices"));
+    }
+
+    #[test]
     fn custom_models_are_trimmed_and_checked() {
-        let m = |slug: &str| CustomModel { slug: slug.into(), name: " Next ".into(), context_window: 0 };
+        let m = |slug: &str| CustomModel { slug: slug.into(), name: " Next ".into(), context_window: 0, options: vec![] };
         let out = sanitize_models(vec![m(" a "), m(""), m("a"), m("b")]).unwrap();
         assert_eq!(out.iter().map(|m| m.slug.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         assert_eq!(out[0].name, "Next");

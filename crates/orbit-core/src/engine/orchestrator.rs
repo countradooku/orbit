@@ -833,6 +833,7 @@ impl Orchestrator {
                 Ok(Reply::Done)
             }
             Command::SetDefaults { config } => {
+                let config = self.within_policy(config);
                 self.emit(Event::DefaultsChanged(Box::new(config)));
                 Ok(Reply::Done)
             }
@@ -1064,6 +1065,9 @@ impl Orchestrator {
             && until <= now_ms()
         {
             return Err("That time has already passed. Pick a later one.".into());
+        }
+        if let Some(config) = &patch.config {
+            self.check_policy(config)?;
         }
         let config = patch.config.clone();
         let previous = self.store.thread(id).map(|t| t.config.clone()).unwrap_or_default();
@@ -1389,6 +1393,9 @@ impl Orchestrator {
         let thread = self.store.thread(thread_id).cloned().ok_or("That thread no longer exists.")?;
         let cwd = self.workspace_dir(&thread);
         let launch = self.launch_of(&self.instance_of(&thread.config));
+        // The model as the agent lists it, never above the managed
+        // policy's ceiling.
+        let config = self.session_config(&thread.config);
         let (binary, args, mut env) = (launch.binary, launch.args, launch.env);
         if let Some(port) = thread.workspace.port_base {
             env.extend(self.port_env(thread.project, port));
@@ -1405,7 +1412,7 @@ impl Orchestrator {
         let spec = SessionSpec {
             thread: thread_id,
             cwd,
-            config: thread.config.clone(),
+            config,
             resume: thread.session.clone(),
             resume_at: runtime.resume_at.take(),
             binary,
@@ -1415,6 +1422,7 @@ impl Orchestrator {
             guard,
             mcp,
             tool_policy,
+            models: self.custom_model_infos(&thread.config),
         };
         let session = (self.launcher)(thread.config.provider, spec, self.agent_tx.clone());
         self.runtimes.get_mut(&thread_id).unwrap().session = Some(session);
@@ -1422,6 +1430,7 @@ impl Orchestrator {
     }
 
     pub(crate) fn start_turn(&mut self, thread_id: ThreadId, user_item: ItemId) -> Result<(), String> {
+        self.lower_to_policy(thread_id);
         let thread = self.store.thread(thread_id).cloned().ok_or("That thread no longer exists.")?;
         // A fresh session (`/clear`) is used from here on: no taking it back.
         if self.runtimes.get_mut(&thread_id).and_then(|r| r.cleared.take()).is_some() {

@@ -198,6 +198,7 @@ pub(crate) fn render(
     always: bool,
     diff: Option<AnyElement>,
     hits: &[(Range<usize>, bool)],
+    full_access: Option<String>,
     theme: &gpui_kit::component::Theme,
 ) -> AnyElement {
     let resolution = request.resolution.as_ref().filter(|_| !this.debug_pending);
@@ -266,8 +267,36 @@ pub(crate) fn render(
             )
         })
         .children(diff)
+        .when_some(full_access, |el, why| {
+            el.child(
+                h_flex()
+                    .gap_1p5()
+                    .items_start()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(Icon::new(Lucide::Info).xsmall().mt_0p5())
+                    .child(div().min_w_0().whitespace_normal().child(why)),
+            )
+        })
         .child(actions(this, weak, request, always, theme))
         .into_any_element()
+}
+
+/// Why an agent asks although its thread has Full access: its own rules or
+/// checks still apply. `None` below Full access, where asking is expected.
+pub(crate) fn full_access_note(config: &ThreadConfig, agent: &str) -> Option<String> {
+    if config.access != Access::Full {
+        return None;
+    }
+    let why = match config.provider {
+        ProviderKind::Claude => {
+            "an ask rule in Claude Code’s own settings covers this, or it checks this kind of action (such as removing files outside the project) whatever the mode"
+        }
+        ProviderKind::Codex => "Codex’s managed network rules or its own safety checks can still ask, unless this was allowed for the session",
+        ProviderKind::Pi => "Orbit asks once before Pi’s first prompt, because Pi itself never asks",
+        ProviderKind::Acp | ProviderKind::OpenCode => "the agent decides some approvals itself, whatever access it was given",
+    };
+    Some(format!("This thread has Full access, but {agent} still asked: {why}. A command on your guard list asks too."))
 }
 
 /// The answered or pending question's one-line record (the question panel
@@ -428,19 +457,27 @@ fn render_plan(
             .gap_1()
             .child(
                 h_flex()
-                    .id(("plan-line", id.0))
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(theme.foreground))
-                    .on_click(toggle)
-                    .child(Icon::new(Lucide::ListChecks).xsmall())
-                    .child(badge("Plan", theme.muted_foreground))
-                    .child(div().flex_none().child(if approved { "Approved" } else { "Kept planning" }))
-                    .child("·")
-                    .child(div().min_w_0().truncate().child(heading))
-                    .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall()),
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .id(("plan-line", id.0))
+                            .min_w_0()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(theme.foreground))
+                            .on_click(toggle)
+                            .child(Icon::new(Lucide::ListChecks).xsmall())
+                            .child(badge("Plan", theme.muted_foreground))
+                            .child(div().flex_none().child(if approved { "Approved" } else { "Kept planning" }))
+                            .child("·")
+                            .child(div().min_w_0().truncate().child(heading))
+                            .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall()),
+                    )
+                    // Beside the line, not in it: opening the menu doesn't
+                    // fold the plan.
+                    .child(super::plan_menu::menu_button(id, plan.to_owned(), this.id, this.app.clone())),
             )
             .when(open, |el| {
                 el.child(div().pl_5().text_sm().child(TextView::markdown(("plan-done", id.0), plan.to_owned()).selectable(true)))
@@ -463,7 +500,8 @@ fn render_plan(
                 .font_weight(FontWeight::MEDIUM)
                 .child(Icon::new(Lucide::ListChecks).small().text_color(theme.primary))
                 .child(badge("Plan", theme.primary))
-                .child(div().min_w_0().truncate().child("Carry out this plan?")),
+                .child(div().flex_1().min_w_0().truncate().child("Carry out this plan?"))
+                .child(super::plan_menu::menu_button(id, plan.to_owned(), this.id, this.app.clone())),
         )
         .child(if long && !open {
             div()
@@ -527,8 +565,19 @@ fn plan_actions(this: &ThreadView, weak: &WeakEntity<ThreadView>, request: &Agen
 
 #[cfg(test)]
 mod tests {
-    use super::{answers, offers_always, resolution_label};
+    use super::{answers, full_access_note, offers_always, resolution_label};
     use orbit_proto::*;
+
+    #[test]
+    fn a_full_access_thread_that_asks_says_why() {
+        let mut config = ThreadConfig { access: Access::AutoEdit, ..Default::default() };
+        assert_eq!(full_access_note(&config, "Claude Code"), None, "asking below Full access needs no reason");
+        config.access = Access::Full;
+        let note = full_access_note(&config, "Claude Code").unwrap();
+        assert!(note.starts_with("This thread has Full access, but Claude Code still asked: an ask rule"), "{note}");
+        config.provider = ProviderKind::Codex;
+        assert!(full_access_note(&config, "Codex").unwrap().contains("network rules"));
+    }
 
     fn request(choices: Vec<RequestChoice>) -> AgentRequest {
         AgentRequest {

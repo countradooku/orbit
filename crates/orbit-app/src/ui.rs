@@ -554,13 +554,8 @@ impl RenderOnce for ContextMeter {
 /// `Claude Code · Opus 5.5`, from the provider's own catalog.
 pub fn model_label(config: &ThreadConfig, providers: &[ProviderInfo]) -> String {
     let provider = providers.iter().find(|p| p.serves(config));
-    let model = provider.and_then(|p| {
-        p.models
-            .iter()
-            .find(|m| m.slug == config.model)
-            .or_else(|| if config.model.is_empty() { p.models.iter().find(|m| m.is_default) } else { None })
-    });
-    match model {
+    let model = listed_model(config, providers);
+    let name = match model {
         // A provider's "default" entry names the model it resolves to in its
         // description ("Opus 5.5 · Best for…"); show that model.
         Some(model) if model.slug == "default" => model
@@ -571,9 +566,34 @@ pub fn model_label(config: &ThreadConfig, providers: &[ProviderInfo]) -> String 
             .map(str::to_owned)
             .unwrap_or_else(|| model.name.clone()),
         Some(model) => model.name.clone(),
+        // A saved model the agent no longer lists stays, marked, once the
+        // agent has answered with its list.
+        None if !config.model.is_empty() && provider.is_some_and(lists_models) => format!("{} (Unavailable)", config.model),
         None if !config.model.is_empty() => config.model.clone(),
         None => provider.map(|p| p.display_name()).unwrap_or(config.provider.label()).to_owned(),
+    };
+    // The speed goes wherever the model shows ("Opus 5.5 · Fast").
+    match model.and_then(|m| speed_of(config, m)) {
+        Some(speed) => format!("{name} · {}", speed.label()),
+        None => name,
     }
+}
+
+/// The model `config` runs, as its agent lists it: by slug, by an alias
+/// (`opus` for `claude-opus-5-5`, see [`orbit_proto::resolve_model`]), or
+/// the agent's default for an empty slug.
+pub fn listed_model<'a>(config: &ThreadConfig, providers: &'a [ProviderInfo]) -> Option<&'a ModelInfo> {
+    let provider = providers.iter().find(|p| p.serves(config))?;
+    if config.model.is_empty() {
+        return provider.models.iter().find(|m| m.is_default);
+    }
+    resolve_model(provider.kind, &config.model, &provider.models)
+}
+
+/// Whether `provider` has answered with its model list (it is not still
+/// being checked, and lists some).
+fn lists_models(provider: &ProviderInfo) -> bool {
+    !provider.models.is_empty() && provider.message.as_deref() != Some("Checking…")
 }
 
 /// What an agent asks for, in one short line: rows, cards, peeks and
@@ -958,5 +978,37 @@ mod ui_tests {
         let window = open(cx, ReduceMotionPreference::Allow);
         let frames = window.update(cx, |_, window, cx| window.simulate_next_frame(cx)).unwrap();
         assert!(frames > 0, "the spinner and the entrance ask for frames");
+    }
+}
+
+#[cfg(test)]
+mod model_label_tests {
+    use orbit_proto::*;
+
+    use super::model_label;
+
+    fn model(slug: &str, name: &str) -> ModelInfo {
+        ModelInfo { slug: slug.into(), name: name.into(), description: None, context_window: 0, is_default: false, options: vec![] }
+    }
+
+    #[test]
+    fn a_saved_model_shows_by_alias_unavailable_or_with_its_speed() {
+        let mut opus = model("claude-opus-5-5", "Opus 5.5");
+        opus.options.push(OptionDescriptor {
+            id: "fast".into(),
+            label: "Fast mode".into(),
+            description: None,
+            kind: OptionKind::Toggle { default: false },
+        });
+        let providers = vec![ProviderInfo { kind: ProviderKind::Claude, models: vec![opus], ..Default::default() }];
+        let mut config = ThreadConfig { model: "opus".into(), ..Default::default() };
+        assert_eq!(model_label(&config, &providers), "Opus 5.5", "an alias finds the listed model");
+        config.options.push(OptionValue { id: "fast".into(), value: OptionSetting::Toggle(true) });
+        assert_eq!(model_label(&config, &providers), "Opus 5.5 · Fast");
+        let gone = ThreadConfig { model: "claude-opus-4-1".into(), ..Default::default() };
+        assert_eq!(model_label(&gone, &providers), "claude-opus-4-1 (Unavailable)");
+        // Before the agent has listed its models, the slug shows plain.
+        let checking = vec![ProviderInfo { kind: ProviderKind::Claude, message: Some("Checking…".into()), ..Default::default() }];
+        assert_eq!(model_label(&gone, &checking), "claude-opus-4-1");
     }
 }

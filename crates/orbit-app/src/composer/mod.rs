@@ -22,6 +22,7 @@
 //! The model list and every model option come from the provider's own
 //! catalog at runtime; nothing here names a model or an effort level.
 
+mod access;
 mod attach;
 mod banner;
 mod debug;
@@ -51,9 +52,8 @@ use gpui_kit::component::input::{
     Backspace as InputBackspace, Enter as InputEnter, Escape as InputEscape, IndentInline, InlineToken, InputContent,
     InputEvent, InputToken, MoveDown, MoveUp, OutdentInline, Textarea, TextareaState,
 };
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
@@ -112,6 +112,8 @@ gpui_kit::actions!(
         /// A thread: send the message, then open a new thread in the same
         /// project.
         SendAndNewThread,
+        /// Step the access level to the next one allowed.
+        CycleAccess,
     ]
 );
 
@@ -179,6 +181,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(platform("cmd-alt-enter", "ctrl-alt-enter"), SendBackground, Some(DRAFT_KEYS)),
         KeyBinding::new(platform("cmd-s", "ctrl-s"), StashPrompt, Some("Composer")),
         KeyBinding::new(platform("cmd-alt-enter", "ctrl-alt-enter"), SendAndNewThread, Some(THREAD_KEYS)),
+        // T3 Code's mod+shift+a is Orbit's "next thread that needs you".
+        KeyBinding::new(platform("cmd-shift-y", "ctrl-shift-y"), CycleAccess, Some("Composer")),
     ]);
 }
 
@@ -1508,14 +1512,22 @@ impl Composer {
     }
 
     fn render_plan_toggle(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let supports_plan = self
-            .app
-            .read(cx)
-            .state()
-            .provider_for(&self.config)
-            .is_none_or(|p| p.modes.is_empty() || p.modes.iter().any(|m| m.mode == Mode::Plan));
+        let state = self.app.read(cx).state();
+        let provider = state.provider_for(&self.config);
+        let supports_plan = provider.is_none_or(|p| p.modes.is_empty() || p.modes.iter().any(|m| m.mode == Mode::Plan));
         if !supports_plan {
-            return None;
+            // Said, not hidden: the agent has no plan mode.
+            let agent = provider.map(|p| p.display_name().to_owned()).unwrap_or_default();
+            return Some(
+                Toggle::new("plan-mode")
+                    .small()
+                    .icon(Icon::new(Lucide::ListTodo))
+                    .label("Plan")
+                    .tooltip(access::no_plan_note(&agent))
+                    .checked(false)
+                    .disabled(true)
+                    .into_any_element(),
+            );
         }
         let planning = self.config.mode == Mode::Plan;
         Some(
@@ -1537,9 +1549,6 @@ impl Composer {
     /// under the box, quiet, out of the way of writing.
     fn render_context_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let access = self.config.access;
-        let warn = access == Access::Full;
-        let this = cx.weak_entity();
         h_flex()
             .px_1()
             .pt_1p5()
@@ -1558,25 +1567,7 @@ impl Composer {
             })
             .child(div().flex_1())
             .when_some(self.usage, |el, usage| el.child(ui::ContextMeter::new("composer-meter", usage)))
-            .child(
-                Button::new("access")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(if warn { Lucide::ShieldAlert } else { Lucide::ShieldCheck }))
-                    .label(access.label())
-                    .when(warn, |b| b.text_color(theme.warning))
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for level in Access::ALL {
-                            let this = this.clone();
-                            menu = menu.item(PopupMenuItem::new(access_description(level)).checked(level == access).on_click(
-                                move |_, _, cx| {
-                                    let _ = this.update(cx, |this, cx| this.update_config(|c| c.access = level, cx));
-                                },
-                            ));
-                        }
-                        menu
-                    }),
-            )
+            .child(self.render_access(cx))
     }
 
     fn render_attachments(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1820,15 +1811,6 @@ fn char_end(s: &str, p: usize) -> usize {
     s[p..].chars().next().map_or(p + 1, |c| p + c.len_utf8())
 }
 
-fn access_description(level: Access) -> &'static str {
-    match level {
-        Access::Readonly => "Readonly — reads files, changes nothing",
-        Access::Ask => "Ask first — asks before commands and edits",
-        Access::AutoEdit => "Auto-edit — edits freely, asks before commands",
-        Access::Full => "Full access — never asks",
-    }
-}
-
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_placeholder(window, cx);
@@ -1940,6 +1922,7 @@ impl Render for Composer {
             .on_action(cx.listener(Self::on_send_background))
             .on_action(cx.listener(Self::on_stash))
             .on_action(cx.listener(Self::on_send_and_new_thread))
+            .on_action(cx.listener(Self::on_cycle_access))
             // The primary button shows what a click does with the modifier
             // held, so it redraws when the modifier changes.
             .on_modifiers_changed(cx.listener(|_, _: &ModifiersChangedEvent, _, cx| cx.notify()))

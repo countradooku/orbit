@@ -199,7 +199,8 @@ pub fn permission_rules(access: Access) -> Value {
     let (edit, bash, web) = match access {
         Access::Readonly => ("deny", "ask", "ask"),
         Access::Ask => ("ask", "ask", "ask"),
-        Access::AutoEdit => ("allow", "ask", "ask"),
+        // OpenCode has no automatic review: Auto behaves as Auto-edit.
+        Access::AutoEdit | Access::Auto => ("allow", "ask", "ask"),
         Access::Full => ("allow", "allow", "allow"),
     };
     json!([

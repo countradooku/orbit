@@ -4,9 +4,16 @@
 //! One pill for all of it; the picker opens with the pointer, `/model` or
 //! `OpenModelPicker` (Ctrl+Shift+M). A rail on its left picks the agent
 //! (or the starred models, kept per computer); typing searches every
-//! agent's models. ↑↓ move the highlight, Enter picks, Ctrl+Shift+↑↓ step
-//! along the rail. The list keeps one height whatever it holds, so the
-//! picker does not jump while you type.
+//! agent's models. ↑↓ move the highlight, Enter picks, Ctrl+1…9 (Cmd on
+//! macOS) pick one of the first nine rows, Ctrl+Shift+↑↓ step along the
+//! rail. The list keeps one height whatever it holds, so the picker does
+//! not jump while you type.
+//!
+//! An agent's older models (see [`orbit_proto::model_is_legacy`]) wait
+//! behind "Show more" unless one is starred or in use; a model released in
+//! the last two weeks wears a "New" badge. An agent that can't run (not
+//! installed, signed out) says so with an Unavailable badge and a "Set up"
+//! button that opens Settings › Agents.
 //!
 //! `CycleEffort` (Ctrl+Shift+E) steps the reasoning effort round, and
 //! `IncreaseEffort` / `DecreaseEffort` (Ctrl+Alt+] and Ctrl+Alt+[) one
@@ -17,6 +24,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex};
@@ -45,6 +53,8 @@ pub(super) struct ModelPicker {
     /// Index into the rows shown.
     selected: usize,
     rail: Rail,
+    /// The rail's agent shows its older models too.
+    show_older: bool,
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -66,6 +76,7 @@ impl ModelPicker {
             search,
             selected: 0,
             rail: Rail::Favourites,
+            show_older: false,
             scroll: ScrollHandle::new(),
             _subscriptions: vec![sub],
         }
@@ -91,6 +102,7 @@ impl ModelPicker {
             search: self.search.clone(),
             selected: self.selected,
             rail: self.rail.clone(),
+            show_older: self.show_older,
             scroll: self.scroll.clone(),
         };
         // A floating surface: the kit keeps its surface and shadow, Orbit
@@ -135,6 +147,7 @@ struct MenuView {
     search: Entity<InputState>,
     selected: usize,
     rail: Rail,
+    show_older: bool,
     scroll: ScrollHandle,
 }
 
@@ -155,6 +168,7 @@ impl Composer {
         let picker = &mut self.model_picker;
         picker.open = true;
         picker.rail = rail;
+        picker.show_older = false;
         // The popover gives the search field focus as it opens
         // (`track_focus`), so typing and the arrow keys reach it.
         picker.search.update(cx, |search, cx| search.set_value("", window, cx));
@@ -168,7 +182,7 @@ impl Composer {
         let providers = self.app.read(cx).state().providers.clone();
         let favourites = crate::prefs::get(cx).favourite_models.clone();
         let query = self.model_picker.search.read(cx).value().trim().to_owned();
-        let rows = rows(&providers, &favourites, &query, &self.model_picker.rail);
+        let rows = rows(&providers, &favourites, &query, &self.model_picker.rail, &self.config, self.model_picker.show_older);
         let current = rows.iter().position(|(p, m)| is_current(&self.config, p, m)).unwrap_or(0);
         self.model_picker.selected = current;
         self.model_picker.scroll.scroll_to_item(row_child_index(current));
@@ -179,7 +193,7 @@ impl Composer {
         let query = self.model_picker.search.read(cx).value().trim().to_owned();
         let providers = self.app.read(cx).state().providers.clone();
         let favourites = crate::prefs::get(cx).favourite_models.clone();
-        let rows = rows(&providers, &favourites, &query, &self.model_picker.rail);
+        let rows = rows(&providers, &favourites, &query, &self.model_picker.rail, &self.config, self.model_picker.show_older);
         if let Some((provider, model)) = rows.get(self.model_picker.selected) {
             let (kind, instance, slug) = (provider.kind, instance_of(provider), model.slug.clone());
             self.choose_model(kind, instance, slug, cx);
@@ -207,7 +221,8 @@ impl Composer {
     fn move_model_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         let query = self.model_picker.search.read(cx).value().trim().to_owned();
         let favourites = crate::prefs::get(cx).favourite_models.clone();
-        let count = rows(&self.app.read(cx).state().providers, &favourites, &query, &self.model_picker.rail).len();
+        let picker = &self.model_picker;
+        let count = rows(&self.app.read(cx).state().providers, &favourites, &query, &picker.rail, &self.config, picker.show_older).len();
         if count > 0 {
             let next = (self.model_picker.selected as isize + delta).rem_euclid(count as isize) as usize;
             self.model_picker.selected = next;
@@ -225,8 +240,27 @@ impl Composer {
 
     fn set_rail(&mut self, rail: Rail, cx: &mut Context<Self>) {
         self.model_picker.rail = rail;
+        self.model_picker.show_older = false;
         self.highlight_current(cx);
         cx.notify();
+    }
+
+    /// Shows or hides the rail's agent's older models.
+    fn toggle_older(&mut self, cx: &mut Context<Self>) {
+        self.model_picker.show_older = !self.model_picker.show_older;
+        cx.notify();
+    }
+
+    /// Picks row `ix` of the rows shown (Ctrl+1…9).
+    fn pick_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.model_picker.search.read(cx).value().trim().to_owned();
+        let favourites = crate::prefs::get(cx).favourite_models.clone();
+        let picker = &self.model_picker;
+        let count = rows(&self.app.read(cx).state().providers, &favourites, &query, &picker.rail, &self.config, picker.show_older).len();
+        if ix < count {
+            self.model_picker.selected = ix;
+            self.pick_selected_model(window, cx);
+        }
     }
 
     fn toggle_favourite(instance: String, model: String, cx: &mut App) {
@@ -312,12 +346,15 @@ fn rails(providers: &[ProviderInfo]) -> Vec<Rail> {
 }
 
 /// The rows the picker lists: search results across agents while there is
-/// a query, else the rail's choice.
+/// a query, else the rail's choice. An agent's older models come last, and
+/// only with `show_older` unless starred or in use.
 fn rows<'a>(
     providers: &'a [ProviderInfo],
     favourites: &[FavouriteModel],
     query: &str,
     rail: &Rail,
+    config: &ThreadConfig,
+    show_older: bool,
 ) -> Vec<(&'a ProviderInfo, &'a ModelInfo)> {
     if !query.is_empty() {
         return filtered(providers, query);
@@ -331,8 +368,34 @@ fn rows<'a>(
             })
             .collect(),
         Rail::Instance(id) => {
-            providers.iter().filter(|p| p.instance_id() == id).flat_map(|p| p.models.iter().map(move |m| (p, m))).collect()
+            let (current, older) = split_older(providers, favourites, id, config);
+            if show_older { current.into_iter().chain(older).collect() } else { current }
         }
+    }
+}
+
+/// One row of the list: a model and the agent that serves it.
+type Row<'a> = (&'a ProviderInfo, &'a ModelInfo);
+
+/// An agent's models, split into the ones listed first and the older ones
+/// behind "Show more". A starred or in-use older model stays in front.
+fn split_older<'a>(
+    providers: &'a [ProviderInfo],
+    favourites: &[FavouriteModel],
+    instance: &str,
+    config: &ThreadConfig,
+) -> (Vec<Row<'a>>, Vec<Row<'a>>) {
+    providers.iter().filter(|p| p.instance_id() == instance).flat_map(|p| p.models.iter().map(move |m| (p, m))).partition(|(p, m)| {
+        let starred = favourites.iter().any(|f| f.instance == p.instance_id() && f.model == m.slug);
+        !model_is_legacy(p.kind, &m.slug) || starred || is_current(config, p, m)
+    })
+}
+
+/// How many older models "Show more" holds for the rail's agent.
+fn older_count(providers: &[ProviderInfo], favourites: &[FavouriteModel], query: &str, rail: &Rail, config: &ThreadConfig) -> usize {
+    match rail {
+        Rail::Instance(id) if query.is_empty() => split_older(providers, favourites, id, config).1.len(),
+        _ => 0,
     }
 }
 
@@ -359,7 +422,8 @@ fn row_child_index(row: usize) -> usize {
 }
 
 fn is_current(config: &ThreadConfig, provider: &ProviderInfo, model: &ModelInfo) -> bool {
-    provider.serves(config) && (config.model == model.slug || (config.model.is_empty() && model.is_default))
+    provider.serves(config)
+        && (same_model(provider.kind, &config.model, &model.slug) || (config.model.is_empty() && model.is_default))
 }
 
 /// The `instance` a config stores for a provider entry: empty for the
@@ -369,12 +433,7 @@ fn instance_of(provider: &ProviderInfo) -> String {
 }
 
 pub(super) fn selected_model<'a>(config: &ThreadConfig, providers: &'a [ProviderInfo]) -> Option<&'a ModelInfo> {
-    let provider = providers.iter().find(|p| p.serves(config))?;
-    provider
-        .models
-        .iter()
-        .find(|m| m.slug == config.model)
-        .or_else(|| if config.model.is_empty() { provider.models.iter().find(|m| m.is_default) } else { None })
+    ui::listed_model(config, providers)
 }
 
 fn chosen(config: &ThreadConfig, option: &OptionDescriptor) -> OptionSetting {
@@ -394,7 +453,13 @@ fn model_summary(config: &ThreadConfig, providers: &[ProviderInfo]) -> (String, 
     let name = ui::model_label(config, providers);
     let Some(model) = selected_model(config, providers) else { return (name, None) };
     let mut extras = Vec::new();
+    // The speed is in the name already ("Opus 5.5 · Fast").
+    let speed = speed_of(config, model).is_some();
     for option in &model.options {
+        let id = option.id.to_ascii_lowercase();
+        if speed && (id.contains("fast") || id.contains("tier") || id.contains("speed")) {
+            continue;
+        }
         match (&option.kind, chosen(config, option)) {
             (OptionKind::Select { choices }, OptionSetting::Choice(id)) if id != DEFAULT_CHOICE => {
                 if let Some(c) = choices.iter().find(|c| c.id == id) {
@@ -435,7 +500,14 @@ fn render_menu(
 ) -> Div {
     let theme = cx.theme().clone();
     let query = view.query.as_str();
-    let rows = rows(providers, favourites, query, &view.rail);
+    let rows = rows(providers, favourites, query, &view.rail, config, view.show_older);
+    let older = older_count(providers, favourites, query, &view.rail, config);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    // The rail's agent, when it can't run now.
+    let blocked = match (&view.rail, query.is_empty()) {
+        (Rail::Instance(id), true) => providers.iter().find(|p| p.instance_id() == id).filter(|p| unavailable(p).is_some()),
+        _ => None,
+    };
     let highlighted = (!rows.is_empty()).then(|| view.selected.min(rows.len() - 1));
     // Search results and starred models mix agents: each row says whose.
     let mixed = !query.is_empty() || view.rail == Rail::Favourites;
@@ -445,7 +517,7 @@ fn render_menu(
         (_, false) => list_heading(format!("Every agent · “{query}”"), None, cx),
         (Rail::Favourites, true) => list_heading("Starred models".into(), None, cx),
         (Rail::Instance(id), true) => match providers.iter().find(|p| p.instance_id() == id) {
-            Some(p) => list_heading(p.display_name().to_owned(), unavailable(p).map(SharedString::from), cx),
+            Some(p) => list_heading(p.display_name().to_owned(), unavailable(p).map(|why| unavailable_badge(why, cx)), cx),
             None => list_heading("Models".into(), None, cx),
         },
     };
@@ -457,6 +529,8 @@ fn render_menu(
         let starred = favourites.contains(&favourite);
         let (kind, instance, slug, pick) = (provider.kind, instance_of(provider), model.slug.clone(), this.clone());
         let row_id = SharedString::from(format!("model-{}-{}", provider.instance_id(), model.slug));
+        let new = model_is_new(provider.kind, &model.slug, now);
+        let jump = jump_key(ix);
         let star = {
             let (instance, model) = (favourite.instance.clone(), favourite.model.clone());
             Button::new(SharedString::from(format!("star-{row_id}")))
@@ -495,7 +569,13 @@ fn render_menu(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_sm().truncate().child(model.name.clone()))
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .min_w_0()
+                                .child(div().text_sm().truncate().child(model.name.clone()))
+                                .when(new, |el| el.child(badge("New", theme.primary))),
+                        )
                         .when_some(model.description.clone(), |el, d| {
                             el.child(
                                 div()
@@ -517,7 +597,41 @@ fn render_menu(
                     div()
                         .w_4()
                         .when(current, |el| el.child(Icon::new(IconName::Check).xsmall().text_color(theme.primary))),
-                ),
+                )
+                .when_some(jump, |el, key| el.child(div().flex_none().opacity(0.7).child(Kbd::new(key).appearance(false)))),
+        );
+    }
+    if older > 0 {
+        let this = this.clone();
+        list = list.child(
+            h_flex()
+                .id("model-older")
+                .px_2()
+                .py_1()
+                .gap_1()
+                .rounded(theme.radius)
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .cursor_default()
+                .hover(|s| s.bg(theme.muted).text_color(theme.foreground))
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.toggle_older(cx));
+                })
+                .child(Icon::new(if view.show_older { IconName::ChevronUp } else { IconName::ChevronDown }).xsmall())
+                .child(if view.show_older { "Show less".to_owned() } else { format!("Show more ({older} older)") }),
+        );
+    }
+    if let Some(provider) = blocked {
+        let name = provider.display_name().to_owned();
+        list = list.child(
+            div().px_2().py_1().child(
+                Button::new("model-setup")
+                    .outline()
+                    .small()
+                    .icon(Icon::new(IconName::Settings))
+                    .label(format!("Set up {name}"))
+                    .on_click(|_, window, cx| crate::settings::open_at("Agents", window, cx)),
+            ),
         );
     }
     if rows.is_empty() {
@@ -536,6 +650,7 @@ fn render_menu(
     // A search spans every agent: no rail entry is the one shown.
     let rail = render_rail(providers, (query.is_empty()).then_some(&view.rail), this, cx);
     let (up, down, keys) = (this.clone(), this.clone(), this.clone());
+    let visible = rows.len();
     let mut pane = v_flex()
         .w(rems(22.))
         .min_w_0()
@@ -563,9 +678,17 @@ fn render_menu(
         })
         // Ctrl+Shift+↑↓ (Cmd on macOS) step along the rail, before the
         // search field reads them as selection keys.
-        .capture_key_down(move |event: &KeyDownEvent, _, cx| {
+        .capture_key_down(move |event: &KeyDownEvent, window, cx| {
             let stroke = &event.keystroke;
             let secondary = stroke.modifiers.secondary(cx);
+            // Ctrl+1…9 (Cmd on macOS) pick one of the first nine rows.
+            if secondary && !stroke.modifiers.shift && !stroke.modifiers.alt
+                && let Some(n) = stroke.key.parse::<usize>().ok().filter(|n| (1..=9).contains(n) && *n <= visible)
+            {
+                let _ = keys.update(cx, |this, cx| this.pick_row(n - 1, window, cx));
+                cx.stop_propagation();
+                return;
+            }
             let delta = match stroke.key.as_str() {
                 "up" if secondary && stroke.modifiers.shift => -1,
                 "down" if secondary && stroke.modifiers.shift => 1,
@@ -616,7 +739,39 @@ fn render_rail(providers: &[ProviderInfo], picked: Option<&Rail>, this: &WeakEnt
     rail
 }
 
-fn list_heading(title: String, note: Option<SharedString>, cx: &App) -> AnyElement {
+/// A small outlined label beside a model or an agent ("New",
+/// "Unavailable").
+fn badge(text: &'static str, color: Hsla) -> Div {
+    div()
+        .flex_none()
+        .px_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(color.opacity(0.4))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .child(text)
+}
+
+/// "Unavailable" with why (not installed, signed out) in its tooltip.
+fn unavailable_badge(why: &'static str, cx: &App) -> AnyElement {
+    let color = cx.theme().warning;
+    badge("Unavailable", color)
+        .id("model-unavailable")
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(why).build(window, cx))
+        .into_any_element()
+}
+
+/// The jump key of row `ix`: Ctrl+1…9 (Cmd on macOS) for the first nine.
+fn jump_key(ix: usize) -> Option<Keystroke> {
+    const MAC: [&str; 9] = ["cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9"];
+    const OTHER: [&str; 9] = ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9"];
+    let keys = if cfg!(target_os = "macos") { MAC } else { OTHER };
+    Keystroke::parse(keys.get(ix)?).ok()
+}
+
+fn list_heading(title: String, note: Option<AnyElement>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     h_flex()
         .px_2()
@@ -716,7 +871,9 @@ fn render_option(option: &OptionDescriptor, config: &ThreadConfig, this: &WeakEn
 mod tests {
     use orbit_proto::{ModelInfo, ProviderInfo, ProviderKind};
 
-    use super::{Rail, filtered, rails, rows, step};
+    use orbit_proto::ThreadConfig;
+
+    use super::{Rail, filtered, older_count, rails, rows, step};
     use crate::prefs::FavouriteModel;
 
     fn model(slug: &str, name: &str) -> ModelInfo {
@@ -745,7 +902,7 @@ mod tests {
         let providers = providers();
         assert_eq!(rails(&providers), vec![Rail::Favourites, Rail::Instance("claude".into()), Rail::Instance("codex".into())]);
         let names = |favourites: &[FavouriteModel], query: &str, rail: &Rail| {
-            rows(&providers, favourites, query, rail).into_iter().map(|(_, m)| m.name.clone()).collect::<Vec<_>>()
+            rows(&providers, favourites, query, rail, &ThreadConfig::default(), false).into_iter().map(|(_, m)| m.name.clone()).collect::<Vec<_>>()
         };
         assert_eq!(names(&[], "", &Rail::Instance("codex".into())), vec!["GPT-6 Astra"]);
         assert_eq!(names(&[], "", &Rail::Instance("claude".into())), vec!["Opus 5.5", "Haiku 5.5"]);
@@ -759,6 +916,37 @@ mod tests {
         assert_eq!(names(&starred, "", &Rail::Favourites), vec!["GPT-6 Astra", "Haiku 5.5"]);
         // A query searches every agent whatever the rail shows.
         assert_eq!(names(&starred, "opus", &Rail::Instance("codex".into())), vec!["Opus 5.5"]);
+    }
+
+    #[test]
+    fn older_models_wait_behind_show_more_unless_starred_or_in_use() {
+        let providers = vec![ProviderInfo {
+            kind: ProviderKind::Claude,
+            models: vec![model("opus", "Opus 5.5"), model("claude-opus-4-6", "Opus 4.6"), model("claude-haiku-4-5", "Haiku 4.5")],
+            ..Default::default()
+        }];
+        let rail = Rail::Instance("claude".into());
+        let names = |config: &ThreadConfig, favourites: &[FavouriteModel], older: bool| {
+            rows(&providers, favourites, "", &rail, config, older).into_iter().map(|(_, m)| m.name.clone()).collect::<Vec<_>>()
+        };
+        let config = ThreadConfig::default();
+        assert_eq!(names(&config, &[], false), vec!["Opus 5.5"]);
+        assert_eq!(older_count(&providers, &[], "", &rail, &config), 2);
+        assert_eq!(names(&config, &[], true), vec!["Opus 5.5", "Opus 4.6", "Haiku 4.5"]);
+        // In use (by an alias) or starred: in front.
+        let using = ThreadConfig { model: "haiku-4.5".into(), ..Default::default() };
+        assert_eq!(names(&using, &[], false), vec!["Opus 5.5", "Haiku 4.5"]);
+        let starred = [FavouriteModel { instance: "claude".into(), model: "claude-opus-4-6".into() }];
+        assert_eq!(names(&config, &starred, false), vec!["Opus 5.5", "Opus 4.6"]);
+        // A search lists everything.
+        assert_eq!(older_count(&providers, &[], "opus", &rail, &config), 0);
+    }
+
+    #[test]
+    fn the_first_nine_rows_have_jump_keys() {
+        assert!(super::jump_key(0).is_some() && super::jump_key(8).is_some());
+        assert!(super::jump_key(9).is_none());
+        assert_eq!(super::jump_key(2).unwrap().key, "3");
     }
 
     #[test]
