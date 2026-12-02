@@ -150,6 +150,35 @@ fn a_clean_default_branch_behind_its_upstream_is_pulled_when_asked() {
 }
 
 #[test]
+fn new_worktrees_start_from_the_remote_when_asked() {
+    let remote = tempfile::tempdir().unwrap();
+    let seed = tempfile::tempdir().unwrap();
+    init_repo(seed.path());
+    git(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+    git(seed.path(), &["remote", "add", "origin", &remote.path().display().to_string()]);
+    git(seed.path(), &["push", "-q", "origin", "main"]);
+    let work = tempfile::tempdir().unwrap();
+    let checkout = work.path().join("shop");
+    git(work.path(), &["clone", "-q", &remote.path().display().to_string(), "shop"]);
+    std::fs::write(seed.path().join("NEW.md"), "new\n").unwrap();
+    git(seed.path(), &["add", "."]);
+    git(seed.path(), &["commit", "-q", "-m", "more"]);
+    git(seed.path(), &["push", "-q", "origin", "main"]);
+    git(&checkout, &["fetch", "-q"]);
+    let mut h = Harness::new();
+    let project = add_project(&h, &checkout);
+    wait_event(&mut h, 10, "the scan", |e| setup_of(e, project).is_some_and(|s| s.scan.identity.is_some()));
+    let settings = ProjectSettings { start_from_origin: Some(true), ..Default::default() };
+    workspace(&h, WorkspaceCommand::SetSetup { project, settings: Box::new(settings) }).unwrap();
+    wait_event(&mut h, 5, "the setting", |e| setup_of(e, project).is_some_and(|s| s.settings.start_from_origin == Some(true)));
+    let Reply::Thread(thread) = h.call(Command::CreateThread { project: Some(project), config: ThreadConfig::default(), worktree: true }) else { panic!() };
+    h.wait_for("the worktree", Duration::from_secs(20), |h| h.thread(thread).workspace.worktree.is_some() && h.thread(thread).status == ThreadStatus::Idle);
+    let worktree = std::path::PathBuf::from(h.thread(thread).workspace.worktree.unwrap());
+    assert!(worktree.join("NEW.md").exists(), "branched from origin/main, which has the new commit");
+    assert!(!checkout.join("NEW.md").exists(), "the local main is behind");
+}
+
+#[test]
 fn a_clone_becomes_a_project_with_the_files_copied_from_another_machine() {
     let source = tempfile::tempdir().unwrap();
     init_repo(source.path());

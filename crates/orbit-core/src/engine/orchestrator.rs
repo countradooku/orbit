@@ -1034,7 +1034,17 @@ impl Orchestrator {
     }
 
     pub(crate) fn create_worktree(&mut self, thread: ThreadId, project: Project) {
-        let base = project.base_branch.clone();
+        let mut base = project.base_branch.clone();
+        // "Start worktrees from the remote": the remote's branch, when the
+        // project has a remote (`origin/main`, else the remote's HEAD).
+        let setup = self.project_setup(project.id);
+        if setup.start_from_origin(self.project_defaults()).value && setup.scan.identity.as_ref().is_some_and(|i| i.remote.is_some()) {
+            base = Some(match base {
+                Some(branch) if !branch.starts_with("origin/") => format!("origin/{branch}"),
+                Some(branch) => branch,
+                None => "origin/HEAD".to_owned(),
+            });
+        }
         self.create_worktree_from(thread, project, base);
     }
 
