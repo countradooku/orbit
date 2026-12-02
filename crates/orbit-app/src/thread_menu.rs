@@ -18,6 +18,7 @@ use gpui_kit::*;
 use orbit_proto::*;
 
 use crate::app_state::AppState;
+use crate::t;
 use crate::assets::Lucide;
 use crate::undo;
 
@@ -783,7 +784,7 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
     let mut menu = menu
         .when(read_only, |menu| menu.label("Read only on this host: settle, snooze and wake only"))
         .item(
-            PopupMenuItem::new("Open beside")
+            PopupMenuItem::new(t!("thread_menu.open_beside"))
                 .icon(Lucide::Columns2)
                 .on_click(move |_, window, cx| {
                     window.dispatch_action(Box::new(crate::actions::OpenThreadBeside { thread: beside }), cx)
@@ -800,7 +801,7 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
     // Its side chat, when it has one.
     if state.threads.values().any(|s| s.side && s.parent == Some(id)) {
         menu = menu.item(
-            PopupMenuItem::new("Show side chat")
+            PopupMenuItem::new(t!("thread_menu.show_side_chat"))
                 .icon(Lucide::MessagesSquare)
                 .on_click(move |_, _, cx| crate::thread::side::show(id, cx)),
         );
@@ -819,10 +820,10 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
     );
     if thread.turns > 0 {
         let a = app.clone();
-        menu = menu.item(item("Regenerate title", Lucide::Sparkles, Box::new(move |window, cx| regenerate_title(&a, id, window, cx))).disabled(read_only));
+        menu = menu.item(item(t!("thread_menu.regenerate_title"), Lucide::Sparkles, Box::new(move |window, cx| regenerate_title(&a, id, window, cx))).disabled(read_only));
     }
     menu = if thread.pinned {
-        menu.item(item("Unpin", Lucide::PinOff, undoable("Unpinned", ThreadPatch { pinned: Some(false), ..Default::default() })).disabled(read_only))
+        menu.item(item(t!("thread_menu.unpin"), Lucide::PinOff, undoable("Unpinned", ThreadPatch { pinned: Some(false), ..Default::default() })).disabled(read_only))
     } else {
         let a = app.clone();
         menu.item(item(
@@ -840,12 +841,12 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
             let (a, b) = (app.clone(), app.clone());
             menu = menu
                 .item(
-                    PopupMenuItem::new("Move up")
+                    PopupMenuItem::new(t!("thread_menu.move_up"))
                         .disabled(at == 0 || read_only)
                         .on_click(move |_, window, cx| move_pinned(&a, id, -1, window, cx)),
                 )
                 .item(
-                    PopupMenuItem::new("Move down")
+                    PopupMenuItem::new(t!("thread_menu.move_down"))
                         .disabled(at + 1 == order.len() || read_only)
                         .on_click(move |_, window, cx| move_pinned(&b, id, 1, window, cx)),
                 );
@@ -859,12 +860,12 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
             Box::new(move |window, cx| patch(&a, id, ThreadPatch { settled: Some(false), ..Default::default() }, window, cx)),
         ))
     } else {
-        menu.item(item("Settle", Lucide::ListChecks, undoable("Settled", ThreadPatch { settled: Some(true), ..Default::default() })))
+        menu.item(item(t!("thread_menu.settle"), Lucide::ListChecks, undoable("Settled", ThreadPatch { settled: Some(true), ..Default::default() })))
     };
     if thread.settled_ms.is_none() && !thread.side {
         let never = state.threads_state.meta(id).is_some_and(|m| m.auto_settle == AutoSettle::Never);
         let a = app.clone();
-        menu = menu.item(PopupMenuItem::new("Never settle by itself").checked(never).disabled(read_only).on_click(move |_, window, cx| {
+        menu = menu.item(PopupMenuItem::new(t!("thread_menu.never_settle_by_itself")).checked(never).disabled(read_only).on_click(move |_, window, cx| {
             let auto_settle = if never { AutoSettle::FollowSettings } else { AutoSettle::Never };
             let command = Command::Threads(ThreadsCommand::SetAutoSettle { thread: id, auto_settle });
             a.update(cx, |app, cx| app.run(command, window, cx));
@@ -873,7 +874,7 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
     if thread.snoozed_until.is_some() {
         let a = app.clone();
         menu = menu.item(item(
-            "Wake now",
+            t!("thread_menu.wake_now"),
             Lucide::Clock,
             Box::new(move |window, cx| patch(&a, id, ThreadPatch { snooze_until: Some(None), ..Default::default() }, window, cx)),
         ));
@@ -888,25 +889,25 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
     {
         let (a, t) = (app.clone(), t.clone());
         menu = menu.item(
-            PopupMenuItem::new("Until the quota resets")
+            PopupMenuItem::new(t!("thread_menu.until_the_quota_resets"))
                 .on_click(move |_, window, cx| snooze(&a, std::slice::from_ref(&t), resets_ms, window, cx)),
         );
     }
     {
         let (a, t) = (app.clone(), t.clone());
         menu = menu.item(
-            PopupMenuItem::new("Until woken")
+            PopupMenuItem::new(t!("thread_menu.until_woken"))
                 .on_click(move |_, window, cx| snooze(&a, std::slice::from_ref(&t), SNOOZE_INDEFINITELY, window, cx)),
         );
     }
     {
         let (a, t) = (app.clone(), t.clone());
-        menu = menu.item(PopupMenuItem::new("Custom…").on_click(move |_, window, cx| custom_snooze(a.clone(), vec![t.clone()], window, cx)));
+        menu = menu.item(PopupMenuItem::new(t!("thread_menu.custom")).on_click(move |_, window, cx| custom_snooze(a.clone(), vec![t.clone()], window, cx)));
     }
     menu = menu.separator();
     if !thread.unread && thread.turns > 0 && !thread.status.is_busy() {
         let a = app.clone();
-        menu = menu.item(PopupMenuItem::new("Mark unread").icon(Lucide::Mail).on_click(move |_, window, cx| {
+        menu = menu.item(PopupMenuItem::new(t!("thread_menu.mark_unread")).icon(Lucide::Mail).on_click(move |_, window, cx| {
             patch(&a, id, ThreadPatch { unread: Some(true), ..Default::default() }, window, cx)
         }));
     }
@@ -925,7 +926,7 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
     }
     if let Some(project) = thread.project {
         menu = menu.item(
-            PopupMenuItem::new("Project settings…")
+            PopupMenuItem::new(t!("thread_menu.project_settings"))
                 .icon(gpui_kit::component::IconName::Settings2)
                 .on_click(move |_, window, cx| crate::project::settings::open(Some(project), window, cx)),
         );
@@ -933,23 +934,24 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
     if !thread.side && !thread.archived && !thread.status.is_busy() && !state.projects.is_empty() {
         let (a, t) = (app.clone(), t.clone());
         menu = menu.item(
-            PopupMenuItem::new("Move to project…")
+            PopupMenuItem::new(t!("thread_menu.move_to_project"))
                 .icon(Lucide::FolderInput)
                 .on_click(move |_, window, cx| move_to_project(a.clone(), &t, window, cx)),
         );
     }
-    if !thread.side && !thread.archived {
+    let labs = crate::settings::get(cx).labs.clone();
+    if !thread.side && !thread.archived && labs.guest_sharing {
         let (a, t) = (app.clone(), t.clone());
         menu = menu.item(
-            PopupMenuItem::new("Share with a guest…")
+            PopupMenuItem::new(t!("thread_menu.share_with_a_guest"))
                 .icon(Lucide::Share2)
                 .on_click(move |_, window, cx| crate::hosts::guests::share_dialog(a.clone(), &t, window, cx)),
         );
     }
-    if !thread.side && !thread.archived && !thread.status.is_busy() && thread.project.is_some() {
+    if !thread.side && !thread.archived && !thread.status.is_busy() && thread.project.is_some() && labs.linked_environments {
         let (a, t) = (app.clone(), t.clone());
         menu = menu.item(
-            PopupMenuItem::new("Continue on another machine…")
+            PopupMenuItem::new(t!("thread_menu.continue_on_another_machine"))
                 .icon(Lucide::Laptop)
                 .on_click(move |_, window, cx| continue_elsewhere(a.clone(), &t, window, cx)),
         );
@@ -957,13 +959,13 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
     if !thread.side && thread.turns > 0 {
         let a = app.clone();
         menu = menu.item(
-            PopupMenuItem::new("Fork")
+            PopupMenuItem::new(t!("thread_menu.fork"))
                 .icon(Lucide::GitFork)
                 .on_click(move |_, window, cx| fork(&a, id, ForkStrategy::Auto, window, cx)),
         );
         let a = app.clone();
         menu = menu.item(
-            PopupMenuItem::new("Fork with a summary")
+            PopupMenuItem::new(t!("thread_menu.fork_with_a_summary"))
                 .on_click(move |_, window, cx| fork(&a, id, ForkStrategy::Handoff, window, cx)),
         );
     }
@@ -975,7 +977,7 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
     if thread.project.is_none() && !thread.side && !thread.archived {
         let (a, t) = (app.clone(), t.clone());
         menu = menu.item(
-            PopupMenuItem::new("Turn into project…")
+            PopupMenuItem::new(t!("thread_menu.turn_into_project"))
                 .icon(Lucide::FolderPlus)
                 .disabled(read_only)
                 .on_click(move |_, window, cx| turn_into_project(a.clone(), &t, window, cx)),
@@ -987,35 +989,35 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
     match pull_request_url(thread).map(str::to_owned) {
         Some(url) => {
             menu = menu
-                .item(PopupMenuItem::new("Copy pull request link").icon(Lucide::Link).action(Box::new(crate::actions::CopyThreadReference)).on_click(
+                .item(PopupMenuItem::new(t!("thread_menu.copy_pull_request_link")).icon(Lucide::Link).action(Box::new(crate::actions::CopyThreadReference)).on_click(
                     move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(url.clone())),
                 ))
-                .item(PopupMenuItem::new("Copy thread link").on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(link_text.clone()))));
+                .item(PopupMenuItem::new(t!("thread_menu.copy_thread_link")).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(link_text.clone()))));
         }
         None => {
-            menu = menu.item(PopupMenuItem::new("Copy thread link").icon(Lucide::Link).action(Box::new(crate::actions::CopyThreadReference)).on_click(
+            menu = menu.item(PopupMenuItem::new(t!("thread_menu.copy_thread_link")).icon(Lucide::Link).action(Box::new(crate::actions::CopyThreadReference)).on_click(
                 move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(link_text.clone())),
             ));
         }
     }
     let id_text = id.to_string();
-    menu = menu.item(PopupMenuItem::new("Copy thread ID").icon(gpui_kit::component::IconName::Copy).on_click(
+    menu = menu.item(PopupMenuItem::new(t!("thread_menu.copy_thread_id")).icon(gpui_kit::component::IconName::Copy).on_click(
         move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(id_text.clone())),
     ));
     if let Some(path) = thread.workspace.worktree.clone().or(project_path) {
-        menu = menu.item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
+        menu = menu.item(PopupMenuItem::new(t!("thread_menu.copy_path")).on_click(move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
         }));
     }
     if let Some(branch) = thread.workspace.branch.clone() {
-        menu = menu.item(PopupMenuItem::new("Copy branch").on_click(move |_, _, cx| {
+        menu = menu.item(PopupMenuItem::new(t!("thread_menu.copy_branch")).on_click(move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(branch.clone()))
         }));
     }
     let has_draft = state.drafts.get(&DraftTarget::Thread(id)).is_some_and(|d| !d.text.trim().is_empty() || !d.attachments.is_empty());
     if has_draft {
         let (a, t) = (app.clone(), t.clone());
-        menu = menu.item(PopupMenuItem::new("Discard draft").disabled(read_only).on_click(move |_, window, cx| discard_draft(&a, &t, window, cx)));
+        menu = menu.item(PopupMenuItem::new(t!("thread_menu.discard_draft")).disabled(read_only).on_click(move |_, window, cx| discard_draft(&a, &t, window, cx)));
     }
     menu = menu.separator();
     menu = if thread.archived {

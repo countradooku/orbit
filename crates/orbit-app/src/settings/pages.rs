@@ -13,6 +13,8 @@ use gpui_kit::component::{IconName, Sizable as _, h_flex};
 use gpui_kit::*;
 use orbit_proto::*;
 
+use crate::t;
+
 use super::kit::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, SliderOptions};
 use super::nav;
 use super::{get, update};
@@ -22,9 +24,10 @@ use super::{get, update};
 pub(super) fn general(app: &Entity<crate::app_state::AppState>) -> SettingPage {
     SettingPage::new(nav::GENERAL)
         .groups([
-            SettingGroup::new().title("New threads").items(super::agent_prefs::new_thread_items(app)).item(
+            language_group(),
+            SettingGroup::new().title(t!("general.group.new_threads")).items(super::agent_prefs::new_thread_items(app)).item(
                 SettingItem::new(
-                    "Access",
+                    t!("general.access"),
                     choice(
                         Access::ALL.into_iter().filter(|a| *a != Access::Full).map(|a| (a, a.label().into())).collect(),
                         |s| s.agents.default_access,
@@ -32,31 +35,31 @@ pub(super) fn general(app: &Entity<crate::app_state::AppState>) -> SettingPage {
                         Access::Ask,
                     ),
                 )
-                .description("What an agent may do without asking in a new thread. Full access is always chosen per thread.")
+                .description(t!("general.access.description"))
                 .managed("agents.default_access")
                 .keywords(["permission", "approval", "default"]),
             ),
-            SettingGroup::new().title("Sessions").items([
+            SettingGroup::new().title(t!("general.group.sessions")).items([
                 SettingItem::new(
-                    "Keep the computer awake while agents work",
+                    t!("general.keep_the_computer_awake_while_agents"),
                     switch(|s| s.sessions.keep_awake, |s, v| s.sessions.keep_awake = v, true),
                 )
                 .description(
-                    "The computer doesn’t go to sleep while a turn runs, and for a minute after the last one ends. The screen can still turn off.",
+                    t!("general.keep_the_computer_awake_while_agents.description"),
                 )
                 .managed("sessions.keep_awake")
                 .keywords(["sleep", "awake", "caffeinate", "inhibit", "power"]),
                 SettingItem::new(
-                    "Continue turns cut off by a restart",
+                    t!("general.continue_turns_cut_off_by_a"),
                     switch(|s| s.sessions.resume_after_restart, |s, v| s.sessions.resume_after_restart = v, true),
                 )
                 .description(
-                    "When Orbit restarts or updates while an agent works, the agent is asked to continue where it stopped, if Orbit is back within an hour; its queued messages follow. Otherwise, or with this off, queued messages wait until you resume them.",
+                    t!("general.continue_turns_cut_off_by_a.description"),
                 )
                 .managed("sessions.resume_after_restart")
                 .keywords(["restart", "update", "resume", "continue", "crash"]),
                 SettingItem::new(
-                    "Stop idle agents after",
+                    t!("general.stop_idle_agents_after"),
                     SettingField::number_input(
                         NumberFieldOptions { min: 0., max: 24. * 60., step: 5. },
                         |cx| f64::from(get(cx).sessions.idle_minutes),
@@ -65,12 +68,12 @@ pub(super) fn general(app: &Entity<crate::app_state::AppState>) -> SettingPage {
                     .default_value(15.),
                 )
                 .description(
-                    "Minutes without activity before an agent’s process is stopped to free memory; the next message resumes its session. Agents with a running turn, a question for you or a background subagent are never stopped. 0 keeps them running.",
+                    t!("general.stop_idle_agents_after.description"),
                 )
                 .managed("sessions.idle_minutes")
                 .keywords(["memory", "idle", "session", "process"]),
                 SettingItem::new(
-                    "Background activity",
+                    t!("general.background_activity"),
                     choice(
                         ActivityProfile::ALL.into_iter().map(|p| (p, activity_name(p).into())).collect(),
                         |s| s.activity,
@@ -79,51 +82,51 @@ pub(super) fn general(app: &Entity<crate::app_state::AppState>) -> SettingPage {
                     ),
                 )
                 .description(
-                    "How often Orbit looks for news nobody asked for: checks on watched pull requests and new agent versions. Performance looks twice as often; Battery saver a quarter as often and leaves agent updates to Check again. Nothing else polls.",
+                    t!("general.background_activity.description"),
                 )
                 .managed("activity")
                 .keywords(["battery", "power", "performance", "polling", "profile", "energy"]),
             ])
             .items(super::agent_prefs::power_items(app)),
-            SettingGroup::new().title("Confirmations").items([
+            SettingGroup::new().title(t!("general.group.confirmations")).items([
                 SettingItem::new(
-                    "Confirm before deleting a thread",
+                    t!("general.confirm_before_deleting_a_thread"),
                     switch(|s| s.general.confirm_delete, |s, v| s.general.confirm_delete = v, true),
                 )
-                .description("Deleting removes the thread’s history, checkpoints and worktree.")
+                .description(t!("general.confirm_before_deleting_a_thread.description"))
                 .managed("general.confirm_delete")
                 .keywords(["delete", "remove"]),
                 SettingItem::new(
-                    "Confirm before archiving a thread",
+                    t!("general.confirm_before_archiving_a_thread"),
                     switch(|s| s.general.confirm_archive, |s, v| s.general.confirm_archive = v, false),
                 )
-                .description("Archiving only hides a thread and can be undone, so by default it doesn’t ask.")
+                .description(t!("general.confirm_before_archiving_a_thread.description"))
                 .managed("general.confirm_archive")
                 .keywords(["archive", "hide"]),
                 SettingItem::new(
-                    "Confirm before unpinning a thread",
+                    t!("general.confirm_before_unpinning_a_thread"),
                     switch(|s| s.general.confirm_unpin, |s, v| s.general.confirm_unpin = v, false),
                 )
-                .description("Unpinning can be undone too, so by default it doesn’t ask.")
+                .description(t!("general.confirm_before_unpinning_a_thread.description"))
                 .managed("general.confirm_unpin")
                 .keywords(["pin", "unpin"]),
                 SettingItem::new(
-                    "Confirm before closing a terminal",
+                    t!("general.confirm_before_closing_a_terminal"),
                     switch(|s| s.general.confirm_terminal_close, |s, v| s.general.confirm_terminal_close = v, true),
                 )
-                .description("Asks when closing a terminal would stop its shell and whatever runs in it. Hiding the panel never asks: its terminals keep running.")
+                .description(t!("general.confirm_before_closing_a_terminal.description"))
                 .managed("general.confirm_terminal_close")
                 .keywords(["terminal", "close", "shell", "kill"]),
                 // This computer's choice (`ShellPrefs`), like the window it asks in.
                 SettingItem::new(
-                    "Confirm before quitting while agents work",
+                    t!("general.confirm_before_quitting_while_agents_work"),
                     SettingField::switch(|cx| crate::prefs::get(cx).confirm_quit, |v, cx| crate::prefs::update(cx, |p| p.confirm_quit = v))
                         .default_value(true),
                 )
-                .description("Asks when quitting would stop agents that are working. Agents the background host keeps running don’t count.")
+                .description(t!("general.confirm_before_quitting_while_agents_work.description"))
                 .keywords(["quit", "close", "exit", "ctrl+q"]),
                 SettingItem::new(
-                    "Quit shortcut",
+                    t!("general.quit_shortcut"),
                     SettingField::dropdown(
                         crate::quit_key::QuitKey::ALL.into_iter().map(|k| (k.key().into(), k.label().into())).collect(),
                         |cx| crate::prefs::get(cx).quit_key.key().into(),
@@ -132,9 +135,9 @@ pub(super) fn general(app: &Entity<crate::app_state::AppState>) -> SettingPage {
                     .default_value(SharedString::from(crate::quit_key::QuitKey::default().key())),
                 )
                 .description(if cfg!(target_os = "macos") {
-                    "What ⌘Q does: quit once held for a second, quit on a second press, or quit at once. Orbit › Quit Orbit always quits at once."
+                    t!("general.quit_shortcut.description_macos")
                 } else {
-                    "What Ctrl+Q does: quit once held for a second, quit on a second press, or quit at once."
+                    t!("general.quit_shortcut.description")
                 })
                 .keywords(["quit", "hold", "double", "press", "ctrl+q", "cmd+q", "accident"]),
             ]),
@@ -148,22 +151,62 @@ pub(super) fn general(app: &Entity<crate::app_state::AppState>) -> SettingPage {
         .group(crate::cli_install::settings_group())
 }
 
+/// The interface language: System or one Orbit has (`crate::i18n`). This
+/// computer's choice, like the window it shows in.
+fn language_group() -> SettingGroup {
+    let system = crate::i18n::resolve("", &crate::format::system_locale()).name;
+    let mut options: Vec<(SharedString, SharedString)> =
+        vec![("".into(), crate::i18n::fill(t!("general.language.system"), &[("language", system)]).into())];
+    options.extend(crate::i18n::LOCALES.iter().map(|l| (SharedString::from(l.code), SharedString::from(l.name))));
+    SettingGroup::new().title(t!("general.group.language")).item(
+        SettingItem::new(
+            t!("general.language"),
+            SettingField::dropdown(
+                options,
+                |cx| crate::prefs::get(cx).language.clone().into(),
+                |v: SharedString, cx| {
+                    crate::prefs::update(cx, |p| p.language = v.to_string());
+                    crate::i18n::apply(&v);
+                    cx.refresh_windows();
+                },
+            )
+            .default_value(SharedString::default()),
+        )
+        .description(t!("general.language.description"))
+        .keywords(["language", "locale", "translation", "english", "system"]),
+    )
+}
+
 /// Experimental features, off until switched on (T3 Code's Labs).
 fn labs_group() -> SettingGroup {
     SettingGroup::new()
-        .title("Labs")
-        .description("Features still taking shape. Each is off until you switch it on.")
+        .title(t!("general.group.labs"))
+        .description(t!("general.group.labs.description"))
         .items([
-            SettingItem::new("Workflows", switch(|s| s.labs.workflows, |s, v| s.labs.workflows = v, false))
-                .description("Durable runs of several steps that can ask you questions on the way, in the title bar beside Automations. Shown anyway while this host has workflows.")
+            SettingItem::new(t!("general.workflows"), switch(|s| s.labs.workflows, |s, v| s.labs.workflows = v, false))
+                .description(t!("general.workflows.description"))
                 .managed("labs.workflows")
                 .keywords(["labs", "experimental", "workflow", "pipeline"]),
             SettingItem::new(
-                "Prompt suggestions",
+                t!("general.guest_sharing"),
+                switch(|s| s.labs.guest_sharing, |s, v| s.labs.guest_sharing = v, false),
+            )
+            .description(t!("general.guest_sharing.description"))
+            .managed("labs.guest_sharing")
+            .keywords(["labs", "experimental", "guest", "share", "link", "browser"]),
+            SettingItem::new(
+                t!("general.linked_environments"),
+                switch(|s| s.labs.linked_environments, |s, v| s.labs.linked_environments = v, false),
+            )
+            .description(t!("general.linked_environments.description"))
+            .managed("labs.linked_environments")
+            .keywords(["labs", "experimental", "linked", "environment", "delegate", "continue", "machine"]),
+            SettingItem::new(
+                t!("general.prompt_suggestions"),
                 SettingField::switch(|cx| crate::prefs::get(cx).suggest_prompts, |v, cx| crate::prefs::update(cx, |p| p.suggest_prompts = v))
                     .default_value(false),
             )
-            .description("After a turn, a guess at your next message shows greyed in the empty composer; Tab takes it. Each guess spends a little of the agent’s usage. The same switch as in Composer.")
+            .description(t!("general.prompt_suggestions.description"))
             .keywords(["labs", "experimental", "suggest", "next prompt", "autocomplete"]),
         ])
 }
