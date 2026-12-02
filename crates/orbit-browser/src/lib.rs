@@ -93,7 +93,8 @@ mod tabs;
 pub use address::{AddressError, detect_urls, host_label, is_loopback, parse_address, port_url};
 pub use capture::{Capture, CaptureMode, PickedElement, Screenshot};
 pub use engines::{
-    ActiveEngine, EnginePreference, active_engine, chrome_browser, configure, embeds_pages, preference, set_preference,
+    ActiveEngine, EnginePreference, active_engine, chrome_browser, configure, cookie_sources, embeds_pages,
+    import_cookies, preference, set_preference, set_profile,
 };
 pub use options::{
     Appearance, ClearData, DEVICES, Device, PageDefaults, PageLayout, SearchEngine, Viewport, ZOOM_STEPS, page_defaults,

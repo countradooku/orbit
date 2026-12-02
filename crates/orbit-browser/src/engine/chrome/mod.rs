@@ -23,6 +23,8 @@
 //! which any local process could then use.
 
 pub(crate) mod capture;
+pub(crate) mod cookies;
+pub(crate) mod passkeys;
 pub(crate) mod cdp;
 pub(crate) mod discover;
 mod downloads;

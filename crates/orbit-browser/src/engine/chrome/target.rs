@@ -111,7 +111,12 @@ impl Target {
             let frames = frames.clone();
             let acks = connection.clone();
             let ack_session = session.clone();
+            let passkeys = super::passkeys::file(browser.profile());
             connection.subscribe(&session, move |event| {
+                if event.method == "WebAuthn.credentialAdded" || event.method == "WebAuthn.credentialAsserted" {
+                    super::passkeys::keep(&passkeys, &event.params["credential"]);
+                    return;
+                }
                 if event.method == "Page.screencastFrame" {
                     // Acknowledged at once so Chrome renders the next frame
                     // while this one decodes.
@@ -148,6 +153,8 @@ impl Target {
         for (method, params) in setup {
             target.call(method, params).await?;
         }
+        // Passkeys: a platform authenticator that keeps them in the profile.
+        super::passkeys::attach(&target).await;
         target.place(css_size, scale);
         target.resize(css_size, scale).await?;
         target

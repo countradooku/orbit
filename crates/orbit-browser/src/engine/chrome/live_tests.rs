@@ -428,3 +428,30 @@ fn pages_report_their_icon_and_are_muted() {
     block_on(target.evaluate(&crate::engine::mute_script(false))).unwrap();
     assert_eq!(block_on(target.evaluate("document.getElementById('v').muted")).unwrap(), json!(false));
 }
+
+#[test]
+fn passkeys_made_in_a_page_are_kept_in_the_profile() {
+    let Some(program) = find(&Search::from_env()) else {
+        eprintln!("skipped: no Chromium browser is installed");
+        return;
+    };
+    let profile = std::env::temp_dir().join(format!("orbit-chrome-passkey-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&profile);
+    let browser = Browser::launch(&program, &profile, 1.).expect("Chrome starts");
+    let (events_tx, _events) = mpsc::unbounded();
+    let (wake_tx, _wake) = mpsc::unbounded();
+    let target = block_on(Target::open(browser.clone(), (400, 300), 1., events_tx, wake_tx)).expect("a page opens");
+    let port = serve();
+    block_on(target.navigate(&format!("http://localhost:{port}/"))).expect("navigates");
+    eventually("the page", || block_on(target.evaluate("location.hostname")).ok() == Some(json!("localhost")));
+    let made = block_on(target.evaluate(
+        "navigator.credentials.create({ publicKey: { rp: { id: 'localhost', name: 'Orbit test' }, \
+         user: { id: new Uint8Array([1, 2, 3]), name: 'ada', displayName: 'Ada' }, \
+         challenge: new Uint8Array(16), pubKeyCredParams: [{ type: 'public-key', alg: -7 }], \
+         authenticatorSelection: { residentKey: 'required', userVerification: 'required' } } }).then(c => c.type)",
+    ));
+    assert_eq!(made.unwrap(), json!("public-key"));
+    let kept = super::passkeys::file(&profile);
+    eventually("the passkey kept in the profile", || super::passkeys::read(&kept).len() == 1);
+    assert_eq!(super::passkeys::read(&kept)[0]["rpId"], "localhost");
+}

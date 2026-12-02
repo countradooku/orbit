@@ -139,9 +139,79 @@ pub const CHROME_PROFILE: &str = "chrome-preview";
 /// call once the preferences are read.
 pub fn configure_engine(data_dir: &Path, cx: &mut App) {
     let engine = crate::prefs::get(cx).preview_engine;
-    orbit_browser::configure(engine.preference(), data_dir.join(CHROME_PROFILE), cx);
+    cx.set_global(DataDir(data_dir.to_owned()));
+    let profile = profile_folder(&crate::prefs::get(cx).preview.profile);
+    orbit_browser::configure(engine.preference(), data_dir.join(profile), cx);
     let defaults = crate::prefs::get(cx).preview.defaults();
     orbit_browser::set_page_defaults(defaults, cx);
+}
+
+/// Orbit's data folder, for the profile setting.
+struct DataDir(std::path::PathBuf);
+
+impl Global for DataDir {}
+
+/// The folder (in the data folder) of the profile named `name`: the
+/// default one for an empty name.
+pub fn profile_folder(name: &str) -> String {
+    let slug: String = name
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if slug.is_empty() { CHROME_PROFILE.to_owned() } else { format!("{CHROME_PROFILE}-{slug}") }
+}
+
+/// Profile, cookies from your browser, and passkeys (Chrome).
+fn profile_items() -> Vec<SettingItem> {
+    let profile = SettingField::input(
+        |cx| SharedString::from(crate::prefs::get(cx).preview.profile.clone()),
+        |text: SharedString, cx| {
+            let name = text.trim().to_owned();
+            crate::prefs::update(cx, |p| p.preview.profile = name.clone());
+            if let Some(dir) = cx.try_global::<DataDir>().map(|d| d.0.clone()) {
+                orbit_browser::set_profile(dir.join(profile_folder(&name)), cx);
+            }
+        },
+    );
+    let import = SettingItem::render(|_, _, _| {
+        let sources = orbit_browser::cookie_sources();
+        gpui_kit::component::h_flex().gap_2().flex_wrap().children(sources.into_iter().map(|(name, dir)| {
+            gpui_kit::component::button::Button::new(SharedString::from(format!("preview-import-{name}")))
+                .label(format!("From {name}"))
+                .on_click(move |_, window, cx| {
+                    use gpui_kit::component::WindowExt as _;
+                    use gpui_kit::component::notification::Notification;
+                    window.push_notification(Notification::info(format!("Importing {name}’s cookies…")), cx);
+                    let task = orbit_browser::import_cookies(dir.clone(), cx);
+                    let handle = window.window_handle();
+                    cx.spawn(async move |cx| {
+                        let note = match task.await {
+                            Ok(0) => Notification::warning(format!("{name} had no cookies Orbit could read.")),
+                            Ok(n) => Notification::success(format!("Imported {n} cookies from {name} into the preview.")),
+                            Err(err) => Notification::error(format!("Couldn’t import {name}’s cookies: {err:#}")),
+                        };
+                        let _ = handle.update(cx, |_, window, cx| window.push_notification(note, cx));
+                    })
+                    .detach();
+                })
+        }))
+    })
+    .titled("Import cookies")
+    .description(
+        "Signs the preview in where your browser is: its cookies are copied into the preview’s profile. Your browser decrypts them itself (macOS asks once for its keychain item); nothing leaves this computer. Needs the Chrome engine.",
+    )
+    .keywords(["browser", "preview", "cookies", "import", "sign in", "login"]);
+    vec![
+        SettingItem::new("Profile", profile)
+            .description("Empty for the default profile, or a name: each profile keeps its own cookies, storage and passkeys. Pages opened after a change use it. Passkeys a site makes in the preview are kept in its profile (Chrome).")
+            .keywords(["browser", "preview", "profile", "passkey", "webauthn"]),
+        import,
+    ]
 }
 
 /// Settings › General › Preview beyond the engine: the search engine and
@@ -167,6 +237,9 @@ pub struct PreviewPrefs {
     /// Whether a thread's open preview plays on in a corner of the window
     /// (the mini player) while another view is on screen.
     pub mini_player: bool,
+    /// The preview's browser profile (Chrome): empty for the default one,
+    /// else a name with a profile folder of its own.
+    pub profile: String,
 }
 
 impl Default for PreviewPrefs {
@@ -181,6 +254,7 @@ impl Default for PreviewPrefs {
             freeform: DEFAULT_FREEFORM.to_owned(),
             history: Vec::new(),
             mini_player: true,
+            profile: String::new(),
         }
     }
 }
@@ -281,6 +355,7 @@ pub fn settings_groups() -> Vec<SettingGroup> {
         None => group,
     };
     let group = if cfg!(target_os = "macos") { group.item(default_browser_item()) } else { group };
+    let group = if cfg!(unix) { group.items(profile_items()) } else { group };
     vec![group.items(page_items())]
 }
 
@@ -799,6 +874,13 @@ mod tests {
         let odd = PreviewPrefs { viewport: "custom".into(), freeform: "big".into(), ..PreviewPrefs::default() };
         assert_eq!(odd.defaults().viewport, Viewport::custom(1024, 768));
         assert_eq!(super::parse_size("800x600"), Some((800, 600)));
+    }
+
+    #[test]
+    fn profiles_have_folders_of_their_own() {
+        assert_eq!(super::profile_folder(""), "chrome-preview");
+        assert_eq!(super::profile_folder("  Work Account! "), "chrome-preview-work-account");
+        assert_eq!(super::profile_folder("../.."), "chrome-preview");
     }
 
     #[test]
