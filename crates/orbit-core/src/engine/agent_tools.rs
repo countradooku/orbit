@@ -109,7 +109,7 @@ pub struct LinkedRecord {
     pub linked_ms: u64,
 }
 
-fn save_linked(dir: &Path, machines: &[LinkedRecord]) -> Result<(), String> {
+pub(crate) fn save_linked(dir: &Path, machines: &[LinkedRecord]) -> Result<(), String> {
     let text = sonic_rs::to_string_pretty(machines).map_err(|e| e.to_string())?;
     let path = dir.join(LINKED_FILE);
     let tmp = path.with_extension("json.tmp");

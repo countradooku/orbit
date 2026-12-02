@@ -1066,7 +1066,7 @@ pub fn summary_of(output: &str) -> String {
         if text.is_empty()
             || (key == "withdrawn" && text == "false")
             || (key == "code" && text == "0")
-            || matches!(key.as_ref(), "answered_by" | "answered_at")
+            || matches!(key, "answered_by" | "answered_at")
         {
             continue;
         }

@@ -377,6 +377,8 @@ async fn connection(
                         HostCommand::Signal { .. } if from_device => {
                             Some(Err("Processes are stopped on that computer itself.".into()))
                         }
+                        // Machines are linked at the computer itself.
+                        HostCommand::Link { .. } if from_device => Some(Err("Machines are linked on that computer itself.".into())),
                         // Outside agents are signed in at the computer itself.
                         HostCommand::Outside(OutsideCommand::Grant { .. }) if from_device => {
                             Some(Err("Outside agents are signed in on that computer itself.".into()))

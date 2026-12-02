@@ -207,6 +207,8 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // Work on the machines the user linked (agent steps, read-only linked threads).
+    engine.set_delegate(std::sync::Arc::new(orbit_net::linked::LinkedMachines::new(args.data.clone())));
     // The local control endpoint for the `orbit` CLI (see orbit_net::endpoint).
     let endpoint = orbit_net::endpoint::start(engine.clone(), &args.data, "orbitd")
         .inspect_err(|err| log::warn!("no local control endpoint: {err}"))
@@ -273,6 +275,7 @@ fn run_local(args: &Args) -> i32 {
             }
         }
     };
+    engine.set_delegate(Arc::new(orbit_net::linked::LinkedMachines::new(args.data.clone())));
     let control = Arc::new(orbit_net::host::HostControl::default());
     let options = orbit_net::endpoint::EndpointOptions { control: Some(control.clone()), local: true };
     let endpoint = match orbit_net::endpoint::start_with(engine.clone(), &args.data, "host", options) {

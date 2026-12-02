@@ -183,6 +183,14 @@ pub(crate) fn stop_server(port: u16, pid: u32, owners: &crate::ports::Owners) ->
 }
 
 impl Orchestrator {
+    fn linked_reply(&self) -> Reply {
+        let list = super::agent_tools::read_linked(self.store.dir())
+            .into_iter()
+            .map(|m| LinkedMachine { name: m.name, address: m.address, linked_ms: m.linked_ms })
+            .collect();
+        Reply::Host(HostReply::Linked(list))
+    }
+
     pub(crate) fn host_command(&mut self, command: HostCommand) -> CommandResult {
         match command {
             HostCommand::Activity => Ok(Reply::Host(HostReply::Activity(self.host_activity()))),
@@ -210,6 +218,39 @@ impl Orchestrator {
             }
             HostCommand::Ping => Ok(Reply::Done),
             HostCommand::Outside(command) => self.outside_command(command),
+            HostCommand::Linked => Ok(self.linked_reply()),
+            HostCommand::Link { name, address, token } => {
+                let name = name.trim();
+                if name.is_empty() || name.contains([':', '/']) || name.len() > 64 {
+                    return Err("Name the machine with letters and digits (no : or /).".into());
+                }
+                if address.trim().is_empty() {
+                    return Err("Give the machine's address.".into());
+                }
+                let dir = self.store.dir().to_owned();
+                let mut machines = super::agent_tools::read_linked(&dir);
+                machines.retain(|m| !m.name.eq_ignore_ascii_case(name));
+                machines.push(super::agent_tools::LinkedRecord {
+                    name: name.to_owned(),
+                    address: address.trim().to_owned(),
+                    token: token.trim().to_owned(),
+                    linked_ms: now_ms(),
+                });
+                super::agent_tools::save_linked(&dir, &machines)?;
+                Ok(self.linked_reply())
+            }
+            HostCommand::Unlink { name } => {
+                let dir = self.store.dir().to_owned();
+                let mut machines = super::agent_tools::read_linked(&dir);
+                let before = machines.len();
+                machines.retain(|m| !m.name.eq_ignore_ascii_case(name.trim()));
+                if machines.len() == before {
+                    return Err(format!("No machine is linked as “{}”.", name.trim()));
+                }
+                super::agent_tools::save_linked(&dir, &machines)?;
+                Ok(self.linked_reply())
+            }
+            HostCommand::LinkedThread { .. } => Err("Reading another machine's thread is handled elsewhere.".into()),
             HostCommand::Resources => {
                 let working = self.store.threads().filter(|t| t.status.is_busy()).count() as u32;
                 Ok(Reply::Host(HostReply::Resources(HostResources { working, ..crate::resources::sample() })))

@@ -10,6 +10,7 @@
 use bitcode::{Decode, Encode};
 
 use crate::ids::*;
+use crate::model::{Item, Thread};
 
 /// What [`Command::Host`](crate::Command::Host) asks.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -96,6 +97,36 @@ pub enum HostCommand {
     /// Outside agents: their sign-ins and the milestone feed (see
     /// [`crate::outside`]). Replies [`HostReply::Outside`].
     Outside(crate::outside::OutsideCommand),
+    /// The machines linked to this host (another Orbit host each, with a
+    /// name; see `linked-machines.json`). Replies [`HostReply::Linked`].
+    Linked,
+    /// One of a linked machine's threads with its timeline, read now for a
+    /// read-only view here. Replies [`HostReply::LinkedThread`].
+    LinkedThread { machine: String, thread: String },
+    /// Links another Orbit host as `name` (its address and a token it
+    /// accepts), replacing a link of that name. Replies
+    /// [`HostReply::Linked`].
+    Link { name: String, address: String, token: String },
+    /// Forgets a linked machine. Replies [`HostReply::Linked`].
+    Unlink { name: String },
+}
+
+/// A machine linked to this host.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct LinkedMachine {
+    pub name: String,
+    pub address: String,
+    pub linked_ms: u64,
+}
+
+/// A linked machine's thread, read-only ([`HostCommand::LinkedThread`]).
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct LinkedThreadView {
+    pub machine: String,
+    pub thread: Thread,
+    pub items: Vec<Item>,
 }
 
 /// What [`HostCommand::Signal`] sends.
@@ -244,7 +275,7 @@ pub struct PairedDevice {
     pub connected: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
 pub enum HostReply {
     Activity(HostActivity),
@@ -262,6 +293,8 @@ pub enum HostReply {
     /// the rest, each by port.
     Servers(Vec<LocalServer>),
     Outside(crate::outside::OutsideReply),
+    Linked(Vec<LinkedMachine>),
+    LinkedThread(Box<LinkedThreadView>),
 }
 
 /// A computer's load, as [`HostCommand::Resources`] reports it.

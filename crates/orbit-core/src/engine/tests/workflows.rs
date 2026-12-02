@@ -739,3 +739,29 @@ fn outside_agents_poll_milestones_get_them_posted_and_sign_in_with_a_level() {
         assert!(outside(&mut r, OutsideCommand::Check { token }).unwrap_err().contains("expired"));
     });
 }
+
+#[test]
+fn machines_are_linked_listed_and_unlinked_and_their_threads_read_through_the_delegate() {
+    run(async || {
+        let mut r = Rig::new(&[]);
+        let host = |r: &mut Rig, c: HostCommand| r.o.handle_command(Command::Host(c));
+        assert!(host(&mut r, HostCommand::Link { name: "a/b".into(), address: "x:1".into(), token: String::new() }).is_err());
+        let linked = host(&mut r, HostCommand::Link { name: "studio".into(), address: "10.0.0.2:7878".into(), token: "t".into() });
+        let Ok(Reply::Host(HostReply::Linked(list))) = linked else { panic!("{linked:?}") };
+        assert_eq!((list.len(), list[0].name.as_str(), list[0].address.as_str()), (1, "studio", "10.0.0.2:7878"));
+        // The CLI's `--host studio` reads the same file.
+        let file = std::fs::read_to_string(r.o.store.dir().join("linked-machines.json")).unwrap();
+        assert!(file.contains("\"token\": \"t\"") || file.contains("\"token\":\"t\""), "{file}");
+        // Reading a thread there goes through the delegate.
+        let outcome = r.o.handle(Command::Host(HostCommand::LinkedThread { machine: "studio".into(), thread: "thr_1".into() }));
+        assert!(matches!(outcome, crate::engine::Outcome::Ready(Err(ref e)) if e.contains("can't reach")));
+        r.o.delegate = Some(std::sync::Arc::new(EchoDelegate));
+        let crate::engine::Outcome::Deferred(work) = r.o.handle(Command::Host(HostCommand::LinkedThread { machine: "studio".into(), thread: "thr_1".into() })) else {
+            panic!()
+        };
+        assert_eq!(work.await.unwrap_err(), "not here");
+        let gone = host(&mut r, HostCommand::Unlink { name: "Studio".into() });
+        assert!(matches!(gone, Ok(Reply::Host(HostReply::Linked(ref l))) if l.is_empty()));
+        assert!(host(&mut r, HostCommand::Unlink { name: "studio".into() }).is_err());
+    });
+}

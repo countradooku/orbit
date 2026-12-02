@@ -253,3 +253,31 @@ fn a_shared_host_tells_plain_clients_to_update() {
     share.command(ShareCommand::Disable).unwrap();
     engine.shutdown();
 }
+
+#[test]
+fn a_linked_machine_starts_a_thread_and_reads_it_back() {
+    use orbit_core::delegate::{Delegate, DelegateTask};
+    let far = tempfile::tempdir().unwrap();
+    let url = server(engine(far.path()), "linked-token");
+    let here = tempfile::tempdir().unwrap();
+    let address = url.trim_start_matches("ws://").trim_end_matches('/');
+    let record = format!(r#"[{{"name":"studio","address":"{address}","token":"linked-token","linked_ms":1}}]"#);
+    std::fs::write(here.path().join("linked-machines.json"), record).unwrap();
+    let linked = crate::linked::LinkedMachines::new(here.path());
+    let task = DelegateTask {
+        machine: "studio".into(),
+        workspace: String::new(),
+        title: "From the laptop".into(),
+        prompt: "Run the GPU tests".into(),
+        config: ThreadConfig::default(),
+    };
+    let started = block_on(linked.start_task(task)).unwrap();
+    assert_eq!(started.machine, "studio");
+    let read = block_on(linked.read_thread("studio", &started.thread)).unwrap();
+    assert_eq!(read.thread.title, "From the laptop");
+    assert!(read.items.iter().any(|i| matches!(&i.body, ItemBody::User(m) if m.text.contains("GPU tests"))), "{:?}", read.items);
+    // An unknown machine, and a wrong token, are explained.
+    assert!(block_on(linked.read_thread("nas", &started.thread)).unwrap_err().contains("No machine is linked as “nas”"));
+    std::fs::write(here.path().join("linked-machines.json"), format!(r#"[{{"name":"studio","address":"{address}","token":"wrong"}}]"#)).unwrap();
+    assert!(block_on(linked.read_thread("studio", &started.thread)).is_err());
+}

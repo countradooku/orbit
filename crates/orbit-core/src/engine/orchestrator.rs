@@ -789,6 +789,16 @@ impl Orchestrator {
                     .map_err(|e| format!("Couldn’t read the folder: {e}"))?
                     .map(|listing| Reply::Host(HostReply::Dir(listing)))
             })),
+            Command::Host(HostCommand::LinkedThread { machine, thread }) => {
+                let Some(delegate) = self.delegate.clone() else {
+                    return Outcome::Ready(Err("This host can't reach other machines.".into()));
+                };
+                Outcome::Deferred(Box::pin(async move {
+                    let linked = delegate.read_thread(&machine, &thread).await?;
+                    let view = LinkedThreadView { machine: linked.machine, thread: linked.thread, items: linked.items };
+                    Ok(Reply::Host(HostReply::LinkedThread(Box::new(view))))
+                }))
+            }
             Command::Host(HostCommand::Servers) => {
                 let owners = self.server_owners();
                 Outcome::Deferred(Box::pin(async move {
