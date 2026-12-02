@@ -109,6 +109,15 @@ gpui_kit::actions!(
         CycleAppearance,
         /// Opens or closes the theme editor on the theme showing.
         ToggleThemeEditor,
+        /// Puts the `orbit` command on PATH ([`crate::cli_install`]).
+        InstallCli,
+        /// Removes the `orbit` command Orbit put on PATH.
+        UninstallCli,
+        /// The window: minimize, zoom (fill the screen's free space), and
+        /// full screen, as the Window menu offers them.
+        MinimizeWindow,
+        ZoomWindow,
+        ToggleFullScreen,
     ]
 );
 

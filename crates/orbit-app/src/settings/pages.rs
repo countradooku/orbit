@@ -87,6 +87,7 @@ pub(super) fn general() -> SettingPage {
         .groups(crate::display::settings_groups())
         .groups(crate::url_scheme::settings_groups())
         .groups(crate::thread::browser::settings_groups())
+        .group(crate::cli_install::settings_group())
 }
 
 pub(super) fn chat() -> SettingPage {
