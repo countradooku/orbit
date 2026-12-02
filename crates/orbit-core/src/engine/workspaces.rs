@@ -148,6 +148,14 @@ impl Orchestrator {
             }),
             WorkspaceCommand::SetAccess { project, access } => self.set_project_access(project, access).into(),
             WorkspaceCommand::NewProject { parent, name } => self.new_project(parent, name),
+            WorkspaceCommand::ReadBytes { root, path, offset, max_bytes } => self.blocking(root, move |dir| {
+                fs::read_bytes(&dir, &path, offset, max_bytes)
+                    .map(|(data, size, modified_ms)| WorkspaceReply::Bytes { data, size, modified_ms })
+            }),
+            WorkspaceCommand::WriteFile { root, path, text, expected_modified_ms } => self.blocking(root, move |dir| {
+                fs::write_file(&dir, &path, &text, expected_modified_ms)
+                    .map(|(size, modified_ms)| WorkspaceReply::Saved { size, modified_ms })
+            }),
         }
     }
 
