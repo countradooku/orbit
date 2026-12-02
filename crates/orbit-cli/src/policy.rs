@@ -1,5 +1,7 @@
 //! `orbit policy …`: check a managed policy file, list what a policy can
 //! manage, and show what the running engine applies (docs/POLICY.md).
+//! `orbit theme …`: the host's color scheme and themes, which every client
+//! of the host shows.
 
 use orbit_proto::*;
 use serde_json::{Map, Value, json};
@@ -79,4 +81,57 @@ fn describe(state: &PolicyState) -> String {
         out.push_str(&format!("\nMost access a thread may have: {}", max.label()));
     }
     out
+}
+
+/// `orbit theme show|set|clear`.
+pub async fn theme(conn: &Conn, path: &[&str], args: &Map<String, Value>) -> Result<Outcome, CliError> {
+    let mut settings = conn.state().settings.clone();
+    let which = args.get("for").and_then(Value::as_str).unwrap_or("both");
+    let (light, dark) = (which != "dark", which != "light");
+    match path {
+        ["theme", "set"] => {
+            let name = args.get("name").and_then(Value::as_str).map(str::trim).unwrap_or_default();
+            if name.is_empty() {
+                return Err(CliError::usage("Give the theme's name."));
+            }
+            let a = &mut settings.appearance;
+            if light {
+                a.light_theme = name.to_owned();
+            }
+            if dark {
+                a.dark_theme = name.to_owned();
+            }
+            match args.get("scheme").and_then(Value::as_str) {
+                Some("light") => a.mode = ColorMode::Light,
+                Some("dark") => a.mode = ColorMode::Dark,
+                Some("system") => a.mode = ColorMode::System,
+                _ => {}
+            }
+        }
+        ["theme", "clear"] => {
+            let a = &mut settings.appearance;
+            if light {
+                a.light_theme.clear();
+            }
+            if dark {
+                a.dark_theme.clear();
+            }
+        }
+        _ => {}
+    }
+    if path != ["theme", "show"] {
+        conn.call(Command::UpdateSettings { settings: Box::new(settings.clone()) }).await?;
+    }
+    let a = &settings.appearance;
+    let name = |n: &str, own: &str| if n.is_empty() { own.to_owned() } else { n.to_owned() };
+    let scheme = match a.mode {
+        ColorMode::System => "system",
+        ColorMode::Light => "light",
+        ColorMode::Dark => "dark",
+    };
+    let (light, dark) = (name(&a.light_theme, "Orbit Light"), name(&a.dark_theme, "Orbit Dark"));
+    Ok(Outcome::ok(
+        json!({"scheme": scheme, "light": light, "dark": dark}),
+        format!("Scheme: {scheme}\nLight: {light}\nDark: {dark}"),
+    ))
 }

@@ -397,6 +397,17 @@ fn policy_files_are_checked_without_an_engine_and_shown_by_one() {
 }
 
 #[test]
+fn the_hosts_theme_is_set_shown_and_cleared() {
+    let h = Harness::new();
+    assert_eq!(h.json("theme show", 0), serde_json::json!({"scheme": "system", "light": "Orbit Light", "dark": "Orbit Dark"}));
+    h.json("theme set \"Tokyo Night\" --for dark --scheme dark", 0);
+    let shown = h.json("theme show", 0);
+    assert_eq!((shown["scheme"].as_str(), shown["dark"].as_str(), shown["light"].as_str()), (Some("dark"), Some("Tokyo Night"), Some("Orbit Light")));
+    h.json("theme clear", 0);
+    assert_eq!(h.json("theme show", 0)["dark"], "Orbit Dark");
+}
+
+#[test]
 fn no_engine_is_exit_3() {
     let dir = tempfile::tempdir().unwrap();
     let env = Env { data: Some(dir.path().to_owned()), ..Env::default() };
