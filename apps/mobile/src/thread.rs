@@ -55,6 +55,7 @@ pub fn thread_view(thread: u64) -> impl IntoElement {
             }))
             .empty(view().p_6().items_center().child(caption("Loading the thread…")))
             .initial_scroll_at_end()
+            .test_id("timeline")
             .flex_1(),
         )
 }

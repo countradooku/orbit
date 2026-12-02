@@ -184,3 +184,30 @@ final pass over the last window (Whisper's full 30-second context):
 
 A whole session on the worker (real-model test, base.en): 619 ms from
 release to the final text, 11 live previews, every word right.
+
+## Mobile
+
+Measured on 2026-12-02 on an Apple M5 Pro (macOS), release build, with
+`apps/mobile/tests/bench.rs`: the app headless (NSH's real engine and
+layout, no window) against a real host in process with 1,000 threads, one
+of them 3,000 items long. Reproduce with
+`cd apps/mobile && cargo test --release --test bench -- --ignored --nocapture`.
+
+| Budget | Target | Measured |
+| --- | --- | --- |
+| Cold start to a cached thread list (1,000 threads) | < 1 s on a mid-range device | **4.6 ms** to the list (2.2 ms to the Inbox), from the encrypted cache, before any connection |
+| Open a 3,000-item thread | no freeze (T3 #10847) | **5.3 ms**; 46 rows made (the list is virtualized) |
+| Scroll a 3,000-item thread | 60 fps | 2,400 driver frames of 10 pt: mean 15.6 ms of wall time per frame, p95 25 ms, worst 47 ms (see below) |
+| Memory with the long thread open | < 150 MB | 53 MB for the whole test process (the host's engine included); 42 MB with the list only |
+| 200k-line diff | < 150 MB | 12 bytes of index per row beside the patch, never a view per line (`review.rs`, `a_large_diff_keeps_one_small_index_entry_per_row`): about 2.4 MB of index for 200k lines |
+
+The headless driver paces scrolling at display frames (it waits up to a
+frame for the app's batch), so its per-frame wall time is an upper bound on
+the app's work, not a frame rate; the frames over 16.7 ms are where a
+step's batch arrived late. The frame rate itself comes from
+`nsh test App.test.tsx --target ios --fps` (or `--target android`) on a
+simulator or device, which logs the performance monitor's frame rate, CPU
+and memory once a second; that run has not been recorded here yet. On the iPhone 18 Pro simulator the app was
+driven by hand against `demo_host` (pairing by link, the Inbox, Threads,
+a thread with Markdown, code and a table, More › Diagnostics, light and
+dark) with no visible stutter.
