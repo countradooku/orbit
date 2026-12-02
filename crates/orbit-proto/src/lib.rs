@@ -139,7 +139,10 @@ pub use workspace::*;
 /// `ItemBody::Delivery`, `RequestKind::Secret` and `Link`,
 /// `Decision::Secret`, `Link` and `AnswerWith`) and
 /// `ThreadLive::request_origins`; it leaves the number to the merge.
-pub const PROTOCOL_VERSION: u16 = 21;
+/// Version 35: the merge of the fourteen packages that changed the wire
+/// (WP1 to WP10, WP12 to WP14, and M5's push commands
+/// `HostCommand::Push` and `HostReply::Push`), one step each from 21.
+pub const PROTOCOL_VERSION: u16 = 35;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";

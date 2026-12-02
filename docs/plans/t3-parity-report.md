@@ -16,7 +16,7 @@ checked as a whole.
 | `cargo test --workspace` | passes. Five timing tests can fail under heavy load and pass when run alone (listed below) |
 | `cargo clippy --workspace --all-targets` | no warnings |
 | Benchmarks | within a few percent of before the work ([BENCHMARKS.md](../BENCHMARKS.md), "After the T3 parity work") |
-| Log schema / protocol | schema 6 (schemas 4 and 5 still read, through `legacy::v5`); protocol 21 |
+| Log schema / protocol | schema 6 (schemas 4 and 5 still read, through `legacy::v5`); protocol 35 |
 
 Tests that can fail under load and pass alone:
 `instance::tests::a_second_launch_reaches_the_first`,
