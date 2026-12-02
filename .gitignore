@@ -5,3 +5,15 @@ dist/
 
 # Machine-local cargo settings (e.g. a short target-dir on Windows).
 /.cargo/config.toml
+
+# Mobile: built by scripts/mobile/build-core.sh, never committed.
+/apps/ios/OrbitCore/OrbitCoreFFI.xcframework/
+/apps/ios/OrbitCore/Sources/OrbitCore/orbit_mobile.swift
+/apps/ios/**/xcuserdata/
+/apps/ios/**/project.xcworkspace/
+/apps/android/app/src/main/jniLibs/
+/apps/android/app/src/main/java/uniffi/
+/apps/android/**/build/
+/apps/android/.gradle/
+/apps/android/.kotlin/
+/apps/android/local.properties
