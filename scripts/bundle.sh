@@ -94,6 +94,7 @@ case "$target" in
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Orbit transcribes your dictation on this Mac. Audio never leaves the computer.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>With Apple Speech chosen in Settings › Voice, macOS transcribes your dictation on this Mac.</string>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <!-- orbit:// links (a pairing link, a thread) open Orbit; Launch Services
        registers the scheme from here, and the app receives the links through

@@ -41,6 +41,30 @@ pub struct VoicePrefs {
     /// Vocabulary for one project (by its folder), set in its settings: its
     /// entries win over `vocabulary`, 100 in all.
     pub project_vocabulary: Vec<ProjectVocabulary>,
+    /// What turns speech into text (Settings › Voice).
+    pub engine: Engine,
+}
+
+/// What transcribes dictation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// Whisper, in this app.
+    #[default]
+    Whisper,
+    /// The system's own recognizer, on the device only: Apple Speech on
+    /// macOS. No model to download.
+    System,
+}
+
+impl Engine {
+    /// Whether this computer has it.
+    pub fn available(self) -> bool {
+        match self {
+            Engine::Whisper => true,
+            Engine::System => cfg!(target_os = "macos"),
+        }
+    }
 }
 
 /// A project's own dictation vocabulary, written as `vocabulary` is.
@@ -91,6 +115,7 @@ impl Default for VoicePrefs {
             unload_minutes: 5,
             llm_cleanup: false,
             project_vocabulary: Vec::new(),
+            engine: Engine::Whisper,
         }
     }
 }
@@ -116,5 +141,9 @@ mod tests {
         assert_eq!(prefs.mode, Mode::Hold);
         assert_eq!(prefs.silence_timeout, 30);
         assert!(prefs.live_preview);
+        assert_eq!(prefs.engine, Engine::Whisper, "Whisper unless chosen");
+        let apple: VoicePrefs = sonic_rs::from_str(r#"{"engine":"system"}"#).unwrap();
+        assert_eq!(apple.engine, Engine::System);
+        assert!(Engine::Whisper.available());
     }
 }

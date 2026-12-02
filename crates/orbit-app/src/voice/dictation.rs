@@ -70,6 +70,9 @@ pub struct Dictation {
     _tick: Task<()>,
     _speech: Subscription,
     _redraw: Subscription,
+    /// The system recognizer's text is cleaned here (Whisper's worker
+    /// cleans its own): fillers, punctuation, the vocabulary's replacements.
+    cleanup: Option<orbit_voice::postprocess::Cleanup>,
 }
 
 impl EventEmitter<DictationEvent> for Dictation {}
@@ -113,6 +116,29 @@ impl Dictation {
         let recognizer = Rc::new(WhisperRecognizer { worker, loader, config, live: live.clone() });
         let mic = Rc::new(Mic::from_prefs(&crate::prefs::get(cx).voice));
         Self::new(target, purpose, Sources { recognizer, input: mic, live }, release, by_key, window, cx)
+    }
+
+    /// A dictation with the system's on-device recognizer (Apple Speech on
+    /// macOS) and the picked microphone. `config` gives the language and
+    /// the clean-up.
+    pub(super) fn system(
+        target: Target,
+        purpose: Purpose,
+        config: SessionConfig,
+        release: (String, Modifiers),
+        by_key: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let live = Rc::new(RefCell::new(Live::default()));
+        let mut recognizer = gpui_kit::component::speech::SystemRecognizer::new();
+        if let Some(language) = config.language.clone() {
+            recognizer = recognizer.locale(language);
+        }
+        let mic = Rc::new(Mic::from_prefs(&crate::prefs::get(cx).voice));
+        let mut this = Self::new(target, purpose, Sources { recognizer: Rc::new(recognizer), input: mic, live }, release, by_key, window, cx);
+        this.cleanup = Some(config.cleanup);
+        this
     }
 
     pub(super) fn new(
@@ -166,6 +192,7 @@ impl Dictation {
             _tick: tick,
             _speech: speech,
             _redraw: redraw,
+            cleanup: None,
         }
     }
 
@@ -317,7 +344,10 @@ impl Dictation {
             SpeechEvent::Started => cx.refresh_windows(),
             SpeechEvent::Partial(_) => cx.notify(),
             SpeechEvent::Final(text) => {
-                let text = text.to_string();
+                let text = match &self.cleanup {
+                    Some(cleanup) => orbit_voice::postprocess::clean(text, cleanup),
+                    None => text.to_string(),
+                };
                 self.deliver(&text, window, cx);
                 self.end(cx);
             }

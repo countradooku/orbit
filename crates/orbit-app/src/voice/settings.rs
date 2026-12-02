@@ -40,6 +40,16 @@ pub fn page(cx: &App) -> SettingPage {
             .title("Model")
             .description("Whisper runs on this computer. A model downloads from Hugging Face only when you choose it.")
             .items([
+                SettingItem::new("Transcribe with", engine_field())
+                    .description(if super::Engine::System.available() {
+                        "Whisper, with the model below, or Apple Speech: the system’s recognizer, on this Mac only, with \
+                         no download, in the languages macOS has offline. The vocabulary’s replacements and the clean-up \
+                         apply to both."
+                    } else {
+                        "Whisper, with the model below. Apple Speech is offered on macOS."
+                    })
+                    .disabled(!super::Engine::System.available())
+                    .keywords(["engine", "apple speech", "siri", "system", "recognizer", "whisper"]),
                 SettingItem::render(|_, window, cx| models_list(window, cx)).keywords(["whisper", "download", "model", "speech"]),
                 SettingItem::new("Use a model file you have", SettingField::render(|_, _, cx| existing_file_button(cx)))
                     .description(
@@ -162,6 +172,21 @@ fn language_field() -> SettingField<SharedString> {
     let mut options = vec![("auto".into(), "Detect automatically".into())];
     options.extend(orbit_voice::languages::LANGUAGES.iter().map(|(code, name)| (SharedString::from(*code), SharedString::from(*name))));
     dropdown(options, |p| p.language.clone(), |p, v| p.language = v, "auto", true)
+}
+
+fn engine_field() -> SettingField<SharedString> {
+    let options = vec![("whisper".into(), "Whisper (in Orbit)".into()), ("system".into(), "Apple Speech (on this Mac)".into())];
+    dropdown(
+        options,
+        |p| match p.engine {
+            super::Engine::Whisper => "whisper",
+            super::Engine::System => "system",
+        }
+        .to_owned(),
+        |p, v| p.engine = if v == "system" { super::Engine::System } else { super::Engine::Whisper },
+        "whisper",
+        false,
+    )
 }
 
 fn mode_field() -> SettingField<SharedString> {

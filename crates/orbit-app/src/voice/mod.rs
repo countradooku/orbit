@@ -49,7 +49,7 @@ use crate::app_state::AppState;
 
 pub use dictation::{Dictation, DictationEvent, Purpose};
 pub use mic::open_privacy_settings;
-pub use prefs::VoicePrefs;
+pub use prefs::{Engine, VoicePrefs};
 
 gpui_kit::actions!(
     voice,
@@ -338,10 +338,14 @@ pub fn click(target: Target, window: &mut Window, cx: &mut App) {
 }
 
 fn start(target: Target, purpose: Purpose, by_key: bool, window: &mut Window, cx: &mut App) {
-    let Some(loader) = loader(cx) else {
+    let engine = crate::prefs::get(cx).voice.engine;
+    // The system's recognizer needs no model; a test of the model is Whisper's.
+    let system = engine == Engine::System && engine.available() && !target.raw;
+    let loader = if system { None } else { loader(cx) };
+    if !system && loader.is_none() {
         setup::open(window, cx);
         return;
-    };
+    }
     let config = if target.raw { raw_config(cx) } else { session_config(target.scope, cx) };
     let keys = if purpose == Purpose::Steer { STEER_KEYS } else { DICTATE_KEYS };
     // Push-to-talk ends when the shortcut's key or its modifiers come up:
@@ -352,7 +356,10 @@ fn start(target: Target, purpose: Purpose, by_key: bool, window: &mut Window, cx
         .and_then(|b| b.keystrokes().last().map(|k| (k.key().to_owned(), *k.modifiers())))
         .or_else(|| Keystroke::parse(keys).ok().map(|k| (k.key.clone(), k.modifiers)))
         .unwrap_or_else(|| ("m".to_owned(), Modifiers::control()));
-    let dictation = cx.new(|cx| Dictation::whisper(target, purpose, loader, config, release, by_key, window, cx));
+    let dictation = match loader {
+        Some(loader) => cx.new(|cx| Dictation::whisper(target, purpose, loader, config, release, by_key, window, cx)),
+        None => cx.new(|cx| Dictation::system(target, purpose, config, release, by_key, window, cx)),
+    };
     activate(dictation, cx);
 }
 
