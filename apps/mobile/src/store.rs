@@ -130,6 +130,12 @@ pub struct Store {
     pub outbox: Signal<OutboxUpdate>,
     /// The keyboard shortcuts sheet is open (`crate::shortcuts`).
     pub shortcuts_open: Signal<bool>,
+    /// One screen at a time, or split on a tablet (`crate::layout`).
+    pub layout: Signal<crate::layout::Layout>,
+    /// The thread beside the sidebar when split.
+    pub selected: Signal<Option<u64>>,
+    /// The selected thread's Changes beside its timeline (wide splits).
+    pub side_panel: Signal<bool>,
 }
 
 impl Store {
@@ -175,6 +181,9 @@ impl Store {
             usage: signal(Vec::new()),
             outbox: signal(OutboxUpdate::default()),
             shortcuts_open: signal(false),
+            layout: signal(crate::layout::Layout::Stack),
+            selected: signal(None),
+            side_panel: signal(false),
         };
         match open_core() {
             Ok(core) => {
@@ -277,9 +286,22 @@ impl Store {
     /// Pushes a page.
     pub fn push(&self, route: Route) {
         if let Route::Thread(id) = route {
+            // Split on a tablet: the thread opens beside the sidebar.
+            if self.layout.get_untracked().is_split() {
+                self.select(id);
+                return;
+            }
             self.open_thread(id);
         }
         self.routes.update(|r| r.push(route));
+    }
+
+    /// Shows `thread` beside the sidebar (split layouts).
+    pub fn select(&self, thread: u64) {
+        if self.selected.get_untracked() != Some(thread) || self.timeline.with_untracked(|t| t.thread != Some(thread)) {
+            self.open_thread(thread);
+        }
+        self.selected.set(Some(thread));
     }
 
     /// Pops the top page (the tabs stay).

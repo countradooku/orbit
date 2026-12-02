@@ -626,3 +626,48 @@ fn diagnostics_copy_what_the_phone_knows_and_nothing_secret() {
     let port = host.address.trim_end_matches('/').rsplit(':').next().unwrap().to_owned();
     assert!(!copied.contains(&format!("127.0.0.1:{port}")), "no address: {copied}");
 }
+
+#[test]
+fn a_tablet_splits_the_thread_beside_the_list_and_keeps_it_open_through_resizes() {
+    use nsh_core::prelude::{Size, px};
+    let host = Host::start();
+    let quiet = thread(&host.engine, "Quiet one");
+    host.finish(quiet);
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+
+    // A tablet in landscape: the list is a sidebar, the thread opens beside it.
+    app.set_viewport(Size::new(px(1024.0), px(768.0))).unwrap();
+    wait(&mut app, "id:sidebar");
+    wait(&mut app, "Choose a thread, or answer what needs you in the Inbox.");
+    app.press("Threads").unwrap();
+    wait(&mut app, "Active · 1");
+    app.press("label:Quiet one").unwrap();
+    wait(&mut app, "Hello from Quiet one");
+    assert!(app.shows("Active · 1"), "the list stays beside the thread");
+    assert!(!app.shows("Back"), "nothing was pushed");
+
+    // Wider: the thread's Changes sit beside its timeline.
+    app.set_viewport(Size::new(px(1366.0), px(1024.0))).unwrap();
+    wait(&mut app, "id:detail");
+    app.press("Changes").unwrap();
+    wait(&mut app, "id:side-panel");
+    assert!(app.shows("Hello from Quiet one"));
+
+    // A phone's width again (Slide Over, a folded phone): the thread is
+    // the page on top, with Back.
+    app.set_viewport(Size::new(px(390.0), px(844.0))).unwrap();
+    wait(&mut app, "Back");
+    wait(&mut app, "Hello from Quiet one");
+    assert!(!app.shows("id:sidebar"));
+    app.press("Back").unwrap();
+    wait(&mut app, "Active · 1");
+
+    // And back to the split: the stack's top thread moves beside the list.
+    app.press("label:Quiet one").unwrap();
+    wait(&mut app, "Back");
+    app.set_viewport(Size::new(px(1024.0), px(768.0))).unwrap();
+    wait(&mut app, "id:detail");
+    wait(&mut app, "Hello from Quiet one");
+    assert!(!app.shows("Back"));
+}

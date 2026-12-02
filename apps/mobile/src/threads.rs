@@ -254,6 +254,8 @@ fn thread_row(row: ThreadRow) -> impl IntoElement {
                 .gap_3()
                 .px_4()
                 .py_3()
+                .bg(move || if store.selected.get() == Some(id) { theme().accent } else { theme().background })
+                .hover(|s| s.bg(move || theme().accent))
                 .active(|s| s.bg(move || theme().accent))
                 .on_press(move || store.push(Route::Thread(id)))
                 .on_long_press(move |_: &PressEvent| open.update(|o| *o = !*o))

@@ -35,6 +35,7 @@ pub fn button(
             Tone::Destructive => theme().destructive,
         })
         .opacity(move || if enabled() { 1.0_f32 } else { 0.45_f32 })
+        .hover(|s| s.opacity(0.85))
         .active(|s| s.opacity(0.7))
         .on_press(move || {
             if enabled() {
@@ -63,6 +64,8 @@ pub fn text_button(label: impl IntoReactive<SharedString> + Clone, on_press: imp
         .text_size(px(15.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(move || theme().primary)
+        .rounded(move || theme().radius)
+        .hover(|s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.6))
         .on_press(on_press)
 }

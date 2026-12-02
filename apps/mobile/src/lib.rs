@@ -24,6 +24,7 @@ pub mod threads;
 pub mod ui;
 pub mod lifecycle;
 pub mod offline;
+pub mod layout;
 
 use nsh_base::{nav_page, nav_stack, theme};
 use nsh_core::element::desktop::window as app_window;
@@ -111,6 +112,7 @@ fn listen_for_links(store: Store) {
 /// The tabs with pages pushed over them, and the tab bar.
 fn main_view() -> impl IntoElement {
     let store = Store::get();
+    crate::layout::follow(store);
     view()
         .flex_1()
         .child(
@@ -172,13 +174,25 @@ fn home_page() -> NavPage {
                 .flex_1()
                 .child(when(is_mobile, connection_strip))
                 .child(crate::offline::outbox_strip())
-                .child(dynamic(move || match store.tab.get() {
-                    Tab::Inbox => inbox_view().into_element(),
-                    Tab::Threads => threads_view().into_element(),
-                    Tab::Computers => hosts_view().into_element(),
-                    Tab::More => crate::more::more_view().into_element(),
+                .child(dynamic(move || {
+                    if store.layout.get().is_split() {
+                        crate::layout::split_home(tab_content).into_element()
+                    } else {
+                        tab_content()
+                    }
                 })),
         )
+}
+
+/// The current tab's screen.
+fn tab_content() -> AnyElement {
+    let store = Store::get();
+    match store.tab.get() {
+        Tab::Inbox => inbox_view().into_element(),
+        Tab::Threads => threads_view().into_element(),
+        Tab::Computers => hosts_view().into_element(),
+        Tab::More => crate::more::more_view().into_element(),
+    }
 }
 
 fn thread_page(id: u64) -> NavPage {

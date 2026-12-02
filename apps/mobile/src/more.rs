@@ -26,6 +26,7 @@ fn link(label: &'static str, detail: impl Fn() -> String + 'static, route: Route
         .py_3()
         .border_b_1()
         .border_color(move || theme().border)
+        .hover(|s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.7))
         .on_press(move || store.push(route.clone()))
         .child(text(label).flex_1().text_size(px(16.0)).text_color(move || theme().foreground))
