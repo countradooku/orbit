@@ -473,8 +473,8 @@ fn fresh_session_runs_post_in_one_thread_with_a_new_session_each_time() {
         assert_eq!(run.thread, Some(thread), "the same thread");
         assert_eq!(run.summary, "echo: Again Test");
         let timeline = r.o.store.load_timeline(thread).unwrap();
-        let notice = timeline.items().iter().any(|i| matches!(&i.body, ItemBody::Notice { text, .. } if text.starts_with("New session")));
-        assert!(notice, "the thread says a new session started");
+        let divider = timeline.items().iter().any(|i| matches!(&i.body, ItemBody::Lifecycle(Lifecycle::NewSession)));
+        assert!(divider, "the thread says a new session started");
         // Deleting the thread deletes the automation that posts into it.
         r.o.handle_command(Command::DeleteThread { id: thread }).unwrap();
         assert!(r.o.store.automations().get(id).is_none());
