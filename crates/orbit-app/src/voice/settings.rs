@@ -84,6 +84,13 @@ pub fn page(cx: &App) -> SettingPage {
             SettingItem::new("Remove filler words", switch(|p| p.remove_fillers, |p, v| p.remove_fillers = v, true))
                 .description("“Um”, “uh”, “erm” and the like."),
             SettingItem::new("Fix punctuation and capitals", switch(|p| p.tidy, |p, v| p.tidy = v, true)),
+            SettingItem::new("Clean up with a model", switch(|p| p.llm_cleanup, |p, v| p.llm_cleanup = v, false))
+                .description(
+                    "Before the words go in, the model Settings › Source control uses for text tidies them: punctuation, \
+                     mis-hearings, false starts. The transcript (not the audio) goes to that model; if it doesn’t \
+                     answer in a few seconds, the words go in as heard.",
+                )
+                .keywords(["llm", "cleanup", "ai", "polish", "rewrite", "post-processing"]),
         ]),
         SettingGroup::new().title("Microphone").items([
             SettingItem::new("Input", microphone_field(cx, false)).keywords(["microphone", "input", "device", "headset"]),

@@ -34,6 +34,10 @@ pub struct VoicePrefs {
     /// The input used when `microphone` isn't connected (a headset left at
     /// the office); empty falls back to the system default.
     pub backup_microphone: String,
+    /// A model tidies the transcript before it goes in (Settings › Voice).
+    /// Off by default: the words leave this computer for the host's text
+    /// generation model.
+    pub llm_cleanup: bool,
 }
 
 impl Default for VoicePrefs {
@@ -53,6 +57,7 @@ impl Default for VoicePrefs {
             silence_timeout: 30,
             gpu: true,
             unload_minutes: 5,
+            llm_cleanup: false,
         }
     }
 }
