@@ -72,6 +72,9 @@ impl Composer {
                 [] => window.push_notification(Notification::info("Nothing stashed. Write a prompt, then stash it to keep it for later."), cx),
                 [(id, _)] => self.restore_stashed(*id, window, cx),
                 _ => {
+                    if !self.stash_open {
+                        self.close_popups_for(super::Popup::Stash, cx);
+                    }
                     self.stash_open = !self.stash_open;
                     cx.notify();
                 }
@@ -85,6 +88,7 @@ impl Composer {
         if stash.len() >= MAX_STASHED {
             let full = format!("The stash is full: it keeps up to {MAX_STASHED} prompts. Restore or delete one to stash this.");
             window.push_notification(Notification::warning(full), cx);
+            self.close_popups_for(super::Popup::Stash, cx);
             self.stash_open = true;
             cx.notify();
             return;
@@ -148,6 +152,9 @@ impl Composer {
                 .selected(self.stash_open)
                 .tooltip(format!("Stashed prompts ({keys} stashes what you write)"))
                 .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.stash_open {
+                        this.close_popups_for(super::Popup::Stash, cx);
+                    }
                     this.stash_open = !this.stash_open;
                     cx.notify();
                 }))

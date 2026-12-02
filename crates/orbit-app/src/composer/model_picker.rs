@@ -48,7 +48,7 @@ pub(super) enum Rail {
 }
 
 pub(super) struct ModelPicker {
-    open: bool,
+    pub(super) open: bool,
     search: Entity<InputState>,
     /// Index into the rows shown.
     selected: usize,
@@ -183,6 +183,8 @@ impl Composer {
             .find(|p| p.serves(&self.config))
             .map(|p| Rail::Instance(p.instance_id().to_owned()))
             .unwrap_or(Rail::Favourites);
+        // An `@` or `/` list (or the stash) closes first: they never stack.
+        self.close_popups_for(super::Popup::ModelPicker, cx);
         let picker = &mut self.model_picker;
         picker.open = true;
         picker.rail = rail;

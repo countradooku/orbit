@@ -75,6 +75,28 @@ impl Recall {
         self.entries.get(ix + 1).map(String::as_str)
     }
 
+    /// Older prompts came in (a page of earlier turns was loaded):
+    /// `entries` is the whole list again, oldest first. The prompt shown
+    /// keeps its place, so the next step back reaches the new ones.
+    /// Returns whether there are now prompts older than the one shown.
+    pub fn take_older(&mut self, entries: Vec<String>) -> bool {
+        let Some(ix) = self.shown else { return false };
+        let entries = dedup(entries);
+        let (old, new) = (self.entries.len(), entries.len());
+        let shown = self.entries.get(ix);
+        // The earlier page goes before what was held: the prompt shown is as
+        // far from the end as it was. Anything else changed the list, so it
+        // is found by its text, the newest copy.
+        let at = new
+            .checked_sub(old - ix)
+            .filter(|at| entries.get(*at) == shown)
+            .or_else(|| shown.and_then(|p| entries.iter().rposition(|e| e == p)));
+        let Some(at) = at else { return false };
+        self.entries = entries;
+        self.shown = Some(at);
+        at > 0
+    }
+
     pub fn reset(&mut self) {
         self.shown = None;
         self.entries.clear();
@@ -122,6 +144,35 @@ mod tests {
         let mut recall = Recall::default();
         recall.older(prompts);
         assert!(!recall.is_showing("third, edited"));
+    }
+
+    #[test]
+    fn earlier_prompts_paged_in_continue_the_walk() {
+        let loaded = || ["third", "fourth"].map(String::from).to_vec();
+        let mut recall = Recall::default();
+        assert_eq!(recall.older(loaded), Some("fourth"));
+        assert_eq!(recall.older(loaded), Some("third"));
+        assert_eq!(recall.older(loaded), None, "the oldest loaded prompt; earlier turns are still on the host");
+        // A page of earlier turns lands: the walk goes on into it.
+        let all = ["first", "second", "third", "fourth"].map(String::from).to_vec();
+        assert!(recall.take_older(all.clone()));
+        assert!(recall.is_showing("third"), "the prompt shown stays");
+        assert_eq!(recall.older(Vec::new), Some("second"));
+        assert_eq!(recall.older(Vec::new), Some("first"));
+        assert_eq!(recall.newer(), Some("second"));
+        assert_eq!(recall.older(Vec::new), Some("first"));
+        // A page with no new prompts leaves nothing older.
+        assert!(!recall.take_older(all));
+        assert!(recall.is_showing("first"));
+    }
+
+    #[test]
+    fn a_page_ending_in_the_same_prompt_is_one_entry() {
+        let mut recall = Recall::default();
+        recall.older(|| ["same", "last"].map(String::from).to_vec());
+        recall.older(Vec::new);
+        assert!(recall.take_older(["older", "same", "same", "last"].map(String::from).to_vec()));
+        assert_eq!(recall.older(Vec::new), Some("older"));
     }
 
     #[test]
