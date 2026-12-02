@@ -153,6 +153,10 @@ fn thread_sort_key(thread: &Thread, sort: ThreadSort, lifecycle: &ThreadsState) 
 /// `now` is Unix ms: a working thread counts its time.
 fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &gpui_kit::component::Theme, now: u64) -> (String, Hsla) {
     let muted = theme.muted_foreground;
+    // Settled, snoozed or pinned while the host was unreachable.
+    if state.is_waiting_to_sync(thread.id) {
+        return ("Pending · waiting to sync with its host".into(), muted);
+    }
     if let Some(pending) = thread.pending.first() {
         let text = match &pending.request.kind {
             RequestKind::Question { .. } => "Has a question for you".to_owned(),

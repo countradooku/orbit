@@ -268,11 +268,35 @@ impl Changes {
 
 /// Runs kept per automation on the client.
 const KEEP_AUTOMATION_RUNS: usize = 50;
+
+/// A lifecycle patch as the host applies it (settling unpins and wakes).
+fn apply_lifecycle(thread: &mut Thread, patch: &ThreadPatch, now: u64) {
+    if let Some(pinned) = patch.pinned {
+        thread.pinned = pinned;
+    }
+    if let Some(unread) = patch.unread {
+        thread.unread = unread;
+    }
+    if let Some(settled) = patch.settled {
+        thread.settled_ms = if settled { Some(thread.settled_ms.unwrap_or(now)) } else { None };
+        if settled {
+            thread.pinned = false;
+            thread.snoozed_until = None;
+        }
+    }
+    if let Some(snooze) = patch.snooze_until {
+        thread.snoozed_until = snooze;
+    }
+}
 /// Finished workflow runs kept on the client (open ones are all kept).
 const KEEP_WORKFLOW_RUNS: usize = 200;
 
 #[derive(Default)]
 pub struct ClientState {
+    /// Settles, snoozes and pins made while the host was unreachable, in
+    /// order: shown at once (the sidebar marks the rows "Pending") and sent
+    /// when the connection is back ([`Self::take_waiting_to_sync`]).
+    pub waiting_to_sync: Vec<(ThreadId, ThreadPatch)>,
     pub connection: Option<ConnectionStatus>,
     pub projects: Vec<Project>,
     pub threads: HashMap<ThreadId, Thread>,
@@ -628,7 +652,41 @@ impl ClientState {
         for reply in replies {
             reply.resolve();
         }
+        // What waits to sync stays as the user left it until it is sent.
+        for (id, patch) in self.waiting_to_sync.clone() {
+            if let Some(thread) = self.threads.get_mut(&id) {
+                apply_lifecycle(thread, &patch, now_ms());
+            }
+        }
         changes
+    }
+
+    /// Whether `patch` only settles, snoozes, pins or marks a thread: what
+    /// can wait for the connection and show at once.
+    pub fn is_lifecycle_patch(patch: &ThreadPatch) -> bool {
+        patch.title.is_none()
+            && patch.config.is_none()
+            && patch.archived.is_none()
+            && (patch.settled.is_some() || patch.snooze_until.is_some() || patch.pinned.is_some() || patch.unread.is_some())
+    }
+
+    /// Keeps a lifecycle change made while the host is unreachable: the
+    /// thread shows it now, and it is sent on reconnecting.
+    pub fn queue_while_offline(&mut self, thread: ThreadId, patch: ThreadPatch) {
+        if let Some(record) = self.threads.get_mut(&thread) {
+            apply_lifecycle(record, &patch, now_ms());
+        }
+        self.waiting_to_sync.push((thread, patch));
+    }
+
+    /// Whether a change to `thread` waits for the connection.
+    pub fn is_waiting_to_sync(&self, thread: ThreadId) -> bool {
+        self.waiting_to_sync.iter().any(|(t, _)| *t == thread)
+    }
+
+    /// The changes to send now that the host is back, in order.
+    pub fn take_waiting_to_sync(&mut self) -> Vec<(ThreadId, ThreadPatch)> {
+        std::mem::take(&mut self.waiting_to_sync)
     }
 
     fn apply_event(&mut self, event: Event, changes: &mut Changes) {
@@ -936,6 +994,25 @@ mod tests {
 
     fn events(events: Vec<Event>) -> Vec<Update> {
         vec![Update::Events(events.into_iter().map(|event| Envelope { seq: 1, event }).collect())]
+    }
+
+    #[test]
+    fn a_settle_made_offline_shows_at_once_and_waits_to_sync() {
+        let mut state = ClientState::default();
+        let thread = Thread { id: ThreadId(4), pinned: true, ..Default::default() };
+        state.apply(events(vec![Event::ThreadUpserted(Box::new(thread.clone()))]));
+        let settle = ThreadPatch { settled: Some(true), ..Default::default() };
+        assert!(ClientState::is_lifecycle_patch(&settle));
+        assert!(!ClientState::is_lifecycle_patch(&ThreadPatch { title: Some("x".into()), ..Default::default() }));
+        state.queue_while_offline(thread.id, settle.clone());
+        let shown = &state.threads[&thread.id];
+        assert!(shown.settled_ms.is_some() && !shown.pinned, "settled and unpinned at once");
+        assert!(state.is_waiting_to_sync(thread.id));
+        // The host's older record doesn't undo it while it waits.
+        state.apply(events(vec![Event::ThreadUpserted(Box::new(thread.clone()))]));
+        assert!(state.threads[&thread.id].settled_ms.is_some());
+        assert_eq!(state.take_waiting_to_sync(), vec![(thread.id, settle)]);
+        assert!(!state.is_waiting_to_sync(thread.id));
     }
 
     #[test]

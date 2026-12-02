@@ -717,6 +717,9 @@ impl AppState {
     fn on_connection(&mut self, cx: &mut Context<Self>) {
         match &self.active.state.connection {
             Some(ConnectionStatus::Connected) => {
+                if !self.active.state.waiting_to_sync.is_empty() {
+                    self.send_waiting(cx);
+                }
                 if self.active.host.is_some() || self.active.link.is_some() {
                     self.send(Command::Host(HostCommand::AttachUi));
                 }
@@ -925,7 +928,17 @@ impl AppState {
 
     /// Runs a command whose only interesting result is failure; failures are
     /// shown as a notification in `window`.
-    pub fn run(&self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        // Settling, snoozing or pinning while the host is unreachable shows
+        // at once and is sent when the connection is back.
+        if let Command::UpdateThread { id, patch } = &command
+            && self.offline()
+            && ClientState::is_lifecycle_patch(patch)
+        {
+            self.active.state.queue_while_offline(*id, patch.clone());
+            cx.notify();
+            return;
+        }
         let task = self.call(command, cx);
         let window_handle = window.window_handle();
         cx.spawn(async move |_, cx| {
@@ -941,6 +954,25 @@ impl AppState {
 
     pub fn send(&self, command: Command) {
         self.active.backend.send(command);
+    }
+
+    /// The host the window shows is a remote one that can't be reached now.
+    pub fn offline(&self) -> bool {
+        matches!(self.active.backend, Backend::Remote(_)) && matches!(self.active.state.connection, Some(ConnectionStatus::Disconnected { .. }))
+    }
+
+    /// Sends what waited for the connection, in order.
+    fn send_waiting(&mut self, cx: &mut Context<Self>) {
+        for (id, patch) in self.active.state.take_waiting_to_sync() {
+            let task = self.call(Command::UpdateThread { id, patch }, cx);
+            cx.background_spawn(async move {
+                if let Err(e) = task.await {
+                    log::info!("a change made offline didn’t sync: {e}");
+                }
+            })
+            .detach();
+        }
+        cx.notify();
     }
 
     /// Debug builds: edits thread records in place, to show states the
