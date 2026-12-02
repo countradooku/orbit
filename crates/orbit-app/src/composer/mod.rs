@@ -116,6 +116,43 @@ gpui_kit::actions!(
 /// Where keys only a thread's composer has are bound.
 const THREAD_KEYS: &str = "Composer && !draft";
 
+/// A thread dragged from the sidebar: dropped on a composer, it becomes a
+/// thread chip the agent reads (`ContextChip::Thread`).
+#[derive(Clone)]
+pub struct DraggedThread {
+    pub id: ThreadId,
+    pub title: SharedString,
+}
+
+impl DraggedThread {
+    /// What follows the pointer while the thread is dragged.
+    pub fn preview(&self, cx: &mut App) -> Entity<DraggedThreadPreview> {
+        let title = self.title.clone();
+        cx.new(|_| DraggedThreadPreview(title))
+    }
+}
+
+pub struct DraggedThreadPreview(SharedString);
+
+impl Render for DraggedThreadPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .max_w(rems(22.))
+            .px_3()
+            .py_1p5()
+            .gap_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.drag_border)
+            .bg(theme.popover)
+            .shadow_md()
+            .text_sm()
+            .child(Icon::new(Lucide::MessageSquare).xsmall().text_color(theme.muted_foreground))
+            .child(div().truncate().child(self.0.clone()))
+    }
+}
+
 /// The stash key as the user presses it.
 fn stash_keys() -> &'static str {
     crate::actions::platform("⌘S", "Ctrl+S")
@@ -989,6 +1026,15 @@ impl Composer {
         self.open_model_picker(window, cx);
     }
 
+    fn drop_thread(&mut self, dragged: &DraggedThread, window: &mut Window, cx: &mut Context<Self>) {
+        if Some(dragged.id) == self.thread_id() {
+            return; // the agent has its own conversation already
+        }
+        let chip = ContextChip::Thread { id: dragged.id, title: dragged.title.to_string() };
+        self.add_context(chip, window, cx);
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     fn on_stash(&mut self, _: &StashPrompt, window: &mut Window, cx: &mut Context<Self>) {
         self.stash_or_restore(window, cx);
     }
@@ -1693,6 +1739,9 @@ impl Render for Composer {
             .border_color(if composer_focused { theme.ring.opacity(0.55) } else { theme.input })
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_color(cx.theme().drag_border).bg(cx.theme().drop_target))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.drop_paths(paths.paths().to_vec(), window, cx)))
+            // A thread dragged from the sidebar comes along as context.
+            .drag_over::<DraggedThread>(|style, _, _, cx| style.border_color(cx.theme().drag_border).bg(cx.theme().drop_target))
+            .on_drop(cx.listener(|this, dragged: &DraggedThread, window, cx| this.drop_thread(dragged, window, cx)))
             .bg(theme.popover)
             .pt_4()
             .px_4()
