@@ -370,3 +370,291 @@ fn triggers_start_runs_on_time_from_webhooks_and_on_new_issues() {
         assert_eq!(triage[0].reason, "New issue #2");
     });
 }
+
+fn waiting(r: &Rig, id: WorkflowRunId) -> bool {
+    matches!(status(r, id), WorkflowStatus::Waiting(_))
+}
+
+fn answer_with(r: &mut Rig, id: WorkflowRunId, answer: &str, reason: &str, by: &str) -> CommandResult {
+    r.call(WorkflowCommand::AnswerWith { run: id, answer: answer.into(), reason: reason.into(), by: by.into() })
+}
+
+#[test]
+fn a_concurrency_limit_queues_runs_in_order() {
+    run(async || {
+        let flow = "concurrency = 1\n[[step]]\nid = \"gate\"\nask = \"Go?\"\nchoices = [\"Go\"]\n";
+        let mut r = Rig::new(&[("gate", flow)]);
+        let first = r.start("gate", "");
+        r.o.automations.clock = Some(T0 + 1);
+        let second = r.start("gate", "");
+        r.o.automations.clock = Some(T0 + 2);
+        let third = r.start("gate", "");
+        r.pump().await;
+        assert!(waiting(&r, first));
+        // The others wait for room, in the order they came.
+        for id in [second, third] {
+            let run = r.run(id);
+            assert!(crate::workflows::run_queued(&run), "{run:#?}");
+            assert!(run.step("gate").unwrap().error.contains("already runs 1 at once"), "{:?}", run.step("gate"));
+        }
+        r.call(WorkflowCommand::Answer { run: first, answer: "Go".into() }).unwrap();
+        assert_eq!(status(&r, first), WorkflowStatus::Succeeded);
+        assert!(waiting(&r, second), "the oldest queued run goes next");
+        assert!(crate::workflows::run_queued(&r.run(third)));
+        // A cancelled run lets go of its place too.
+        r.call(WorkflowCommand::Cancel { run: second, reason: String::new() }).unwrap();
+        assert!(waiting(&r, third));
+    });
+}
+
+#[test]
+fn a_step_pool_is_held_across_its_section() {
+    run(async || {
+        let flow = "pools = { deploy = 1 }\n\
+            [[step]]\nid = \"build\"\nrun = \"echo built\"\n\
+            [[step]]\nid = \"lock\"\npool = \"deploy\"\nrun = \"echo locked\"\n\
+            [[step]]\nid = \"confirm\"\npool = \"deploy\"\nask = \"Deployed?\"\n\
+            [[step]]\nid = \"after\"\nrun = \"echo after\"\n";
+        let mut r = Rig::new(&[("deploy", flow)]);
+        let a = r.start("deploy", "");
+        r.until("a's question", |r| waiting(r, a)).await;
+        let b = r.start("deploy", "");
+        r.until("b to queue", |r| crate::workflows::run_queued(&r.run(b))).await;
+        assert_eq!(r.run(b).step("build").unwrap().status, StepStatus::Done, "steps outside the pool go ahead");
+        assert!(r.run(b).step("lock").unwrap().error.contains("pool “deploy” is full (1 of 1)"));
+        r.call(WorkflowCommand::Answer { run: a, answer: "yes".into() }).unwrap();
+        r.until("b's question", |r| waiting(r, b)).await;
+        r.until("a's end", |r| status(r, a) == WorkflowStatus::Succeeded).await;
+        // A bad pool name is caught when the file is read.
+        let bad = "[[step]]\nid = \"x\"\npool = \"nope\"\nrun = \"true\"\n";
+        assert!(r.call(WorkflowCommand::Save { name: "bad".into(), source: bad.into() }).unwrap_err().contains("declare it under pools"));
+    });
+}
+
+#[test]
+fn runs_carry_tags_and_subjects_and_questions_carry_kinds_choices_and_links() {
+    use crate::workflows::{Answered, QuestionInfo, RunInfo};
+    run(async || {
+        let flow = r#"
+tags = ["release"]
+subject = "{{input.url}}"
+asks = { approval = "Approvals" }
+input = { url = "string" }
+
+[[step]]
+id = "ship"
+ask = "Ship {{input.url}}?"
+kind = "approval"
+choices = ["Ship", { value = "Hold", description = "Wait for {{input.url}}", require_reason = true }]
+links = [{ label = "Pull request", url = "{{input.url}}" }, { label = "Nothing", url = "{{input.none}}" }]
+"#;
+        let mut r = Rig::new(&[("ship", flow)]);
+        let url = "https://github.com/acme/api/pull/12";
+        let started = r.call(WorkflowCommand::StartWith {
+            workflow: "ship".into(),
+            input: format!(r#"{{"url":"{url}"}}"#),
+            key: String::new(),
+            tags: vec!["nightly".into(), "release".into()],
+            subject: "thread:42".into(),
+        });
+        let Ok(Reply::Workflow(WorkflowReply::Started(id))) = started else { panic!("{started:?}") };
+        let run = r.run(id);
+        let info = RunInfo::of(&run);
+        assert_eq!(info.tags, vec!["release", "nightly"]);
+        assert!(info.concerns("#12") && info.concerns(url) && info.concerns("thread:42"));
+        assert!(!info.concerns("#13"));
+        // The reserved record isn't a step: the question comes first.
+        assert!(waiting(&r, id));
+        let details = QuestionInfo::of(&r.run(id)).unwrap();
+        assert_eq!((details.kind.as_str(), details.kind_label.as_str()), ("approval", "Approvals"));
+        assert_eq!(details.choices[1].description, format!("Wait for {url}"));
+        assert!(details.choices[1].require_reason && !details.choices[0].require_reason);
+        assert_eq!(details.links.len(), 1, "links whose address is empty are left out");
+        assert_eq!(details.links[0].url, url);
+        // Hold needs a reason; the answer records who and when.
+        assert!(answer_with(&mut r, id, "Hold", "", "").unwrap_err().contains("needs a reason"));
+        answer_with(&mut r, id, "hold", "CI is red", "Radu's phone").unwrap();
+        let answered = Answered::of(r.run(id).step("ship").unwrap()).unwrap();
+        assert_eq!(answered.answer, "Hold");
+        assert_eq!(answered.reason, "CI is red");
+        assert_eq!(answered.by, "Radu's phone");
+        assert_eq!(answered.at_ms, T0);
+        assert_eq!(status(&r, id), WorkflowStatus::Succeeded);
+        // Undeclared kinds are caught when the file is read.
+        let bad = "[[step]]\nid = \"x\"\nask = \"?\"\nkind = \"nope\"\n";
+        assert!(r.call(WorkflowCommand::Save { name: "bad".into(), source: bad.into() }).unwrap_err().contains("declare it under asks"));
+    });
+}
+
+#[test]
+fn the_store_is_shared_between_runs_and_signals_wait_for_their_run() {
+    use sonic_rs::JsonValueTrait;
+    run(async || {
+        let writer = "[[step]]\nid = \"remember\"\nset = { last = '{\"version\": \"1.4\"}', note = \"plain text\" }\n";
+        let reader = "[[step]]\nid = \"use\"\nrun = \"echo v{{store.last.version}} {{store.note}}\"\n";
+        let waiter = "[[step]]\nid = \"deploy\"\nwait = \"deploys\"\n\n[[step]]\nid = \"after\"\nrun = \"echo got-{{steps.deploy.payload.env}}\"\n";
+        let mut r = Rig::new(&[("writer", writer), ("reader", reader), ("waiter", waiter)]);
+        let w = r.start("writer", "");
+        r.until("the writer", |r| status(r, w) == WorkflowStatus::Succeeded).await;
+        let read = r.start("reader", "");
+        r.until("the reader", |r| status(r, read) == WorkflowStatus::Succeeded).await;
+        let out = r.output(read, "use");
+        assert_eq!(out.get("stdout").and_then(|v| v.as_str()), Some("v1.4 plain text"));
+        // The CLI's view of the store.
+        match r.call(WorkflowCommand::StoreSet { key: "count".into(), value: "3".into() }) {
+            Ok(Reply::Workflow(WorkflowReply::Store(entries))) => {
+                assert!(entries.contains(&("count".to_owned(), "3".to_owned())));
+                assert!(entries.iter().any(|(k, v)| k == "note" && v == "\"plain text\""));
+            }
+            other => panic!("{other:?}"),
+        }
+        r.call(WorkflowCommand::StoreDelete { key: "count".into() }).unwrap();
+        assert!(r.call(WorkflowCommand::StoreDelete { key: "count".into() }).is_err());
+        assert!(r.call(WorkflowCommand::StoreSet { key: "bad key".into(), value: "1".into() }).is_err());
+        // A signal sent before any run waits is kept for the next one.
+        let sent = r.call(WorkflowCommand::Signal { workflow: "waiter".into(), channel: "deploys".into(), payload: r#"{"env":"staging"}"#.into() });
+        assert!(matches!(sent, Ok(Reply::Text(ref t)) if t.contains("kept")), "{sent:?}");
+        let early = r.start("waiter", "");
+        r.until("the early run", |r| status(r, early) == WorkflowStatus::Succeeded).await;
+        assert_eq!(r.output(early, "after").get("stdout").and_then(|v| v.as_str()), Some("got-staging"));
+        // A run waiting gets the next signal at once.
+        let late = r.start("waiter", "");
+        r.pump().await;
+        assert_eq!(r.run(late).step("deploy").unwrap().status, StepStatus::Waiting);
+        let sent = r.call(WorkflowCommand::Signal { workflow: "waiter".into(), channel: "deploys".into(), payload: r#"{"env":"prod"}"#.into() });
+        assert!(matches!(sent, Ok(Reply::Text(ref t)) if t.contains("Delivered")), "{sent:?}");
+        r.until("the late run", |r| status(r, late) == WorkflowStatus::Succeeded).await;
+        assert_eq!(r.output(late, "after").get("stdout").and_then(|v| v.as_str()), Some("got-prod"));
+        // Buffered signals survive a restart.
+        r.call(WorkflowCommand::Signal { workflow: "waiter".into(), channel: "deploys".into(), payload: "later".into() }).unwrap();
+        let mut r = r.restart(T0 + MIN);
+        let again = r.start("waiter", "");
+        r.until("the run after the restart", |r| status(r, again) == WorkflowStatus::Succeeded).await;
+        assert!(r.call(WorkflowCommand::Signal { workflow: "nope".into(), channel: "x".into(), payload: String::new() }).is_err());
+    });
+}
+
+#[test]
+fn agent_steps_pick_their_agent_model_mode_and_machine() {
+    use sonic_rs::JsonValueTrait;
+    run(async || {
+        let planned = "[[step]]\nid = \"plan\"\nagent = \"plan it\"\nmodel = \"big-model\"\nmode = \"plan\"\n";
+        let unknown = "[[step]]\nid = \"x\"\nagent = \"hi\"\nprovider = \"nobody\"\n";
+        let remote = "[[step]]\nid = \"far\"\nagent = \"build it\"\nhost = \"studio\"\n";
+        let mut r = Rig::new(&[("planned", planned), ("unknown", unknown), ("remote", remote)]);
+        let id = r.start("planned", "");
+        r.until("the agent's thread", |r| r.run(id).step("plan").unwrap().thread.is_some()).await;
+        let thread = r.run(id).step("plan").unwrap().thread.unwrap();
+        let config = r.o.store.thread(thread).unwrap().config.clone();
+        assert_eq!(config.mode, Mode::Plan);
+        assert_eq!(config.model, "big-model");
+        let bad = r.start("unknown", "");
+        r.until("the unknown agent's pause", |r| matches!(status(r, bad), WorkflowStatus::Paused(_))).await;
+        assert!(r.run(bad).step("x").unwrap().error.contains("no agent “nobody”"));
+        // Another machine: without a way to reach it the step says so...
+        let far = r.start("remote", "");
+        r.until("the remote pause", |r| matches!(status(r, far), WorkflowStatus::Paused(_))).await;
+        assert!(r.run(far).step("far").unwrap().error.contains("“studio”"));
+        // ...and with one, the thread runs there and its answer comes back.
+        r.o.delegate = Some(std::sync::Arc::new(EchoDelegate));
+        r.call(WorkflowCommand::Resume { run: far }).unwrap();
+        r.until("the remote step", |r| status(r, far) == WorkflowStatus::Succeeded).await;
+        let out = r.output(far, "far");
+        assert_eq!(out.get("machine").and_then(|v| v.as_str()), Some("studio"));
+        assert_eq!(out.get("text").and_then(|v| v.as_str()), Some("done: build it"));
+        // Options outside agent steps are mistakes.
+        let wrong = "[[step]]\nid = \"x\"\nrun = \"true\"\nmodel = \"m\"\n";
+        assert!(r.call(WorkflowCommand::Save { name: "wrong".into(), source: wrong.into() }).unwrap_err().contains("go with agent"));
+    });
+}
+
+/// A linked machine that answers every task at once.
+struct EchoDelegate;
+
+impl crate::delegate::Delegate for EchoDelegate {
+    fn run_task(&self, task: crate::delegate::DelegateTask) -> crate::delegate::DelegateFuture<crate::delegate::DelegateReply> {
+        Box::pin(async move {
+            Ok(crate::delegate::DelegateReply { machine: task.machine, thread: "thr_remote".into(), text: format!("done: {}", task.prompt) })
+        })
+    }
+
+    fn start_task(&self, task: crate::delegate::DelegateTask) -> crate::delegate::DelegateFuture<crate::delegate::DelegateReply> {
+        self.run_task(task)
+    }
+
+    fn read_thread(&self, _machine: &str, _thread: &str) -> crate::delegate::DelegateFuture<crate::delegate::LinkedThread> {
+        Box::pin(async { Err("not here".into()) })
+    }
+}
+
+#[test]
+fn forge_steps_need_a_project_and_check_their_arguments() {
+    run(async || {
+        let missing = "[[step]]\nid = \"c\"\nforge = \"issue.comment\"\nargs = { issue = \"#1\" }\n";
+        let unknown = "[[step]]\nid = \"c\"\nforge = \"issue.burn\"\n";
+        let mut r = Rig::new(&[]);
+        assert!(r.call(WorkflowCommand::Save { name: "m".into(), source: missing.into() }).unwrap_err().contains("needs args.body"));
+        assert!(r.call(WorkflowCommand::Save { name: "u".into(), source: unknown.into() }).unwrap_err().contains("isn't a forge operation"));
+        let homeless = "[[step]]\nid = \"list\"\nforge = \"issues.list\"\n";
+        r.call(WorkflowCommand::Save { name: "homeless".into(), source: homeless.into() }).unwrap();
+        let id = r.start("homeless", "");
+        r.until("the pause", |r| matches!(status(r, id), WorkflowStatus::Paused(_))).await;
+        assert!(r.run(id).step("list").unwrap().error.contains("need the workflow's project"));
+    });
+}
+
+/// `gh` stood in for by a script: a forge step comments on an issue, opens
+/// another, and both become subjects the run touched.
+#[cfg(unix)]
+#[test]
+fn forge_steps_comment_and_open_issues_through_the_users_gh() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use sonic_rs::JsonValueTrait;
+    run(async || {
+        let mut r = Rig::new(&[]);
+        let repo = r.dir.join("api");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap().status.success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["remote", "add", "origin", "https://github.com/acme/api.git"]);
+        let log = r.dir.join("gh.log");
+        let gh = r.dir.join("gh");
+        let issue = |n: u32| {
+            format!(r#"{{"number":{n},"title":"Issue {n}","state":"OPEN","author":{{"login":"ann"}},"assignees":[],"labels":[],"url":"https://github.com/acme/api/issues/{n}","updatedAt":"2026-11-01T00:00:00Z"}}"#)
+        };
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" >> '{log}'\ncase \"$1 $2\" in\n  'issue comment') cat >> '{log}' ;;\n  'issue create') cat > /dev/null; echo 'https://github.com/acme/api/issues/9' ;;\n  'issue view') if [ \"$3\" = 9 ]; then echo '{nine}'; else echo '{four}'; fi ;;\n  *) echo \"unexpected $*\" >&2; exit 1 ;;\nesac\n",
+            log = log.display(),
+            nine = issue(9),
+            four = issue(4),
+        );
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut settings = r.o.store.settings().clone();
+        settings.advanced.gh_binary = gh.display().to_string();
+        r.o.handle_command(Command::UpdateSettings { settings: Box::new(settings) }).unwrap();
+        r.o.handle_command(Command::AddProject { path: repo.display().to_string() }).unwrap();
+        let repo = std::path::PathBuf::from(&r.o.store.projects()[0].path);
+        let flow = format!(
+            "project = '{}'\n\
+             [[step]]\nid = \"note\"\nforge = \"issue.comment\"\nargs = {{ issue = \"#4\", body = \"Looked at it.\", tracker = \"github\" }}\n\
+             [[step]]\nid = \"open\"\nforge = \"issue.create\"\nargs = {{ title = \"Follow-up\", body = \"After #4\", tracker = \"github\" }}\n",
+            repo.display()
+        );
+        r.call(WorkflowCommand::Save { name: "triage".into(), source: flow }).unwrap();
+        let id = r.start("triage", "");
+        r.until("the forge steps", |r| !status(r, id).is_open()).await;
+        assert_eq!(status(&r, id), WorkflowStatus::Succeeded, "{:#?}", r.run(id));
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("issue comment 4 --body-file - --repo acme/api"), "{calls}");
+        assert!(calls.contains("Looked at it."), "{calls}");
+        assert!(calls.contains("issue create --title Follow-up"), "{calls}");
+        assert_eq!(r.output(id, "open").get("key").and_then(|v| v.as_str()), Some("#9"));
+        let info = crate::workflows::RunInfo::of(&r.run(id));
+        assert!(info.concerns("https://github.com/acme/api/issues/4") && info.concerns("https://github.com/acme/api/issues/9"));
+        assert!(info.subjects.iter().all(|s| !s.primary), "touched, not the run's subject");
+    });
+}

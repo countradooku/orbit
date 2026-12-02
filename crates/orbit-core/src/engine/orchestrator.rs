@@ -204,6 +204,9 @@ pub struct Orchestrator {
     /// Orbit's own agent tools: requests waiting on the user, and who
     /// subagents' requests come from (`engine/agent_tools.rs`).
     pub(crate) agent_tools: super::agent_tools::AgentToolsState,
+    /// Reaches linked machines, when whoever runs the engine installed it
+    /// ([`crate::delegate`]).
+    pub(crate) delegate: Option<std::sync::Arc<dyn crate::delegate::Delegate>>,
 }
 
 pub type CommandResult = Result<Reply, String>;
@@ -295,6 +298,7 @@ impl Orchestrator {
             processes: Default::default(),
             telemetry: Default::default(),
             agent_tools: Default::default(),
+            delegate: None,
         };
         orchestrator.plugins_start();
         orchestrator

@@ -189,6 +189,23 @@ pub enum WorkflowCommand {
     /// Runs, newest first (`workflow`: only its runs). Replies
     /// [`WorkflowReply::Runs`].
     Runs { workflow: String, limit: u32 },
+    /// [`Self::Start`] with tags for filtering and a subject (an issue or
+    /// pull request address, `#12`, `thread:<id>`) the run is about.
+    StartWith { workflow: String, input: String, key: String, tags: Vec<String>, subject: String },
+    /// [`Self::Answer`] with a reason (needed by choices that require one)
+    /// and who answers (a device, `orbit CLI`; empty: "you").
+    AnswerWith { run: WorkflowRunId, answer: String, reason: String, by: String },
+    /// Sends `payload` (JSON, or text) on a workflow's channel: the oldest
+    /// run waiting on it goes on; with none waiting it is kept for 7 days
+    /// for the next one. Replies `Reply::Text` saying which.
+    Signal { workflow: String, channel: String, payload: String },
+    /// The store shared between runs. Replies [`WorkflowReply::Store`].
+    StoreList,
+    /// Sets a key of the store (`value` is JSON, or text). Replies
+    /// [`WorkflowReply::Store`].
+    StoreSet { key: String, value: String },
+    /// Removes a key of the store. Replies [`WorkflowReply::Store`].
+    StoreDelete { key: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -197,4 +214,6 @@ pub enum WorkflowReply {
     Defs(Vec<WorkflowDef>),
     Started(WorkflowRunId),
     Runs(Vec<WorkflowRun>),
+    /// The shared store: keys and their JSON values, by key.
+    Store(Vec<(String, String)>),
 }

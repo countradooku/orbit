@@ -402,6 +402,14 @@ impl IssueTracker for GitLab {
         })
     }
 
+    fn create(&self, title: &str, body: &str) -> BoxFuture<'_, Issue> {
+        let (title, body) = (title.to_owned(), body.to_owned());
+        Box::pin(async move {
+            let out = self.api("POST", &format!("{}/issues", self.project()), &[("title", title), ("description", body)]).await?;
+            Ok(parse_issue(&json::parse(&out.stdout, "issue")?))
+        })
+    }
+
     fn issue(&self, key: &str) -> BoxFuture<'_, IssueDetail> {
         let iid = key.trim_start_matches('#').to_owned();
         Box::pin(async move {

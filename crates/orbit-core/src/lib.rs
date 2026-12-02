@@ -1,6 +1,7 @@
 //! Orbit engine.
 
 pub mod automations;
+pub mod delegate;
 pub mod edits;
 pub mod engine;
 pub mod forge;

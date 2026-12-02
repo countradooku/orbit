@@ -456,6 +456,22 @@ impl IssueTracker for GitHub {
         })
     }
 
+    fn create(&self, title: &str, body: &str) -> BoxFuture<'_, Issue> {
+        let (title, body) = (title.to_owned(), body.to_owned());
+        Box::pin(async move {
+            let out = self.run(self.args(&["issue", "create", "--title", &title, "--body-file", "-"]), Some(body.as_bytes())).await?;
+            // gh prints the new issue's address.
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let url = text.lines().rev().find(|l| l.contains("://")).unwrap_or_default().trim().to_owned();
+            let number = url.rsplit('/').next().unwrap_or_default().to_owned();
+            if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ForgeError::Failed(format!("gh didn't say which issue it opened: {url}")));
+            }
+            let v = self.json(self.args(&["issue", "view", &number, "--json", ISSUE_FIELDS]), "issue").await?;
+            Ok(parse_issue(&v))
+        })
+    }
+
     fn issue(&self, key: &str) -> BoxFuture<'_, IssueDetail> {
         let n = key.trim_start_matches('#').to_owned();
         Box::pin(async move {

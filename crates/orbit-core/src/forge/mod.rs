@@ -203,6 +203,12 @@ pub trait IssueTracker: Send + Sync {
         let kind = self.kind();
         Box::pin(async move { Err(ForgeError::NotConfigured(format!("Orbit can’t change {} issues yet.", kind.label()))) })
     }
+    /// Opens a new issue and returns it.
+    fn create(&self, title: &str, body: &str) -> BoxFuture<'_, Issue> {
+        let _ = (title, body);
+        let kind = self.kind();
+        Box::pin(async move { Err(ForgeError::NotConfigured(format!("Orbit can’t open {} issues yet.", kind.label()))) })
+    }
 }
 
 /// Programs and credentials, read from the settings for each request.
@@ -758,6 +764,26 @@ impl Forge {
         let result = tracker.edit(key, edit).await;
         let mut state = self.state.lock().unwrap();
         state.cache.retain(|k, _| !matches!(k, Key::Issues(t, s, _) | Key::Issue(t, s, _) if *t == kind && *s == scope));
+        result
+    }
+
+    /// Opens an issue on the tracker and drops the cached lists.
+    pub async fn create_issue(
+        &self,
+        config: &ForgeConfig,
+        git: &Git,
+        path: Option<&Path>,
+        kind: TrackerKind,
+        title: &str,
+        body: &str,
+    ) -> Result<Issue, ForgeError> {
+        if title.trim().is_empty() {
+            return Err(ForgeError::NotConfigured("An issue needs a title.".into()));
+        }
+        let (tracker, scope, _) = self.tracker_for(config, git, path, kind).await?;
+        let result = tracker.create(title.trim(), body).await;
+        let mut state = self.state.lock().unwrap();
+        state.cache.retain(|k, _| !matches!(k, Key::Issues(t, s, _) if *t == kind && *s == scope));
         result
     }
 
