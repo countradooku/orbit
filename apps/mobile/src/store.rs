@@ -24,6 +24,8 @@ pub enum Tab {
     Inbox,
     Threads,
     Computers,
+    /// Workflows, usage and the rest.
+    More,
 }
 
 /// A page pushed over the tabs.
@@ -35,6 +37,32 @@ pub enum Route {
     Thread(u64),
     /// Pair another computer.
     Pair,
+    /// A thread's settings: model, options, mode, access.
+    Settings(u64),
+    /// A thread's changes, for review.
+    Review(u64),
+    /// The host's terminals, from a thread.
+    Terminals(u64),
+    /// One terminal, live.
+    Terminal(u64),
+    /// A folder of a thread (`""` is its own).
+    Files(u64, String),
+    /// A file of a thread.
+    File(u64, String),
+    /// Workflow runs, workflows and schedules.
+    Workflows,
+    /// Limits and usage.
+    Usage,
+    /// Pull requests of the projects.
+    PullRequests,
+    /// One pull request: its project and number.
+    PullRequest(u64, u64),
+    /// Issues.
+    Issues,
+    /// One issue: its project, tracker and key.
+    Issue(Option<u64>, String, String),
+    /// A pull request's changed files: its project and number.
+    PullRequestDiff(u64, u64),
 }
 
 /// The open thread's timeline as the app holds it: the rows the core sent,
@@ -80,6 +108,20 @@ pub struct Store {
     pub routes: Signal<Vec<Route>>,
     pub timeline: Signal<TimelineView>,
     pub undo: Signal<Option<UndoOffer>>,
+    /// The open thread's composer.
+    pub composer: Signal<Option<ComposerState>>,
+    /// Threads whose files changed on the host since their diff was read.
+    pub stale_diffs: Signal<Vec<u64>>,
+    /// The terminal shown, and its output not drawn yet.
+    pub attached_terminal: Signal<Option<u64>>,
+    pub terminal_output: Signal<Vec<u8>>,
+    pub terminal_ended: Signal<bool>,
+    /// Bumped when terminals open, end or change program.
+    pub terminals_changed: Signal<u64>,
+    pub workflow_runs: Signal<Vec<WorkflowRunRow>>,
+    pub workflow_defs: Signal<Vec<WorkflowDefRow>>,
+    pub schedules: Signal<Vec<ScheduleRow>>,
+    pub usage: Signal<Vec<AccountRow>>,
 }
 
 impl Store {
@@ -113,6 +155,16 @@ impl Store {
             routes: signal(vec![Route::Home]),
             timeline: signal(TimelineView::default()),
             undo: signal(None),
+            composer: signal(None),
+            stale_diffs: signal(Vec::new()),
+            attached_terminal: signal(None),
+            terminal_output: signal(Vec::new()),
+            terminal_ended: signal(false),
+            terminals_changed: signal(0),
+            workflow_runs: signal(Vec::new()),
+            workflow_defs: signal(Vec::new()),
+            schedules: signal(Vec::new()),
+            usage: signal(Vec::new()),
         };
         match open_core() {
             Ok(core) => {
@@ -188,6 +240,14 @@ impl Store {
         });
 
         let store = *self;
+        let code = core.code_updates();
+        spawn(async move {
+            while let Some(update) = code.next().await {
+                store.apply_code(update);
+            }
+        });
+
+        let store = *self;
         let notices = core.notices();
         spawn(async move {
             while let Some(notice) = notices.next().await {
@@ -233,6 +293,7 @@ impl Store {
             core.close_timeline(previous);
         }
         self.timeline.set(TimelineView { thread: Some(thread), ..Default::default() });
+        self.composer.set(core.composer(thread));
         core.open_timeline(thread);
         let rows = core.timeline_rows(thread, 0, u32::MAX);
         if !rows.is_empty() {
@@ -249,6 +310,7 @@ impl Store {
         }
         if self.timeline.with_untracked(|t| t.thread == Some(thread)) {
             self.timeline.set(TimelineView::default());
+            self.composer.set(None);
         }
     }
 
@@ -292,6 +354,63 @@ impl Store {
             t.has_earlier = diff.has_earlier;
             t.from_cache = diff.from_cache;
         });
+    }
+
+    /// Reads the workflow runs, workflows and schedules again.
+    pub fn refresh_workflows(&self) {
+        if let Some(core) = &self.core() {
+            self.workflow_runs.set(core.workflow_runs());
+            self.workflow_defs.set(core.workflows());
+            self.schedules.set(core.schedules());
+        }
+    }
+
+    /// Reads the accounts' limits again.
+    pub fn refresh_usage(&self) {
+        if let Some(core) = &self.core() {
+            self.usage.set(core.usage_accounts());
+        }
+    }
+
+    /// Shows terminal `term`: its output goes to `terminal_output`.
+    pub fn attach_terminal(&self, term: u64) {
+        self.attached_terminal.set(Some(term));
+        self.terminal_output.set(Vec::new());
+        self.terminal_ended.set(false);
+    }
+
+    pub fn detach_terminal(&self, term: u64) {
+        if self.attached_terminal.get_untracked() == Some(term) {
+            self.attached_terminal.set(None);
+            self.terminal_output.set(Vec::new());
+        }
+    }
+
+    fn apply_code(&self, update: CodeUpdate) {
+        match update {
+            CodeUpdate::Composer(state) if self.timeline.with_untracked(|t| t.thread == Some(state.thread)) => {
+                self.composer.set(Some(state));
+            }
+            CodeUpdate::Workspace { thread }
+                if self.routes.with_untracked(|r| r.contains(&Route::Review(thread)))
+                    && !self.stale_diffs.with_untracked(|s| s.contains(&thread)) =>
+            {
+                self.stale_diffs.update(|s| s.push(thread));
+            }
+            CodeUpdate::TerminalOutput { term, mut data } if self.attached_terminal.get_untracked() == Some(term) => {
+                self.terminal_output.update(|out| out.append(&mut data));
+            }
+            CodeUpdate::TerminalExited { term, .. } => {
+                if self.attached_terminal.get_untracked() == Some(term) {
+                    self.terminal_ended.set(true);
+                }
+                self.terminals_changed.update(|n| *n += 1);
+            }
+            CodeUpdate::Terminals => self.terminals_changed.update(|n| *n += 1),
+            CodeUpdate::Workflows => self.refresh_workflows(),
+            CodeUpdate::Usage => self.refresh_usage(),
+            _ => {}
+        }
     }
 
     fn apply_threads(&self, diff: ThreadListDiff) {

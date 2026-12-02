@@ -8,11 +8,17 @@
 //! and Computers (the paired hosts). Threads open as pages on a native
 //! navigation stack.
 
+pub mod composer;
+pub mod files;
+pub mod forge;
 pub mod hosts;
 pub mod inbox;
+pub mod more;
 pub mod pair;
 pub mod request;
+pub mod review;
 pub mod store;
+pub mod terminal;
 pub mod thread;
 pub mod threads;
 pub mod ui;
@@ -37,13 +43,14 @@ fn native(registry: &mut Registry) {
     registry.register::<App>();
 }
 
-const TABS: [Tab; 3] = [Tab::Inbox, Tab::Threads, Tab::Computers];
+const TABS: [Tab; 4] = [Tab::Inbox, Tab::Threads, Tab::Computers, Tab::More];
 
 fn tab_title(tab: Tab) -> &'static str {
     match tab {
         Tab::Inbox => "Inbox",
         Tab::Threads => "Threads",
         Tab::Computers => "Computers",
+        Tab::More => "More",
     }
 }
 
@@ -110,6 +117,29 @@ fn main_view() -> impl IntoElement {
                         Route::Home => home_page(),
                         Route::Thread(id) => thread_page(id),
                         Route::Pair => pair_page(),
+                        Route::Settings(id) => settings_page(id),
+                        Route::Review(id) => review_page(id),
+                        Route::Terminals(id) => simple_page("Terminals", crate::terminal::terminals_view(id).into_element()),
+                        Route::Terminal(term) => simple_page("Terminal", crate::terminal::terminal_view(term).into_element()),
+                        Route::Workflows => simple_page("Workflows", crate::more::workflows_view().into_element()),
+                        Route::Usage => simple_page("Usage", crate::more::usage_view().into_element()),
+                        Route::PullRequests => simple_page("Pull requests", crate::forge::pull_requests_view().into_element()),
+                        Route::PullRequest(project, number) => {
+                            simple_page(format!("#{number}"), crate::forge::pull_request_view(project, number).into_element())
+                        }
+                        Route::PullRequestDiff(project, number) => {
+                            simple_page(format!("#{number} changes"), crate::review::pr_diff_view(project, number).into_element())
+                        }
+                        Route::Issues => simple_page("Issues", crate::forge::issues_view().into_element()),
+                        Route::Issue(project, tracker, key) => simple_page(key.clone(), crate::forge::issue_view(project, tracker, key).into_element()),
+                        Route::Files(id, path) => {
+                            let title = if path.is_empty() { "Files".to_owned() } else { path.clone() };
+                            simple_page(title, crate::files::folder_view(id, path).into_element())
+                        }
+                        Route::File(id, path) => {
+                            let title = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                            simple_page(title, crate::files::file_view(id, path).into_element())
+                        }
                     };
                     // The user went back natively: drop this page and those above.
                     page.on_dismiss(move || store.truncate(index.get_untracked()))
@@ -138,6 +168,7 @@ fn home_page() -> NavPage {
                     Tab::Inbox => inbox_view().into_element(),
                     Tab::Threads => threads_view().into_element(),
                     Tab::Computers => hosts_view().into_element(),
+                    Tab::More => crate::more::more_view().into_element(),
                 })),
         )
 }
@@ -151,7 +182,42 @@ fn thread_page(id: u64) -> NavPage {
         .title(move || SharedString::from(title()))
         .hides_bottom_bar_when_pushed(true)
         .header(back_header(move || SharedString::from(title())))
-        .child(thread_view(id))
+        .child(view().flex_1().child(thread_tools(id)).child(thread_view(id)).child(crate::composer::composer_bar(id)))
+}
+
+/// The thread's code surfaces, a tap away from its timeline.
+fn thread_tools(id: u64) -> impl IntoElement {
+    let store = Store::get();
+    view()
+        .flex_row()
+        .gap_1()
+        .px_2()
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(text_button("Changes", move || store.push(Route::Review(id))))
+        .child(text_button("Files", move || store.push(Route::Files(id, String::new()))))
+        .child(text_button("Terminal", move || store.push(Route::Terminals(id))))
+}
+
+fn simple_page(title: impl Into<SharedString>, content: AnyElement) -> NavPage {
+    let title: SharedString = title.into();
+    nav_page().title(title.clone()).hides_bottom_bar_when_pushed(true).header(back_header(title)).child(content)
+}
+
+fn review_page(id: u64) -> NavPage {
+    nav_page()
+        .title("Changes")
+        .hides_bottom_bar_when_pushed(true)
+        .header(back_header("Changes"))
+        .child(crate::review::review_view(id))
+}
+
+fn settings_page(id: u64) -> NavPage {
+    nav_page()
+        .title("Thread settings")
+        .hides_bottom_bar_when_pushed(true)
+        .header(back_header("Thread settings"))
+        .child(crate::composer::settings_view(id))
 }
 
 fn pair_page() -> NavPage {
@@ -205,9 +271,11 @@ fn tab_bar() -> impl IntoElement {
                     (nsh_core::platform::Os::Ios, Tab::Inbox) => "tray",
                     (nsh_core::platform::Os::Ios, Tab::Threads) => "bubble.left.and.bubble.right",
                     (nsh_core::platform::Os::Ios, Tab::Computers) => "desktopcomputer",
+                    (nsh_core::platform::Os::Ios, Tab::More) => "ellipsis.circle",
                     (_, Tab::Inbox) => "android:ic_menu_agenda",
                     (_, Tab::Threads) => "android:ic_menu_view",
                     (_, Tab::Computers) => "android:ic_menu_manage",
+                    (_, Tab::More) => "android:ic_menu_more",
                 });
                 if *tab == Tab::Inbox && waiting > 0 { item.badge(waiting.to_string()) } else { item }
             })
@@ -219,7 +287,7 @@ fn tab_bar() -> impl IntoElement {
             .items(items)
             .selected_index(move || TABS.iter().position(|t| *t == store.tab.get()).unwrap_or(0) as u32)
             .hidden(hidden)
-            .on_change(move |index: &u32| store.tab.set(TABS[(*index as usize).min(2)]))
+            .on_change(move |index: &u32| store.tab.set(TABS[(*index as usize).min(TABS.len() - 1)]))
             .into_element()
     } else {
         when(move || !hidden(), move || {

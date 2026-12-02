@@ -43,6 +43,7 @@ apps/mobile (NSH, Rust) ──▶ orbit-mobile ──┬─ ws:// + Noise + devi
   | `timeline_updates()` | `TimelineDiff`s, whose rows the app reads by window | a reset of each open timeline |
   | `inbox_updates()` | `InboxUpdate` (every unanswered request) | the Inbox now |
   | `notices()` | `Notice` (a failed action, to show briefly) | nothing |
+  | `code_updates()` | `CodeUpdate`: an open thread's `ComposerState`, terminal output and exits, and "read again" for terminals, workflows and schedules, usage and a thread's files | the open threads' composers |
 
   Each subscriber has its own bounded buffer. One that falls so far behind
   that its buffer fills gets the whole state again (a reset) in place of its
@@ -64,7 +65,8 @@ apps/mobile (NSH, Rust) ──▶ orbit-mobile ──┬─ ws:// + Noise + devi
 
 Until a computer is paired the app shows **pairing** (`pair.rs`). Then a
 native navigation stack (UINavigationController on iOS, the platform's on
-Android) over three tabs on the system tab bar (`lib.rs`):
+Android) over four tabs on the system tab bar (`lib.rs`): Inbox, Threads,
+Computers and More.
 
 | Screen | What it does |
 | --- | --- |
@@ -72,6 +74,12 @@ Android) over three tabs on the system tab bar (`lib.rs`):
 | **Inbox** (home, `inbox.rs`) | Every unanswered approval, question and plan across the host's threads, oldest first, answered in place; the waiting count is the tab's badge. |
 | Threads (`threads.rs`) | Sections with counts (needs you, working, pinned, active, snoozed, settled), search, All / Needs you / Unread and per-project filters, unread dots and the desktop's status colours. A long press or "More" offers pin, settle / wake, snooze, archive and mark read / unread, each with a five-second Undo. |
 | Thread (`thread.rs`) | The timeline as a virtualized list keyed by row id: Markdown with highlighted code, tables and math (NSH's `TextView`, parsed in Rust), tool rows with command, exit code and output, folded reasoning, subagent and plan cards, inline request cards, the turn-end footer, retry folds with their reason, and "Load earlier turns". Opening a thread marks it read. |
+| Thread tools | Under the thread's title: **Changes**, **Files** and **Terminal**. Under the timeline, the **composer** (`composer.rs`). |
+| Composer (`composer.rs`) | A Markdown message (lists continue and code fences close as on the desktop; Preview), photos and files from the system pickers, chips for the model, its options, mode and access (they open **Thread settings**), the queue (Move up, Edit, Send now, Remove), Stop, then Force stop after four seconds. |
+| Changes (`review.rs`) | The thread's diff (whole thread or uncommitted) as a virtualized list read from the core by row: files, hunks and lines with numbers. Revert a file or a change (a second tap confirms), comment on a line or a file, send the comments to the agent. A pull request's changed files use the same page, read only. |
+| Files (`files.rs`) | The thread's folder, a search by name, a file's text highlighted by its language, images. |
+| Terminal (`terminal.rs`) | The host's terminals and a new one in the thread's folder. NSH's `Terminal` view with the core's `VtGrid` (the desktop's `alacritty_terminal`) as its emulator, a key bar (Esc, Tab, ^C, ^D, ^Z, ^L, arrows) and Watch only. |
+| **More** (`more.rs`, `forge.rs`) | Workflows (the run feed, what needs you first, answer, pause, resume, cancel; workflows to start; schedules with Run now and Pause), Pull requests (filters, checks, conversation, changed files, comment, approve, request changes, merge, close), Issues (GitHub, GitLab, Linear, Jira; triage: comment, label, assign, close, start a thread) and Usage (limit windows, tokens and cost by day, model and project). |
 | Computers (`hosts.rs`) | Each paired computer: what waits there, how it is reached (local network, Tailscale, this device, internet), its key's fingerprint, and for the current one the connection's problem with the fix. Switch, reconnect, forget on this phone, or remove from both (the host forgets the phone too); "Pair another computer". |
 
 A strip under the title says when the host isn't connected and what to do.
@@ -90,6 +98,12 @@ Notices (a failed action) and Undo show as a bar above the tab bar.
 | Thread list | `thread_list()` returns a snapshot; `thread_updates()` sends diffs. Rows carry the section (needs you, working, pinned, active, snoozed, settled), the desktop's status glyph and label, unread state, pending requests and queued messages. Archived threads and side chats are left out. |
 | Thread actions | `act(thread, action)` pins, settles, snoozes, archives or marks a thread and returns the action that undoes it, for Undo. |
 | Requests | `inbox()` and `inbox_updates()`: every unanswered approval, question and plan across the host's threads, as a `RequestCard` with its buttons chosen and labelled by the core. `answer(thread, request, answer)` answers one inline or from the Inbox. |
+| Composer (`composer.rs`) | `composer(thread)` and `CodeUpdate::Composer`: the pickers' choices (installed providers' models, the model's options, mode, access) and the queue. `send`, `edit_queued`, `remove_queued`, `move_queued`, `send_now`, `stop`, `force_stop`, `set_config` (quick changes build on the one not echoed yet), `upload` (a picked file to the host's blob store, at most 25 MB). `markdown::on_change` is the desktop composer's list and fence rules for a field that reports only its text. |
+| Review (`review.rs`) | `load_diff(thread, scope)` and `load_pr_diff(project, number)` parse the patch with `orbit_proto::diff` and keep it; `diff_rows(thread, start, count)` reads a window of flat rows. `revert_file`, `revert_hunk`, `comment_at`, `send_comments`. |
+| Terminal (`terminal.rs`) | `VtGrid` (alacritty_terminal: lines of styled runs, cursor, modes, title / bell / replies), `terminals`, `open_terminal`, `terminal_tail`, `terminal_input`, `resize_terminal`, `close_terminal`, `TermKey` bytes. |
+| Files (`files.rs`) | `list_dir`, `read_file` (text up to 512 KB with its language, images, binary), `find_files`. |
+| Pull requests and issues (`forge.rs`) | `pull_requests`, `pull_request`, `change_pull_request` (comment, approve, request changes, merge, ready, close, reopen), `issues`, `issue`, `change_issue` (comment, labels, assignees, close, reopen), `start_from_issue`. |
+| Workflows and usage (`workflows.rs`, `usage.rs`) | `workflow_runs` (what needs you first), `workflows`, `schedules`, `start_workflow`, `answer_workflow`, `pause_workflow`, `resume_workflow`, `cancel_workflow`, `run_schedule_now`, `pause_schedule`; `usage_accounts`, `refresh_usage`, `usage_summary(days)`. |
 | Timelines | `open_timeline(thread)` asks for the newest turns and `load_earlier` pages older ones. `timeline_rows(thread, start, count)` reads a window. Changes arrive as row inserts and updates by index; a removal or an out-of-order insert becomes a reset. |
 
 ### The encrypted cache (`crates/orbit-mobile/src/cache.rs`)
@@ -189,7 +203,14 @@ turn sharing on in Orbit › Settings › Hosts › Share this computer.
   the cache with the host gone; another key finds an empty cache; switching
   hosts replaces the list; suspend and resume; removing a host; a wrong
   token says why. Unit tests cover the cache, the streams, sections, rows
-  and addresses.
+  and addresses. `crates/orbit-mobile/tests/code.rs` covers the code
+  surfaces against a host in process: the composer's queue, Stop and
+  Force stop, uploads and pickers; a git repository's diff read by window,
+  reverted by hunk and file, and comments that reach the agent; files;
+  a terminal's shell echoing through the grid; workflow runs answered,
+  paused, resumed and cancelled; usage from a finished turn; pull
+  requests and issues against a fake `gh` (`tests/support/fake_gh.rs`,
+  Unix only).
 * **The app, headless** (`apps/mobile/tests/app.rs`, NSH's
   `nsh_testing::Headless`: the real engine without a window): the screens
   against a real host in process whose agents the test plays. Pairing by
@@ -198,7 +219,12 @@ turn sharing on in Orbit › Settings › Hosts › Share this computer.
   looks like; an `orbit://pair` link that opens the app fills the form; the
   Inbox answers a command approval and the agent gets it; pinning a thread
   moves it and Undo puts it back; a thread opens its timeline and goes back;
-  search narrows the list; forgetting the only computer returns to pairing.
+  search narrows the list; forgetting the only computer returns to pairing;
+  the composer continues a list, queues, attaches a picked photo, stops,
+  force-stops and changes the access; Changes shows a diff, sends a
+  comment and reverts a file; Files browses, finds and shows a file; a
+  terminal runs what is typed; More answers a workflow and shows usage;
+  a pull request is commented on and merged and an issue closed.
   The tests draw the tab row the desktops use (the system tab bar is a
   native view the headless driver can't press). Unit tests cover the list's
   sections and filters, the actions offered, retry folds and row diffs.
@@ -228,6 +254,18 @@ signing:
   kept outside the repository, `nsh package --target android` signed with
   it, and an upload to Play Console (or `nsh publish android`) with Play App
   Signing on.
+
+## Not yet on the phone
+
+* **The camera** in the composer: NSH 0.8's pickers offer the photo
+  library and files, not the camera.
+* **Voice**: NSH 0.8 has no speech or microphone API. On-device
+  transcription needs a small Rust nshm on `SFSpeechRecognizer` (iOS,
+  objc2) and `SpeechRecognizer` (Android, JNI); until then the system
+  keyboard's dictation key works in the composer.
+* **Devices** (simulator and emulator streaming) and **Preview** (the
+  localhost tunnel) wait on the host features they show, which the
+  desktop doesn't have yet.
 
 ## Push and the relay
 

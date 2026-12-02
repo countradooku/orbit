@@ -235,7 +235,7 @@ fn a_thread_action_offers_undo_and_a_thread_opens_its_timeline() {
     let mut app = paired_app(&host, data.path());
     app.press("Threads").unwrap();
     wait(&mut app, "Quiet one");
-    app.press("More").unwrap();
+    app.press("label:More for Quiet one").unwrap();
     app.press("Pin").unwrap();
     wait(&mut app, "Pinned “Quiet one”");
     wait(&mut app, "Pinned · 1");
@@ -293,4 +293,280 @@ fn an_orbit_pair_link_that_opens_the_app_fills_the_form() {
     wait(&mut app, "Pair with a computer");
     app.send_url_scheme("orbit://pair?host=127.0.0.1:7841&code=ABCD-EFGH");
     wait(&mut app, "ABCD-EFGH");
+}
+
+/// The agent in `thread` starts a turn and keeps it running.
+fn start_turn(host: &Host, thread: ThreadId) {
+    use crossfire::BlockingTxTrait as _;
+    use orbit_core::provider::AgentEvent;
+    host.session(thread).send((thread, AgentEvent::TurnStarted { prompt: None })).unwrap();
+}
+
+/// `thread`'s items on the host.
+fn host_items(host: &Host, thread: ThreadId) -> Vec<Item> {
+    match call(&host.engine, Command::ReadTimeline { id: thread, after: None, limit: 0 }) {
+        Reply::Timeline { items, .. } => items,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn wait_on_host(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Opens `title` from the Threads tab.
+fn open_thread(app: &mut Headless, title: &str) {
+    app.press("Threads").unwrap();
+    wait(app, title);
+    app.press(&format!("label:{title}")).unwrap();
+}
+
+#[test]
+fn the_composer_continues_lists_queues_stops_and_changes_settings() {
+    let host = Host::start();
+    let busy = thread(&host.engine, "Busy one");
+    start_turn(&host, busy);
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    open_thread(&mut app, "Busy one");
+    wait(&mut app, "Hello from Busy one");
+
+    // A new line in a list starts the next item, as on the desktop.
+    app.type_text("id:composer-input", "- first\n").unwrap();
+    app.type_text("id:composer-input", "second").unwrap();
+    app.press("Send").unwrap();
+    // The turn runs: the message waits in the queue.
+    wait(&mut app, "Queued · 1");
+    wait_on_host("the queued message", || {
+        host_items(&host, busy)
+            .iter()
+            .any(|i| i.status == ItemStatus::Queued && matches!(&i.body, ItemBody::User(m) if m.text == "- first\n- second"))
+    });
+    app.press("Remove").unwrap();
+    app.wait_for_gone("Queued · 1", WAIT).unwrap_or_else(|e| panic!("{e}"));
+
+    // A photo from the system's picker goes with the next message.
+    app.on_pick(|_| vec![nsh_core::picker::PickedFile::new("shot.png", "image/png", nsh_core::ImageData::new(vec![137u8, 80, 78, 71]))]);
+    app.press("Photo").unwrap();
+    wait(&mut app, "shot.png");
+    app.type_text("id:composer-input", "See this").unwrap();
+    app.press("Send").unwrap();
+    wait_on_host("the message with its photo", || {
+        host_items(&host, busy).iter().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == "See this" && m.attachments.len() == 1))
+    });
+
+    // Stop, then Force stop once the agent hasn't stopped for a while.
+    app.press("Stop").unwrap();
+    wait(&mut app, "Force stop");
+    app.press("Force stop").unwrap();
+    app.wait_for_gone("Stop", WAIT).unwrap_or_else(|e| panic!("{e}"));
+
+    // The chips open the thread's settings; the host takes the change.
+    app.press("label:Thread settings").unwrap();
+    wait(&mut app, "Full access");
+    app.press("label:Full access").unwrap();
+    wait(&mut app, "label:Full access, selected");
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git").args(args).current_dir(dir).status().unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+/// A committed git repository as a project on `host`, and a thread titled
+/// `title` in it with one message sent.
+fn project_thread(host: &Host, repo: &std::path::Path, title: &str) -> ThreadId {
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["config", "user.email", "t@t"]);
+    git(repo, &["config", "user.name", "t"]);
+    git(repo, &["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "init"]);
+    let Reply::Project(project) = call(&host.engine, Command::AddProject { path: repo.display().to_string() }) else { panic!() };
+    let Reply::Thread(id) = call(&host.engine, Command::CreateThread { project: Some(project), config: ThreadConfig::default(), worktree: false })
+    else {
+        panic!()
+    };
+    call(&host.engine, Command::UpdateThread { id, patch: ThreadPatch { title: Some(title.into()), ..Default::default() } });
+    call(&host.engine, Command::Send { thread: id, text: format!("Hello from {title}"), attachments: vec![], steer: false });
+    id
+}
+
+#[test]
+fn changes_show_the_diff_take_comments_and_revert_a_file() {
+    let host = Host::start();
+    let repo = tempfile::tempdir().unwrap();
+    let id = project_thread(&host, repo.path(), "Edits");
+    host.finish(id);
+    std::fs::write(repo.path().join("a.txt"), "ONE\ntwo\nthree\n").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    open_thread(&mut app, "Edits");
+    app.press("Changes").unwrap();
+    wait(&mut app, "This thread");
+    // The agent changed nothing; the working tree did.
+    app.press("Uncommitted").unwrap();
+    wait(&mut app, "1 file · +1 −1");
+    wait(&mut app, "+ONE");
+
+    // A comment on the changed line goes to the agent with its quote.
+    app.press("label:1 +ONE").unwrap();
+    wait(&mut app, "Comment on line 1");
+    app.type_text("id:review-comment", "Keep it lowercase.").unwrap();
+    app.press("Add comment").unwrap();
+    app.press("Send 1 comment").unwrap();
+    wait_on_host("the comment", || {
+        host_items(&host, id).iter().any(|i| matches!(&i.body, ItemBody::User(m) if m.text.contains("Keep it lowercase.") && m.text.contains("+ONE")))
+    });
+
+    // Revert asks for a second tap, then the file is as it was.
+    app.press("Revert file").unwrap();
+    app.press("Confirm revert").unwrap();
+    wait(&mut app, "No changes.");
+    assert_eq!(std::fs::read_to_string(repo.path().join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+}
+
+#[test]
+fn files_browse_folders_find_by_name_and_show_highlighted_text() {
+    let host = Host::start();
+    let repo = tempfile::tempdir().unwrap();
+    let id = project_thread(&host, repo.path(), "Browsing");
+    host.finish(id);
+    std::fs::create_dir(repo.path().join("src")).unwrap();
+    std::fs::write(repo.path().join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    open_thread(&mut app, "Browsing");
+    app.press("Files").unwrap();
+    wait(&mut app, "src/");
+    wait(&mut app, "a.txt");
+    app.press("label:src/").unwrap();
+    wait(&mut app, "lib.rs");
+    app.press("label:src/lib.rs").unwrap();
+    app.wait_until("the file's text", WAIT, |s| s.texts().iter().any(|t| t.contains("pub fn answer() -> u32 { 42 }")))
+        .unwrap_or_else(|e| panic!("{e}"));
+    app.press("Back").unwrap();
+    app.press("Back").unwrap();
+    app.type_text("id:file-search", "lib").unwrap();
+    wait(&mut app, "label:src/lib.rs");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_more_tab_answers_a_workflow_and_shows_usage() {
+    use crossfire::BlockingTxTrait as _;
+    use orbit_core::provider::{AgentEvent, TurnOutcome};
+    let host = Host::start();
+    let spender = thread(&host.engine, "Spender");
+    let events = host.session(spender);
+    events.send((spender, AgentEvent::TurnStarted { prompt: None })).unwrap();
+    let usage = Usage { input_tokens: 2000, output_tokens: 500, cost_micros: 120_000, ..Default::default() };
+    events.send((spender, AgentEvent::TurnFinished { outcome: TurnOutcome::Completed, usage, duration_ms: 5 })).unwrap();
+    let gate = "title = \"Gate\"\n\n[[step]]\nid = \"ask\"\nask = \"Ship it?\"\nchoices = [\"Ship\", \"Hold\"]\n";
+    call(&host.engine, Command::Workflow(WorkflowCommand::Save { name: "gate".into(), source: gate.into() }));
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    let Reply::Workflow(WorkflowReply::Started(run)) =
+        call(&host.engine, Command::Workflow(WorkflowCommand::Start { workflow: "gate".into(), input: String::new(), key: String::new() }))
+    else {
+        panic!()
+    };
+
+    app.press("More").unwrap();
+    wait(&mut app, "1 need you");
+    app.press("Workflows").unwrap();
+    wait(&mut app, "Ship it?");
+    app.press("Ship").unwrap();
+    wait_on_host("the answer", || {
+        let Reply::Workflow(WorkflowReply::Runs(runs)) = call(&host.engine, Command::Workflow(WorkflowCommand::Runs { workflow: "gate".into(), limit: 5 }))
+        else {
+            return false;
+        };
+        runs.iter().any(|r| r.id == run && r.status == WorkflowStatus::Succeeded)
+    });
+    wait(&mut app, "succeeded");
+    app.press("Back").unwrap();
+
+    app.press("Usage").unwrap();
+    wait(&mut app, "2.5k tokens · $0.12");
+}
+
+#[cfg(unix)]
+#[path = "../../../crates/orbit-mobile/tests/support/fake_gh.rs"]
+mod fake_gh;
+
+#[cfg(unix)]
+#[test]
+fn pull_requests_merge_and_issues_are_triaged_from_the_phone() {
+    let host = Host::start();
+    let root = tempfile::tempdir().unwrap();
+    let gh = fake_gh::fake_gh(&root.path().join("bin"));
+    let mut settings = host.engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap().settings;
+    settings.advanced.gh_binary = gh.display().to_string();
+    call(&host.engine, Command::UpdateSettings { settings });
+    let repo = root.path().join("widgets");
+    std::fs::create_dir_all(&repo).unwrap();
+    project_thread(&host, &repo, "Widgets");
+    git(&repo, &["remote", "add", "origin", "https://github.com/acme/widgets.git"]);
+    let calls = || std::fs::read_to_string(root.path().join("bin/calls")).unwrap_or_default();
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+
+    app.press("More").unwrap();
+    app.press("Pull requests").unwrap();
+    wait(&mut app, "Make search fast");
+    app.press("label:Make search fast").unwrap();
+    wait(&mut app, "Ready to merge");
+    wait(&mut app, "test · failed");
+    // Its changed files, read only.
+    app.press("Changed files (3)").unwrap();
+    wait(&mut app, "+fn search() {}");
+    app.press("Back").unwrap();
+    app.type_text("id:pr-reply", "Lovely").unwrap();
+    app.press("Comment").unwrap();
+    wait(&mut app, "Commented");
+    // The notice goes after a few seconds; it covers the buttons meanwhile.
+    app.wait_for_gone("Commented", WAIT).unwrap_or_else(|e| panic!("{e}"));
+    app.press("label:Merge").unwrap();
+    wait_on_host("the merge", || calls().contains("pr merge 7 --squash"));
+    assert!(calls().contains("Lovely"));
+    app.press("Back").unwrap();
+    app.press("Back").unwrap();
+
+    app.press("Issues").unwrap();
+    wait(&mut app, "gh skill writes namespaced lock keys for flat installations, breaking skills update");
+    app.press("label:gh skill writes namespaced lock keys for flat installations, breaking skills update").unwrap();
+    wait(&mut app, "Triage");
+    app.press("Close issue").unwrap();
+    wait_on_host("the issue closed", || calls().contains("issue close"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_terminal_opens_in_the_threads_folder_and_runs_what_is_typed() {
+    let host = Host::start();
+    let repo = tempfile::tempdir().unwrap();
+    let id = project_thread(&host, repo.path(), "Shell work");
+    host.finish(id);
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    open_thread(&mut app, "Shell work");
+    app.press("Terminal").unwrap();
+    wait(&mut app, "No terminals are open.");
+    app.press("New terminal").unwrap();
+    wait(&mut app, "Watch only");
+    app.type_text("label:Terminal", "echo hi-$((40+2)) && pwd\n").unwrap();
+    wait(&mut app, "hi-42");
+    // The key bar sends what a phone's keyboard can't.
+    app.press("^C").unwrap();
+    // Back on the list, it is there.
+    app.press("Back").unwrap();
+    wait(&mut app, "New terminal");
+    app.wait_until("the terminal listed", WAIT, |s| s.texts().iter().any(|t| t.contains(" · /") || t.contains("Shell ·") || t.contains("sh ·")))
+        .unwrap_or_else(|e| panic!("{e}"));
 }
