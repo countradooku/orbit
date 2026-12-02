@@ -123,6 +123,10 @@ pub fn looks_like_code(text: &str) -> bool {
 pub const UPDATE_TO_CONNECT: &str =
     "That computer now encrypts its connections. Update Orbit on this device if it’s older, then pair it again.";
 
+/// What a shared host tells a device it doesn't know (never paired, or
+/// removed there). Paired devices recognise it and stop retrying.
+pub const NOT_PAIRED: &str = "This device isn’t paired with that computer, or it was removed there. Pair it again.";
+
 /// The six digits both screens show for one exchange. `channel` is the
 /// encrypted transport's handshake hash ([`crate::noise::Established`]):
 /// someone relaying between two handshakes can't make the digits match.
@@ -308,6 +312,33 @@ pub fn pair(url: &str, code: &str, device: &str, on_verify: impl FnOnce(String))
             url: crate::noise::with_key(base, &crate::noise::to_hex(&remote)),
             fingerprint: crate::noise::fingerprint(&remote),
         })
+    })
+}
+
+/// Asks the host at `url` (with its pinned key) to forget the device
+/// whose token is `token`: removing a host on a phone removes the phone on
+/// the host too. `Ok` once the host forgot it, or when it didn't know it
+/// any more ([`NOT_PAIRED`]); an error when it couldn't be reached or is
+/// too old to do this (then remove the device there by hand). Blocking.
+pub fn unpair(url: &str, token: &str) -> Result<(), String> {
+    let request = crate::host::ControlRequest { token: token.to_owned(), op: "unpair".into(), ..Default::default() };
+    let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    runtime.block_on(async move {
+        let (mut link, channel) = tokio::time::timeout(std::time::Duration::from_secs(10), crate::client::open_raw(url, true))
+            .await
+            .map_err(|_| "The host didn’t answer.".to_owned())??;
+        if channel.is_none() {
+            return Err("The host didn’t encrypt the connection.".into());
+        }
+        link.send(&body).await?;
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), link.next())
+            .await
+            .map_err(|_| "The host didn’t answer.".to_owned())??
+            .ok_or("The host closed the connection.")?;
+        link.close().await;
+        let result: PairResult = serde_json::from_slice(&answer).map_err(|e| e.to_string())?;
+        if result.error.is_empty() || result.error == NOT_PAIRED { Ok(()) } else { Err(result.error) }
     })
 }
 
@@ -598,6 +629,20 @@ mod serve {
             entry.0 += 1;
             let revoked = entry.1.subscribe();
             Some(DeviceGuard { share: self.clone(), device: id, revoked })
+        }
+
+        /// A device asked to be forgotten, proving it with its own token:
+        /// it goes, with its connections. Its id, or `None` when the token
+        /// isn't a paired device's.
+        pub fn unpair(&self, token: &str) -> Option<String> {
+            let mut inner = self.lock();
+            let id = inner.file.device_for(token)?.id.clone();
+            inner.file.devices.retain(|d| d.id != id);
+            if let Some((_, revoked)) = inner.connected.remove(&id) {
+                let _ = revoked.send(true);
+            }
+            self.save(&inner);
+            Some(id)
         }
 
         /// A pairing request: checks the code and waits for the user.
