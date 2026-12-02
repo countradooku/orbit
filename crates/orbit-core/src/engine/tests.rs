@@ -131,6 +131,13 @@ fn fake_launcher() -> Launcher {
                                     finish(&emit);
                                 }
                             }
+                            t if t.starts_with("goal ") => {
+                                let objective = t["goal ".len()..].to_owned();
+                                let goal = Goal { objective, tokens_used: 1_200, ..Default::default() };
+                                emit(AgentEvent::Goal((goal.objective != "clear").then_some(goal)));
+                                emit(AgentEvent::BlockDone { block: block.clone(), kind: BlockKind::Text, text: "on it".into() });
+                                finish(&emit);
+                            }
                             "compact" => {
                                 emit(AgentEvent::Compacting(true));
                                 emit(AgentEvent::Compacting(false));
@@ -1186,6 +1193,22 @@ fn a_clear_can_be_taken_back_until_the_next_message() {
     h.send(id, "after");
     h.wait("the fresh session is used", |h| !is_fresh(h) && h.thread(id).turns == 2);
     assert!(h.engine.call(Command::KeepSession { thread: id }).recv().unwrap().is_err());
+}
+
+#[test]
+fn the_agents_goal_is_live_state_of_the_thread() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "goal all tests pass");
+    let goal = |h: &Harness| h.live.get(&id).and_then(|l| l.goal.clone());
+    h.wait("the goal shows", |h| goal(h).is_some_and(|g| g.objective == "all tests pass" && g.tokens_used == 1_200));
+    // A fresh client gets it in its snapshot.
+    let snapshot = h.engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap();
+    let live = snapshot.live.iter().find(|(t, _)| *t == id).map(|(_, l)| l.goal.clone());
+    assert_eq!(live.flatten().map(|g| g.objective), Some("all tests pass".to_owned()));
+    h.wait("the turn ends", |h| h.thread(id).status == ThreadStatus::Idle);
+    h.send(id, "goal clear");
+    h.wait("the goal is gone", |h| goal(h).is_none() && h.thread(id).turns == 2);
 }
 
 #[test]

@@ -805,6 +805,29 @@ pub fn codex_call(command: &CodexCommand, thread_id: &str) -> (&'static str, Val
     }
 }
 
+/// The goal in a `thread/goal/updated` notification (or a goal command's
+/// answer): `{"goal": {"objective", "status", "tokensUsed", "tokenBudget",
+/// "timeUsedSeconds"}}`. `None` when there is no goal or it has no
+/// objective.
+pub fn goal(json: &str) -> Option<Goal> {
+    let value: Value = sonic_rs::from_str(json).ok()?;
+    let goal = value.get("goal").filter(|g| !g.is_null())?;
+    let objective = goal.get("objective").and_then(|o| o.as_str()).unwrap_or_default().trim().to_owned();
+    if objective.is_empty() {
+        return None;
+    }
+    let number = |key: &str| goal.get(key).and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n.max(0) as u64)));
+    Some(Goal {
+        objective,
+        status: goal.get("status").and_then(|s| s.as_str()).and_then(GoalStatus::parse).unwrap_or_default(),
+        tokens_used: number("tokensUsed").unwrap_or(0),
+        token_budget: number("tokenBudget"),
+        time_used_secs: number("timeUsedSeconds").unwrap_or(0),
+        checks: 0,
+        last_check: None,
+    })
+}
+
 /// What the thread says once Codex answered a command.
 pub fn command_done(command: &CodexCommand, response: &str) -> String {
     let goal = || {
@@ -845,6 +868,19 @@ pub fn command_failed(command: &CodexCommand, code: i64, message: &str, method_n
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goal_notifications_carry_status_and_what_it_used() {
+        let updated = r#"{"threadId":"t","goal":{"objective":" ship it ","status":"budgetLimited","tokensUsed":120000,"tokenBudget":100000,"timeUsedSeconds":610}}"#;
+        let goal = super::goal(updated).unwrap();
+        assert_eq!(goal.objective, "ship it");
+        assert_eq!(goal.status, GoalStatus::BudgetLimited);
+        assert_eq!((goal.tokens_used, goal.token_budget, goal.time_used_secs), (120_000, Some(100_000), 610));
+        assert_eq!(super::goal(r#"{"goal":null}"#), None);
+        assert_eq!(super::goal(r#"{"goal":{"objective":"","status":"active"}}"#), None);
+        let paused = super::goal(r#"{"goal":{"objective":"x","status":"paused","tokenBudget":null}}"#).unwrap();
+        assert_eq!((paused.status, paused.token_budget), (GoalStatus::Paused, None));
+    }
 
     #[test]
     fn goal_and_feedback_are_commands_only_at_the_start() {

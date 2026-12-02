@@ -173,6 +173,46 @@ pub(super) fn trouble_for(providers: &[ProviderInfo], config: &ThreadConfig) -> 
     }
 }
 
+/// A goal's banner title, and what it used so far ("120k / 200k tokens ·
+/// 12 min · 3 checks"), as T3 Code words them. An active goal while the
+/// agent is idle is only "set".
+pub(super) fn goal_presentation(goal: &Goal, working: bool) -> (&'static str, Option<String>) {
+    let title = match goal.status {
+        GoalStatus::Active if !working => "Goal set",
+        GoalStatus::Active => "Pursuing goal",
+        GoalStatus::Paused => "Goal paused",
+        GoalStatus::Blocked => "Goal blocked",
+        GoalStatus::UsageLimited => "Goal hit a usage limit",
+        GoalStatus::BudgetLimited => "Goal reached its token budget",
+        GoalStatus::Complete => "Goal complete",
+    };
+    let mut usage = Vec::new();
+    if goal.tokens_used > 0 {
+        usage.push(match goal.token_budget {
+            Some(budget) => format!("{} / {} tokens", goal_tokens(goal.tokens_used), goal_tokens(budget)),
+            None => format!("{} tokens", goal_tokens(goal.tokens_used)),
+        });
+    }
+    if goal.time_used_secs >= 60 {
+        let minutes = goal.time_used_secs / 60;
+        usage.push(if minutes >= 60 { format!("{} h {} min", minutes / 60, minutes % 60) } else { format!("{minutes} min") });
+    }
+    match goal.checks {
+        0 => {}
+        1 => usage.push("1 check".into()),
+        n => usage.push(format!("{n} checks")),
+    }
+    (title, (!usage.is_empty()).then(|| usage.join(" · ")))
+}
+
+fn goal_tokens(tokens: u64) -> String {
+    match tokens {
+        t if t < 1_000 => t.to_string(),
+        t if t < 1_000_000 => format!("{}k", (t as f64 / 1_000.0).round() as u64),
+        t => format!("{:.1}M", t as f64 / 1_000_000.0),
+    }
+}
+
 /// What the host update banner says under its title.
 fn host_update_detail() -> String {
     let this = crate::update::VERSION;
@@ -242,10 +282,54 @@ impl Composer {
         out.extend(self.agent_banner(cx));
         out.extend(self.usage_banner(cx));
         out.extend(self.fresh_session_banner(cx));
+        out.extend(self.goal_banner(cx));
         out.extend(self.host_update_banner(cx));
         out.extend(self.balance_update_banner(cx));
         out.extend(self.clone_banners(cx));
         out
+    }
+
+    /// The goal the agent works toward (`/goal`): where it stands, what it
+    /// used, and Resume when it stopped short.
+    fn goal_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let thread = self.thread_id()?;
+        let goal = self.app.read(cx).state().live.get(&thread).and_then(|l| l.goal.clone())?;
+        let (title, usage) = goal_presentation(&goal, self.running);
+        let theme = cx.theme().clone();
+        let color = match goal.status {
+            GoalStatus::Active => theme.info,
+            GoalStatus::Complete => theme.success,
+            GoalStatus::Paused => theme.muted_foreground,
+            GoalStatus::Blocked | GoalStatus::UsageLimited | GoalStatus::BudgetLimited => theme.warning,
+        };
+        let mut detail = goal.objective.clone();
+        if let Some(usage) = usage {
+            detail = format!("{detail} · {usage}");
+        }
+        if let Some(missing) = goal.last_check.as_deref().filter(|_| goal.status == GoalStatus::Active) {
+            detail = format!("{detail}\nLast check: {missing}");
+        }
+        let resume = goal.status.resumable().then(|| {
+            Button::new("goal-resume")
+                .small()
+                .outline()
+                .icon(Lucide::Play)
+                .label("Resume")
+                .tooltip("Sends /goal resume: the agent carries on toward it")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let command = Command::Send { thread, text: "/goal resume".into(), attachments: Vec::new(), steer: false };
+                    this.app.update(cx, |app, cx| app.run(command, window, cx));
+                }))
+                .into_any_element()
+        });
+        let key = format!("goal-{}-{:?}", thread.0, goal.status);
+        Some(
+            Banner::new(SharedString::from(key), Icon::new(Lucide::Crosshair), color)
+                .title(title)
+                .detail(detail)
+                .actions(resume)
+                .into_any_element(),
+        )
     }
 
     /// Whether the banner `key` was put away (Dismiss).
@@ -554,7 +638,17 @@ impl Composer {
 mod tests {
     use orbit_proto::*;
 
-    use super::{AgentTrouble, agent_trouble, balanced_behind, retry_request, trouble_for, usage_warning};
+    use super::{AgentTrouble, agent_trouble, balanced_behind, goal_presentation, retry_request, trouble_for, usage_warning};
+
+    #[test]
+    fn a_goal_says_where_it_stands_and_what_it_used() {
+        let goal = Goal { objective: "x".into(), status: GoalStatus::Active, tokens_used: 120_400, token_budget: Some(200_000), time_used_secs: 3_900, checks: 3, last_check: None };
+        assert_eq!(goal_presentation(&goal, true), ("Pursuing goal", Some("120k / 200k tokens · 1 h 5 min · 3 checks".into())));
+        assert_eq!(goal_presentation(&goal, false).0, "Goal set", "active while idle");
+        let bare = Goal { objective: "x".into(), status: GoalStatus::BudgetLimited, time_used_secs: 59, ..Default::default() };
+        assert_eq!(goal_presentation(&bare, false), ("Goal reached its token budget", None));
+        assert!(GoalStatus::Paused.resumable() && !GoalStatus::Complete.resumable() && !GoalStatus::Active.resumable());
+    }
 
     #[test]
     fn the_balance_banner_names_machines_balancing_can_pick_that_are_behind() {

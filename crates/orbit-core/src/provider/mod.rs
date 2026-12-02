@@ -354,6 +354,9 @@ pub enum AgentEvent {
     /// and after in tokens (0 when not reported), and whether it did so on
     /// its own. Becomes a [`Lifecycle::Compacted`] row.
     Compacted { before: u64, after: u64, auto: bool },
+    /// The goal the agent works toward across turns (`/goal`) changed;
+    /// `None`: there is none now. Shown above the composer.
+    Goal(Option<Goal>),
 }
 
 /// The engine's handle on one running session.

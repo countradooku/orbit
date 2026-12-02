@@ -125,6 +125,8 @@ pub(crate) struct Runtime {
     /// ended (none when there was none) and its notice, so
     /// [`Command::KeepSession`] can take them back.
     pub(crate) cleared: Option<(Option<String>, ItemId)>,
+    /// The goal the agent last said it works toward (`/goal`).
+    pub(crate) goal: Option<Goal>,
 }
 
 pub struct Orchestrator {
@@ -2114,6 +2116,13 @@ impl Orchestrator {
             }
             // Live state only (`status_on_agent`).
             AgentEvent::Compacting(_) => {}
+            AgentEvent::Goal(goal) => {
+                let runtime = self.runtimes.entry(thread_id).or_default();
+                if runtime.goal != goal {
+                    runtime.goal = goal;
+                    self.publish_live(thread_id);
+                }
+            }
             AgentEvent::Checkpoint { provider_message } => {
                 if let Some(t) = self.runtimes.get_mut(&thread_id).and_then(|r| r.turn.as_mut()) {
                     t.cursor = Some(provider_message);
