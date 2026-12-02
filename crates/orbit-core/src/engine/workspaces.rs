@@ -194,6 +194,14 @@ impl Orchestrator {
             WorkspaceCommand::IgnoredFiles { project } => self.ignored_files(project),
             WorkspaceCommand::FindSessions { t3_database } => self.find_sessions(t3_database),
             WorkspaceCommand::ImportSessions { sessions } => self.import_sessions(sessions),
+            WorkspaceCommand::ReadBytes { root, path, offset, max_bytes } => self.blocking(root, move |dir| {
+                fs::read_bytes(&dir, &path, offset, max_bytes)
+                    .map(|(data, size, modified_ms)| WorkspaceReply::Bytes { data, size, modified_ms })
+            }),
+            WorkspaceCommand::SaveFile { root, path, text, expected_modified_ms } => self.blocking(root, move |dir| {
+                fs::write_file(&dir, &path, &text, expected_modified_ms)
+                    .map(|(size, modified_ms)| WorkspaceReply::FileSaved { size, modified_ms })
+            }),
         }
     }
 

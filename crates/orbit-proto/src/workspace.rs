@@ -1,6 +1,7 @@
 //! Workspaces: what a project is set up with (scripts, run targets, shared
 //! files, environment, ports), the live git status of every checkout, and
-//! read-only access to the files of a project or a thread's worktree.
+//! access to the files of a project or a thread's worktree (read, and
+//! written back by the file viewer, never outside the root).
 //!
 //! A project's configuration is its own record ([`ProjectConfig`]), logged
 //! as [`crate::Event::ProjectConfigChanged`], so the logged [`crate::Project`]
@@ -24,6 +25,11 @@ pub const MAX_READ_TEXT: u32 = 8 * 1024 * 1024;
 pub const MAX_READ_IMAGE: u32 = 16 * 1024 * 1024;
 /// Entries one [`WorkspaceCommand::ListDir`] returns at most.
 pub const MAX_DIR_ENTRIES: usize = 5_000;
+/// The most bytes one [`WorkspaceCommand::ReadBytes`] returns: archives
+/// are browsed up to this size, and larger files are read in parts.
+pub const MAX_READ_BYTES: u32 = 64 * 1024 * 1024;
+/// The longest text [`WorkspaceCommand::SaveFile`] writes.
+pub const MAX_WRITE_TEXT: usize = 16 * 1024 * 1024;
 /// The name a worktree's setup script runs under, as a [`TargetRun`] beside
 /// the project's own targets: its output and exit code show in the thread's
 /// terminal dock. No project target may take this name.
@@ -227,14 +233,17 @@ pub enum FileBody {
 }
 
 /// One entry of a folder, as [`WorkspaceCommand::ListDir`] lists it:
-/// ignored files and `.git` are left out.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+/// `.git` is left out; ignored files are listed and marked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
 pub struct DirEntry {
     pub name: String,
     pub is_dir: bool,
     /// Bytes, for files.
     pub size: u64,
+    /// Git (or `.ignore`) ignores it: the tree shows it dimmed and never
+    /// opens it on its own.
+    pub ignored: bool,
 }
 
 /// An instruction file an agent working in the folder reads.
@@ -326,8 +335,8 @@ pub enum WorkspaceCommand {
     /// [`MAX_READ_TEXT`]), images whole, anything else as binary. Paths
     /// that leave the root are refused. Replies [`WorkspaceReply::File`].
     ReadFile { root: WorkspaceRoot, path: String, max_bytes: u32 },
-    /// A folder's entries (`""` is the root), folders first, ignored files
-    /// left out. Replies [`WorkspaceReply::Dir`].
+    /// A folder's entries (`""` is the root), folders first, ignored ones
+    /// marked [`DirEntry::ignored`]. Replies [`WorkspaceReply::Dir`].
     ListDir { root: WorkspaceRoot, path: String },
     /// The checkout's status now. Replies [`WorkspaceReply::Status`].
     Status { root: WorkspaceRoot },
@@ -442,6 +451,18 @@ pub enum WorkspaceCommand {
     /// session, which its first turn forks (the original is never written
     /// to). Replies [`WorkspaceReply::ImportedThreads`].
     ImportSessions { sessions: Vec<FoundSession> },
+    /// Up to `max_bytes` (at most [`MAX_READ_BYTES`]) of a file under the
+    /// root from `offset`, as they are: what previews of archives,
+    /// documents, fonts and audio read, and how a large text file is read
+    /// whole, in parts. `max_bytes` 0 only answers the size and the time it
+    /// was changed. Replies [`WorkspaceReply::Bytes`].
+    ReadBytes { root: WorkspaceRoot, path: String, offset: u64, max_bytes: u32 },
+    /// Writes `text` over an existing file under the root (the file
+    /// viewer's Save). With `expected_modified_ms`, refused when the file
+    /// changed on disk since it was read at that time, so an agent's edit is
+    /// never lost under the reader's; the error starts with
+    /// [`CHANGED_ON_DISK`]. Replies [`WorkspaceReply::FileSaved`].
+    SaveFile { root: WorkspaceRoot, path: String, text: String, expected_modified_ms: Option<u64> },
 }
 
 /// A clone that printed nothing new for this long is reported stalled.
@@ -557,6 +578,10 @@ pub const MAX_TRACKED_FOLDERS: usize = 128;
 /// Messages of an imported conversation copied into its thread (the rest
 /// stay in the agent's own files, which the forked session reads).
 pub const IMPORTED_MESSAGES: usize = 200;
+
+/// How a refused [`WorkspaceCommand::SaveFile`]'s error starts when the
+/// file changed on disk since it was read.
+pub const CHANGED_ON_DISK: &str = "Changed on disk";
 
 /// Why `name` can’t be a new project’s folder, if it can’t: what
 /// [`WorkspaceCommand::NewProject`] refuses, for the dialog to say first.
@@ -722,6 +747,11 @@ pub enum WorkspaceReply {
     Sessions(Vec<FoundSession>),
     /// The threads made, in the order the sessions were given.
     ImportedThreads(Vec<ThreadId>),
+    /// Bytes of a file ([`WorkspaceCommand::ReadBytes`]): `data` starts at
+    /// the offset asked for; `size` is the whole file's.
+    Bytes { data: Vec<u8>, size: u64, modified_ms: u64 },
+    /// A file written ([`WorkspaceCommand::SaveFile`]), as it is now.
+    FileSaved { size: u64, modified_ms: u64 },
 }
 
 /// Replaces `$PORT` / `${PORT}` in a target's address with the worktree's
@@ -857,6 +887,26 @@ mod tests {
             max_bytes: 0,
         });
         assert_eq!(decode::<crate::Command>(&encode(&command)).unwrap(), command);
+        for command in [
+            WorkspaceCommand::ReadBytes { root: WorkspaceRoot::Thread(ThreadId(9)), path: "a.zip".into(), offset: 4, max_bytes: 9 },
+            WorkspaceCommand::SaveFile {
+                root: WorkspaceRoot::Project(ProjectId(2)),
+                path: "src/lib.rs".into(),
+                text: "pub fn a() {}\n".into(),
+                expected_modified_ms: Some(7),
+            },
+        ] {
+            let command = crate::Command::Workspace(command);
+            assert_eq!(decode::<crate::Command>(&encode(&command)).unwrap(), command);
+        }
+        for reply in [
+            WorkspaceReply::Bytes { data: vec![1, 2, 3], size: 10, modified_ms: 5 },
+            WorkspaceReply::FileSaved { size: 3, modified_ms: 6 },
+            WorkspaceReply::Dir(vec![DirEntry { name: "node_modules".into(), is_dir: true, size: 0, ignored: true }]),
+        ] {
+            let reply = crate::Reply::Workspace(reply);
+            assert_eq!(decode::<crate::Reply>(&encode(&reply)).unwrap(), reply);
+        }
         let event = crate::Event::ProjectConfigChanged {
             project: ProjectId(3),
             config: Box::new(ProjectConfig {

@@ -124,6 +124,53 @@ fn files_are_read_and_listed_inside_the_workspace_only() {
 }
 
 #[test]
+fn the_file_viewer_reads_bytes_and_saves_without_losing_an_agents_edit() {
+    let outer = tempfile::tempdir().unwrap();
+    let folder = outer.path().join("app");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(".gitignore"), "dist/\n").unwrap();
+    std::fs::create_dir_all(folder.join("dist")).unwrap();
+    std::fs::write(folder.join("notes.md"), "# Notes\n").unwrap();
+    std::fs::write(outer.path().join("secret.txt"), "no").unwrap();
+    let h = Harness::new();
+    let root = WorkspaceRoot::Project(add_project(&h, &folder));
+
+    // Ignored folders are listed, marked.
+    let Ok(WorkspaceReply::Dir(entries)) = workspace(&h, WorkspaceCommand::ListDir { root, path: String::new() }) else { panic!() };
+    let dist = entries.iter().find(|e| e.name == "dist").expect("ignored folders are listed");
+    assert!(dist.ignored && dist.is_dir);
+    assert!(!entries.iter().find(|e| e.name == "notes.md").unwrap().ignored);
+
+    let Ok(WorkspaceReply::Bytes { data, size, modified_ms }) =
+        workspace(&h, WorkspaceCommand::ReadBytes { root, path: "notes.md".into(), offset: 2, max_bytes: 5 })
+    else {
+        panic!()
+    };
+    assert_eq!((data.as_slice(), size), (&b"Notes"[..], 8));
+    let refused = workspace(&h, WorkspaceCommand::ReadBytes { root, path: "../secret.txt".into(), offset: 0, max_bytes: 9 });
+    assert!(refused.unwrap_err().contains("outside"));
+
+    let save = |text: &str, expected: Option<u64>| {
+        workspace(&h, WorkspaceCommand::SaveFile { root, path: "notes.md".into(), text: text.into(), expected_modified_ms: expected })
+    };
+    let Ok(WorkspaceReply::FileSaved { size, modified_ms: saved }) = save("# Notes\nmore\n", Some(modified_ms)) else { panic!() };
+    assert_eq!(size, 13);
+    assert_eq!(std::fs::read_to_string(folder.join("notes.md")).unwrap(), "# Notes\nmore\n");
+    // The reader's copy is older than what is on disk now: refused, kept.
+    let refused = save("mine", Some(saved.saturating_sub(10_000))).unwrap_err();
+    assert!(refused.starts_with(CHANGED_ON_DISK), "{refused}");
+    assert_eq!(std::fs::read_to_string(folder.join("notes.md")).unwrap(), "# Notes\nmore\n");
+    let outside = workspace(&h, WorkspaceCommand::SaveFile {
+        root,
+        path: "../secret.txt".into(),
+        text: "yes".into(),
+        expected_modified_ms: None,
+    });
+    assert!(outside.unwrap_err().contains("outside"));
+    assert_eq!(std::fs::read_to_string(outer.path().join("secret.txt")).unwrap(), "no");
+}
+
+#[test]
 fn project_rows_get_live_git_status_without_polling() {
     let repo = tempfile::tempdir().unwrap();
     init_repo(repo.path());

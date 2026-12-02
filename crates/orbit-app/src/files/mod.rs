@@ -1,11 +1,16 @@
 //! Files: a thread's worktree as a tree beside the conversation, a viewer
 //! for what is in it, quick open, and opening things in the user's tools.
 //!
-//! * The tree lists folders as they are opened (one ignore-aware listing
-//!   each, read by the engine), marks what the thread changed, and follows
-//!   the agent: a burst of file changes refreshes the open folders once.
-//! * A file opens in the viewer to its left: highlighted code, rendered
-//!   Markdown, images and CSV tables (see [`viewer`]).
+//! * The tree lists folders as they are opened (one listing each, read by
+//!   the engine), marks what the thread changed, shows ignored entries
+//!   (`node_modules`, build output) dimmed, and follows the agent: a burst
+//!   of file changes refreshes the open folders once. Refresh lists them
+//!   again on demand.
+//! * Search files filters the tree to the paths that match (the engine's
+//!   file index, ranked), with their folders open.
+//! * A file opens in the viewer to its left, to read or edit: highlighted
+//!   code, rendered documents, PDFs, archives and more (see [`viewer`] and
+//!   [`preview`]).
 //! * `mod-p` finds a file by name with the engine's file index
 //!   ([`quick_open`]); `mod-shift-e` shows or hides the tree.
 //! * Dragging a file onto the composer mentions it; the context menu opens
@@ -15,6 +20,7 @@
 
 pub mod editor;
 mod quick_open;
+pub mod preview;
 pub mod viewer;
 
 use std::collections::{HashMap, HashSet};
@@ -23,11 +29,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::tree::{TreeEntry, TreeEvent, TreeItem, TreeState, tree};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
@@ -48,6 +55,10 @@ gpui_kit::actions!(
 
 /// How long the tree waits after a change before listing again.
 const REFRESH_DELAY: Duration = Duration::from_millis(250);
+/// How long typing in Search files pauses before the search runs.
+const SEARCH_DELAY: Duration = Duration::from_millis(120);
+/// Paths Search files shows at most.
+const SEARCH_LIMIT: u32 = 200;
 
 pub fn init(cx: &mut App) {
     editor::init(cx);
@@ -89,6 +100,32 @@ impl Render for DragPreview {
 pub enum FilesEvent {
     /// Mention a path in the thread's composer.
     Mention(String),
+    /// Open a file (absolute path) in the preview browser.
+    OpenInBrowser(String),
+    /// A comment on lines of a file, for the composer as a chip.
+    Comment { path: String, line: Option<u32>, quote: String, comment: String },
+    /// The panel opened by itself (a file opened from elsewhere): lay it out.
+    Shown,
+}
+
+/// Each open thread's files panel, so other views (the review sheet) can
+/// open a file in it.
+#[derive(Default)]
+struct ThreadFiles(HashMap<ThreadId, WeakEntity<FilesDock>>);
+
+impl Global for ThreadFiles {}
+
+/// Opens `path` (relative to the thread's workspace) in `thread`'s file
+/// viewer at `line`. Returns whether that thread's view is open to show it.
+pub fn open_in_viewer(thread: ThreadId, path: &str, line: Option<u32>, window: &mut Window, cx: &mut App) -> bool {
+    let Some(dock) = cx.try_global::<ThreadFiles>().and_then(|f| f.0.get(&thread)).and_then(|d| d.upgrade()) else {
+        return false;
+    };
+    dock.update(cx, |dock, cx| {
+        dock.open_file(path, line, window, cx);
+        cx.emit(FilesEvent::Shown);
+    });
+    true
 }
 
 /// The icon of a file by its kind, or of a folder.
@@ -117,6 +154,23 @@ pub fn file_icon(path: &str, is_dir: bool, open: bool) -> Icon {
 struct Marks {
     files: HashMap<String, ChangeKind>,
     folders: HashSet<String>,
+    /// Ignored entries (dimmed), and everything under an ignored folder.
+    ignored: HashSet<String>,
+}
+
+impl Marks {
+    fn is_ignored(&self, path: &str) -> bool {
+        let mut at = path;
+        loop {
+            if self.ignored.contains(at) {
+                return true;
+            }
+            match at.rsplit_once('/') {
+                Some((parent, _)) => at = parent,
+                None => return false,
+            }
+        }
+    }
 }
 
 impl Marks {
@@ -153,6 +207,10 @@ pub struct FilesDock {
     /// Files opened lately, newest first (quick open's empty query).
     recent: Vec<String>,
     refresh: Task<()>,
+    search: Entity<InputState>,
+    /// The search's matches, for the query typed; `None` while none is.
+    found: Option<(String, Vec<FileMatch>)>,
+    searching: Task<()>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -160,9 +218,19 @@ pub struct FilesDock {
 impl EventEmitter<FilesEvent> for FilesDock {}
 
 impl FilesDock {
-    pub fn new(app: Entity<AppState>, thread: ThreadId, cx: &mut Context<Self>) -> Self {
+    pub fn new(app: Entity<AppState>, thread: ThreadId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let tree = cx.new(|cx| TreeState::new(cx));
+        let me = cx.entity().downgrade();
+        let files = cx.default_global::<ThreadFiles>();
+        files.0.retain(|_, d| d.upgrade().is_some());
+        files.0.insert(thread, me);
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search files").clean_on_escape());
         let subscriptions = vec![
+            cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    this.search_changed(cx);
+                }
+            }),
             cx.subscribe(&tree, |this, _, event: &TreeEvent, cx| match event {
                 TreeEvent::Expanded(id) => {
                     if let Some(path) = id.strip_prefix("d:") {
@@ -199,6 +267,9 @@ impl FilesDock {
             split: cx.new(|_| ResizableState::default()),
             recent: Vec::new(),
             refresh: Task::ready(()),
+            search,
+            found: None,
+            searching: Task::ready(()),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
@@ -330,7 +401,10 @@ impl FilesDock {
     /// Rebuilds the tree's items from the listings, keeping what is open
     /// and selected.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let items = self.items_of("");
+        let items = match &self.found {
+            Some((_, matches)) => search_items(matches),
+            None => self.items_of(""),
+        };
         let selected = self.tree.read(cx).selected_item().map(|i| i.id.clone());
         self.tree.update(cx, |tree, cx| {
             tree.set_items(items, cx);
@@ -341,6 +415,17 @@ impl FilesDock {
             }
         });
         cx.notify();
+    }
+
+    /// Every listed entry the ignore rules leave out.
+    fn ignored_paths(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for (dir, entries) in &self.dirs {
+            for entry in entries.iter().filter(|e| e.ignored) {
+                out.insert(if dir.is_empty() { entry.name.clone() } else { format!("{dir}/{}", entry.name) });
+            }
+        }
+        out
     }
 
     fn items_of(&self, dir: &str) -> Vec<TreeItem> {
@@ -382,6 +467,10 @@ impl FilesDock {
                 viewer.update(cx, |v, cx| v.go_to_line(line, window, cx));
             }
             _ => {
+                // Edits to the file open before are written first.
+                if let Some(old) = &self.viewer {
+                    old.update(cx, |v, cx| v.flush(cx));
+                }
                 let viewer = cx.new(|cx| FileViewer::new(self.app.clone(), self.thread, path.to_owned(), line, window, cx));
                 self._subscriptions.push(cx.subscribe(&viewer, |this, _, event: &FileViewerEvent, cx| match event {
                     FileViewerEvent::Close => {
@@ -389,6 +478,13 @@ impl FilesDock {
                         cx.notify();
                     }
                     FileViewerEvent::Mention(path) => cx.emit(FilesEvent::Mention(path.clone())),
+                    FileViewerEvent::OpenInBrowser(path) => cx.emit(FilesEvent::OpenInBrowser(path.clone())),
+                    FileViewerEvent::Comment { path, line, quote, comment } => cx.emit(FilesEvent::Comment {
+                        path: path.clone(),
+                        line: *line,
+                        quote: quote.clone(),
+                        comment: comment.clone(),
+                    }),
                 }));
                 self.viewer = Some(viewer);
             }
@@ -437,6 +533,58 @@ impl FilesDock {
         self.rebuild(cx);
     }
 
+    /// Lists every open folder and the instruction files again.
+    fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        let keep: Vec<String> = self.dirs.keys().filter(|p| p.is_empty() || self.expanded.contains(*p)).cloned().collect();
+        self.dirs.retain(|p, _| keep.contains(p));
+        if !keep.iter().any(String::is_empty) {
+            self.load(String::new(), cx);
+        }
+        for path in keep {
+            self.load(path, cx);
+        }
+        self.load_memory(cx);
+        if let Some((query, _)) = self.found.clone() {
+            self.run_search(query, cx);
+        }
+        cx.notify();
+    }
+
+    fn search_changed(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value().trim().to_owned();
+        if query.is_empty() {
+            self.searching = Task::ready(());
+            if self.found.take().is_some() {
+                self.rebuild(cx);
+            }
+            return;
+        }
+        self.searching = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DELAY).await;
+            let _ = this.update(cx, |this, cx| this.run_search(query, cx));
+        });
+    }
+
+    fn run_search(&mut self, query: String, cx: &mut Context<Self>) {
+        let command = Command::SearchFiles { thread: Some(self.thread), project: None, query: query.clone(), limit: SEARCH_LIMIT };
+        let task = self.app.update(cx, |app, cx| app.call(command, cx));
+        self.searching = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                // A newer query took over.
+                if this.search.read(cx).value().trim() != query {
+                    return;
+                }
+                let matches = match result {
+                    Ok(Reply::Files(files)) => files,
+                    _ => Vec::new(),
+                };
+                this.found = Some((query, matches));
+                this.rebuild(cx);
+            });
+        });
+    }
+
     /// Opens an instruction file: in the viewer when it is in the
     /// workspace, in the editor otherwise.
     fn open_memory(&mut self, file: &MemoryFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -465,7 +613,11 @@ impl FilesDock {
         if self.dirs.get("").is_some_and(Vec::is_empty) {
             return div().p_3().text_xs().text_color(theme.muted_foreground).child("This folder is empty.").into_any_element();
         }
-        let changes = self.app.read(cx).state().workspace.get(&self.thread).map(|c| Marks::of(c)).unwrap_or_default();
+        if self.found.as_ref().is_some_and(|(_, m)| m.is_empty()) {
+            return div().p_3().text_xs().text_color(theme.muted_foreground).child("No files match.").into_any_element();
+        }
+        let mut changes = self.app.read(cx).state().workspace.get(&self.thread).map(|c| Marks::of(c)).unwrap_or_default();
+        changes.ignored = self.ignored_paths();
         let marks = Rc::new(changes);
         let dock = cx.weak_entity();
         let menu_dock = dock.clone();
@@ -566,6 +718,51 @@ impl FilesDock {
     }
 }
 
+/// Search matches as a tree: each matching file under its folders, all
+/// open, in the order the engine ranked them (folders by their first
+/// match).
+fn search_items(matches: &[FileMatch]) -> Vec<TreeItem> {
+    #[derive(Default)]
+    struct Node {
+        children: Vec<(String, Node)>,
+        file: bool,
+    }
+    fn insert(node: &mut Node, parts: &[&str]) {
+        let Some((first, rest)) = parts.split_first() else { return };
+        let ix = match node.children.iter().position(|(n, c)| n == first && c.file == rest.is_empty()) {
+            Some(ix) => ix,
+            None => {
+                node.children.push(((*first).to_owned(), Node { file: rest.is_empty(), ..Node::default() }));
+                node.children.len() - 1
+            }
+        };
+        insert(&mut node.children[ix].1, rest);
+    }
+    fn items(node: &Node, prefix: &str) -> Vec<TreeItem> {
+        // Folders before files, as the tree lists them.
+        let mut out: Vec<(bool, TreeItem)> = node
+            .children
+            .iter()
+            .map(|(name, child)| {
+                let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+                if child.file {
+                    (false, TreeItem::new(format!("f:{path}"), name.clone()))
+                } else {
+                    (true, TreeItem::new(format!("d:{path}"), name.clone()).expanded(true).children(items(child, &path)))
+                }
+            })
+            .collect();
+        out.sort_by_key(|(dir, _)| !*dir);
+        out.into_iter().map(|(_, item)| item).collect()
+    }
+    let mut root = Node::default();
+    for file in matches.iter().filter(|m| !m.is_dir) {
+        let parts: Vec<&str> = file.path.split('/').filter(|p| !p.is_empty()).collect();
+        insert(&mut root, &parts);
+    }
+    items(&root, "")
+}
+
 fn file_label(file: &MemoryFile) -> String {
     if file.is_dir { format!("{}/", file.label) } else { file.label.clone() }
 }
@@ -596,6 +793,7 @@ fn render_row(ix: usize, entry: &TreeEntry, marks: &Marks, dock: &WeakEntity<Fil
         }
     };
     let folder_changed = is_dir && marks.folders.contains(&path);
+    let ignored = marks.is_ignored(&path);
     let drag = DraggedPath { path: path.clone(), is_dir };
     let row = if is_dir {
         row
@@ -623,12 +821,18 @@ fn render_row(ix: usize, entry: &TreeEntry, marks: &Marks, dock: &WeakEntity<Fil
                     div().into_any_element()
                 }),
             )
-            .child(file_icon(&path, is_dir, open).xsmall().flex_none().text_color(theme.muted_foreground))
+            .child(
+                file_icon(&path, is_dir, open)
+                    .xsmall()
+                    .flex_none()
+                    .text_color(if ignored { theme.muted_foreground.opacity(0.6) } else { theme.muted_foreground }),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .when(ignored && color.is_none(), |el| el.text_color(theme.muted_foreground.opacity(0.7)))
                     .when_some(color, |el, color| el.text_color(color))
                     .child(item.label.clone()),
             )
@@ -744,6 +948,15 @@ impl Render for FilesDock {
                             .on_click(cx.listener(|this, _, window, cx| this.quick_open(window, cx))),
                     )
                     .child(
+                        Button::new("files-refresh")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .tooltip("Refresh files")
+                            .disabled(!self.loading.is_empty())
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
+                    )
+                    .child(
                         Button::new("files-collapse")
                             .ghost()
                             .xsmall()
@@ -770,6 +983,13 @@ impl Render for FilesDock {
                             .on_click(cx.listener(|this, _, window, cx| this.set_open(false, window, cx))),
                     ),
             )
+            .child(
+                div()
+                    .flex_none()
+                    .px_2()
+                    .pt_2()
+                    .child(Input::new(&self.search).xsmall().prefix(Icon::new(IconName::Search).xsmall().text_color(theme.muted_foreground)).cleanable(true)),
+            )
             .child(div().flex_1().min_h_0().py_1().child(self.render_tree(cx)))
             .child(self.render_memory(cx));
         match self.viewer.clone() {
@@ -785,8 +1005,27 @@ impl Render for FilesDock {
 
 #[cfg(test)]
 mod tests {
-    use super::Marks;
-    use orbit_proto::{ChangeKind, FileChange};
+    use super::{Marks, search_items};
+    use orbit_proto::{ChangeKind, FileChange, FileMatch};
+
+    #[test]
+    fn search_matches_show_under_their_open_folders() {
+        let found = |path: &str| FileMatch { path: path.into(), is_dir: false };
+        let items = search_items(&[found("src/app/main.rs"), found("README.md"), found("src/lib.rs"), FileMatch { path: "src/".into(), is_dir: true }]);
+        let ids: Vec<&str> = items.iter().map(|i| i.id.as_ref()).collect();
+        assert_eq!(ids, ["d:src", "f:README.md"]);
+        let src: Vec<&str> = items[0].children.iter().map(|i| i.id.as_ref()).collect();
+        assert_eq!(src, ["d:src/app", "f:src/lib.rs"]);
+        assert!(items[0].is_expanded());
+    }
+
+    #[test]
+    fn anything_under_an_ignored_folder_is_ignored() {
+        let mut marks = Marks::default();
+        marks.ignored.insert("node_modules".into());
+        assert!(marks.is_ignored("node_modules/react/index.js"));
+        assert!(!marks.is_ignored("src/node_modules.rs"));
+    }
 
     #[test]
     fn marks_cover_files_and_their_folders() {

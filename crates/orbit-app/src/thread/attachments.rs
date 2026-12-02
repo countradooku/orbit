@@ -1,8 +1,9 @@
 //! What you sent with a message, under its bubble.
 //!
 //! * Images are thumbnails; a click opens them in a viewer that zooms.
-//! * Files are chips with their name and size; a click previews the text
-//!   and offers Save as….
+//! * Files are chips with their name and size; a click opens the file
+//!   preview (highlighted code, rendered documents, PDFs, archives, audio
+//!   and more; see `files::preview`) with Save as….
 //! * Context (another thread, terminal output, a review comment, a long
 //!   paste) is a chip that says what it is, like the composer's, and opens
 //!   the same preview. A pull request or issue chip names it (`#12 Fix the
@@ -152,6 +153,14 @@ impl ThreadView {
     /// Opens an attachment: images in the viewer, anything else as a
     /// preview, both with Save as….
     pub(crate) fn open_attachment(&mut self, attachment: Attachment, window: &mut Window, cx: &mut Context<Self>) {
+        if !is_image(&attachment) {
+            let title: SharedString = match crate::composer::context_kind(&attachment.mime) {
+                Some(kind) => format!("{} · {}", kind.label(), context_name(&attachment)).into(),
+                None => attachment.name.clone().into(),
+            };
+            crate::files::preview::dialog::open(&self.app, attachment, title, window, cx);
+            return;
+        }
         self.read_blob(&attachment, cx);
         let view = cx.weak_entity();
         let zoom = Rc::new(Cell::new(0.0_f32));
@@ -278,7 +287,7 @@ pub(super) fn viewer_from(image: ImageSource, zoom: Rc<Cell<f32>>, theme: &gpui_
 }
 
 /// Asks where to save the attachment, then writes it there.
-fn save_as(app: &Entity<crate::app_state::AppState>, attachment: Attachment, window: &mut Window, cx: &mut App) {
+pub(crate) fn save_as(app: &Entity<crate::app_state::AppState>, attachment: Attachment, window: &mut Window, cx: &mut App) {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::PathBuf::from);
     let dir = home.map(|h| h.join("Downloads")).filter(|d| d.is_dir()).unwrap_or_else(std::env::temp_dir);
     let picked = cx.prompt_for_new_path(&dir, Some(&attachment.name));

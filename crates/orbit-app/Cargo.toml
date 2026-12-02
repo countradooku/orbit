@@ -79,7 +79,7 @@ bytes = "1"
 minisign-verify = "0.3"
 sha2 = "0.10"
 semver = "1"
-zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2", "aes-crypto"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Linux updates and orbitd builds for other computers arrive as tarballs.
 tar = "0.4"
@@ -95,6 +95,17 @@ base64 = "0.22"
 # Watching keybindings.json so edits in another editor apply at once
 # (`keymap::watch`); the version the engine already links.
 notify = "9"
+# File previews (`files::preview`), all pure Rust and read off the UI thread:
+# PDF pages rasterized by hayro; password-protected Office files decrypted by
+# office-crypto; spreadsheets read by calamine; Word, PowerPoint and EPUB
+# markup by quick-xml; font names by ttf-parser; Mermaid diagrams drawn as
+# SVG; audio decoded by symphonia (above) and played through cpal.
+hayro = "0.9"
+office-crypto = "0.4"
+calamine = { version = "0.39", default-features = false }
+quick-xml = "0.41"
+ttf-parser = "0.25"
+mermaid-rs-renderer = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

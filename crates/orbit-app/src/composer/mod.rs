@@ -1790,9 +1790,17 @@ impl Composer {
             if let Some(kind) = kind {
                 chip = chip.tooltip(kind.tooltip());
             }
-            // A citation leads back to the reply it quotes.
+            // A citation leads back to the reply it quotes; any other chip
+            // previews what will be sent.
             if let Some((_, item)) = attach::citation_target(&attachment.mime) {
                 chip = chip.on_click(cx.listener(move |_, _, _, cx| cx.emit(ComposerEvent::RevealItem(item))));
+            } else {
+                let (app, open) = (self.app.clone(), attachment.clone());
+                let title: SharedString = match kind {
+                    Some(kind) => format!("{} · {}", kind.label(), attach::context_title(&attachment.name, kind)).into(),
+                    None => attachment.name.clone().into(),
+                };
+                chip = chip.on_click(move |_, window, cx| crate::files::preview::dialog::open(&app, open.clone(), title.clone(), window, cx));
             }
             if self.pasted.contains_key(&hash) {
                 let hash = hash.clone();

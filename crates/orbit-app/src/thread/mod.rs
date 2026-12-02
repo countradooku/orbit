@@ -19,6 +19,7 @@
 mod approvals;
 mod cite;
 mod attachments;
+pub(crate) use attachments::save_as as save_attachment_as;
 mod banners;
 pub(crate) mod browser;
 pub(crate) mod edits;

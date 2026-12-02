@@ -68,6 +68,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     // The sidebar: its edge handle (the card layout's grip and read-only
     // hosts' eye are above).
     PanelLeftOpen,
+    // File previews: locked documents, audio, archives, saving, the viewer.
+    Rewind, FastForward, Save, FileType, FileMusic, BookOpenText,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

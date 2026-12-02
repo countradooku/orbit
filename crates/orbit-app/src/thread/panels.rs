@@ -3,7 +3,8 @@
 //! run targets. The thread view only mounts them; they live here.
 
 use gpui_kit::component::resizable::{ResizableState, resizable_panel, v_resizable};
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
 use orbit_proto::*;
 
@@ -32,7 +33,7 @@ pub(super) struct Panels {
 impl Panels {
     pub fn new(app: &Entity<crate::app_state::AppState>, thread: ThreadId, window: &mut Window, cx: &mut Context<ThreadView>) -> Self {
         let dock = cx.new(|cx| RunDock::new(app.clone(), thread, window, cx));
-        let files = cx.new(|cx| FilesDock::new(app.clone(), thread, cx));
+        let files = cx.new(|cx| FilesDock::new(app.clone(), thread, window, cx));
         Self { dock, dock_focus: cx.focus_handle(), files }
     }
 
@@ -51,6 +52,17 @@ impl Panels {
             }),
             cx.subscribe_in(&self.files, window, |this, _, event: &FilesEvent, window, cx| match event {
                 FilesEvent::Mention(path) => this.mention(path.clone(), window, cx),
+                FilesEvent::OpenInBrowser(path) => match orbit_browser::Url::from_file_path(path) {
+                    Ok(url) => this.open_preview(url, window, cx),
+                    Err(()) => log::warn!("can't make a file address of {path}"),
+                },
+                FilesEvent::Shown => cx.notify(),
+                FilesEvent::Comment { path, line, quote, comment } => {
+                    let chip = ContextChip::ReviewComment { path: path.clone(), line: *line, quote: quote.clone(), comment: comment.clone() };
+                    let composer = this.composer.clone();
+                    composer.update(cx, |composer, cx| composer.add_context(chip, window, cx));
+                    window.push_notification(Notification::success("Added the comment to the composer"), cx);
+                }
             }),
         ]
     }

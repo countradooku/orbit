@@ -157,7 +157,7 @@ pub(crate) fn list_host_dir(path: &str) -> Result<DirListing, String> {
         // A link to a folder opens as one.
         let is_dir = kind.is_dir() || (kind.is_symlink() && entry.path().is_dir());
         let size = if is_dir { 0 } else { entry.metadata().map(|m| m.len()).unwrap_or(0) };
-        entries.push(DirEntry { name: entry.file_name().to_string_lossy().into_owned(), is_dir, size });
+        entries.push(DirEntry { name: entry.file_name().to_string_lossy().into_owned(), is_dir, size, ignored: false });
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| super::workspaces::fs::natural_cmp(&a.name, &b.name)));
     Ok(DirListing {

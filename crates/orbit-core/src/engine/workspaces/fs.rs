@@ -98,11 +98,7 @@ pub(crate) fn read_file(root: &Path, relative: &str, max_bytes: u32) -> Result<F
     if meta.is_dir() {
         return Err(format!("“{relative}” is a folder."));
     }
-    let modified_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_millis() as u64);
+    let modified_ms = modified_ms(&meta);
     let size = meta.len();
     let mut content = FileContent {
         path: relative.replace('\\', "/"),
@@ -159,7 +155,8 @@ pub(crate) fn is_binary(bytes: &[u8]) -> bool {
 }
 
 /// A folder's entries under `root`: folders first, then files, each in
-/// natural order (`file2` before `file10`); ignored files and `.git` left out.
+/// natural order (`file2` before `file10`); `.git` left out, ignored
+/// entries listed and marked.
 pub(crate) fn list_dir(root: &Path, relative: &str) -> Result<Vec<DirEntry>, String> {
     let dir = if relative.trim().is_empty() {
         canonical(root).map_err(|e| format!("Couldn’t open the workspace {}: {e}", root.display()))?
@@ -169,6 +166,7 @@ pub(crate) fn list_dir(root: &Path, relative: &str) -> Result<Vec<DirEntry>, Str
     if !dir.is_dir() {
         return Err(format!("“{relative}” is not a folder."));
     }
+    // What the ignore rules keep; everything else in the folder is ignored.
     let walker = ignore::WalkBuilder::new(&dir)
         .max_depth(Some(1))
         .hidden(false)
@@ -176,22 +174,81 @@ pub(crate) fn list_dir(root: &Path, relative: &str) -> Result<Vec<DirEntry>, Str
         .follow_links(false)
         .filter_entry(|e| e.file_name() != ".git")
         .build();
+    let kept: std::collections::HashSet<std::ffi::OsString> =
+        walker.flatten().filter(|e| e.depth() == 1).map(|e| e.file_name().to_owned()).collect();
+    let read = std::fs::read_dir(&dir).map_err(|e| format!("Couldn’t list “{relative}”: {e}"))?;
     let mut entries = Vec::new();
-    for entry in walker.flatten() {
-        if entry.depth() == 0 {
+    for entry in read.flatten() {
+        let name = entry.file_name();
+        if name == ".git" {
             continue;
         }
         if entries.len() >= MAX_DIR_ENTRIES {
             break;
         }
-        let is_dir = entry.file_type().is_some_and(|t| t.is_dir())
+        let path = entry.path();
+        let file_type = entry.file_type().ok();
+        let is_dir = file_type.is_some_and(|t| t.is_dir())
             // A link to a folder opens as one.
-            || (entry.path_is_symlink() && entry.path().is_dir());
+            || (file_type.is_some_and(|t| t.is_symlink()) && path.is_dir());
         let size = if is_dir { 0 } else { entry.metadata().map(|m| m.len()).unwrap_or(0) };
-        entries.push(DirEntry { name: entry.file_name().to_string_lossy().into_owned(), is_dir, size });
+        let ignored = !kept.contains(&name);
+        entries.push(DirEntry { name: name.to_string_lossy().into_owned(), is_dir, size, ignored });
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| natural_cmp(&a.name, &b.name)));
     Ok(entries)
+}
+
+/// Up to `max_bytes` of a file under `root` from `offset` (see
+/// [`WorkspaceCommand::ReadBytes`]): the bytes, the file's size and when it
+/// was changed.
+pub(crate) fn read_bytes(root: &Path, relative: &str, offset: u64, max_bytes: u32) -> Result<(Vec<u8>, u64, u64), String> {
+    use std::io::{Seek, SeekFrom};
+    let path = resolve(root, relative)?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("Couldn’t read “{relative}”: {e}"))?;
+    if meta.is_dir() {
+        return Err(format!("“{relative}” is a folder."));
+    }
+    let (size, modified_ms) = (meta.len(), modified_ms(&meta));
+    let want = u64::from(max_bytes.min(MAX_READ_BYTES)).min(size.saturating_sub(offset));
+    if want == 0 {
+        return Ok((Vec::new(), size, modified_ms));
+    }
+    let read_err = |e: std::io::Error| format!("Couldn’t read “{relative}”: {e}");
+    let mut file = std::fs::File::open(&path).map_err(read_err)?;
+    file.seek(SeekFrom::Start(offset)).map_err(read_err)?;
+    let mut data = Vec::with_capacity(want as usize);
+    file.take(want).read_to_end(&mut data).map_err(read_err)?;
+    Ok((data, size, modified_ms))
+}
+
+/// Writes `text` over an existing file under `root` (see
+/// [`WorkspaceCommand::SaveFile`]), in place so its permissions and links
+/// stay; refused when it changed since `expected_modified_ms`.
+pub(crate) fn write_file(root: &Path, relative: &str, text: &str, expected_modified_ms: Option<u64>) -> Result<(u64, u64), String> {
+    if text.len() > MAX_WRITE_TEXT {
+        return Err(format!("“{relative}” is too large to save from Orbit; save it in your editor."));
+    }
+    let path = resolve(root, relative)?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("Couldn’t save “{relative}”: {e}"))?;
+    if meta.is_dir() {
+        return Err(format!("“{relative}” is a folder."));
+    }
+    if meta.permissions().readonly() {
+        return Err(format!("“{relative}” is read-only on disk."));
+    }
+    if let Some(expected) = expected_modified_ms
+        && modified_ms(&meta) != expected
+    {
+        return Err(format!("{CHANGED_ON_DISK}: “{relative}” was changed since you opened it."));
+    }
+    std::fs::write(&path, text).map_err(|e| format!("Couldn’t save “{relative}”: {e}"))?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("Couldn’t read “{relative}” after saving: {e}"))?;
+    Ok((meta.len(), modified_ms(&meta)))
+}
+
+fn modified_ms(meta: &std::fs::Metadata) -> u64 {
+    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Compares names the way people count: digit runs by value, letters
@@ -414,10 +471,17 @@ mod tests {
             (".git/HEAD", ""),
             (".github/ci.yml", ""),
         ]);
-        let top: Vec<(String, bool)> = list_dir(dir.path(), "").unwrap().into_iter().map(|e| (e.name, e.is_dir)).collect();
+        let top: Vec<(String, bool, bool)> =
+            list_dir(dir.path(), "").unwrap().into_iter().map(|e| (e.name, e.is_dir, e.ignored)).collect();
         assert_eq!(
             top,
-            vec![(".github".into(), true), ("src".into(), true), (".gitignore".into(), false)],
+            vec![
+                (".github".into(), true, false),
+                ("src".into(), true, false),
+                ("target".into(), true, true),
+                (".gitignore".into(), false, false),
+                ("debug.log".into(), false, true),
+            ],
         );
         let src: Vec<String> = list_dir(dir.path(), "src").unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(src, vec!["nested", "File1.rs", "file2.rs", "file10.rs"]);
@@ -425,6 +489,32 @@ mod tests {
         assert_eq!(natural_cmp("a9", "a10"), Ordering::Less);
         assert_eq!(natural_cmp("v1.2", "v1.10"), Ordering::Less);
         assert_eq!(natural_cmp("B", "a"), Ordering::Greater);
+    }
+
+    #[test]
+    fn bytes_are_read_in_parts_and_saves_refuse_a_file_changed_on_disk() {
+        let dir = tree(&[("a.txt", "0123456789"), ("sub/b.txt", "b")]);
+        let (data, size, modified) = read_bytes(dir.path(), "a.txt", 3, 4).unwrap();
+        assert_eq!((data.as_slice(), size), (&b"3456"[..], 10));
+        // Past the end, and the size alone.
+        assert!(read_bytes(dir.path(), "a.txt", 20, 4).unwrap().0.is_empty());
+        let (none, size, again) = read_bytes(dir.path(), "a.txt", 0, 0).unwrap();
+        assert!(none.is_empty() && size == 10 && again == modified);
+        assert!(read_bytes(dir.path(), "../a.txt", 0, 1).unwrap_err().contains("outside"));
+
+        let (size, saved) = write_file(dir.path(), "a.txt", "new text", Some(modified)).unwrap();
+        assert_eq!(size, 8);
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "new text");
+        // A save that read the file before someone else wrote it is refused.
+        let stale = saved.saturating_sub(5_000);
+        let refused = write_file(dir.path(), "a.txt", "mine", Some(stale)).unwrap_err();
+        assert!(refused.starts_with(CHANGED_ON_DISK), "{refused}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "new text");
+        // Without an expectation it writes; never outside the root or a new file.
+        write_file(dir.path(), "a.txt", "forced", None).unwrap();
+        assert!(write_file(dir.path(), "../x.txt", "no", None).unwrap_err().contains("outside"));
+        assert!(write_file(dir.path(), "missing.txt", "no", None).unwrap_err().contains("no longer exists"));
+        assert!(write_file(dir.path(), "sub", "no", None).unwrap_err().contains("folder"));
     }
 
     #[test]

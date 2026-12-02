@@ -60,8 +60,17 @@ use crate::assets::Lucide;
 
 gpui_kit::actions!(
     review,
-    [NextFile, PreviousFile, NextChange, PreviousChange, ToggleViewed, ToggleWrap, ToggleFileTree, SendComments, Refresh]
+    [
+        NextFile, PreviousFile, NextChange, PreviousChange, ToggleViewed, ToggleWrap, ToggleFileTree, SendComments, Refresh,
+        /// Finds text across every loaded file of the diff.
+        FindInDiff,
+        /// Closes Find in diff.
+        CloseFind
+    ]
 );
+
+/// Matches Find in diff marks at most.
+const FIND_LIMIT: usize = 5_000;
 
 const CONTEXT: &str = "Review";
 /// Live refreshes are at most this frequent while files keep changing.
@@ -86,6 +95,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-b", ToggleFileTree, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-enter", SendComments, Some(CONTEXT)),
         KeyBinding::new("f5", Refresh, Some(CONTEXT)),
+        KeyBinding::new(crate::actions::platform("cmd-f", "ctrl-f"), FindInDiff, Some(CONTEXT)),
+        KeyBinding::new("escape", CloseFind, Some("ReviewFind")),
     ]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([KeyBinding::new("cmd-shift-enter", SendComments, Some(CONTEXT))]);
@@ -111,6 +122,15 @@ const SCOPES: [(Scope, &str); 5] = [
 ];
 
 type BranchSelect = SelectState<SearchableVec<SharedString>>;
+
+/// Find in diff: the query box and its matches over the loaded files.
+struct Find {
+    input: Entity<InputState>,
+    matches: Rc<Vec<model::FindMatch>>,
+    /// The match gone to, an index into `matches`.
+    current: usize,
+    _sub: Subscription,
+}
 
 /// A comment being written or edited, shown as an annotation with an editor.
 struct Draft {
@@ -204,6 +224,7 @@ pub struct ReviewView {
     _prompts: Task<()>,
     perf: Option<perf::PerfLog>,
     load_started: Option<Instant>,
+    find: Option<Find>,
     _subs: Vec<Subscription>,
 }
 
@@ -329,6 +350,7 @@ impl ReviewView {
             _prompts: Task::ready(()),
             perf: perf::PerfLog::from_env(),
             load_started: None,
+            find: None,
             _subs: subs,
         };
         match scope {
@@ -609,6 +631,10 @@ impl ReviewView {
                     d.set_file_collapsed(path, true, cx);
                 }
             });
+        }
+        // New lines: matches move with them, without jumping.
+        if self.find.is_some() {
+            self.run_find(false, cx);
         }
         if let Some(wanted) = self.reveal.take() {
             let wanted = wanted.replace('\\', "/");
@@ -1102,6 +1128,177 @@ impl ReviewView {
     }
 
     // ── Navigation ───────────────────────────────────────────────────────
+
+    /// Opens the file in the thread's file viewer at its first change, and
+    /// closes the sheet so the viewer shows.
+    fn open_in_viewer(&mut self, path: &str, file: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let line = self.data.hunk_anchor(file, 0).and_then(|(side, line)| (side == Side::New).then_some(line));
+        if crate::files::open_in_viewer(self.thread, path, line, window, cx) {
+            window.close_sheet(cx);
+            cx.set_global(OpenSheet(None));
+        } else {
+            window.push_notification(
+                Notification::warning("Open the thread to see the file in its viewer.").title("The thread isn’t open"),
+                cx,
+            );
+        }
+    }
+
+    // ── Find in diff ─────────────────────────────────────────────────────
+
+    fn on_find(&mut self, _: &FindInDiff, window: &mut Window, cx: &mut Context<Self>) {
+        let input = match &self.find {
+            Some(find) => find.input.clone(),
+            None => {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in diff"));
+                let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => this.run_find(true, cx),
+                    InputEvent::PressEnter { shift, .. } => this.step_find(!*shift, cx),
+                    _ => {}
+                });
+                self.find = Some(Find { input: input.clone(), matches: Rc::default(), current: 0, _sub: sub });
+                input
+            }
+        };
+        // Selected text in the diff becomes the query.
+        let selected = self.diff.read(cx).selected_text(cx);
+        if !selected.contains('\n') && !selected.trim().is_empty() {
+            let text = selected;
+            input.update(cx, |i, cx| i.set_value(text.trim().to_owned(), window, cx));
+        }
+        window.defer(cx, move |window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
+        cx.notify();
+    }
+
+    fn on_close_find(&mut self, _: &CloseFind, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Finds the query in every loaded file; `jump` goes to the first match
+    /// and unfolds the files that have one.
+    fn run_find(&mut self, jump: bool, cx: &mut Context<Self>) {
+        let Some(find) = &self.find else { return };
+        let query = find.input.read(cx).value().to_string();
+        let matches = self.data.find(&self.visible, &query, FIND_LIMIT);
+        let files: Vec<SharedString> = {
+            let mut seen = Vec::new();
+            for m in &matches {
+                let path = self.data.path(m.file);
+                if seen.last() != Some(&path) {
+                    seen.push(path);
+                }
+            }
+            seen
+        };
+        if let Some(find) = &mut self.find {
+            find.current = if jump { 0 } else { find.current.min(matches.len().saturating_sub(1)) };
+            find.matches = Rc::new(matches);
+        }
+        if jump {
+            self.diff.update(cx, |d, cx| {
+                for path in &files {
+                    d.set_file_collapsed(path, false, cx);
+                }
+            });
+            self.show_match(cx);
+        }
+        cx.notify();
+    }
+
+    fn step_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(find) = &mut self.find else { return };
+        let count = find.matches.len();
+        if count == 0 {
+            return;
+        }
+        find.current = if forward { (find.current + 1) % count } else { (find.current + count - 1) % count };
+        self.show_match(cx);
+        cx.notify();
+    }
+
+    /// Scrolls to the current match, unfolding its file.
+    fn show_match(&mut self, cx: &mut Context<Self>) {
+        let Some(m) = self.find.as_ref().and_then(|f| f.matches.get(f.current).cloned()) else { return };
+        let path = self.data.path(m.file);
+        let position = DiffLinePosition::new(path.clone(), side_of(m.side), m.line as usize);
+        self.diff.update(cx, |d, cx| {
+            d.set_file_collapsed(&path, false, cx);
+            d.scroll_to_line(position, cx);
+        });
+        if self.selected.as_ref() != Some(&path) {
+            self.select_file(path, cx);
+        }
+    }
+
+    fn find_spans(&self, cx: &App) -> Vec<DiffSpanHighlight> {
+        let Some(find) = &self.find else { return Vec::new() };
+        let theme = cx.theme();
+        find.matches
+            .iter()
+            .enumerate()
+            .map(|(ix, m)| {
+                let position = DiffLinePosition::new(self.data.path(m.file), side_of(m.side), m.line as usize);
+                let span = DiffSpanHighlight::new(position, m.range.clone());
+                if ix == find.current {
+                    span.with_background(theme.warning.opacity(0.85)).with_foreground(theme.background)
+                } else {
+                    span.with_background(theme.warning.opacity(0.3))
+                }
+            })
+            .collect()
+    }
+
+    fn render_find(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let find = self.find.as_ref()?;
+        let theme = cx.theme().clone();
+        let count = find.matches.len();
+        let query_empty = find.input.read(cx).value().is_empty();
+        let label = match (query_empty, count) {
+            (true, _) => String::new(),
+            (false, 0) => "No matches".to_owned(),
+            (false, n) if n >= FIND_LIMIT => format!("{} of {n}+", find.current + 1),
+            (false, n) => format!("{} of {n}", find.current + 1),
+        };
+        Some(
+            h_flex()
+                .key_context("ReviewFind")
+                .on_action(cx.listener(Self::on_close_find))
+                .flex_none()
+                .gap_1()
+                .px_1()
+                .child(Input::new(&find.input).xsmall().w(rems(18.)).prefix(Icon::new(IconName::Search).xsmall().text_color(theme.muted_foreground)))
+                .child(div().min_w(rems(5.)).text_xs().text_color(if count == 0 && !query_empty { theme.danger } else { theme.muted_foreground }).child(label))
+                .child(
+                    Button::new("find-previous")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronUp)
+                        .tooltip("Previous match (Shift+Enter)")
+                        .disabled(count == 0)
+                        .on_click(cx.listener(|this, _, _, cx| this.step_find(false, cx))),
+                )
+                .child(
+                    Button::new("find-next")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronDown)
+                        .tooltip("Next match (Enter)")
+                        .disabled(count == 0)
+                        .on_click(cx.listener(|this, _, _, cx| this.step_find(true, cx))),
+                )
+                .child(
+                    Button::new("find-close")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip("Close (Esc)")
+                        .on_click(cx.listener(|this, _, window, cx| this.on_close_find(&CloseFind, window, cx))),
+                )
+                .into_any_element(),
+        )
+    }
 
     fn select_file(&mut self, path: SharedString, cx: &mut Context<Self>) {
         self.selected = Some(path.clone());
@@ -1905,13 +2102,17 @@ impl ReviewView {
         let reviewed = self.reviewed.clone();
         let reverted = self.reverted.clone();
         let palette = p.colorblind.then(|| self.palette(cx));
+        // The palette's word spans, then Find in diff's matches over them.
+        let mut spans: Vec<DiffSpanHighlight> = palette.as_ref().map(|p| p.spans.clone()).unwrap_or_default();
+        spans.extend(self.find_spans(cx));
 
         let diff = Diff::new(&self.diff)
             .size_full()
             .soft_wrap(p.wrap)
             .hover_highlight(DiffHoverHighlight::Both)
             .change_background(!p.colorblind)
-            .when_some(palette, |d, palette| d.decorations(palette.decorations.iter().cloned()).span_highlights(palette.spans.iter().cloned()))
+            .when_some(palette, |d, palette| d.decorations(palette.decorations.iter().cloned()))
+            .when(!spans.is_empty(), |d| d.span_highlights(spans))
             .gutter_markers(markers)
             .render_gutter_marker({
                 let (view, reviewed, reverted, data) = (view.clone(), reviewed.clone(), reverted.clone(), data.clone());
@@ -2179,7 +2380,14 @@ fn file_menu(
         });
         let v = view.clone();
         let p = path.clone();
-        let menu = menu.min_w(px(240.)).item(PopupMenuItem::new("Comment on file…").icon(Lucide::MessageSquare).on_click(move |_, window, cx| {
+        // The file as it is now, in the thread's own file viewer.
+        let menu = menu.min_w(px(240.)).item(PopupMenuItem::new("Open in file viewer").icon(IconName::File).disabled(deleted).on_click({
+            let (v, p) = (view.clone(), path.clone());
+            move |_, window, cx| {
+                let _ = v.update(cx, |this, cx| this.open_in_viewer(&p, file, window, cx));
+            }
+        }));
+        let menu = menu.item(PopupMenuItem::new("Comment on file…").icon(Lucide::MessageSquare).on_click(move |_, window, cx| {
             let _ = v.update(cx, |this, cx| this.start_comment(None, p.clone(), window, cx));
         }));
         let v = view.clone();
@@ -2363,12 +2571,14 @@ impl Render for ReviewView {
             .on_action(cx.listener(Self::on_toggle_tree))
             .on_action(cx.listener(Self::on_send))
             .on_action(cx.listener(Self::on_refresh))
+            .on_action(cx.listener(Self::on_find))
             .size_full()
             .gap_2()
             .child(self.render_toolbar(cx))
             .child(self.render_summary(cx))
             .children(branch::banner(&self.app, self.thread, cx))
             .children(self.render_conflicts(&conflicts, cx))
+            .children(self.render_find(cx))
             .child(div().flex_1().min_h_0().child(body))
             .children(self.render_comment_bar(cx))
     }
