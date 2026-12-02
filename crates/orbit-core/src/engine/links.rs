@@ -565,7 +565,7 @@ async fn resolve_link(service: &Forge, config: &ForgeConfig, git: &Git, repo: Op
 
 /// Runs `work` on the engine thread and returns its result; `None` when
 /// the engine stopped.
-async fn ask<T: Send + 'static>(
+pub(crate) async fn ask<T: Send + 'static>(
     tx: &crossfire::MTx<crossfire::mpsc::List<Internal>>,
     work: impl FnOnce(&mut Orchestrator) -> T + Send + 'static,
 ) -> Option<T> {

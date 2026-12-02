@@ -30,10 +30,16 @@ pub const CLAUDE_MODEL: &str = "haiku";
 
 /// Generates text for `prompt` on the instance `launch` describes.
 pub async fn generate(launch: Launch, prompt: String) -> Result<String, String> {
+    generate_with(launch, prompt, None).await
+}
+
+/// [`generate`] with a model chosen in Settings › Source control (Claude
+/// Code and Codex; other runtimes use their own default).
+pub async fn generate_with(launch: Launch, prompt: String, model: Option<String>) -> Result<String, String> {
     let run = async {
         match launch.kind {
-            ProviderKind::Claude => claude(&launch, &prompt).await,
-            ProviderKind::Codex => codex(&launch, &prompt).await,
+            ProviderKind::Claude => claude(&launch, &prompt, model.as_deref()).await,
+            ProviderKind::Codex => codex(&launch, &prompt, model.as_deref()).await,
             _ => {
                 let (tx, rx) = mpsc::unbounded_async();
                 let kind = launch.kind;
@@ -138,14 +144,14 @@ async fn run_cli(binary: &Path, args: &[String], env: &[(String, String)], stdin
     Ok((out, tail))
 }
 
-async fn claude(launch: &Launch, prompt: &str) -> Result<String, String> {
+async fn claude(launch: &Launch, prompt: &str, model: Option<&str>) -> Result<String, String> {
     let binary = super::claude::resolve(launch.binary.as_deref()).ok_or("Claude Code is not installed.")?;
     let args: Vec<String> = [
         "-p",
         "--output-format",
         "json",
         "--model",
-        CLAUDE_MODEL,
+        model.unwrap_or(CLAUDE_MODEL),
         "--tools",
         "",
         "--disable-slash-commands",
@@ -188,10 +194,10 @@ pub fn parse_claude(out: &str) -> Result<String, String> {
     Ok(text.trim().to_owned())
 }
 
-async fn codex(launch: &Launch, prompt: &str) -> Result<String, String> {
+async fn codex(launch: &Launch, prompt: &str, model: Option<&str>) -> Result<String, String> {
     let binary = super::process::resolve_binary("codex", launch.binary.as_deref(), &[]).ok_or("Codex is not installed.")?;
     let out_file = scratch_dir().join(format!("codex-{}.txt", uuid::Uuid::new_v4().simple()));
-    let args: Vec<String> = vec![
+    let mut args: Vec<String> = vec![
         "exec".into(),
         "--ephemeral".into(),
         "--skip-git-repo-check".into(),
@@ -205,6 +211,9 @@ async fn codex(launch: &Launch, prompt: &str) -> Result<String, String> {
         out_file.display().to_string(),
         "-".into(),
     ];
+    if let Some(model) = model {
+        args.splice(1..1, ["-m".to_owned(), model.to_owned()]);
+    }
     let result = run_cli(&binary, &args, &launch.env, prompt).await;
     let text = std::fs::read_to_string(&out_file).unwrap_or_default();
     let _ = std::fs::remove_file(&out_file);

@@ -618,6 +618,12 @@ pub struct ShipState {
     /// Why the forge part is missing (signed out, no remote); the stage then
     /// stops at `Pushed`.
     pub note: Option<String>,
+    /// The branch tracks an upstream branch.
+    pub upstream: bool,
+    /// HEAD is detached: no branch to commit on, push or pull.
+    pub detached: bool,
+    /// The repository has at least one remote.
+    pub has_remote: bool,
 }
 
 // ── Commands and replies ─────────────────────────────────────────────────
@@ -691,6 +697,24 @@ pub enum ForgeCommand {
     /// (refused while it has uncommitted changes) and returns the thread
     /// working there. Replies `Reply::Thread`.
     CheckoutHere { project: ProjectId, number: u64, config: ThreadConfig },
+    /// The source control and text generation preferences. Replies
+    /// [`ForgeReply::SourceControl`].
+    SourceControl,
+    /// Replaces them (sanitized). Replies `Reply::Done`.
+    SetSourceControl { settings: Box<SourceControlSettings> },
+    /// Writes a sample for `task` with `settings` (not saved), so the
+    /// settings page can show that a backend and model answer. Replies
+    /// `Reply::Text`.
+    TestTextGeneration { task: TextTaskKind, settings: Box<SourceControlSettings> },
+    /// Edits a pull request: title and body, a comment, labels, reviewers,
+    /// a reaction, or a revert; see [`PrEdit`].
+    EditPullRequest { project: ProjectId, number: u64, edit: PrEdit },
+    /// Changes an issue on its tracker; see [`IssueEdit`].
+    EditIssue { project: Option<ProjectId>, tracker: TrackerKind, key: String, edit: IssueEdit },
+    /// The hosts Orbit can see from this computer: every project's remote,
+    /// each host's CLI and whether it is signed in, read afresh. Replies
+    /// [`ForgeReply::Hosts`].
+    RescanHosts,
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -704,6 +728,356 @@ pub enum ForgeReply {
     Ship(Box<ShipState>),
     Integrations(IntegrationSettings),
     Links(Vec<LinkState>),
+    SourceControl(Box<SourceControlSettings>),
+    Hosts(Vec<DetectedHost>),
+}
+
+/// An edit to a pull request that carries text, for
+/// [`ForgeCommand::EditPullRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum PrEdit {
+    /// New title and description (Markdown, checkboxes ticked or not).
+    Describe { title: String, body: String },
+    /// A comment on the conversation.
+    Comment { body: String },
+    /// Labels to add and to remove.
+    Labels { add: Vec<String>, remove: Vec<String> },
+    /// People (logins) whose review is requested.
+    RequestReviewers { reviewers: Vec<String> },
+    /// A reaction on the pull request itself.
+    React { reaction: Reaction },
+    /// Opens a pull request that reverts this merged one.
+    Revert,
+}
+
+/// The reactions every host offers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum Reaction {
+    #[default]
+    ThumbsUp,
+    ThumbsDown,
+    Laugh,
+    Hooray,
+    Confused,
+    Heart,
+    Rocket,
+    Eyes,
+}
+
+impl Reaction {
+    pub const ALL: [Reaction; 8] = [
+        Reaction::ThumbsUp,
+        Reaction::ThumbsDown,
+        Reaction::Laugh,
+        Reaction::Hooray,
+        Reaction::Confused,
+        Reaction::Heart,
+        Reaction::Rocket,
+        Reaction::Eyes,
+    ];
+
+    /// GitHub's REST name.
+    pub fn github(self) -> &'static str {
+        match self {
+            Reaction::ThumbsUp => "+1",
+            Reaction::ThumbsDown => "-1",
+            Reaction::Laugh => "laugh",
+            Reaction::Hooray => "hooray",
+            Reaction::Confused => "confused",
+            Reaction::Heart => "heart",
+            Reaction::Rocket => "rocket",
+            Reaction::Eyes => "eyes",
+        }
+    }
+
+    /// GitLab's award emoji name.
+    pub fn gitlab(self) -> &'static str {
+        match self {
+            Reaction::ThumbsUp => "thumbsup",
+            Reaction::ThumbsDown => "thumbsdown",
+            Reaction::Laugh => "laughing",
+            Reaction::Hooray => "tada",
+            Reaction::Confused => "confused",
+            Reaction::Heart => "heart",
+            Reaction::Rocket => "rocket",
+            Reaction::Eyes => "eyes",
+        }
+    }
+
+    pub fn emoji(self) -> &'static str {
+        match self {
+            Reaction::ThumbsUp => "👍",
+            Reaction::ThumbsDown => "👎",
+            Reaction::Laugh => "😄",
+            Reaction::Hooray => "🎉",
+            Reaction::Confused => "😕",
+            Reaction::Heart => "❤️",
+            Reaction::Rocket => "🚀",
+            Reaction::Eyes => "👀",
+        }
+    }
+}
+
+/// A change to an issue, for [`ForgeCommand::EditIssue`].
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum IssueEdit {
+    Comment { body: String },
+    Describe { title: String, body: String },
+    Close,
+    Reopen,
+    Labels { add: Vec<String>, remove: Vec<String> },
+    /// Logins to assign and to unassign (`@me` is the signed-in user).
+    Assignees { add: Vec<String>, remove: Vec<String> },
+    React { reaction: Reaction },
+}
+
+/// A host found by [`ForgeCommand::RescanHosts`].
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct DetectedHost {
+    pub kind: ForgeKind,
+    /// `github.com`, `gitlab.example.com`.
+    pub host: String,
+    /// Repositories on it, as `owner/name`, from the projects' remotes.
+    pub repos: Vec<String>,
+    /// The CLI Orbit uses for it (`gh`, `glab`), empty when none.
+    pub program: String,
+    pub auth: ForgeAuth,
+}
+
+// ── Source control and text generation preferences ───────────────────────
+
+/// Who writes generated text (commit messages, pull requests, branch
+/// names, titles).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum TextBackend {
+    /// A coding agent that is set up (the thread's own when it can, else
+    /// the first signed-in Claude Code or Codex).
+    #[default]
+    Agent,
+    OpenAi,
+    Anthropic,
+    OpenRouter,
+    /// Any OpenAI-compatible endpoint: Ollama, LM Studio, vLLM…
+    Compatible,
+}
+
+impl TextBackend {
+    pub const ALL: [TextBackend; 5] =
+        [TextBackend::Agent, TextBackend::OpenAi, TextBackend::Anthropic, TextBackend::OpenRouter, TextBackend::Compatible];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TextBackend::Agent => "Coding agent",
+            TextBackend::OpenAi => "OpenAI",
+            TextBackend::Anthropic => "Anthropic",
+            TextBackend::OpenRouter => "OpenRouter",
+            TextBackend::Compatible => "OpenAI-compatible (Ollama, LM Studio)",
+        }
+    }
+
+    /// The base address used when none is set.
+    pub fn default_endpoint(self) -> &'static str {
+        match self {
+            TextBackend::Agent => "",
+            TextBackend::OpenAi => "https://api.openai.com/v1",
+            TextBackend::Anthropic => "https://api.anthropic.com/v1",
+            TextBackend::OpenRouter => "https://openrouter.ai/api/v1",
+            TextBackend::Compatible => "http://localhost:11434/v1",
+        }
+    }
+
+    /// The model used when none is set.
+    pub fn default_model(self) -> &'static str {
+        match self {
+            TextBackend::Agent => "",
+            TextBackend::OpenAi => "gpt-4o-mini",
+            TextBackend::Anthropic => "claude-haiku-4-5",
+            TextBackend::OpenRouter => "openai/gpt-4o-mini",
+            TextBackend::Compatible => "llama3.2",
+        }
+    }
+
+    /// Needs an API key (local endpoints usually don't).
+    pub fn needs_key(self) -> bool {
+        matches!(self, TextBackend::OpenAi | TextBackend::Anthropic | TextBackend::OpenRouter)
+    }
+}
+
+/// The tasks text generation runs, for the per-task model picker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum TextTaskKind {
+    #[default]
+    CommitMessage,
+    PullRequest,
+    BranchName,
+    ThreadTitle,
+}
+
+impl TextTaskKind {
+    pub const ALL: [TextTaskKind; 4] =
+        [TextTaskKind::CommitMessage, TextTaskKind::PullRequest, TextTaskKind::BranchName, TextTaskKind::ThreadTitle];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TextTaskKind::CommitMessage => "Commit messages",
+            TextTaskKind::PullRequest => "Pull requests",
+            TextTaskKind::BranchName => "Branch names",
+            TextTaskKind::ThreadTitle => "Thread titles",
+        }
+    }
+}
+
+/// How generated commit messages and pull requests are written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum WritingStyle {
+    /// Follow what the repository's recent commits do.
+    #[default]
+    Repository,
+    /// `type(scope): summary`.
+    Conventional,
+    /// The user's own instructions ([`TextGenSettings::instructions`]).
+    Custom,
+}
+
+impl WritingStyle {
+    pub const ALL: [WritingStyle; 3] = [WritingStyle::Repository, WritingStyle::Conventional, WritingStyle::Custom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WritingStyle::Repository => "Follow the repository",
+            WritingStyle::Conventional => "Conventional Commits",
+            WritingStyle::Custom => "Custom instructions",
+        }
+    }
+}
+
+/// Text generation: backend, models per task, and writing style.
+#[derive(Clone, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct TextGenSettings {
+    pub backend: TextBackend,
+    /// Base address of the API; empty uses the backend's default.
+    pub endpoint: String,
+    /// The API key; never logged.
+    pub api_key: String,
+    /// The model for every task without its own; empty uses the backend's
+    /// default (for the agent backend: the agent's own cheap model).
+    pub model: String,
+    /// Per-task overrides, `(task, model)`. For the agent backend the model
+    /// is an agent instance id, optionally with a model (`codex`,
+    /// `claude/sonnet`).
+    pub task_models: Vec<(TextTaskKind, String)>,
+    pub style: WritingStyle,
+    /// The custom style's instructions.
+    pub instructions: String,
+    /// Fill in the repository's pull request template when it has one.
+    pub follow_templates: bool,
+}
+
+impl TextGenSettings {
+    /// The model for `task`: its own, else the shared one, else the
+    /// backend's default.
+    pub fn model_for(&self, task: TextTaskKind) -> String {
+        let own = self.task_models.iter().find(|(t, m)| *t == task && !m.trim().is_empty()).map(|(_, m)| m.trim());
+        let shared = Some(self.model.trim()).filter(|m| !m.is_empty());
+        own.or(shared).unwrap_or(self.backend.default_model()).to_owned()
+    }
+
+    /// The task's own model, empty when it uses the shared one.
+    pub fn own_model(&self, task: TextTaskKind) -> &str {
+        self.task_models.iter().find(|(t, _)| *t == task).map(|(_, m)| m.as_str()).unwrap_or("")
+    }
+
+    /// Sets (or clears, with an empty model) the task's own model.
+    pub fn set_own_model(&mut self, task: TextTaskKind, model: &str) {
+        self.task_models.retain(|(t, _)| *t != task);
+        if !model.trim().is_empty() {
+            self.task_models.push((task, model.trim().to_owned()));
+        }
+    }
+
+    /// The API's base address.
+    pub fn endpoint(&self) -> String {
+        let e = self.endpoint.trim().trim_end_matches('/');
+        if e.is_empty() { self.backend.default_endpoint().to_owned() } else { e.to_owned() }
+    }
+}
+
+impl std::fmt::Debug for TextGenSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextGenSettings")
+            .field("backend", &self.backend)
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &if self.api_key.is_empty() { "" } else { "<redacted>" })
+            .field("model", &self.model)
+            .field("task_models", &self.task_models)
+            .field("style", &self.style)
+            .field("follow_templates", &self.follow_templates)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The shortest automatic fetch interval, in seconds.
+pub const MIN_FETCH_SECS: u32 = 10;
+
+/// Source control preferences (Settings › Source control).
+///
+/// Kept by the engine in `<data>/source-control.bin`, outside the logged
+/// settings, because it holds an API key.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct SourceControlSettings {
+    /// Fetch the repositories of open threads in the background.
+    pub auto_fetch: bool,
+    /// Seconds between fetches (at least [`MIN_FETCH_SECS`]); Orbit waits
+    /// longer while nothing changes and after failures.
+    pub fetch_interval_secs: u32,
+    /// New worktrees start from the remote's default branch (fetched
+    /// first) instead of the local one.
+    pub worktrees_from_remote: bool,
+    /// Drop agents' `Co-Authored-By` and "Generated with" lines from the
+    /// merge commit's message.
+    pub remove_agent_credits: bool,
+    pub text: TextGenSettings,
+}
+
+impl Default for SourceControlSettings {
+    fn default() -> Self {
+        Self {
+            auto_fetch: true,
+            fetch_interval_secs: 30,
+            worktrees_from_remote: false,
+            remove_agent_credits: false,
+            text: TextGenSettings { follow_templates: true, ..Default::default() },
+        }
+    }
+}
+
+impl SourceControlSettings {
+    /// Trimmed, with the interval clamped and empty per-task models
+    /// dropped. Idempotent.
+    pub fn sanitized(mut self) -> Self {
+        self.fetch_interval_secs = self.fetch_interval_secs.clamp(MIN_FETCH_SECS, 3_600);
+        let t = &mut self.text;
+        t.endpoint = t.endpoint.trim().trim_end_matches('/').to_owned();
+        t.api_key = t.api_key.trim().to_owned();
+        t.model = t.model.trim().to_owned();
+        t.instructions = t.instructions.trim().to_owned();
+        t.task_models.retain(|(_, m)| !m.trim().is_empty());
+        for (_, m) in &mut t.task_models {
+            *m = m.trim().to_owned();
+        }
+        t.task_models.sort_by_key(|(task, _)| TextTaskKind::ALL.iter().position(|t| t == task));
+        t.task_models.dedup_by_key(|(task, _)| *task);
+        self
+    }
 }
 
 // ── Integration settings ─────────────────────────────────────────────────
@@ -810,6 +1184,26 @@ mod tests {
         assert!(shown.contains("<redacted>"));
         let back: IntegrationSettings = decode(&encode(&s)).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn source_control_settings_sanitize_and_hide_the_key() {
+        let mut s = SourceControlSettings { fetch_interval_secs: 1, ..Default::default() };
+        s.text.api_key = " sk-SECRET ".into();
+        s.text.endpoint = " http://localhost:1234/v1/ ".into();
+        s.text.task_models = vec![
+            (TextTaskKind::BranchName, " small ".into()),
+            (TextTaskKind::CommitMessage, " ".into()),
+            (TextTaskKind::BranchName, "other".into()),
+        ];
+        let s = s.sanitized();
+        assert_eq!(s.fetch_interval_secs, MIN_FETCH_SECS);
+        assert_eq!((s.text.api_key.as_str(), s.text.endpoint.as_str()), ("sk-SECRET", "http://localhost:1234/v1"));
+        assert_eq!(s.text.task_models, vec![(TextTaskKind::BranchName, "small".to_owned())]);
+        assert_eq!(s.clone().sanitized(), s, "idempotent");
+        assert!(!format!("{s:?}").contains("SECRET"));
+        let reply = ForgeReply::SourceControl(Box::new(s));
+        assert_eq!(decode::<ForgeReply>(&encode(&reply)).unwrap(), reply);
     }
 
     #[test]

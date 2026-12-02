@@ -76,6 +76,61 @@ impl Git {
         Ok(PushResult { remote, branch, set_upstream: true })
     }
 
+    /// Fetches every remote of the repository at `root` (pruning deleted
+    /// branches) without touching the working tree. Returns whether any
+    /// ref moved; `Ok(false)` when there is no remote at all.
+    pub async fn fetch_remotes(&self, root: &Path) -> Result<bool> {
+        let remotes = self.git(root, ["remote"]).await?;
+        if remotes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(false);
+        }
+        let argv = ["fetch", "--all", "--prune", "--no-recurse-submodules", "--no-write-fetch-head"];
+        let out = self.git_output(root, argv, Opts::default()).await?;
+        if !out.ok() {
+            return Err(failed("git", &args(argv), &out));
+        }
+        // Git reports updated refs on stderr and prints nothing else when
+        // nothing moved, apart from "Fetching <remote>" with `--all`.
+        let text = out.stderr_text();
+        Ok(text.lines().any(|l| !l.trim().is_empty() && !l.starts_with("Fetching ")))
+    }
+
+    /// Fetches `base` (or, when `None`, the remote's default branch) from
+    /// the repository's main remote and returns the commit it points at
+    /// there, so a new branch can start from it without tracking it.
+    /// `Ok(None)` when there is no remote or the remote has no such branch.
+    pub async fn fetched_base(&self, root: &Path, base: Option<&str>) -> Result<Option<String>> {
+        let remotes = String::from_utf8_lossy(&self.git(root, ["remote"]).await?).into_owned();
+        let remotes: Vec<&str> = remotes.lines().map(str::trim).filter(|r| !r.is_empty()).collect();
+        let Some(remote) = remotes.iter().find(|r| **r == "origin").or(remotes.first()).map(|r| r.to_string()) else {
+            return Ok(None);
+        };
+        let branch = match base {
+            Some(base) => base.strip_prefix(&format!("{remote}/")).unwrap_or(base).to_owned(),
+            None => {
+                // The remote's HEAD, as `git remote set-head` recorded it.
+                let head = format!("refs/remotes/{remote}/HEAD");
+                let out = self.git_output(root, ["symbolic-ref", "--short", head.as_str()], Opts::default()).await?;
+                match out.ok().then(|| out.stdout_text()) {
+                    Some(name) if !name.is_empty() => name.strip_prefix(&format!("{remote}/")).unwrap_or(&name).to_owned(),
+                    _ => return Ok(None),
+                }
+            }
+        };
+        let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
+        let fetch = self.git_output(root, ["fetch", "--no-tags", "--no-write-fetch-head", remote.as_str(), refspec.as_str()], Opts::default()).await?;
+        if !fetch.ok() {
+            let text = fetch.stderr_text();
+            if text.contains("couldn't find remote ref") {
+                return Ok(None);
+            }
+            return Err(failed("git", &args(["fetch", remote.as_str(), refspec.as_str()]), &fetch));
+        }
+        let commit = format!("refs/remotes/{remote}/{branch}^{{commit}}");
+        let out = self.git_output(root, ["rev-parse", "--verify", "--quiet", commit.as_str()], Opts::default()).await?;
+        Ok(out.ok().then(|| out.stdout_text()).filter(|sha| !sha.is_empty()))
+    }
+
     /// The branch's upstream (`origin/topic`), if it has one.
     pub async fn upstream(&self, root: &Path) -> Result<Option<String>> {
         let out = self.git_output(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], Opts::default()).await?;

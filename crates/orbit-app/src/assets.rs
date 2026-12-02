@@ -49,6 +49,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     SquareDashedMousePointer, Crop,
     // Projects: the manual order, unarchiving, adding by path.
     ArrowUp, ArrowDown, ArchiveRestore, FolderInput,
+    // Pull requests and issues: reactions, labels, reviewers.
+    FaceSlightlySmilingPlus, Tag, Users,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

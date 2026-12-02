@@ -38,6 +38,13 @@ pub fn suggested_branch(title: &str) -> String {
     if slug.is_empty() { "orbit/changes".into() } else { format!("orbit/{slug}") }
 }
 
+/// A generated branch name as the dialog uses it: under `orbit/` unless it
+/// already has a type prefix (`fix/…` with Conventional Commits).
+pub fn generated_branch(name: &str) -> String {
+    let name = name.trim();
+    if name.contains('/') { name.to_owned() } else { format!("orbit/{name}") }
+}
+
 /// What a commit of `chosen` of `all` files sends: an empty list means
 /// every change.
 pub fn commit_paths(all: &[FileChange], skipped: &HashSet<String>) -> Vec<String> {
@@ -72,6 +79,8 @@ struct Choices {
     new_branch: Cell<bool>,
     push: Cell<bool>,
     busy: Rc<Cell<bool>>,
+    /// A branch name is being written.
+    naming: Rc<Cell<bool>>,
 }
 
 fn dialog(app: Entity<AppState>, thread: ThreadId, context: String, status: GitStatus, after: AfterGit, window: &mut Window, cx: &mut App) {
@@ -86,6 +95,7 @@ fn dialog(app: Entity<AppState>, thread: ThreadId, context: String, status: GitS
         new_branch: Cell::new(on_default),
         push: Cell::new(status.upstream.is_some()),
         busy: Rc::default(),
+        naming: Rc::default(),
     });
     // The message is written while the dialog opens, unless one is typed.
     {
@@ -197,6 +207,26 @@ fn dialog(app: Entity<AppState>, thread: ThreadId, context: String, status: GitS
                 .child(format!("{current} is the default branch; these changes skip review there."))
         });
         let commit_label = if to_default { format!("Commit to {current}") } else { "Commit".to_owned() };
+        // The new branch's name, with a button that names it from the changes.
+        let name_row = {
+            let naming = choices.naming.get();
+            let (app, branch, context, busy) = (app.clone(), branch.clone(), context.clone(), choices.naming.clone());
+            h_flex().pl_6().gap_1().child(div().flex_1().child(Input::new(&branch).small())).child(
+                Button::new("generate-branch")
+                    .small()
+                    .ghost()
+                    .icon(Lucide::Sparkles)
+                    .loading(naming)
+                    .disabled(naming)
+                    .tooltip("Name the branch from the changes")
+                    .on_click(move |_, window, cx| {
+                        let branch = branch.clone();
+                        super::dialogs::generate(&app, thread, TextTask::BranchName, context.clone(), busy.clone(), window, cx, move |name, window, cx| {
+                            branch.update(cx, |b, cx| b.set_value(generated_branch(&name), window, cx));
+                        });
+                    }),
+            )
+        };
         let _ = window;
         dialog
             .title("Commit changes")
@@ -210,7 +240,7 @@ fn dialog(app: Entity<AppState>, thread: ThreadId, context: String, status: GitS
                         v_flex()
                             .gap_2()
                             .child(branch_toggle)
-                            .when(choices.new_branch.get(), |el| el.child(div().pl_6().child(Input::new(&branch).small())))
+                            .when(choices.new_branch.get(), |el| el.child(name_row))
                             .child(push_toggle)
                             .children(default_note),
                     ),
@@ -345,7 +375,13 @@ fn commit(app: Entity<AppState>, plan: Plan, after: AfterGit, window: &mut Windo
 mod tests {
     use std::collections::HashSet;
 
-    use super::{commit_paths, suggested_branch};
+    use super::{commit_paths, generated_branch, suggested_branch};
+
+    #[test]
+    fn generated_names_keep_their_type_prefix() {
+        assert_eq!(generated_branch(" fix-login-redirect\n"), "orbit/fix-login-redirect");
+        assert_eq!(generated_branch("feat/dark-mode"), "feat/dark-mode");
+    }
     use orbit_proto::*;
 
     #[test]

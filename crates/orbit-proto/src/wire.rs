@@ -664,6 +664,8 @@ pub enum TextTask {
     PullRequest,
     /// Free-form: `instructions` applied to `input`.
     Custom { instructions: String },
+    /// A git branch name (`kebab-case`, no prefix) for the work in `input`.
+    BranchName,
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]

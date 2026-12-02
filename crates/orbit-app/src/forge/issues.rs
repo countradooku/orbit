@@ -184,6 +184,24 @@ fn render_detail(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeVie
             .child(TextView::markdown(SharedString::from(format!("forge-issue-{key_slug}-c{i}")), c.body.clone()).selectable(true))
     });
     let busy = view.busy;
+    let open = issue.state != IssueState::Closed;
+    let editable = issue.tracker.is_forge();
+    let toolbar = editable.then(|| {
+        super::edit::toolbar(view, super::edit::Subject::Issue, cx).child(div().flex_1()).child(
+            Button::new("forge-issue-state")
+                .small()
+                .ghost()
+                .icon(if open { IconName::CircleX } else { IconName::CircleCheck })
+                .label(if open { "Close issue" } else { "Reopen" })
+                .loading(busy == Some("state"))
+                .disabled(busy.is_some())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let edit = if open { IssueEdit::Close } else { IssueEdit::Reopen };
+                    this.send_edit(super::edit::Subject::Issue, "state", super::edit::Edit::Issue(edit), window, cx)
+                })),
+        )
+    });
+    let tasks = if editable { super::edit::task_list(view, super::edit::Subject::Issue, &detail.body, cx) } else { None };
     v_flex()
         .id(SharedString::from(format!("forge-issue-detail-{}", issue.key)))
         .size_full()
@@ -246,6 +264,7 @@ fn render_detail(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeVie
                                 .on_click(move |_, _, cx| ForgeView::open_url(&url, cx)),
                         ),
                 )
+                .children(toolbar)
                 .child(if detail.body.trim().is_empty() {
                     div().text_sm().text_color(theme.muted_foreground).child("No description.").into_any_element()
                 } else {
@@ -253,6 +272,7 @@ fn render_detail(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeVie
                         .selectable(true)
                         .into_any_element()
                 })
+                .children(tasks)
                 .when(!detail.comments.is_empty(), |el| {
                     el.child(
                         v_flex()

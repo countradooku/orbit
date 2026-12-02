@@ -24,6 +24,7 @@ mod worktrees;
 mod usage;
 mod projects;
 mod lifecycle;
+mod textgen;
 
 /// A fake agent whose behavior is chosen by the prompt text:
 /// `ask` raises an approval, `crash` exits mid-turn, `slow` streams until

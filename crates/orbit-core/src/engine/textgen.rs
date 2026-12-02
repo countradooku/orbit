@@ -1,13 +1,23 @@
 //! One-shot text generation in the engine: thread titles after the first
 //! turn, and [`Command::GenerateText`] for commit messages, pull request
-//! text and anything else other parts of Orbit need written.
+//! text, branch names and anything else other parts of Orbit need written.
 //!
-//! The text is written by the thread's own instance when it can do so
-//! cheaply (Claude Code with Haiku, Codex with low effort), so it runs on
-//! the account the user picked for that thread; otherwise by the first
-//! signed-in Claude Code or Codex, and failing both by one headless turn of
-//! the thread's own agent. Nothing waits on it: the engine hands back a
-//! future and applies the result when it lands.
+//! Settings › Source control picks the backend ([`TextGenSettings`]):
+//!
+//! * **A coding agent** (the default). The text is written by the thread's
+//!   own instance when it can do so cheaply (Claude Code with Haiku, Codex
+//!   with low effort), so it runs on the account the user picked for that
+//!   thread; otherwise by the first signed-in Claude Code or Codex, and
+//!   failing both by one headless turn of the thread's own agent. A task
+//!   can name its own agent and model (`codex`, `claude/sonnet`).
+//! * **A model API** (`engine/textapi.rs`): OpenAI, Anthropic, OpenRouter
+//!   or an OpenAI-compatible server such as Ollama or LM Studio, with a
+//!   model per task.
+//!
+//! The writing style (follow the repository, Conventional Commits, or the
+//! user's own instructions) and whether to fill in pull request templates
+//! go into the prompts. Nothing waits on generation: the engine hands back
+//! a future and applies the result when it lands.
 
 use std::collections::HashMap;
 
@@ -69,13 +79,65 @@ impl Orchestrator {
         })
     }
 
-    /// [`Command::GenerateText`].
-    pub(crate) fn generate_text(&mut self, thread: Option<ThreadId>, task: TextTask, input: String) -> Deferred {
-        let Some(launch) = self.text_launch(thread) else {
+    /// A future that writes the answer to `prompt` for a task of `kind`
+    /// (`None`: free-form) on the backend `settings` pick.
+    fn write_with(&mut self, thread: Option<ThreadId>, kind: Option<TextTaskKind>, prompt: String, settings: &TextGenSettings) -> Deferred {
+        let model = match kind {
+            Some(kind) => settings.model_for(kind),
+            None => Some(settings.model.trim()).filter(|m| !m.is_empty()).unwrap_or(settings.backend.default_model()).to_owned(),
+        };
+        if settings.backend != TextBackend::Agent {
+            let settings = settings.clone();
+            return Box::pin(async move { super::textapi::generate(&settings, &model, &prompt).await.map(Reply::Text) });
+        }
+        // The agent backend: `instance` or `instance/model`, else automatic.
+        let (instance, agent_model) = match model.split_once('/') {
+            Some((instance, m)) => (instance.trim().to_owned(), Some(m.trim().to_owned()).filter(|m| !m.is_empty())),
+            None => (model.trim().to_owned(), None),
+        };
+        let launch = if instance.is_empty() {
+            self.text_launch(thread)
+        } else {
+            match crate::provider::presets::find(&self.store.settings().agents.instances, &instance) {
+                Some(found) => Some(self.launch_of(&found)),
+                None => return Box::pin(async move { Err(format!("No agent called “{instance}” is set up for writing text.")) }),
+            }
+        };
+        let Some(launch) = launch else {
             return Box::pin(async { Err("No signed-in agent can write this. Set one up in Settings.".to_owned()) });
         };
-        let prompt = task_prompt(&task, &input);
-        let future = self.generate(launch, prompt);
+        self.generate_model(launch, prompt, agent_model)
+    }
+
+    /// [`Self::generate`] with a model for Claude Code or Codex.
+    fn generate_model(&mut self, launch: Launch, prompt: String, model: Option<String>) -> Deferred {
+        let native = matches!(self.generator, Generator::Native) && matches!(launch.kind, ProviderKind::Claude | ProviderKind::Codex);
+        if native && model.is_some() {
+            return Box::pin(async move { oneshot::generate_with(launch, prompt, model).await.map(Reply::Text) });
+        }
+        self.generate(launch, prompt)
+    }
+
+    /// [`ForgeCommand::TestTextGeneration`]: a sample for `kind` with
+    /// unsaved `settings`.
+    pub(crate) fn test_text_generation(&mut self, kind: TextTaskKind, settings: SourceControlSettings) -> Deferred {
+        let settings = settings.sanitized().text;
+        let (task, input) = sample(kind);
+        let prompt = styled_prompt(&task, input, &settings);
+        let future = self.write_with(None, Some(kind), prompt, &settings);
+        Box::pin(async move {
+            match future.await? {
+                Reply::Text(text) => Ok(Reply::Text(clean(&task, &text))),
+                other => Ok(other),
+            }
+        })
+    }
+
+    /// [`Command::GenerateText`].
+    pub(crate) fn generate_text(&mut self, thread: Option<ThreadId>, task: TextTask, input: String) -> Deferred {
+        let settings = self.source_control().text.clone();
+        let prompt = styled_prompt(&task, &input, &settings);
+        let future = self.write_with(thread, task_kind(&task), prompt, &settings);
         Box::pin(async move {
             match future.await? {
                 Reply::Text(text) => Ok(Reply::Text(clean(&task, &text))),
@@ -105,8 +167,12 @@ impl Orchestrator {
         if conversation.trim().is_empty() {
             return;
         }
-        let Some(launch) = self.text_launch(Some(thread)) else { return };
-        let future = self.generate(launch, task_prompt(&TextTask::ThreadTitle, &conversation));
+        let settings = self.source_control().text.clone();
+        if settings.backend == TextBackend::Agent && settings.own_model(TextTaskKind::ThreadTitle).is_empty() && self.text_launch(Some(thread)).is_none() {
+            return;
+        }
+        let prompt = styled_prompt(&TextTask::ThreadTitle, &conversation, &settings);
+        let future = self.write_with(Some(thread), Some(TextTaskKind::ThreadTitle), prompt, &settings);
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {
             let title = match future.await {
@@ -195,6 +261,86 @@ pub(crate) fn regenerate_input(items: &[Item]) -> String {
     out
 }
 
+/// The task kind whose model a task uses; `None` for free-form tasks.
+pub(crate) fn task_kind(task: &TextTask) -> Option<TextTaskKind> {
+    match task {
+        TextTask::ThreadTitle => Some(TextTaskKind::ThreadTitle),
+        TextTask::CommitMessage => Some(TextTaskKind::CommitMessage),
+        TextTask::PullRequest => Some(TextTaskKind::PullRequest),
+        TextTask::BranchName => Some(TextTaskKind::BranchName),
+        TextTask::Custom { .. } => None,
+    }
+}
+
+/// A made-up input for the settings page's Test button.
+fn sample(kind: TextTaskKind) -> (TextTask, &'static str) {
+    const DIFF: &str = "Branch: main\n\ndiff --git a/src/login.rs b/src/login.rs\n--- a/src/login.rs\n+++ b/src/login.rs\n\
+@@ -10,7 +10,9 @@ fn redirect_after_login(user: &User) -> Url {\n-    Url::parse(\"/\").unwrap()\n\
++    // Send people back where they were before signing in.\n+    user.return_to.clone().unwrap_or_else(|| Url::parse(\"/\").unwrap())\n }\n";
+    match kind {
+        TextTaskKind::CommitMessage => (TextTask::CommitMessage, DIFF),
+        TextTaskKind::PullRequest => (TextTask::PullRequest, DIFF),
+        TextTaskKind::BranchName => (TextTask::BranchName, DIFF),
+        TextTaskKind::ThreadTitle => (
+            TextTask::ThreadTitle,
+            "User: After signing in, people land on the home page instead of where they were. Fix it.\nAgent: The redirect ignored return_to; it uses it now.\n",
+        ),
+    }
+}
+
+/// How the writing style reads in a prompt about commit messages or pull
+/// requests.
+fn style_rule(settings: &TextGenSettings) -> String {
+    match settings.style {
+        WritingStyle::Repository => "Follow the repository's conventions if the input shows them.".to_owned(),
+        WritingStyle::Conventional => "Use Conventional Commits: the summary is `type(scope): description`, with type one of feat, \
+fix, docs, style, refactor, perf, test, build, ci, chore or revert, and the scope optional."
+            .to_owned(),
+        WritingStyle::Custom if !settings.instructions.is_empty() => {
+            format!("Follow these instructions on style:\n<style>\n{}\n</style>", settings.instructions)
+        }
+        WritingStyle::Custom => "Follow the repository's conventions if the input shows them.".to_owned(),
+    }
+}
+
+/// The prompt for a task, written in the style `settings` asks for.
+pub fn styled_prompt(task: &TextTask, input: &str, settings: &TextGenSettings) -> String {
+    let style = style_rule(settings);
+    let input = cut(input, TASK_INPUT);
+    match task {
+        TextTask::CommitMessage => format!(
+            "Write a git commit message for these changes. First line: imperative summary, at most 72 \
+             characters, no trailing period. Then a blank line and a short body explaining what changed and \
+             why, wrapped at 72 columns, only if it adds something. {style} Reply with the message only.\n\n\
+             <changes>\n{input}\n</changes>"
+        ),
+        TextTask::PullRequest => {
+            let template = if settings.follow_templates {
+                "If the input includes a pull request template, fill it in instead of the sections above."
+            } else {
+                "Ignore any pull request template in the input."
+            };
+            format!(
+                "Write a pull request for these changes. First line: the title, at most 72 characters, no \
+                 trailing period. Then a blank line and the body in Markdown with a short \"## Summary\" and a \
+                 \"## Testing\" section. {template} {style} Reply with the title and body only.\n\n\
+                 <changes>\n{input}\n</changes>"
+            )
+        }
+        TextTask::BranchName => {
+            let prefix = match settings.style {
+                WritingStyle::Conventional => "Start with the change type and a slash (feat/, fix/, docs/, refactor/, chore/). ",
+                _ => "No prefix. ",
+            };
+            format!(
+                "Write a git branch name for this work: 2 to 5 lowercase English words joined by hyphens, naming \
+                 the change. {prefix}No spaces, no quotes. Reply with the branch name only.\n\n<work>\n{input}\n</work>"
+            )
+        }
+        other => task_prompt(other, input),
+    }
+}
+
 /// The prompt for a task.
 pub fn task_prompt(task: &TextTask, input: &str) -> String {
     let input = cut(input, TASK_INPUT);
@@ -216,6 +362,43 @@ pub fn task_prompt(task: &TextTask, input: &str) -> String {
              the title and body only.\n\n<changes>\n{input}\n</changes>"
         ),
         TextTask::Custom { instructions } => format!("{instructions}\n\n<input>\n{input}\n</input>"),
+        TextTask::BranchName => styled_prompt(task, input, &TextGenSettings::default()),
+    }
+}
+
+/// Branch names are cut to this many characters.
+const BRANCH_MAX: usize = 50;
+
+/// A model's answer as a valid branch name: lowercase words joined by
+/// hyphens, at most one `type/` prefix, nothing git would refuse.
+pub fn branch_name(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    // "Sure! `fix/thing`": the name is what is quoted.
+    let line = match line.split('`').nth(1) {
+        Some(quoted) if !quoted.trim().is_empty() => quoted,
+        _ => line,
+    };
+    let line = line.trim_matches(['"', '\'', '`', '*', ' ']);
+    let line = line.strip_prefix("Branch:").or_else(|| line.strip_prefix("branch:")).unwrap_or(line).trim();
+    let (prefix, rest) = match line.split_once('/') {
+        Some((p, r)) if !p.is_empty() && p.len() <= 10 && p.chars().all(|c| c.is_ascii_alphabetic()) => (Some(p.to_ascii_lowercase()), r),
+        _ => (None, line),
+    };
+    let mut name = String::new();
+    for c in rest.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            name.push(c);
+        } else if !name.is_empty() && !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    let mut name: String = name.trim_matches('-').chars().take(BRANCH_MAX).collect();
+    while name.ends_with('-') {
+        name.pop();
+    }
+    match prefix {
+        Some(prefix) if !name.is_empty() => format!("{prefix}/{name}"),
+        _ => name,
     }
 }
 
@@ -241,6 +424,7 @@ pub fn clean(task: &TextTask, text: &str) -> String {
             }
             if title.eq_ignore_ascii_case("title") { String::new() } else { title }
         }
+        TextTask::BranchName => branch_name(text),
         _ => text.to_owned(),
     }
 }
@@ -256,6 +440,46 @@ mod tests {
         assert_eq!(clean(&TextTask::ThreadTitle, "title"), "");
         let long = "word ".repeat(30);
         assert!(clean(&TextTask::ThreadTitle, &long).chars().count() <= TITLE_MAX + 1);
+    }
+
+    #[test]
+    fn branch_names_come_out_valid() {
+        assert_eq!(branch_name("Fix login redirect"), "fix-login-redirect");
+        assert_eq!(branch_name("`feat/Add Dark_Mode!`"), "feat/add-dark-mode");
+        assert_eq!(branch_name("Branch: fix/a..b~c^d:e"), "fix/a-b-c-d-e");
+        assert_eq!(clean(&TextTask::BranchName, "```\nchore/bump-deps\n```"), "chore/bump-deps");
+        assert!(branch_name(&"word-".repeat(40)).len() <= BRANCH_MAX);
+        assert_eq!(branch_name("!!!"), "");
+        assert_eq!(branch_name("Sure! `fix/Thing`"), "fix/thing");
+    }
+
+    #[test]
+    fn the_writing_style_reaches_the_prompts() {
+        let mut s = TextGenSettings::default();
+        assert!(styled_prompt(&TextTask::CommitMessage, "diff", &s).contains("repository's conventions"));
+        s.style = WritingStyle::Conventional;
+        assert!(styled_prompt(&TextTask::CommitMessage, "diff", &s).contains("Conventional Commits"));
+        assert!(styled_prompt(&TextTask::BranchName, "diff", &s).contains("feat/"));
+        s.style = WritingStyle::Custom;
+        s.instructions = "Write in French.".into();
+        assert!(styled_prompt(&TextTask::PullRequest, "diff", &s).contains("Write in French."));
+        s.follow_templates = false;
+        assert!(styled_prompt(&TextTask::PullRequest, "diff", &s).contains("Ignore any pull request template"));
+        s.follow_templates = true;
+        assert!(styled_prompt(&TextTask::PullRequest, "diff", &s).contains("fill it in"));
+    }
+
+    #[test]
+    fn each_task_uses_its_own_model_else_the_shared_one() {
+        let mut s = TextGenSettings { backend: TextBackend::OpenAi, ..Default::default() };
+        assert_eq!(s.model_for(TextTaskKind::CommitMessage), "gpt-4o-mini");
+        s.model = "gpt-4.1".into();
+        s.set_own_model(TextTaskKind::BranchName, "gpt-4.1-nano");
+        assert_eq!(s.model_for(TextTaskKind::CommitMessage), "gpt-4.1");
+        assert_eq!(s.model_for(TextTaskKind::BranchName), "gpt-4.1-nano");
+        s.set_own_model(TextTaskKind::BranchName, "");
+        assert_eq!(s.model_for(TextTaskKind::BranchName), "gpt-4.1");
+        assert_eq!(task_kind(&TextTask::Custom { instructions: String::new() }), None);
     }
 
     #[test]

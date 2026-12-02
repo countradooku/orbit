@@ -47,6 +47,11 @@ pub(crate) fn load(path: &Path) -> Integrations {
 pub(crate) fn save(path: &Path, integrations: &Integrations) -> std::io::Result<()> {
     let mut bytes = vec![V3];
     encode_into(&(integrations.forge.clone(), integrations.bots.clone()), &mut bytes);
+    write_private(path, &bytes)
+}
+
+/// Writes `bytes` to `path` atomically, readable by the user only.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("bin.tmp");
     {
         use std::io::Write as _;
@@ -59,7 +64,7 @@ pub(crate) fn save(path: &Path, integrations: &Integrations) -> std::io::Result<
             options.mode(0o600);
         }
         let mut file = options.open(&tmp)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
     }
     std::fs::rename(&tmp, path)

@@ -17,6 +17,7 @@
 //! * Every process is windowless and bounded by one semaphore.
 
 mod cli;
+pub mod credits;
 mod github;
 mod gitlab;
 /// The shared HTTPS client (also used by the chat bots).
@@ -130,6 +131,9 @@ pub struct MergeRequest {
     /// The source branch, for deleting it after the merge.
     pub head: String,
     pub cross_repo: bool,
+    /// Drop agents' credit lines from the merge commit's message
+    /// ([`credits::remove_agent_credits`]).
+    pub remove_credits: bool,
 }
 
 /// A git host: pull requests, checks and merges for one repository.
@@ -159,6 +163,13 @@ pub trait ForgeHost: Send + Sync {
     fn rerun(&self, checks: Vec<Check>, failed_only: bool) -> BoxFuture<'_, ()>;
     /// Changes the pull request's state. `head` is its source branch.
     fn update(&self, number: u64, action: PrAction, head: String) -> BoxFuture<'_, ()>;
+    /// Edits the pull request; a revert returns the new pull request's
+    /// address.
+    fn edit(&self, number: u64, edit: PrEdit) -> BoxFuture<'_, Option<String>> {
+        let _ = (number, edit);
+        let kind = self.kind();
+        Box::pin(async move { Err(ForgeError::Unsupported(kind)) })
+    }
 }
 
 /// A review to submit.
@@ -186,6 +197,12 @@ pub trait IssueTracker: Send + Sync {
     /// is empty; else matching it.
     fn issues(&self, query: &str) -> BoxFuture<'_, Vec<Issue>>;
     fn issue(&self, key: &str) -> BoxFuture<'_, IssueDetail>;
+    /// Changes an issue.
+    fn edit(&self, key: &str, edit: IssueEdit) -> BoxFuture<'_, ()> {
+        let _ = (key, edit);
+        let kind = self.kind();
+        Box::pin(async move { Err(ForgeError::NotConfigured(format!("Orbit can’t change {} issues yet.", kind.label()))) })
+    }
 }
 
 /// Programs and credentials, read from the settings for each request.
@@ -678,6 +695,92 @@ impl Forge {
         let result = host.merge(request).await;
         self.invalidate(&at.root);
         result
+    }
+
+    /// Edits a pull request; replies `Reply::Text` with the new pull
+    /// request's address after a revert, else `Reply::Done`.
+    pub async fn edit_pull_request(&self, config: &ForgeConfig, git: &Git, path: &Path, number: u64, edit: PrEdit) -> Result<Reply, ForgeError> {
+        if let PrEdit::Describe { title, .. } = &edit
+            && title.trim().is_empty()
+        {
+            return Err(ForgeError::NotConfigured("A pull request needs a title.".into()));
+        }
+        if let PrEdit::Comment { body } = &edit
+            && body.trim().is_empty()
+        {
+            return Err(ForgeError::NotConfigured("Write a comment first.".into()));
+        }
+        let at = self.locate(git, path).await?;
+        let result = self.host(config, &at)?.edit(number, edit).await;
+        self.invalidate(&at.root);
+        Ok(match result? {
+            Some(url) => Reply::Text(url),
+            None => Reply::Done,
+        })
+    }
+
+    /// Changes an issue on its tracker and drops what was cached about it.
+    pub async fn edit_issue(
+        &self,
+        config: &ForgeConfig,
+        git: &Git,
+        path: Option<&Path>,
+        kind: TrackerKind,
+        key: &str,
+        edit: IssueEdit,
+    ) -> Result<(), ForgeError> {
+        match &edit {
+            IssueEdit::Comment { body } if body.trim().is_empty() => {
+                return Err(ForgeError::NotConfigured("Write a comment first.".into()));
+            }
+            IssueEdit::Describe { title, .. } if title.trim().is_empty() => {
+                return Err(ForgeError::NotConfigured("An issue needs a title.".into()));
+            }
+            _ => {}
+        }
+        let (tracker, scope, _) = self.tracker_for(config, git, path, kind).await?;
+        let result = tracker.edit(key, edit).await;
+        let mut state = self.state.lock().unwrap();
+        state.cache.retain(|k, _| !matches!(k, Key::Issues(t, s, _) | Key::Issue(t, s, _) if *t == kind && *s == scope));
+        result
+    }
+
+    /// Detects the host of every project folder again, ignoring what was
+    /// cached, with each host's CLI and sign-in state.
+    pub async fn rescan(&self, config: &ForgeConfig, git: &Git, paths: &[PathBuf]) -> Vec<DetectedHost> {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.located.clear();
+            state.cache.retain(|k, _| !matches!(k, Key::Auth(_)));
+        }
+        let mut hosts: Vec<DetectedHost> = Vec::new();
+        for path in paths {
+            let Ok(at) = self.locate(git, path).await else { continue };
+            if let Some(found) = hosts.iter_mut().find(|h| h.kind == at.repo.kind && h.host == at.repo.host) {
+                if !found.repos.contains(&at.repo.path) {
+                    found.repos.push(at.repo.path.clone());
+                }
+                continue;
+            }
+            let program = match at.repo.kind {
+                ForgeKind::GitHub => "gh",
+                ForgeKind::GitLab => "glab",
+                _ => "",
+            };
+            let info = self.info(config, git, path).await;
+            hosts.push(DetectedHost {
+                kind: at.repo.kind,
+                host: at.repo.host.clone(),
+                repos: vec![at.repo.path.clone()],
+                program: program.into(),
+                auth: info.auth,
+            });
+        }
+        for host in &mut hosts {
+            host.repos.sort();
+        }
+        hosts.sort_by(|a, b| (a.host.as_str(), a.kind.label()).cmp(&(b.host.as_str(), b.kind.label())));
+        hosts
     }
 
     pub async fn disable_auto_merge(&self, config: &ForgeConfig, git: &Git, path: &Path, number: u64) -> Result<(), ForgeError> {

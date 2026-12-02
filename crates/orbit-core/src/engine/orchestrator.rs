@@ -500,6 +500,7 @@ impl Orchestrator {
     /// startup.
     pub fn recover(&mut self) {
         self.ensure_watch_loop();
+        self.ensure_fetch_loop();
         // Before the queues below, so a continued turn runs first.
         let continued = self.resume_cut_off();
         self.drop_unused_side_chats();
@@ -1066,6 +1067,9 @@ impl Orchestrator {
     }
 
     pub(crate) fn create_worktree(&mut self, thread: ThreadId, project: Project) {
+        if self.source_control().worktrees_from_remote {
+            return self.create_worktree_from_remote(thread, project);
+        }
         let base = project.base_branch.clone();
         self.create_worktree_from(thread, project, base);
     }
