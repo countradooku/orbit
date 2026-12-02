@@ -32,6 +32,7 @@ mod markdown;
 mod menu;
 mod model_picker;
 mod queue;
+mod redirect;
 mod send;
 mod stash;
 mod trigger;
