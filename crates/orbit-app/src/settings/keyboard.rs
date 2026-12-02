@@ -75,6 +75,15 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "New thread (Home’s composer)",
+        &[
+            ("CycleWorkspacePlace", "Current checkout or new worktree"),
+            ("UsePreviousWorktree", "Use the previous worktree"),
+            ("PickBaseBranch", "Pick the new worktree’s branch"),
+            ("CycleHost", "Run on the next host"),
+        ],
+    ),
+    (
         "Inbox",
         &[
             ("DeckNext", "Next card"),

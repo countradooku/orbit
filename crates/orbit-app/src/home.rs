@@ -372,6 +372,26 @@ impl Render for HomeView {
         v_flex()
             .size_full()
             .id("home")
+            // The controls under the composer, by key (bound in its draft).
+            .on_action(cx.listener(|this, _: &CycleWorkspacePlace, window, cx| {
+                this.picker.update(cx, |picker, cx| picker.cycle_place(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &UsePreviousWorktree, window, cx| {
+                if !this.picker.update(cx, |picker, cx| picker.use_previous(window, cx)) {
+                    window.push_notification(gpui_kit::component::notification::Notification::info("No previous worktree in this project yet."), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PickBaseBranch, window, cx| {
+                this.picker.update(cx, |picker, cx| picker.pick_branch(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &CycleHost, window, cx| {
+                let ids: Vec<String> = this.app.read(cx).hosts().hosts.iter().map(|h| h.id.clone()).collect();
+                let active = this.app.read(cx).active_entry().id.clone();
+                match crate::project::picker::next_host(&ids, &active) {
+                    Some(next) => crate::hosts::switch_to(next.clone().into(), window, cx),
+                    None => window.push_notification(gpui_kit::component::notification::Notification::info("Only one host: add another under Hosts."), cx),
+                }
+            }))
             .overflow_y_scroll()
             .items_center()
             .child(

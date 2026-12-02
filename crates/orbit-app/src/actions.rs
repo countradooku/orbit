@@ -114,6 +114,15 @@ gpui_kit::actions!(
         CopyReference,
         /// Copies the open pull request's number (`#123`).
         CopyPullRequestNumber,
+        /// Home's composer: where the next thread works, in turn: the
+        /// current checkout, then a new worktree.
+        CycleWorkspacePlace,
+        /// Home's composer: the worktree used last, directly.
+        UsePreviousWorktree,
+        /// Home's composer: a new worktree, with its base branch list focused.
+        PickBaseBranch,
+        /// Home's composer: run the next thread on the next host.
+        CycleHost,
     ]
 );
 
@@ -151,6 +160,8 @@ const ON_ROW: Option<&str> = Some(crate::ui::ROW_CONTEXT);
 /// A focused row of the sidebar.
 const ON_SIDEBAR_ROW: Option<&str> = Some("Sidebar > FocusRow");
 const OUTSIDE_TERMINAL: Option<&str> = Some("Workspace && !Terminal");
+/// Home's composer, the only draft.
+const IN_DRAFT: Option<&str> = Some("Composer && draft");
 
 /// One default binding: keystrokes (with `mod`), command and context.
 pub struct DefaultBinding {
@@ -215,13 +226,21 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("alt-right", GoForward, OUTSIDE_TEXT),
         bind("mod-[", GoBack, OUTSIDE_TERMINAL),
         bind("mod-]", GoForward, OUTSIDE_TERMINAL),
-        bind("mod-shift-h", SearchInFiles, None),
+        // In the workspace, not everywhere: a context-free binding outranks
+        // every contextual one, and Home's draft takes mod+shift+h.
+        bind("mod-shift-h", SearchInFiles, IN_WORKSPACE),
         bind("mod-alt-a", ChangeTheme, None),
         bind("mod-alt-shift-a", CycleAppearance, None),
         bind("mod-alt-shift-t", ToggleThemeEditor, None),
         // Not in a terminal, where Ctrl+Shift+C copies and Ctrl+Shift+K clears.
         bind("mod-shift-c", CopyReference, OUTSIDE_TERMINAL),
         bind("mod-shift-k", CopyPullRequestNumber, OUTSIDE_TERMINAL),
+        // Home's composer (a draft): the controls under it, as in T3 Code.
+        // mod+shift+g and mod+shift+h keep their meaning everywhere else.
+        bind("mod-shift-x", CycleWorkspacePlace, IN_DRAFT),
+        bind("mod-shift-l", UsePreviousWorktree, IN_DRAFT),
+        bind("mod-shift-g", PickBaseBranch, IN_DRAFT),
+        bind("mod-shift-h", CycleHost, IN_DRAFT),
         // The sidebar's rows.
         bind("shift-f10", ShowRowMenu, ON_SIDEBAR_ROW),
         bind("menu", ShowRowMenu, ON_SIDEBAR_ROW),

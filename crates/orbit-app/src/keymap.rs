@@ -1486,6 +1486,35 @@ mod ui_tests {
     }
 
     #[gpui_kit::test]
+    fn homes_draft_takes_t3s_picker_keys_and_they_mean_the_same_elsewhere(cx: &mut TestAppContext) {
+        open(cx, "[]");
+        cx.update(|cx| {
+            // Bound by the forge and Orbit's defaults outside the draft.
+            cx.bind_keys([gpui_kit::KeyBinding::new(crate::actions::platform("cmd-shift-g", "ctrl-shift-g"), crate::forge::GoPullRequests, crate::actions::IN_WORKSPACE)]);
+            let first = |keys: &str, contexts: &str| {
+                let stroke = super::parse_stroke(&super::expand_mod(keys)).unwrap();
+                let contexts: Vec<gpui_kit::KeyContext> =
+                    contexts.split(" > ").map(|c| gpui_kit::KeyContext::parse(c).unwrap()).collect();
+                let keymap = cx.key_bindings();
+                let keymap = keymap.borrow();
+                keymap.bindings_for_input(&[stroke], &contexts).0.first().map(|b| b.action().name().to_owned())
+            };
+            let draft = "Workspace > Composer draft";
+            assert_eq!(first("mod-shift-g", draft).as_deref(), Some("orbit::PickBaseBranch"));
+            assert_eq!(first("mod-shift-g", "Workspace > Composer").as_deref(), Some("orbit_forge::GoPullRequests"));
+            assert_eq!(first("mod-shift-h", draft).as_deref(), Some("orbit::CycleHost"));
+            assert_eq!(first("mod-shift-h", "Workspace").as_deref(), Some("orbit::SearchInFiles"));
+            assert_eq!(first("mod-shift-x", draft).as_deref(), Some("orbit::CycleWorkspacePlace"));
+            assert_eq!(first("mod-shift-l", draft).as_deref(), Some("orbit::UsePreviousWorktree"));
+            assert_eq!(first("mod-[", "Workspace").as_deref(), Some("orbit::GoBack"));
+            assert_eq!(first("mod-]", "Workspace").as_deref(), Some("orbit::GoForward"));
+            assert_eq!(first("mod-[", "Workspace > Terminal"), None, "the terminal keeps mod+[");
+            assert_eq!(first("mod-shift-c", "Workspace > Thread").as_deref(), Some("orbit::CopyReference"));
+            assert_eq!(first("mod-shift-c", "Workspace > Terminal"), None, "the terminal keeps its copy key");
+        });
+    }
+
+    #[gpui_kit::test]
     fn script_rules_run_a_project_target_by_id(cx: &mut TestAppContext) {
         let file = r#"[
             { "key": "mod-shift-t", "command": "script.test.run" },

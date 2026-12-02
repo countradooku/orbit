@@ -144,6 +144,32 @@ impl WorkspacePicker {
         cx.notify();
     }
 
+    /// `mod+shift+x`: the checkout, then a new worktree, in turn.
+    pub fn cycle_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = next_place(&self.place);
+        self.choose(next, None, window, cx);
+    }
+
+    /// `mod+shift+l`: the worktree another thread used last. False when
+    /// there is none.
+    pub fn use_previous(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(entry) = self.previous.first().cloned() else { return false };
+        self.choose(Place::Existing { path: entry.path, branch: entry.branch }, None, window, cx);
+        true
+    }
+
+    /// `mod+shift+g`: a new worktree, with its base branch list focused
+    /// once it has loaded.
+    pub fn pick_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.place != Place::NewWorktree {
+            self.choose(Place::NewWorktree, None, window, cx);
+        }
+        if let Some((_, select)) = &self.branches {
+            let focus = select.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+        }
+    }
+
     /// The next thread follows the defaults again (after it started).
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.touched = false;
@@ -324,6 +350,23 @@ impl Render for WorkspacePicker {
     }
 }
 
+/// Where [`WorkspacePicker::cycle_place`] goes from `place`.
+fn next_place(place: &Place) -> Place {
+    match place {
+        Place::Checkout => Place::NewWorktree,
+        Place::NewWorktree | Place::Existing { .. } => Place::Checkout,
+    }
+}
+
+/// The host after `active` in `hosts`, round; `None` with one host or none.
+pub fn next_host<'a>(hosts: &'a [String], active: &str) -> Option<&'a String> {
+    if hosts.len() < 2 {
+        return None;
+    }
+    let at = hosts.iter().position(|h| h == active).map_or(0, |ix| ix + 1);
+    hosts.get(at % hosts.len())
+}
+
 /// The worktrees the menu offers: on disk, newest first, a dozen at most.
 fn previous_worktrees(entries: Vec<WorktreeEntry>) -> Vec<WorktreeEntry> {
     let mut entries: Vec<WorktreeEntry> = entries.into_iter().filter(|e| e.exists).collect();
@@ -404,6 +447,19 @@ mod tests {
     use super::{Place, new_thread_commands, place_from, previous_worktrees, sort_branches, worktree_detail, worktree_label};
     use gpui_kit::SharedString;
     use orbit_proto::{ProjectId, Thread, Workspace, WorktreeEntry};
+
+    #[test]
+    fn the_workspace_key_alternates_and_the_host_key_goes_round() {
+        use super::{next_host, next_place};
+        assert_eq!(next_place(&Place::Checkout), Place::NewWorktree);
+        assert_eq!(next_place(&Place::NewWorktree), Place::Checkout);
+        assert_eq!(next_place(&Place::Existing { path: "/w".into(), branch: None }), Place::Checkout);
+        let hosts: Vec<String> = ["local", "box", "wsl"].map(String::from).to_vec();
+        assert_eq!(next_host(&hosts, "local").map(String::as_str), Some("box"));
+        assert_eq!(next_host(&hosts, "wsl").map(String::as_str), Some("local"));
+        assert_eq!(next_host(&hosts, "gone").map(String::as_str), Some("local"));
+        assert_eq!(next_host(&hosts[..1], "local"), None);
+    }
 
     fn entry(path: &str, active_ms: u64, exists: bool, changed: Option<u32>) -> WorktreeEntry {
         WorktreeEntry { path: path.into(), active_ms, exists, changed, branch: Some(format!("orbit/{path}")), ..Default::default() }
