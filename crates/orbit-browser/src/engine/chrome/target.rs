@@ -83,6 +83,22 @@ impl Target {
             }
         };
         browser.adopt(&id);
+        Self::attach(browser, id, css_size, scale, events, wake).await
+    }
+
+    /// Takes over the page `id` that Chrome made (one this browser has
+    /// [adopted](Browser::adopt), such as the developer tools it opened for
+    /// a preview), set up as [`Self::open`] sets up a new one. It is closed
+    /// when the target is dropped.
+    pub(crate) async fn attach(
+        browser: Arc<Browser>,
+        id: String,
+        css_size: (u32, u32),
+        scale: f32,
+        events: UnboundedSender<Event>,
+        wake: UnboundedSender<()>,
+    ) -> Result<Self> {
+        let connection = browser.connection().clone();
         // Until the page is a `Target` (which closes it when dropped), a
         // preview that goes away meanwhile must not leave it open.
         let unclaimed = Unclaimed { browser: browser.clone(), id: Some(id.clone()) };
@@ -122,6 +138,11 @@ impl Target {
             ("Runtime.enable", json!({})),
             ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": CURSOR_SCRIPT, "worldName": WORLD, "runImmediately": true })),
             ("Runtime.addBinding", json!({ "name": CURSOR_BINDING, "executionContextName": WORLD })),
+            ("Runtime.addBinding", json!({ "name": super::super::PAGE_BINDING })),
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": super::super::page_script(super::super::CHROME_SEND), "runImmediately": true }),
+            ),
             ("Page.setInterceptFileChooserDialog", json!({ "enabled": true })),
         ];
         for (method, params) in setup {

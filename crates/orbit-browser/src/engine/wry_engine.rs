@@ -33,6 +33,15 @@ impl Engine {
     pub(crate) fn new(initial: Option<&Url>, events: EngineEvents, window: &mut Window, cx: &mut App) -> Self {
         let mut builder = WebViewBuilder::new()
             .with_devtools(true)
+            .with_initialization_script(super::page_script(super::WRY_SEND))
+            .with_ipc_handler({
+                let events = events.clone();
+                move |request| {
+                    if let Some(event) = super::page_message(request.body()) {
+                        report(&events, event);
+                    }
+                }
+            })
             .with_on_page_load_handler({
                 let events = events.clone();
                 move |event, url| match event {
@@ -94,6 +103,38 @@ impl Engine {
     pub(crate) fn reload(&self, cx: &mut App) {
         self.update(cx, |view| {
             let _ = view.raw().reload();
+        });
+    }
+
+    /// Mutes or unmutes the page's sound (its media elements and Web Audio).
+    pub(crate) fn set_muted(&self, muted: bool, cx: &mut App) {
+        let script = super::mute_script(muted);
+        self.update(cx, move |view| {
+            let _ = view.raw().evaluate_script(&script);
+        });
+    }
+
+    /// WKWebView and WebKitGTK reload from their cache's validation rules
+    /// only; [`Self::clear_data`] with the cache first empties it.
+    pub(crate) fn hard_reload(&self, cx: &mut App) {
+        self.reload(cx);
+    }
+
+    /// Cookies are deleted one by one; the cache goes with every other kind
+    /// of site data (Wry clears them together).
+    pub(crate) fn clear_data(&self, what: crate::ClearData, cx: &mut App) {
+        self.update(cx, |view| {
+            let raw = view.raw();
+            match what {
+                crate::ClearData::Cache => {
+                    let _ = raw.clear_all_browsing_data();
+                }
+                crate::ClearData::Cookies => {
+                    for cookie in raw.cookies().unwrap_or_default() {
+                        let _ = raw.delete_cookie(&cookie);
+                    }
+                }
+            }
         });
     }
 

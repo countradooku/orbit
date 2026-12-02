@@ -25,6 +25,9 @@ impl Engine {
     pub(crate) fn forward(&self, _: &mut App) {}
     pub(crate) fn reload(&self, _: &mut App) {}
     pub(crate) fn stop(&self, _: &mut App) {}
+    pub(crate) fn hard_reload(&self, _: &mut App) {}
+    pub(crate) fn set_muted(&self, _: bool, _: &mut App) {}
+    pub(crate) fn clear_data(&self, _: crate::ClearData, _: &mut App) {}
 
     pub(crate) fn toggle_devtools(&self, _: &mut App) -> Option<bool> {
         None

@@ -159,6 +159,8 @@ pub struct PreviewPrefs {
     /// [`Viewport::key`] and whether it is turned.
     pub viewport: String,
     pub landscape: bool,
+    /// The freeform viewport's size, as `1024x768`.
+    pub freeform: String,
 }
 
 impl Default for PreviewPrefs {
@@ -170,6 +172,7 @@ impl Default for PreviewPrefs {
             appearance: Appearance::System.key().to_owned(),
             viewport: Viewport::Fill.key().to_owned(),
             landscape: false,
+            freeform: DEFAULT_FREEFORM.to_owned(),
         }
     }
 }
@@ -186,9 +189,25 @@ impl PreviewPrefs {
             search,
             zoom,
             appearance: Appearance::from_key(&self.appearance).unwrap_or_default(),
-            viewport: Viewport::from_key(&self.viewport, self.landscape),
+            viewport: match self.viewport.as_str() {
+                "custom" => {
+                    let (width, height) = parse_size(&self.freeform).unwrap_or((1024, 768));
+                    Viewport::custom(width, height)
+                }
+                key => Viewport::from_key(key, self.landscape),
+            },
         }
     }
+}
+
+/// The freeform viewport new pages get until one is typed.
+const DEFAULT_FREEFORM: &str = "1024x768";
+
+/// `1024x768` (or `1024×768`, `1024 x 768`) as a width and a height.
+pub fn parse_size(text: &str) -> Option<(u32, u32)> {
+    let text = text.trim().to_lowercase().replace('×', "x");
+    let (width, height) = text.split_once('x')?;
+    Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
 }
 
 /// Saves a change to the preview's preferences and applies it to new pages.
@@ -253,6 +272,16 @@ fn page_items() -> Vec<SettingItem> {
     viewports.extend(
         DEVICES.iter().map(|d| (SharedString::from(d.key), SharedString::from(format!("{} · {}×{}", d.label, d.width, d.height)))),
     );
+    viewports.push(("custom".into(), "Freeform".into()));
+    let freeform = SettingField::input(
+        |cx| SharedString::from(crate::prefs::get(cx).preview.freeform.clone()),
+        |text: SharedString, cx| {
+            if let Some((width, height)) = parse_size(&text) {
+                let Some((width, height)) = Viewport::custom(width, height).size() else { return };
+                update_preview(cx, |p| p.freeform = format!("{width}x{height}"));
+            }
+        },
+    );
     let viewport = SettingField::dropdown(
         viewports,
         |cx| SharedString::from(crate::prefs::get(cx).preview.viewport.clone()),
@@ -273,8 +302,11 @@ fn page_items() -> Vec<SettingItem> {
             .description("The colour scheme pages are told the system uses (prefers-color-scheme). Needs the Chrome engine.")
             .keywords(["browser", "preview", "dark", "light", "color scheme", "colour scheme"]),
         SettingItem::new("Viewport", viewport)
-            .description("The screen new preview pages are laid out for: the panel, or a phone, tablet or laptop.")
-            .keywords(["browser", "preview", "device", "mobile", "phone", "tablet", "responsive"]),
+            .description("The screen new preview pages are laid out for: the panel, a phone, tablet or laptop, or a freeform size you drag by the page’s edges.")
+            .keywords(["browser", "preview", "device", "mobile", "phone", "tablet", "responsive", "freeform"]),
+        SettingItem::new("Freeform size", freeform)
+            .description("The size a freeform viewport starts at, in CSS pixels, such as 1024x768 (200 to 4096 on each side).")
+            .keywords(["browser", "preview", "freeform", "viewport", "size", "custom"]),
     ]
 }
 
@@ -614,6 +646,12 @@ mod tests {
         assert_eq!((read.search, read.zoom, read.appearance, read.viewport), (SearchEngine::DuckDuckGo, 1., Appearance::System, Viewport::Fill));
         let custom = PreviewPrefs { search: "custom".into(), custom_search: "https://s.example/?q=%s".into(), ..PreviewPrefs::default() };
         assert_eq!(custom.defaults().search, SearchEngine::Custom("https://s.example/?q=%s".into()));
+        // Freeform at its typed size, kept in range; an unreadable size falls back.
+        let free = PreviewPrefs { viewport: "custom".into(), freeform: "1280 × 9000".into(), ..PreviewPrefs::default() };
+        assert_eq!(free.defaults().viewport, Viewport::custom(1280, 4096));
+        let odd = PreviewPrefs { viewport: "custom".into(), freeform: "big".into(), ..PreviewPrefs::default() };
+        assert_eq!(odd.defaults().viewport, Viewport::custom(1024, 768));
+        assert_eq!(super::parse_size("800x600"), Some((800, 600)));
     }
     use orbit_proto::*;
 

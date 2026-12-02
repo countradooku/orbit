@@ -18,6 +18,10 @@ use crate::{BrowserEvent, BrowserView, ServerOffer};
 /// Tabs open at most.
 pub const MAX_TABS: usize = 8;
 
+/// What a developer tools tab's address field shows.
+const DEVTOOLS_URL: &str = "devtools://devtools/bundled/devtools_app.html";
+
+
 /// A tab in the background is released (its browser process with it, its
 /// address kept) after this.
 pub const RELEASE_HIDDEN_TAB: Duration = Duration::from_secs(5 * 60);
@@ -42,6 +46,8 @@ struct Tab {
     _events: Subscription,
     /// Releases the page while the tab is in the background.
     release: Task<()>,
+    /// For a developer tools tab (Chrome), the tab it inspects.
+    inspects: Option<EntityId>,
 }
 
 impl EventEmitter<BrowserEvent> for BrowserTabs {}
@@ -76,11 +82,22 @@ impl BrowserTabs {
             view.set_local_servers(self.servers.clone(), cx);
             view.set_visible(false, cx);
         });
-        let events = cx.subscribe(&view, |this, view, event: &BrowserEvent, cx| {
-            let shown = this.active() == &view;
+        let events = cx.subscribe_in(&view, window, |this, view, event: &BrowserEvent, window, cx| {
+            let shown = this.active() == view;
             match event {
+                BrowserEvent::DevToolsOpened => this.open_devtools_tab(view, window, cx),
+                BrowserEvent::DevToolsClosed => {
+                    let id = view.entity_id();
+                    if let Some(ix) = this.tabs.iter().position(|t| t.inspects == Some(id)) {
+                        this.close_tab(ix, window, cx);
+                    }
+                }
                 // What the tab strip shows changed.
-                BrowserEvent::TitleChanged(_) | BrowserEvent::LoadingChanged(_) if !shown => cx.notify(),
+                BrowserEvent::TitleChanged(_) | BrowserEvent::LoadingChanged(_) | BrowserEvent::AudioChanged
+                    if !shown =>
+                {
+                    cx.notify()
+                }
                 BrowserEvent::UrlChanged(_) if !shown => {
                     cx.notify();
                     cx.emit(BrowserEvent::TabsChanged);
@@ -92,7 +109,35 @@ impl BrowserTabs {
                 _ => {}
             }
         });
-        Tab { view, _events: events, release: Task::ready(()) }
+        Tab { view, _events: events, release: Task::ready(()), inspects: None }
+    }
+
+    /// Shows the developer tools Chrome opened for `inspected` in a tab
+    /// after it (closing tools it had open), or says why not when every tab
+    /// is taken.
+    fn open_devtools_tab(&mut self, inspected: &Entity<BrowserView>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = inspected.update(cx, |view, _| view.take_devtools_page()) else { return };
+        let id = inspected.entity_id();
+        if let Some(ix) = self.tabs.iter().position(|t| t.inspects == Some(id)) {
+            self.close_tab(ix, window, cx);
+        }
+        let Some(at) = self.tabs.iter().position(|t| t.view.entity_id() == id) else { return };
+        if self.tabs.len() >= MAX_TABS {
+            inspected.update(cx, |view, cx| view.set_devtools_open(false, cx));
+            use gpui_kit::component::{WindowExt as _, notification::Notification};
+            window.push_notification(
+                Notification::warning(format!("Close a tab to open the developer tools: {MAX_TABS} tabs are open.")),
+                cx,
+            );
+            return;
+        }
+        let mut tab = self.make_tab(window, cx);
+        tab.inspects = Some(id);
+        let url = Url::parse(DEVTOOLS_URL).expect("a valid address");
+        tab.view.update(cx, |view, cx| view.attach_page(page, url, cx));
+        self.tabs.insert(at + 1, tab);
+        self.activate(at + 1, window, cx);
+        cx.emit(BrowserEvent::TabsChanged);
     }
 
     /// The tab shown.
@@ -113,9 +158,10 @@ impl BrowserTabs {
         self.tabs.is_empty()
     }
 
-    /// Each tab's address, in order.
+    /// Each tab's address, in order; developer tools tabs have none to
+    /// reopen.
     pub fn urls(&self, cx: &App) -> Vec<Option<Url>> {
-        self.tabs.iter().map(|t| t.view.read(cx).url().cloned()).collect()
+        self.tabs.iter().map(|t| if t.inspects.is_some() { None } else { t.view.read(cx).url().cloned() }).collect()
     }
 
     /// Opens a tab after the shown one and shows it: on `url`, or blank
@@ -143,6 +189,15 @@ impl BrowserTabs {
         if index >= self.tabs.len() {
             return;
         }
+        // A page's developer tools close with it.
+        let id = self.tabs[index].view.entity_id();
+        if let Some(tools) = self.tabs.iter().position(|t| t.inspects == Some(id)) {
+            self.close_tab(tools, window, cx);
+            if let Some(index) = self.tabs.iter().position(|t| t.view.entity_id() == id) {
+                self.close_tab(index, window, cx);
+            }
+            return;
+        }
         if self.tabs.len() == 1 {
             let tab = self.make_tab(window, cx);
             let old = std::mem::replace(&mut self.tabs[0], tab);
@@ -157,6 +212,11 @@ impl BrowserTabs {
         }
         let closed = self.tabs.remove(index);
         closed.view.update(cx, |view, cx| view.suspend(cx));
+        if let Some(inspected) = closed.inspects
+            && let Some(tab) = self.tabs.iter().find(|t| t.view.entity_id() == inspected)
+        {
+            tab.view.update(cx, |view, cx| view.set_devtools_open(false, cx));
+        }
         let was_active = index == self.active;
         if index < self.active || (was_active && self.active == self.tabs.len()) {
             self.active -= 1;
@@ -223,7 +283,8 @@ impl BrowserTabs {
             let view = tab.view.clone();
             let was = view.read(cx).is_visible();
             view.update(cx, |view, cx| view.set_visible(shown, cx));
-            if shown {
+            if shown || tab.inspects.is_some() {
+                // Developer tools can't be reopened once released: they stay.
                 tab.release = Task::ready(());
             } else if ix != active && (was || !view.read(cx).is_suspended()) {
                 let weak = view.downgrade();
@@ -262,7 +323,17 @@ impl BrowserTabs {
     /// Releases every tab's page (see [`BrowserView::suspend`]).
     pub fn suspend(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
+        // Developer tools can't be reopened once released: their tabs close.
+        let tools: Vec<usize> = (0..self.tabs.len()).rev().filter(|&ix| self.tabs[ix].inspects.is_some()).collect();
+        for ix in tools {
+            let tab = self.tabs.remove(ix);
+            tab.view.update(cx, |view, cx| view.suspend(cx));
+            if ix < self.active || self.active >= self.tabs.len() {
+                self.active = self.active.saturating_sub(1);
+            }
+        }
         for tab in &mut self.tabs {
+            tab.view.update(cx, |view, cx| view.set_devtools_open(false, cx));
             tab.release = Task::ready(());
             tab.view.update(cx, |view, cx| view.suspend(cx));
         }
@@ -331,10 +402,36 @@ impl BrowserTabs {
                 .cursor_pointer()
                 .when(selected, |tab| tab.bg(theme.secondary).text_color(theme.secondary_foreground))
                 .when(!selected, |tab| tab.text_color(theme.muted_foreground).hover(|tab| tab.bg(theme.list_hover)))
-                .when(view.is_loading(), |tab| {
-                    tab.child(gpui_kit::component::Icon::new(IconName::LoaderCircle).xsmall())
+                .child(match (view.is_loading(), view.favicon()) {
+                    (true, _) => gpui_kit::component::Icon::new(IconName::LoaderCircle).xsmall().into_any_element(),
+                    (false, Some(icon)) => {
+                        img(ImageSource::Image(icon.clone())).size_3p5().flex_none().into_any_element()
+                    }
+                    (false, None) => gpui_kit::component::Icon::new(if tab.inspects.is_some() {
+                        IconName::Inspector
+                    } else {
+                        IconName::Globe
+                    })
+                    .xsmall()
+                    .text_color(theme.muted_foreground)
+                    .into_any_element(),
                 })
                 .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                .when(view.is_audible() || view.is_muted(), |tab| {
+                    let muted = view.is_muted();
+                    let target = self.tabs[ix].view.clone();
+                    tab.child(
+                        Button::new(ElementId::Name(format!("browser-tab-mute-{id}").into()))
+                            .ghost()
+                            .xsmall()
+                            .icon(if muted { IconName::VolumeX } else { IconName::Volume2 })
+                            .tooltip(if muted { "Unmute tab" } else { "Mute tab" })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                target.update(cx, |view, cx| view.set_muted(!muted, cx));
+                            })),
+                    )
+                })
                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx))
                 .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
                 .on_mouse_down(

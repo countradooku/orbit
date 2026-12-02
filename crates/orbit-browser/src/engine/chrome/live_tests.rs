@@ -351,3 +351,80 @@ fn a_real_chrome_finds_text_and_emulates_a_phone_in_dark_mode() {
     eventually("the phone's screen", || block_on(target.evaluate("screen.width")).ok() == Some(json!(375)));
     assert_eq!(block_on(target.evaluate("matchMedia('(prefers-color-scheme: dark)').matches")).unwrap(), json!(true));
 }
+
+#[test]
+fn developer_tools_open_as_a_page_and_profile_data_clears() {
+    let Some(program) = find(&Search::from_env()) else {
+        eprintln!("skipped: no Chromium browser is installed");
+        return;
+    };
+    let profile = std::env::temp_dir().join(format!("orbit-chrome-devtools-{}", std::process::id()));
+    let browser = Browser::launch(&program, &profile, 1.).expect("Chrome starts");
+    let (events_tx, _events) = mpsc::unbounded();
+    let (wake_tx, _wake) = mpsc::unbounded();
+    let target = block_on(Target::open(browser.clone(), (400, 300), 1., events_tx, wake_tx)).expect("a page opens");
+    let port = serve();
+    block_on(target.navigate(&format!("http://127.0.0.1:{port}/"))).expect("navigates");
+
+    // A cookie, then Clear cookies: gone.
+    eventually("the cookie", || {
+        let _ = block_on(target.evaluate("document.cookie = 'kept=1; max-age=3600'"));
+        block_on(target.evaluate("document.cookie")).ok() == Some(json!("kept=1"))
+    });
+    block_on(target.call("Network.clearBrowserCookies", json!({}))).expect("cookies clear");
+    block_on(target.call("Network.clearBrowserCache", json!({}))).expect("the cache clears");
+    assert_eq!(block_on(target.evaluate("document.cookie")).unwrap(), json!(""));
+    block_on(target.call("Page.reload", json!({ "ignoreCache": true }))).expect("a hard reload");
+
+    // The developer tools: a page of their own that a preview can show.
+    browser.creating();
+    let reply = block_on(browser.connection().call(None, "Target.openDevTools", json!({ "targetId": target.id() })))
+        .expect("developer tools open");
+    let id = reply["targetId"].as_str().expect("their page").to_owned();
+    browser.adopt(&id);
+    let (tools_tx, _tools_events) = mpsc::unbounded();
+    let (tools_wake, mut tools_woken) = mpsc::unbounded();
+    let tools = block_on(Target::attach(browser.clone(), id.clone(), (600, 400), 1., tools_tx, tools_wake))
+        .expect("their page attaches");
+    assert_eq!(tools.id(), id);
+    block_on(tools_woken.next()).expect("a frame of the developer tools");
+    eventually("the developer tools' address", || {
+        block_on(tools.evaluate("location.protocol")).ok() == Some(json!("devtools:"))
+    });
+}
+
+#[test]
+fn pages_report_their_icon_and_are_muted() {
+    let Some(program) = find(&Search::from_env()) else {
+        eprintln!("skipped: no Chromium browser is installed");
+        return;
+    };
+    let profile = std::env::temp_dir().join(format!("orbit-chrome-icon-{}", std::process::id()));
+    let browser = Browser::launch(&program, &profile, 1.).expect("Chrome starts");
+    let (events_tx, mut events) = mpsc::unbounded();
+    let (wake_tx, _wake) = mpsc::unbounded();
+    let target = block_on(Target::open(browser.clone(), (400, 300), 1., events_tx, wake_tx)).expect("a page opens");
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    let page = format!("<link rel=icon href=\"{png}\"><video id=v></video>");
+    let url: String = format!("data:text/html,{}", url::form_urlencoded::byte_serialize(page.as_bytes()).collect::<String>().replace('+', "%20"));
+    block_on(target.navigate(&url)).expect("navigates");
+    // The icon arrives through the page binding.
+    let icon = block_on(async {
+        while let Some(event) = events.next().await {
+            if event.method == "Runtime.bindingCalled"
+                && event.str("name") == crate::engine::PAGE_BINDING
+                && let Some(crate::engine::EngineEvent::FaviconChanged(Some(icon))) =
+                    crate::engine::page_message(event.str("payload"))
+            {
+                return Some(icon);
+            }
+        }
+        None
+    });
+    assert_eq!(icon.as_deref().map(|b| &b[1..4]), Some(&b"PNG"[..]));
+    // Muting reaches the page's media; unmuting gives them back.
+    block_on(target.evaluate(&crate::engine::mute_script(true))).unwrap();
+    assert_eq!(block_on(target.evaluate("document.getElementById('v').muted")).unwrap(), json!(true));
+    block_on(target.evaluate(&crate::engine::mute_script(false))).unwrap();
+    assert_eq!(block_on(target.evaluate("document.getElementById('v').muted")).unwrap(), json!(false));
+}

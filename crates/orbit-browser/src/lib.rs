@@ -84,6 +84,7 @@ mod view;
 
 mod capture;
 mod engines;
+mod favicon;
 mod options;
 mod tabs;
 
@@ -93,7 +94,8 @@ pub use engines::{
     ActiveEngine, EnginePreference, active_engine, chrome_browser, configure, embeds_pages, preference, set_preference,
 };
 pub use options::{
-    Appearance, DEVICES, Device, PageDefaults, PageLayout, SearchEngine, Viewport, ZOOM_STEPS, page_defaults, resolve_address,
+    Appearance, ClearData, DEVICES, Device, PageDefaults, PageLayout, SearchEngine, Viewport, ZOOM_STEPS, page_defaults,
+    resolve_address,
     set_page_defaults, step_zoom, zoom_label,
 };
 pub use tabs::{BrowserTabs, MAX_TABS, RELEASE_HIDDEN_TAB};
@@ -148,6 +150,8 @@ actions!(
         ZoomOutPage,
         /// Shows the page at 100%.
         ResetPageZoom,
+        /// Reloads the page without its cache.
+        HardReload,
     ]
 );
 
@@ -172,6 +176,7 @@ pub fn init(cx: &mut App) {
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-r", Reload, context),
+        KeyBinding::new("cmd-shift-r", HardReload, context),
         KeyBinding::new("cmd-l", FocusAddress, context),
         KeyBinding::new("cmd-shift-o", OpenInSystemBrowser, context),
         KeyBinding::new("cmd-[", Back, context),
@@ -186,6 +191,8 @@ pub fn init(cx: &mut App) {
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
         KeyBinding::new("ctrl-r", Reload, context),
+        KeyBinding::new("ctrl-shift-r", HardReload, context),
+        KeyBinding::new("shift-f5", HardReload, context),
         KeyBinding::new("ctrl-l", FocusAddress, context),
         KeyBinding::new("ctrl-shift-o", OpenInSystemBrowser, context),
         KeyBinding::new("ctrl-shift-i", ToggleDevTools, context),

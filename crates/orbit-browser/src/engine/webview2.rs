@@ -35,7 +35,8 @@ use gpui_kit::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use url::Url;
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR, CoreWebView2EnvironmentOptions,
+    AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler, CoTaskMemPWSTR,
+    CoreWebView2EnvironmentOptions,
     CreateCoreWebView2CompositionControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     CursorChangedEventHandler, DocumentTitleChangedEventHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
     Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler, NavigationStartingEventHandler,
@@ -157,6 +158,35 @@ impl Engine {
 
     pub(crate) fn stop(&self, _: &mut App) {
         self.with_webview(|webview| unsafe { webview.Stop() });
+    }
+
+    /// Sound is not muted per page in WebView2 here.
+    pub(crate) fn set_muted(&self, _: bool, _: &mut App) {}
+
+    /// Reloads bypassing the cache, through the page's DevTools Protocol.
+    pub(crate) fn hard_reload(&self, _: &mut App) {
+        self.devtools_call("Page.reload", r#"{"ignoreCache":true}"#);
+    }
+
+    /// Clears the WebView2 profile's cache or cookies.
+    pub(crate) fn clear_data(&self, what: crate::ClearData, _: &mut App) {
+        let method = match what {
+            crate::ClearData::Cache => "Network.clearBrowserCache",
+            crate::ClearData::Cookies => "Network.clearBrowserCookies",
+        };
+        self.devtools_call(method, "{}");
+    }
+
+    fn devtools_call(&self, method: &'static str, params: &'static str) {
+        self.with_webview(|webview| unsafe {
+            let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, _| {
+                if let Err(error) = result {
+                    log::warn!("WebView2 {method}: {error}");
+                }
+                Ok(())
+            }));
+            webview.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params), &handler)
+        });
     }
 
     /// Opens the developer tools in their own window. WebView2 has no call

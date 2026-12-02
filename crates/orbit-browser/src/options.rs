@@ -176,9 +176,35 @@ pub enum Viewport {
     Fill,
     /// A device's screen, upright or turned.
     Device { device: Device, landscape: bool },
+    /// Any size, dragged out by the page's edges (freeform), in CSS pixels.
+    Custom { width: u32, height: u32 },
+}
+
+/// What [Clear cache and Clear cookies](crate::BrowserView::clear_data) remove.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearData {
+    /// Every cached response of the preview's profile.
+    Cache,
+    /// Every cookie of the preview's profile.
+    Cookies,
 }
 
 impl Viewport {
+    /// The smallest freeform size, a narrow phone's width.
+    pub const MIN_CUSTOM: u32 = 200;
+    /// The largest freeform size on either side.
+    pub const MAX_CUSTOM: u32 = 4096;
+
+    /// A freeform size, kept within [`Self::MIN_CUSTOM`] and [`Self::MAX_CUSTOM`].
+    pub fn custom(width: u32, height: u32) -> Self {
+        let clamp = |v: u32| v.clamp(Self::MIN_CUSTOM, Self::MAX_CUSTOM);
+        Self::Custom { width: clamp(width), height: clamp(height) }
+    }
+
+    /// Whether the page's size is dragged out by hand.
+    pub fn is_custom(self) -> bool {
+        matches!(self, Self::Custom { .. })
+    }
     /// A device by key; anything else fills the panel.
     pub fn from_key(key: &str, landscape: bool) -> Self {
         DEVICES.iter().find(|d| d.key == key).map_or(Self::Fill, |&device| Self::Device { device, landscape })
@@ -188,6 +214,7 @@ impl Viewport {
         match self {
             Self::Fill => "fill",
             Self::Device { device, .. } => device.key,
+            Self::Custom { .. } => "custom",
         }
     }
 
@@ -201,6 +228,7 @@ impl Viewport {
             Self::Fill => None,
             Self::Device { device, landscape: false } => Some((device.width, device.height)),
             Self::Device { device, landscape: true } => Some((device.height, device.width)),
+            Self::Custom { width, height } => Some((width, height)),
         }
     }
 
@@ -209,6 +237,7 @@ impl Viewport {
         match self {
             Self::Fill => Self::Fill,
             Self::Device { device, landscape } => Self::Device { device, landscape: !landscape },
+            Self::Custom { width, height } => Self::Custom { width: height, height: width },
         }
     }
 
@@ -219,13 +248,14 @@ impl Viewport {
                 let (w, h) = self.size().unwrap_or((device.width, device.height));
                 format!("{} · {w}×{h}", device.label)
             }
+            Self::Custom { width, height } => format!("Freeform · {width}×{height}"),
         }
     }
 
     /// The emulated device, when there is one.
     pub fn device(self) -> Option<Device> {
         match self {
-            Self::Fill => None,
+            Self::Fill | Self::Custom { .. } => None,
             Self::Device { device, .. } => Some(device),
         }
     }
@@ -399,6 +429,19 @@ mod tests {
         assert_eq!(zoomed.css, (300, 534));
         assert_eq!(zoomed.drawn, (375., 667.));
         assert_eq!(PageLayout::new((10., 10.), Viewport::Fill, f32::NAN).factor, 1.);
+    }
+
+    #[test]
+    fn freeform_sizes_stay_in_range_and_lay_out_like_a_device() {
+        assert_eq!(Viewport::custom(10, 9000), Viewport::Custom { width: 200, height: 4096 });
+        let free = Viewport::custom(900, 500);
+        assert_eq!((free.key(), free.size(), free.device()), ("custom", Some((900, 500)), None));
+        assert!(free.is_custom() && !Viewport::Fill.is_custom());
+        assert_eq!(free.rotated().size(), Some((500, 900)));
+        assert_eq!(free.label(), "Freeform · 900×500");
+        // Bigger than the panel: scaled down to fit, as a device is.
+        let layout = PageLayout::new((450., 1000.), free, 1.);
+        assert_eq!((layout.css, layout.factor, layout.drawn), ((900, 500), 0.5, (450., 250.)));
     }
 
     #[test]
