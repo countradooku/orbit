@@ -301,6 +301,18 @@ pub(super) fn diffs() -> SettingPage {
 pub(super) fn integrations() -> SettingPage {
     use crate::forge::integrations::{get as integ, update as set_integ};
     SettingPage::new(nav::INTEGRATIONS).groups([
+        SettingGroup::new().title("Pull requests").item(
+            SettingItem::new(
+                "Remove agent credits when merging",
+                SettingField::switch(|cx| integ(cx).remove_agent_credits, |v, cx| set_integ(cx, |s| s.remove_agent_credits = v))
+                    .default_value(false),
+            )
+            .description(
+                "Merge and squash commits leave out the co-author lines and “Generated with” footers coding agents add; \
+                 people credited stay. Applies to auto-merge on GitHub and GitLab, not to merge queues or existing commits.",
+            )
+            .keywords(["co-authored-by", "credits", "merge", "squash", "commit message", "claude", "codex"]),
+        ),
         SettingGroup::new().title("GitLab").item(
             SettingItem::new(
                 "GitLab CLI program",

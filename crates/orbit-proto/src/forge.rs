@@ -728,6 +728,9 @@ pub struct IntegrationSettings {
     /// the token as a bearer token (Server / Data Center personal tokens).
     pub jira_email: String,
     pub jira_api_token: String,
+    /// Merges and squashes leave out the agent credits (co-author trailers,
+    /// "Generated with" footers) the host's proposed message carries.
+    pub remove_agent_credits: bool,
 }
 
 impl IntegrationSettings {
@@ -771,6 +774,7 @@ impl std::fmt::Debug for IntegrationSettings {
             .field("jira_url", &self.jira_url)
             .field("jira_email", &self.jira_email)
             .field("jira_api_token", &secret(&self.jira_api_token))
+            .field("remove_agent_credits", &self.remove_agent_credits)
             .finish()
     }
 }

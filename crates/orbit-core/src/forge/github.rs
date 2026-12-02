@@ -19,6 +19,9 @@ const LIST_LIMIT: &str = "50";
 const PR_FIELDS: &str = "number,title,author,state,isDraft,headRefName,baseRefName,url,createdAt,updatedAt,\
 statusCheckRollup,reviewDecision,additions,deletions,labels,isCrossRepository";
 const PR_DETAIL_FIELDS: &str = "body,headRefOid,mergeable,mergeStateStatus,autoMergeRequest,reviews,comments,changedFiles";
+const MERGE_MESSAGE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $method: PullRequestMergeMethod!) { \
+repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
+isMergeQueueEnabled headRefOid viewerMergeBodyText(mergeType: $method) } } }";
 const ISSUE_FIELDS: &str = "number,title,state,author,assignees,labels,url,updatedAt";
 
 pub(crate) struct GitHub {
@@ -43,6 +46,34 @@ impl GitHub {
     async fn json(&self, args: Vec<String>, what: &str) -> Result<Value, ForgeError> {
         let out = self.run(args, None).await?;
         json::parse(&out.stdout, what)
+    }
+
+    /// The merge or squash commit body GitHub proposes for a pull request,
+    /// with whether its base uses a merge queue and the head it was read
+    /// for (`data/repository/pullRequest`).
+    async fn merge_message(&self, number: u64, method: MergeMethod) -> Result<Value, ForgeError> {
+        let (owner, name) = self.repo.path.split_once('/').unwrap_or((&self.repo.path, ""));
+        let kind = if method == MergeMethod::Squash { "SQUASH" } else { "MERGE" };
+        let mut args = vec!["api".to_owned(), "graphql".into()];
+        if self.repo.host != "github.com" {
+            args.extend(["--hostname".into(), self.repo.host.clone()]);
+        }
+        args.extend([
+            "-f".into(),
+            format!("query={MERGE_MESSAGE_QUERY}"),
+            "-f".into(),
+            format!("owner={owner}"),
+            "-f".into(),
+            format!("name={name}"),
+            "-F".into(),
+            format!("number={number}"),
+            "-f".into(),
+            format!("method={kind}"),
+        ]);
+        let v = self.json(args, "merge message").await?;
+        json::at(&v, "data/repository/pullRequest")
+            .cloned()
+            .ok_or_else(|| ForgeError::Failed("GitHub didn't say what the merge message would be, so the merge was not started.".into()))
     }
 
     fn args(&self, parts: &[&str]) -> Vec<String> {
@@ -160,8 +191,20 @@ impl ForgeHost for GitHub {
             if req.auto {
                 args.push("--auto".into());
             }
-            if !req.head_sha.is_empty() {
-                args.extend(["--match-head-commit".into(), req.head_sha.clone()]);
+            let mut head_sha = req.head_sha.clone();
+            if req.remove_agent_credits && req.method != MergeMethod::Rebase {
+                let proposed = self.merge_message(req.number, req.method).await?;
+                if let Some(body) = cleaned_merge_body(&proposed) {
+                    // The message was read for this head: a push since then
+                    // fails the merge instead of merging uncleaned credits.
+                    if head_sha.is_empty() {
+                        head_sha = s(&proposed, "headRefOid");
+                    }
+                    args.extend(["--body".into(), body]);
+                }
+            }
+            if !head_sha.is_empty() {
+                args.extend(["--match-head-commit".into(), head_sha]);
             }
             self.run(args, None).await?;
             if req.delete_branch && !req.auto && !req.head.is_empty() && !req.cross_repo {
@@ -505,6 +548,18 @@ pub(crate) fn actions_job(url: &str) -> String {
     String::new()
 }
 
+/// The proposed merge body without its agent credits, when that differs
+/// from what GitHub would write. A merge queue writes its own message and
+/// ignores ours, so it gets none.
+pub(crate) fn cleaned_merge_body(proposed: &Value) -> Option<String> {
+    if b(proposed, "isMergeQueueEnabled") {
+        return None;
+    }
+    let body = s(proposed, "viewerMergeBodyText");
+    let cleaned = super::credits::remove_agent_credits(&body);
+    (cleaned != body).then_some(cleaned)
+}
+
 pub(crate) fn parse_merge_methods(v: &Value) -> Vec<MergeMethod> {
     let mut methods = Vec::new();
     if b(v, "squashMergeAllowed") {
@@ -645,6 +700,26 @@ mod tests {
     fn fixture(name: &str) -> Value {
         let path = format!("{}/tests/fixtures/forge/{name}", env!("CARGO_MANIFEST_DIR"));
         json::parse(&std::fs::read(path).unwrap(), name).unwrap()
+    }
+
+    #[test]
+    fn merge_bodies_lose_agent_credits_except_under_a_merge_queue() {
+        let proposed = |body: &str, queue: bool| {
+            let text = format!(
+                r#"{{"isMergeQueueEnabled":{queue},"headRefOid":"abc123","viewerMergeBodyText":{}}}"#,
+                json::quote(body)
+            );
+            json::parse(text.as_bytes(), "merge message").unwrap()
+        };
+        let credited = "Details\n\nCo-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: Alice <alice@example.com>";
+        assert_eq!(
+            cleaned_merge_body(&proposed(credited, false)).as_deref(),
+            Some("Details\n\nCo-authored-by: Alice <alice@example.com>")
+        );
+        // Only a credit: an explicitly empty body, not GitHub's default.
+        assert_eq!(cleaned_merge_body(&proposed("Co-authored-by: Claude <noreply@anthropic.com>", false)).as_deref(), Some(""));
+        assert_eq!(cleaned_merge_body(&proposed("Details", false)), None, "nothing to clean");
+        assert_eq!(cleaned_merge_body(&proposed(credited, true)), None, "a merge queue writes its own");
     }
 
     #[test]

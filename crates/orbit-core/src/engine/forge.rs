@@ -81,6 +81,7 @@ impl Orchestrator {
             }
             ForgeCommand::Merge { project, number, method, auto, delete_branch, head_sha } => {
                 let path = self.project_path(project)?;
+                let remove_agent_credits = self.integrations().remove_agent_credits;
                 deferred(Box::pin(async move {
                     // The cached detail names the branch to delete.
                     let detail = service.pull_request(&config, &git, &path, number, false).await.ok().map(|f| f.value);
@@ -92,6 +93,7 @@ impl Orchestrator {
                         head_sha,
                         head: detail.as_ref().map(|d| d.pr.head.clone()).unwrap_or_default(),
                         cross_repo: detail.as_ref().is_none_or(|d| d.pr.cross_repo),
+                        remove_agent_credits,
                     };
                     service.merge(&config, &git, &path, request).await.map_err(|e| e.to_string())?;
                     Ok(Reply::Done)

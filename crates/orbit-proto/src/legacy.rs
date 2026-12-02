@@ -944,6 +944,35 @@ pub mod v5 {
     }
 }
 
+/// The integrations file's tracker settings (its versions 1 to 3, bitcode
+/// and wincode), before they held "Remove agent credits when merging".
+pub mod integrations_v3 {
+    use super::*;
+
+    #[derive(Clone, Default, PartialEq, Eq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct IntegrationSettings {
+        pub glab_binary: String,
+        pub linear_api_key: String,
+        pub jira_url: String,
+        pub jira_email: String,
+        pub jira_api_token: String,
+    }
+
+    impl From<IntegrationSettings> for crate::forge::IntegrationSettings {
+        fn from(old: IntegrationSettings) -> Self {
+            Self {
+                glab_binary: old.glab_binary,
+                linear_api_key: old.linear_api_key,
+                jira_url: old.jira_url,
+                jira_email: old.jira_email,
+                jira_api_token: old.jira_api_token,
+                remove_agent_credits: false,
+            }
+        }
+    }
+}
+
 /// The current schema version of the meta log and timeline logs: 6, which
 /// added the session and maintenance settings.
 pub const META_VERSION: u32 = 6;

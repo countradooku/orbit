@@ -17,6 +17,8 @@
 //! * Every process is windowless and bounded by one semaphore.
 
 mod cli;
+/// Agent credits in merge messages.
+pub mod credits;
 mod github;
 mod gitlab;
 /// The shared HTTPS client (also used by the chat bots).
@@ -130,6 +132,9 @@ pub struct MergeRequest {
     /// The source branch, for deleting it after the merge.
     pub head: String,
     pub cross_repo: bool,
+    /// Clean agent credits out of the merge or squash message the host
+    /// proposes ([`credits`]).
+    pub remove_agent_credits: bool,
 }
 
 /// A git host: pull requests, checks and merges for one repository.
