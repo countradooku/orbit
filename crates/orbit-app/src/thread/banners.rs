@@ -83,6 +83,13 @@ pub fn render(banner: &Banner, offer: Option<AnyElement>, snoozed: bool, cx: &mu
                 )
             }),
         ),
+        // Only the workspace's admin can lift this one.
+        Banner::Failed(message) if is_chatgpt_workspace_limit(message) => (
+            Icon::new(Lucide::Hourglass),
+            theme.warning,
+            "Your ChatGPT workspace's limit for other apps is reached".into(),
+            Some("Your workspace admin sets it. Copy a request to send them; Retry once they've raised it.".into()),
+        ),
         // The error itself is in the timeline; the banner says what Retry does.
         Banner::Failed(message) => (
             Icon::new(IconName::CircleAlert),
@@ -150,7 +157,18 @@ pub fn render(banner: &Banner, offer: Option<AnyElement>, snoozed: bool, cx: &mu
         }
         Banner::Failed(message) => h_flex()
             .gap_1()
-            .child(Clipboard::new("copy-error").value(message.clone()))
+            .when(is_chatgpt_workspace_limit(message), |el| {
+                el.child(
+                    Button::new("copy-admin-request")
+                        .small()
+                        .outline()
+                        .icon(IconName::Copy)
+                        .label("Copy request for admin")
+                        .tooltip("A short note asking your workspace admin to raise the limit")
+                        .on_click(|_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(CHATGPT_ADMIN_REQUEST.to_owned()))),
+                )
+            })
+            .when(!is_chatgpt_workspace_limit(message), |el| el.child(Clipboard::new("copy-error").value(message.clone())))
             .child(
                 Button::new("dismiss-banner")
                     .small()
@@ -191,5 +209,13 @@ mod tests {
         assert_eq!(banner(&ThreadStatus::RateLimited { resets_ms: 9 }, None), Some(Banner::Limit(9)));
         assert_eq!(banner(&ThreadStatus::Failed { message: "boom".into() }, None), Some(Banner::Failed("boom".into())));
         assert_eq!(banner(&ThreadStatus::Idle, Some(Duration::from_secs(9))), None, "a stopped turn needs no banner");
+    }
+
+    #[test]
+    fn a_workspace_cap_is_told_apart_from_other_failures() {
+        let capped = format!("You've hit your usage limit ({CHATGPT_WORKSPACE_LIMIT})");
+        assert!(is_chatgpt_workspace_limit(&capped));
+        assert!(!is_chatgpt_workspace_limit("You've hit your usage limit"));
+        assert!(CHATGPT_ADMIN_REQUEST.contains("admin.openai.com"));
     }
 }

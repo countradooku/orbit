@@ -583,21 +583,12 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
         }
         Row::Notice(id) => {
             let Some(item) = item(*id) else { return empty() };
-            let handoff;
             let (level, text) = match &item.body {
                 ItemBody::Notice { level, text } => (level, text),
-                // The full context is in the item; the row says what happened.
                 ItemBody::Handoff(h) => {
-                    handoff = format!(
-                        "Context handed off from {} to {}: {} turn{} in full{}, about {} tokens.",
-                        h.from,
-                        h.to,
-                        h.turns,
-                        if h.turns == 1 { "" } else { "s" },
-                        if h.condensed > 0 { format!(", {} condensed", h.condensed) } else { String::new() },
-                        h.tokens
-                    );
-                    (&NoticeLevel::Info, &handoff)
+                    let pending = handoff_pending(timeline.items(), item);
+                    return column(render_handoff(this, &weak, item.id, h, pending, &theme), crate::settings::chat_column(cx))
+                        .into_any_element();
                 }
                 _ => return empty(),
             };
@@ -1487,6 +1478,75 @@ fn render_fold(
         .child(super::worklog::chevron(this, key, open, cx))
 }
 
+/// A handoff's one line: who to whom, and how the history was carried
+/// (the strategy: turns in full, turns condensed).
+pub fn handoff_line(h: &Handoff, pending: bool) -> String {
+    let turns = format!("{} turn{} in full", h.turns, if h.turns == 1 { "" } else { "s" });
+    let condensed = if h.condensed > 0 { format!(", {} condensed", h.condensed) } else { String::new() };
+    let when = if pending { "goes with your next message" } else { "handed over" };
+    format!("Context from {} to {} · {turns}{condensed}, about {} tokens · {when}", h.from, h.to, format::tokens(h.tokens as u64))
+}
+
+/// Whether a handoff still waits for the message it goes with: no message
+/// was sent after it.
+pub fn handoff_pending(items: &[Item], handoff: &Item) -> bool {
+    !items.iter().any(|i| {
+        i.id > handoff.id && i.status != ItemStatus::Queued && matches!(i.body, ItemBody::User(_))
+    })
+}
+
+/// A handoff: the line, and the summary the new agent receives, on demand.
+fn render_handoff(
+    this: &ThreadView,
+    weak: &WeakEntity<ThreadView>,
+    id: ItemId,
+    h: &Handoff,
+    pending: bool,
+    theme: &gpui_kit::component::Theme,
+) -> AnyElement {
+    let open = this.expanded.contains(&id);
+    let toggle = weak.clone();
+    v_flex()
+        .mt_2()
+        .gap_1()
+        .child(
+            h_flex()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .text_sm()
+                .text_color(if pending { theme.foreground } else { theme.muted_foreground })
+                .child(Icon::new(Lucide::ArrowLeftRight).small())
+                .child(div().flex_1().min_w_0().child(handoff_line(h, pending)))
+                .child(
+                    Button::new(("handoff-summary", id.0))
+                        .ghost()
+                        .xsmall()
+                        .label(if open { "Hide summary" } else { "Show summary" })
+                        .tooltip("Exactly what the new agent receives")
+                        .on_click(move |_, _, cx| {
+                            let _ = toggle.update(cx, |this, cx| this.toggle_expanded(id, cx));
+                        }),
+                ),
+        )
+        .when(open, |el| {
+            el.child(
+                div()
+                    .mx_3()
+                    .p_3()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted.opacity(0.35))
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(h.context.clone()),
+            )
+        })
+        .into_any_element()
+}
+
 /// A lifecycle divider: what happened, with a way to the other thread of
 /// a fork.
 fn render_lifecycle(weak: &WeakEntity<ThreadView>, id: ItemId, lifecycle: &Lifecycle, theme: &gpui_kit::component::Theme) -> AnyElement {
@@ -1644,7 +1704,7 @@ Team mail, delivered by Orbit.";
 
     use super::{
         Author, Fold, FoldKind, Layout, Options, ReplyStatus, Row, SteerBadge, authors, build, build_with, clipped, output_peek,
-        reply_meta, splice, steer_badges, working_label,
+        reply_meta, splice, steer_badges, working_label, handoff_line, handoff_pending,
     };
     use crate::prefs::ToolVisibility;
     use orbit_proto::*;
@@ -1903,6 +1963,17 @@ Team mail, delivered by Orbit.";
         assert_eq!(working_label(false, false, 3), "Working · 3 subagents running");
         assert_eq!(working_label(false, true, 2), "Compacting the conversation…");
         assert_eq!(working_label(true, false, 2), "Waiting for you");
+    }
+
+    #[test]
+    fn a_handoff_says_how_it_carried_the_history_and_whether_it_went() {
+        let h = Handoff { from: "Claude Code".into(), to: "Codex".into(), turns: 3, condensed: 2, tokens: 4_200, context: "…".into() };
+        let b = Builder::new().user(1, "a").reply(1, "b").end(1).push(1, ItemBody::Handoff(h.clone()));
+        let item = b.items.last().unwrap().clone();
+        assert!(handoff_pending(&b.items, &item));
+        assert_eq!(handoff_line(&h, true), "Context from Claude Code to Codex · 3 turns in full, 2 condensed, about 4.2K tokens · goes with your next message");
+        let sent = b.user(2, "go on");
+        assert!(!handoff_pending(&sent.items, &item));
     }
 
     #[test]

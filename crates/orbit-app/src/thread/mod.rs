@@ -40,6 +40,7 @@ mod setup;
 pub(crate) mod side;
 pub(crate) mod terminal;
 mod transcript;
+mod parent_bar;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1696,6 +1697,7 @@ impl Render for ThreadView {
             .on_action(cx.listener(Self::run_default_target))
             .on_action(cx.listener(Self::project_settings))
             .child(self.render_header(cx))
+            .children(self.parent_bar(cx))
             .child({
                 let main = side::beside(self.panels.wrap(conversation.into_any_element(), &self.split, cx), &self.side, cx);
                 let body = div().flex_1().min_h_0();

@@ -432,6 +432,19 @@ fn parse_span(text: &str) -> Option<u64> {
     Some(n * ms)
 }
 
+/// The error code ChatGPT gives when a Business workspace's admin capped
+/// the plan's use in other apps. It doesn't reset on its own: only the
+/// admin can raise it.
+pub const CHATGPT_WORKSPACE_LIMIT: &str = "subscription_sharing_workplace_individual_usage_limit_exceeded";
+
+/// What to send the admin: OpenAI's partner guidelines fix this wording.
+pub const CHATGPT_ADMIN_REQUEST: &str = "I've reached the limit for using my ChatGPT plan in Orbit. Could you increase our workspace's usage limits so I can continue?\n\nGo to admin.openai.com → Workspace → Usage limits. Thank you!";
+
+/// Whether a failure is the workspace cap ([`CHATGPT_WORKSPACE_LIMIT`]).
+pub fn is_chatgpt_workspace_limit(message: &str) -> bool {
+    message.contains(CHATGPT_WORKSPACE_LIMIT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
