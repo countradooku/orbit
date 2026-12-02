@@ -263,6 +263,9 @@ pub fn state_actions(detail: &PullRequestDetail) -> Vec<PrAction> {
     }
 }
 
+/// What a menu item does to the page.
+type MenuRun = std::rc::Rc<dyn Fn(&mut ForgeView, &mut Window, &mut Context<ForgeView>)>;
+
 fn render_more(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<ForgeView>) -> impl IntoElement {
     let actions = state_actions(detail);
     let behind = detail.mergeable == Mergeability::Behind;
@@ -301,7 +304,7 @@ fn render_more(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<Fo
             menu = menu.item(item);
         }
         if let Some(project) = project {
-            let item = |label: &str, icon: Icon, run: std::rc::Rc<dyn Fn(&mut ForgeView, &mut Window, &mut Context<ForgeView>)>| {
+            let item = |label: &str, icon: Icon, run: MenuRun| {
                 let extra = extra.clone();
                 PopupMenuItem::new(label.to_owned()).icon(icon).on_click(move |_, window, cx| {
                     let run = run.clone();

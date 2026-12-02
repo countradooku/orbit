@@ -27,6 +27,7 @@ mod list;
 mod order;
 pub mod project_prefs;
 mod talk;
+pub mod triage;
 pub mod preview;
 pub mod ship_pill;
 pub mod source_control;
@@ -359,7 +360,7 @@ impl ForgeView {
         if machines.is_empty() {
             return;
         }
-        let asks: Vec<(String, String, bool, Task<Result<Reply, String>>)> = machines
+        let asks: Vec<RouteAsk> = machines
             .into_iter()
             .map(|(id, name, r)| {
                 let command = Command::ForgeOnRepo { repo: Box::new(repo.clone()), command: Box::new(ForgeCommand::Info { project: ProjectId(0) }) };
@@ -1358,6 +1359,10 @@ impl ForgeView {
         Some(element.into_any_element())
     }
 }
+
+/// A machine asked whether it reaches the host: its id, its name, whether
+/// it may act, and its answer.
+type RouteAsk = (String, String, bool, Task<Result<Reply, String>>);
 
 /// A machine that reaches the project's host for this one.
 #[derive(Clone, Debug)]

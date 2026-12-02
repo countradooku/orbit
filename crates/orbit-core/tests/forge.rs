@@ -908,3 +908,26 @@ fn a_review_guide_is_read_from_its_checkout() {
     let Ok(Reply::Forge(ForgeReply::Guide(stops))) = w.forge(ForgeCommand::ReviewGuide { project: w.project, number: 7 }) else { panic!() };
     assert_eq!((stops[0].path.as_str(), stops[0].title.as_str()), ("search.rs", "Start here"));
 }
+
+#[test]
+fn triage_starts_a_project_less_thread_with_logs_source_and_a_playbook() {
+    let mut w = more_world();
+    // Orbit's source comes from this repository instead of the network.
+    let source = w._tmp.path().join("remote.git");
+    // SAFETY: the only test in this binary reading the variable.
+    unsafe { std::env::set_var("ORBIT_TRIAGE_SOURCE", &source) };
+    let logs = w._tmp.path().join("data").join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("orbit-desktop.log"), "ERROR forge: the list failed\n").unwrap();
+    assert!(w.forge(ForgeCommand::Triage { report: "  ".into(), config: ThreadConfig::default() }).is_err());
+    let Ok(Reply::Thread(id)) = w.forge(ForgeCommand::Triage { report: "The PR list is empty".into(), config: ThreadConfig::default() }) else {
+        panic!()
+    };
+    w.wait("the triage thread", |w| w.threads.get(&id).is_some_and(|t| t.workspace.worktree.is_some()));
+    let thread = w.threads[&id].clone();
+    assert_eq!(thread.project, None);
+    let dir = std::path::PathBuf::from(thread.workspace.worktree.unwrap());
+    assert!(dir.join("PLAYBOOK.md").exists());
+    assert!(std::fs::read_to_string(dir.join("logs").join("orbit-desktop.log")).unwrap().contains("the list failed"));
+    assert!(dir.join("source").join("README.md").exists(), "the source was cloned");
+}

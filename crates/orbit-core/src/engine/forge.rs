@@ -780,8 +780,10 @@ impl Orchestrator {
             // Orbit's own source, shallow; triage goes on without it offline.
             let source = dir.join("source");
             let source_text = source.display().to_string();
+            // Tests point this at a local repository.
+            let repo = std::env::var("ORBIT_TRIAGE_SOURCE").unwrap_or_else(|_| crate::forge::prompt::SOURCE_REPO.to_owned());
             let cloned = git
-                .git(&dir, ["clone", "--quiet", "--depth", "1", crate::forge::prompt::SOURCE_REPO, source_text.as_str()])
+                .git(&dir, ["clone", "--quiet", "--depth", "1", repo.as_str(), source_text.as_str()])
                 .await
                 .is_ok();
             let text = crate::forge::prompt::triage_prompt(&report, has_logs, cloned);

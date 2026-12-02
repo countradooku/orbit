@@ -88,7 +88,14 @@ impl Section {
         }
     }
 
-    fn of(thread: &Thread) -> Section {
+    /// The section of `thread`; one with a watched pull request counts as
+    /// working while nothing else needs the user.
+    fn of(thread: &Thread, watched: &std::collections::HashSet<ThreadId>) -> Section {
+        let section = Self::of_thread(thread);
+        if section == Section::Recent && watched.contains(&thread.id) { Section::Working } else { section }
+    }
+
+    fn of_thread(thread: &Thread) -> Section {
         if thread.settled_ms.is_some() {
             return Section::Settled;
         }
@@ -528,6 +535,7 @@ impl Sidebar {
         // Side chats belong to their thread's panel; the filter keeps the
         // chosen projects (0: threads without one).
         let lifecycle = &state.threads_state;
+        let watched = &state.watched;
         let prefs = &lifecycle.prefs;
         // Threads with a hidden tag stay out (Settings › Threads).
         let mut threads: Vec<&Thread> = state
@@ -546,7 +554,7 @@ impl Sidebar {
         let first_build = self.sections.is_empty();
         let mut arrived: HashMap<ThreadId, bool> = HashMap::new();
         for thread in &threads {
-            let section = Section::of(thread);
+            let section = Section::of(thread, watched);
             match self.sections.insert(thread.id, section) {
                 Some(previous) if previous != section && !first_build => {
                     arrived.insert(thread.id, previous < section);
@@ -610,7 +618,7 @@ impl Sidebar {
             }
         } else {
             for section in [Section::Pinned, Section::NeedsYou, Section::Working, Section::Recent, Section::Snoozed, Section::Settled] {
-                let in_section: Vec<&&Thread> = threads.iter().filter(|t| Section::of(t) == section).collect();
+                let in_section: Vec<&&Thread> = threads.iter().filter(|t| Section::of(t, watched) == section).collect();
                 if in_section.is_empty() {
                     continue;
                 }

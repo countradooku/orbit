@@ -287,6 +287,7 @@ fn main() {
                 MenuItem::action("Run Setup Again…", onboarding::RunSetup),
                 MenuItem::separator(),
                 MenuItem::action("Collect Diagnostics…", diagnostics::CollectDiagnostics),
+                MenuItem::action("Triage a Problem…", forge::triage::TriageProblem),
             ]),
         ]);
         let (connection, hosts, startup) = match starting.join() {

@@ -330,6 +330,24 @@ mod tests {
     }
 
     #[test]
+    fn the_triage_prompt_frames_the_report_and_says_what_is_there() {
+        let p = triage_prompt("Merges fail", true, false);
+        assert!(p.contains("<report>
+Merges fail
+</report>") && p.contains("PLAYBOOK.md") && p.contains("logs/"));
+        assert!(p.contains("couldn't be fetched"));
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs-in");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("a.log"), "x").unwrap();
+        std::fs::write(logs.join("note.txt"), "y").unwrap();
+        let out = dir.path().join("triage");
+        assert!(prepare_triage(&out, &logs).unwrap());
+        assert!(out.join("logs").join("a.log").exists() && !out.join("logs").join("note.txt").exists());
+        assert!(!prepare_triage(&dir.path().join("t2"), &dir.path().join("none")).unwrap());
+    }
+
+    #[test]
     fn replies_are_cleaned() {
         assert_eq!(clean_reply("```text\nFix the cache\n```"), "Fix the cache");
         assert_eq!(clean_reply("\"Fix the cache\""), "Fix the cache");

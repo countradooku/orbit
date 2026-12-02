@@ -2017,6 +2017,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::apply_template))
             .map(crate::update::register_actions)
             .map(crate::diagnostics::register_actions)
+            .on_action(cx.listener(|this, _: &crate::forge::triage::TriageProblem, window, cx| {
+                crate::forge::triage::open(this.app.clone(), cx.weak_entity(), window, cx)
+            }))
             .map(crate::onboarding::register_actions)
             // Push-to-talk ends on release wherever focus is, and Escape
             // cancels dictation into any field.
