@@ -88,6 +88,10 @@ fn split_position(raw: &str) -> (&str, Option<u32>, Option<u32>, Option<u32>) {
     // `:12`, `:12:5`, `:12-20`, read from the end.
     let mut parts = raw.rsplitn(3, ':');
     let last = parts.next().unwrap_or("");
+    if last.len() == raw.len() {
+        // No colon: nothing to split (a bare `12` or `3-4` is not a path).
+        return (raw, None, None, None);
+    }
     let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
     if let Some((a, b)) = last.split_once('-')
         && digits(a)
@@ -403,6 +407,15 @@ pub fn media_kind(src: &str) -> Option<MediaKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_numbers_and_ranges_without_a_colon_do_not_panic() {
+        for raw in ["1", "12", "3-4", "", "-", "a"] {
+            assert_eq!(split_position(raw), (raw, None, None, None), "{raw:?}");
+        }
+        assert_eq!(split_position("src/a.rs:12"), ("src/a.rs", Some(12), None, None));
+        assert_eq!(split_position("src/a.rs:12-20"), ("src/a.rs", Some(12), Some(20), None));
+    }
 
     fn link(path: &str, line: Option<u32>, end: Option<u32>, col: Option<u32>) -> Option<FileLink> {
         Some(FileLink { path: path.into(), line, end_line: end, column: col })
