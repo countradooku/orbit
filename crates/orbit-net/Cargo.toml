@@ -26,6 +26,8 @@ getrandom = "0.3"
 # Pairing: device tokens are kept as SHA-256 digests, and both screens show
 # a number derived from the exchange.
 sha2 = "0.10"
+# The shared listener encrypts with Noise XX (see `noise`).
+snow = "0.10"
 bytes = "1"
 
 [target.'cfg(unix)'.dependencies]

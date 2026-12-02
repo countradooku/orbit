@@ -6,6 +6,7 @@
 //! remote host that drops its connection is replayed from the last event the
 //! UI applied instead of being reloaded.
 
+pub mod balance;
 pub mod client;
 pub mod endpoint;
 pub mod host;
@@ -13,7 +14,10 @@ pub mod host;
 pub mod server;
 pub mod state;
 pub mod remote;
+pub mod routes;
 pub mod share;
+pub mod noise;
+pub mod service;
 pub mod transport;
 mod ws_lite;
 

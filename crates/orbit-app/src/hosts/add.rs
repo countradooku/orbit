@@ -195,9 +195,8 @@ impl AddHostView {
         cx.notify();
         let (digits_tx, digits_rx) = futures::channel::oneshot::channel::<String>();
         let device = orbit_net::share::device_name();
-        let pair_url = url.clone();
         let work = cx.background_spawn(async move {
-            orbit_net::share::pair(&pair_url, &code, &device, move |digits| {
+            orbit_net::share::pair(&url, &code, &device, move |digits| {
                 let _ = digits_tx.send(digits);
             })
         });
@@ -216,7 +215,8 @@ impl AddHostView {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.pairing = None;
                 match result {
-                    Ok(token) => this.finish(HostEntry::url(&url, &token), window, cx),
+                    // The address now pins the host's key.
+                    Ok(paired) => this.finish(HostEntry::url(&paired.url, &paired.token), window, cx),
                     Err(message) => {
                         this.error = Some(message);
                         cx.notify();

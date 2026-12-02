@@ -100,7 +100,12 @@ async fn serve_ws_as(
             match server.accept(stream).await {
                 Ok((ws, _)) => {
                     let (reader, writer) = ws.split();
-                    if let Err(err) = connection(WsRx(reader), WsTx(writer), engine, &auth, control, peer.to_string()).await {
+                    let (reader, writer) = (WsRx(reader), WsTx(writer));
+                    let result = match &auth {
+                        Auth::Devices(share) => shared_connection(reader, writer, engine, share.clone(), control, peer.to_string()).await,
+                        Auth::Token(_) => connection(reader, writer, engine, &auth, control, peer.to_string(), &[]).await,
+                    };
+                    if let Err(err) = result {
                         log::info!("{peer}: {err}");
                     }
                 }
@@ -123,7 +128,7 @@ pub async fn serve_local(
         let auth = Auth::Token(token.clone());
         let control = control.clone();
         tokio::spawn(async move {
-            if let Err(err) = connection(LocalRx(reader), LocalTx(writer), engine, &auth, control, "local".into()).await {
+            if let Err(err) = connection(LocalRx(reader), LocalTx(writer), engine, &auth, control, "local".into(), &[]).await {
                 log::info!("local client: {err}");
             }
         });
@@ -194,6 +199,76 @@ impl LinkTx for LocalTx {
     }
 }
 
+/// The receiving half of an encrypted link ([`crate::noise`]).
+struct NoiseRx<R>(R, crate::noise::RecvHalf);
+struct NoiseTx<T>(T, crate::noise::SendHalf);
+
+impl<R: LinkRx> LinkRx for NoiseRx<R> {
+    async fn recv(&mut self) -> Option<Result<Bytes, String>> {
+        Some(match self.0.recv().await? {
+            Ok(data) => self.1.open(&data).map(Bytes::from),
+            Err(e) => Err(e),
+        })
+    }
+}
+
+impl<T: LinkTx> LinkTx for NoiseTx<T> {
+    async fn send(&mut self, frame: Vec<u8>) -> Result<(), String> {
+        let sealed = self.1.seal(&frame)?;
+        self.0.send(sealed).await
+    }
+
+    async fn close(&mut self) {
+        self.0.close().await;
+    }
+}
+
+/// How long a client has for its part of the encrypted handshake.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A connection to a shared host's network listener: the encrypted
+/// handshake first, then paired devices and pairing requests inside it. A
+/// client from before encryption is told to update.
+async fn shared_connection(
+    mut reader: impl LinkRx,
+    mut writer: impl LinkTx,
+    engine: EngineHandle,
+    share: Arc<Share>,
+    control: Option<Arc<HostControl>>,
+    peer: String,
+) -> Result<(), String> {
+    use crate::noise::Responder;
+    let first = match tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.recv()).await {
+        Ok(Some(Ok(data))) => data,
+        Ok(Some(Err(e))) => return Err(e),
+        Ok(None) => return Ok(()),
+        Err(_) => return Err("no handshake".into()),
+    };
+    if !Responder::is_handshake(&first) {
+        let reason = crate::share::UPDATE_TO_CONNECT.to_owned();
+        let refusal = if is_control(&first) {
+            json(&PairChallenge { error: reason, ..Default::default() })
+        } else {
+            ServerEncoder::new().message(&ServerMsg::Goodbye { reason })
+        };
+        let _ = writer.send(refusal).await;
+        writer.close().await;
+        return Err("a client without encryption".into());
+    }
+    let (responder, second) = Responder::answer(share.key(), &first)?;
+    writer.send(second).await?;
+    let third = match tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.recv()).await {
+        Ok(Some(Ok(data))) => data,
+        Ok(Some(Err(e))) => return Err(e),
+        Ok(None) => return Ok(()),
+        Err(_) => return Err("the handshake stalled".into()),
+    };
+    let established = responder.finish(&third)?;
+    let channel = established.handshake_hash;
+    let auth = Auth::Devices(share);
+    connection(NoiseRx(reader, established.recv), NoiseTx(writer, established.send), engine, &auth, control, peer, &channel).await
+}
+
 // ── A connection ─────────────────────────────────────────────────────────
 
 /// Constant-time comparison, so the token cannot be guessed byte by byte
@@ -210,6 +285,8 @@ async fn connection(
     auth: &Auth,
     control: Option<Arc<HostControl>>,
     peer: String,
+    // The encrypted link's handshake hash, which pairing digits bind.
+    channel: &[u8],
 ) -> Result<(), String> {
     // Frames for this link: hot messages skip the big enums (see `link`).
     let mut link = ServerEncoder::new();
@@ -222,7 +299,7 @@ async fn connection(
     };
     if is_control(&first) {
         match auth {
-            Auth::Devices(share) => pair_request(&first, share, &peer, &mut reader, &mut writer).await?,
+            Auth::Devices(share) => pair_request(&first, share, &peer, channel, &mut reader, &mut writer).await?,
             Auth::Token(token) => {
                 let (reply, restart) = control_request(&first, &engine, token, control.as_ref()).await;
                 let _ = writer.send(reply).await;
@@ -454,6 +531,7 @@ async fn pair_request(
     first: &[u8],
     share: &Arc<Share>,
     peer: &str,
+    channel: &[u8],
     reader: &mut impl LinkRx,
     writer: &mut impl LinkTx,
 ) -> Result<(), String> {
@@ -462,7 +540,7 @@ async fn pair_request(
         let refused = PairChallenge { error: "Only pairing is open on this address.".into(), ..Default::default() };
         return writer.send(json(&refused)).await;
     }
-    let (challenge, id, decision) = match share.begin_pair(&request.code, &request.device, &request.nonce, peer.to_owned()) {
+    let (challenge, id, decision) = match share.begin_pair(&request.code, &request.device, &request.nonce, channel, peer.to_owned()) {
         Ok(started) => started,
         Err(error) => return writer.send(json(&PairChallenge { error, ..Default::default() })).await,
     };

@@ -74,6 +74,9 @@ pub enum HostCommand {
     /// `ORBIT_TERMINAL_SHELL` environment variable overrides it. Replies
     /// [`HostReply::TerminalShell`].
     TerminalShell(Option<String>),
+    /// How busy the host's computer is, for choosing where a new thread
+    /// runs (load balancing). Replies [`HostReply::Resources`].
+    Resources,
 }
 
 /// What [`HostCommand::Share`] asks (see `docs/REMOTE.md`, "Share this
@@ -108,6 +111,9 @@ pub struct ShareStatus {
     pub code: Option<PairingCode>,
     pub pending: Vec<PairRequest>,
     pub devices: Vec<PairedDevice>,
+    /// The host's public key for the encrypted transport (64 hex digits):
+    /// pairing links carry it and paired devices pin it.
+    pub key: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
@@ -166,6 +172,22 @@ pub enum HostReply {
     /// The shell override in force (empty: the user's default), and the
     /// one the environment imposes over it, if any.
     TerminalShell { shell: String, from_env: Option<String> },
+    Resources(HostResources),
+}
+
+/// A computer's load, as [`HostCommand::Resources`] reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct HostResources {
+    /// Logical CPUs.
+    pub cpu_count: u32,
+    /// How busy they are, in thousandths, over the last few seconds;
+    /// `None` until a second sample was taken.
+    pub cpu_busy_permille: Option<u32>,
+    pub memory_total: u64,
+    pub memory_available: u64,
+    /// Turns running on this host now.
+    pub working: u32,
 }
 
 /// A folder on the host, as [`HostCommand::ListDir`] lists it.

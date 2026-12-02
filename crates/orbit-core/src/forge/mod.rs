@@ -583,6 +583,22 @@ impl Forge {
             Some(path) if kind.is_forge() => Some(self.locate(git, path).await?),
             _ => None,
         };
+        // Secret references (`op://…`) are read when a tracker is made.
+        let resolved;
+        let config = if crate::secrets::is_reference(&config.linear_api_key) || crate::secrets::is_reference(&config.jira_api_token) {
+            let mut copy = config.clone();
+            let read = |value: String| async move { crate::secrets::resolve_async(&value).await.map_err(ForgeError::NotConfigured) };
+            if kind == TrackerKind::Linear {
+                copy.linear_api_key = read(copy.linear_api_key).await?;
+            }
+            if kind == TrackerKind::Jira {
+                copy.jira_api_token = read(copy.jira_api_token).await?;
+            }
+            resolved = copy;
+            &resolved
+        } else {
+            config
+        };
         let tracker = self.tracker(config, kind, at.as_ref())?;
         let scope = at.as_ref().map(|a| a.root.display().to_string()).unwrap_or_default();
         let host = match kind {

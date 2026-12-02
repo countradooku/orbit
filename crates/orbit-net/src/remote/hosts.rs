@@ -29,6 +29,14 @@ pub struct HostEntry {
     /// The host's data folder when not its default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub data: String,
+    /// A direct host's ways to be reached, in order (`ws://…`, `ssh:…`);
+    /// empty: its address alone. See [`crate::routes`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
+    /// How much load balancing uses this host
+    /// ([`crate::balance::Weight::key`]); empty is normal.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub balance: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,7 +62,7 @@ pub enum HostKind {
 
 impl HostEntry {
     pub fn local() -> Self {
-        Self { id: LOCAL_ID.into(), name: String::new(), kind: HostKind::Local, orbitd: String::new(), data: String::new() }
+        Self { id: LOCAL_ID.into(), name: String::new(), kind: HostKind::Local, orbitd: String::new(), data: String::new(), routes: Vec::new(), balance: String::new() }
     }
 
     pub fn ssh(target: &str, port: Option<u16>, identity: &str) -> Self {
@@ -69,6 +77,8 @@ impl HostEntry {
             kind: HostKind::Ssh { target, port, identity: identity.trim().to_owned() },
             orbitd: String::new(),
             data: String::new(),
+            routes: Vec::new(),
+            balance: String::new(),
         }
     }
 
@@ -80,6 +90,8 @@ impl HostEntry {
             kind: HostKind::Wsl { distro },
             orbitd: String::new(),
             data: String::new(),
+            routes: Vec::new(),
+            balance: String::new(),
         }
     }
 
@@ -91,6 +103,8 @@ impl HostEntry {
             kind: HostKind::Url { url, token: token.trim().to_owned() },
             orbitd: String::new(),
             data: String::new(),
+            routes: Vec::new(),
+            balance: String::new(),
         }
     }
 
@@ -131,7 +145,10 @@ impl HostEntry {
             HostKind::Local => "This computer".into(),
             HostKind::Ssh { target, .. } => target.clone(),
             HostKind::Wsl { distro } => format!("{distro} (WSL)"),
-            HostKind::Url { url, .. } => url.trim_start_matches("ws://").trim_start_matches("wss://").trim_end_matches('/').to_owned(),
+            HostKind::Url { url, .. } => {
+                let (url, _) = crate::noise::split_key(url);
+                url.trim_start_matches("ws://").trim_start_matches("wss://").trim_end_matches('/').to_owned()
+            }
         }
     }
 

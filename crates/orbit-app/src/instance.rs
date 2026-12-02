@@ -429,7 +429,7 @@ mod tests {
             cwd: dir.path().display().to_string(),
         };
         assert_eq!(intents(&launch), vec![Intent::Folder(dir.path().join("repo")), Intent::Thread("thr_9".into())]);
-        let link = crate::hosts::share::pair_link("ws://10.0.0.2:7840/", "ABCD-EFGH");
+        let link = crate::hosts::share::pair_link("ws://10.0.0.2:7840/", "ABCD-EFGH", "");
         let launch = Launch { args: vec![link], cwd: String::new() };
         assert_eq!(intents(&launch), vec![Intent::Pair { url: "ws://10.0.0.2:7840/".into(), code: "ABCD-EFGH".into() }]);
     }

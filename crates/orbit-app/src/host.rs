@@ -4,7 +4,8 @@
 //!   in this window because the host could not start; a host from another
 //!   version of Orbit must restart before this one can connect.
 //! * The preference "Keep agents running after closing Orbit", kept in
-//!   `<data>/host.json` where the host reads it.
+//!   `<data>/host.json` where the host reads it, and "Start at login", the
+//!   host as a login service (`orbit_net::service`).
 //! * [`relaunch`]: restart the window (an update, a change of display
 //!   server) without stopping the host.
 //!
@@ -18,8 +19,10 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::switch::Switch;
 use crate::settings::kit::{SettingField, SettingGroup, SettingItem};
-use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_net::host::HostStatus;
 use orbit_proto::*;
@@ -114,6 +117,10 @@ fn capitalized(text: &str) -> String {
 struct Policy {
     data_dir: PathBuf,
     current: KeepRunning,
+    /// The login service, once read (`Err`: why it can't be).
+    service: Option<Result<orbit_net::service::ServiceState, String>>,
+    /// Installing, removing or reading it.
+    service_busy: bool,
 }
 
 impl Global for Policy {}
@@ -121,7 +128,7 @@ impl Global for Policy {}
 /// Reads the preference from the data folder.
 pub fn init(data_dir: &Path, cx: &mut App) {
     let current = orbit_net::host::read_policy(data_dir);
-    cx.set_global(Policy { data_dir: data_dir.to_owned(), current });
+    cx.set_global(Policy { data_dir: data_dir.to_owned(), current, service: None, service_busy: false });
 }
 
 pub(crate) fn policy(cx: &App) -> KeepRunning {
@@ -158,7 +165,7 @@ pub fn settings_group() -> SettingGroup {
         },
     )
     .default_value(SharedString::from(KeepRunning::default().key()));
-    SettingGroup::new().title("Background").item(
+    SettingGroup::new().title("Background").items([
         SettingItem::new("Keep agents running after closing Orbit", field)
             .description(
                 "While working: agents, commands in terminals and automations due soon carry on after the window \
@@ -166,7 +173,82 @@ pub fn settings_group() -> SettingGroup {
                  output when you come back.",
             )
             .keywords(["background", "host", "orbitd", "quit", "close", "daemon"]),
-    )
+        SettingItem::new("Start at login", SettingField::render(|_, _, cx| service_field(cx)))
+            .description(
+                "Orbit’s background host starts when you log in and keeps running, before any window opens: \
+                 automations fire on time and your other devices reach this computer. Also `orbit service`.",
+            )
+            .keywords(["service", "systemd", "launchd", "launch agent", "login", "startup", "boot", "daemon"]),
+    ])
+}
+
+// ── The login service ────────────────────────────────────────────────────
+
+/// Reads, installs or removes the login service off the main thread.
+fn service_action(action: Option<bool>, cx: &mut App) {
+    let Some(policy) = cx.try_global::<Policy>() else { return };
+    if policy.service_busy {
+        return;
+    }
+    let data_dir = policy.data_dir.clone();
+    cx.global_mut::<Policy>().service_busy = true;
+    let work = cx.background_spawn(async move {
+        let (plan, target) = orbit_net::service::here(None, &data_dir)?;
+        let runner = orbit_net::service::System;
+        match action {
+            Some(true) => orbit_net::service::install(&plan, &target, &runner),
+            Some(false) => orbit_net::service::uninstall(&plan, &target, &runner),
+            None => Ok(orbit_net::service::status(&plan, &target, &runner)),
+        }
+    });
+    cx.spawn(async move |cx| {
+        let result = work.await;
+        cx.update(|cx| {
+            let policy = cx.global_mut::<Policy>();
+            policy.service_busy = false;
+            policy.service = Some(result);
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+fn service_field(cx: &mut App) -> AnyElement {
+    let Some(policy) = cx.try_global::<Policy>() else { return div().into_any_element() };
+    let (state, busy) = (policy.service.clone(), policy.service_busy);
+    if state.is_none() && !busy {
+        service_action(None, cx);
+    }
+    let theme = cx.theme().clone();
+    let (note, on, error) = match &state {
+        None => ("Reading…".to_owned(), false, None),
+        Some(Err(message)) => (String::new(), false, Some(message.clone())),
+        Some(Ok(s)) if !s.installed => (String::new(), false, None),
+        Some(Ok(s)) => {
+            let running = match s.running {
+                Some(true) => ", running",
+                Some(false) => ", not running now",
+                None => "",
+            };
+            (format!("As a {}{running}", s.kind), true, None)
+        }
+    };
+    let failed = matches!(&state, Some(Err(_)));
+    h_flex()
+        .gap_2()
+        .when(busy && state.is_some(), |el| el.child(div().text_xs().text_color(theme.muted_foreground).child("Working…")))
+        .when(!busy && !note.is_empty(), |el| el.child(div().text_xs().text_color(theme.muted_foreground).child(note)))
+        .when_some(error, |el, error| el.child(div().max_w(px(320.)).text_xs().text_color(theme.danger).child(error)))
+        .child(
+            Switch::new("host-login-service")
+                .small()
+                .checked(on)
+                // Nothing to install (no orbitd beside Orbit, no service manager).
+                .disabled(busy || failed)
+                .accessibility_label("Start Orbit’s background host at login")
+                .on_click(|on: &bool, _, cx| service_action(Some(*on), cx)),
+        )
+        .into_any_element()
 }
 
 // ── Restarting the window ────────────────────────────────────────────────

@@ -82,7 +82,7 @@ fn platform_group(platform: Platform, off: bool, cx: &App) -> SettingGroup {
     match platform {
         Platform::Telegram => group.items([
             SettingItem::new("Bot token", token_field(platform, false, "123456789:AA…"))
-                .description(format!("{} Kept in Orbit’s data folder, never in logs.", hint(&current.token_hint, "token")))
+                .description(format!("{} Kept in Orbit’s data folder, never in logs; a 1Password reference (op://vault/item/field) works too.", hint(&current.token_hint, "token")))
                 .disabled(off)
                 .keywords(["telegram", "botfather", "token"]),
             steps_item(platform),
@@ -103,7 +103,7 @@ fn platform_group(platform: Platform, off: bool, cx: &App) -> SettingGroup {
         ]),
         Platform::Discord => group.items([
             SettingItem::new("Bot token", token_field(platform, false, "Token"))
-                .description(format!("{} Kept in Orbit’s data folder, never in logs.", hint(&current.token_hint, "token")))
+                .description(format!("{} Kept in Orbit’s data folder, never in logs; a 1Password reference (op://vault/item/field) works too.", hint(&current.token_hint, "token")))
                 .disabled(off)
                 .keywords(["discord", "token"]),
             steps_item(platform),

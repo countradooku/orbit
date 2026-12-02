@@ -111,7 +111,9 @@ impl AgentProcess {
         // Before `env`, so a caller can still override it.
         #[cfg(unix)]
         cmd.env("PATH", unix_path::child_path());
-        for (k, v) in env {
+        // `op://…` values are read from 1Password now (see `crate::secrets`).
+        let env = crate::secrets::resolve_env(env).map_err(std::io::Error::other)?;
+        for (k, v) in &env {
             cmd.env(k, v);
         }
         #[cfg(windows)]
@@ -577,5 +579,18 @@ mod tests {
         let second = reader.next_line().await.unwrap().unwrap().to_vec();
         assert_eq!(String::from_utf8_lossy(&second).trim(), "second");
         assert!(reader.next_line().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn agents_get_secrets_their_references_name() {
+        crate::secrets::remember("op://Tests/agent-env/credential", "sk-from-1password");
+        let (program, args): (&str, Vec<&str>) =
+            if cfg!(windows) { ("cmd", vec!["/C", "echo %ORBIT_TEST_KEY%"]) } else { ("sh", vec!["-c", "printf '%s\\n' \"$ORBIT_TEST_KEY\""]) };
+        let program = resolve_binary(program, None, &[]).expect("shell on PATH");
+        let env = [("ORBIT_TEST_KEY".to_owned(), "op://Tests/agent-env/credential".to_owned())];
+        let mut proc = AgentProcess::spawn(&program, &args, &std::env::temp_dir(), &env, &[]).unwrap();
+        let mut reader = JsonlReader::new(proc.stdout.take().unwrap());
+        let line = reader.next_line().await.unwrap().unwrap().to_vec();
+        assert_eq!(String::from_utf8_lossy(&line).trim(), "sk-from-1password");
     }
 }

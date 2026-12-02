@@ -342,6 +342,12 @@ impl Render for HomeView {
                 .tooltip("Run on: the computer this thread’s agent works on")
                 .dropdown_menu(move |mut menu, _, cx| {
                     let active = app.read(cx).active_entry().id.clone();
+                    let balance_app = app.clone();
+                    menu = menu
+                        .item(PopupMenuItem::new("Least busy computer").icon(Lucide::Gauge).on_click(move |_, window, cx| {
+                            balance(&balance_app, window, cx);
+                        }))
+                        .separator();
                     for entry in &hosts {
                         let summary = app.read(cx).summary(&entry.id);
                         let (_, status) = crate::hosts::status_line(entry, &summary);
@@ -491,4 +497,29 @@ impl Render for HomeView {
                     }),
             )
     }
+}
+
+/// Shows the computer load balancing picks (the least busy connected one,
+/// by the weights in Settings › Hosts), so the next thread starts there.
+fn balance(app: &Entity<crate::app_state::AppState>, window: &mut Window, cx: &mut App) {
+    let pick = app.update(cx, |app, cx| app.least_busy(cx));
+    let shown = app.read(cx).active_entry().id.clone();
+    window
+        .spawn(cx, async move |cx| {
+            let chosen = pick.await;
+            let _ = cx.update(|window, cx| match chosen {
+                Some(id) if id != shown => crate::hosts::switch_to(id.into(), window, cx),
+                Some(_) => window.push_notification(
+                    gpui_kit::component::notification::Notification::info("This computer is the least busy one.").autohide(true),
+                    cx,
+                ),
+                None => window.push_notification(
+                    gpui_kit::component::notification::Notification::warning(
+                        "No connected computer can take a thread now: they’re busy, out of memory, set to Manual only, or didn’t answer.",
+                    ),
+                    cx,
+                ),
+            });
+        })
+        .detach();
 }

@@ -351,3 +351,44 @@ fn without_the_host_binary_the_engine_runs_in_the_app() {
     let host = LocalHost::new(dir.path().to_owned(), Some(missing));
     assert!(matches!(host.start(), Err(HostError::Spawn(_) | HostError::Exited(_))));
 }
+
+#[test]
+fn the_login_service_waits_for_the_windows_host_then_stays() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    // The window's own host runs on the folder.
+    let host = LocalHost::new(dir.path().to_owned(), Some(binary()));
+    host.start().unwrap();
+    let first = host_pid(dir.path()).unwrap();
+    let app = App::open(&host);
+    // The service starts meanwhile: it waits instead of giving up.
+    let mut service = std::process::Command::new(binary())
+        .args(["--local", "--service", "--data"])
+        .arg(dir.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(service.try_wait().unwrap().is_none(), "the service gave up while another host ran");
+    assert_eq!(host_pid(dir.path()), Some(first));
+    // The window leaves; its host goes after the grace period, and the
+    // service takes the folder over.
+    app.close();
+    wait_exit(first, Duration::from_secs(10));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let second = loop {
+        if let Some(pid) = host_pid(dir.path()).filter(|p| *p != first && orbit_net::endpoint::process_alive(*p)) {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "the service never took over");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(second, service.id());
+    // No window, nothing to do, well past the grace period: it stays.
+    std::thread::sleep(GRACE * 3);
+    assert!(service.try_wait().unwrap().is_none(), "the service left for lack of a window");
+    stop(dir.path());
+    let _ = service.wait();
+}

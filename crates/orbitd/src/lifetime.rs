@@ -8,6 +8,8 @@
 //!   the next ten minutes) for [`Grace::idle`]; `never` exits after
 //!   [`Grace::detached`], long enough for the app to restart.
 //!
+//! As the login service (`--service`) it behaves as `always`.
+//!
 //! While a window is attached, or this computer is shared with paired
 //! devices (they may connect at any time), the loop sleeps on the control's
 //! notifier: no timer runs. Without one it looks once a second.
@@ -50,7 +52,7 @@ impl Grace {
 
 const POLL: Duration = Duration::from_secs(1);
 
-pub async fn run(engine: EngineHandle, control: Arc<HostControl>, data_dir: PathBuf, grace: Grace) -> Exit {
+pub async fn run(engine: EngineHandle, control: Arc<HostControl>, data_dir: PathBuf, grace: Grace, service: bool) -> Exit {
     let mut idle_since: Option<Instant> = None;
     let poll = POLL.min(grace.idle.max(Duration::from_millis(50)));
     loop {
@@ -72,7 +74,8 @@ pub async fn run(engine: EngineHandle, control: Arc<HostControl>, data_dir: Path
             return Exit::Restart;
         }
         if windowless {
-            let (leave, after) = match read_policy(&data_dir) {
+            let policy = if service { KeepRunning::Always } else { read_policy(&data_dir) };
+            let (leave, after) = match policy {
                 KeepRunning::Always => (false, grace.idle),
                 KeepRunning::WhileWorking => (!live, grace.idle),
                 KeepRunning::Never => (true, grace.detached),

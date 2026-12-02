@@ -54,8 +54,9 @@ pub async fn run(ctx: &Ctx, conn: &Conn, args: &Map<String, Value>, out: &mut dy
     };
     let status = share(conn, ShareCommand::NewCode).await?;
     let Some(code) = status.code.clone() else { return Err(CliError::engine("The host gave no pairing code.")) };
-    let link = orbit_net::share::pair_link(&host, &code.code);
-    let value = json!({"link": link, "host": host, "code": code.code, "expires_ms": code.expires_ms});
+    let link = orbit_net::share::pair_link(&host, &code.code, &status.key);
+    let fingerprint = orbit_net::noise::parse_key(&status.key).map(|k| orbit_net::noise::fingerprint(&k)).unwrap_or_default();
+    let value = json!({"link": link, "host": host, "code": code.code, "expires_ms": code.expires_ms, "key": status.key, "fingerprint": fingerprint});
     let interactive = std::io::stdout().is_terminal();
     let wait = !ctx.json() && !args.get("no-wait").and_then(Value::as_bool).unwrap_or(false);
     let summary = format!(
@@ -115,7 +116,7 @@ async fn read_answer() -> bool {
 mod tests {
     #[test]
     fn the_qr_code_has_a_quiet_zone_and_paints_black_on_white_in_a_terminal() {
-        let link = orbit_net::share::pair_link("ws://100.101.102.103:7840/", "ABCD-EFGH");
+        let link = orbit_net::share::pair_link("ws://100.101.102.103:7840/", "ABCD-EFGH", &"ab".repeat(32));
         let plain = super::qr_text(&link, false);
         let lines: Vec<&str> = plain.lines().collect();
         assert!(lines.len() > 10);

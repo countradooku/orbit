@@ -400,7 +400,7 @@ pub(super) fn integrations() -> SettingPage {
                 "API key",
                 text_field("lin_api_…", true, |cx| integ(cx).linear_api_key.clone(), |v, cx| set_integ(cx, |s| s.linear_api_key = v)),
             )
-            .description("A personal API key from Linear › Settings › Security & access. Orbit reads the issues assigned to you and the ones you search for; it never changes them.")
+            .description("A personal API key from Linear › Settings › Security & access. Orbit reads the issues assigned to you and the ones you search for; it never changes them. A 1Password reference (op://vault/item/field) works too: Orbit reads it with the op CLI when it needs it.")
             .keywords(["linear", "token", "issues"]),
         ),
         SettingGroup::new().title("Jira").items([
@@ -422,7 +422,7 @@ pub(super) fn integrations() -> SettingPage {
                 "API token",
                 text_field("Token", true, |cx| integ(cx).jira_api_token.clone(), |v, cx| set_integ(cx, |s| s.jira_api_token = v)),
             )
-            .description("Create one at id.atlassian.com › Security › API tokens (Cloud) or in Jira › Profile › Personal access tokens. Stored in Orbit’s data folder and never written to logs.")
+            .description("Create one at id.atlassian.com › Security › API tokens (Cloud) or in Jira › Profile › Personal access tokens. Stored in Orbit’s data folder and never written to logs; or write a 1Password reference (op://vault/item/field).")
             .keywords(["jira", "token", "pat"]),
         ]),
     ])

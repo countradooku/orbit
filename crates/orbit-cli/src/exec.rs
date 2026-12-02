@@ -141,6 +141,7 @@ pub async fn execute(ctx: &Ctx, spec: &Spec, args: &Map<String, Value>, out: &mu
         ["mcp", "install"] => crate::mcp::install(s(args, "client").unwrap_or("all"), flag(args, "apply"), ctx.json()),
         ["open"] => open(ctx, args).await,
         ["plugin", "new" | "validate" | "pack"] => crate::plugin::local(ctx, spec.path, args),
+        ["service", _] => crate::service::run(ctx, spec.path, args),
         _ => {
             let conn = ctx.conn().await?;
             run(ctx, &conn, spec, args, out).await

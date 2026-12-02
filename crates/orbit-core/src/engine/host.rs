@@ -197,6 +197,10 @@ impl Orchestrator {
                 Ok(Reply::Done)
             }
             HostCommand::Ping => Ok(Reply::Done),
+            HostCommand::Resources => {
+                let working = self.store.threads().filter(|t| t.status.is_busy()).count() as u32;
+                Ok(Reply::Host(HostReply::Resources(HostResources { working, ..crate::resources::sample() })))
+            }
             HostCommand::Share(_) => Err("Sharing this computer needs the background host; Orbit runs its engine in the window.".into()),
             HostCommand::ListDir { path } => list_host_dir(&path).map(|listing| Reply::Host(HostReply::Dir(listing))),
             HostCommand::Terminals => {

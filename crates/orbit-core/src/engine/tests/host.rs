@@ -88,6 +88,23 @@ fn activity_counts_running_turns() {
 }
 
 #[test]
+fn resources_report_the_computer_and_the_turns_running() {
+    let mut h = Harness::new();
+    let resources = |h: &Harness| match host(h, HostCommand::Resources) {
+        Reply::Host(HostReply::Resources(r)) => r,
+        other => panic!("{other:?}"),
+    };
+    let idle = resources(&h);
+    assert!(idle.cpu_count >= 1 && idle.memory_total > 0, "{idle:?}");
+    assert_eq!(idle.working, 0);
+    let thread = h.new_thread();
+    h.send(thread, "slow");
+    h.wait("the turn to start", |h| h.thread(thread).status.is_busy());
+    assert_eq!(resources(&h).working, 1, "load balancing sees the turn");
+    h.call(Command::Interrupt { thread });
+}
+
+#[test]
 fn a_terminal_reattaches_with_its_scrollback_and_nothing_is_lost_or_doubled() {
     let mut h = Harness::new();
     let thread = h.new_thread();

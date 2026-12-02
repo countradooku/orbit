@@ -10,7 +10,7 @@ closes or the network drops, exactly as on this computer.
 orbit-desktop ──pipe──────────────────────────▶ orbitd --local            (this computer)
               ──ssh host orbitd --local --stdio ─▶ orbitd --local         (an SSH host)
               ──wsl.exe -d Ubuntu -- … --stdio ─▶ orbitd --local         (a WSL distro)
-              ──ws://100.x.y.z:7840/ + token ──▶ orbitd --local, shared  (a paired computer)
+              ──ws://100.x.y.z:7840/ + Noise XX + token ──▶ orbitd --local, shared  (a paired computer)
 ```
 
 ## Hosts
@@ -154,16 +154,17 @@ here).
   is one, the local network's, or every network; port 7840. While sharing is
   on the host keeps running without a window, for the devices. It serves the
   same protocol as its loopback endpoint, to **paired devices only**: the host's
-  own token does not work there.
+  own token does not work there. Everything on it is encrypted (see
+  "Encrypted transport" below).
 * **Pairing.** "Show a pairing code" makes a code (`ABCD-EFGH`, 40 bits from
   an unambiguous alphabet) that works for ten minutes, for one device, and
   stops after five wrong tries. On the other device, Add host › Direct with
-  the address and the code, or the pairing link (`orbit://pair?host=…&code=…`)
+  the address and the code, or the pairing link (`orbit://pair?host=…&code=…&key=…`)
   shown beside the code as text and as a QR code. `orbit pair` prints the same
   link and QR code in a terminal and asks there to allow the device (never
   inside an agent's thread, and it is no MCP tool). The device sends the code and a random nonce; the
-  host answers with its nonce; both derive the same six digits from the code
-  and both nonces and show them. The person at this computer allows the
+  host answers with its nonce; both derive the same six digits from the code,
+  both nonces and the encrypted handshake's hash, and show them. The person at this computer allows the
   device if the digits match; only then does it get its own token (128 random
   bits). The host keeps only the token's SHA-256 (`<data>/share.json`,
   owner-only).
@@ -171,17 +172,78 @@ here).
   one: removing closes their connections at once. A paired device can do
   everything the window can, except manage sharing.
 
-**Threat model.** The listener is plain WebSocket, not TLS or Noise. On a
-network that encrypts by itself (Tailscale's WireGuard, a VPN) that is fine;
-on a local network anyone on the path can read the traffic, including a
-device's token, and reuse the token until it is removed. The page says so
-when the address is not Tailscale's, and recommends Tailscale or SSH. What
-pairing does protect against: someone who saw the code can't pair silently
-(the user allows each device, after comparing the digits on both screens),
-codes expire and are single-use, guessing is capped, tokens at rest are
-digests, and devices are revocable. What it does not: an attacker who can
-already read and alter traffic on the network during pairing. SSH hosts don't
-have this problem; prefer them.
+### Encrypted transport
+
+The shared listener speaks only Noise XX
+(`Noise_XX_25519_ChaChaPoly_BLAKE2s`, the `snow` crate) inside the
+WebSocket, in `orbit_net::noise`:
+
+* **The host's key.** A Curve25519 static key made the first time sharing
+  starts, kept in `<data>/share-key` (owner-only). Its public half is
+  `ShareStatus::key`; Settings › Hosts shows its fingerprint (the first 16
+  bytes of its SHA-256, in groups of four hex digits).
+* **Pinning.** The pairing link and QR code carry the key
+  (`orbit://pair?host=…&code=…&key=<64 hex digits>`). A direct host's saved
+  address carries it too, as `ws://ip:port/#key=<hex>` (the fragment never
+  goes on the wire). A client connecting to such an address runs the
+  handshake first and refuses a computer with another key before anything
+  else is sent, saying which fingerprint it expected.
+* **Pairing without the link** (an address and a code typed by hand)
+  learns the key in the handshake; the six digits bind the handshake hash,
+  so someone relaying between two handshakes shows different digits on the
+  two screens, and the user refuses. The learned key is pinned from then on.
+* **The exchange** is three WebSocket messages: the client's
+  `ORBIT/NOISE1\n` marker and `-> e`, the host's `<- e, ee, s, es`, the
+  client's `-> s, se` (prologue `orbit share v1`). Then every frame is one
+  WebSocket message holding Noise messages of up to 65,519 bytes of
+  plaintext, each prefixed with its `u16` length; each direction counts
+  its own nonces. A message altered, dropped, replayed or reordered ends
+  the connection.
+* **Older clients.** A plain `Hello` gets `Goodbye` with "That computer now
+  encrypts its connections. Update Orbit on this device if it’s older, then
+  pair it again."; a plain pairing request gets the same as its error. A
+  device paired before this has an address without a key and pairs again.
+  A new client reaching an older host is told the host may run an older
+  Orbit.
+* The client's static key is random per connection: devices are still
+  identified by their token, which now never crosses the network in clear.
+
+**Threat model.** Someone on the network path sees only that a connection
+exists and its sizes and timing. They can't read or alter it, reuse a
+device's token they never saw, or impersonate the host to a paired device
+(its key is pinned). Pairing from a link is pinned from the first message;
+pairing from a typed address is protected by the digits, as long as the user
+compares them. What pairing also protects against: someone who saw the code
+can't pair silently (the user allows each device), codes expire and are
+single-use, guessing is capped, tokens at rest are digests, and devices are
+revocable. What it does not: someone who can run programs as the user on
+either computer (they can read the key file or the saved token). There is no
+forward-secrecy gap: every connection has fresh ephemeral keys.
+
+## Routes: one computer, several ways in
+
+A paired computer can be reached more than one way: its local network
+address at home, its Tailscale address elsewhere, a VPN's, and SSH as the
+last resort. Settings › Hosts › the host's **Routes** button lists them, one
+per line, best first (`ws://address:port/` or `ssh:user@host`); they are
+kept in that host's entry in `hosts.json` (`routes`).
+
+* Before each connection the WebSocket routes are probed at once (a TCP
+  connect, 1.5 s); the first in the user's order that answers is used. SSH
+  can't be probed cheaply and counts as answering. If nothing answers, the
+  first route is tried so its error is shown.
+* Every WebSocket route pins the host's key; an SSH route runs
+  `ssh <target> ~/.orbit/bin/orbitd --local --stdio`, as an SSH host does.
+* **Network changes.** A watcher looks at this computer's addresses every
+  5 s. When they change (another Wi-Fi, a VPN, Tailscale up or down) it
+  probes again and moves the connection when another route is now best;
+  on a fallback route it also re-checks the better ones every minute, so
+  coming home moves back to the local network. Moving is a quiet reconnect
+  that replays from the last event (`RemoteClient::rebind`).
+
+Tests: `crates/orbit-net/src/routes.rs` (order, parsing, the key on every
+route, the SSH relay, probing) and `crates/orbitd/tests/remote.rs` (a dead
+first route skipped, a move that loses nothing).
 
 ## Status and reconnecting
 
@@ -247,4 +309,3 @@ To look at it by hand without a remote machine, copy the test binary as
   preview browser sees this computer's localhost.
 * Appearance settings live in each engine's settings, so a host shows its own
   theme.
-* No TLS on the shared listener (see the threat model).

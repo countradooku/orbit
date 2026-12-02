@@ -9,6 +9,8 @@ pub mod git;
 pub mod keep_awake;
 pub mod private_fs;
 pub mod provider;
+pub mod resources;
+pub mod secrets;
 pub mod status;
 pub mod store;
 pub mod teams;

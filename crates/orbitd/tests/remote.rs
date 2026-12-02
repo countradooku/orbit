@@ -564,8 +564,12 @@ fn a_device_pairs_connects_and_is_revoked() {
     };
     assert_eq!((request.device.as_str(), request.verify.as_str()), ("Laptop", shown.as_str()));
     share(&mut desk, ShareCommand::Confirm { request: request.id, accept: true });
-    let token = pairing.join().unwrap().unwrap();
+    let paired = pairing.join().unwrap().unwrap();
+    let token = paired.token.clone();
     let status = share(&mut desk, ShareCommand::Status);
+    // Typed without a key, the device learned the host's and pins it now.
+    assert_eq!(paired.url, orbit_net::noise::with_key(&url, &status.key));
+    let url = paired.url.clone();
     assert_eq!(status.devices.len(), 1);
     assert!(status.code.is_none(), "a code pairs one device");
     let saved = std::fs::read_to_string(data.path().join(orbit_net::share::FILE)).unwrap();
@@ -576,18 +580,51 @@ fn a_device_pairs_connects_and_is_revoked() {
     run_turn(&mut laptop, "from the laptop");
     // It may not manage sharing.
     assert!(laptop.call(Command::Host(HostCommand::Share(ShareCommand::NewCode))).is_err());
-    // A wrong token is refused.
-    let stranger = Backend::Remote(RemoteClient::connect(url.clone(), "0".repeat(32)).unwrap());
-    let mut feed = stranger.feed();
-    let mut state = ClientState::default();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !matches!(&state.connection, Some(ConnectionStatus::Disconnected { reason }) if reason.contains("isn’t paired")) {
-        assert!(Instant::now() < deadline, "{:?}", state.connection);
-        if let Ok(Some(batch)) = block_on(async { tokio::time::timeout(Duration::from_millis(50), feed.next_batch()).await }) {
-            state.apply(batch);
-        }
+
+    // Saved with ordered routes: a dead one first (the home network, while
+    // away), then the address that works. The client takes the first that
+    // answers, and moving to another route keeps the state.
+    {
+        let client_data = tempfile::tempdir().unwrap();
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut entry = orbit_net::remote::HostEntry::url(&url, &token);
+        entry.routes = vec![format!("ws://127.0.0.1:{dead}/"), orbit_net::noise::split_key(&url).0.to_owned()];
+        let mut file = orbit_net::remote::HostsFile::default();
+        file.upsert(entry.clone());
+        file.save(client_data.path()).unwrap();
+        let client = orbit_net::routes::connect(entry, client_data.path().to_owned(), Tools::default()).unwrap();
+        let mover = client.clone();
+        let mut routed = App::open(client);
+        run_turn(&mut routed, "over the second route");
+        let threads = routed.state.threads.len();
+        assert!(mover.rebind());
+        routed.until("the move to start", |s| s.connection != Some(ConnectionStatus::Connected));
+        routed.until("back after moving", |s| s.connection == Some(ConnectionStatus::Connected));
+        assert_eq!(routed.state.threads.len(), threads, "nothing lost");
+        assert!(routed.call(Command::Host(HostCommand::Ping)).is_ok());
+        routed.close();
     }
-    stranger.shutdown();
+    let refused = |url: &str, token: &str, why: &str| {
+        let stranger = Backend::Remote(RemoteClient::connect(url.to_owned(), token.to_owned()).unwrap());
+        let mut feed = stranger.feed();
+        let mut state = ClientState::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(&state.connection, Some(ConnectionStatus::Disconnected { reason }) if reason.contains(why)) {
+            assert!(Instant::now() < deadline, "{why}: {:?}", state.connection);
+            if let Ok(Some(batch)) = block_on(async { tokio::time::timeout(Duration::from_millis(50), feed.next_batch()).await }) {
+                state.apply(batch);
+            }
+        }
+        stranger.shutdown();
+    };
+    // A wrong token is refused.
+    refused(&url, &"0".repeat(32), "isn’t paired");
+    // Plain text (an Orbit from before encryption, or an address paired
+    // before it): told to update, even with the right token.
+    let (plain, _) = orbit_net::noise::split_key(&url);
+    refused(plain, &token, "encrypts its connections");
+    // Another computer's key: refused before the token is sent.
+    refused(&orbit_net::noise::with_key(plain, &"11".repeat(32)), &token, "isn’t the one this device paired with");
 
     // Revoked: its connection is closed at once, and it can't come back.
     let device = share(&mut desk, ShareCommand::Status).devices[0].id.clone();

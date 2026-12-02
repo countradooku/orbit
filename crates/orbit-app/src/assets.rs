@@ -28,7 +28,7 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     // First run, updates and diagnostics.
     Circle, CircleArrowUp, Monitor, LifeBuoy,
     // Hosts: the switcher, adding and sharing.
-    Server, Laptop, Share2, KeyRound, RefreshCw, Unplug, FolderUp, House, Wifi,
+    Server, Laptop, Share2, KeyRound, RefreshCw, Unplug, FolderUp, House, Wifi, Route,
     // Plugins: the page, the browser, logs, snippets.
     Puzzle, TextQuote, ScrollText, PackagePlus,
     // Terminal: splits, the drawer, jump to latest.

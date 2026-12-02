@@ -117,7 +117,8 @@ pub fn group(app: &Entity<AppState>, cx: &App) -> SettingGroup {
         .title("Share this computer")
         .description(if local {
             "Let Orbit on your other devices run agents here. Off until you turn it on; each device pairs with a code you \
-             allow here, and you can remove it at any time. Prefer SSH, or Tailscale, which encrypts the connection."
+             allow here, and you can remove it at any time. Connections are encrypted end to end, and devices check this \
+             computer’s key."
         } else {
             "Shown for This computer. Switch to it to share it."
         })
@@ -213,10 +214,21 @@ fn address(disabled: bool, cx: &mut App) -> AnyElement {
                     .child(div().text_xs().text_color(theme.muted_foreground).child(label))
                     .child(Clipboard::new(SharedString::from(format!("share-url-{url}"))).value(url))
             }))
-            .when(!encrypted, |el| {
-                el.child(div().text_xs().text_color(theme.warning).child(
-                    "Traffic on this network isn’t encrypted: someone on it could read it. Use Tailscale, or SSH, for anything sensitive.",
-                ))
+            .when_some(orbit_net::noise::parse_key(&status.key), |el, key| {
+                let note = if encrypted {
+                    "Encrypted twice: by Tailscale, and by Orbit (Noise) to this computer’s key"
+                } else {
+                    "Encrypted by Orbit (Noise) to this computer’s key"
+                };
+                el.child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{note}:"))
+                        .child(div().font_family(theme.mono_font_family.clone()).child(orbit_net::noise::fingerprint(&key))),
+                )
             })
         })
         .into_any_element()
@@ -235,7 +247,7 @@ fn pairing(disabled: bool, cx: &mut App) -> AnyElement {
         .child(match &status.code {
             Some(code) => {
                 let left = code.expires_ms.saturating_sub(now).div_ceil(60_000);
-                let link = pair_host(&status).map(|host| pair_link(&host, &code.code));
+                let link = pair_host(&status).map(|host| pair_link(&host, &code.code, &status.key));
                 v_flex()
                     .gap_3()
                     .child(
@@ -363,19 +375,14 @@ fn pair_host(status: &ShareStatus) -> Option<String> {
     orbit_net::share::pair_host(status)
 }
 
-/// `orbit://pair?host=<address>&code=<code>`.
-pub fn pair_link(host: &str, code: &str) -> String {
-    orbit_net::share::pair_link(host, code)
+/// `orbit://pair?host=<address>&code=<code>&key=<host key>`.
+pub fn pair_link(host: &str, code: &str, key: &str) -> String {
+    orbit_net::share::pair_link(host, code, key)
 }
 
-/// The address and code a pairing link carries.
+/// The address (with the host key pinned) and code a pairing link carries.
 pub fn parse_pair_link(text: &str) -> Option<(String, String)> {
-    let url = orbit_browser::Url::parse(text.trim()).ok()?;
-    if url.scheme() != "orbit" || url.host_str() != Some("pair") {
-        return None;
-    }
-    let value = |key: &str| url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned()).filter(|v| !v.is_empty());
-    Some((value("host")?, value("code")?))
+    orbit_net::share::parse_pair_link(text)
 }
 
 /// The link as a QR code: dark modules on white with a quiet zone, whatever
@@ -432,9 +439,12 @@ mod tests {
 
     #[test]
     fn pairing_links_carry_the_address_and_the_code() {
-        let link = pair_link("ws://100.101.102.103:7840/", "ABCD-EFGH");
+        let link = pair_link("ws://100.101.102.103:7840/", "ABCD-EFGH", "");
         assert!(link.starts_with("orbit://pair?host="), "{link}");
         assert_eq!(parse_pair_link(&link), Some(("ws://100.101.102.103:7840/".into(), "ABCD-EFGH".into())));
+        let key = "ab".repeat(32);
+        let pinned = pair_link("ws://100.101.102.103:7840/", "ABCD-EFGH", &key);
+        assert_eq!(parse_pair_link(&pinned), Some((format!("ws://100.101.102.103:7840/#key={key}"), "ABCD-EFGH".into())));
         assert_eq!(parse_pair_link(&format!("  {link}\n")).map(|(_, code)| code), Some("ABCD-EFGH".into()));
         assert_eq!(parse_pair_link("ws://100.101.102.103:7840/"), None);
         assert_eq!(parse_pair_link("orbit://thread/thr_1"), None);
