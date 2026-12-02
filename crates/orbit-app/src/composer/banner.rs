@@ -13,6 +13,9 @@
 //! * **Usage is running out** on the account the composer sends with:
 //!   how much is left, when it resets, the account (hidden until asked),
 //!   Manage usage at the provider and Orbit's Usage page.
+//! * **A fresh session is next** (`/clear`, until something is sent): the
+//!   agent won't see the conversation above; Keep the current session
+//!   takes it back (`Command::KeepSession`).
 
 use std::time::Duration;
 
@@ -188,7 +191,34 @@ impl Composer {
         let mut out = Vec::new();
         out.extend(self.agent_banner(cx));
         out.extend(self.usage_banner(cx));
+        out.extend(self.fresh_session_banner(cx));
         out
+    }
+
+    fn fresh_session_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let thread = self.thread_id()?;
+        let fresh = self.app.read(cx).state().live.get(&thread).is_some_and(|l| l.fresh_session);
+        if !fresh {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let keep = Button::new("fresh-session-keep")
+            .small()
+            .ghost()
+            .icon(Lucide::Undo2)
+            .label("Keep the current session")
+            .tooltip("Undo /clear: the agent keeps the conversation above")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.app.update(cx, |app, cx| app.run(Command::KeepSession { thread }, window, cx));
+            }))
+            .into_any_element();
+        Some(
+            Banner::new(SharedString::from(format!("fresh-session-{}", thread.0)), Icon::new(Lucide::RefreshCw), theme.info)
+                .title("Your next message starts a fresh session")
+                .detail("The agent won’t see the earlier messages in this thread.")
+                .action(keep)
+                .into_any_element(),
+        )
     }
 
     fn agent_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

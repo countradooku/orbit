@@ -210,6 +210,30 @@ fn fake_launcher() -> Launcher {
                                 // first line of their first message.
                                 finish(&emit);
                             }
+                            // Lists the agent's own commands, then works like `slow`.
+                            "slow-commands" => {
+                                emit(AgentEvent::Catalog(ProviderInfo {
+                                    kind: spec.config.provider,
+                                    installed: true,
+                                    slash_commands: vec![SlashCommand {
+                                        name: "review".into(),
+                                        description: "Review the diff".into(),
+                                        argument_hint: "[focus]".into(),
+                                    }],
+                                    ..Default::default()
+                                }));
+                                emit(AgentEvent::Delta { block: block.clone(), kind: BlockKind::Text, text: "listed".into() });
+                                while let Ok(msg) = rx.recv().await {
+                                    if matches!(msg, SessionInput::Interrupt) {
+                                        emit(AgentEvent::TurnFinished {
+                                            outcome: TurnOutcome::Interrupted,
+                                            usage: Usage::default(),
+                                            duration_ms: 1,
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
                             "slow" => {
                                 emit(AgentEvent::Delta { block: block.clone(), kind: BlockKind::Text, text: "working".into() });
                                 while let Ok(msg) = rx.recv().await {
@@ -1141,6 +1165,29 @@ fn clear_starts_a_fresh_session_in_the_same_thread() {
 }
 
 #[test]
+fn a_clear_can_be_taken_back_until_the_next_message() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "hello");
+    h.wait("turn", |h| h.thread(id).turns == 1 && h.thread(id).status == ThreadStatus::Idle);
+    let session = h.thread(id).session.clone();
+    let is_fresh = |h: &Harness| h.live.get(&id).is_some_and(|l| l.fresh_session);
+    let notices = |h: &Harness| h.items.values().filter(|i| matches!(&i.body, ItemBody::Lifecycle(Lifecycle::NewSession))).count();
+    h.call(Command::NewSession { thread: id });
+    h.wait("the fresh session is announced", |h| is_fresh(h) && h.thread(id).session.is_none() && notices(h) == 1);
+    // Keep the current session: the old one comes back, the divider goes.
+    h.call(Command::KeepSession { thread: id });
+    h.wait("kept", |h| !is_fresh(h) && h.thread(id).session == session && notices(h) == 0);
+    assert!(h.engine.call(Command::KeepSession { thread: id }).recv().unwrap().is_err(), "nothing left to take back");
+    // Once a message starts the fresh session, there is no way back.
+    h.call(Command::NewSession { thread: id });
+    h.wait("fresh again", is_fresh);
+    h.send(id, "after");
+    h.wait("the fresh session is used", |h| !is_fresh(h) && h.thread(id).turns == 2);
+    assert!(h.engine.call(Command::KeepSession { thread: id }).recv().unwrap().is_err());
+}
+
+#[test]
 fn restarting_the_agent_keeps_the_conversation_and_resumes_it() {
     let specs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let dir = tempfile::tempdir().unwrap();
@@ -1260,6 +1307,53 @@ fn drafts_persist_across_restarts_and_go_with_their_thread() {
 }
 
 #[test]
+fn the_stash_keeps_the_newest_prompts_with_their_attachments_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let stashed = |h: &Harness| -> Vec<(u64, Draft)> {
+        let snapshot = h.engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap();
+        let mut out: Vec<(u64, Draft)> = snapshot
+            .drafts
+            .into_iter()
+            .filter_map(|(target, draft)| match target {
+                DraftTarget::Stash(id) => Some((id, draft)),
+                _ => None,
+            })
+            .collect();
+        out.sort_by_key(|(id, _)| *id);
+        out
+    };
+    {
+        let h = Harness::open(dir.path().to_owned());
+        let blob = match h.call(Command::PutBlob { name: "notes.txt".into(), mime: "text/plain".into(), data: b"keep me".to_vec() }) {
+            Reply::Blob(attachment) => attachment,
+            other => panic!("{other:?}"),
+        };
+        let first = Draft { text: "Idea 1".into(), attachments: vec![blob.clone()], updated_ms: 0 };
+        h.call(Command::SaveDraft { target: DraftTarget::Stash(1), draft: first });
+        for n in 2..=(MAX_STASHED as u64 + 1) {
+            let draft = Draft { text: format!("Idea {n}"), ..Default::default() };
+            h.call(Command::SaveDraft { target: DraftTarget::Stash(n), draft });
+        }
+        let kept = stashed(&h);
+        assert_eq!(kept.len(), MAX_STASHED, "the oldest goes once the stash is full");
+        assert_eq!(kept[0].0, 2);
+        assert_eq!(kept.last().unwrap().1.text, format!("Idea {}", MAX_STASHED + 1));
+        // Stashing the first again (with its attachment) keeps it now.
+        let again = Draft { text: "Idea 1".into(), attachments: vec![blob], updated_ms: 0 };
+        h.call(Command::SaveDraft { target: DraftTarget::Stash(100), draft: again });
+        // Restoring an entry takes it out of the stash.
+        h.call(Command::SaveDraft { target: DraftTarget::Stash(5), draft: Draft::default() });
+        h.engine.shutdown();
+    }
+    let h = Harness::open(dir.path().to_owned());
+    let kept = stashed(&h);
+    assert_eq!(kept.len(), MAX_STASHED - 1);
+    assert!(!kept.iter().any(|(id, _)| *id == 5));
+    let (_, last) = kept.last().unwrap();
+    assert_eq!(last.attachments.len(), 1, "stashed attachments come back with the prompt");
+}
+
+#[test]
 fn file_mentions_search_the_project_fuzzily_and_respect_gitignore() {
     let h = Harness::new();
     let project_dir = tempfile::tempdir().unwrap();
@@ -1370,6 +1464,34 @@ fn sent_messages_cannot_be_moved_or_sent_again() {
     h.wait("steered", |h| h.thread(id).queued == 0);
     let again = h.engine.call(Command::SteerQueued { thread: id, item }).recv().unwrap();
     assert!(again.is_err());
+}
+
+#[test]
+fn an_agent_command_sent_mid_turn_waits_for_the_turn() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "slow-commands");
+    // The reply starts after the catalog, so the engine has it by then.
+    h.wait("running with its commands listed", |h| {
+        h.thread(id).status == ThreadStatus::Running
+            && h.items.values().any(|i| matches!(&i.body, ItemBody::Assistant { text } if text.contains("listed")))
+    });
+    // A steered plain message still joins the turn.
+    h.call(Command::Send { thread: id, text: "and this".into(), attachments: vec![], steer: true });
+    h.wait("plain steer joined the turn", |h| {
+        h.items.values().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == "and this" && m.steer))
+    });
+    // The agent's own command does not steer: it queues.
+    h.call(Command::Send { thread: id, text: "/review the parser".into(), attachments: vec![], steer: true });
+    h.wait("command queued", |h| h.thread(id).queued == 1);
+    let command = h.items.values().find(|i| matches!(&i.body, ItemBody::User(m) if m.text == "/review the parser")).unwrap();
+    assert_eq!(command.status, ItemStatus::Queued);
+    // A slash word the agent does not list is just text and steers.
+    h.call(Command::Send { thread: id, text: "/usr/bin is missing".into(), attachments: vec![], steer: true });
+    h.wait("path steered", |h| {
+        h.items.values().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == "/usr/bin is missing" && m.steer))
+    });
+    assert_eq!(h.thread(id).queued, 1);
 }
 
 #[test]

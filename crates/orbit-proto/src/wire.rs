@@ -509,6 +509,10 @@ pub enum Command {
     /// Thread preferences, tags, auto-settle and the arranged order; see
     /// [`crate::threads::ThreadsCommand`]. Replies [`Reply::Threads`].
     Threads(crate::threads::ThreadsCommand),
+    /// Undoes [`Command::NewSession`] (`/clear`) before anything was sent:
+    /// the thread goes back to the session it had, and the notice goes.
+    /// Refused once a message started the fresh session.
+    KeepSession { thread: ThreadId },
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -715,6 +719,10 @@ pub enum TextTask {
     Custom { instructions: String },
     /// A git branch name (`kebab-case`, no prefix) for the work in `input`.
     BranchName,
+    /// The message the user most likely sends next, from the end of the
+    /// conversation in `input` (the composer's suggested next prompt).
+    /// Empty when nothing is a good guess.
+    NextPrompt,
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -856,6 +864,7 @@ mod tests {
                 compacting: true,
                 background: 2,
                 turn_started_ms: 7,
+                fresh_session: true,
             }),
         };
         assert!(!live.is_durable());

@@ -81,6 +81,10 @@ pub struct ThreadLive {
     /// When the current turn started (Unix ms); 0 when no turn runs. The
     /// sidebar's working time counts from it.
     pub turn_started_ms: u64,
+    /// `/clear` started a fresh session and nothing was sent since: the
+    /// next message starts without the conversation above, unless
+    /// [`crate::Command::KeepSession`] takes the old session back.
+    pub fresh_session: bool,
 }
 
 impl ThreadLive {

@@ -420,7 +420,8 @@ impl Orchestrator {
         terminals.sort_by_key(|a| a.term);
         let queue_held = self.runtimes.get(&thread).is_some_and(|r| r.queue_held);
         let background = self.runtimes.get(&thread).map_or(0, |r| r.background.len() as u32);
-        ThreadLive { liveness, last_signal_ms, terminals, queue_held, compacting, background, turn_started_ms }
+        let fresh_session = self.runtimes.get(&thread).is_some_and(|r| r.cleared.is_some());
+        ThreadLive { liveness, last_signal_ms, terminals, queue_held, compacting, background, turn_started_ms, fresh_session }
     }
 
     /// Broadcasts a thread's live status if it changed in a way worth
@@ -436,7 +437,8 @@ impl Orchestrator {
             && previous.terminals == live.terminals
             && previous.queue_held == live.queue_held
             && previous.compacting == live.compacting
-            && previous.background == live.background;
+            && previous.background == live.background
+            && previous.fresh_session == live.fresh_session;
         // A turn starting or ending is worth an event; a new signal is not.
         let same_turn = (previous.last_signal_ms == 0) == (live.last_signal_ms == 0);
         if same && same_turn {

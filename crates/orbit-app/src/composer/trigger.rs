@@ -14,6 +14,11 @@ pub enum TriggerKind {
     Skill,
     /// `/name` at the very start of the message: a command.
     Command,
+    /// ```` ```lang ```` on a line of its own: a code block's language
+    /// (`markdown::fence_at`).
+    Fence,
+    /// `#12` or `#login`: one of the project's open pull requests.
+    PullRequest,
 }
 
 /// The word being completed.
@@ -44,6 +49,8 @@ pub fn active_trigger(text: &str, caret: usize) -> Option<Trigger> {
         // `$5` is money, not a skill.
         '$' if !query.starts_with(|c: char| c.is_ascii_digit()) => TriggerKind::Skill,
         '/' if text[..start].trim().is_empty() => TriggerKind::Command,
+        // `##` is a heading being typed, not a pull request.
+        '#' if !query.starts_with('#') => TriggerKind::PullRequest,
         _ => return None,
     };
     Some(Trigger { kind, range: start..end, query })
@@ -145,6 +152,15 @@ mod tests {
         assert_eq!((t.kind, t.query.as_str()), (TriggerKind::Command, "comp"));
         assert!(at("see /usr/bi|").is_none());
         assert!(at("/compact |").is_none(), "after the command word");
+    }
+
+    #[test]
+    fn pull_requests_are_hash_words() {
+        let t = at("see #12|").unwrap();
+        assert_eq!((t.kind, t.query.as_str()), (TriggerKind::PullRequest, "12"));
+        assert_eq!(at("#|").unwrap().kind, TriggerKind::PullRequest);
+        assert!(at("## |").is_none(), "a heading");
+        assert!(at("##|").is_none());
     }
 
     #[test]

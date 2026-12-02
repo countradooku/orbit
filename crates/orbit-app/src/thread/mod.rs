@@ -1785,6 +1785,15 @@ impl Render for ThreadView {
             .size_full()
             .key_context(self.key_context(cx))
             .track_focus(&self.focus)
+            // Typing while no text field has focus goes to the composer.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let outside_fields = [&this.focus, &this.regions.timeline, &this.regions.composer]
+                    .iter()
+                    .any(|handle| handle.is_focused(window));
+                if outside_fields && Composer::redirect_key(&this.composer, event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &FindInThread, window, cx| this.open_find(window, cx)))
             // Ctrl+F inside a text field without its own search (the
             // composer) arrives as the field's Search action.

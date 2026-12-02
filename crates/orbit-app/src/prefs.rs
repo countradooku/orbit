@@ -78,6 +78,14 @@ pub struct ShellPrefs {
     /// default. Read through [`ShellPrefs::sidebar_width`], which keeps it
     /// in range.
     pub sidebar_width: Option<f32>,
+    /// The composer helps write Markdown (Settings › Composer): lists
+    /// continue and nest, code blocks indent and close, a fence offers
+    /// languages (`crate::composer` `markdown`). Off, it is a plain text box.
+    pub markdown_editing: bool,
+    /// After a turn, guess the next prompt and offer it in the empty
+    /// composer (Settings › Composer). Off by default: one quick model call
+    /// per turn.
+    pub suggest_prompts: bool,
 }
 
 /// Threads whose last visit is remembered.
@@ -230,6 +238,8 @@ impl Default for ShellPrefs {
             visits: Vec::new(),
             review: Default::default(),
             sidebar_width: None,
+            markdown_editing: true,
+            suggest_prompts: false,
         }
     }
 }

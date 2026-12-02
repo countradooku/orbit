@@ -28,6 +28,8 @@ pub enum Suggestion {
     Command(SlashCommand),
     /// Orbit's own commands.
     Builtin(Builtin),
+    /// A code block's language, from the fence picker.
+    Language(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +50,8 @@ pub enum Builtin {
     /// through their own call, which the adapter makes. Only for agents
     /// that compact one way or the other ([`Compaction`]).
     Compact,
+    /// Open the Usage page (limits, tokens, cost); also `/usage`.
+    UsageLimits,
 }
 
 /// What selecting `/compact` puts in the composer: room for what to keep
@@ -60,7 +64,8 @@ pub fn compact_text(compaction: Compaction) -> &'static str {
 }
 
 impl Builtin {
-    pub const ALL: [Builtin; 5] = [Builtin::Model, Builtin::Plan, Builtin::Clear, Builtin::Side, Builtin::Compact];
+    pub const ALL: [Builtin; 6] =
+        [Builtin::Model, Builtin::Plan, Builtin::Clear, Builtin::Side, Builtin::Compact, Builtin::UsageLimits];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -69,6 +74,7 @@ impl Builtin {
             Builtin::Clear => "clear",
             Builtin::Side => "side",
             Builtin::Compact => "compact",
+            Builtin::UsageLimits => "usage-limits",
         }
     }
 
@@ -80,6 +86,7 @@ impl Builtin {
             Builtin::Plan => &["plan"],
             Builtin::Side => &["side", "btw"],
             Builtin::Compact => &["compact"],
+            Builtin::UsageLimits => &["usage-limits", "usage", "limits"],
         }
     }
 
@@ -99,6 +106,7 @@ impl Builtin {
                 "Summarize the conversation to free context; add what to keep after it"
             }
             Builtin::Compact => "Summarize the conversation to free context",
+            Builtin::UsageLimits => "Open Usage: limits, when they reset, tokens and cost",
         }
     }
 }
@@ -184,6 +192,38 @@ pub fn rank_links(query: &str, links: &[ThreadLink], limit: usize) -> Vec<Sugges
     scored.into_iter().take(limit).map(|(_, _, link)| Suggestion::Link(link.clone())).collect()
 }
 
+/// The project's pull requests for `query`, newest first: by number when
+/// it is digits (`#12` finds 12, 120, 1201), else by title, author or
+/// branch. Each is offered as a pull-request link.
+pub fn rank_pull_requests(query: &str, pulls: &[forge::PullRequest], limit: usize) -> Vec<Suggestion> {
+    let mut newest: Vec<&forge::PullRequest> = pulls.iter().collect();
+    newest.sort_by_key(|p| std::cmp::Reverse(p.number));
+    let picked: Vec<&forge::PullRequest> = if query.is_empty() {
+        newest.into_iter().take(limit).collect()
+    } else if query.chars().all(|c| c.is_ascii_digit()) {
+        newest.into_iter().filter(|p| p.number.to_string().starts_with(query)).take(limit).collect()
+    } else {
+        let scored = newest.into_iter().enumerate().filter_map(|(ix, p)| {
+            let haystack = format!("{} {} {}", p.title, p.author, p.head);
+            // Newer first among equal scores.
+            fuzzy::score(query, &haystack).map(|s| (s.saturating_mul(1_000).saturating_sub(ix as i32), p))
+        });
+        fuzzy::top(scored, limit)
+    };
+    picked
+        .into_iter()
+        .map(|p| {
+            Suggestion::Link(ThreadLink {
+                kind: LinkKind::PullRequest,
+                url: p.url.clone(),
+                key: format!("#{}", p.number),
+                title: p.title.clone(),
+                manual: false,
+            })
+        })
+        .collect()
+}
+
 /// A file match split for display: the name, and the folder it is in.
 pub fn split_path(path: &str) -> (&str, &str) {
     let trimmed = path.trim_end_matches('/');
@@ -244,6 +284,32 @@ mod tests {
     }
 
     #[test]
+    fn pull_requests_list_newest_first_and_filter_by_number_or_words() {
+        let pr = |number: u64, title: &str| forge::PullRequest {
+            number,
+            title: title.into(),
+            url: format!("https://x/pull/{number}"),
+            ..Default::default()
+        };
+        let pulls = [pr(7, "Fix the login redirect"), pr(120, "Speed up the parser"), pr(12, "Parser errors say where")];
+        let keys = |q: &str| {
+            rank_pull_requests(q, &pulls, 8)
+                .into_iter()
+                .map(|s| match s {
+                    Suggestion::Link(l) => l.key,
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(""), vec!["#120", "#12", "#7"], "newest first");
+        assert_eq!(keys("12"), vec!["#120", "#12"], "number prefix");
+        assert_eq!(keys("7"), vec!["#7"]);
+        assert_eq!(keys("parser").len(), 2, "words match titles");
+        assert_eq!(keys("login"), vec!["#7"]);
+        assert!(keys("zzz").is_empty());
+    }
+
+    #[test]
     fn many_skills_rank_quickly() {
         let skills: Vec<SlashCommand> = (0..2_000).map(|i| cmd(&format!("skill-{i}"), "does a thing")).collect();
         let start = std::time::Instant::now();
@@ -283,6 +349,8 @@ mod tests {
         assert_eq!(rank_builtins("btw", true, Compaction::Typed), vec![Builtin::Side]);
         assert!(rank_builtins("side", false, Compaction::Typed).is_empty(), "Home has no thread to ask beside");
         assert!(Builtin::replaces("new") && Builtin::replaces("CLEAR") && Builtin::replaces("compact"));
+        assert_eq!(rank_builtins("usage-limits", false, Compaction::Typed), vec![Builtin::UsageLimits], "Home too");
+        assert_eq!(rank_builtins("limits", true, Compaction::Unsupported), vec![Builtin::UsageLimits]);
     }
 
     #[test]

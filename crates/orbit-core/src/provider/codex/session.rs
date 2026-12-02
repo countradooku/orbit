@@ -93,6 +93,8 @@ enum Call {
     TurnStart { seq: u64 },
     /// `thread/compact/start`, which runs as the turn `seq`.
     Compact { seq: u64 },
+    /// `/goal` or `/feedback`, answered as the turn `seq`.
+    Command { seq: u64, command: map::CodexCommand },
     Steer(Prompt),
     Interrupt,
 }
@@ -399,7 +401,9 @@ impl Session {
             return;
         };
         // `/compact` runs as a turn of its own, after this one.
-        let compact = super::super::compact_command(&prompt.text, &prompt.attachments).is_some();
+        // So do `/goal` and `/feedback`.
+        let compact = super::super::compact_command(&prompt.text, &prompt.attachments).is_some()
+            || map::codex_command(&prompt.text, !prompt.attachments.is_empty()).is_some();
         if !steer || !self.steer_supported || compact {
             self.queue.push_back(prompt);
             return;
@@ -445,6 +449,10 @@ impl Session {
             if let Some(rest) = super::super::compact_command(&prompt.text, &prompt.attachments) {
                 let dropped = (!rest.is_empty()).then(|| super::super::compact_instructions_dropped("Codex"));
                 self.start_compaction(conn, prompt.uuid, dropped);
+                return;
+            }
+            if let Some(command) = map::codex_command(&prompt.text, !prompt.attachments.is_empty()) {
+                self.run_command(conn, prompt.uuid, command);
                 return;
             }
         }
@@ -501,6 +509,20 @@ impl Session {
         if let Some(text) = dropped {
             self.emit(AgentEvent::Notice { level: NoticeLevel::Info, text });
         }
+    }
+
+    /// `/goal` and `/feedback`: Codex's own calls, answered as a turn of
+    /// their own that says what happened. A goal Codex then works toward
+    /// arrives as turns Codex starts by itself.
+    fn run_command(&mut self, conn: &mut Connection, uuid: Option<String>, command: map::CodexCommand) {
+        let Some(thread_id) = self.thread_id.as_deref() else { return };
+        let (method, params) = map::codex_call(&command, thread_id);
+        let id = conn.request(method, &params);
+        self.turn_seq += 1;
+        let seq = self.turn_seq;
+        self.calls.insert(id, (Call::Command { seq, command }, Some(Instant::now() + REQUEST_TIMEOUT)));
+        self.turn = Some(ActiveTurn::new(seq, None));
+        self.emit(AgentEvent::TurnStarted { prompt: uuid });
     }
 
     fn interrupt(&mut self, conn: &mut Connection) {
@@ -870,6 +892,21 @@ impl Session {
                     self.finish_turn(conn, TurnOutcome::Failed { message }, Some(0));
                 }
             }
+            Call::Command { seq, command } => {
+                if self.turn.as_ref().is_some_and(|t| t.seq == seq) {
+                    match result {
+                        Ok(raw) => {
+                            let text = map::command_done(&command, raw);
+                            self.emit(AgentEvent::Notice { level: NoticeLevel::Info, text });
+                            self.finish_turn(conn, TurnOutcome::Completed, None);
+                        }
+                        Err(err) => {
+                            let message = map::command_failed(&command, err.code, &err.message, METHOD_NOT_FOUND);
+                            self.finish_turn(conn, TurnOutcome::Failed { message }, Some(0));
+                        }
+                    }
+                }
+            }
             Call::Steer(prompt) => match result {
                 Ok(_) => {
                     if let Some(uuid) = prompt.uuid {
@@ -925,7 +962,7 @@ impl Session {
             account: self.account.clone(),
             models: self.models.clone(),
             modes: self.modes.clone(),
-            slash_commands: self.skills.clone(),
+            slash_commands: self.skills.iter().cloned().chain(map::commands()).collect(),
             message: self.account_message.clone(),
             ..super::provider_info(super::resolve(self.spec.binary.as_deref()).as_deref())
         }));

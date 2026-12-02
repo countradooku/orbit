@@ -28,10 +28,15 @@ mod debug;
 mod drafts;
 mod history;
 mod images;
+mod markdown;
 mod menu;
 mod model_picker;
 mod queue;
+mod redirect;
 mod send;
+mod stash;
+mod suggest;
+mod tokens;
 mod trigger;
 
 use std::collections::HashMap;
@@ -43,8 +48,8 @@ use gpui_kit::component::attachment::{
 };
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _, Toggle};
 use gpui_kit::component::input::{
-    Enter as InputEnter, Escape as InputEscape, IndentInline, InlineToken, InputContent, InputEvent, InputToken, MoveDown,
-    MoveUp, Textarea, TextareaState,
+    Backspace as InputBackspace, Enter as InputEnter, Escape as InputEscape, IndentInline, InlineToken, InputContent,
+    InputEvent, InputToken, MoveDown, MoveUp, OutdentInline, Textarea, TextareaState,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
@@ -102,8 +107,58 @@ gpui_kit::actions!(
         OpenModelPicker,
         /// Home: start the thread and stay, with a fresh draft.
         SendBackground,
+        /// Set the prompt aside in the stash, or bring a stashed one back.
+        StashPrompt,
+        /// A thread: send the message, then open a new thread in the same
+        /// project.
+        SendAndNewThread,
     ]
 );
+
+/// Where keys only a thread's composer has are bound.
+const THREAD_KEYS: &str = "Composer && !draft";
+
+/// A thread dragged from the sidebar: dropped on a composer, it becomes a
+/// thread chip the agent reads (`ContextChip::Thread`).
+#[derive(Clone)]
+pub struct DraggedThread {
+    pub id: ThreadId,
+    pub title: SharedString,
+}
+
+impl DraggedThread {
+    /// What follows the pointer while the thread is dragged.
+    pub fn preview(&self, cx: &mut App) -> Entity<DraggedThreadPreview> {
+        let title = self.title.clone();
+        cx.new(|_| DraggedThreadPreview(title))
+    }
+}
+
+pub struct DraggedThreadPreview(SharedString);
+
+impl Render for DraggedThreadPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .max_w(rems(22.))
+            .px_3()
+            .py_1p5()
+            .gap_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.drag_border)
+            .bg(theme.popover)
+            .shadow_md()
+            .text_sm()
+            .child(Icon::new(Lucide::MessageSquare).xsmall().text_color(theme.muted_foreground))
+            .child(div().truncate().child(self.0.clone()))
+    }
+}
+
+/// The stash key as the user presses it.
+fn stash_keys() -> &'static str {
+    crate::actions::platform("⌘S", "Ctrl+S")
+}
 
 /// The composer's own keys, bound once.
 fn bind_keys(cx: &mut App) {
@@ -122,6 +177,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(platform("cmd-alt-]", "ctrl-alt-]"), IncreaseEffort, Some("Composer")),
         KeyBinding::new(platform("cmd-alt-[", "ctrl-alt-["), DecreaseEffort, Some("Composer")),
         KeyBinding::new(platform("cmd-alt-enter", "ctrl-alt-enter"), SendBackground, Some(DRAFT_KEYS)),
+        KeyBinding::new(platform("cmd-s", "ctrl-s"), StashPrompt, Some("Composer")),
+        KeyBinding::new(platform("cmd-alt-enter", "ctrl-alt-enter"), SendAndNewThread, Some(THREAD_KEYS)),
     ]);
 }
 
@@ -200,6 +257,25 @@ pub struct Composer {
     queue_edit: Option<queue::QueueEdit>,
     model_picker: model_picker::ModelPicker,
     _subscriptions: Vec<Subscription>,
+    /// The stash's list is open above the box (`stash`).
+    stash_open: bool,
+    /// The project's open pull requests for `#`, once asked for (newest
+    /// first when shown); `None` until the first answer.
+    pull_requests: Option<Vec<PullRequest>>,
+    /// The `#` list's fetch: waits a moment, so a `#` typed in passing
+    /// asks the host nothing.
+    pull_request_fetch: Option<Task<()>>,
+    /// Why the `#` list is empty (no host, signed out), from the last fetch.
+    pull_request_note: Option<SharedString>,
+    /// The suggested next prompt, shown greyed while the box is empty
+    /// (`suggest`), and the request for it.
+    suggestion: Option<suggest::Suggestion>,
+    suggest_task: Option<Task<()>>,
+    /// The text field's placeholder as last set.
+    placeholder: SharedString,
+    /// A paste with `@` mentions just went in: chip them on the next
+    /// change (`tokens`).
+    chip_after_paste: bool,
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -260,7 +336,7 @@ impl Composer {
             TextareaState::new(window, cx)
                 .auto_grow(MIN_ROWS, MAX_ROWS)
                 .submit_on_enter(enter_sends)
-                .placeholder("Describe a change, a fix or a question  ·  @ files  ·  $ skills  ·  / commands")
+                .placeholder(suggest::PLACEHOLDER)
         });
         let input_sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
             InputEvent::PressEnter { shift, secondary } => this.on_press_enter(*shift, *secondary, window, cx),
@@ -323,6 +399,14 @@ impl Composer {
             queue_edit: None,
             model_picker,
             _subscriptions: vec![input_sub, app_sub, draft_sub, key_sub],
+            stash_open: false,
+            pull_requests: None,
+            pull_request_fetch: None,
+            pull_request_note: None,
+            suggestion: None,
+            suggest_task: None,
+            placeholder: suggest::PLACEHOLDER.into(),
+            chip_after_paste: false,
         };
         composer._subscriptions.push(cx.on_release(|this, cx| this.flush_draft(cx)));
         crate::voice::register_composer(&composer.input, cx.weak_entity(), composer.voice_scope(), cx);
@@ -357,6 +441,11 @@ impl Composer {
             self.running = running;
             // A turn that ended has nothing left to stop.
             self.stopping &= running;
+            if running {
+                self.drop_suggestion(cx);
+            } else {
+                self.request_suggestion(cx);
+            }
             cx.notify();
         }
     }
@@ -390,6 +479,8 @@ impl Composer {
         if self.project != project {
             self.project = project;
             self.files.clear();
+            self.pull_requests = None;
+            self.pull_request_fetch = None;
             crate::voice::set_scope(&self.input, self.voice_scope(), cx);
             cx.notify();
         }
@@ -427,7 +518,7 @@ impl Composer {
     fn thread_id(&self) -> Option<ThreadId> {
         match self.target {
             DraftTarget::Thread(id) => Some(id),
-            DraftTarget::Home => None,
+            DraftTarget::Home | DraftTarget::Stash(_) => None,
         }
     }
 
@@ -513,6 +604,9 @@ impl Composer {
         if settings::get(cx).composer.submit == SubmitKey::ModEnterMultiline {
             self.sync_enter_key(cx);
         }
+        if std::mem::take(&mut self.chip_after_paste) {
+            self.chip_pasted_mentions(cx);
+        }
         self.update_completion(&text, cx);
         self.schedule_draft_save(cx);
         cx.notify();
@@ -524,6 +618,12 @@ impl Composer {
         let selection_empty = input.selected_range().is_empty();
         let in_token = input.tokens().iter().any(|t| t.range().start < caret && caret <= t.range().end);
         let trigger = trigger::active_trigger(text, caret).filter(|_| selection_empty && !in_token);
+        // A code fence being opened offers languages.
+        let markdown_editing = crate::prefs::get(cx).markdown_editing;
+        let trigger = trigger.or_else(|| {
+            let (query, range) = markdown::fence_at(text, caret).filter(|_| selection_empty && markdown_editing)?;
+            Some(Trigger { kind: TriggerKind::Fence, range, query })
+        });
         let Some(trigger) = trigger else {
             self.completion = None;
             self.dismissed = None;
@@ -538,7 +638,11 @@ impl Composer {
         let same_word = previous
             .as_ref()
             .is_some_and(|c| c.trigger.range.start == trigger.range.start && c.trigger.kind == trigger.kind);
-        let searching = trigger.kind == TriggerKind::Mention && self.search_files(&trigger.query, cx);
+        let searching = match trigger.kind {
+            TriggerKind::Mention => self.search_files(&trigger.query, cx),
+            TriggerKind::PullRequest => self.fetch_pull_requests(cx),
+            _ => false,
+        };
         let items = self.suggestions(&trigger, cx);
         let selected = if same_word { previous.map_or(0, |p| p.selected).min(items.len().saturating_sub(1)) } else { 0 };
         self.completion = Some(Completion { trigger, items, selected, searching });
@@ -574,6 +678,18 @@ impl Composer {
                 items.truncate(menu::MAX_ROWS);
                 items
             }
+            TriggerKind::PullRequest => {
+                menu::rank_pull_requests(query, self.pull_requests.as_deref().unwrap_or_default(), menu::MAX_ROWS)
+            }
+            // A bare fence offers "no language" first, so Enter on it just
+            // opens the block.
+            TriggerKind::Fence => query
+                .is_empty()
+                .then_some("")
+                .into_iter()
+                .chain(markdown::rank_languages(query, menu::MAX_ROWS - 1))
+                .map(Suggestion::Language)
+                .collect(),
             TriggerKind::Skill => state
                 .provider_for(&self.config)
                 .map(|p| menu::rank_commands(query, &p.slash_commands, menu::MAX_ROWS))
@@ -602,6 +718,63 @@ impl Composer {
                 items
             }
         }
+    }
+
+    /// The project `#` lists pull requests of: the thread's, or Home's pick.
+    fn pull_request_project(&self, cx: &App) -> Option<ProjectId> {
+        match self.thread_id() {
+            Some(id) => self.app.read(cx).state().threads.get(&id).and_then(|t| t.project),
+            None => self.project,
+        }
+    }
+
+    /// Asks the host for the project's open pull requests, once per
+    /// composer and after a short pause (the host serves a recent list
+    /// from its cache). Returns whether the list is on its way.
+    fn fetch_pull_requests(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pull_requests.is_some() || self.pull_request_fetch.is_some() {
+            return self.pull_request_fetch.is_some();
+        }
+        let Some(project) = self.pull_request_project(cx) else {
+            self.pull_request_note = Some("Pick a project to mention its pull requests.".into());
+            return false;
+        };
+        self.pull_request_fetch = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+            let Ok(task) = this.update(cx, |this, cx| {
+                let command = Command::Forge(ForgeCommand::PullRequests { project, filter: PrFilter::Open, refresh: false });
+                this.app.update(cx, |app, cx| app.call(command, cx))
+            }) else {
+                return;
+            };
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pull_request_fetch = None;
+                match result {
+                    Ok(Reply::Forge(ForgeReply::PullRequests(list))) => {
+                        this.pull_request_note = None;
+                        this.pull_requests = Some(list.items);
+                    }
+                    Ok(_) => this.pull_requests = Some(Vec::new()),
+                    Err(err) => {
+                        this.pull_request_note = Some(err.to_string().into());
+                        this.pull_requests = Some(Vec::new());
+                    }
+                }
+                let trigger = match this.completion.as_ref() {
+                    Some(c) if c.trigger.kind == TriggerKind::PullRequest => c.trigger.clone(),
+                    _ => return,
+                };
+                let items = this.suggestions(&trigger, cx);
+                if let Some(completion) = this.completion.as_mut() {
+                    completion.searching = false;
+                    completion.selected = completion.selected.min(items.len().saturating_sub(1));
+                    completion.items = items;
+                }
+                cx.notify();
+            });
+        }));
+        true
     }
 
     /// Asks the host for files matching `query`. Returns whether a search
@@ -665,6 +838,11 @@ impl Composer {
                 self.replace_range(range, "", window, cx);
                 self.add_context(ContextChip::Link(link), window, cx);
             }
+            Suggestion::Language(language) => {
+                let text = self.input.read(cx).value();
+                let edit = markdown::fence_for(&text[range.clone()], language, range.start);
+                self.apply_edit(edit, window, cx);
+            }
             Suggestion::Command(command) if completion.trigger.kind == TriggerKind::Command => {
                 self.replace_range(range, &format!("/{} ", command.name), window, cx);
             }
@@ -696,6 +874,7 @@ impl Composer {
                             keep_closed = Some(start);
                         }
                     }
+                    Builtin::UsageLimits => window.dispatch_action(Box::new(crate::usage::GoUsage), cx),
                 }
             }
         }
@@ -803,7 +982,7 @@ impl Composer {
     /// everything sent in this session.
     fn history_entries(&self, cx: &App) -> Vec<String> {
         match self.target {
-            DraftTarget::Home => history::session_prompts(cx),
+            DraftTarget::Home | DraftTarget::Stash(_) => history::session_prompts(cx),
             DraftTarget::Thread(id) => self
                 .app
                 .read(cx)
@@ -822,18 +1001,84 @@ impl Composer {
         }
     }
 
-    fn on_enter_action(&mut self, _: &InputEnter, window: &mut Window, cx: &mut Context<Self>) {
-        if self.input_focused(window, cx) && self.has_menu() {
+    fn on_enter_action(&mut self, action: &InputEnter, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.input_focused(window, cx) {
+            return;
+        }
+        if self.has_menu() {
             self.accept_completion(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // A new line (not a send) in Markdown: lists continue, code indents.
+        let text = self.input.read(cx).value();
+        let submit = settings::get(cx).composer.submit;
+        let new_line = !action.secondary && (action.shift || send::needs_modifier(submit, &text));
+        if new_line && self.markdown_edit(markdown::on_newline, window, cx) {
             cx.stop_propagation();
         }
     }
 
     fn on_tab(&mut self, _: &IndentInline, window: &mut Window, cx: &mut Context<Self>) {
-        if self.input_focused(window, cx) && self.has_menu() {
+        if !self.input_focused(window, cx) {
+            return;
+        }
+        if self.has_menu() {
             self.accept_completion(window, cx);
             cx.stop_propagation();
+            return;
         }
+        if self.accept_suggestion(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if self.markdown_edit(|text, caret| markdown::on_tab(text, caret, false), window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_outdent(&mut self, _: &OutdentInline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_focused(window, cx) && self.markdown_edit(|text, caret| markdown::on_tab(text, caret, true), window, cx)
+        {
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_backspace(&mut self, _: &InputBackspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_focused(window, cx) && self.markdown_edit(markdown::on_backspace, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Runs a Markdown helper at the caret (nothing selected, Markdown
+    /// editing on) and applies what it returns. Returns whether it did
+    /// something, so the key's own action should not run.
+    fn markdown_edit(
+        &mut self,
+        helper: impl FnOnce(&str, usize) -> Option<markdown::Edit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !crate::prefs::get(cx).markdown_editing {
+            return false;
+        }
+        let input = self.input.read(cx);
+        if !input.selected_range().is_empty() {
+            return false;
+        }
+        let text = input.value();
+        let Some(edit) = helper(&text, input.cursor()) else { return false };
+        self.apply_edit(edit, window, cx);
+        true
+    }
+
+    fn apply_edit(&mut self, edit: markdown::Edit, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            input.set_selected_range(edit.range, cx);
+            input.replace(edit.text, window, cx);
+            input.set_selected_range(edit.caret..edit.caret, cx);
+        });
+        self.on_text_changed(cx);
     }
 
     fn on_escape(&mut self, _: &InputEscape, window: &mut Window, cx: &mut Context<Self>) {
@@ -850,6 +1095,13 @@ impl Composer {
             self.dismissed = Some(completion.trigger.range.start);
             cx.stop_propagation();
             cx.notify();
+        } else if self.stash_open {
+            self.stash_open = false;
+            cx.stop_propagation();
+            cx.notify();
+        } else if self.suggestion.is_some() && !self.has_text {
+            self.drop_suggestion(cx);
+            cx.stop_propagation();
         }
     }
 
@@ -879,6 +1131,19 @@ impl Composer {
 
     fn on_open_model_picker(&mut self, _: &OpenModelPicker, window: &mut Window, cx: &mut Context<Self>) {
         self.open_model_picker(window, cx);
+    }
+
+    fn drop_thread(&mut self, dragged: &DraggedThread, window: &mut Window, cx: &mut Context<Self>) {
+        if Some(dragged.id) == self.thread_id() {
+            return; // the agent has its own conversation already
+        }
+        let chip = ContextChip::Thread { id: dragged.id, title: dragged.title.to_string() };
+        self.add_context(chip, window, cx);
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    fn on_stash(&mut self, _: &StashPrompt, window: &mut Window, cx: &mut Context<Self>) {
+        self.stash_or_restore(window, cx);
     }
 
     fn on_press_enter(&mut self, shift: bool, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1076,6 +1341,15 @@ impl Composer {
                     _ => format!("No skills match “{}”", completion.trigger.query).into(),
                 },
                 TriggerKind::Command => return None,
+                TriggerKind::PullRequest if completion.searching => "Finding pull requests…".into(),
+                TriggerKind::PullRequest => match &self.pull_request_note {
+                    Some(note) => note.clone(),
+                    None if completion.trigger.query.is_empty() => "No open pull requests".into(),
+                    None => format!("No open pull request matches “{}”", completion.trigger.query).into(),
+                },
+                TriggerKind::Fence => {
+                    format!("No language matches “{}”; Esc keeps what you typed", completion.trigger.query).into()
+                }
             })
         } else {
             None
@@ -1089,6 +1363,7 @@ impl Composer {
                 Suggestion::Thread { .. } => "Threads",
                 Suggestion::Link(_) => "Pull requests and issues",
                 Suggestion::Command(_) | Suggestion::Builtin(_) => "Commands",
+                Suggestion::Language(_) => "Languages",
             };
             if completion.trigger.kind == TriggerKind::Mention && previous_section != Some(section) {
                 list = list.child(
@@ -1219,6 +1494,12 @@ impl Composer {
                     })
                     .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(command.description.clone()))
             }
+            Suggestion::Language(language) => row
+                .child(Icon::new(Lucide::SquareCode).xsmall().text_color(muted))
+                .when(language.is_empty(), |el| el.child(div().flex_1().child("No language")))
+                .when(!language.is_empty(), |el| {
+                    el.child(div().flex_1().font_family(theme.mono_font_family.clone()).child(*language))
+                }),
             Suggestion::Builtin(builtin) => row
                 .child(Icon::new(Lucide::Orbit).xsmall().text_color(muted))
                 .child(div().flex_none().font_family(theme.mono_font_family.clone()).child(format!("/{}", builtin.name())))
@@ -1550,9 +1831,11 @@ fn access_description(level: Access) -> &'static str {
 
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_placeholder(window, cx);
         let theme = cx.theme().clone();
         let blocker = self.blocker(cx);
         let token_muted = theme.muted_foreground;
+        let token_warning = theme.warning;
         let this = cx.weak_entity();
         let pill = self.model_picker.render_pill(&self.config, &self.app, window, cx);
         let composer_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
@@ -1571,6 +1854,9 @@ impl Render for Composer {
             .border_color(if composer_focused { theme.ring.opacity(0.55) } else { theme.input })
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_color(cx.theme().drag_border).bg(cx.theme().drop_target))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.drop_paths(paths.paths().to_vec(), window, cx)))
+            // A thread dragged from the sidebar comes along as context.
+            .drag_over::<DraggedThread>(|style, _, _, cx| style.border_color(cx.theme().drag_border).bg(cx.theme().drop_target))
+            .on_drop(cx.listener(|this, dragged: &DraggedThread, window, cx| this.drop_thread(dragged, window, cx)))
             .bg(theme.popover)
             .pt_4()
             .px_4()
@@ -1583,6 +1869,14 @@ impl Render for Composer {
                     .on_paste(move |item, window, cx| this.update(cx, |this, cx| this.paste(item, window, cx)).unwrap_or(false))
                     .token(move |token, _, _| {
                         let id = token.token().id();
+                        // A pasted mention this workspace doesn't have: dashed.
+                        if id.starts_with(tokens::MISSING) {
+                            return InputToken::new(token)
+                                .icon(Icon::new(IconName::TriangleAlert).text_color(token_warning))
+                                .border_dashed()
+                                .border_color(token_warning)
+                                .text_color(token_muted);
+                        }
                         let icon = if id.starts_with("skill:") {
                             Icon::new(Lucide::Sparkles)
                         } else if id.ends_with('/') {
@@ -1608,6 +1902,7 @@ impl Render for Composer {
                             .on_click(cx.listener(|this, _, window, cx| this.attach_files(window, cx))),
                     )
                     .children(self.render_plan_toggle(cx))
+                    .children(self.render_stash_button(cx))
                     .children(self.race.clone())
                     .child(div().flex_1())
                     .children(self.render_status(blocker.as_deref(), cx))
@@ -1632,6 +1927,8 @@ impl Render for Composer {
             .capture_action(cx.listener(Self::on_move_down))
             .capture_action(cx.listener(Self::on_enter_action))
             .capture_action(cx.listener(Self::on_tab))
+            .capture_action(cx.listener(Self::on_outdent))
+            .capture_action(cx.listener(Self::on_backspace))
             .capture_action(cx.listener(Self::on_escape))
             .on_action(cx.listener(Self::on_paste_as_text))
             .on_action(cx.listener(Self::on_edit_last_queued))
@@ -1641,10 +1938,13 @@ impl Render for Composer {
             .on_action(cx.listener(Self::on_open_model_picker))
             .on_action(cx.listener(Self::on_send_alternate))
             .on_action(cx.listener(Self::on_send_background))
+            .on_action(cx.listener(Self::on_stash))
+            .on_action(cx.listener(Self::on_send_and_new_thread))
             // The primary button shows what a click does with the modifier
             // held, so it redraws when the modifier changes.
             .on_modifiers_changed(cx.listener(|_, _: &ModifiersChangedEvent, _, cx| cx.notify()))
             .children(self.render_own_banners(cx))
+            .children(self.render_stash(cx))
             .child(div().relative().w_full().child(surface).children(completion))
             .child(self.render_context_bar(cx))
     }

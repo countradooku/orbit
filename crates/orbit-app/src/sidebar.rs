@@ -1456,6 +1456,7 @@ impl Sidebar {
                     let tiled = tiles.contains(&id);
                     let attention = Attention::of(thread);
                     let title = display_title(thread).to_owned();
+                    let drag_title = SharedString::from(title.clone());
                     let project = thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p));
                     let project_path = project.map(|p| p.path.clone());
                     let (mark_name, mark_seed) = match project {
@@ -1572,6 +1573,11 @@ impl Sidebar {
                         .when(picked && !open, |el| el.bg(theme.primary.opacity(0.12)))
                         .when(!open && !picked, |el| el.hover(|s| s.bg(theme.sidebar_accent.opacity(0.55))))
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| this.click_thread(id, event, window, cx)))
+                        // Dropped on a composer, the thread comes along as context.
+                        .on_drag(
+                            crate::composer::DraggedThread { id, title: drag_title },
+                            |dragged: &crate::composer::DraggedThread, _, _, cx| dragged.preview(cx),
+                        )
                         .on_mouse_down(
                             MouseButton::Middle,
                             cx.listener(move |this, _, window, cx| {

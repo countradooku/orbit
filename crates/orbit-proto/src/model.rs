@@ -872,6 +872,22 @@ pub struct SlashCommand {
     pub argument_hint: String,
 }
 
+impl SlashCommand {
+    /// The command word a message opens with: `/review the diff` →
+    /// `review`. Only the very start counts; `/` later in a message, or a
+    /// path (`/usr/bin`), is just text.
+    pub fn leading(text: &str) -> Option<&str> {
+        let rest = text.trim_start().strip_prefix('/')?;
+        let word = rest.split(char::is_whitespace).next().unwrap_or_default();
+        (!word.is_empty() && !word.contains('/')).then_some(word)
+    }
+
+    /// Whether `text` opens with one of `commands`.
+    pub fn opens(text: &str, commands: &[SlashCommand]) -> bool {
+        Self::leading(text).is_some_and(|word| commands.iter().any(|c| c.name.eq_ignore_ascii_case(word)))
+    }
+}
+
 /// Which composer a draft belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
@@ -879,7 +895,15 @@ pub enum DraftTarget {
     /// The composer that starts a new thread.
     Home,
     Thread(ThreadId),
+    /// A prompt set aside in the stash (`mod+s`), by its id: when it was
+    /// stashed (Unix ms, made unique). Kept on the host like any draft, so
+    /// its attachments stay and every client sees the same stash; the
+    /// host keeps the newest [`MAX_STASHED`].
+    Stash(u64),
 }
+
+/// Prompts the stash keeps; stashing one more drops the oldest.
+pub const MAX_STASHED: usize = 20;
 
 /// An unsent message, kept on the host so it survives restarts and follows
 /// the user to every client of that host.
