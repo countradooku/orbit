@@ -18,6 +18,19 @@
 //!   scrollback stays. Input, focus or an attach wakes it with a fresh shell
 //!   in the same folder under the same id.
 //!
+//! * **Saved scrollback.** Each session's scrollback (its last
+//!   [`SAVE_LINES`] lines, at most [`SAVE_BYTES`]) and where it ran are
+//!   saved under `<data>/terminals/` every [`SAVE_EVERY`] while it changes
+//!   and when the engine shuts down. After a restart the sessions come back
+//!   asleep with their scrollback; focusing one starts a fresh shell in the
+//!   same folder below it.
+//! * **Tab labels.** The program in each awake terminal's foreground is
+//!   looked up every [`PROCESS_EVERY`] and reported when it changes
+//!   ([`Event::TerminalProcess`]).
+//! * **Shell override.** Interactive terminals start the shell
+//!   [`HostCommand::TerminalShell`] set (`<data>/terminal.json`), or the
+//!   one in `ORBIT_TERMINAL_SHELL`, instead of the user's default.
+//!
 //! Nothing here runs unless terminals exist: the tick returns at once when
 //! there are no sessions, and checks for sleep every [`SLEEP_CHECK`].
 
@@ -39,12 +52,37 @@ const HOLD_LIMIT: Duration = Duration::from_secs(5);
 /// Written into a woken terminal: the old shell's state (its variables, its
 /// folder) did not survive.
 const WOKE: &[u8] = b"\r\n\x1b[2m\xe2\x94\x80\xe2\x94\x80 Woke from sleep: a new shell in the same folder \xe2\x94\x80\xe2\x94\x80\x1b[0m\r\n";
+/// Written into a terminal restored after a restart, below the saved
+/// scrollback.
+const RESTORED: &[u8] = b"\r\n\x1b[2m\xe2\x94\x80\xe2\x94\x80 Restored after Orbit restarted: a new shell in the same folder \xe2\x94\x80\xe2\x94\x80\x1b[0m\r\n";
+/// How much of a terminal's scrollback is saved to disk.
+pub const SAVE_LINES: usize = 5_000;
+pub const SAVE_BYTES: usize = 8 * 1024 * 1024;
+/// How often changed scrollback is saved.
+const SAVE_EVERY: Duration = Duration::from_secs(5);
+/// How often the foreground programs are looked up.
+const PROCESS_EVERY: Duration = Duration::from_secs(1);
+/// Where the shell override is kept, in the data folder.
+const SHELL_FILE: &str = "terminal.json";
+/// Where saved terminals are kept, in the data folder.
+const SAVED_DIR: &str = "terminals";
 
 pub(crate) struct HostState {
     sessions: HashMap<TermId, Session>,
     next_check: Instant,
     sleep_after: Option<Duration>,
     started_ms: u64,
+    /// The shell override, read from `terminal.json` on first use; empty
+    /// is the user's default.
+    shell: Option<String>,
+    /// The foreground program last reported per terminal.
+    process: HashMap<TermId, String>,
+    next_process: Instant,
+    /// Each session's output total when its scrollback was last saved.
+    saved: HashMap<TermId, u64>,
+    next_save: Instant,
+    /// The engine is stopping: shells killed now keep their saved scrollback.
+    stopping: bool,
 }
 
 impl Default for HostState {
@@ -55,7 +93,19 @@ impl Default for HostState {
             None => Some(SLEEP_AFTER),
         };
         let check = sleep_after.map_or(SLEEP_CHECK, |s| s.min(SLEEP_CHECK));
-        Self { sessions: HashMap::new(), next_check: Instant::now() + check, sleep_after, started_ms: now_ms() }
+        let now = Instant::now();
+        Self {
+            sessions: HashMap::new(),
+            next_check: now + check,
+            sleep_after,
+            started_ms: now_ms(),
+            shell: None,
+            process: HashMap::new(),
+            next_process: now,
+            saved: HashMap::new(),
+            next_save: now + SAVE_EVERY,
+            stopping: false,
+        }
     }
 }
 
@@ -66,6 +116,8 @@ struct Session {
     /// Output held for an attaching screen: the terminal's total output
     /// when the reply was sent, and when.
     held: Option<(u64, Instant)>,
+    /// Brought back from disk after a restart (its shell is a new one).
+    restored: bool,
 }
 
 enum Sleep {
@@ -155,6 +207,7 @@ impl Orchestrator {
             HostCommand::NewTerminal { thread, cwd, cols, rows } => {
                 self.new_terminal(thread, &cwd, TermSize::new(cols.max(2), rows.max(1)))
             }
+            HostCommand::TerminalShell(set) => self.terminal_shell(set),
             HostCommand::ReattachTerminal { term, cols, rows, wake } => {
                 if !self.host.sessions.contains_key(&term) {
                     return Err("That terminal is closed.".into());
@@ -207,6 +260,7 @@ impl Orchestrator {
             last_io: Instant::now(),
             state: Sleep::Awake,
             held: None,
+            restored: false,
         });
         session.last_io = Instant::now();
     }
@@ -253,6 +307,7 @@ impl Orchestrator {
         match std::mem::replace(&mut session.state, Sleep::Awake) {
             Sleep::Awake => {
                 self.host.sessions.remove(&term);
+                self.forget_saved(term);
                 false
             }
             Sleep::Stopping { thread, size, wake, input } => {
@@ -283,6 +338,7 @@ impl Orchestrator {
             Sleep::Stopping { .. } => session.state = Sleep::Awake,
             Sleep::Asleep { .. } => {
                 self.host.sessions.remove(&term);
+                self.forget_saved(term);
                 self.cli.exited(term, None);
                 self.emit(Event::TerminalExited { term, code: None });
             }
@@ -415,8 +471,10 @@ impl Orchestrator {
         };
         session.state = Sleep::Awake;
         let cwd = session.cwd.clone();
+        let restored = std::mem::take(&mut session.restored);
         if let Err(err) = self.open_terminal_as(Some(term), &cwd, size) {
             self.host.sessions.remove(&term);
+            self.forget_saved(term);
             self.cli.exited(term, None);
             self.emit(Event::TerminalExited { term, code: None });
             return Err(err);
@@ -429,7 +487,7 @@ impl Orchestrator {
         if let Some(record) = self.cli.terminals.get_mut(&term) {
             record.info.running = true;
         }
-        self.terminal_output(term, WOKE.to_vec());
+        self.terminal_output(term, if restored { RESTORED } else { WOKE }.to_vec());
         self.emit(Event::TerminalSleep { term, sleeping: false });
         Ok(())
     }
@@ -440,6 +498,14 @@ impl Orchestrator {
             return;
         }
         let now = Instant::now();
+        if now >= self.host.next_process {
+            self.host.next_process = now + PROCESS_EVERY;
+            self.report_processes();
+        }
+        if now >= self.host.next_save {
+            self.host.next_save = now + SAVE_EVERY;
+            self.save_scrollback(false);
+        }
         let stale: Vec<TermId> = self
             .host
             .sessions
@@ -517,6 +583,206 @@ impl Orchestrator {
             rows: size.rows,
             sleeping: session.is_some_and(|s| !matches!(s.state, Sleep::Awake)),
             busy: self.terminals.busy(term),
+            process: self.host.process.get(&term).cloned().unwrap_or_default(),
+            restored: session.is_some_and(|s| s.restored),
         }
     }
+
+    // ── Shell override ───────────────────────────────────────────────────
+
+    /// The shell interactive terminals start instead of the user's default:
+    /// `ORBIT_TERMINAL_SHELL`, else the saved override. `None` when there
+    /// is none or its program can't be found (then the default runs).
+    pub(crate) fn shell_override(&mut self) -> Option<crate::terminal::Shell> {
+        let line = shell_from_env().unwrap_or_else(|| self.saved_shell());
+        if line.trim().is_empty() {
+            return None;
+        }
+        let shell = crate::terminal::Shell::from_command_line(&line);
+        if shell.is_none() {
+            log::warn!("terminal shell “{line}” not found; using the default shell");
+        }
+        shell
+    }
+
+    fn saved_shell(&mut self) -> String {
+        if self.host.shell.is_none() {
+            let path = self.store.dir().join(SHELL_FILE);
+            let saved = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| sonic_rs::from_slice::<ShellFile>(&bytes).ok())
+                .map(|f| f.shell)
+                .unwrap_or_default();
+            self.host.shell = Some(saved);
+        }
+        self.host.shell.clone().unwrap_or_default()
+    }
+
+    /// [`HostCommand::TerminalShell`].
+    fn terminal_shell(&mut self, set: Option<String>) -> CommandResult {
+        if let Some(line) = set {
+            let line = line.trim().to_owned();
+            if !line.is_empty() && crate::terminal::Shell::from_command_line(&line).is_none() {
+                let program = crate::terminal::command_words(&line).into_iter().next().unwrap_or_default();
+                return Err(format!("“{program}” isn’t installed on this computer, or isn’t on its PATH."));
+            }
+            let bytes = sonic_rs::to_vec(&ShellFile { shell: line.clone() }).map_err(|e| e.to_string())?;
+            crate::private_fs::write(&self.store.dir().join(SHELL_FILE), &bytes).map_err(|e| format!("Couldn’t save the shell: {e}"))?;
+            self.host.shell = Some(line);
+        }
+        Ok(Reply::Host(HostReply::TerminalShell { shell: self.saved_shell(), from_env: shell_from_env() }))
+    }
+
+    // ── Foreground programs ──────────────────────────────────────────────
+
+    /// Reports the foreground program of every awake terminal that changed.
+    fn report_processes(&mut self) {
+        let terms: Vec<TermId> =
+            self.host.sessions.iter().filter(|(_, s)| matches!(s.state, Sleep::Awake)).map(|(t, _)| *t).collect();
+        self.host.process.retain(|t, _| terms.contains(t));
+        for term in terms {
+            let Some(name) = self.terminals.foreground(term) else { continue };
+            if self.host.process.get(&term) != Some(&name) {
+                self.host.process.insert(term, name.clone());
+                self.emit(Event::TerminalProcess { term, name });
+            }
+        }
+    }
+
+    // ── Saved scrollback ─────────────────────────────────────────────────
+
+    /// Saves the scrollback of every session whose output changed since it
+    /// was last saved (all of them with `all`).
+    pub(crate) fn save_scrollback(&mut self, all: bool) {
+        let dir = self.store.dir().join(SAVED_DIR);
+        let mut terms: Vec<TermId> = self.host.sessions.keys().copied().collect();
+        terms.sort();
+        for term in terms {
+            let total = self.output_total(term);
+            if !all && self.host.saved.get(&term) == Some(&total) {
+                continue;
+            }
+            let Some(session) = self.host.sessions.get(&term) else { continue };
+            let size = self.stored_size(term).unwrap_or_default();
+            let record = SavedTerm {
+                term: term.to_string(),
+                thread: self.session_thread(term).map(|t| t.to_string()),
+                cwd: session.cwd.clone(),
+                cols: size.cols,
+                rows: size.rows,
+            };
+            let scrollback = self.cli.terminals.get(&term).map(|r| saved_tail(&r.tail.replay())).unwrap_or_default();
+            match write_saved(&dir, &record, &scrollback) {
+                Ok(()) => {
+                    self.host.saved.insert(term, total);
+                }
+                Err(err) => log::debug!("could not save terminal {term}: {err}"),
+            }
+        }
+    }
+
+    /// A session ended for good: its saved scrollback goes.
+    fn forget_saved(&mut self, term: TermId) {
+        self.host.saved.remove(&term);
+        self.host.process.remove(&term);
+        if self.host.stopping {
+            return;
+        }
+        let dir = self.store.dir().join(SAVED_DIR);
+        for ext in ["json", "out"] {
+            let _ = std::fs::remove_file(dir.join(format!("{term}.{ext}")));
+        }
+    }
+
+    /// The engine stops: every session's scrollback is saved, and the
+    /// shells that die with it keep theirs.
+    pub(crate) fn host_shutdown(&mut self) {
+        self.host.stopping = true;
+        self.save_scrollback(true);
+    }
+
+    /// Brings back the terminals saved before the last shutdown, asleep
+    /// with their scrollback. Those of deleted threads are dropped.
+    pub(crate) fn restore_terminals(&mut self) {
+        let dir = self.store.dir().join(SAVED_DIR);
+        let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let record = std::fs::read(&path).ok().and_then(|b| sonic_rs::from_slice::<SavedTerm>(&b).ok());
+            let Some((record, term)) = record.and_then(|r| r.term.parse::<TermId>().ok().map(|t| (r, t))) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            let thread = record.thread.as_deref().and_then(|t| t.parse::<ThreadId>().ok());
+            let out = dir.join(format!("{term}.out"));
+            if thread.is_some_and(|t| self.store.thread(t).is_none()) || self.host.sessions.contains_key(&term) {
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(&out);
+                continue;
+            }
+            observe_raw_id(term.0);
+            let scrollback = std::fs::read(&out).unwrap_or_default();
+            let mut terminal = super::cli::TermRecord::interactive(term, record.cwd.clone());
+            terminal.info.running = false;
+            terminal.tail.push(&scrollback);
+            let total = terminal.tail.dropped() + terminal.tail.len() as u64;
+            self.cli.terminals.insert(term, terminal);
+            let size = TermSize::new(record.cols.max(2), record.rows.max(1));
+            self.host.sessions.insert(
+                term,
+                Session { cwd: record.cwd, last_io: Instant::now(), state: Sleep::Asleep { thread, size }, held: None, restored: true },
+            );
+            self.host.saved.insert(term, total);
+        }
+    }
+}
+
+/// `terminal.json`.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct ShellFile {
+    #[serde(default)]
+    shell: String,
+}
+
+/// `terminals/<term>.json`: where a saved terminal ran.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedTerm {
+    term: String,
+    thread: Option<String>,
+    cwd: String,
+    cols: u16,
+    rows: u16,
+}
+
+fn shell_from_env() -> Option<String> {
+    std::env::var("ORBIT_TERMINAL_SHELL").ok().filter(|s| !s.trim().is_empty())
+}
+
+/// The part of a replay that is saved: its last [`SAVE_LINES`] lines, at
+/// most [`SAVE_BYTES`], with the modes in effect where it starts (so a
+/// program on the alternate screen is replayed there).
+pub(crate) fn saved_tail(replay: &[u8]) -> Vec<u8> {
+    let mut cut = replay.len().saturating_sub(SAVE_BYTES);
+    if let Some(at) = memchr::memrchr_iter(b'\n', replay).nth(SAVE_LINES) {
+        cut = cut.max(at + 1);
+    }
+    if cut == 0 {
+        return replay.to_vec();
+    }
+    // One byte more, so the ring's cut lands on the newline before `cut` and
+    // its replay starts at the line after it.
+    let mut ring = crate::terminal::Scrollback::new(replay.len() - cut + 1);
+    ring.push(replay);
+    ring.replay()
+}
+
+fn write_saved(dir: &std::path::Path, record: &SavedTerm, scrollback: &[u8]) -> std::io::Result<()> {
+    crate::private_fs::create_dir_all(dir)?;
+    let term = &record.term;
+    crate::private_fs::write(&dir.join(format!("{term}.out")), scrollback)?;
+    let json = sonic_rs::to_vec(record).map_err(std::io::Error::other)?;
+    crate::private_fs::write(&dir.join(format!("{term}.json")), &json)
 }

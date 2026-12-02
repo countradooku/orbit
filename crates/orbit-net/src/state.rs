@@ -201,6 +201,8 @@ pub struct Changes {
     pub plugin_notices: Vec<(String, String, String)>,
     /// Clones that advanced, stalled or ended, latest state each.
     pub clones: Vec<CloneState>,
+    /// Terminals whose foreground program changed (their tab label).
+    pub terminal_processes: Vec<TermId>,
 }
 
 impl Changes {
@@ -235,6 +237,7 @@ impl Changes {
             && !self.plugins
             && self.plugin_notices.is_empty()
             && self.clones.is_empty()
+            && self.terminal_processes.is_empty()
     }
 
     /// The shell (sidebar, inbox, fleet) needs a render.
@@ -280,6 +283,9 @@ pub struct ClientState {
     pub live: HashMap<ThreadId, ThreadLive>,
     /// Agents running in terminals, bound to a thread or not.
     pub terminal_agents: HashMap<TermId, TerminalAgent>,
+    /// The program in each terminal's foreground (`Event::TerminalProcess`),
+    /// what its tab is labelled with.
+    pub terminal_processes: HashMap<TermId, String>,
     /// Automations, oldest first.
     pub automations: Vec<Automation>,
     /// Each automation's newest runs, newest first.
@@ -711,8 +717,15 @@ impl ClientState {
             }
             Event::TerminalOutput { term, data } => changes.terminals.push((term, data)),
             Event::TimelineMark { .. } => {}
-            Event::TerminalExited { term, code } => changes.exited_terminals.push((term, code)),
+            Event::TerminalExited { term, code } => {
+                self.terminal_processes.remove(&term);
+                changes.exited_terminals.push((term, code));
+            }
             Event::TerminalSleep { term, sleeping } => changes.sleeping_terminals.push((term, sleeping)),
+            Event::TerminalProcess { term, name } => {
+                self.terminal_processes.insert(term, name);
+                changes.terminal_processes.push(term);
+            }
             Event::ThreadLive { thread, live } => {
                 if live.is_default() {
                     self.live.remove(&thread);
@@ -947,6 +960,16 @@ mod tests {
         assert!(state.terminal_agents.contains_key(&TermId(7)));
         state.apply(vec![Update::Events(vec![Envelope { seq: 0, event: Event::TerminalAgent { term: TermId(7), agent: None } }])]);
         assert!(state.terminal_agents.is_empty());
+
+        // A terminal's foreground program labels its tab until it exits.
+        let changes = state.apply(vec![Update::Events(vec![Envelope {
+            seq: 0,
+            event: Event::TerminalProcess { term: TermId(7), name: "vim".into() },
+        }])]);
+        assert_eq!(changes.terminal_processes, vec![TermId(7)]);
+        assert_eq!(state.terminal_processes.get(&TermId(7)).map(String::as_str), Some("vim"));
+        state.apply(vec![Update::Events(vec![Envelope { seq: 0, event: Event::TerminalExited { term: TermId(7), code: Some(0) } }])]);
+        assert!(state.terminal_processes.is_empty());
     }
 
     #[test]

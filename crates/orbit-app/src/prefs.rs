@@ -71,6 +71,9 @@ pub struct ShellPrefs {
     /// When each thread was last left, by id (Unix ms): the timeline marks
     /// where activity since then begins. The newest [`MAX_VISITS`] only.
     pub visits: Vec<(u64, u64)>,
+    /// The review's choices on this computer, and each thread's last scope
+    /// (`crate::review::scopes`).
+    pub review: crate::review::ReviewShellPrefs,
 }
 
 /// Threads whose last visit is remembered.
@@ -207,6 +210,7 @@ impl Default for ShellPrefs {
             preview_engine: Default::default(),
             tool_calls: ToolVisibility::default(),
             visits: Vec::new(),
+            review: Default::default(),
         }
     }
 }

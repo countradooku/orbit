@@ -176,6 +176,10 @@ pub(crate) struct TerminalPane {
     /// The host stopped the shell to save resources; focus wakes it.
     sleeping: bool,
     title: Option<String>,
+    /// The program in the foreground, as the host reports it, and the
+    /// first one it reported (the shell itself, at its prompt).
+    process: Option<String>,
+    shell: Option<String>,
     error: Option<String>,
     /// Numbers the panel's terminals in the order they were opened.
     ordinal: usize,
@@ -212,6 +216,8 @@ impl TerminalPane {
             exited: None,
             sleeping: false,
             title: None,
+            process: None,
+            shell: None,
             error: None,
             ordinal,
             following: true,
@@ -235,6 +241,14 @@ impl TerminalPane {
             }
             AppEvent::TerminalSleep { term, sleeping } if Some(*term) == this.term => {
                 this.sleeping = *sleeping;
+                // A new shell starts on waking; it is learned again.
+                this.shell = None;
+                this.process = None;
+                cx.emit(PaneEvent::Changed);
+                cx.notify();
+            }
+            AppEvent::TerminalProcess { term, name } if Some(*term) == this.term => {
+                this.set_process(name.clone());
                 cx.emit(PaneEvent::Changed);
                 cx.notify();
             }
@@ -271,15 +285,18 @@ impl TerminalPane {
         self.exited.is_some() || self.error.is_some()
     }
 
-    /// What the list and header call it: the title the shell set, else
-    /// "Terminal N".
+    /// What the list and header call it; see [`pane_label`].
     pub(crate) fn label(&self) -> String {
-        // Shells on Windows title the window with their own executable's
-        // path, which says nothing.
-        self.title
-            .clone()
-            .filter(|t| !t.trim().is_empty() && !t.to_ascii_lowercase().ends_with(".exe"))
-            .unwrap_or_else(|| format!("Terminal {}", self.ordinal))
+        pane_label(self.title.as_deref(), self.process.as_deref(), self.shell.as_deref(), self.ordinal)
+    }
+
+    /// The host says which program is in the foreground; the first one
+    /// after the shell started is the shell itself.
+    fn set_process(&mut self, name: String) {
+        if self.shell.is_none() {
+            self.shell = Some(name.clone());
+        }
+        self.process = Some(name);
     }
 
     fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -359,6 +376,14 @@ impl TerminalPane {
                         // From now on the pane wakes what it attaches to.
                         this.source = Source::Existing { term, wake: true };
                         this.sleeping = session.sleeping;
+                        // A busy terminal's foreground is a command, not its shell.
+                        if !session.process.is_empty() {
+                            if session.busy {
+                                this.process = Some(session.process.clone());
+                            } else {
+                                this.set_process(session.process.clone());
+                            }
+                        }
                         if !scrollback.is_empty() {
                             this.view.update(cx, |view, cx| view.feed(&scrollback, cx));
                         }
@@ -1495,8 +1520,32 @@ impl ThreadView {
     }
 }
 
+
+/// A terminal tab's name: the program running in it (`vim`, `cargo`) while
+/// one runs, else the title the shell set, else the shell (`zsh`), else
+/// "Terminal N". Shells on Windows title the window with their own
+/// executable's path, which says nothing.
+pub(crate) fn pane_label(title: Option<&str>, process: Option<&str>, shell: Option<&str>, ordinal: usize) -> String {
+    let running = process.filter(|p| !p.is_empty() && Some(*p) != shell);
+    if let Some(program) = running {
+        return program.to_owned();
+    }
+    let title = title.filter(|t| !t.trim().is_empty() && !t.to_ascii_lowercase().ends_with(".exe"));
+    title.or(process.filter(|p| !p.is_empty())).map(str::to_owned).unwrap_or_else(|| format!("Terminal {ordinal}"))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tabs_are_named_after_what_runs_in_them() {
+        use super::pane_label;
+        assert_eq!(pane_label(None, None, None, 2), "Terminal 2");
+        assert_eq!(pane_label(Some("me@host: ~/src"), Some("zsh"), Some("zsh"), 1), "me@host: ~/src");
+        assert_eq!(pane_label(None, Some("zsh"), Some("zsh"), 1), "zsh");
+        assert_eq!(pane_label(Some("me@host: ~/src"), Some("vim"), Some("zsh"), 1), "vim");
+        assert_eq!(pane_label(Some(r"C:\\Windows\\cmd.exe"), None, None, 3), "Terminal 3");
+    }
+
     use std::path::{Path, PathBuf};
 
     use gpui_kit::{KeyContext, Keystroke, TestAppContext};

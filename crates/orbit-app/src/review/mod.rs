@@ -7,13 +7,17 @@
 //! drives the diff; every hunk carries a marker to mark it reviewed, revert
 //! it or comment on it; reverts can be undone; comments go back to the agent
 //! as one follow-up message with file, lines and the quoted change. Scopes
-//! that reach the working tree refresh live while the agent works.
+//! that reach the working tree refresh live while the agent works. A thread
+//! keeps its scope between sheets and restarts, and each scope where the
+//! reader was; nested repositories of the workspace are picked from a
+//! menu, and whitespace-only changes can be hidden.
 
 pub mod branch;
 mod commit;
 mod dialogs;
 mod model;
 mod perf;
+pub mod scopes;
 mod state;
 
 use std::cell::RefCell;
@@ -47,6 +51,7 @@ use orbit_proto::*;
 
 pub use branch::banner as branch_banner;
 pub use dialogs::{confirm_restore, resend_edited};
+pub use scopes::ReviewShellPrefs;
 use model::{Comment, ReviewData};
 use state::{ReviewMarks, prefs, update_prefs};
 
@@ -93,10 +98,17 @@ enum Scope {
     Thread,
     Uncommitted,
     Branch,
+    /// One local commit, against its first parent.
+    Commit,
 }
 
-const SCOPES: [(Scope, &str); 4] =
-    [(Scope::Turn, "Turn"), (Scope::Thread, "All turns"), (Scope::Uncommitted, "Uncommitted"), (Scope::Branch, "Branch")];
+const SCOPES: [(Scope, &str); 5] = [
+    (Scope::Turn, "Turn"),
+    (Scope::Thread, "All turns"),
+    (Scope::Uncommitted, "Uncommitted"),
+    (Scope::Branch, "Branch"),
+    (Scope::Commit, "Commit"),
+];
 
 type BranchSelect = SelectState<SearchableVec<SharedString>>;
 
@@ -121,6 +133,25 @@ pub struct ReviewView {
     through_now: bool,
     base: Option<SharedString>,
     branches: Option<Entity<BranchSelect>>,
+    /// With [`Scope::Commit`]: the commit shown.
+    commit: Option<SharedString>,
+    /// The branch's commits, read when the commit scope is first picked.
+    commits: Option<Rc<CommitList>>,
+    /// The nested repository shown (relative path); empty is the
+    /// workspace's own.
+    repo: String,
+    /// The workspace's nested repositories, from the last diff.
+    repos: Vec<String>,
+    /// Whitespace-only changes are left out.
+    ignore_whitespace: bool,
+    /// The last diff stopped at the size limit.
+    truncated: bool,
+    /// Files the turn's diff left out: a pull, merge or rebase brought them.
+    left_out: Vec<String>,
+    /// The scope (and repository) whose files are shown, and where the
+    /// reader was in the one being opened.
+    shown_key: Option<String>,
+    pending_place: Option<scopes::Place>,
 
     diff: Entity<DiffState>,
     data: Rc<ReviewData>,
@@ -239,6 +270,12 @@ impl ReviewView {
         let next_comment = comments.iter().map(|c| c.id).max().unwrap_or(0) + 1;
         let t = app.read(cx).state().threads.get(&thread).cloned();
         let turns = t.as_ref().map(|t| t.turns).unwrap_or(0);
+        let shell = crate::prefs::get(cx).review.clone();
+        // Without a scope asked for, the one the thread showed last.
+        let (scope, repo) = match scope {
+            Some(scope) => (Some(scope), String::new()),
+            None => scopes::recall(&shell.scopes, thread).unwrap_or_default(),
+        };
         let busy = t.as_ref().is_some_and(|t| t.status.is_busy());
         let mut view = Self {
             app,
@@ -249,6 +286,15 @@ impl ReviewView {
             through_now: false,
             base: None,
             branches: None,
+            commit: None,
+            commits: None,
+            repo,
+            repos: Vec::new(),
+            ignore_whitespace: shell.ignore_whitespace,
+            truncated: false,
+            left_out: Vec::new(),
+            shown_key: None,
+            pending_place: None,
             diff,
             data: Rc::new(ReviewData::empty()),
             error: None,
@@ -291,10 +337,14 @@ impl ReviewView {
             Some(DiffScope::Thread) => view.scope = Scope::Thread,
             Some(DiffScope::Uncommitted) => view.scope = Scope::Uncommitted,
             Some(DiffScope::Base(base)) => (view.scope, view.base) = (Scope::Branch, Some(base.into())),
+            Some(DiffScope::Commit(sha)) => (view.scope, view.commit) = (Scope::Commit, Some(sha.into())),
             None => {}
         }
         if view.scope == Scope::Branch {
             view.load_branches(window, cx);
+        }
+        if view.scope == Scope::Commit {
+            view.load_commits(cx);
         }
         view.load(cx);
         view
@@ -336,7 +386,42 @@ impl ReviewView {
             Scope::Thread => DiffScope::Thread,
             Scope::Uncommitted => DiffScope::Uncommitted,
             Scope::Branch => DiffScope::Base(self.base.clone()?.to_string()),
+            Scope::Commit => DiffScope::Commit(self.commit.clone()?.to_string()),
         })
+    }
+
+    /// The scope as the thread remembers it: following the latest turn is
+    /// remembered as that, not as the turn it shows now.
+    fn saved_key(&self, cx: &App) -> String {
+        match self.scope {
+            Scope::Turn if self.turn.is_none() && !self.through_now => scopes::scope_key(None),
+            _ => scopes::scope_key(self.diff_scope(cx).as_ref()),
+        }
+    }
+
+    /// Where the reader is now: the recent line under the pointer and the
+    /// selected file.
+    fn current_place(&self) -> scopes::Place {
+        let line = self.hovered.borrow().as_ref().filter(|(_, at)| at.elapsed() < HOVER_ANCHOR).map(|(p, _)| p.clone());
+        scopes::Place { line, file: self.selected.clone() }
+    }
+
+    /// A new scope (or repository) is about to show: remember where the
+    /// reader was in the old one, find where they were in the new one, and
+    /// save it as the thread's scope.
+    fn enter_scope(&mut self, cx: &mut Context<Self>) {
+        let key = format!("{}@{}", self.saved_key(cx), self.repo);
+        if self.shown_key.as_ref() == Some(&key) {
+            return;
+        }
+        if let Some(old) = self.shown_key.take() {
+            scopes::ScrollMemory::save(cx, self.thread, old, self.current_place());
+        }
+        self.pending_place = scopes::ScrollMemory::get(cx, self.thread, &key);
+        self.shown_key = Some(key);
+        let live: HashSet<u64> = self.app.read(cx).state().threads.values().filter(|t| !t.archived).map(|t| t.id.0).collect();
+        let (thread, saved, repo) = (self.thread, self.saved_key(cx), self.repo.clone());
+        crate::prefs::update(cx, |p| scopes::remember(&mut p.review.scopes, thread, saved, repo, |t| live.contains(&t)));
     }
 
     /// The scope reads the working tree, so it changes as files do.
@@ -374,10 +459,11 @@ impl ReviewView {
             return;
         }
         let Some(scope) = self.diff_scope(cx) else {
-            self.error = Some("Pick a branch to compare with.".into());
+            self.error = Some(if self.scope == Scope::Commit { "Pick a commit to show." } else { "Pick a branch to compare with." }.into());
             cx.notify();
             return;
         };
+        self.enter_scope(cx);
         if matches!(scope, DiffScope::Turn(_) | DiffScope::SinceTurn(_)) && self.turns(cx) == 0 {
             self.error = Some("Nothing has run in this thread yet.".into());
             self.set_data(Rc::new(ReviewData::empty()), cx);
@@ -388,10 +474,23 @@ impl ReviewView {
         let generation = self.generation;
         self.last_load = Some(Instant::now());
         self.load_started = Some(Instant::now());
-        let task = self.app.update(cx, |app, cx| app.call(Command::Diff { thread: self.thread, scope }, cx));
+        let request = DiffRequest { thread: self.thread, scope, ignore_whitespace: self.ignore_whitespace, repo: self.repo.clone() };
+        let task = self.app.update(cx, |app, cx| app.call(Command::Review(Box::new(ReviewCommand::Diff(request))), cx));
         cx.spawn(async move |this, cx| {
             let result = match task.await {
-                Ok(Reply::Diff(patch)) => Ok(cx.background_spawn(async move { ReviewData::parse(&patch) }).await),
+                Ok(Reply::Review(reply)) => match *reply {
+                    ReviewReply::Diff(diff) => {
+                        let ReviewDiff { patch, repos, truncated, left_out } = diff;
+                        let data = cx.background_spawn(async move { ReviewData::parse(&patch) }).await;
+                        let _ = this.update(cx, |this, _| {
+                            this.repos = repos;
+                            this.truncated = truncated;
+                            this.left_out = left_out;
+                        });
+                        Ok(data)
+                    }
+                    _ => Err("The engine sent an unexpected reply.".to_owned()),
+                },
                 Ok(_) => Err("The engine sent an unexpected reply.".to_owned()),
                 Err(message) => Err(message),
             };
@@ -459,7 +558,14 @@ impl ReviewView {
     fn set_data(&mut self, data: Rc<ReviewData>, cx: &mut Context<Self>) {
         // Keep the reader where they were: the line under the pointer, or
         // the selected file.
-        let anchor = self.hovered.borrow().as_ref().filter(|(_, at)| at.elapsed() < HOVER_ANCHOR).map(|(p, _)| p.clone());
+        let mut anchor = self.hovered.borrow().as_ref().filter(|(_, at)| at.elapsed() < HOVER_ANCHOR).map(|(p, _)| p.clone());
+        // A scope opened again shows where the reader left it.
+        if let Some(place) = self.pending_place.take() {
+            anchor = place.line;
+            if place.file.is_some() {
+                self.selected = place.file;
+            }
+        }
         self.data = data;
         self.palette = None;
         // A file shown whole stays whole while its change is the same.
@@ -544,7 +650,14 @@ impl ReviewView {
     fn show_whole_file(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(scope), Some(file)) = (self.diff_scope(cx), self.data.files.get(ix)) else { return };
         let (path, raw) = (self.data.path(ix), raw_key(&file.raw));
-        let command = Command::Git(GitCommand::FileContext { thread: self.thread, scope, path: file.path().to_owned(), context: 1_000_000 });
+        let command = Command::Review(Box::new(ReviewCommand::FileContext {
+            thread: self.thread,
+            scope,
+            repo: self.repo.clone(),
+            path: file.path().to_owned(),
+            context: 1_000_000,
+            ignore_whitespace: self.ignore_whitespace,
+        }));
         let task = self.app.update(cx, |app, cx| app.call(command, cx));
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -651,6 +764,76 @@ impl ReviewView {
         if scope == Scope::Branch && self.branches.is_none() {
             self.load_branches(window, cx);
         }
+        if scope == Scope::Commit && self.commits.is_none() {
+            self.load_commits(cx);
+        }
+        self.load(cx);
+        cx.notify();
+    }
+
+    /// Reads the commits the thread's branch has that its base doesn't, for
+    /// the commit picker; the newest is shown when none is picked.
+    fn load_commits(&mut self, cx: &mut Context<Self>) {
+        let command = Command::Review(Box::new(ReviewCommand::Commits { thread: self.thread, base: None, limit: 0 }));
+        let task = self.app.update(cx, |app, cx| app.call(command, cx));
+        cx.spawn(async move |this, cx| {
+            let list = match task.await {
+                Ok(Reply::Review(reply)) => match *reply {
+                    ReviewReply::Commits(list) => list,
+                    _ => CommitList::default(),
+                },
+                Ok(_) => CommitList::default(),
+                Err(err) => {
+                    log::debug!("no commits for the review: {err}");
+                    CommitList::default()
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                let first = list.commits.first().map(|c| SharedString::from(c.sha.clone()));
+                this.commits = Some(Rc::new(list));
+                if this.scope == Scope::Commit && this.commit.is_none() {
+                    match first {
+                        Some(sha) => {
+                            this.commit = Some(sha);
+                            this.fresh = true;
+                            this.load(cx);
+                        }
+                        None => this.error = Some("This branch has no commits of its own yet.".into()),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Shows one commit.
+    fn set_commit(&mut self, sha: SharedString, cx: &mut Context<Self>) {
+        if self.commit.as_ref() == Some(&sha) {
+            return;
+        }
+        self.commit = Some(sha);
+        self.fresh = true;
+        self.error = None;
+        self.load(cx);
+    }
+
+    /// Shows a nested repository's changes, or the workspace's own (`""`).
+    fn set_repo(&mut self, repo: String, cx: &mut Context<Self>) {
+        if self.repo == repo {
+            return;
+        }
+        self.repo = repo;
+        self.fresh = true;
+        self.whole.clear();
+        self.error = None;
+        self.load(cx);
+    }
+
+    /// Leaves whitespace-only changes out, or shows them again.
+    fn set_ignore_whitespace(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.ignore_whitespace = on;
+        self.whole.clear();
         self.load(cx);
         cx.notify();
     }
@@ -727,8 +910,8 @@ impl ReviewView {
     /// Reverse-applies `patch` to the workspace and offers to undo it.
     fn revert(&mut self, patch: String, hunk: Option<u64>, done: String, window: &mut Window, cx: &mut Context<Self>) {
         let undo = orbit_proto::diff::invert_patch(&patch);
-        let thread = self.thread;
-        let task = self.app.update(cx, |app, cx| app.call(Command::RevertPatch { thread, patch }, cx));
+        let (thread, repo) = (self.thread, self.repo.clone());
+        let task = self.app.update(cx, |app, cx| app.call(revert_command(thread, &repo, patch), cx));
         let app = self.app.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -744,9 +927,9 @@ impl ReviewView {
                         if let Some(undo) = undo {
                             let (app, view) = (app.clone(), cx.weak_entity());
                             note = note.action(move |_, _, _| {
-                                let (app, view, undo) = (app.clone(), view.clone(), undo.clone());
+                                let (app, view, undo, repo) = (app.clone(), view.clone(), undo.clone(), repo.clone());
                                 Button::new("undo-revert").small().label("Undo").on_click(move |_, window, cx| {
-                                    undo_revert(&app, thread, undo.clone(), hunk, view.clone(), window, cx);
+                                    undo_revert(&app, thread, &repo, undo.clone(), hunk, view.clone(), window, cx);
                                 })
                             });
                         }
@@ -1045,16 +1228,28 @@ fn short_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// Reverse-applies `patch` in the workspace's own repository (`repo` empty)
+/// or a nested one.
+fn revert_command(thread: ThreadId, repo: &str, patch: String) -> Command {
+    if repo.is_empty() {
+        Command::RevertPatch { thread, patch }
+    } else {
+        Command::Review(Box::new(ReviewCommand::RevertPatch { thread, repo: repo.to_owned(), patch }))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn undo_revert(
     app: &Entity<AppState>,
     thread: ThreadId,
+    repo: &str,
     patch: String,
     hunk: Option<u64>,
     view: WeakEntity<ReviewView>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let task = app.update(cx, |app, cx| app.call(Command::RevertPatch { thread, patch }, cx));
+    let task = app.update(cx, |app, cx| app.call(revert_command(thread, repo, patch), cx));
     window
         .spawn(cx, async move |cx| {
             let result = task.await;
@@ -1101,6 +1296,8 @@ impl ReviewView {
                 .into_any_element(),
             None => Spinner::new().small().into_any_element(),
         });
+        let commit_picker = (self.scope == Scope::Commit).then(|| self.render_commit_picker(cx));
+        let repo_picker = (!self.repos.is_empty()).then(|| self.render_repo_picker(cx));
         h_flex()
             .gap_2()
             .child(
@@ -1113,6 +1310,8 @@ impl ReviewView {
             )
             .children(turn_picker)
             .children(branch_picker)
+            .children(commit_picker)
+            .children(repo_picker)
             .child(div().flex_1().min_w_0())
             .when(has_project, |el| el.child(self.render_actions(cx)))
     }
@@ -1159,6 +1358,74 @@ impl ReviewView {
                         });
                     }),
                 )
+            })
+            .into_any_element()
+    }
+
+    /// The commit shown, and a menu of the branch's commits to pick from.
+    fn render_commit_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(list) = self.commits.clone() else { return Spinner::new().small().into_any_element() };
+        let current = self.commit.clone();
+        let label = match current.as_ref().and_then(|sha| list.commits.iter().find(|c| c.sha.starts_with(sha.as_ref()))) {
+            Some(c) => format!("{} · {}", c.short(), c.subject),
+            None => match &current {
+                Some(sha) => sha[..sha.len().min(7)].to_owned(),
+                None => "Pick a commit".to_owned(),
+            },
+        };
+        let view = cx.weak_entity();
+        Button::new("review-commit")
+            .small()
+            .outline()
+            .label(label)
+            .max_w(px(320.))
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.scrollable(true).max_h(px(360.)).min_w(px(320.));
+                if list.commits.is_empty() {
+                    return menu.label("This branch has no commits of its own yet");
+                }
+                for c in &list.commits {
+                    let (sha, v) = (SharedString::from(c.sha.clone()), view.clone());
+                    let checked = current.as_ref().is_some_and(|cur| c.sha.starts_with(cur.as_ref()));
+                    let text = if c.merge { format!("{} · {} (merge)", c.short(), c.subject) } else { format!("{} · {}", c.short(), c.subject) };
+                    menu = menu.item(PopupMenuItem::new(text).checked(checked).on_click(move |_, _, cx| {
+                        let _ = v.update(cx, |this, cx| this.set_commit(sha.clone(), cx));
+                    }));
+                }
+                if list.truncated {
+                    menu = menu.separator().label(format!("The newest {} commits", list.commits.len()));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    /// Which of the workspace's repositories the sheet shows: its own, or
+    /// one nested inside it.
+    fn render_repo_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let repos = self.repos.clone();
+        let current = self.repo.clone();
+        let label = if current.is_empty() { "This workspace".to_owned() } else { current.clone() };
+        let view = cx.weak_entity();
+        Button::new("review-repo")
+            .small()
+            .ghost()
+            .icon(Lucide::FolderGit2)
+            .label(label)
+            .max_w(px(240.))
+            .dropdown_caret(true)
+            .tooltip("Repository")
+            .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.min_w(px(220.)).label("Repository");
+                for repo in std::iter::once(String::new()).chain(repos.iter().cloned()) {
+                    let v = view.clone();
+                    let text = if repo.is_empty() { "This workspace".to_owned() } else { repo.clone() };
+                    menu = menu.item(PopupMenuItem::new(text).checked(repo == current).on_click(move |_, _, cx| {
+                        let _ = v.update(cx, |this, cx| this.set_repo(repo.clone(), cx));
+                    }));
+                }
+                menu
             })
             .into_any_element()
     }
@@ -1295,6 +1562,7 @@ impl ReviewView {
         let (added_color, removed_color) = if p.colorblind { (theme.info, theme.warning) } else { (theme.success, theme.danger) };
         let live = self.follows_working_tree(cx) && self.error.is_none();
         let view = cx.weak_entity();
+        let ignore_whitespace = self.ignore_whitespace;
         let comparing = match (self.scope, &self.base) {
             (Scope::Branch, Some(base)) => {
                 let head = self.thread_record(cx).and_then(|t| t.workspace.branch).unwrap_or_else(|| "this checkout".into());
@@ -1339,6 +1607,33 @@ impl ReviewView {
                     ),
                 )
             })
+            .when(self.truncated, |el| {
+                el.child(
+                    h_flex()
+                        .id("review-truncated")
+                        .gap_1()
+                        .text_color(theme.warning)
+                        .child(Icon::new(Lucide::TriangleAlert).xsmall())
+                        .child("Cut at 32 MB")
+                        .tooltip(|window, cx| {
+                            Tooltip::new("This diff is too large to show whole; the files after the cut are left out.").build(window, cx)
+                        }),
+                )
+            })
+            .when(!self.left_out.is_empty(), |el| {
+                let n = self.left_out.len();
+                let list = self.left_out.join("\n");
+                el.child(
+                    h_flex()
+                        .id("review-left-out")
+                        .gap_1()
+                        .child(Icon::new(Lucide::GitPullRequestArrow).xsmall())
+                        .child(format!("{n} pulled file{} not shown", if n == 1 { "" } else { "s" }))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(format!("A pull, merge or rebase during this turn brought these in:\n{list}")).build(window, cx)
+                        }),
+                )
+            })
             .when(live, |el| {
                 el.child(
                     h_flex()
@@ -1373,6 +1668,9 @@ impl ReviewView {
                                 let _ = this;
                             }))
                             .item(item("Color-blind palette", p.colorblind, |this, cx| this.set_colorblind(!prefs(cx).colorblind, cx)))
+                            .item(item("Hide whitespace changes", ignore_whitespace, |this, cx| {
+                                this.set_ignore_whitespace(!this.ignore_whitespace, cx)
+                            }))
                             .separator()
                             .item(item("File tree", p.tree, |_, cx| {
                                 update_prefs(cx, |p| p.tree = !p.tree);
@@ -1522,7 +1820,7 @@ impl ReviewView {
                                     .when(f.kind == orbit_proto::FileDiffKind::Deleted, |d| d.line_through())
                                     .child(item.label.clone()),
                             )
-                            .when(conflict, |el| el.child(Icon::new(IconName::TriangleAlert).xsmall().text_color(theme.warning)))
+                            .when(conflict, |el| el.child(Icon::new(Lucide::TriangleAlert).xsmall().text_color(theme.warning)))
                             .when(done, |el| el.child(Icon::new(IconName::Check).xsmall().text_color(theme.muted_foreground)))
                             .when(!done && (f.additions > 0 || f.deletions > 0), |el| {
                                 el.child(
@@ -1678,7 +1976,7 @@ impl ReviewView {
                         el.child(
                             div()
                                 .id(SharedString::from(format!("conflict-{}", file.path())))
-                                .child(Icon::new(IconName::TriangleAlert).xsmall().text_color(cx.theme().warning))
+                                .child(Icon::new(Lucide::TriangleAlert).xsmall().text_color(cx.theme().warning))
                                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
                         )
                     })
@@ -1837,7 +2135,7 @@ fn render_hunk_marker(
             match undo.clone() {
                 Some(patch) => menu.item(PopupMenuItem::new("Undo revert").icon(IconName::Undo2).on_click(move |_, window, cx| {
                     let _ = v.update(cx, |this, cx| {
-                        undo_revert(&this.app, this.thread, patch.clone(), Some(hid), cx.weak_entity(), window, cx);
+                        undo_revert(&this.app, this.thread, &this.repo, patch.clone(), Some(hid), cx.weak_entity(), window, cx);
                     });
                 })),
                 None => menu.item(PopupMenuItem::new("Revert this change").icon(Lucide::RotateCcw).on_click(move |_, window, cx| {
@@ -2037,6 +2335,9 @@ impl Render for ReviewView {
             let help = match self.scope {
                 Scope::Uncommitted => "Everything is committed. When the agent edits files, each change shows here to keep or revert.",
                 Scope::Branch => "This branch has nothing the other one doesn’t.",
+                _ if self.ignore_whitespace => "Only whitespace changed here, and Hide whitespace changes is on.",
+                _ if !self.left_out.is_empty() => "Every file this turn changed came from a pull, merge or rebase.",
+                Scope::Commit => "This commit doesn’t change any files.",
                 _ => "This scope didn’t change any files.",
             };
             crate::ui::empty_state(Icon::new(Lucide::FileDiff), "No changes", help, None, cx).into_any_element()
@@ -2171,6 +2472,25 @@ pub fn create_pull_request(app: Entity<AppState>, thread: ThreadId, after: After
         let files = files.iter().map(|f| f.path().to_owned()).collect();
         dialogs::create_pr(app, thread, files, context, after, window, cx)
     });
+}
+
+/// A commit link in a reply: the review opens on that commit when the
+/// thread's repository has it, and the browser opens the link otherwise.
+pub fn open_commit_link(app: Entity<AppState>, thread: ThreadId, sha: String, url: String, window: &mut Window, cx: &mut App) {
+    let request = DiffRequest::new(thread, DiffScope::Commit(sha.clone()));
+    let task = app.update(cx, |app, cx| app.call(Command::Review(Box::new(ReviewCommand::Diff(request))), cx));
+    window
+        .spawn(cx, async move |cx| {
+            let known = task.await.is_ok();
+            let _ = cx.update(|window, cx| {
+                if known {
+                    open_at(app, thread, Some(DiffScope::Commit(sha)), window, cx);
+                } else {
+                    cx.open_url(&url);
+                }
+            });
+        })
+        .detach();
 }
 
 /// Opens the review sheet on a given scope (a turn's diff from its

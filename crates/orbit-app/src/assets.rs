@@ -51,6 +51,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     ArrowUp, ArrowDown, ArchiveRestore, FolderInput,
     // Pull requests and issues: reactions, labels, reviewers.
     FaceSlightlySmilingPlus, Tag, Users,
+    // Review: files a pull brought in, a diff cut at the size limit.
+    GitPullRequestArrow, TriangleAlert,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

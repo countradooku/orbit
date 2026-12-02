@@ -51,6 +51,7 @@ mod shortcuts;
 mod shell;
 mod sidebar;
 mod teams;
+mod terminal_shell;
 mod theme;
 mod thread;
 mod thread_menu;
@@ -274,6 +275,7 @@ fn main() {
         voice::init(&startup.data_dir, app.clone(), cx);
         settings::init(app.clone(), startup, cx);
         forge::init(app.clone(), cx);
+        terminal_shell::init(app.clone(), cx);
         bots::init(app.clone(), cx);
         usage::init(app.clone(), cx);
         // Last of the defaults: a focused terminal gets its keys back from

@@ -277,7 +277,7 @@ impl Orchestrator {
     pub(crate) fn open_terminal_as(&mut self, id: Option<TermId>, cwd: &str, size: TermSize) -> Result<TermId, String> {
         let endpoint = self.hook_endpoint();
         let token = new_token();
-        let mut shell = Shell::user_default();
+        let mut shell = self.shell_override().unwrap_or_else(Shell::user_default);
         if let Some(endpoint) = &endpoint {
             let injection = hook::injection(self.store.dir(), endpoint, &token, shell.program());
             shell = shell.args(injection.args);

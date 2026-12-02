@@ -695,6 +695,20 @@ impl Workspace {
         self.navigate(route, window, cx);
     }
 
+    /// Shows pull request `number` of `project` (the one the page shows
+    /// when `None`) on the pull requests page: a link in a reply, with
+    /// Settings › Diffs › "Open pull requests in Orbit" on.
+    pub fn open_pull_request(&mut self, project: Option<ProjectId>, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.forge.update(cx, |forge, cx| {
+            if let Some(project) = project {
+                forge.select_project(project, cx);
+            }
+            forge.set_page(crate::forge::Page::PullRequests, cx);
+            forge.select_pr(number, cx);
+        });
+        self.navigate(Route::Forge, window, cx);
+    }
+
     pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         self.nav.visit(&self.route, &route);
         // A theme previewed in Settings never outlives it.

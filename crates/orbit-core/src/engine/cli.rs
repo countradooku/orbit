@@ -32,6 +32,11 @@ pub(crate) struct TermRecord {
 }
 
 impl TermRecord {
+    /// An interactive terminal's record (a saved one brought back).
+    pub(crate) fn interactive(id: TermId, cwd: String) -> Self {
+        Self::new(id, String::new(), cwd)
+    }
+
     fn new(id: TermId, command: String, cwd: String) -> Self {
         Self {
             info: TerminalInfo { id, command, cwd, running: true, exit_code: None },

@@ -219,7 +219,7 @@ impl Orchestrator {
             DiffScope::Turn(n) => self.turn_range(thread, *n),
             DiffScope::Thread => self.thread_base(thread).map(|base| (base, None)),
             DiffScope::SinceTurn(n) => self.since_turn_range(thread, *n),
-            DiffScope::Base(_) | DiffScope::Uncommitted => None,
+            DiffScope::Base(_) | DiffScope::Uncommitted | DiffScope::Commit(_) => None,
         }
     }
 

@@ -31,6 +31,7 @@ mod conflicts;
 mod diff;
 mod merge;
 mod remote;
+mod scopes;
 mod status;
 mod watch;
 mod worktree;
@@ -51,6 +52,7 @@ pub use conflicts::{Conflict, LiveWorktree};
 pub use diff::DiffResult;
 pub use merge::MergePlan;
 pub use remote::{CommitResult, OnLine, PushResult, parse_pr_url};
+pub use scopes::{CheckpointMeta, is_imported};
 pub use status::{Branch, Status};
 pub use watch::{Changes, RepoWatcher, WatchOptions, watch, watch_with};
 pub use worktree::{
@@ -240,6 +242,10 @@ struct Inner {
     index_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     /// Known checkpoints per (git dir, thread), sorted by number.
     checkpoints: Mutex<HashMap<(PathBuf, ThreadId), CheckpointList>>,
+    /// What each checkpoint recorded beside its tree, per (git dir, thread).
+    metas: Mutex<HashMap<(PathBuf, ThreadId), Vec<CheckpointMeta>>>,
+    /// Diffs that leave whitespace-only changes out (`git diff -w`).
+    diffs_ws: Memo<(TreeId, TreeId), Arc<DiffResult>>,
     diffs: Memo<(TreeId, TreeId), Arc<DiffResult>>,
     names: Memo<(TreeId, TreeId), Arc<Vec<String>>>,
     registry: tokio::sync::Mutex<()>,
@@ -259,6 +265,8 @@ impl Git {
                 shadows: Mutex::default(),
                 index_locks: Mutex::default(),
                 checkpoints: Mutex::default(),
+                metas: Mutex::default(),
+                diffs_ws: Memo::new(cache),
                 diffs: Memo::new(cache),
                 names: Memo::new(cache * 4),
                 registry: tokio::sync::Mutex::new(()),

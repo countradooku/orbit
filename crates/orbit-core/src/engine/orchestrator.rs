@@ -314,61 +314,12 @@ impl Orchestrator {
     }
 
     pub(crate) fn diff(&mut self, thread: ThreadId, scope: DiffScope) -> Outcome {
-        let repo = match self.repo_for(thread) {
-            Ok(repo) => repo,
-            // Outside a project (a chat in its scratch folder) nothing is
-            // checkpointed; the agent's own edits still say what changed.
-            Err(e) => {
-                let scratch = self.store.dir().join("scratch").join(thread.to_string());
-                return match scope {
-                    DiffScope::Turn(n) => self.edits_diff(thread, &scratch, move |turn| turn == n),
-                    DiffScope::Thread => self.edits_diff(thread, &scratch, |_| true),
-                    DiffScope::SinceTurn(n) => self.edits_diff(thread, &scratch, move |turn| turn >= n),
-                    _ => Outcome::Ready(Err(e)),
-                };
-            }
-        };
-        let git = self.git.clone();
-        // Without checkpoints (turns from before Orbit could snapshot this
-        // folder), the diff is what the agent's own edits describe.
-        let range = match &scope {
-            DiffScope::Turn(n) => match self.turn_range(thread, *n) {
-                Some(range) => Some(range),
-                None => {
-                    let n = *n;
-                    return self.edits_diff(thread, &repo, move |turn| turn == n);
-                }
-            },
-            DiffScope::Thread => match self.thread_base(thread) {
-                Some(base) => Some((base, None)),
-                None => return self.edits_diff(thread, &repo, |_| true),
-            },
-            DiffScope::SinceTurn(n) => match self.since_turn_range(thread, *n) {
-                Some(range) => Some(range),
-                None => {
-                    let n = *n;
-                    return self.edits_diff(thread, &repo, move |turn| turn >= n);
-                }
-            },
-            _ => None,
-        };
-        Outcome::Deferred(Box::pin(async move {
-            let result = match range {
-                Some((from, to)) => {
-                    let to = to.map(TreeId::new);
-                    git.diff(&repo, &TreeId::new(from), to.as_ref()).await
-                }
-                None => git.diff_scope(&repo, thread, &scope).await,
-            };
-            result
-                .map(|diff| Reply::Diff(diff.files.iter().map(|f| f.raw.as_str()).collect::<String>()))
-                .map_err(|e| e.to_string())
-        }))
+        self.review_diff(DiffRequest::new(thread, scope), true)
     }
 
     /// The changes of the turns `turns` accepts, from the agent's recorded
     /// edits rather than checkpoints.
-    fn edits_diff(&mut self, thread: ThreadId, repo: &Path, turns: impl Fn(u32) -> bool + Send + 'static) -> Outcome {
+    pub(crate) fn edits_diff(&mut self, thread: ThreadId, repo: &Path, turns: impl Fn(u32) -> bool + Send + 'static) -> Outcome {
         let items = match self.store.load_timeline(thread) {
             Ok(timeline) => timeline.items().to_vec(),
             Err(e) => return Outcome::Ready(Err(e.to_string())),
@@ -403,7 +354,8 @@ impl Orchestrator {
                     return Outcome::Ready(Err("That turn has no snapshot to restore.".into()));
                 };
                 Outcome::Deferred(Box::pin(async move {
-                    git.restore(&repo, thread, &TreeId::new(tree)).await.map(|_| Reply::Done).map_err(|e| e.to_string())
+                    let tree = TreeId::new(tree);
+                    git.restore_scopes(&repo, thread, &tree, turn.checked_sub(1)).await.map(|_| Reply::Done).map_err(|e| e.to_string())
                 }))
             }
             Command::Commit { thread, message, push } => match self.repo_for(thread) {
@@ -501,6 +453,7 @@ impl Orchestrator {
     pub fn recover(&mut self) {
         self.ensure_watch_loop();
         self.ensure_fetch_loop();
+        self.restore_terminals();
         // Before the queues below, so a continued turn runs first.
         let continued = self.resume_cut_off();
         self.drop_unused_side_chats();
@@ -675,6 +628,7 @@ impl Orchestrator {
 
     pub fn shutdown(&mut self) {
         self.usage_shutdown();
+        self.host_shutdown();
         for (thread, id) in std::mem::take(&mut self.dirty) {
             if let Some(item) = self.item(thread, id) {
                 self.emit(Event::ItemUpserted { thread, item: Box::new(item) });
@@ -789,6 +743,7 @@ impl Orchestrator {
             | Command::Branches { .. }
             | Command::UndoRestore { .. }
             | Command::MergeLocal { .. }) => self.git_command(command),
+            Command::Review(command) => self.review_request(*command),
             command => Outcome::Ready(self.handle_command(command)),
         }
     }
@@ -909,6 +864,10 @@ impl Orchestrator {
             | Command::Branches { .. }
             | Command::UndoRestore { .. }
             | Command::MergeLocal { .. } => futures_block_on(match self.git_command(command) {
+                Outcome::Ready(result) => return result,
+                Outcome::Deferred(future) => future,
+            }),
+            Command::Review(command) => futures_block_on(match self.review_request(*command) {
                 Outcome::Ready(result) => return result,
                 Outcome::Deferred(future) => future,
             }),
@@ -1743,12 +1702,12 @@ impl Orchestrator {
             if let Some(runtime) = self.runtimes.get_mut(&thread_id) {
                 runtime.checkpointing = true;
             }
-            let (git, tx, base) = (self.git.clone(), self.internal_tx.clone(), turn.base.clone());
+            let (git, tx, base, number) = (self.git.clone(), self.internal_tx.clone(), turn.base.clone(), turn.number);
             tokio::spawn(async move {
                 let (tree, files) = match git.checkpoint(&repo, thread_id).await.map(|cp| cp.tree) {
                     Ok(tree) => {
                         let files = match &base {
-                            Some(base) => git.diff(&repo, &TreeId::new(base.clone()), Some(&tree)).await.ok().map(|d| d.changes()),
+                            Some(base) => git.turn_changes(&repo, thread_id, number, &TreeId::new(base.clone()), &tree).await.ok(),
                             None => None,
                         };
                         (Some(tree.as_str().to_owned()), files)

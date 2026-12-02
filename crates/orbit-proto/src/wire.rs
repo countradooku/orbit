@@ -181,6 +181,10 @@ pub enum Event {
     /// A clone started by [`crate::WorkspaceCommand::Clone`] advanced,
     /// stalled, finished, failed or was cancelled. Ephemeral.
     CloneProgress(Box<crate::workspace::CloneState>),
+    /// The program in a terminal's foreground changed (`vim` started, the
+    /// shell's prompt came back): what its tab is labelled with. Ephemeral;
+    /// the latest is in [`crate::TermSession::process`].
+    TerminalProcess { term: TermId, name: String },
 }
 
 impl Event {
@@ -210,6 +214,7 @@ impl Event {
                 | Event::ProvidersState(_)
                 | Event::ProjectAccess { .. }
                 | Event::CloneProgress(_)
+                | Event::TerminalProcess { .. }
         )
     }
 }
@@ -239,6 +244,9 @@ pub enum DiffScope {
     /// Everything from before the given turn to the working tree now: what
     /// restoring to before that turn would undo.
     SinceTurn(u32),
+    /// One commit (by id or any revision git resolves) against its first
+    /// parent; a root commit against the empty tree.
+    Commit(String),
 }
 
 /// A field-wise update to a thread; `None` leaves the field unchanged.
@@ -486,6 +494,10 @@ pub enum Command {
     /// order); projects left out keep their order after them. Each project
     /// that moved goes out as [`Event::ProjectUpserted`]. Replies `Done`.
     ReorderProjects { order: Vec<ProjectId> },
+    /// Diffs with options, a branch's commits and nested repositories; see
+    /// [`crate::review::ReviewCommand`]. Replies [`Reply::Review`] or as
+    /// each command says.
+    Review(Box<crate::review::ReviewCommand>),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -708,6 +720,7 @@ pub enum Reply {
     TimelinePage(TimelinePage),
     /// Each turn's opening message, oldest first ([`Command::TurnPrompts`]).
     TurnPrompts(Vec<TurnPrompt>),
+    Review(Box<crate::review::ReviewReply>),
 }
 
 /// A local merge of a thread's branch, previewed or done.

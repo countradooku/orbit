@@ -125,7 +125,7 @@ async fn checkpoints_are_incremental_capped_and_cheap_in_processes() {
     let start = Instant::now();
     let cp = git.checkpoint(&dir, t).await.unwrap();
     let second = start.elapsed();
-    assert_eq!(git.processes_spawned() - before, 4, "ls-files, add, write-tree, update-ref");
+    assert_eq!(git.processes_spawned() - before, 5, "ls-files, add, write-tree, commit-tree (its record), update-ref");
     let tree = tree_files(&dir, &cp.tree);
     assert!(tree.contains("small_new.txt"));
     assert!(!tree.contains("huge.bin"), "untracked file over the cap is skipped");

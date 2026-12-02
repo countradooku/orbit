@@ -10,6 +10,7 @@ mod automations;
 mod awake;
 mod bots;
 mod bus;
+mod diffs;
 pub use bots::{BotCall, BotLink};
 pub use bus::Bus;
 mod drafts;
