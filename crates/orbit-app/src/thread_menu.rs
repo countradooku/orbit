@@ -726,6 +726,13 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
         let label = if tags.is_empty() { "Tags…".to_owned() } else { format!("Tags: {}…", tags.join(", ")) };
         menu = menu.item(PopupMenuItem::new(label).icon(Lucide::ListTodo).on_click(move |_, window, cx| edit_tags(a.clone(), &t, window, cx)));
     }
+    if let Some(project) = thread.project {
+        menu = menu.item(
+            PopupMenuItem::new("Project settings…")
+                .icon(gpui_kit::component::IconName::Settings2)
+                .on_click(move |_, window, cx| crate::project::settings::open(Some(project), window, cx)),
+        );
+    }
     if thread.project.is_none() && !thread.side && !thread.archived {
         let (a, t) = (app.clone(), t.clone());
         menu = menu.item(
