@@ -837,6 +837,29 @@ impl TerminalPanel {
     }
 
     fn close_pane(&mut self, pane: Entity<TerminalPane>, window: &mut Window, cx: &mut Context<Self>) {
+        // Settings › General › Confirmations: a shell that still runs asks.
+        let live = pane.read(cx).term.is_some() && pane.read(cx).exited.is_none();
+        if live && crate::settings::get(cx).general.confirm_terminal_close {
+            use gpui_kit::component::WindowExt as _;
+            let this = cx.weak_entity();
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let (this, pane) = (this.clone(), pane.clone());
+                alert
+                    .title("Close this terminal?")
+                    .description("Its shell, and whatever it is running, is stopped.")
+                    .confirm()
+                    .ok_text("Close")
+                    .on_ok(move |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| this.force_close_pane(pane.clone(), window, cx));
+                        true
+                    })
+            });
+            return;
+        }
+        self.force_close_pane(pane, window, cx);
+    }
+
+    fn force_close_pane(&mut self, pane: Entity<TerminalPane>, window: &mut Window, cx: &mut Context<Self>) {
         pane.update(cx, |p, cx| p.close(cx));
         self.remove_pane(pane.entity_id(), window, cx);
     }

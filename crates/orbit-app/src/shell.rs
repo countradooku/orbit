@@ -602,9 +602,16 @@ impl Workspace {
             window.push_notification(note.system(), cx);
             if summary.kind != NoteKind::Finished {
                 window.request_attention();
-                if prefs::get(cx).sounds {
-                    window.play_system_bell();
-                }
+            }
+            // Each kind its own tone (Settings › Notifications › Sounds).
+            let tone = match summary.kind {
+                NoteKind::NeedsYou => crate::sounds::Tone::NeedsYou,
+                NoteKind::Failed => crate::sounds::Tone::Failed,
+                NoteKind::Finished => crate::sounds::Tone::Finished,
+            };
+            let p = prefs::get(cx);
+            if p.sounds && p.sound_kinds.plays(tone) && !crate::sounds::play(tone) {
+                window.play_system_bell();
             }
         }
     }
@@ -1355,11 +1362,25 @@ impl Workspace {
     }
 
     fn pin_thread(&mut self, _: &PinThread, window: &mut Window, cx: &mut Context<Self>) {
-        self.patch_current(|t| ThreadPatch { pinned: Some(!t.pinned), ..Default::default() }, window, cx);
+        match self.current_thread(cx) {
+            // Unpinning can ask first (Settings › General › Confirmations).
+            Some(t) if t.pinned => {
+                let patch = ThreadPatch { pinned: Some(false), ..Default::default() };
+                crate::undo::patch_with_undo(&self.app, &[t], patch, "Unpinned", None, window, cx);
+            }
+            _ => self.patch_current(|t| ThreadPatch { pinned: Some(!t.pinned), ..Default::default() }, window, cx),
+        }
     }
 
     fn archive_thread(&mut self, _: &ArchiveThread, window: &mut Window, cx: &mut Context<Self>) {
-        self.patch_current(|t| ThreadPatch { archived: Some(!t.archived), ..Default::default() }, window, cx);
+        match self.current_thread(cx) {
+            // Archiving can ask first, and offers Undo like the menus.
+            Some(t) if !t.archived => {
+                let patch = ThreadPatch { archived: Some(true), ..Default::default() };
+                crate::undo::patch_with_undo(&self.app, &[t], patch, "Archived", None, window, cx);
+            }
+            _ => self.patch_current(|t| ThreadPatch { archived: Some(!t.archived), ..Default::default() }, window, cx),
+        }
     }
 
     /// Next or previous in the sidebar's own order, so the keys walk the

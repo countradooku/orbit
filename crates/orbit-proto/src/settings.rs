@@ -153,7 +153,7 @@ pub struct GeneralSettings {
     pub confirm_archive: bool,
     /// Ask before unpinning a thread. Schema 7.
     pub confirm_unpin: bool,
-    /// Ask before closing a terminal whose shell is running a program.
+    /// Ask before closing a terminal whose shell still runs.
     /// Schema 7.
     pub confirm_terminal_close: bool,
 }
@@ -803,7 +803,7 @@ impl Default for StorageCleanup {
 // ── New projects ─────────────────────────────────────────────────────────
 
 /// What new projects and clones start with. Schema 7.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
 pub struct NewProjectDefaults {
     /// The folder new projects and clones go in; empty is the home folder.
@@ -814,12 +814,6 @@ pub struct NewProjectDefaults {
     /// New worktrees branch from the remote's copy of the base branch,
     /// fetched first, rather than the local one.
     pub start_from_origin: bool,
-}
-
-impl Default for NewProjectDefaults {
-    fn default() -> Self {
-        Self { base_dir: String::new(), ghq_layout: false, start_from_origin: true }
-    }
 }
 
 impl NewProjectDefaults {

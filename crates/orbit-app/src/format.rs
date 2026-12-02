@@ -73,7 +73,44 @@ pub fn clock_24h() -> bool {
 
 /// Follows the clock setting; called whenever settings change.
 pub fn set_clock(clock: orbit_proto::ClockFormat) {
-    CLOCK_12H.store(clock == orbit_proto::ClockFormat::H12, std::sync::atomic::Ordering::Relaxed);
+    let twelve = match clock {
+        orbit_proto::ClockFormat::H12 => true,
+        orbit_proto::ClockFormat::H24 => false,
+        orbit_proto::ClockFormat::Locale => locale_uses_12h(&system_locale()),
+    };
+    CLOCK_12H.store(twelve, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The system's locale (`en_US`, `de-DE`, …): `LC_ALL`, `LC_TIME` or
+/// `LANG`, else on macOS the user's `AppleLocale`. Empty when unknown.
+pub fn system_locale() -> String {
+    static LOCALE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LOCALE
+        .get_or_init(|| {
+            let env = ["LC_ALL", "LC_TIME", "LANG"]
+                .iter()
+                .filter_map(|k| std::env::var(k).ok())
+                .find(|v| !v.is_empty() && v != "C" && v != "POSIX");
+            if let Some(v) = env {
+                return v;
+            }
+            #[cfg(target_os = "macos")]
+            if let Ok(out) = std::process::Command::new("defaults").args(["read", "-g", "AppleLocale"]).output() {
+                return String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            }
+            String::new()
+        })
+        .clone()
+}
+
+/// Whether times of day are written on a 12-hour clock where `locale` is
+/// spoken: English in the United States, Canada, Australia, New Zealand,
+/// India and the Philippines.
+pub fn locale_uses_12h(locale: &str) -> bool {
+    let tag = locale.split(['.', '@']).next().unwrap_or_default().replace('-', "_");
+    let mut parts = tag.split('_');
+    let (lang, region) = (parts.next().unwrap_or_default().to_ascii_lowercase(), parts.next().unwrap_or_default().to_ascii_uppercase());
+    lang == "en" && matches!(region.as_str(), "US" | "CA" | "AU" | "NZ" | "IN" | "PH")
 }
 
 fn local(ms: u64) -> chrono::DateTime<chrono::Local> {
@@ -232,6 +269,15 @@ mod tests {
 
     fn at(s: &str) -> chrono::NaiveDateTime {
         chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    #[test]
+    fn the_locale_decides_the_clock() {
+        assert!(locale_uses_12h("en_US.UTF-8"));
+        assert!(locale_uses_12h("en-AU"));
+        assert!(!locale_uses_12h("en_GB.UTF-8"));
+        assert!(!locale_uses_12h("de_DE"));
+        assert!(!locale_uses_12h(""));
     }
 
     #[test]

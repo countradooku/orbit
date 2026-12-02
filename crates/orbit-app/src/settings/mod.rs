@@ -382,6 +382,8 @@ pub fn storage(cx: &App) -> Option<u64> {
 
 /// Measures the data folder in the background.
 pub fn measure_storage(cx: &mut App) {
+    // The cleanup's preview and last runs go with it.
+    maintenance::refresh(cx);
     let dir = data_dir(cx);
     let task = cx.spawn(async move |cx| {
         let bytes = cx.background_spawn(async move { folder_size(&dir) }).await;

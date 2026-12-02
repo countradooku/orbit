@@ -386,6 +386,38 @@ fn script(windows: &str, unix: &str) -> String {
 }
 
 #[tokio::test]
+async fn worktrees_start_from_origin_when_asked() {
+    // `origin` moved on after the clone; the local main did not.
+    let (tmp, upstream) = repo(&[("a.txt", "one\n")]);
+    let clone = tmp.path().join("clone");
+    sh(tmp.path(), &["clone", "-q", upstream.to_str().unwrap(), clone.to_str().unwrap()]);
+    write(&upstream, "a.txt", "two\n");
+    sh(&upstream, &["commit", "-qam", "second"]);
+    let spec = |thread: ThreadId, branch: &str| NewWorktree {
+        project_root: clone.clone(),
+        thread,
+        branch: branch.into(),
+        base: Some("main".into()),
+        path: None,
+        setup: None,
+    };
+
+    let local = layer(&tmp).create_worktree(spec(ThreadId::new(), "orbit/local"), &mut |_, _| {}).await.unwrap();
+    assert_eq!(read(&local.record.path, "a.txt"), "one\n", "off, the local branch");
+
+    let mut cfg = GitConfig::new(tmp.path().join("data"));
+    cfg.worktrees_from_origin = true;
+    let git = Git::new(cfg);
+    let fresh = git.create_worktree(spec(ThreadId::new(), "orbit/fresh"), &mut |_, _| {}).await.unwrap();
+    assert_eq!(read(&fresh.record.path, "a.txt"), "two\n", "on, origin's copy after a fetch");
+
+    // Without a remote it quietly uses the local branch.
+    sh(&clone, &["remote", "remove", "origin"]);
+    let offline = git.create_worktree(spec(ThreadId::new(), "orbit/offline"), &mut |_, _| {}).await.unwrap();
+    assert_eq!(read(&offline.record.path, "a.txt"), "one\n");
+}
+
+#[tokio::test]
 async fn worktrees_copy_includes_get_ports_run_scripts_and_clean_up() {
     let (tmp, dir) = repo(&[
         (".gitignore", ".env*\nsecrets/\n"),

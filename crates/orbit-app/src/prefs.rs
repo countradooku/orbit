@@ -15,8 +15,8 @@ const FILE_NAME: &str = "shell.json";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellPrefs {
-    /// A short system sound when an agent needs you or fails while Orbit is
-    /// in the background.
+    /// Sounds for notes while Orbit is in the background (all off when
+    /// false); which kinds, in `sound_kinds`.
     pub sounds: bool,
     /// Sidebar grouped by project rather than by what threads need.
     pub group_by_project: bool,
@@ -66,6 +66,8 @@ pub struct ShellPrefs {
     /// What renders the preview browser's pages (`crate::thread::browser`):
     /// it depends on what is installed here.
     pub preview_engine: crate::thread::browser::PreviewEngine,
+    /// Which kinds of note play their tone (`crate::sounds`).
+    pub sound_kinds: crate::sounds::SoundPrefs,
 }
 
 impl ShellPrefs {
@@ -153,6 +155,7 @@ impl Default for ShellPrefs {
             wrap_code: true,
             url_scheme_offered: false,
             preview_engine: Default::default(),
+            sound_kinds: Default::default(),
         }
     }
 }

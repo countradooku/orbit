@@ -26,7 +26,8 @@ impl Orchestrator {
 
     fn apply_settings(&mut self, old: &Settings) {
         let new = self.store.settings();
-        let git_changed = (&old.workspace.worktree_root, &old.advanced) != (&new.workspace.worktree_root, &new.advanced);
+        let git_changed = (&old.workspace.worktree_root, &old.advanced, old.new_projects.start_from_origin)
+            != (&new.workspace.worktree_root, &new.advanced, new.new_projects.start_from_origin);
         if git_changed {
             self.git = Git::new(git_config(self.store.dir(), new));
         }
@@ -85,6 +86,7 @@ pub(crate) fn git_config(data_dir: &Path, settings: &Settings) -> GitConfig {
     cfg.git = path(&settings.advanced.git_binary);
     cfg.gh = path(&settings.advanced.gh_binary);
     cfg.max_untracked_file = u64::from(settings.advanced.checkpoint_file_limit_mb) * 1024 * 1024;
+    cfg.worktrees_from_origin = settings.new_projects.start_from_origin;
     cfg
 }
 

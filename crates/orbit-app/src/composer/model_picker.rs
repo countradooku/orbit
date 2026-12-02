@@ -80,7 +80,7 @@ impl ModelPicker {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let state = app.read(cx).state();
-        let (name, extras) = model_summary(config, &state.providers);
+        let (name, extras) = model_summary(config, &state.providers, crate::settings::get(cx).chat.effort);
         let providers: Rc<Vec<ProviderInfo>> = Rc::new(state.providers.clone());
         let favourites: Rc<Vec<FavouriteModel>> = Rc::new(crate::prefs::get(cx).favourite_models.clone());
         let config = config.clone();
@@ -390,15 +390,19 @@ fn set_option(config: &mut ThreadConfig, id: String, value: OptionSetting) {
 
 /// The current model and its non-default options, read from the provider's
 /// catalog: ("Opus 5.5", "High").
-fn model_summary(config: &ThreadConfig, providers: &[ProviderInfo]) -> (String, Option<String>) {
+fn model_summary(config: &ThreadConfig, providers: &[ProviderInfo], effort: EffortDisplay) -> (String, Option<String>) {
     let name = ui::model_label(config, providers);
     let Some(model) = selected_model(config, providers) else { return (name, None) };
     let mut extras = Vec::new();
     for option in &model.options {
         match (&option.kind, chosen(config, option)) {
             (OptionKind::Select { choices }, OptionSetting::Choice(id)) if id != DEFAULT_CHOICE => {
-                if let Some(c) = choices.iter().find(|c| c.id == id) {
-                    extras.push(c.label.clone());
+                if let Some(ix) = choices.iter().position(|c| c.id == id) {
+                    // Settings › Chat › Effort: its name, or bars.
+                    extras.push(match effort {
+                        EffortDisplay::Bars if is_effort(option) => effort_bars(ix, choices.len()),
+                        _ => choices[ix].label.clone(),
+                    });
                 }
             }
             (OptionKind::Toggle { default }, OptionSetting::Toggle(on)) if on != *default && on => {
@@ -408,6 +412,16 @@ fn model_summary(config: &ThreadConfig, providers: &[ProviderInfo]) -> (String, 
         }
     }
     (name, (!extras.is_empty()).then(|| extras.join(" · ")))
+}
+
+/// The effort at `ix` of `count` levels as bars that rise to it, the
+/// levels above it flat: "▂▄▆▁" is the third of four.
+fn effort_bars(ix: usize, count: usize) -> String {
+    const RISING: [char; 7] = ['▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let count = count.clamp(1, RISING.len());
+    (0..count)
+        .map(|k| if k <= ix { RISING[k * (RISING.len() - 1) / (count - 1).max(1)] } else { '▁' })
+        .collect()
 }
 
 /// Why an agent cannot be picked right now, if it cannot.
@@ -759,6 +773,14 @@ mod tests {
         assert_eq!(names(&starred, "", &Rail::Favourites), vec!["GPT-6 Astra", "Haiku 5.5"]);
         // A query searches every agent whatever the rail shows.
         assert_eq!(names(&starred, "opus", &Rail::Instance("codex".into())), vec!["Opus 5.5"]);
+    }
+
+    #[test]
+    fn effort_bars_rise_to_the_level() {
+        assert_eq!(super::effort_bars(2, 4), "▂▄▆▁");
+        assert_eq!(super::effort_bars(3, 4), "▂▄▆█");
+        assert_eq!(super::effort_bars(0, 3), "▂▁▁");
+        assert_eq!(super::effort_bars(0, 1), "▂");
     }
 
     #[test]

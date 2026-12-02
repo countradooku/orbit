@@ -136,7 +136,14 @@ fn default_parent(projects: &[Project]) -> String {
 /// it, ready for its first thread.
 pub fn open(app: Entity<AppState>, window: &mut Window, cx: &mut App) {
     let local = app.read(cx).active_entry().is_local();
-    let parent = default_parent(&app.read(cx).state().projects);
+    // Settings › Projects › New projects: the base folder, else beside the
+    // other projects.
+    let base = &crate::settings::get(cx).new_projects;
+    let parent = match (base.base_dir.is_empty(), local, std::env::home_dir()) {
+        (true, ..) => default_parent(&app.read(cx).state().projects),
+        (false, true, Some(home)) => base.base(&home).display().to_string(),
+        (false, ..) => base.base_dir.clone(),
+    };
     let form = cx.new(|cx| NewProjectForm::new(parent, local, window, cx));
     crate::ui::open_dialog(window, cx, move |dialog, _, cx| {
         let (submit, app) = (form.clone(), app.clone());
