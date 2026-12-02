@@ -24,10 +24,12 @@
 //!   [`try_command`]).
 
 mod access;
+mod clone;
 pub(crate) mod contents;
 pub(crate) mod fs;
 mod history;
 mod import;
+mod paths;
 mod try_command;
 pub(crate) mod worktrees;
 
@@ -52,6 +54,9 @@ pub(crate) struct WorkspacesState {
     pub(crate) worktrees: worktrees::WorktreesState,
     /// Projects' own access levels for new threads (see [`access`]).
     access: HashMap<ProjectId, Access>,
+    /// Running clones' Cancel (see [`clone`]).
+    clones: HashMap<u64, tokio::sync::oneshot::Sender<()>>,
+    next_clone: u64,
 }
 
 impl WorkspacesState {
@@ -149,6 +154,22 @@ impl Orchestrator {
             WorkspaceCommand::SetAccess { project, access } => self.set_project_access(project, access).into(),
             WorkspaceCommand::NewProject { parent, name } => self.new_project(parent, name),
             WorkspaceCommand::WorktreeSize { path } => self.worktree_size(path),
+            WorkspaceCommand::CompletePath { input, project } => {
+                let home = dirs::home_dir();
+                let base = project
+                    .and_then(|p| self.store.project(p))
+                    .map(|p| PathBuf::from(&p.path))
+                    .or_else(|| home.clone())
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                Outcome::Deferred(Box::pin(async move {
+                    tokio::task::spawn_blocking(move || paths::complete(&input, &base, home.as_deref()))
+                        .await
+                        .map(|found| Reply::Workspace(WorkspaceReply::Paths(Box::new(found))))
+                        .map_err(|e| format!("Couldn’t read the folder: {e}"))
+                }))
+            }
+            WorkspaceCommand::Clone { source, parent, name } => self.start_clone(source, parent, name),
+            WorkspaceCommand::CancelClone { clone } => self.cancel_clone(clone).into(),
         }
     }
 
@@ -282,7 +303,7 @@ impl Orchestrator {
     }
 
     /// A project was added: watch its checkout, and take its configuration
-    /// from a checked-in `orbit.toml`.
+    /// from a checked-in `orbit.toml` or T3 Code's `t3.json`.
     pub(crate) fn project_added(&mut self, id: ProjectId) {
         self.watch_project(id);
         let Some(project) = self.store.project(id).cloned() else { return };
@@ -292,7 +313,7 @@ impl Orchestrator {
         let tx = self.internal_tx.clone();
         tokio::task::spawn_blocking(move || {
             let root = PathBuf::from(&project.path);
-            if !root.join("orbit.toml").is_file() {
+            if !import::CHECKED_IN.iter().any(|file| root.join(file).is_file()) {
                 return;
             }
             let (imported, config, _) = import::import(&root, &project, &ProjectConfig::default());

@@ -178,6 +178,9 @@ pub enum Event {
     /// follows Settings › Agents). Ephemeral; the levels are in the
     /// snapshot.
     ProjectAccess { project: ProjectId, access: Option<Access> },
+    /// A clone started by [`crate::WorkspaceCommand::Clone`] advanced,
+    /// stalled, finished, failed or was cancelled. Ephemeral.
+    CloneProgress(Box<crate::workspace::CloneState>),
 }
 
 impl Event {
@@ -206,6 +209,7 @@ impl Event {
                 | Event::PluginNotice { .. }
                 | Event::ProvidersState(_)
                 | Event::ProjectAccess { .. }
+                | Event::CloneProgress(_)
         )
     }
 }
@@ -478,6 +482,10 @@ pub enum Command {
     /// read from its whole log, also turns not paged in yet (the review
     /// sheet's turn picker). Returns [`Reply::TurnPrompts`].
     TurnPrompts { thread: ThreadId },
+    /// Puts the listed projects first, in that order (the sidebar's manual
+    /// order); projects left out keep their order after them. Each project
+    /// that moved goes out as [`Event::ProjectUpserted`]. Replies `Done`.
+    ReorderProjects { order: Vec<ProjectId> },
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).

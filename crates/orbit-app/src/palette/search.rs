@@ -124,3 +124,10 @@ pub fn read_contents(reply: Reply) -> Option<ContentResults> {
         _ => None,
     }
 }
+
+pub fn read_paths(reply: Reply) -> Option<PathCompletion> {
+    match reply {
+        Reply::Workspace(WorkspaceReply::Paths(found)) => Some(*found),
+        _ => None,
+    }
+}

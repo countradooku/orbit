@@ -380,6 +380,127 @@ pub enum WorkspaceCommand {
     /// takes on disk, files only, links not followed. Refused for any other
     /// folder. Replies [`WorkspaceReply::Size`].
     WorktreeSize { path: String },
+    /// The folders a typed path could go on to: `input` up to its last
+    /// separator is the folder listed (`~` is the home folder; a relative
+    /// path is read from `project`'s folder, else the home folder), and
+    /// what follows filters its subfolders by prefix, case-insensitively.
+    /// Hidden folders show only when the typed name starts with a dot.
+    /// Replies [`WorkspaceReply::Paths`].
+    CompletePath { input: String, project: Option<ProjectId> },
+    /// Clones `source` (an address, `host/owner/name` or `owner/name`, see
+    /// [`clone_source`]) into `parent`/`name` (`name` empty: the
+    /// repository's name) and adds it as a project. Replies
+    /// [`WorkspaceReply::CloneStarted`] at once; progress, the result and
+    /// a stall (no progress for [`CLONE_STALL_SECONDS`]) go out as
+    /// [`crate::Event::CloneProgress`]. A failed or cancelled clone leaves
+    /// no folder behind.
+    Clone { source: String, parent: String, name: String },
+    /// Stops a running clone and removes what it wrote.
+    CancelClone { clone: u64 },
+}
+
+/// A clone that printed nothing new for this long is reported stalled.
+pub const CLONE_STALL_SECONDS: u64 = 20;
+
+/// What [`WorkspaceCommand::Clone`] gives git, and the folder name the
+/// repository lands in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloneSource {
+    pub url: String,
+    pub name: String,
+}
+
+/// Reads what the user typed as something git can clone: a full address
+/// (`https://`, `ssh://`, `git@host:owner/name`, `file://`) as it is,
+/// `host.tld/owner/name` over HTTPS, and `owner/name` as a GitHub
+/// repository. `None` when it is none of these.
+pub fn clone_source(input: &str) -> Option<CloneSource> {
+    let input = input.trim().trim_end_matches('/');
+    if input.is_empty() || input.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let name_of = |path: &str| -> Option<String> {
+        let last = path.trim_end_matches('/').rsplit(['/', ':']).next()?;
+        let name = last.strip_suffix(".git").unwrap_or(last);
+        (!name.is_empty() && new_project_name_error(name).is_none() && name != "." && name != "..").then(|| name.to_owned())
+    };
+    let full = ["https://", "http://", "ssh://", "git://", "file://"].iter().any(|s| input.starts_with(s));
+    let scp = !full && input.contains('@') && input.contains(':') && !input.contains("://");
+    if full || scp {
+        let name = name_of(input)?;
+        return Some(CloneSource { url: input.to_owned(), name });
+    }
+    let parts: Vec<&str> = input.split('/').collect();
+    let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    match parts.as_slice() {
+        [owner, repo] if plain(owner) && plain(repo) && !owner.starts_with('.') => {
+            let repo = repo.strip_suffix(".git").unwrap_or(repo);
+            Some(CloneSource { url: format!("https://github.com/{owner}/{repo}.git"), name: name_of(repo)? })
+        }
+        [host, rest @ ..] if host.contains('.') && rest.len() >= 2 && rest.iter().all(|p| plain(p)) => {
+            let path = rest.join("/");
+            let path = path.strip_suffix(".git").unwrap_or(&path);
+            Some(CloneSource { url: format!("https://{host}/{path}.git"), name: name_of(path)? })
+        }
+        _ => None,
+    }
+}
+
+/// A clone's state ([`crate::Event::CloneProgress`]).
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct CloneState {
+    pub id: u64,
+    /// The address being cloned.
+    pub url: String,
+    /// Where it goes (absolute).
+    pub folder: String,
+    pub phase: ClonePhase,
+    /// What git says it is doing (`Receiving objects`).
+    pub stage: String,
+    /// How far the current stage is, when git says.
+    pub percent: Option<u8>,
+    /// Nothing new for [`CLONE_STALL_SECONDS`]; cleared by the next
+    /// progress.
+    pub stalled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum ClonePhase {
+    Running,
+    /// Cloned and added as this project.
+    Done(ProjectId),
+    Failed(String),
+    Cancelled,
+}
+
+impl ClonePhase {
+    pub fn is_over(&self) -> bool {
+        !matches!(self, ClonePhase::Running)
+    }
+}
+
+/// Folders a typed path can go on to ([`WorkspaceCommand::CompletePath`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct PathCompletion {
+    /// The folder listed, absolute; empty when it doesn't exist.
+    pub folder: String,
+    /// The typed path itself, made absolute, when it is a folder.
+    pub exact: Option<String>,
+    /// Subfolders matching the typed name, sorted by name.
+    pub folders: Vec<PathSuggestion>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct PathSuggestion {
+    pub name: String,
+    /// Absolute.
+    pub path: String,
+    /// It holds a `.git`: a repository's root.
+    pub repo: bool,
 }
 
 /// Why `name` can’t be a new project’s folder, if it can’t: what
@@ -535,6 +656,9 @@ pub enum WorkspaceReply {
     Contents(Box<ContentResults>),
     /// Bytes on disk ([`WorkspaceCommand::WorktreeSize`]).
     Size(u64),
+    Paths(Box<PathCompletion>),
+    /// The clone's id, for its progress events and Cancel.
+    CloneStarted(u64),
 }
 
 /// Replaces `$PORT` / `${PORT}` in a target's address with the worktree's
@@ -623,6 +747,24 @@ mod tests {
         }
         .sanitized();
         assert_eq!(taken.targets[0].name, format!("{SETUP_TARGET} 2"));
+    }
+
+    #[test]
+    fn clone_sources_read_addresses_hosts_and_owner_name() {
+        let source = |s: &str| clone_source(s).map(|c| (c.url, c.name));
+        let pair = |u: &str, n: &str| Some((u.to_owned(), n.to_owned()));
+        assert_eq!(source("https://github.com/pingdotgg/t3code.git"), pair("https://github.com/pingdotgg/t3code.git", "t3code"));
+        assert_eq!(source(" https://gitlab.com/a/b/ "), pair("https://gitlab.com/a/b", "b"));
+        assert_eq!(source("git@github.com:me/dotfiles.git"), pair("git@github.com:me/dotfiles.git", "dotfiles"));
+        assert_eq!(source("ssh://git@host:2222/srv/repo.git"), pair("ssh://git@host:2222/srv/repo.git", "repo"));
+        assert_eq!(source("file:///tmp/fixtures/app"), pair("file:///tmp/fixtures/app", "app"));
+        assert_eq!(source("rust-lang/rust"), pair("https://github.com/rust-lang/rust.git", "rust"));
+        assert_eq!(source("me/site.git"), pair("https://github.com/me/site.git", "site"));
+        assert_eq!(source("codeberg.org/forgejo/forgejo"), pair("https://codeberg.org/forgejo/forgejo.git", "forgejo"));
+        assert_eq!(source("gitlab.com/group/sub/proj"), pair("https://gitlab.com/group/sub/proj.git", "proj"));
+        for bad in ["", "just-a-name", "a b/c", "../x", "/abs/path", "https://"] {
+            assert_eq!(source(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

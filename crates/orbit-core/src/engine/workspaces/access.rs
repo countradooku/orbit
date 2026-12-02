@@ -92,16 +92,34 @@ impl Orchestrator {
         let (git, tx) = (self.git.clone(), self.internal_tx.clone());
         Outcome::Deferred(Box::pin(async move {
             let at = folder.clone();
-            init_project_folder(&folder, async move { git.git(&at, ["init", "-q"]).await.map(drop).map_err(|e| e.to_string()) }).await?;
+            let init = async move {
+                // The user's own `init.defaultBranch` when set, else `main`
+                // (not git's older `master` default).
+                let configured = git.git(&at, ["config", "--get", "init.defaultBranch"]).await.ok();
+                let branch = initial_branch(configured.as_deref());
+                git.git(&at, ["init", "-q", &format!("--initial-branch={branch}")]).await.map(drop).map_err(|e| e.to_string())
+            };
+            init_project_folder(&folder, init).await?;
             let path = folder.display().to_string();
             super::super::forge::on_engine(&tx, move |o| o.add_project(&path)).await
         }))
     }
 }
 
+/// The branch a new project's repository starts on: what `git config
+/// init.defaultBranch` printed, else `main`.
+fn initial_branch(configured: Option<&[u8]>) -> String {
+    let configured = configured.map(|out| String::from_utf8_lossy(out).trim().to_owned()).unwrap_or_default();
+    if configured.is_empty() || configured.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        "main".into()
+    } else {
+        configured
+    }
+}
+
 /// The folder a new project goes in: a full path on this computer, `~`
 /// being its home folder (as the dialog shows paths).
-fn parent_folder(parent: &str) -> Result<PathBuf, String> {
+pub(super) fn parent_folder(parent: &str) -> Result<PathBuf, String> {
     let parent = parent.trim();
     let expanded = match (parent, parent.strip_prefix("~/"), std::env::home_dir()) {
         ("~", _, Some(home)) => home,
@@ -178,6 +196,14 @@ mod tests {
         assert_eq!(load(&path), levels);
         std::fs::write(&path, [VERSION, 0xff, 0xff]).unwrap();
         assert!(load(&path).is_empty());
+    }
+
+    #[test]
+    fn a_new_repository_starts_on_the_users_default_branch_else_main() {
+        assert_eq!(initial_branch(None), "main");
+        assert_eq!(initial_branch(Some(b"")), "main");
+        assert_eq!(initial_branch(Some(b"trunk\n")), "trunk");
+        assert_eq!(initial_branch(Some(b"two words")), "main");
     }
 
     #[test]

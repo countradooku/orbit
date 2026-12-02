@@ -80,11 +80,24 @@ enum Mode {
     Messages,
     Files,
     Contents,
+    /// A folder path (`/`, `~`, `./`, `../`, a drive): browse to a folder
+    /// and add it as a project.
+    Paths,
+}
+
+/// Whether `query` is a typed folder path rather than a search.
+fn is_path(query: &str) -> bool {
+    let mut chars = query.chars();
+    let drive = matches!((chars.next(), chars.next(), chars.next()), (Some(d), Some(':'), Some('\\' | '/')) if d.is_ascii_alphabetic());
+    query.starts_with('/') || query.starts_with('~') || query.starts_with("./") || query.starts_with("../") || (cfg!(windows) && drive)
 }
 
 impl Mode {
     /// The mode `query` asks for, and the query without its prefix.
     fn of(query: &str) -> (Self, &str) {
+        if is_path(query) {
+            return (Mode::Paths, query);
+        }
         let mode = match query.chars().next() {
             Some('>') => Mode::Commands,
             Some('#') => Mode::Messages,
@@ -172,6 +185,7 @@ struct Session {
     messages: Rc<RefCell<search::Slot<Vec<SearchHit>>>>,
     files: Rc<RefCell<search::Slot<Vec<FileMatch>>>>,
     contents: Rc<RefCell<search::Slot<ContentResults>>>,
+    paths: Rc<RefCell<search::Slot<PathCompletion>>>,
     /// The project `@` and `%` look in, when picked from its submenu.
     project: Cell<Option<ProjectId>>,
     /// The palette's Escape went up a level: the dialog stays open.
@@ -228,6 +242,7 @@ fn open_now(workspace: Entity<Workspace>, initial: &'static str, page: Option<Pa
         messages: Rc::default(),
         files: Rc::default(),
         contents: Rc::default(),
+        paths: Rc::default(),
         project: Cell::new(None),
         stay_open: Cell::new(false),
         first: Cell::new(true),
@@ -458,6 +473,14 @@ fn start_search(session: &Rc<Session>, query: &str, window: &mut Window, cx: &mu
             });
             search::run(search::Fields { app: &session.app, state: &session.state }, &session.contents, rest, command, search::read_contents, window, cx);
         }
+        Mode::Paths => {
+            let project = search_root(session, cx).and_then(|root| match root.root {
+                WorkspaceRoot::Project(p) => Some(p),
+                WorkspaceRoot::Thread(t) => session.app.read(cx).state().threads.get(&t).and_then(|t| t.project),
+            });
+            let command = Some(Command::Workspace(WorkspaceCommand::CompletePath { input: rest.to_owned(), project }));
+            search::run(search::Fields { app: &session.app, state: &session.state }, &session.paths, rest, command, search::read_paths, window, cx);
+        }
         Mode::All | Mode::Commands => session.state.update(cx, |s, cx| s.set_loading(false, window, cx)),
     }
 }
@@ -526,6 +549,7 @@ fn build(session: &Session, page: Option<Page>, query: &str, cx: &App) -> Groups
             (Mode::Messages, q) => message_groups(session, &ctx, q),
             (Mode::Files, q) => file_groups(session, q, cx),
             (Mode::Contents, q) => content_groups(session, q, cx),
+            (Mode::Paths, q) => path_groups(session, q),
         },
     };
     groups.retain(|(_, rows)| !rows.is_empty());
@@ -844,6 +868,46 @@ fn file_groups(session: &Session, q: &str, cx: &App) -> Groups {
     vec![("Files".into(), rows)]
 }
 
+/// A typed path: the folder itself, to add as a project, then the folders
+/// it can go on to (picking one browses into it).
+fn path_groups(session: &Session, q: &str) -> Groups {
+    let slot = session.paths.borrow();
+    let Some(Ok(found)) = slot.answer_for(q) else { return Vec::new() };
+    let mut groups: Groups = Vec::new();
+    if let Some(exact) = &found.exact {
+        let folder = exact.clone();
+        let label = Text::plain(format!("Add {} as a project", crate::format::tilde(exact)));
+        let item = CommandItem::new().label(format!("Add {exact}")).child(move |_, cx| {
+            let lead = Icon::new(Lucide::FolderPlus).size_4().text_color(cx.theme().muted_foreground);
+            rows::row(lead.into_any_element(), &label, None, None, cx)
+        });
+        let target = Target::Run(Rc::new(move |ws, window, cx| ws.add_project_path(folder.clone(), window, cx)));
+        groups.push(("Add".into(), vec![Row { item, target, key: None }]));
+    }
+    let typed_name = q.rsplit(['/', '\\']).next().unwrap_or_default();
+    let separator = if cfg!(windows) && q.contains('\\') { '\\' } else { '/' };
+    let base = &q[..q.len() - typed_name.len()];
+    let rows: Vec<Row> = found
+        .folders
+        .iter()
+        .take(60)
+        .map(|folder| {
+            let found = rank::find(typed_name, &folder.name);
+            let label = Text::matched(folder.name.clone(), found.as_ref());
+            let meta = folder.repo.then(|| Text::plain("Git repository"));
+            let repo = folder.repo;
+            let item = CommandItem::new().label(folder.path.clone()).child(move |_, cx| {
+                let icon = if repo { Lucide::FolderGit2 } else { Lucide::Folder };
+                let lead = Icon::new(icon).size_4().text_color(cx.theme().muted_foreground);
+                rows::row(lead.into_any_element(), &label, meta.as_ref(), None, cx)
+            });
+            Row { item, target: Target::Mode(format!("{base}{}{separator}", folder.name)), key: None }
+        })
+        .collect();
+    groups.push(("Folders".into(), rows));
+    groups
+}
+
 /// `%`: lines of the search root's files, one group per file.
 fn content_groups(session: &Session, q: &str, cx: &App) -> Groups {
     let Some(root) = search_root(session, cx) else { return Vec::new() };
@@ -893,6 +957,7 @@ fn placeholder(session: &Session, page: Option<Page>, query: &str, cx: &App) -> 
         Mode::Messages => "Search the text of every message…".into(),
         Mode::Files => format!("Find a file in {} · name:line opens at a line", root()).into(),
         Mode::Contents => format!("Search the text of {}’s files…", root()).into(),
+        Mode::Paths => "A folder to add: ~/Code/app, ./packages/web (from the project)…".into(),
     }
 }
 
@@ -917,6 +982,12 @@ fn empty_text(session: &Session, query: &str, cx: &App) -> SharedString {
             Some(Err(error)) => error.clone().into(),
             Some(Ok(_)) => "No file has that name.".into(),
             None => "Searching…".into(),
+        },
+        Mode::Paths => match session.paths.borrow().answer_for(rest) {
+            Some(Err(error)) => error.clone().into(),
+            Some(Ok(found)) if found.folder.is_empty() => "There is no such folder.".into(),
+            Some(Ok(_)) => "No folder there starts with that.".into(),
+            None => "Looking…".into(),
         },
         Mode::Contents if short => "Type at least two characters to search the files’ text.".into(),
         Mode::Contents => match session.contents.borrow().answer_for(rest) {
@@ -953,6 +1024,9 @@ fn render_footer(session: &Session, state: &CommandState, cx: &App) -> AnyElemen
         }),
         Mode::Messages => session.messages.borrow().answer_for(rest).and_then(|r| r.as_ref().ok()).map(|hits| {
             format!("{} message{}", hits.len(), plural(hits.len()))
+        }),
+        Mode::Paths => session.paths.borrow().answer_for(rest).and_then(|r| r.as_ref().ok()).filter(|f| !f.folder.is_empty()).map(|f| {
+            format!("In {}", crate::format::tilde(&f.folder))
         }),
         Mode::Files | Mode::All | Mode::Commands => None,
     };
@@ -1005,6 +1079,11 @@ mod tests {
         assert_eq!(Mode::of("#token"), (Mode::Messages, "token"));
         assert_eq!(Mode::of("@main.rs:12"), (Mode::Files, "main.rs:12"));
         assert_eq!(Mode::of("%fn search"), (Mode::Contents, "fn search"));
+        assert_eq!(Mode::of("~/Code/or"), (Mode::Paths, "~/Code/or"));
+        assert_eq!(Mode::of("/srv"), (Mode::Paths, "/srv"));
+        assert_eq!(Mode::of("./packages"), (Mode::Paths, "./packages"));
+        assert_eq!(Mode::of("../other"), (Mode::Paths, "../other"));
+        assert_eq!(Mode::of(".env").0, Mode::All, "a dotted word is a search");
         assert_eq!(Mode::of(""), (Mode::All, ""));
     }
 

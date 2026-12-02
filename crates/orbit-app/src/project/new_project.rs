@@ -117,7 +117,7 @@ impl Render for NewProjectForm {
 
 /// Where a new project goes by default: beside the projects there are
 /// (the folder most of them share), else the home folder.
-fn default_parent(projects: &[Project]) -> String {
+pub(super) fn default_parent(projects: &[Project]) -> String {
     let mut parents: Vec<PathBuf> = projects.iter().filter_map(|p| Path::new(&p.path).parent().map(Path::to_path_buf)).collect();
     parents.sort();
     let mut best: Option<(PathBuf, usize)> = None;

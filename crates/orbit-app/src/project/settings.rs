@@ -98,6 +98,12 @@ pub(super) fn update_now(app: &Entity<AppState>, id: ProjectId, cx: &mut App, ch
     flush(app, cx);
 }
 
+/// Archives a project (hidden from the sidebar and pickers, its threads
+/// and data kept) or brings it back, saved at once.
+pub fn set_archived(app: &Entity<AppState>, id: ProjectId, archived: bool, cx: &mut App) {
+    update_now(app, id, cx, |_, config| config.archived = archived);
+}
+
 /// A project's configuration as edited here or as the engine has it.
 pub(super) fn config_of(app: &Entity<AppState>, id: ProjectId, cx: &App) -> Option<ProjectConfig> {
     current(app, id, cx).map(|(_, config)| config)

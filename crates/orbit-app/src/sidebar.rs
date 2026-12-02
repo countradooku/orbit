@@ -1347,9 +1347,22 @@ impl Sidebar {
                         })
                         ;
                     match menu_project {
-                        Some(project) => row
-                            .context_menu(move |menu, _, cx| crate::project::project_menu(menu, &project, cx))
-                            .into_any_element(),
+                        Some(project) => {
+                            use crate::project::order::{DraggedProject, DraggedProjectPreview};
+                            let (pid, menu_app, drop_app) = (project.id, self.app.clone(), self.app.clone());
+                            let drag = DraggedProject { id: pid, name: project.name.clone().into() };
+                            // Dragged onto another project's row, it takes that place.
+                            row.on_drag(drag, |drag: &DraggedProject, _, _, cx| cx.new(|_| DraggedProjectPreview(drag.name.clone())))
+                                .drag_over::<DraggedProject>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+                                .on_drop(move |drag: &DraggedProject, window, cx| {
+                                    crate::project::order::drop_on(&drop_app, drag.id, pid, window, cx)
+                                })
+                                .context_menu(move |menu, _, cx| {
+                                    let menu = crate::project::project_menu(menu, &project, cx);
+                                    crate::project::order::with_moves(menu, &menu_app, pid, cx)
+                                })
+                                .into_any_element()
+                        }
                         None => row.into_any_element(),
                     }
                 }

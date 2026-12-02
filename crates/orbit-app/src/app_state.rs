@@ -72,6 +72,9 @@ pub enum AppEvent {
     Host(HostNotice),
     /// A plugin asked to show a notification (it holds that capability).
     PluginNotice { title: String, body: String },
+    /// A clone advanced, stalled or ended (its state is in
+    /// `state().clones`).
+    Clone(u64),
 }
 
 /// How to reach one host: what [`connect`] returns.
@@ -603,6 +606,9 @@ impl AppState {
         }
         if changes.teams || changes.reset {
             cx.emit(AppEvent::Teams);
+        }
+        for clone in &changes.clones {
+            cx.emit(AppEvent::Clone(clone.id));
         }
         if shell {
             cx.notify();
