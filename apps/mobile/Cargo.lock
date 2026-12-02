@@ -3940,6 +3940,7 @@ dependencies = [
  "log",
  "orbit-core",
  "orbit-proto",
+ "orbit-relay",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3980,6 +3981,16 @@ dependencies = [
  "memchr",
  "sonic-rs",
  "wincode",
+]
+
+[[package]]
+name = "orbit-relay"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ring",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

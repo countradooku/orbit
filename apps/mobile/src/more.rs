@@ -47,7 +47,8 @@ pub fn more_view() -> impl IntoElement {
             ))
             .child(link("Pull requests", String::new, Route::PullRequests))
             .child(link("Issues", String::new, Route::Issues))
-            .child(link("Usage", String::new, Route::Usage)),
+            .child(link("Usage", String::new, Route::Usage))
+            .child(link("Diagnostics", String::new, Route::Diagnostics)),
     )
 }
 

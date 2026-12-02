@@ -22,6 +22,8 @@ pub mod terminal;
 pub mod thread;
 pub mod threads;
 pub mod ui;
+pub mod lifecycle;
+pub mod offline;
 
 use nsh_base::{nav_page, nav_stack, theme};
 use nsh_core::element::desktop::window as app_window;
@@ -57,9 +59,12 @@ fn tab_title(tab: Tab) -> &'static str {
 /// The root: pairing until a host is paired, then the host's screens.
 #[component]
 pub fn App() -> impl IntoElement {
+    // Before anything else can panic: reports stay on the phone.
+    orbit_mobile::install_crash_reporter(&crate::store::data_folder(), crate::lifecycle::app_facts());
     let store = Store::open();
     provide_context(store);
     listen_for_links(store);
+    crate::lifecycle::follow(store);
     app_window().id("main").content(move || {
         let store = Store::get();
         view()
@@ -140,6 +145,8 @@ fn main_view() -> impl IntoElement {
                             let title = path.rsplit('/').next().unwrap_or(&path).to_owned();
                             simple_page(title, crate::files::file_view(id, path).into_element())
                         }
+                        Route::Outbox => simple_page("Waiting to send", crate::offline::outbox_view().into_element()),
+                        Route::Diagnostics => simple_page("Diagnostics", crate::offline::diagnostics_view().into_element()),
                     };
                     // The user went back natively: drop this page and those above.
                     page.on_dismiss(move || store.truncate(index.get_untracked()))
@@ -164,6 +171,7 @@ fn home_page() -> NavPage {
             view()
                 .flex_1()
                 .child(when(is_mobile, connection_strip))
+                .child(crate::offline::outbox_strip())
                 .child(dynamic(move || match store.tab.get() {
                     Tab::Inbox => inbox_view().into_element(),
                     Tab::Threads => threads_view().into_element(),

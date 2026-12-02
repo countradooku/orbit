@@ -238,6 +238,9 @@ fn thread_row(row: ThreadRow) -> impl IntoElement {
         row.status_label.clone()
     };
     let unread = row.unread;
+    let status = move || {
+        if store.outbox.with(|o| crate::offline::thread_waits(o, id)) { format!("{status} · waiting to send") } else { status.clone() }
+    };
     let glyph = glyph_color(row.glyph);
     let row_actions = actions(&row);
     view()
@@ -266,7 +269,7 @@ fn thread_row(row: ThreadRow) -> impl IntoElement {
                                 .font_weight(if unread { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                                 .text_color(move || theme().foreground),
                         )
-                        .child(caption(SharedString::from(status)).number_of_lines(1)),
+                        .child(caption(status).number_of_lines(1)),
                 )
                 .child(unread.then(|| view().w(px(8.0)).h(px(8.0)).rounded_full().bg(move || theme().primary).label("Unread")))
                 // Named for its thread: the More tab is "More" too.

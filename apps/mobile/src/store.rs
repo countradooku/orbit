@@ -63,6 +63,10 @@ pub enum Route {
     Issue(Option<u64>, String, String),
     /// A pull request's changed files: its project and number.
     PullRequestDiff(u64, u64),
+    /// The changes waiting to be sent.
+    Outbox,
+    /// Crash reports and Copy diagnostics.
+    Diagnostics,
 }
 
 /// The open thread's timeline as the app holds it: the rows the core sent,
@@ -122,6 +126,10 @@ pub struct Store {
     pub workflow_defs: Signal<Vec<WorkflowDefRow>>,
     pub schedules: Signal<Vec<ScheduleRow>>,
     pub usage: Signal<Vec<AccountRow>>,
+    /// The changes waiting for the connection (`orbit_mobile::outbox`).
+    pub outbox: Signal<OutboxUpdate>,
+    /// The keyboard shortcuts sheet is open (`crate::shortcuts`).
+    pub shortcuts_open: Signal<bool>,
 }
 
 impl Store {
@@ -165,6 +173,8 @@ impl Store {
             workflow_defs: signal(Vec::new()),
             schedules: signal(Vec::new()),
             usage: signal(Vec::new()),
+            outbox: signal(OutboxUpdate::default()),
+            shortcuts_open: signal(false),
         };
         match open_core() {
             Ok(core) => {
@@ -244,6 +254,14 @@ impl Store {
         spawn(async move {
             while let Some(update) = code.next().await {
                 store.apply_code(update);
+            }
+        });
+
+        let store = *self;
+        let outbox = core.outbox_updates();
+        spawn(async move {
+            while let Some(update) = outbox.next().await {
+                store.outbox.set(update);
             }
         });
 
@@ -460,7 +478,7 @@ pub fn apply_thread_diff(rows: &mut Vec<ThreadRow>, reset: bool, upserted: Vec<T
 /// The app's data folder: `$ORBIT_MOBILE_DATA`, else NSH's data directory.
 /// else (a host that keeps no files for the app, such as a headless test
 /// runner) a temporary folder for this run.
-fn data_folder() -> PathBuf {
+pub(crate) fn data_folder() -> PathBuf {
     let dir = std::env::var_os(DATA_DIR_ENV)
         .map(PathBuf::from)
         .or_else(data_dir)

@@ -570,3 +570,59 @@ fn a_terminal_opens_in_the_threads_folder_and_runs_what_is_typed() {
     app.wait_until("the terminal listed", WAIT, |s| s.texts().iter().any(|t| t.contains(" · /") || t.contains("Shell ·") || t.contains("sh ·")))
         .unwrap_or_else(|e| panic!("{e}"));
 }
+
+/// Whether `thread` is pinned on the host.
+fn pinned_on_host(host: &Host, thread: ThreadId) -> bool {
+    let subscribed = block_on(host.engine.subscribe(0, 0)).unwrap();
+    subscribed.snapshot.is_some_and(|s| s.threads.iter().any(|t| t.id == thread && t.pinned))
+}
+
+#[test]
+fn in_the_background_the_connection_closes_and_changes_wait_to_be_sent() {
+    use nsh_core::platform::Lifecycle;
+    let host = Host::start();
+    let quiet = thread(&host.engine, "Quiet one");
+    host.finish(quiet);
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    app.press("Threads").unwrap();
+    wait(&mut app, "Active · 1");
+
+    // The app goes to the background: no connection while away.
+    app.set_environment("background", |e| e.lifecycle = Lifecycle::Background).unwrap();
+    wait(&mut app, "Offline");
+
+    // Pinning while away shows at once and waits, marked on its row.
+    app.press("label:More for Quiet one").unwrap();
+    app.press("Pin").unwrap();
+    wait(&mut app, "Pinned · 1");
+    wait(&mut app, "1 change waiting to send");
+    assert!(app.screen().texts().iter().any(|t| t.ends_with("· waiting to send")), "{:?}", app.screen().texts());
+    assert!(!pinned_on_host(&host, quiet));
+    app.press("id:outbox-strip").unwrap();
+    wait(&mut app, "Pin the thread");
+    app.press("Back").unwrap();
+
+    // In front again: it reconnects at once, sends, and the strip goes.
+    app.set_environment("foreground", |e| e.lifecycle = Lifecycle::Active).unwrap();
+    app.wait_until("the queue sent", WAIT, |s| !s.shows("1 change waiting to send")).unwrap();
+    wait_on_host("the pin", || pinned_on_host(&host, quiet));
+}
+
+#[test]
+fn diagnostics_copy_what_the_phone_knows_and_nothing_secret() {
+    let host = Host::start();
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    app.press("More").unwrap();
+    app.press("Diagnostics").unwrap();
+    wait(&mut app, "No crashes. Good.");
+    app.press("Copy diagnostics").unwrap();
+    wait(&mut app, "Copied");
+    let copied = app.screen().clipboard().unwrap_or_default().to_owned();
+    assert!(copied.starts_with("Orbit mobile diagnostics"), "{copied}");
+    assert!(copied.contains("Computers (1)") && copied.contains("This device"), "{copied}");
+    assert!(copied.contains("Changes waiting to be sent: 0"), "{copied}");
+    let port = host.address.trim_end_matches('/').rsplit(':').next().unwrap().to_owned();
+    assert!(!copied.contains(&format!("127.0.0.1:{port}")), "no address: {copied}");
+}
