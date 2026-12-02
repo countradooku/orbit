@@ -30,6 +30,11 @@ pub(crate) struct ForgeState {
     pub git: super::git_actions::GitActivity,
     /// Watched pull requests (`engine/links.rs`).
     pub links: super::links::LinksState,
+    /// Settings › Source control, loaded on first use
+    /// (`engine/source_control.rs`).
+    pub source_control: Option<SourceControlSettings>,
+    /// The automatic fetch loop runs.
+    pub fetching: bool,
 }
 
 /// A worktree for a thread on a given branch, prepared by fetching first.
@@ -81,6 +86,7 @@ impl Orchestrator {
             }
             ForgeCommand::Merge { project, number, method, auto, delete_branch, head_sha } => {
                 let path = self.project_path(project)?;
+                let remove_credits = self.source_control().remove_agent_credits;
                 deferred(Box::pin(async move {
                     // The cached detail names the branch to delete.
                     let detail = service.pull_request(&config, &git, &path, number, false).await.ok().map(|f| f.value);
@@ -92,6 +98,7 @@ impl Orchestrator {
                         head_sha,
                         head: detail.as_ref().map(|d| d.pr.head.clone()).unwrap_or_default(),
                         cross_repo: detail.as_ref().is_none_or(|d| d.pr.cross_repo),
+                        remove_credits,
                     };
                     service.merge(&config, &git, &path, request).await.map_err(|e| e.to_string())?;
                     Ok(Reply::Done)
@@ -278,6 +285,28 @@ impl Orchestrator {
                     service.update(&config, &git, &path, number, action).await.map_err(|e| e.to_string())?;
                     Ok(Reply::Done)
                 }))
+            }
+            ForgeCommand::SourceControl => {
+                Ok(Outcome::Ready(Ok(Reply::Forge(ForgeReply::SourceControl(Box::new(self.source_control().clone()))))))
+            }
+            ForgeCommand::SetSourceControl { settings } => Ok(Outcome::Ready(self.set_source_control(*settings))),
+            ForgeCommand::TestTextGeneration { task, settings } => deferred(self.test_text_generation(task, *settings)),
+            ForgeCommand::EditPullRequest { project, number, edit } => {
+                let path = self.project_path(project)?;
+                deferred(Box::pin(async move {
+                    service.edit_pull_request(&config, &git, &path, number, edit).await.map_err(|e| e.to_string())
+                }))
+            }
+            ForgeCommand::EditIssue { project, tracker, key, edit } => {
+                let path = project.map(|p| self.project_path(p)).transpose()?;
+                deferred(Box::pin(async move {
+                    service.edit_issue(&config, &git, path.as_deref(), tracker, &key, edit).await.map_err(|e| e.to_string())?;
+                    Ok(Reply::Done)
+                }))
+            }
+            ForgeCommand::RescanHosts => {
+                let paths: Vec<PathBuf> = self.store.projects().iter().map(|p| PathBuf::from(&p.path)).collect();
+                deferred(Box::pin(async move { Ok(Reply::Forge(ForgeReply::Hosts(service.rescan(&config, &git, &paths).await))) }))
             }
             ForgeCommand::CheckoutHere { project, number, config: thread_config } => {
                 let path = self.project_path(project)?;
@@ -580,6 +609,9 @@ async fn ship_state(service: &Forge, config: &ForgeConfig, git: &Git, repo: &Pat
         deletions: status.files.iter().map(|f| f.deletions).sum(),
         ahead: status.ahead,
         behind: status.behind,
+        upstream: status.upstream.is_some(),
+        detached: status.branch.is_none(),
+        has_remote: git.git(repo, ["remote"]).await.is_ok_and(|out| !out.iter().all(u8::is_ascii_whitespace)),
         ..Default::default()
     };
     state.on_default = matches!((status.branch.as_deref(), default), (Some(b), Some(d)) if b == d);

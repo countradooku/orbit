@@ -206,6 +206,36 @@ impl ForgeHost for GitLab {
         })
     }
 
+    fn edit(&self, number: u64, edit: PrEdit) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async move {
+            let base = format!("{}/merge_requests/{number}", self.project());
+            match edit {
+                PrEdit::Describe { title, body } => {
+                    self.api("PUT", &base, &[("title", title.trim().to_owned()), ("description", body)]).await.map(|_| None)
+                }
+                PrEdit::Comment { body } => self.api("POST", &format!("{base}/notes"), &[("body", body)]).await.map(|_| None),
+                PrEdit::Labels { add, remove } => self.api("PUT", &base, &label_fields(&add, &remove)).await.map(|_| None),
+                PrEdit::RequestReviewers { reviewers } => {
+                    let current = self.get(&base, "merge request").await?;
+                    let mut ids: Vec<u64> = arr(&current, "reviewers").iter().map(|r| u(r, "id")).collect();
+                    for name in reviewers.iter().map(|r| r.trim().trim_start_matches('@')).filter(|r| !r.is_empty()) {
+                        let id = self.user_id(name).await?;
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                    self.api("PUT", &base, &id_fields("reviewer_ids", &ids)).await.map(|_| None)
+                }
+                PrEdit::React { reaction } => {
+                    self.api("POST", &format!("{base}/award_emoji"), &[("name", reaction.gitlab().to_owned())]).await.map(|_| None)
+                }
+                PrEdit::Revert => Err(ForgeError::NotConfigured(
+                    "GitLab reverts a merge request from its page: open it and choose Revert.".into(),
+                )),
+            }
+        })
+    }
+
     fn update(&self, number: u64, action: PrAction, head: String) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let base = format!("{}/merge_requests/{number}", self.project());
@@ -228,6 +258,39 @@ impl ForgeHost for GitLab {
             }
         })
     }
+}
+
+impl GitLab {
+    /// The numeric id of the user called `username`.
+    async fn user_id(&self, username: &str) -> Result<u64, ForgeError> {
+        let v = self.get(&format!("users?username={}", encode(username)), "user").await?;
+        json::items(&v).first().map(|u0| u(u0, "id")).filter(|id| *id > 0).ok_or_else(|| ForgeError::NotFound(format!("No GitLab user called {username}.")))
+    }
+}
+
+/// `add_labels` and `remove_labels` fields, comma-separated.
+fn label_fields(add: &[String], remove: &[String]) -> Vec<(&'static str, String)> {
+    let list = |items: &[String]| items.iter().map(|i| i.trim()).filter(|i| !i.is_empty()).collect::<Vec<_>>().join(",");
+    let mut fields = Vec::new();
+    if !list(add).is_empty() {
+        fields.push(("add_labels", list(add)));
+    }
+    if !list(remove).is_empty() {
+        fields.push(("remove_labels", list(remove)));
+    }
+    fields
+}
+
+/// An id list field (`assignee_ids[]=1`…); `0` clears it.
+fn id_fields(name: &'static str, ids: &[u64]) -> Vec<(&'static str, String)> {
+    if ids.is_empty() {
+        return vec![(name, "0".into())];
+    }
+    let key: &'static str = match name {
+        "reviewer_ids" => "reviewer_ids[]",
+        _ => "assignee_ids[]",
+    };
+    ids.iter().map(|id| (key, id.to_string())).collect()
 }
 
 /// A merge request title marked as a draft, or not.
@@ -302,6 +365,40 @@ impl IssueTracker for GitLab {
             }
             let v = self.get(&endpoint, "issues").await?;
             Ok(json::items(&v).iter().map(parse_issue).collect())
+        })
+    }
+
+    fn edit(&self, key: &str, edit: IssueEdit) -> BoxFuture<'_, ()> {
+        let iid = key.trim_start_matches('#').to_owned();
+        Box::pin(async move {
+            let base = format!("{}/issues/{iid}", self.project());
+            let fields = match edit {
+                IssueEdit::Comment { body } => return self.api("POST", &format!("{base}/notes"), &[("body", body)]).await.map(drop),
+                IssueEdit::React { reaction } => {
+                    return self.api("POST", &format!("{base}/award_emoji"), &[("name", reaction.gitlab().to_owned())]).await.map(drop);
+                }
+                IssueEdit::Describe { title, body } => vec![("title", title.trim().to_owned()), ("description", body)],
+                IssueEdit::Close => vec![("state_event", "close".to_owned())],
+                IssueEdit::Reopen => vec![("state_event", "reopen".to_owned())],
+                IssueEdit::Labels { add, remove } => label_fields(&add, &remove),
+                IssueEdit::Assignees { add, remove } => {
+                    let current = self.get(&base, "issue").await?;
+                    let mut ids: Vec<u64> = arr(&current, "assignees").iter().map(|a| u(a, "id")).collect();
+                    let me = if add.iter().chain(&remove).any(|n| n.trim() == "@me") { u(&self.get("user", "account").await?, "id") } else { 0 };
+                    for name in add.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+                        let id = if name == "@me" { me } else { self.user_id(name.trim_start_matches('@')).await? };
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                    for name in remove.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+                        let id = if name == "@me" { me } else { self.user_id(name.trim_start_matches('@')).await? };
+                        ids.retain(|i| *i != id);
+                    }
+                    id_fields("assignee_ids", &ids)
+                }
+            };
+            self.api("PUT", &base, &fields).await.map(drop)
         })
     }
 

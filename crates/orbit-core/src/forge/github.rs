@@ -160,8 +160,21 @@ impl ForgeHost for GitHub {
             if req.auto {
                 args.push("--auto".into());
             }
-            if !req.head_sha.is_empty() {
-                args.extend(["--match-head-commit".into(), req.head_sha.clone()]);
+            let mut head_sha = req.head_sha.clone();
+            if req.remove_credits && !req.auto && req.method != MergeMethod::Rebase
+                && let Some((body, head)) = self.merge_body(req.number, req.method).await
+            {
+                let cleaned = super::credits::remove_agent_credits(&body);
+                if cleaned != body {
+                    args.extend(["--body".into(), cleaned]);
+                    // The message was read for this head: merge only that.
+                    if head_sha.is_empty() {
+                        head_sha = head;
+                    }
+                }
+            }
+            if !head_sha.is_empty() {
+                args.extend(["--match-head-commit".into(), head_sha]);
             }
             self.run(args, None).await?;
             if req.delete_branch && !req.auto && !req.head.is_empty() && !req.cross_repo {
@@ -247,6 +260,38 @@ impl ForgeHost for GitHub {
         })
     }
 
+    fn edit(&self, number: u64, edit: PrEdit) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async move {
+            let n = number.to_string();
+            match edit {
+                PrEdit::Describe { title, body } => {
+                    let args = self.args(&["pr", "edit", &n, "--title", title.trim(), "--body-file", "-"]);
+                    self.run(args, Some(body.as_bytes())).await.map(|_| None)
+                }
+                PrEdit::Comment { body } => {
+                    self.run(self.args(&["pr", "comment", &n, "--body-file", "-"]), Some(body.as_bytes())).await.map(|_| None)
+                }
+                PrEdit::Labels { add, remove } => {
+                    let args = labels_args(self.args(&["pr", "edit", &n]), &add, &remove, "--add-label", "--remove-label");
+                    self.run(args, None).await.map(|_| None)
+                }
+                PrEdit::RequestReviewers { reviewers } => {
+                    let args = labels_args(self.args(&["pr", "edit", &n]), &reviewers, &[], "--add-reviewer", "");
+                    self.run(args, None).await.map(|_| None)
+                }
+                PrEdit::React { reaction } => {
+                    let body = format!(r#"{{"content":"{}"}}"#, reaction.github());
+                    let endpoint = format!("repos/{}/issues/{number}/reactions", self.repo.path);
+                    self.api("POST", &endpoint, Some(body.as_bytes())).await.map(|_| None)
+                }
+                PrEdit::Revert => {
+                    let out = self.run(self.args(&["pr", "revert", &n]), None).await?;
+                    Ok(first_url(&out.stdout_text()))
+                }
+            }
+        })
+    }
+
     fn update(&self, number: u64, action: PrAction, head: String) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let n = number.to_string();
@@ -271,6 +316,57 @@ impl ForgeHost for GitHub {
             }
         })
     }
+}
+
+impl GitHub {
+    /// The message body GitHub would write for this merge, and the head
+    /// commit it was read at.
+    async fn merge_body(&self, number: u64, method: MergeMethod) -> Option<(String, String)> {
+        let (owner, name) = self.repo.path.split_once('/')?;
+        let kind = if method == MergeMethod::Squash { "SQUASH" } else { "MERGE" };
+        let query = format!(
+            "query($owner:String!,$name:String!,$number:Int!){{repository(owner:$owner,name:$name){{pullRequest(number:$number){{\
+             headRefOid viewerMergeBodyText(mergeType:{kind})}}}}}}"
+        );
+        let mut args = vec![
+            "api".to_owned(),
+            "graphql".into(),
+            "-f".into(),
+            format!("query={query}"),
+            "-F".into(),
+            format!("owner={owner}"),
+            "-F".into(),
+            format!("name={name}"),
+            "-F".into(),
+            format!("number={number}"),
+        ];
+        if self.repo.host != "github.com" {
+            args.extend(["--hostname".into(), self.repo.host.clone()]);
+        }
+        let out = self.run(args, None).await.ok()?;
+        let v = json::parse(&out.stdout, "merge message").ok()?;
+        let body = s(&v, "data/repository/pullRequest/viewerMergeBodyText");
+        let head = s(&v, "data/repository/pullRequest/headRefOid");
+        Some((body, head))
+    }
+}
+
+/// `args` with `--add <a,b>` and `--remove <c>` when there is something to
+/// add or remove (`remove` empty skips it).
+fn labels_args(mut args: Vec<String>, add: &[String], remove: &[String], add_flag: &str, remove_flag: &str) -> Vec<String> {
+    let list = |items: &[String]| items.iter().map(|i| i.trim()).filter(|i| !i.is_empty()).collect::<Vec<_>>().join(",");
+    if !list(add).is_empty() {
+        args.extend([add_flag.to_owned(), list(add)]);
+    }
+    if !remove_flag.is_empty() && !list(remove).is_empty() {
+        args.extend([remove_flag.to_owned(), list(remove)]);
+    }
+    args
+}
+
+/// The first web address in a CLI's output.
+pub(crate) fn first_url(text: &str) -> Option<String> {
+    text.split_whitespace().find(|w| w.starts_with("https://") || w.starts_with("http://")).map(str::to_owned)
 }
 
 /// The REST body of a review: verdict, summary and line comments.
@@ -328,6 +424,35 @@ impl IssueTracker for GitHub {
             }
             let v = self.json(args, "issues").await?;
             Ok(json::items(&v).iter().map(parse_issue).collect())
+        })
+    }
+
+    fn edit(&self, key: &str, edit: IssueEdit) -> BoxFuture<'_, ()> {
+        let n = key.trim_start_matches('#').to_owned();
+        Box::pin(async move {
+            let args = match edit {
+                IssueEdit::Comment { body } => {
+                    return self.run(self.args(&["issue", "comment", &n, "--body-file", "-"]), Some(body.as_bytes())).await.map(drop);
+                }
+                IssueEdit::Describe { title, body } => {
+                    let args = self.args(&["issue", "edit", &n, "--title", title.trim(), "--body-file", "-"]);
+                    return self.run(args, Some(body.as_bytes())).await.map(drop);
+                }
+                IssueEdit::Close => self.args(&["issue", "close", &n]),
+                IssueEdit::Reopen => self.args(&["issue", "reopen", &n]),
+                IssueEdit::Labels { add, remove } => {
+                    labels_args(self.args(&["issue", "edit", &n]), &add, &remove, "--add-label", "--remove-label")
+                }
+                IssueEdit::Assignees { add, remove } => {
+                    labels_args(self.args(&["issue", "edit", &n]), &add, &remove, "--add-assignee", "--remove-assignee")
+                }
+                IssueEdit::React { reaction } => {
+                    let body = format!(r#"{{"content":"{}"}}"#, reaction.github());
+                    let endpoint = format!("repos/{}/issues/{n}/reactions", self.repo.path);
+                    return self.api("POST", &endpoint, Some(body.as_bytes())).await.map(drop);
+                }
+            };
+            self.run(args, None).await.map(drop)
         })
     }
 

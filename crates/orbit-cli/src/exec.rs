@@ -300,6 +300,7 @@ async fn run(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Value>, out
                 "title" => TextTask::ThreadTitle,
                 "commit" => TextTask::CommitMessage,
                 "pr" => TextTask::PullRequest,
+                "branch" => TextTask::BranchName,
                 _ => TextTask::Custom {
                     instructions: s(args, "instructions")
                         .ok_or_else(|| CliError::usage("`custom` needs --instructions."))?

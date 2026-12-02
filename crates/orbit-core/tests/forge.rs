@@ -528,3 +528,171 @@ fn pull_request_state_checks_reviews_and_local_checkout() {
     assert!(w.work.join("search.rs").exists());
     assert_eq!(w.forge(here), Ok(Reply::Thread(thread)), "the thread on the branch is reused");
 }
+
+/// What Settings › Source control holds now.
+fn source_control(w: &World) -> SourceControlSettings {
+    match w.forge(ForgeCommand::SourceControl) {
+        Ok(Reply::Forge(ForgeReply::SourceControl(s))) => *s,
+        other => panic!("{other:?}"),
+    }
+}
+
+const EDIT_RULES: &str = r#"{"rules":[
+  {"args":["auth","status"],"stdout":"github.com\n  ✓ Logged in to github.com account octo (keyring)\n"},
+  {"args":["pr","view","7"],"stdout_file":"pr_view_7.json"},
+  {"args":["repo","view"],"stdout":"{\"squashMergeAllowed\":true}"},
+  {"args":["api","graphql"],"stdout":"{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"HEADSHA\",\"viewerMergeBodyText\":\"* Speed up search\\n\\nCo-Authored-By: Claude <noreply@anthropic.com>\\n\"}}}}"},
+  {"args":["pr","merge","7"],"stdout":""},
+  {"args":["pr","revert","7"],"stdout":"https://github.com/acme/widgets/pull/12\n"},
+  {"args":["pr","edit","7"],"stdout":""},
+  {"args":["pr","comment","7"],"stdout":""},
+  {"args":["issue","close","5"],"stdout":""},
+  {"args":["issue","comment","5"],"stdout":""},
+  {"args":["issue","edit","5"],"stdout":""},
+  {"args":["api","POST"],"stdout":"{}"},
+  {"args":["api","DELETE"],"stdout":""}
+]}"#;
+
+#[test]
+fn pull_requests_and_issues_are_edited_through_gh() {
+    let w = World::new(EDIT_RULES);
+    let p = w.project;
+    let edit = |edit: PrEdit| w.forge(ForgeCommand::EditPullRequest { project: p, number: 7, edit });
+
+    assert_eq!(edit(PrEdit::Describe { title: "Faster search".into(), body: "- [x] Benchmarks".into() }), Ok(Reply::Done));
+    let call = w.calls().into_iter().find(|c| c.contains(&"edit".to_owned())).unwrap();
+    assert!(call.windows(2).any(|p| p == ["--title", "Faster search"]) && call.contains(&"--body-file".to_owned()), "{call:?}");
+    assert!(std::fs::read_to_string(w.bin.join("fake-forge.stdin")).unwrap().contains("- [x] Benchmarks"));
+    assert!(edit(PrEdit::Describe { title: " ".into(), body: String::new() }).unwrap_err().contains("title"));
+
+    assert_eq!(edit(PrEdit::Comment { body: "Looks good".into() }), Ok(Reply::Done));
+    assert_eq!(w.count(&["pr", "comment", "7", "--body-file"]), 1);
+    assert!(edit(PrEdit::Comment { body: "  ".into() }).is_err());
+
+    assert_eq!(edit(PrEdit::Labels { add: vec!["perf".into(), "ui".into()], remove: vec!["wip".into()] }), Ok(Reply::Done));
+    assert_eq!(w.count(&["--add-label", "perf,ui", "--remove-label", "wip"]), 1, "{:?}", w.calls());
+    assert_eq!(edit(PrEdit::RequestReviewers { reviewers: vec!["bob".into()] }), Ok(Reply::Done));
+    assert_eq!(w.count(&["--add-reviewer", "bob"]), 1);
+    assert_eq!(edit(PrEdit::React { reaction: Reaction::Rocket }), Ok(Reply::Done));
+    assert_eq!(w.count(&["POST", "repos/acme/widgets/issues/7/reactions"]), 1);
+    assert_eq!(edit(PrEdit::Revert), Ok(Reply::Text("https://github.com/acme/widgets/pull/12".into())));
+
+    let issue = |edit: IssueEdit| w.forge(ForgeCommand::EditIssue { project: Some(p), tracker: TrackerKind::GitHub, key: "#5".into(), edit });
+    assert_eq!(issue(IssueEdit::Close), Ok(Reply::Done));
+    assert_eq!(issue(IssueEdit::Comment { body: "Fixed in #7".into() }), Ok(Reply::Done));
+    assert_eq!(issue(IssueEdit::Assignees { add: vec!["@me".into()], remove: vec!["bob".into()] }), Ok(Reply::Done));
+    assert_eq!(w.count(&["issue", "edit", "5", "--add-assignee", "@me", "--remove-assignee", "bob"]), 1, "{:?}", w.calls());
+    assert_eq!(issue(IssueEdit::Labels { add: vec!["bug".into()], remove: vec![] }), Ok(Reply::Done));
+    assert_eq!(w.count(&["issue", "edit", "5", "--add-label", "bug"]), 1);
+    assert_eq!(issue(IssueEdit::React { reaction: Reaction::ThumbsUp }), Ok(Reply::Done));
+    assert_eq!(w.count(&["POST", "repos/acme/widgets/issues/5/reactions"]), 1);
+    let stdin = std::fs::read_to_string(w.bin.join("fake-forge.stdin")).unwrap();
+    assert!(stdin.contains("Fixed in #7") && stdin.contains(r#"{"content":"+1"}"#), "{stdin}");
+}
+
+#[test]
+fn merges_can_drop_agent_credits() {
+    let w = World::new(EDIT_RULES);
+    let merge = || ForgeCommand::Merge {
+        project: w.project,
+        number: 7,
+        method: MergeMethod::Squash,
+        auto: false,
+        delete_branch: false,
+        head_sha: String::new(),
+    };
+    // Off by default: GitHub writes its own message.
+    assert!(!source_control(&w).remove_agent_credits);
+    assert_eq!(w.forge(merge()), Ok(Reply::Done));
+    assert_eq!(w.count(&["api", "graphql"]), 0);
+
+    let mut settings = source_control(&w);
+    settings.remove_agent_credits = true;
+    assert_eq!(w.forge(ForgeCommand::SetSourceControl { settings: Box::new(settings.clone()) }), Ok(Reply::Done));
+    assert_eq!(source_control(&w), settings.clone().sanitized());
+    assert_eq!(w.forge(merge()), Ok(Reply::Done));
+    let merges: Vec<Vec<String>> = w.calls().into_iter().filter(|c| c.starts_with(&["pr".into(), "merge".into()])).collect();
+    let last = merges.last().unwrap();
+    assert!(last.windows(2).any(|p| p == ["--body", "* Speed up search"]), "{last:?}");
+    assert!(last.windows(2).any(|p| p == ["--match-head-commit", "HEADSHA"]), "pinned to the head the message was read at: {last:?}");
+}
+
+#[test]
+fn ship_state_says_why_git_actions_are_off_and_hosts_can_be_rescanned() {
+    let w = World::new(RULES);
+    let thread = local_thread(&w);
+    let ship = |w: &World| match w.forge(ForgeCommand::Ship { thread, refresh: true }) {
+        Ok(Reply::Forge(ForgeReply::Ship(s))) => *s,
+        other => panic!("{other:?}"),
+    };
+    git(&w.work, &["checkout", "-q", "-b", "local-only"]);
+    let s = ship(&w);
+    assert!(s.has_remote && !s.upstream && !s.detached, "{s:?}");
+    git(&w.work, &["checkout", "-q", "--detach"]);
+    assert!(ship(&w).detached);
+    git(&w.work, &["checkout", "-q", "main"]);
+    git(&w.work, &["branch", "-q", "--set-upstream-to", "origin/main"]);
+    assert!(ship(&w).upstream);
+
+    let Ok(Reply::Forge(ForgeReply::Hosts(hosts))) = w.forge(ForgeCommand::RescanHosts) else { panic!() };
+    assert_eq!(hosts.len(), 1, "{hosts:?}");
+    assert_eq!((hosts[0].kind, hosts[0].host.as_str(), hosts[0].program.as_str()), (ForgeKind::GitHub, "github.com", "gh"));
+    assert_eq!(hosts[0].repos, ["acme/widgets"]);
+    assert_eq!(hosts[0].auth, ForgeAuth::Ready { account: "octo".into() });
+    // A rescan asks the CLI again rather than trusting the cache.
+    let before = w.count(&["auth", "status"]);
+    w.forge(ForgeCommand::RescanHosts).unwrap();
+    assert_eq!(w.count(&["auth", "status"]), before + 1, "{:?}", w.calls());
+}
+
+#[test]
+fn repositories_are_fetched_in_the_background_and_worktrees_can_start_from_the_remote() {
+    // SAFETY: read by the fetch loop only; the other tests don't depend on it.
+    unsafe { std::env::set_var("ORBIT_FETCH_MS", "100") };
+    let mut w = World::new(RULES);
+    local_thread(&w);
+    // Someone else pushes to main.
+    let root = w.work.parent().unwrap().to_owned();
+    let bare = root.join("remote.git");
+    let other = root.join("other");
+    git(&root, &["clone", "-q", bare.to_str().unwrap(), other.to_str().unwrap()]);
+    git(&other, &["config", "user.email", "o@example.com"]);
+    git(&other, &["config", "user.name", "O"]);
+    git(&other, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(other.join("NEWS.md"), "news\n").unwrap();
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "-q", "-m", "News"]);
+    git(&other, &["push", "-q", "origin", "main"]);
+    let remote_head = git(&other, &["rev-parse", "HEAD"]);
+
+    // The fetch loop brings it in without anyone asking.
+    let mut settings = source_control(&w);
+    assert!(settings.auto_fetch, "on by default");
+    settings.fetch_interval_secs = 10;
+    w.forge(ForgeCommand::SetSourceControl { settings: Box::new(settings.clone()) }).unwrap();
+    w.wait("the background fetch", |w| {
+        Process::new("git")
+            .args(["rev-parse", "refs/remotes/origin/main"])
+            .current_dir(&w.work)
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == remote_head)
+    });
+    assert_ne!(git(&w.work, &["rev-parse", "main"]), remote_head, "the local branch is untouched");
+
+    // New worktrees start from the remote's main once asked to.
+    settings.worktrees_from_remote = true;
+    settings.auto_fetch = false;
+    w.forge(ForgeCommand::SetSourceControl { settings: Box::new(settings) }).unwrap();
+    git(&w.work, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    let Reply::Thread(thread) =
+        call(&w.engine, Command::CreateThread { project: Some(w.project), config: ThreadConfig::default(), worktree: true })
+    else {
+        panic!()
+    };
+    w.wait("the worktree", |w| w.threads.get(&thread).is_some_and(|t| t.workspace.worktree.is_some()));
+    let tree = PathBuf::from(w.threads[&thread].workspace.worktree.clone().unwrap());
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), remote_head);
+    assert!(tree.join("NEWS.md").exists());
+    let upstream = Process::new("git").args(["rev-parse", "--abbrev-ref", "@{upstream}"]).current_dir(&tree).output().unwrap();
+    assert!(!upstream.status.success(), "the thread's branch doesn't track main");
+}

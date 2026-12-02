@@ -1,0 +1,157 @@
+//! Agent credits in merge messages: `Co-Authored-By: Claude …` trailers and
+//! "Generated with Claude Code" footers, which Settings › Source control can
+//! drop from the merge commit ([`SourceControlSettings::remove_agent_credits`]).
+//!
+//! Only lines that are wholly a credit go: a person's co-author trailer,
+//! a sentence that mentions an agent, and anything inside a fenced or
+//! indented code block stay.
+//!
+//! [`SourceControlSettings::remove_agent_credits`]: orbit_proto::SourceControlSettings
+
+/// Addresses agents sign their co-author trailers with.
+const AGENT_EMAILS: &[&str] = &[
+    "noreply@anthropic.com",
+    "claude@anthropic.com",
+    "noreply@openai.com",
+    "codex@openai.com",
+    "cursoragent@cursor.com",
+    "copilot@github.com",
+    "noreply@github.com",
+];
+
+/// Names in a "Generated with …" footer.
+const AGENT_NAMES: &[&str] =
+    &["claude code", "claude", "codex", "cursor", "github copilot", "copilot", "opencode", "grok", "antigravity", "orbit"];
+
+/// `message` without agent credit lines, and with the blank lines they
+/// leave at the end trimmed. Returns the message unchanged (byte for byte)
+/// when it has none.
+pub fn remove_agent_credits(message: &str) -> String {
+    let mut fence: Option<(char, usize)> = None;
+    let mut removed = false;
+    let mut kept: Vec<&str> = Vec::new();
+    for raw in message.split_inclusive('\n') {
+        let line = raw.trim_end_matches(['\n', '\r']);
+        if line.starts_with("    ") || line.starts_with('\t') {
+            kept.push(raw);
+            continue;
+        }
+        if let Some((marker, len)) = fence_marker(line) {
+            match fence {
+                None => fence = Some((marker, len)),
+                Some((open, open_len)) if open == marker && len >= open_len && closes(line) => fence = None,
+                Some(_) => {}
+            }
+            kept.push(raw);
+            continue;
+        }
+        if fence.is_some() {
+            kept.push(raw);
+            continue;
+        }
+        let text = line.trim();
+        let text = text.strip_prefix("- ").or_else(|| text.strip_prefix("* ")).unwrap_or(text);
+        if is_agent_author(text) || is_generated_footer(text) {
+            removed = true;
+            continue;
+        }
+        kept.push(raw);
+    }
+    if !removed {
+        return message.to_owned();
+    }
+    while kept.len() > 1 && kept.last().is_some_and(|l| l.trim().is_empty()) {
+        kept.pop();
+    }
+    let joined: String = kept.concat();
+    joined.trim_end_matches(['\n', '\r']).to_owned()
+}
+
+/// A code fence's marker character and length, if `line` opens or closes one.
+fn fence_marker(line: &str) -> Option<(char, usize)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let marker = rest.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let len = rest.chars().take_while(|c| *c == marker).count();
+    // A backtick fence's info string can't contain backticks.
+    (len >= 3 && (marker == '~' || !rest[len..].contains('`'))).then_some((marker, len))
+}
+
+/// A closing fence has nothing after its marker but spaces.
+fn closes(line: &str) -> bool {
+    let rest = line.trim_start_matches(' ');
+    rest.trim_start_matches(['`', '~']).trim().is_empty()
+}
+
+fn is_agent_author(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("co-authored-by:") else { return false };
+    if !rest.ends_with('>') {
+        return false;
+    }
+    let Some(start) = rest.rfind('<') else { return false };
+    let email = &rest[start + 1..rest.len() - 1];
+    if !AGENT_EMAILS.contains(&email) {
+        return false;
+    }
+    // GitHub's generic noreply address is people's too: only Copilot's.
+    let name = rest[..start].trim();
+    email != "noreply@github.com" || name == "copilot" || name == "github copilot"
+}
+
+fn is_generated_footer(text: &str) -> bool {
+    // A Markdown link keeps its text: `[Claude Code](https://claude.com/…)`.
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        plain.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        match after.find("](").and_then(|close| after[close..].find(')').map(|end| (close, close + end))) {
+            Some((close, end)) => {
+                plain.push_str(&after[..close]);
+                rest = &after[end + 1..];
+            }
+            None => {
+                plain.push('[');
+                rest = after;
+            }
+        }
+    }
+    plain.push_str(rest);
+    let lower = plain.trim().to_lowercase();
+    let lower = lower.trim_start_matches('🤖').trim_start().trim_end_matches(['.', '!']);
+    let Some(name) = lower.strip_prefix("generated with ").or_else(|| lower.strip_prefix("generated by ")) else {
+        return false;
+    };
+    AGENT_NAMES.contains(&name.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_trailers_and_footers_go() {
+        let message = "Fix the parser\n\nHandles empty input.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n";
+        assert_eq!(remove_agent_credits(message), "Fix the parser\n\nHandles empty input.");
+        let squash = "* Add tests\n\nCo-authored-by: Codex <codex@openai.com>\n* Tidy\n";
+        assert_eq!(remove_agent_credits(squash), "* Add tests\n\n* Tidy");
+    }
+
+    #[test]
+    fn people_and_prose_stay() {
+        let message = "Pair work\n\nCo-authored-by: Ada <ada@example.com>\nCo-authored-by: Bob <noreply@github.com>\nWe generated with Claude a first draft.";
+        assert_eq!(remove_agent_credits(message), message, "unchanged byte for byte");
+        let copilot = "x\nCo-authored-by: Copilot <noreply@github.com>";
+        assert_eq!(remove_agent_credits(copilot), "x");
+    }
+
+    #[test]
+    fn code_blocks_are_left_alone() {
+        let message = "Docs\n\n```text\nCo-Authored-By: Claude <noreply@anthropic.com>\n```\n    Generated with Codex\nGenerated with Codex";
+        assert_eq!(remove_agent_credits(message), "Docs\n\n```text\nCo-Authored-By: Claude <noreply@anthropic.com>\n```\n    Generated with Codex");
+    }
+}
