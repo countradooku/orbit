@@ -106,8 +106,14 @@ gpui_kit::actions!(
         SendBackground,
         /// Set the prompt aside in the stash, or bring a stashed one back.
         StashPrompt,
+        /// A thread: send the message, then open a new thread in the same
+        /// project.
+        SendAndNewThread,
     ]
 );
+
+/// Where keys only a thread's composer has are bound.
+const THREAD_KEYS: &str = "Composer && !draft";
 
 /// The stash key as the user presses it.
 fn stash_keys() -> &'static str {
@@ -132,6 +138,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(platform("cmd-alt-[", "ctrl-alt-["), DecreaseEffort, Some("Composer")),
         KeyBinding::new(platform("cmd-alt-enter", "ctrl-alt-enter"), SendBackground, Some(DRAFT_KEYS)),
         KeyBinding::new(platform("cmd-s", "ctrl-s"), StashPrompt, Some("Composer")),
+        KeyBinding::new(platform("cmd-alt-enter", "ctrl-alt-enter"), SendAndNewThread, Some(THREAD_KEYS)),
     ]);
 }
 
@@ -1752,6 +1759,7 @@ impl Render for Composer {
             .on_action(cx.listener(Self::on_send_alternate))
             .on_action(cx.listener(Self::on_send_background))
             .on_action(cx.listener(Self::on_stash))
+            .on_action(cx.listener(Self::on_send_and_new_thread))
             // The primary button shows what a click does with the modifier
             // held, so it redraws when the modifier changes.
             .on_modifiers_changed(cx.listener(|_, _: &ModifiersChangedEvent, _, cx| cx.notify()))

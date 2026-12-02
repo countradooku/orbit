@@ -19,7 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
 
-use super::{Composer, ComposerEvent, SendBackground};
+use super::{Composer, ComposerEvent, SendAndNewThread, SendBackground};
 use crate::assets::Lucide;
 use crate::settings;
 
@@ -175,6 +175,25 @@ impl Composer {
         self.submit_background(window, cx);
     }
 
+    /// Bound in a thread's composer (`Composer && !draft`): sends as the
+    /// send key does, then opens a new thread in this thread's project. In
+    /// a tile the key stays the tile's (maximize).
+    pub(super) fn on_send_and_new_thread(&mut self, _: &SendAndNewThread, window: &mut Window, cx: &mut Context<Self>) {
+        let in_tiles = window.context_stack().iter().any(|c| c.contains("Tiles"));
+        if in_tiles || self.thread_id().is_none() {
+            cx.propagate();
+            return;
+        }
+        if !self.has_text && self.attachments.is_empty() {
+            return;
+        }
+        self.submit(false, window, cx);
+        // Sent only when the composer let go of it (nothing blocked it).
+        if !self.has_text && self.attachments.is_empty() {
+            window.dispatch_action(Box::new(crate::actions::NewThreadHere), cx);
+        }
+    }
+
     /// Sends the held queue.
     pub(super) fn resume_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.thread_id() else { return };
@@ -194,7 +213,9 @@ impl Composer {
             Primary::Send if situation.draft => {
                 format!("Send ({send_key}) · {m}+click to start it in the background · right-click to change the send key")
             }
-            Primary::Send => format!("Send ({send_key}) · right-click to change the send key"),
+            Primary::Send => {
+                format!("Send ({send_key}) · {m}+Alt+Enter sends and starts a new thread · right-click to change the send key")
+            }
             Primary::Background => format!("{} and keep a fresh draft here", action.label()),
             Primary::Resume => "Resume: send the messages held after Stop, in order".to_owned(),
             Primary::Deny => format!("{} ({send_key}): the agent reads why and carries on", action.label()),
@@ -374,7 +395,11 @@ mod tests {
         assert!(keys.eval(&[draft]));
         // A thread's composer leaves the key to what is around it (a tile's
         // maximize).
-        assert!(!keys.eval(&[tiles, thread]));
+        assert!(!keys.eval(&[tiles.clone(), thread.clone()]));
+        // Send and open a new thread: a thread's composer only.
+        let thread_keys = KeyBindingContextPredicate::parse(super::super::THREAD_KEYS).unwrap();
+        assert!(thread_keys.eval(&[thread]));
+        assert!(!thread_keys.eval(&[KeyContext::parse(super::super::DRAFT_CONTEXT).unwrap()]));
     }
 
     #[test]
