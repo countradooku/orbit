@@ -38,6 +38,7 @@ pub struct BrowserTabs {
     visible: bool,
     suggestions: Vec<Url>,
     servers: Vec<ServerOffer>,
+    recent: Vec<Url>,
     offer_x11: bool,
 }
 
@@ -67,6 +68,7 @@ impl BrowserTabs {
             visible: true,
             suggestions: Vec::new(),
             servers: Vec::new(),
+            recent: Vec::new(),
             offer_x11: false,
         };
         let tab = this.make_tab(window, cx);
@@ -80,6 +82,7 @@ impl BrowserTabs {
             view.offer_x11_switch(self.offer_x11, cx);
             view.set_suggested_urls(self.suggestions.clone(), cx);
             view.set_local_servers(self.servers.clone(), cx);
+            view.set_recent_urls(self.recent.clone(), cx);
             view.set_visible(false, cx);
         });
         let events = cx.subscribe_in(&view, window, |this, view, event: &BrowserEvent, window, cx| {
@@ -362,6 +365,14 @@ impl BrowserTabs {
         self.servers = servers.clone();
         for tab in &self.tabs {
             tab.view.update(cx, |view, cx| view.set_local_servers(servers.clone(), cx));
+        }
+    }
+
+    /// Offers addresses opened lately on every tab's empty page.
+    pub fn set_recent_urls(&mut self, urls: Vec<Url>, cx: &mut Context<Self>) {
+        self.recent = urls.clone();
+        for tab in &self.tabs {
+            tab.view.update(cx, |view, cx| view.set_recent_urls(urls.clone(), cx));
         }
     }
 

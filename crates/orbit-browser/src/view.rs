@@ -65,6 +65,9 @@ pub enum BrowserEvent {
     DevToolsClosed,
     /// The page's icon, or whether it plays sound or is muted, changed.
     AudioChanged,
+    /// The user removed this address from the recently opened ones
+    /// ([`BrowserView::set_recent_urls`]).
+    ForgetRecent(Url),
 }
 
 /// A local server the empty page offers: its address, who runs it, and
@@ -153,6 +156,8 @@ pub struct BrowserView {
     suggestions: Vec<Url>,
     /// Servers listening on this computer, offered under the suggestions.
     servers: Vec<ServerOffer>,
+    /// Addresses opened lately, newest first, offered on the empty page.
+    recent: Vec<Url>,
     /// Whether the Wayland explanation offers "Switch to X11 and restart".
     offer_x11: bool,
     /// The page's zoom, colour scheme and screen; new pages start from
@@ -225,6 +230,7 @@ impl BrowserView {
             visible: true,
             suggestions: Vec::new(),
             servers: Vec::new(),
+            recent: Vec::new(),
             offer_x11: false,
             zoom: defaults.zoom,
             appearance: defaults.appearance,
@@ -325,6 +331,15 @@ impl BrowserView {
     pub fn set_local_servers(&mut self, servers: Vec<ServerOffer>, cx: &mut Context<Self>) {
         if self.servers != servers {
             self.servers = servers;
+            cx.notify();
+        }
+    }
+
+    /// Offers these addresses, opened lately (newest first), on the empty
+    /// page, each with Open and Remove ([`BrowserEvent::ForgetRecent`]).
+    pub fn set_recent_urls(&mut self, urls: Vec<Url>, cx: &mut Context<Self>) {
+        if self.recent != urls {
+            self.recent = urls;
             cx.notify();
         }
     }
@@ -1549,9 +1564,11 @@ impl BrowserView {
             "Enter an address or a dev server’s port, such as 3000. It opens in your browser: no engine here can show it."
         };
         let state = EmptyState::new(IconName::Globe, "No page open").description(description);
-        let state = match self.render_servers(cx) {
-            Some(list) => state.child(list),
-            None => state,
+        let lists: Vec<AnyElement> = [self.render_servers(cx), self.render_recent(cx)].into_iter().flatten().collect();
+        let state = if lists.is_empty() {
+            state
+        } else {
+            state.child(v_flex().w_full().items_center().gap_4().children(lists).into_any_element())
         };
         // Addresses already listed as servers aren't offered twice.
         let listed = |url: &Url| self.servers.iter().any(|s| s.url.port_or_known_default() == url.port_or_known_default() && is_loopback(url));
@@ -1631,6 +1648,61 @@ impl BrowserView {
         )
     }
 
+    /// Addresses opened lately, at most [`MAX_RECENT_SHOWN`]: Open, and
+    /// Remove from the list. Those offered as servers aren't repeated.
+    fn render_recent(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let shown: Vec<&Url> = self
+            .recent
+            .iter()
+            .filter(|url| !self.servers.iter().any(|s| &s.url == *url))
+            .take(MAX_RECENT_SHOWN)
+            .collect();
+        if shown.is_empty() {
+            return None;
+        }
+        let rows = shown.into_iter().map(|url| {
+            let id = SharedString::from(format!("browser-recent-{url}"));
+            let (open, forget) = (url.clone(), url.clone());
+            h_flex()
+                .id(id.clone())
+                .w_full()
+                .gap_2()
+                .pl_2()
+                .pr_1()
+                .py_0p5()
+                .rounded(theme.radius)
+                .cursor_pointer()
+                .hover(|row| row.bg(theme.list_hover))
+                .child(Icon::new(IconName::Clock).small().text_color(theme.muted_foreground))
+                .child(div().flex_1().min_w_0().text_sm().truncate().child(recent_label(url)))
+                .child(
+                    Button::new(SharedString::from(format!("{id}-forget")))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip("Remove from recent")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(BrowserEvent::ForgetRecent(forget.clone()));
+                        })),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.navigate(open.clone(), window, cx);
+                    this.open_outside_if_needed(cx);
+                }))
+        });
+        Some(
+            v_flex()
+                .w_full()
+                .max_w_96()
+                .gap_0p5()
+                .child(div().px_2().pb_1().text_xs().text_color(theme.muted_foreground).child("Recently opened"))
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
     fn reload_button(&self, cx: &mut Context<Self>) -> Button {
         Button::new("browser-retry")
             .small()
@@ -1703,6 +1775,17 @@ impl Render for BrowserView {
             .when(self.find_open, |view| view.child(self.render_find_bar(cx)))
             .child(div().relative().flex_1().min_h_0().w_full().child(self.render_content(cx)))
     }
+}
+
+/// Recently opened addresses the empty page lists at most.
+const MAX_RECENT_SHOWN: usize = 6;
+
+/// An address as the recent list shows it: host, port and path, without
+/// the scheme of a web page.
+fn recent_label(url: &Url) -> String {
+    let path = url.path().trim_end_matches('/');
+    let query = url.query().map(|q| format!("?{q}")).unwrap_or_default();
+    format!("{}{path}{query}", host_label(url))
 }
 
 /// How wide a freeform page's drag handles are, in window pixels.
@@ -1815,6 +1898,13 @@ type ViewEdit = Box<dyn Fn(&mut BrowserView, &mut Context<BrowserView>)>;
 mod tests {
     use super::{BrowserView, FreeformDrag, FreeformEdge, Viewport, freeform_size};
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions, point, px};
+
+    #[test]
+    fn recent_addresses_read_as_host_and_path() {
+        let url = |s: &str| super::Url::parse(s).unwrap();
+        assert_eq!(super::recent_label(&url("http://localhost:3000/")), "localhost:3000");
+        assert_eq!(super::recent_label(&url("https://example.com/docs/?q=1")), "example.com/docs?q=1");
+    }
 
     #[test]
     fn freeform_drags_follow_the_pointer_within_the_panel() {

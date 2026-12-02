@@ -161,6 +161,9 @@ pub struct PreviewPrefs {
     pub landscape: bool,
     /// The freeform viewport's size, as `1024x768`.
     pub freeform: String,
+    /// Addresses opened in the preview lately, newest first (at most
+    /// [`MAX_HISTORY`]), offered on its empty page.
+    pub history: Vec<String>,
 }
 
 impl Default for PreviewPrefs {
@@ -173,6 +176,7 @@ impl Default for PreviewPrefs {
             viewport: Viewport::Fill.key().to_owned(),
             landscape: false,
             freeform: DEFAULT_FREEFORM.to_owned(),
+            history: Vec::new(),
         }
     }
 }
@@ -198,6 +202,52 @@ impl PreviewPrefs {
             },
         }
     }
+}
+
+/// Addresses the preview remembers having opened.
+pub const MAX_HISTORY: usize = 20;
+
+impl PreviewPrefs {
+    /// The remembered addresses, newest first.
+    pub fn recent(&self) -> Vec<Url> {
+        self.history.iter().filter_map(|u| Url::parse(u).ok()).collect()
+    }
+
+    /// Puts `url` first in the history (once), keeping [`MAX_HISTORY`].
+    /// Only web pages are kept: not `about:`, data or developer tools pages.
+    /// Returns whether the history changed.
+    pub fn record(&mut self, url: &Url) -> bool {
+        if !matches!(url.scheme(), "http" | "https") {
+            return false;
+        }
+        let text = url.to_string();
+        if self.history.first() == Some(&text) {
+            return false;
+        }
+        self.history.retain(|u| u != &text);
+        self.history.insert(0, text);
+        self.history.truncate(MAX_HISTORY);
+        true
+    }
+
+    /// Removes `url` from the history.
+    pub fn forget(&mut self, url: &Url) {
+        let text = url.to_string();
+        self.history.retain(|u| u != &text);
+    }
+}
+
+/// Remembers that the preview opened `url`; returns the new history when it changed.
+pub fn record_visit(url: &Url, cx: &mut App) -> Option<Vec<Url>> {
+    let mut changed = false;
+    crate::prefs::update(cx, |p| changed = p.preview.record(url));
+    changed.then(|| crate::prefs::get(cx).preview.recent())
+}
+
+/// Removes `url` from the preview's history; returns the new history.
+pub fn forget_visit(url: &Url, cx: &mut App) -> Vec<Url> {
+    crate::prefs::update(cx, |p| p.preview.forget(url));
+    crate::prefs::get(cx).preview.recent()
 }
 
 /// The freeform viewport new pages get until one is typed.
@@ -652,6 +702,25 @@ mod tests {
         let odd = PreviewPrefs { viewport: "custom".into(), freeform: "big".into(), ..PreviewPrefs::default() };
         assert_eq!(odd.defaults().viewport, Viewport::custom(1024, 768));
         assert_eq!(super::parse_size("800x600"), Some((800, 600)));
+    }
+
+    #[test]
+    fn the_history_keeps_web_pages_newest_first_without_repeats() {
+        let mut prefs = PreviewPrefs::default();
+        let url = |s: &str| orbit_browser::Url::parse(s).unwrap();
+        assert!(prefs.record(&url("http://localhost:3000/")));
+        assert!(prefs.record(&url("https://example.com/")));
+        assert!(!prefs.record(&url("https://example.com/")), "already first");
+        assert!(prefs.record(&url("http://localhost:3000/")));
+        assert!(!prefs.record(&url("about:blank")));
+        assert!(!prefs.record(&url("devtools://devtools/bundled/devtools_app.html")));
+        assert_eq!(prefs.recent(), vec![url("http://localhost:3000/"), url("https://example.com/")]);
+        for port in 0..30 {
+            prefs.record(&url(&format!("http://localhost:{}/", 4000 + port)));
+        }
+        assert_eq!(prefs.history.len(), super::MAX_HISTORY);
+        prefs.forget(&url("http://localhost:4029/"));
+        assert_eq!(prefs.recent()[0], url("http://localhost:4028/"));
     }
     use orbit_proto::*;
 

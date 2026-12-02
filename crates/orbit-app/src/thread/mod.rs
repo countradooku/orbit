@@ -595,11 +595,26 @@ impl ThreadView {
             // Wayland without Chrome: the panel explains, and can switch Orbit to X11.
             browser.update(cx, |b, cx| b.offer_x11_switch(cfg!(target_os = "linux"), cx));
             let memory = browser::remembered(self.id, cx);
+            let recent = crate::prefs::get(cx).preview.recent();
+            browser.update(cx, |b, cx| b.set_recent_urls(recent, cx));
             browser.update(cx, |b, cx| b.restore(memory.tab_urls(), memory.active_tab(), window, cx));
-            self._subscriptions.push(cx.subscribe_in(&browser, window, |this, _, event: &BrowserEvent, window, cx| match event {
-                BrowserEvent::UrlChanged(_) | BrowserEvent::TabsChanged | BrowserEvent::ActiveTabChanged => {
+            self._subscriptions.push(cx.subscribe_in(&browser, window, |this, tabs, event: &BrowserEvent, window, cx| match event {
+                BrowserEvent::UrlChanged(url) => {
                     let memory = this.browser_memory(cx);
                     browser::remember(this.id, memory, cx);
+                    if let Some(url) = url
+                        && let Some(recent) = browser::record_visit(url, cx)
+                    {
+                        tabs.update(cx, |b, cx| b.set_recent_urls(recent, cx));
+                    }
+                }
+                BrowserEvent::TabsChanged | BrowserEvent::ActiveTabChanged => {
+                    let memory = this.browser_memory(cx);
+                    browser::remember(this.id, memory, cx);
+                }
+                BrowserEvent::ForgetRecent(url) => {
+                    let recent = browser::forget_visit(url, cx);
+                    tabs.update(cx, |b, cx| b.set_recent_urls(recent, cx));
                 }
                 BrowserEvent::SwitchToX11 => crate::display::switch_to_x11(window, cx),
                 // A picked element or a screenshot: context for the next message.
