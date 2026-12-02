@@ -545,6 +545,65 @@ fn mcp_in_process_runs_calls_concurrently() {
 }
 
 #[test]
+fn workflows_are_listed_started_answered_and_cancelled_from_the_command_line() {
+    let h = Harness::new();
+    assert_eq!(h.json("workflow list", 0), json!([]));
+    // A file saved in the workflows folder is picked up as it is written.
+    let flow = "title = \"Ship it\"\ninput = { version = \"string\" }\n\n[[trigger]]\nwebhook = true\n\n[[step]]\nid = \"ok\"\nask = \"Ship {{input.version}}?\"\nchoices = [\"Ship\", \"Hold\"]\n\n[[step]]\nid = \"say\"\nrun = \"echo shipped {{input.version}}\"\n";
+    let dir = h.data.path().join("workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ship.toml"), flow).unwrap();
+    std::fs::write(dir.join("broken.toml"), "nope = 1").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let list = loop {
+        let list = h.json("workflow list", 0);
+        if list.as_array().unwrap().len() == 2 {
+            break list;
+        }
+        assert!(std::time::Instant::now() < deadline, "the files were never read: {list}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(list[0]["error"].as_str().unwrap().contains("nope"), "{list}");
+    assert_eq!(list[1]["title"], "Ship it");
+    assert_eq!(list[1]["steps"], json!(["ok", "say"]));
+    assert!(list[1]["hook"].as_str().unwrap().contains("/hooks/w/"));
+    assert_eq!(h.json("workflow hooks", 0).as_array().unwrap().len(), 1);
+
+    // Missing input is refused; a key makes a second start return the first run.
+    assert!(h.json("workflow start ship", 1)["message"].as_str().unwrap().contains("version"));
+    let started = h.json("workflow start ship --input version=3.1 --key v3.1 --wait --timeout 10s", 0);
+    assert_eq!(started["status"], "waiting");
+    assert_eq!(started["question"]["title"], "Ship 3.1?");
+    let id = started["id"].as_str().unwrap().to_owned();
+    let again = h.json("workflow start ship --input version=3.1 --key v3.1", 0);
+    assert_eq!(again["id"], id.as_str());
+    assert_eq!(h.json("workflow questions", 0).as_array().unwrap().len(), 1);
+    assert_eq!(h.json("workflow runs --status needs-you", 0).as_array().unwrap().len(), 1);
+
+    // A wrong answer is refused; the right one finishes the run.
+    assert!(h.json(&format!("workflow answer {id} maybe"), 1)["message"].as_str().unwrap().contains("Ship, Hold"));
+    h.json(&format!("workflow answer {id} Ship"), 0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let shown = loop {
+        let shown = h.json(&format!("workflow show {id}"), 0);
+        if shown["status"] != "running" {
+            break shown;
+        }
+        assert!(std::time::Instant::now() < deadline, "{shown}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(shown["status"], "succeeded", "{shown}");
+    assert!(shown["steps"][1]["output"]["stdout"].as_str().unwrap().contains("shipped 3.1"));
+
+    // Cancelling a waiting run.
+    let other = h.json("workflow start ship --input version=4", 0);
+    let other = other["id"].as_str().unwrap().to_owned();
+    assert_eq!(h.json(&format!("workflow cancel {other} --reason later"), 0)["cancelled"], true);
+    assert_eq!(h.json(&format!("workflow show {other}"), 0)["detail"], "later");
+    assert_eq!(h.json("workflow show wfr_nothing", 4)["code"], "not_found");
+}
+
+#[test]
 fn automations_are_created_run_paused_and_deleted_from_the_command_line() {
     let h = Harness::new();
     h.add_project();
@@ -586,6 +645,25 @@ fn automations_are_created_run_paused_and_deleted_from_the_command_line() {
     assert_eq!(triage["paused"], true);
     assert_eq!(triage["agent"]["access"], "readonly", "the recipe's own access");
     assert_eq!(triage["recipe"], "triage-issues");
+
+    // A webhook with a signature check, a filter and a dedupe key; its
+    // address rotates.
+    let hook = h.json(
+        "automation create \"Triage {{body.issue.number}}\" --name Hook --target project --on webhook --secret s3 --filter \"body.action=opened;body.draft!=true\" --dedupe \"{{headers.x-github-delivery}}\"",
+        0,
+    );
+    let first = hook["triggers"][0].as_str().unwrap().to_owned();
+    assert!(first.starts_with("webhook http://") && first.contains("/hooks/"), "{first}");
+    assert_eq!(h.json("automation deliveries Hook", 0), json!([]));
+    let rotated = h.json("automation rotate-hook Hook", 0);
+    assert!(rotated["url"].as_str().unwrap().contains("/hooks/"), "{rotated}");
+    assert_ne!(format!("webhook {}", rotated["url"].as_str().unwrap()), first);
+    assert_eq!(h.json("automation rotate-hook Standup", 2)["code"], "usage");
+    assert_eq!(h.json("automation delete Hook", 0)["deleted"], true);
+    // Once, at a local time.
+    let once = h.json("automation create later --name Later --target project --at \"2999-01-01 09:00\"", 0);
+    assert!(once["triggers"][0].as_str().unwrap().starts_with("once "), "{once}");
+    assert_eq!(h.json("automation delete Later", 0)["deleted"], true);
 
     // Pause, resume, delete.
     assert_eq!(h.json(&format!("automation pause {id}"), 0)["paused"], true);

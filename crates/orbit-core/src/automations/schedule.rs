@@ -30,6 +30,8 @@ const ANCHOR_DAYS: i64 = 19_723;
 pub enum Schedule {
     Calendar { matcher: Box<Matcher>, tz: TimeZone },
     Interval { every_ms: u64 },
+    /// One run at this instant (Unix ms).
+    Once { at_ms: u64 },
 }
 
 impl Schedule {
@@ -44,7 +46,13 @@ impl Schedule {
                 }
                 Schedule::Interval { every_ms: *minutes as u64 * MINUTE_MS }
             }
-            Trigger::Event(_) => return Ok(None),
+            Trigger::Once { at_ms } => {
+                if *at_ms == 0 {
+                    return Err("Pick when it runs.".into());
+                }
+                Schedule::Once { at_ms: *at_ms }
+            }
+            Trigger::Event(_) | Trigger::Webhook(_) => return Ok(None),
         }))
     }
 
@@ -54,6 +62,7 @@ impl Schedule {
         match self {
             Schedule::Interval { every_ms } => Some(after_ms + every_ms),
             Schedule::Calendar { matcher, tz } => matcher.next_after(tz, after_ms),
+            Schedule::Once { at_ms } => (*at_ms > after_ms).then_some(*at_ms),
         }
     }
 
@@ -78,6 +87,10 @@ impl Schedule {
         match self {
             Schedule::Interval { every_ms } => describe_minutes(every_ms / MINUTE_MS),
             Schedule::Calendar { matcher, .. } => matcher.describe(),
+            Schedule::Once { at_ms } => {
+                let (date, time) = local_date_time(&TimeZone::system(), *at_ms);
+                format!("once, {date} {time}")
+            }
         }
     }
 
@@ -86,6 +99,8 @@ impl Schedule {
     pub fn min_gap_ms(&self) -> u64 {
         match self {
             Schedule::Interval { every_ms } => *every_ms,
+            // No jitter: the user picked the minute.
+            Schedule::Once { .. } => 0,
             Schedule::Calendar { matcher, .. } => {
                 if matcher.minutes.count_ones() > 1 || matcher.hours.count_ones() > 1 {
                     MINUTE_MS
@@ -100,7 +115,7 @@ impl Schedule {
     pub fn zone(&self) -> Option<&TimeZone> {
         match self {
             Schedule::Calendar { tz, .. } => Some(tz),
-            Schedule::Interval { .. } => None,
+            Schedule::Interval { .. } | Schedule::Once { .. } => None,
         }
     }
 }
@@ -819,9 +834,30 @@ pub fn local_date_time(tz: &TimeZone, ms: u64) -> (String, String) {
     )
 }
 
+/// The instant a local `YYYY-MM-DD` date at `hour:minute` names in `tz`
+/// (a time in the spring-forward gap moves after it).
+pub fn local_ms(tz: &TimeZone, date: &str, hour: u32, minute: u32) -> Option<u64> {
+    let mut parts = date.trim().split('-');
+    let y: i16 = parts.next()?.trim().parse().ok()?;
+    let m: i8 = parts.next()?.trim().parse().ok()?;
+    let d: i8 = parts.next()?.trim().parse().ok()?;
+    let dt = DateTime::new(y, m, d, hour as i8, minute as i8, 0, 0).ok()?;
+    let ts = tz.to_ambiguous_timestamp(dt).compatible().ok()?;
+    u64::try_from(ts.as_millisecond()).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_dates_round_trip() {
+        let tz = TimeZone::get("Europe/London").unwrap();
+        let ms = local_ms(&tz, "2026-12-24", 9, 30).unwrap();
+        assert_eq!(local_date_time(&tz, ms), ("2026-12-24".to_owned(), "09:30".to_owned()));
+        assert_eq!(local_ms(&tz, "2026-02-30", 9, 0), None);
+        assert_eq!(local_ms(&tz, "tomorrow", 9, 0), None);
+    }
 
     fn at(tz: &str, y: i16, mo: i8, d: i8, h: i8, mi: i8) -> u64 {
         let dt = DateTime::new(y, mo, d, h, mi, 0, 0).unwrap();

@@ -17,5 +17,6 @@ pub mod store;
 pub mod teams;
 pub mod terminal;
 pub mod usage;
+pub mod workflows;
 
 pub use engine::{EngineHandle, EngineOptions, Subscribed};

@@ -2,11 +2,13 @@
 //! the recipe gallery, and the store's records. The engine side is
 //! `engine/automations.rs`.
 
+pub mod listener;
 pub mod recipes;
 pub mod records;
 pub mod schedule;
 pub mod scheduler;
 pub mod template;
+pub mod webhook;
 
 use orbit_proto::*;
 
@@ -33,11 +35,16 @@ pub fn validate(spec: &AutomationSpec) -> Result<(), String> {
             Trigger::Event(EventTrigger::WatchPr { number: 0 }) => {
                 return Err("Say which pull request to watch.".into());
             }
+            Trigger::Webhook(hook) => webhook::validate(hook)?,
             _ if spec.project.is_none() && needs_forge(trigger) => {
                 return Err("Pull request, issue and branch events need a project.".into());
             }
             _ => {}
         }
+    }
+    let hooked = spec.triggers.iter().any(|t| matches!(t, Trigger::Webhook(_)));
+    if !hooked && webhook::uses_request(&spec.prompt) {
+        return Err("Only a webhook automation's prompt can use the request's fields, such as {{body.action}}.".into());
     }
     if matches!(spec.target, RunTarget::Worktree | RunTarget::PullRequest) && spec.project.is_none() {
         return Err("A worktree needs a project: pick one.".into());
@@ -60,6 +67,8 @@ pub fn needs_forge(trigger: &Trigger) -> bool {
                 | EventTrigger::IssueLabeled { .. }
                 | EventTrigger::BranchPushed { .. }
                 | EventTrigger::WatchPr { .. }
+                | EventTrigger::IssueOpened
+                | EventTrigger::PrOpened
         )
     )
 }
@@ -86,7 +95,10 @@ pub fn describe(trigger: &Trigger) -> String {
             }
             EventTrigger::WatchPr { number: 0 } => "watching a pull request until it merges".into(),
             EventTrigger::WatchPr { number } => format!("watching #{number} until it merges"),
+            EventTrigger::IssueOpened => "on new issues".into(),
+            EventTrigger::PrOpened => "on new pull requests".into(),
         },
+        Trigger::Webhook(_) => "on a webhook".into(),
         other => match schedule::Schedule::of(other) {
             Ok(Some(s)) => s.describe(),
             Ok(None) => String::new(),

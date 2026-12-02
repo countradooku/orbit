@@ -86,6 +86,8 @@ pub fn trigger_text(state: &ClientState, trigger: &Trigger) -> String {
             m if m % 60 == 0 => format!("every {}h", m / 60),
             m => format!("every {m}m"),
         },
+        Trigger::Once { at_ms } => format!("once {}", ago_or_in(*at_ms)),
+        Trigger::Webhook(hook) => format!("webhook {}", hook_url(&hook.token)),
         Trigger::Event(event) => match event {
             EventTrigger::ChecksFailed { mine: true } => "when checks fail on my pull requests".into(),
             EventTrigger::ChecksFailed { mine: false } => "when checks fail on a pull request".into(),
@@ -93,6 +95,8 @@ pub fn trigger_text(state: &ClientState, trigger: &Trigger) -> String {
             EventTrigger::IssueLabeled { label } => format!("on new issues labeled {label}"),
             EventTrigger::BranchPushed { branch } => format!("when {branch} is pushed"),
             EventTrigger::WatchPr { number } => format!("watching #{number} until it merges"),
+            EventTrigger::IssueOpened => "on new issues".into(),
+            EventTrigger::PrOpened => "on new pull requests".into(),
             EventTrigger::Finished { source, when } => {
                 let name = match source {
                     ChainSource::Automation(id) => {
@@ -111,6 +115,86 @@ pub fn trigger_text(state: &ClientState, trigger: &Trigger) -> String {
             }
         },
     }
+}
+
+/// A hook's address on this host's webhook listener.
+pub fn hook_url(token: &str) -> String {
+    let addr = std::env::var("ORBIT_WEBHOOK_ADDR").unwrap_or_else(|_| format!("127.0.0.1:{}", orbit_proto::WEBHOOK_PORT));
+    format!("http://{addr}/hooks/{token}")
+}
+
+fn delivery_json(d: &WebhookDelivery) -> Value {
+    let detail = match &d.outcome {
+        DeliveryOutcome::Filtered(why) | DeliveryOutcome::Refused(why) => Some(why.clone()),
+        _ => None,
+    };
+    json!({
+        "id": d.id.to_string(),
+        "received_ms": d.received_ms,
+        "outcome": d.outcome.label(),
+        "detail": detail,
+        "http_status": d.outcome.http_status(),
+        "run": d.run.map(|r| r.to_string()),
+        "summary": d.summary,
+    })
+}
+
+fn deliveries_text(list: &[WebhookDelivery]) -> String {
+    if list.is_empty() {
+        return "No deliveries yet.".into();
+    }
+    let mut out = String::new();
+    for d in list {
+        let _ = write!(out, "{}  {:<12}", ago_or_in(d.received_ms), d.outcome.label());
+        if let DeliveryOutcome::Filtered(why) | DeliveryOutcome::Refused(why) = &d.outcome {
+            let _ = write!(out, " {why}");
+        }
+        if let Some(run) = d.run {
+            let _ = write!(out, " {run}");
+        }
+        let _ = writeln!(out, "\n    {}", crate::json::one_line(&d.summary, 110));
+    }
+    out.trim_end().to_owned()
+}
+
+/// `--filter`: `path=value`, `path!=value`, `path^=prefix`, `path~a,b`,
+/// `path?`; several separated by `;`.
+fn filters(text: &str) -> Result<Vec<WebhookFilter>, CliError> {
+    let mut out = Vec::new();
+    for part in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let filter = if let Some(path) = part.strip_suffix('?') {
+            WebhookFilter { path: path.trim().into(), op: FilterOp::Exists, value: String::new() }
+        } else if let Some((path, value)) = part.split_once("!=") {
+            WebhookFilter { path: path.trim().into(), op: FilterOp::NotEquals, value: value.trim().into() }
+        } else if let Some((path, value)) = part.split_once("^=") {
+            WebhookFilter { path: path.trim().into(), op: FilterOp::StartsWith, value: value.trim().into() }
+        } else if let Some((path, value)) = part.split_once('~') {
+            WebhookFilter { path: path.trim().into(), op: FilterOp::In, value: value.trim().into() }
+        } else if let Some((path, value)) = part.split_once('=') {
+            WebhookFilter { path: path.trim().into(), op: FilterOp::Equals, value: value.trim().into() }
+        } else {
+            return Err(CliError::usage(format!("“{part}” isn't a filter: write it as field=value.")));
+        };
+        out.push(filter);
+    }
+    Ok(out)
+}
+
+/// `2026-12-24 09:00` (or with a `T`, seconds or a zone) in this computer's
+/// time zone, as Unix ms.
+fn local_time(text: &str) -> Result<u64, CliError> {
+    let text = text.trim();
+    if let Ok(ts) = text.parse::<jiff::Timestamp>() {
+        return Ok(ts.as_millisecond().max(0) as u64);
+    }
+    let civil = text.replace(' ', "T");
+    let dt: jiff::civil::DateTime = civil
+        .parse()
+        .map_err(|_| CliError::usage(format!("“{text}” isn't a time: write it as 2026-12-24 09:00.")))?;
+    let at = jiff::tz::TimeZone::system()
+        .to_timestamp(dt)
+        .map_err(|_| CliError::usage(format!("“{text}” doesn't exist in this time zone.")))?;
+    Ok(at.as_millisecond().max(0) as u64)
 }
 
 fn status_text(status: &RunStatus) -> String {
@@ -180,6 +264,7 @@ pub fn automation_json(state: &ClientState, a: &Automation) -> Value {
         RunTarget::Project => json!("project"),
         RunTarget::PullRequest => json!("pr"),
         RunTarget::Thread(t) => json!({"thread": t.to_string()}),
+        RunTarget::FreshSession(t) => json!({"thread": t.to_string(), "fresh_session": true}),
     };
     let last = state.runs(a.id).first();
     json!({
@@ -352,6 +437,38 @@ pub async fn run(ctx: &Ctx, conn: &Conn, path: &[&str], args: &Map<String, Value
             };
             Ok(Outcome::ok(json!(runs.iter().map(run_json).collect::<Vec<_>>()), history_text(&runs)))
         }
+        ["automation", "deliveries"] => {
+            let id = pick(args)?;
+            let limit = int(args, "limit").unwrap_or(20) as u32;
+            let Reply::Automation(AutomationReply::Deliveries(list)) = call(conn, AutomationCommand::Deliveries { id, limit }).await? else {
+                return Err(unexpected());
+            };
+            Ok(Outcome::ok(json!(list.iter().map(delivery_json).collect::<Vec<_>>()), deliveries_text(&list)))
+        }
+        ["automation", "rotate-hook"] => {
+            let id = pick(args)?;
+            let index = {
+                let state = conn.state();
+                let a = state.automation(id).ok_or_else(|| CliError::not_found("That automation is gone."))?;
+                a.spec.triggers.iter().position(|t| matches!(t, Trigger::Webhook(_)))
+            };
+            let trigger = index.ok_or_else(|| CliError::usage("That automation has no webhook."))? as u32;
+            call(conn, AutomationCommand::RotateToken { id, trigger }).await?;
+            let mut changes = conn.changes();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let url = conn.state().automation(id).and_then(|a| match a.spec.triggers.get(trigger as usize) {
+                    Some(Trigger::Webhook(h)) => Some(hook_url(&h.token)),
+                    _ => None,
+                });
+                if let Some(url) = url {
+                    return Ok(Outcome::ok(json!({"id": id.to_string(), "url": url}), format!("New address: {url}")));
+                }
+                if tokio::time::timeout_at(deadline, changes.changed()).await.is_err() {
+                    return Ok(Outcome::ok(json!({"id": id.to_string()}), "Rotated.".to_owned()));
+                }
+            }
+        }
         _ => Err(CliError::usage("Unknown automation command.")),
     }
 }
@@ -449,7 +566,25 @@ async fn create(ctx: &Ctx, conn: &Conn, args: &Map<String, Value>) -> Result<Out
         let minutes = duration(every)?.map(|d| d.as_secs().div_ceil(60) as u32).unwrap_or(0);
         triggers.push(Trigger::Interval { minutes });
     }
-    if let Some(on) = s(args, "on") {
+    if let Some(at) = s(args, "at") {
+        triggers.push(Trigger::Once { at_ms: local_time(at)? });
+    }
+    if let Some(on) = s(args, "on")
+        && on == "webhook"
+    {
+        let window = duration(s(args, "coalesce-window").unwrap_or("2m"))?.map(|d| d.as_secs() as u32).unwrap_or(0);
+        triggers.push(Trigger::Webhook(Box::new(WebhookTrigger {
+            token: String::new(),
+            secret: s(args, "secret").unwrap_or_default().to_owned(),
+            signature_header: s(args, "signature-header").unwrap_or_default().to_owned(),
+            signature_prefix: s(args, "signature-prefix").unwrap_or(if given("secret") { "sha256=" } else { "" }).to_owned(),
+            signature_base64: false,
+            filters: filters(s(args, "filter").unwrap_or_default())?,
+            dedupe_key: s(args, "dedupe").unwrap_or_default().to_owned(),
+            coalesce_key: s(args, "coalesce").unwrap_or_default().to_owned(),
+            coalesce_seconds: window,
+        })));
+    } else if let Some(on) = s(args, "on") {
         let need = |name: &str| s(args, name).map(str::to_owned).ok_or_else(|| CliError::usage(format!("--on {on} needs --{name}.")));
         let event = match on {
             "checks-failed" => EventTrigger::ChecksFailed { mine: false },
@@ -460,6 +595,8 @@ async fn create(ctx: &Ctx, conn: &Conn, args: &Map<String, Value>) -> Result<Out
             "watch-pr" => EventTrigger::WatchPr {
                 number: int(args, "pr").ok_or_else(|| CliError::usage("--on watch-pr needs --pr."))?,
             },
+            "new-issue" => EventTrigger::IssueOpened,
+            "new-pr" => EventTrigger::PrOpened,
             "after" => EventTrigger::Finished {
                 source: ChainSource::Automation(after.ok_or_else(|| CliError::usage("--on after needs --after."))?),
                 when: match s(args, "when").unwrap_or("succeeded") {
@@ -489,10 +626,10 @@ async fn create(ctx: &Ctx, conn: &Conn, args: &Map<String, Value>) -> Result<Out
         }
     }
     if spec.triggers.is_empty() {
-        return Err(CliError::usage("Say when it runs: --cron, --rule, --every or --on."));
+        return Err(CliError::usage("Say when it runs: --cron, --rule, --every, --at or --on."));
     }
     if let Some(thread) = thread {
-        spec.target = RunTarget::Thread(thread);
+        spec.target = if given("fresh-session") { RunTarget::FreshSession(thread) } else { RunTarget::Thread(thread) };
     } else if s(args, "recipe").is_none() || given("target") {
         spec.target = match s(args, "target").unwrap_or("worktree") {
             "project" => RunTarget::Project,
@@ -548,7 +685,12 @@ async fn create(ctx: &Ctx, conn: &Conn, args: &Map<String, Value>) -> Result<Out
             let state = conn.state();
             if let Some(a) = state.automation(id) {
                 let value = automation_json(&state, a);
+                let hook = a.spec.triggers.iter().find_map(|t| match t {
+                    Trigger::Webhook(h) => Some(hook_url(&h.token)),
+                    _ => None,
+                });
                 let when = match a.next_run_ms() {
+                    _ if hook.is_some() => format!("Its webhook: {}", hook.unwrap_or_default()),
                     Some(next) => format!("First run {}.", ago_or_in(next)),
                     None if a.paused => "It is paused.".to_owned(),
                     None => "It runs when its event happens.".to_owned(),

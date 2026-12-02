@@ -371,6 +371,7 @@ async fn run(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Value>, out
         ["terminal", "run"] => terminal_run(ctx, conn, args, out).await,
         ["pr", _] | ["issue", _] | ["ship"] => crate::forge::run(ctx, conn, spec.path, args).await,
         ["automation", _] => crate::automation::run(ctx, conn, spec.path, args).await,
+        ["workflow", _] => crate::workflow::run(ctx, conn, spec.path, args).await,
         ["bot", _] => crate::bot::run(ctx, conn, spec.path, args).await,
         ["pair"] => crate::pair::run(ctx, conn, args, out).await,
         ["team", _] | ["race"] => crate::teams::run(ctx, conn, spec.path, args).await,

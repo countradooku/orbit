@@ -23,6 +23,7 @@ pub mod service;
 pub mod spec;
 pub mod teams;
 pub mod usage;
+pub mod workflow;
 
 use std::io::Write;
 

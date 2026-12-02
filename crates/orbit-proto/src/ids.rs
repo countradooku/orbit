@@ -97,6 +97,10 @@ id_type!(/// A scheduled or event-triggered agent run setup.
     AutomationId, "aut");
 id_type!(/// One run of an automation.
     RunId, "run");
+id_type!(/// A request to an automation's webhook.
+    DeliveryId, "dlv");
+id_type!(/// One run of a workflow.
+    WorkflowRunId, "wfr");
 id_type!(/// An agent team: an architect thread and its workers.
     TeamId, "team");
 id_type!(/// A race: one prompt run by several candidates side by side.

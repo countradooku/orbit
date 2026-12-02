@@ -36,6 +36,7 @@ pub mod teams;
 pub mod threads;
 pub mod usage;
 pub mod wire;
+pub mod workflow;
 pub mod workspace;
 
 pub use automation::*;
@@ -63,6 +64,7 @@ pub use teams::*;
 pub use threads::*;
 pub use usage::*;
 pub use wire::*;
+pub use workflow::*;
 pub use workspace::*;
 
 /// Bumped on any incompatible wire change. Clients and servers refuse to talk

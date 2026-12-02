@@ -9,12 +9,16 @@ use orbit_proto::*;
 pub const KEEP_RUNS: usize = 100;
 /// Runs per automation in a client snapshot.
 pub const SNAPSHOT_RUNS: usize = 20;
+/// Webhook deliveries kept per automation.
+pub const KEEP_DELIVERIES: usize = 200;
 
 #[derive(Default)]
 pub struct Records {
     automations: HashMap<AutomationId, Automation>,
     /// Oldest first.
     runs: HashMap<AutomationId, VecDeque<AutomationRun>>,
+    /// Webhook deliveries, oldest first.
+    deliveries: HashMap<AutomationId, VecDeque<WebhookDelivery>>,
 }
 
 impl Records {
@@ -27,7 +31,14 @@ impl Records {
     }
 
     pub fn len(&self) -> usize {
-        self.automations.len() + self.runs.values().map(VecDeque::len).sum::<usize>()
+        self.automations.len()
+            + self.runs.values().map(VecDeque::len).sum::<usize>()
+            + self.deliveries.values().map(VecDeque::len).sum::<usize>()
+    }
+
+    /// An automation's webhook deliveries, newest first.
+    pub fn deliveries(&self, id: AutomationId) -> impl Iterator<Item = &WebhookDelivery> {
+        self.deliveries.get(&id).into_iter().flat_map(|d| d.iter().rev())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -60,6 +71,23 @@ impl Records {
             Event::AutomationRemoved(id) => {
                 self.automations.remove(&id);
                 self.runs.remove(&id);
+                self.deliveries.remove(&id);
+            }
+            Event::WebhookDelivery(delivery) => {
+                if !self.automations.contains_key(&delivery.automation) {
+                    return;
+                }
+                observe_raw_id(delivery.id.0);
+                let list = self.deliveries.entry(delivery.automation).or_default();
+                match list.iter_mut().rev().find(|d| d.id == delivery.id) {
+                    Some(slot) => *slot = *delivery,
+                    None => {
+                        list.push_back(*delivery);
+                        while list.len() > KEEP_DELIVERIES {
+                            list.pop_front();
+                        }
+                    }
+                }
             }
             Event::AutomationRun(run) => {
                 if !self.automations.contains_key(&run.automation) {
@@ -90,6 +118,11 @@ impl Records {
         for runs in self.runs.values() {
             for run in runs {
                 out.push(Envelope { seq, event: Event::AutomationRun(Box::new(run.clone())) });
+            }
+        }
+        for list in self.deliveries.values() {
+            for delivery in list {
+                out.push(Envelope { seq, event: Event::WebhookDelivery(Box::new(delivery.clone())) });
             }
         }
         out

@@ -205,6 +205,8 @@ pub struct Changes {
     pub terminal_processes: Vec<TermId>,
     /// Thread preferences, tags or the arranged order changed.
     pub threads_state: bool,
+    /// A workflow file or run changed.
+    pub workflows: bool,
 }
 
 impl Changes {
@@ -241,6 +243,7 @@ impl Changes {
             && self.clones.is_empty()
             && self.terminal_processes.is_empty()
             && !self.threads_state
+            && !self.workflows
     }
 
     /// The shell (sidebar, inbox, fleet) needs a render.
@@ -265,6 +268,8 @@ impl Changes {
 
 /// Runs kept per automation on the client.
 const KEEP_AUTOMATION_RUNS: usize = 50;
+/// Finished workflow runs kept on the client (open ones are all kept).
+const KEEP_WORKFLOW_RUNS: usize = 200;
 
 #[derive(Default)]
 pub struct ClientState {
@@ -332,6 +337,14 @@ pub struct ClientState {
     /// Pages of earlier turns being fetched, held like `fetching` but only
     /// for events about turns not loaded yet (see `try_prepend`).
     paging: HashMap<ThreadId, Fetch>,
+    /// Webhook deliveries received since this client connected, newest
+    /// first, per automation; older ones are read with
+    /// `AutomationCommand::Deliveries`.
+    pub webhook_deliveries: HashMap<AutomationId, Vec<WebhookDelivery>>,
+    /// The workflow files.
+    pub workflows: Vec<WorkflowDef>,
+    /// Open workflow runs and the newest finished ones, newest first.
+    pub workflow_runs: Vec<WorkflowRun>,
 }
 
 #[derive(Default)]
@@ -485,6 +498,15 @@ impl ClientState {
     /// What a new thread in `project` starts with: its project's agent and
     /// access level, else the last used agent at Settings › Agents' level
     /// (see [`orbit_proto::new_thread_config`]).
+    pub fn workflow_run(&self, id: WorkflowRunId) -> Option<&WorkflowRun> {
+        self.workflow_runs.iter().find(|r| r.id == id)
+    }
+
+    /// Workflow runs waiting for an answer or paused.
+    pub fn workflows_needing_you(&self) -> usize {
+        self.workflow_runs.iter().filter(|r| r.status.needs_you()).count()
+    }
+
     pub fn new_thread_config(&self, project: Option<ProjectId>) -> ThreadConfig {
         orbit_proto::new_thread_config(
             &self.defaults,
@@ -583,6 +605,8 @@ impl ClientState {
                     self.quota = *snapshot.quota;
                     self.plugins = *snapshot.plugins;
                     self.threads_state = *snapshot.threads_state;
+                    self.workflows = snapshot.workflows;
+                    self.workflow_runs = snapshot.workflow_runs;
                     self.live_usage.clear();
                     // Open timelines may be stale; the UI refetches them.
                     self.timelines.clear();
@@ -824,6 +848,7 @@ impl ClientState {
             Event::AutomationRemoved(id) => {
                 self.automations.retain(|a| a.id != id);
                 self.automation_runs.remove(&id);
+                self.webhook_deliveries.remove(&id);
                 changes.automations = true;
             }
             Event::AutomationRun(run) => {
@@ -836,6 +861,37 @@ impl ClientState {
                     }
                 }
                 changes.automations = true;
+            }
+            // The delivery log is read on demand
+            // (`AutomationCommand::Deliveries`); this says it grew.
+            Event::WebhookDelivery(delivery) => {
+                let list = self.webhook_deliveries.entry(delivery.automation).or_default();
+                list.retain(|d| d.id != delivery.id);
+                list.insert(0, *delivery);
+                list.truncate(KEEP_AUTOMATION_RUNS);
+                changes.automations = true;
+            }
+            Event::WorkflowRun(run) => {
+                match self.workflow_runs.iter_mut().find(|r| r.id == run.id) {
+                    Some(slot) => *slot = *run,
+                    None => {
+                        let at = self.workflow_runs.iter().position(|r| r.id < run.id).unwrap_or(self.workflow_runs.len());
+                        self.workflow_runs.insert(at, *run);
+                    }
+                }
+                let mut finished = 0;
+                self.workflow_runs.retain(|r| {
+                    if r.status.is_open() {
+                        return true;
+                    }
+                    finished += 1;
+                    finished <= KEEP_WORKFLOW_RUNS
+                });
+                changes.workflows = true;
+            }
+            Event::WorkflowDefs(defs) => {
+                self.workflows = defs;
+                changes.workflows = true;
             }
         }
     }

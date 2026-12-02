@@ -15,6 +15,7 @@ use crate::status::*;
 use crate::teams::*;
 use crate::workspace::*;
 use crate::usage::*;
+use crate::workflow::*;
 
 /// Client → engine.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -85,6 +86,10 @@ pub struct Snapshot {
     /// Thread lifecycle and sidebar state (see [`crate::threads`]). Boxed
     /// like `settings`.
     pub threads_state: Box<crate::threads::ThreadsState>,
+    /// The workflow files (see [`crate::workflow`]).
+    pub workflows: Vec<WorkflowDef>,
+    /// Open workflow runs and the newest finished ones, newest first.
+    pub workflow_runs: Vec<WorkflowRun>,
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -192,6 +197,14 @@ pub enum Event {
     /// changed (see [`crate::threads`]). Ephemeral; the latest state is in
     /// the snapshot.
     Threads(Box<crate::threads::ThreadsState>),
+    /// A request reached an automation's webhook (see
+    /// [`AutomationCommand::Deliveries`]).
+    WebhookDelivery(Box<WebhookDelivery>),
+    /// A workflow run started or advanced (the whole record).
+    WorkflowRun(Box<WorkflowRun>),
+    /// The workflow files were read again. Ephemeral; the latest list is in
+    /// the snapshot.
+    WorkflowDefs(Vec<WorkflowDef>),
 }
 
 impl Event {
@@ -223,6 +236,7 @@ impl Event {
                 | Event::CloneProgress(_)
                 | Event::TerminalProcess { .. }
                 | Event::Threads(_)
+                | Event::WorkflowDefs(_)
         )
     }
 }
@@ -513,6 +527,8 @@ pub enum Command {
     /// the thread goes back to the session it had, and the notice goes.
     /// Refused once a message started the fresh session.
     KeepSession { thread: ThreadId },
+    /// [`WorkflowCommand`]. Replies [`Reply::Workflow`] or `Done`.
+    Workflow(WorkflowCommand),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -770,6 +786,7 @@ pub enum Reply {
     Threads(Box<crate::threads::ThreadsState>),
     /// Scratch folders found or cleaned ([`MaintenanceCommand::ScratchFolders`]).
     ScratchFolders(Box<ScratchReport>),
+    Workflow(WorkflowReply),
 }
 
 /// A local merge of a thread's branch, previewed or done.
@@ -959,10 +976,19 @@ mod tests {
                 triggers: vec![
                     Trigger::Cron { expr: "0 2 * * *".into(), tz: "Europe/Bucharest".into() },
                     Trigger::Event(EventTrigger::ChecksFailed { mine: true }),
+                    Trigger::Once { at_ms: 99 },
+                    Trigger::Event(EventTrigger::PrOpened),
+                    Trigger::Webhook(Box::new(WebhookTrigger {
+                        token: "t".into(),
+                        filters: vec![WebhookFilter { path: "body.a".into(), op: FilterOp::In, value: "x,y".into() }],
+                        coalesce_seconds: 60,
+                        ..Default::default()
+                    })),
                 ],
+                target: RunTarget::FreshSession(ThreadId(2)),
                 ..Default::default()
             },
-            state: AutomationState { next_ms: vec![42, 0], ..Default::default() },
+            state: AutomationState { next_ms: vec![42, 0, 99, 0, 0], ..Default::default() },
             ..Default::default()
         };
         let run = AutomationRun {
@@ -975,6 +1001,13 @@ mod tests {
             Event::AutomationUpserted(Box::new(automation)),
             Event::AutomationRun(Box::new(run)),
             Event::AutomationRemoved(AutomationId(3)),
+            Event::WebhookDelivery(Box::new(WebhookDelivery {
+                id: DeliveryId(5),
+                automation: AutomationId(3),
+                outcome: DeliveryOutcome::Filtered("Filter 1".into()),
+                run: Some(RunId(4)),
+                ..Default::default()
+            })),
         ] {
             assert!(event.is_durable());
             let env = Envelope { seq: 1, event };

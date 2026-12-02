@@ -2,7 +2,7 @@
 //! 9:00") that become a recurrence rule, plus cron and rule text for experts.
 //! Pure, so it is tested without a window.
 
-use orbit_core::automations::schedule::Schedule;
+use orbit_core::automations::schedule::{self, Schedule};
 use orbit_proto::Trigger;
 
 /// How often, as the builder offers it.
@@ -18,16 +18,19 @@ pub enum Repeat {
     Interval,
     Cron,
     Rule,
+    /// One run, at a date and time.
+    Once,
 }
 
 impl Repeat {
-    pub const MENU: [Repeat; 9] = [
+    pub const MENU: [Repeat; 10] = [
         Repeat::Hourly,
         Repeat::Daily,
         Repeat::Weekdays,
         Repeat::Weekly,
         Repeat::Monthly,
         Repeat::Interval,
+        Repeat::Once,
         Repeat::Cron,
         Repeat::Rule,
         Repeat::Never,
@@ -44,6 +47,7 @@ impl Repeat {
             Repeat::Interval => "At an interval",
             Repeat::Cron => "Cron expression",
             Repeat::Rule => "Recurrence rule",
+            Repeat::Once => "Once",
         }
     }
 }
@@ -72,6 +76,8 @@ pub struct Builder {
     pub rule: String,
     /// IANA zone; empty is the computer's.
     pub tz: String,
+    /// Once: `2026-12-24`.
+    pub date: String,
 }
 
 impl Default for Builder {
@@ -87,6 +93,7 @@ impl Default for Builder {
             cron: "0 9 * * 1-5".into(),
             rule: "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0".into(),
             tz: String::new(),
+            date: String::new(),
         }
     }
 }
@@ -125,7 +132,15 @@ impl Builder {
                     b.repeat = Repeat::Rule;
                 }
             }
-            Some(Trigger::Event(_)) => b.repeat = Repeat::Never,
+            Some(Trigger::Once { at_ms }) => {
+                b.repeat = Repeat::Once;
+                if let Ok(zone) = schedule::zone("") {
+                    let (date, time) = schedule::local_date_time(&zone, *at_ms);
+                    b.date = date;
+                    b.time = time;
+                }
+            }
+            Some(Trigger::Event(_) | Trigger::Webhook(_)) => b.repeat = Repeat::Never,
         }
         b
     }
@@ -235,6 +250,13 @@ impl Builder {
             }
             Repeat::Cron => Ok(Some(Trigger::Cron { expr: self.cron.trim().to_owned(), tz })),
             Repeat::Rule => Ok(Some(Trigger::Rule { rule: self.rule.trim().to_owned(), tz })),
+            Repeat::Once => {
+                let (h, m) = time()?;
+                let zone = schedule::zone(&tz)?;
+                let at_ms = schedule::local_ms(&zone, &self.date, h, m)
+                    .ok_or_else(|| format!("“{}” is not a date; use YYYY-MM-DD.", self.date.trim()))?;
+                Ok(Some(Trigger::Once { at_ms }))
+            }
         }
     }
 
@@ -245,7 +267,10 @@ impl Builder {
         let schedule = Schedule::of(&trigger)?.ok_or("Not a schedule.")?;
         let times = schedule.upcoming(now, count);
         if times.is_empty() {
-            return Err("This schedule never runs.".into());
+            return Err(match trigger {
+                Trigger::Once { .. } => "That time has already passed.".into(),
+                _ => "This schedule never runs.".into(),
+            });
         }
         Ok(Some((trigger, times, schedule.describe())))
     }
@@ -297,6 +322,19 @@ mod tests {
         assert!(b.preview(0, 5).unwrap_err().contains("five fields"));
         let b = Builder { repeat: Repeat::Daily, tz: "Nowhere/Land".into(), ..Builder::default() };
         assert!(b.preview(0, 5).unwrap_err().contains("time zone"));
+    }
+
+    #[test]
+    fn once_is_a_date_and_a_time() {
+        let b = Builder { repeat: Repeat::Once, date: "2026-12-24".into(), time: "9:15".into(), tz: "UTC".into(), ..Builder::default() };
+        let trigger = b.trigger().unwrap().unwrap();
+        assert_eq!(trigger, Trigger::Once { at_ms: 1_798_103_700_000 });
+        let (_, times, text) = b.preview(1_795_780_800_000, 5).unwrap().unwrap();
+        assert_eq!(times, vec![1_798_103_700_000]);
+        assert!(text.starts_with("once, "), "{text}");
+        assert!(b.preview(1_798_103_700_000, 5).unwrap_err().contains("passed"));
+        let bad = Builder { date: "soon".into(), ..b };
+        assert!(bad.trigger().unwrap_err().contains("YYYY-MM-DD"));
     }
 
     #[test]
