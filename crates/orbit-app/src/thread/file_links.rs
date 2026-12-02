@@ -11,6 +11,9 @@ use super::ThreadView;
 /// Where a link in a reply leads.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Target {
+    /// Another thread (`orbit://thread/<id>`): opened here, not through the
+    /// system.
+    Thread(orbit_proto::ThreadId),
     /// A web (or mail) address.
     Web(String),
     /// A file of the thread's folder, relative to it, with a line.
@@ -24,6 +27,9 @@ pub enum Target {
 pub fn target(link: &str, root: Option<&Path>) -> Target {
     let link = link.trim();
     let lower = link.to_ascii_lowercase();
+    if let Some(id) = lower.strip_prefix("orbit://thread/").and_then(|rest| rest.trim_end_matches('/').parse().ok()) {
+        return Target::Thread(id);
+    }
     if ["http://", "https://", "mailto:"].iter().any(|p| lower.starts_with(p)) {
         return Target::Web(link.to_owned());
     }
@@ -46,6 +52,45 @@ pub fn target(link: &str, root: Option<&Path>) -> Target {
     match root.and_then(|r| Path::new(&path).strip_prefix(r).ok()) {
         Some(rel) => Target::Workspace { path: rel.to_string_lossy().replace('\\', "/"), line },
         None => Target::Elsewhere(path),
+    }
+}
+
+/// The web and thread addresses a reply links to, in order, each once:
+/// Markdown link targets, `<…>` autolinks and bare `https://` addresses.
+pub fn reply_links(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |url: &str| {
+        let url = url.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '"']);
+        let lower = url.to_ascii_lowercase();
+        let web = ["http://", "https://", "orbit://thread/"].iter().any(|p| lower.starts_with(p));
+        if web && url.len() > 8 && !out.iter().any(|u| u == url) {
+            out.push(url.to_owned());
+        }
+    };
+    for (at, _) in text.match_indices("](") {
+        let rest = &text[at + 2..];
+        if let Some(end) = rest.find(')') {
+            push(rest[..end].split_whitespace().next().unwrap_or(""));
+        }
+    }
+    for word in text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | '`')) {
+        push(word);
+    }
+    out
+}
+
+/// A pull request's or issue's key on its host, from its address:
+/// `#12` (GitHub, Gitea, Forgejo), `!12` (a GitLab merge request).
+pub fn forge_key(url: &str) -> Option<(orbit_proto::LinkKind, String)> {
+    use orbit_proto::LinkKind;
+    let path = url.split_once("://")?.1.split(['?', '#']).next()?;
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    let number = parts.last().filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))?;
+    match parts.get(parts.len().checked_sub(2)?).copied()? {
+        "pull" | "pulls" => Some((LinkKind::PullRequest, format!("#{number}"))),
+        "merge_requests" => Some((LinkKind::PullRequest, format!("!{number}"))),
+        "issues" => Some((LinkKind::Issue, format!("#{number}"))),
+        _ => None,
     }
 }
 
@@ -83,6 +128,7 @@ impl ThreadView {
     /// Follows a link clicked in a reply.
     pub(crate) fn open_link(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
         match target(link, self.root.as_deref()) {
+            Target::Thread(id) => cx.emit(super::ThreadViewEvent::Open(id)),
             Target::Web(url) => cx.open_url(&url),
             Target::Workspace { path, line } => {
                 self.panels.files.update(cx, |files, cx| files.open_file(&path, line, window, cx));
@@ -96,7 +142,7 @@ impl ThreadView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Target, target};
+    use super::{Target, forge_key, reply_links, target};
     use std::path::Path;
 
     #[test]
@@ -109,5 +155,26 @@ mod tests {
         assert_eq!(target("/home/me/repo/README.md#L3-L9", root), Target::Workspace { path: "README.md".into(), line: Some(3) });
         assert_eq!(target("/etc/hosts", root), Target::Elsewhere("/etc/hosts".into()));
         assert_eq!(target("vscode://file/home/me/repo/a.rs", root), Target::Web("vscode://file/home/me/repo/a.rs".into()));
+        assert_eq!(target("orbit://thread/thr_1f/", root), Target::Thread(orbit_proto::ThreadId(0x1f)));
+    }
+
+    #[test]
+    fn a_reply_s_links_are_found_once_each() {
+        let text = "See [the PR](https://github.com/o/r/pull/12 \"title\") and https://github.com/o/r/pull/12, \
+                    <https://example.com/a>, also orbit://thread/thr_2 and `https://in.code/x`.";
+        assert_eq!(
+            reply_links(text),
+            vec!["https://github.com/o/r/pull/12", "https://example.com/a", "orbit://thread/thr_2", "https://in.code/x"]
+        );
+    }
+
+    #[test]
+    fn pull_requests_and_issues_are_read_from_their_addresses() {
+        use orbit_proto::LinkKind;
+        assert_eq!(forge_key("https://github.com/o/r/pull/12"), Some((LinkKind::PullRequest, "#12".into())));
+        assert_eq!(forge_key("https://github.com/o/r/pull/12/files#diff"), None);
+        assert_eq!(forge_key("https://gitlab.com/g/p/-/merge_requests/7"), Some((LinkKind::PullRequest, "!7".into())));
+        assert_eq!(forge_key("https://codeberg.org/o/r/issues/3?x=1"), Some((LinkKind::Issue, "#3".into())));
+        assert_eq!(forge_key("https://example.com/a/12"), None);
     }
 }

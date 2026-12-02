@@ -488,7 +488,13 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
                     Some(edit) => v_flex().pt_5().child(super::message_edit::render(edit, &weak, busy, cx)).into_any_element(),
                     None => {
                         let archived = thread.is_some_and(|t| t.archived);
-                        render_user(this, &weak, item, message, busy, archived, now, &theme).into_any_element()
+                        // The agent's commands and skills the message names.
+                        let commands: Vec<&str> = thread
+                            .and_then(|t| state.providers.iter().find(|p| p.serves(&t.config)))
+                            .map(|p| p.slash_commands.iter().map(|c| c.name.as_str()).collect())
+                            .unwrap_or_default();
+                        let skills = skill_spans(&message.text, &commands);
+                        render_user(this, &weak, item, message, &skills, busy, archived, now, &theme).into_any_element()
                     }
                 },
             }
@@ -788,6 +794,7 @@ fn render_user(
     weak: &WeakEntity<ThreadView>,
     item: &Item,
     message: &UserMessage,
+    skills: &[Range<usize>],
     busy: bool,
     archived: bool,
     now: u64,
@@ -798,7 +805,13 @@ fn render_user(
     let long = clipped(&text);
     let expanded = this.expanded.contains(&id);
     let hits = this.hits(id, Part::Body);
-    let body = div().child(marked(text.clone().into(), &hits, theme));
+    // Find's marks win over the skills' while it is open.
+    let body = div().child(if hits.is_empty() && !skills.is_empty() {
+        let style = HighlightStyle { color: Some(theme.primary), font_weight: Some(FontWeight::MEDIUM), ..Default::default() };
+        StyledText::new(SharedString::from(text.clone())).with_highlights(skills.iter().map(|r| (r.clone(), style)))
+    } else {
+        marked(text.clone().into(), &hits, theme)
+    });
     let author = this.authors.get(&id).cloned();
     let badge = this.steer_badges.get(&id).copied();
     v_flex()
@@ -901,6 +914,28 @@ fn render_user(
                     )
                 }),
         )
+}
+
+/// Where a message names one of the agent's commands or skills (`/review`,
+/// `$deploy`): a `/` or `$` at the start or after a space, then a name the
+/// agent offers. Byte ranges, in order.
+pub fn skill_spans(text: &str, commands: &[&str]) -> Vec<Range<usize>> {
+    if commands.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (at, c) in text.char_indices() {
+        if !(c == '/' || c == '$') || !(at == 0 || text[..at].ends_with(char::is_whitespace)) {
+            continue;
+        }
+        let rest = &text[at + 1..];
+        let len = rest.find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '-' | '_' | ':' | '.'))).unwrap_or(rest.len());
+        let name = rest[..len].trim_end_matches('.');
+        if !name.is_empty() && commands.iter().any(|c| c.trim_start_matches('/') == name) {
+            out.push(at..at + 1 + name.len());
+        }
+    }
+    out
 }
 
 /// Whether a message is long enough to clip: more than about eight lines
@@ -1131,18 +1166,21 @@ fn render_assistant(
         )
         .context_menu({
             let (weak, text) = (weak.clone(), text.clone());
-            move |menu, _, _| {
+            let links = super::file_links::reply_links(&text);
+            move |menu, _, cx| {
                 let (quote, copy, fork) = (weak.clone(), text.clone(), weak.clone());
-                menu.item(PopupMenuItem::new("Copy as Markdown").on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
-                }))
-                .item(PopupMenuItem::new("Quote in reply").on_click(move |_, window, cx| {
-                    let _ = quote.update(cx, |this, cx| this.quote_reply(id, window, cx));
-                }))
-                .separator()
-                .item(PopupMenuItem::new("Fork from here").on_click(move |_, window, cx| {
-                    let _ = fork.update(cx, |this, cx| this.fork_at(id, window, cx));
-                }))
+                let menu = menu
+                    .item(PopupMenuItem::new("Copy as Markdown").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
+                    }))
+                    .item(PopupMenuItem::new("Quote in reply").on_click(move |_, window, cx| {
+                        let _ = quote.update(cx, |this, cx| this.quote_reply(id, window, cx));
+                    }))
+                    .separator()
+                    .item(PopupMenuItem::new("Fork from here").on_click(move |_, window, cx| {
+                        let _ = fork.update(cx, |this, cx| this.fork_at(id, window, cx));
+                    }));
+                link_items(menu, &weak, &links, cx)
             }
         });
     let badge = meta.status.label();
@@ -1186,6 +1224,50 @@ fn render_assistant(
                     .child(time_label(("agent-time", id.0), id.created_ms(), now, theme)),
             )
         })
+}
+
+/// The reply's links in its menu: a pull request or issue to link to the
+/// thread (or unlink), another thread to open, any address to copy.
+fn link_items(
+    mut menu: gpui_kit::component::menu::PopupMenu,
+    weak: &WeakEntity<ThreadView>,
+    links: &[String],
+    cx: &App,
+) -> gpui_kit::component::menu::PopupMenu {
+    if links.is_empty() {
+        return menu;
+    }
+    let Some(view) = weak.upgrade() else { return menu };
+    let (app, thread) = (view.read(cx).app.clone(), view.read(cx).id);
+    let linked: Vec<String> = app.read(cx).state().threads.get(&thread).map(|t| t.links.iter().map(|l| l.url.clone()).collect()).unwrap_or_default();
+    menu = menu.separator();
+    for url in links.iter().take(8) {
+        let short: String = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest).chars().take(48).collect();
+        if let Some((kind, key)) = super::file_links::forge_key(url) {
+            let noun = if kind == LinkKind::Issue { "issue" } else { "pull request" };
+            let (app, url) = (app.clone(), url.clone());
+            menu = if linked.contains(&url) {
+                menu.item(PopupMenuItem::new(format!("Unlink {noun} {key} from this thread")).on_click(move |_, _, cx| {
+                    app.read(cx).send(Command::Forge(ForgeCommand::Unlink { thread, url: url.clone() }));
+                }))
+            } else {
+                menu.item(PopupMenuItem::new(format!("Link {noun} {key} to this thread")).on_click(move |_, _, cx| {
+                    app.read(cx).send(Command::Forge(ForgeCommand::Link { thread, target: url.clone() }));
+                }))
+            };
+        } else if let super::file_links::Target::Thread(other) = super::file_links::target(url, None) {
+            let weak = weak.clone();
+            let title = app.read(cx).state().threads.get(&other).map(|t| super::display_title(t).to_owned()).unwrap_or_else(|| short.clone());
+            menu = menu.item(PopupMenuItem::new(format!("Open thread “{title}”")).on_click(move |_, _, cx| {
+                let _ = weak.update(cx, |_, cx| cx.emit(super::ThreadViewEvent::Open(other)));
+            }));
+        }
+        let copy = url.clone();
+        menu = menu.item(PopupMenuItem::new(format!("Copy link {short}")).on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+        }));
+    }
+    menu
 }
 
 /// Languages whose code blocks offer "Paste in terminal".
@@ -1704,7 +1786,7 @@ Team mail, delivered by Orbit.";
 
     use super::{
         Author, Fold, FoldKind, Layout, Options, ReplyStatus, Row, SteerBadge, authors, build, build_with, clipped, output_peek,
-        reply_meta, splice, steer_badges, working_label, handoff_line, handoff_pending,
+        reply_meta, splice, steer_badges, working_label, handoff_line, handoff_pending, skill_spans,
     };
     use crate::prefs::ToolVisibility;
     use orbit_proto::*;
@@ -1974,6 +2056,15 @@ Team mail, delivered by Orbit.";
         assert_eq!(handoff_line(&h, true), "Context from Claude Code to Codex · 3 turns in full, 2 condensed, about 4.2K tokens · goes with your next message");
         let sent = b.user(2, "go on");
         assert!(!handoff_pending(&sent.items, &item));
+    }
+
+    #[test]
+    fn skill_names_are_found_where_the_agent_offers_them() {
+        let commands = ["review", "/deploy", "pr-comments"];
+        let text = "/review this, then $deploy. a/review and /unknown stay; /pr-comments.";
+        let spans: Vec<&str> = skill_spans(text, &commands).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(spans, vec!["/review", "$deploy", "/pr-comments"]);
+        assert!(skill_spans("/review", &[]).is_empty());
     }
 
     #[test]
