@@ -150,7 +150,10 @@ pub const CLIENTS: &[&str] = &["claude", "codex", "all"];
 pub const TASKS: &[&str] = &["title", "commit", "pr", "custom", "branch"];
 pub const PR_FILTERS: &[&str] = &["open", "mine", "merged", "closed"];
 pub const MERGE_METHODS: &[&str] = &["squash", "merge", "rebase"];
-pub const TRACKERS: &[&str] = &["github", "gitlab", "linear", "jira"];
+pub const TRACKERS: &[&str] = &["github", "gitlab", "linear", "jira", "forgejo", "azure"];
+pub const PR_STATES: &[&str] = &["ready", "draft", "closed", "open"];
+pub const REVIEW_EVENTS: &[&str] = &["comment", "approve", "request-changes"];
+pub const ISSUE_STATES: &[&str] = &["open", "closed", "all"];
 pub const PLATFORMS: &[&str] = &["telegram", "slack", "discord"];
 pub const FAILOVER_POLICIES: &[&str] = &["ask", "auto", "never"];
 pub const USAGE_GROUPS: &[&str] = &["model", "account", "project", "thread", "day"];
@@ -544,7 +547,8 @@ pub static SPECS: &[Spec] = &[
         ..spec(&["pr", "show"], "Show a pull request", &[PR, PROJECT, REFRESH])
     },
     Spec {
-        details: "Merges on the host (GitHub or GitLab), or with --auto merges once checks and reviews pass.",
+        details: "Merges on the host, pinned to the head commit it reads first (or --head) so commits pushed since are never merged unseen; with --auto merges once checks and reviews pass.",
+        tool: write("merge_pull_request", "Merge a pull request"),
         ..spec(
             &["pr", "merge"],
             "Merge a pull request",
@@ -554,8 +558,80 @@ pub static SPECS: &[Spec] = &[
                 arg("method", Kind::Choice(MERGE_METHODS), "How.").default("squash"),
                 arg("auto", Kind::Flag, "Merge when its checks and reviews pass."),
                 arg("delete-branch", Kind::Flag, "Delete the branch after merging."),
+                arg("head", Kind::Str, "Merge only if the head is still this commit; default: the head read now."),
             ],
         )
+    },
+    Spec {
+        details: "Pushes the thread's branch and opens a pull request for it (a draft with --draft), linked to the thread.",
+        tool: write("create_pull_request", "Open a pull request"),
+        examples: &["orbit pr create --title \"Faster search\" --body \"Caches the index.\" --draft"],
+        ..spec(
+            &["pr", "create"],
+            "Open a pull request for a thread's branch",
+            &[
+                arg("title", Kind::Str, "The title."),
+                arg("body", Kind::Str, "The description (Markdown)."),
+                arg("draft", Kind::Flag, "Open it as a draft."),
+                arg("base", Kind::Str, "The branch to merge into; default: the repository's default."),
+                LINK_THREAD,
+            ],
+        )
+    },
+    Spec {
+        details: "Changes the title or description, adds or removes labels (comma lists), requests reviewers, or moves it to ready, draft, closed or open.",
+        tool: write("update_pull_request", "Update a pull request"),
+        examples: &["orbit pr edit 42 --add-label perf --reviewer bob", "orbit pr edit 42 --state ready"],
+        ..spec(
+            &["pr", "edit"],
+            "Update a pull request",
+            &[
+                PR,
+                PROJECT,
+                arg("title", Kind::Str, "A new title (with --body: both)."),
+                arg("body", Kind::Str, "A new description."),
+                arg("add-label", Kind::Str, "Labels to add, comma separated."),
+                arg("remove-label", Kind::Str, "Labels to remove, comma separated."),
+                arg("reviewer", Kind::Str, "People (or org/team) to ask for review, comma separated."),
+                arg("state", Kind::Choice(PR_STATES), "Mark ready, back to draft, close or reopen."),
+            ],
+        )
+    },
+    Spec {
+        details: "Comments on the pull request, or with --thread answers a review thread (ids are in `orbit pr show --json`); --resolve resolves that thread.",
+        tool: write("respond_to_review", "Comment on a pull request or answer a review thread"),
+        examples: &["orbit pr reply 42 --body \"Done in abc123\" --thread PRRT_kw --resolve"],
+        ..spec(
+            &["pr", "reply"],
+            "Comment on a pull request or answer a review thread",
+            &[
+                PR,
+                PROJECT,
+                arg("body", Kind::Str, "What to say (Markdown)."),
+                arg("thread", Kind::Str, "The review thread to answer."),
+                arg("resolve", Kind::Flag, "Resolve the thread too."),
+            ],
+        )
+    },
+    Spec {
+        details: "Submits a review (comment, approve or request changes), pinned to the head commit read now.",
+        tool: write("submit_review", "Submit a review"),
+        ..spec(
+            &["pr", "review"],
+            "Review a pull request",
+            &[PR, PROJECT, arg("event", Kind::Choice(REVIEW_EVENTS), "The verdict.").default("comment"), arg("body", Kind::Str, "The summary.")],
+        )
+    },
+    Spec {
+        details: "The pull request's checks with their state; --log NAME prints that check's log (the failing part when it failed).",
+        tool: read("ci_logs", "Read a pull request's checks and their logs"),
+        examples: &["orbit pr checks 42", "orbit pr checks 42 --log test"],
+        ..spec(&["pr", "checks"], "Show checks and their logs", &[PR, PROJECT, arg("log", Kind::Str, "The check whose log to print.")])
+    },
+    Spec {
+        details: "Runs the failed checks again (every check of their runs with --all).",
+        tool: write("ci_rerun", "Rerun a pull request's checks"),
+        ..spec(&["pr", "rerun"], "Rerun failed checks", &[PR, PROJECT, arg("all", Kind::Flag, "Rerun every check of the failed runs.")])
     },
     Spec {
         details: "Opens the pull request's branch in a thread on its own worktree, or returns the thread that has it.",
@@ -609,6 +685,64 @@ pub static SPECS: &[Spec] = &[
     Spec {
         tool: read("get_issue", "Get an issue"),
         ..spec(&["issue", "show"], "Show an issue", &[KEY, PROJECT, TRACKER, REFRESH])
+    },
+    Spec {
+        details: "Opens an issue on the project's host or a tracker (in the project's bound Linear team or Jira project).",
+        tool: write("create_issue", "Open an issue"),
+        examples: &["orbit issue create --title \"Crash on save\" --body \"Steps…\" --label bug --assignee @me"],
+        ..spec(
+            &["issue", "create"],
+            "Open an issue",
+            &[
+                arg("title", Kind::Str, "The title."),
+                arg("body", Kind::Str, "The description (Markdown)."),
+                arg("label", Kind::Str, "Labels, comma separated."),
+                arg("assignee", Kind::Str, "People to assign, comma separated (`@me` is you)."),
+                arg("team", Kind::Str, "The Linear team or Jira project key; default: the project's binding."),
+                PROJECT,
+                TRACKER,
+            ],
+        )
+    },
+    Spec {
+        tool: write("comment_on_issue", "Comment on an issue"),
+        details: "Adds a comment; --internal makes it an internal note on a Jira Service Management request.",
+        ..spec(
+            &["issue", "comment"],
+            "Comment on an issue",
+            &[KEY, arg("body", Kind::Str, "What to say (Markdown)."), arg("internal", Kind::Flag, "Only the team sees it (Jira Service Management)."), PROJECT, TRACKER],
+        )
+    },
+    Spec {
+        details: "Closes or reopens an issue, or with --to moves it to a workflow state (Linear, Jira, Azure Boards).",
+        tool: write("set_issue_state", "Close, reopen or move an issue"),
+        examples: &["orbit issue state 42 --close", "orbit issue state ENG-7 --tracker linear --to \"In Review\""],
+        ..spec(
+            &["issue", "state"],
+            "Change an issue's state",
+            &[
+                KEY,
+                arg("close", Kind::Flag, "Close it."),
+                arg("reopen", Kind::Flag, "Reopen it."),
+                arg("to", Kind::Str, "A workflow state by name."),
+                PROJECT,
+                TRACKER,
+            ],
+        )
+    },
+    Spec {
+        details: "Links an issue to a thread, so it shows on the thread and its page lists the thread.",
+        tool: write("link_issue", "Link an issue to a thread"),
+        ..spec(&["issue", "link"], "Link an issue to a thread", &[KEY, LINK_THREAD, PROJECT, TRACKER])
+    },
+    Spec {
+        tool: write("unlink_issue", "Unlink an issue from a thread"),
+        ..spec(&["issue", "unlink"], "Unlink an issue from a thread", &[KEY, LINK_THREAD])
+    },
+    Spec {
+        details: "The issues linked to a thread.",
+        tool: read("list_thread_issues", "List a thread's issues"),
+        ..spec(&["issue", "links"], "List a thread's issues", &[LINK_THREAD])
     },
     Spec {
         details: "Starts a thread on its own branch and worktree (unless --here) with the issue as its first prompt.",
@@ -1398,6 +1532,33 @@ mod tests {
             assert_eq!(spec.tool.is_some(), matches!(spec.path[1], "list" | "logs"), "{}: only reading is a tool", spec.name());
             assert_eq!(spec.connects, !matches!(spec.path[1], "new" | "validate" | "pack"), "{}", spec.name());
         }
+    }
+
+    #[test]
+    fn agents_have_pull_request_and_issue_tools() {
+        let tools = [
+            ("create_pull_request", false),
+            ("update_pull_request", false),
+            ("respond_to_review", false),
+            ("submit_review", false),
+            ("merge_pull_request", false),
+            ("ci_logs", true),
+            ("ci_rerun", false),
+            ("list_issues", true),
+            ("get_issue", true),
+            ("create_issue", false),
+            ("comment_on_issue", false),
+            ("set_issue_state", false),
+            ("link_issue", false),
+            ("unlink_issue", false),
+            ("list_thread_issues", true),
+        ];
+        for (name, read_only) in tools {
+            let spec = SPECS.iter().find(|s| s.tool.as_ref().is_some_and(|t| t.name == name)).unwrap_or_else(|| panic!("no {name} tool"));
+            assert_eq!(spec.tool.as_ref().unwrap().read_only, read_only, "{name}");
+        }
+        assert!(find(&["pr", "create"]).unwrap().arg("draft").is_some());
+        assert!(find(&["pr", "merge"]).unwrap().arg("head").is_some());
     }
 
     #[test]
