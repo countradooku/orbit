@@ -716,6 +716,38 @@ fn a_check_whose_work_is_dropped_or_run_synchronously_is_not_left_in_flight() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn instances_sharing_an_installation_share_its_update() {
+    use std::os::unix::fs::PermissionsExt as _;
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 1\necho \"updating with $1\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut r = Rig::new(dir.path());
+        // A second Claude instance (its own config folder) on the same program.
+        let mut settings = r.o.store.settings().clone();
+        settings.agents.instances.push(ProviderInstance { id: "claude-work".into(), kind: ProviderKind::Claude, enabled: true, config_dir: "/tmp/work".into(), ..Default::default() });
+        r.o.handle_command(Command::UpdateSettings { settings: Box::new(settings) }).unwrap();
+        r.probed(ProviderKind::Claude, "claude", &bin.display().to_string(), "2.1.3");
+        r.probed(ProviderKind::Claude, "claude-work", &bin.display().to_string(), "2.1.3");
+        let ProvidersReply::Updating { term, .. } = r.ok(ProvidersCommand::Update { instance: "claude".into() }).await else {
+            panic!()
+        };
+        // Both show the one updater, and the second can't start another.
+        let state = r.state().await;
+        assert_eq!(state.update("claude").unwrap().running, Some(term));
+        assert_eq!(state.update("claude-work").unwrap().running, Some(term));
+        let err = r.run(ProvidersCommand::Update { instance: "claude-work".into() }).await.unwrap_err();
+        assert!(err.contains("already updating") && err.contains("claude"), "{err}");
+        r.until("the updater to finish", Duration::from_secs(20), |r| r.o.providers_extra.running.is_empty()).await;
+        let state = r.state().await;
+        assert_eq!(state.update("claude").unwrap().running, None);
+        assert_eq!(state.update("claude-work").unwrap().running, None);
+    });
+}
+
 #[test]
 fn a_switched_off_instance_leaves_the_picker_and_keeps_its_extras() {
     run(async || {

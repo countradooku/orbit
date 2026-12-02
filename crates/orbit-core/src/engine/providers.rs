@@ -124,8 +124,8 @@ pub(crate) struct ProvidersExtra {
     registry_failures: u32,
     registry_retry_ms: u64,
     pub(crate) latest: HashMap<String, Latest>,
-    /// Update terminals running, by instance.
-    pub(crate) running: HashMap<TermId, String>,
+    /// Update terminals running, with the instance they were started for.
+    pub(crate) running: HashMap<TermId, RunningUpdate>,
     pub(crate) next_check: Option<Instant>,
     /// Packages (and the registry) being read now, so checks don't overlap.
     in_flight: HashSet<String>,
@@ -133,6 +133,23 @@ pub(crate) struct ProvidersExtra {
     last_state: Option<ProvidersState>,
     pub(crate) fetch: Fetcher,
     pub(crate) host: HostProbe,
+}
+
+/// An updater running in a terminal.
+pub(crate) struct RunningUpdate {
+    /// The instance it was started for.
+    pub(crate) instance: String,
+    /// The updater's command line. Instances that share an installation
+    /// (two Claude instances with their own config folders, one `claude`
+    /// program) have the same one, so they are all updating while it runs.
+    pub(crate) command: Option<String>,
+}
+
+impl RunningUpdate {
+    /// Whether this updater updates `target`'s installation.
+    fn updates(&self, target: &Target) -> bool {
+        self.instance == target.instance || (target.command.is_some() && self.command == target.command)
+    }
 }
 
 impl ProvidersExtra {
@@ -374,7 +391,7 @@ impl Orchestrator {
                     }
                     UpdateSource::Unknown => (None, 0, None),
                 };
-                let running = self.providers_extra.running.iter().find(|(_, i)| **i == t.instance).map(|(term, _)| *term);
+                let running = self.providers_extra.running.iter().find(|(_, r)| r.updates(&t)).map(|(term, _)| *term);
                 AgentUpdate { instance: t.instance, installed: t.installed, latest, source: t.source, checked_ms, problem, command: t.command, running }
             })
             .collect();
@@ -852,8 +869,13 @@ impl Orchestrator {
         let Some(target) = self.update_targets().into_iter().find(|t| t.instance == instance) else {
             return Outcome::Ready(Err("Orbit can’t update that agent: it isn’t installed, or Orbit doesn’t know how it updates.".into()));
         };
-        if self.providers_extra.running.values().any(|i| i == instance) {
-            return Outcome::Ready(Err("That agent is already updating.".into()));
+        if let Some(other) = self.providers_extra.running.values().find(|r| r.updates(&target)) {
+            let message = if other.instance == instance {
+                "That agent is already updating.".to_owned()
+            } else {
+                format!("That agent is already updating: it shares its installation with {}, whose update is running.", other.instance)
+            };
+            return Outcome::Ready(Err(message));
         }
         match target.source {
             UpdateSource::Registry { .. } => self.repin(instance.to_owned()),
@@ -868,7 +890,7 @@ impl Orchestrator {
         let Reply::Terminal(term) = self.cli_command(Command::RunInTerminal { cwd, command: command.clone(), cols: 120, rows: 30 })? else {
             return Err("The updater didn’t start.".into());
         };
-        self.providers_extra.running.insert(term, target.instance.clone());
+        self.providers_extra.running.insert(term, RunningUpdate { instance: target.instance.clone(), command: Some(command.clone()) });
         self.providers_state_changed();
         reply(ProvidersReply::Updating { term, command })
     }
@@ -920,9 +942,14 @@ impl Orchestrator {
 
     /// A terminal ended: when it ran an update, check the agent again.
     pub(crate) fn providers_terminal_exited(&mut self, term: TermId) {
-        let Some(id) = self.providers_extra.running.remove(&term) else { return };
-        if let Some(instance) = presets::find(&self.store.settings().agents.instances, &id) {
-            self.probe_instance(&instance);
+        let Some(done) = self.providers_extra.running.remove(&term) else { return };
+        // Every instance of the installation it updated reads its version again.
+        let ids: Vec<String> = self.update_targets().into_iter().filter(|t| done.updates(t)).map(|t| t.instance).collect();
+        let ids = if ids.is_empty() { vec![done.instance] } else { ids };
+        for id in ids {
+            if let Some(instance) = presets::find(&self.store.settings().agents.instances, &id) {
+                self.probe_instance(&instance);
+            }
         }
         self.providers_state_changed();
     }
