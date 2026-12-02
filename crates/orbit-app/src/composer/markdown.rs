@@ -386,7 +386,8 @@ pub fn looks(text: &str, caret: usize) -> Vec<(Range<usize>, Look)> {
     for line in text.split('\n') {
         let end = offset + line.len();
         if is_fence(line) {
-            spans.push(Styled { whole: offset..end, content: end..end, look: Look::Code, markers: vec![offset..end] });
+            let fence = offset..end;
+            spans.push(Styled { whole: fence.clone(), content: end..end, look: Look::Code, markers: vec![fence] });
             in_code = !in_code;
         } else if in_code {
             if !line.is_empty() {

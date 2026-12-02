@@ -472,8 +472,11 @@ fn choose_existing(window: &mut Window, cx: &mut App) {
 
 /// The model the identified files are, and its files by URL: the one whose
 /// weights are among them.
+/// A chosen file and what it was identified as (`orbit_voice::local::identify`).
+type Identified = (Option<(Vec<&'static ModelInfo>, &'static str)>, std::path::PathBuf);
+
 fn pick_existing(
-    found: &[(Option<(Vec<&'static ModelInfo>, &'static str)>, std::path::PathBuf)],
+    found: &[Identified],
 ) -> Option<(&'static ModelInfo, std::collections::HashMap<&'static str, std::path::PathBuf>)> {
     let known: Vec<(&Vec<&'static ModelInfo>, &'static str, &std::path::PathBuf)> =
         found.iter().filter_map(|(id, path)| id.as_ref().map(|(models, url)| (models, *url, path))).collect();

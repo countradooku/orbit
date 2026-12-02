@@ -157,6 +157,7 @@ fn sig(e: &AgentEvent) -> String {
         ),
         AgentEvent::TitleChanged(t) => format!("Title {t}"),
         AgentEvent::Exited { error } => format!("Exited {error:?}"),
+        AgentEvent::Goal(goal) => format!("Goal {:?}", goal.as_ref().map(|g| (&g.objective, g.status, g.checks))),
     }
 }
 

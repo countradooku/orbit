@@ -126,7 +126,8 @@ mod tests {
         let chip_start = text.find('@').unwrap();
         let chip = chip_start..chip_start + "@src/**x**.rs".len();
         let typo = text.find("teh").unwrap();
-        let decorated = decorations(text, 0, true, &[typo..typo + 3], &[chip.clone()], &theme);
+        let typo = typo..typo + 3;
+        let decorated = decorations(text, 0, true, std::slice::from_ref(&typo), std::slice::from_ref(&chip), &theme);
         assert!(decorated.iter().all(|d| d.range.end <= chip.start || d.range.start >= chip.end), "nothing styled in a chip");
         assert!(decorated.iter().any(|d| &text[d.range.clone()] == "this"));
         assert!(decorated.iter().any(|d| &text[d.range.clone()] == "teh" && d.style.underline.is_some_and(|u| u.wavy)));

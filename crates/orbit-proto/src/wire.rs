@@ -934,6 +934,7 @@ mod tests {
                 background: 2,
                 turn_started_ms: 7,
                 fresh_session: true,
+                goal: Some(Goal { objective: "ship it".into(), status: GoalStatus::BudgetLimited, tokens_used: 9, ..Default::default() }),
             }),
         };
         assert!(!live.is_durable());

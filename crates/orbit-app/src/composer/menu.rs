@@ -261,7 +261,7 @@ pub fn slash_menu_commands(provider: &ProviderInfo, with_skills: bool) -> Vec<Sl
     provider
         .slash_commands
         .iter()
-        .filter(|c| with_skills || !provider.skills.iter().any(|s| *s == c.name))
+        .filter(|c| with_skills || !provider.skills.contains(&c.name))
         .cloned()
         .collect()
 }
@@ -272,7 +272,7 @@ pub fn skill_menu_commands(provider: &ProviderInfo) -> Vec<SlashCommand> {
     if provider.skills.is_empty() {
         return provider.slash_commands.clone();
     }
-    provider.slash_commands.iter().filter(|c| provider.skills.iter().any(|s| *s == c.name)).cloned().collect()
+    provider.slash_commands.iter().filter(|c| provider.skills.contains(&c.name)).cloned().collect()
 }
 
 /// Provider commands and skills for `query`, best first. Names match
