@@ -172,6 +172,21 @@ async fn linear_is_asked_with_the_key_over_http() {
 }
 
 #[tokio::test]
+async fn a_linear_key_can_be_a_1password_reference() {
+    crate::secrets::remember("op://Tests/Linear/credential", "lin_api_FROM_OP");
+    let (url, server) = serve_once(200, fixture("linear_assigned.json")).await;
+    let config = ForgeConfig {
+        linear_api_key: "op://Tests/Linear/credential".into(),
+        linear_endpoint: Some(format!("{url}/graphql")),
+        ..Default::default()
+    };
+    let list = Forge::default().issues(&config, &Git::new(crate::git::GitConfig::new(std::env::temp_dir())), None, TrackerKind::Linear, "", true).await.unwrap();
+    assert_eq!(list.items.len(), 2);
+    let request = server.await.unwrap().to_ascii_lowercase();
+    assert!(request.contains("authorization: lin_api_from_op"), "the secret, not the reference, was sent");
+}
+
+#[tokio::test]
 async fn jira_cloud_uses_basic_auth_and_the_jql_search() {
     let (url, server) = serve_once(200, fixture("jira_search.json")).await;
     let jira = jira::Jira { site: url, email: "a@acme.com".into(), token: "TOKEN".into() };

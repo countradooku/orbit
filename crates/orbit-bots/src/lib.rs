@@ -108,7 +108,7 @@ async fn run(
             },
             call = calls.recv() => match call {
                 Ok(BotCall::Command { command, reply }) => hub.on_bot_command(command, reply),
-                Ok(BotCall::Secrets(secrets)) => hub.set_secrets(secrets),
+                Ok(BotCall::Secrets(secrets)) => hub.set_secrets(resolve_secrets(secrets).await),
                 Err(_) => break,
             },
             incoming = inbound.recv() => {
@@ -129,6 +129,21 @@ async fn run(
         }
     }
     hub.stop_all();
+}
+
+/// The tokens with their 1Password references (`op://…`) read. A reference
+/// that can't be read stays as it is, so the platform's connection fails
+/// visibly ("token rejected") rather than going quietly off; why is logged.
+async fn resolve_secrets(mut secrets: BotSecrets) -> BotSecrets {
+    for token in [&mut secrets.telegram, &mut secrets.slack_bot, &mut secrets.slack_app, &mut secrets.discord] {
+        if orbit_core::secrets::is_reference(token) {
+            match orbit_core::secrets::resolve_async(token).await {
+                Ok(value) => *token = value,
+                Err(why) => log::warn!("bot token: {why}"),
+            }
+        }
+    }
+    secrets
 }
 
 async fn sleep_until(at: Option<std::time::Instant>) {

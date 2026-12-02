@@ -488,7 +488,8 @@ fn builtin_environment(kind: ProviderKind, dim: bool) -> SettingItem {
         let editor = env_editor(kind.id().to_owned(), read, write, window, cx);
         bare(
             "One NAME=value per line, added to the agent’s environment: a proxy or an API base URL, say. Stored in plain \
-             text in Orbit’s data folder; keep keys in Secret variables."
+             text in Orbit’s data folder; keep keys in Secret variables, or write a 1Password reference (op://vault/item/field), \
+             read when the agent starts."
                 .into(),
             editor,
             cx,
@@ -630,7 +631,8 @@ fn instance_environment(id: &str, dim: bool) -> SettingItem {
         let editor = env_editor(key.clone(), read.clone(), write, window, cx);
         bare(
             "One NAME=value per line, added to this agent’s environment after the runtime’s own. Stored in plain text in \
-             Orbit’s data folder; keep keys in Secret variables."
+             Orbit’s data folder; keep keys in Secret variables, or write a 1Password reference (op://vault/item/field), \
+             read when the agent starts."
                 .into(),
             editor,
             cx,
