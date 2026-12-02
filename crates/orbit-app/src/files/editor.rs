@@ -11,7 +11,13 @@
 //! paths are that computer's: VS Code and its forks open them through their
 //! remote extensions (`--remote ssh-remote+<host>`, `--remote wsl+<distro>`),
 //! Zed through `ssh://`, and a terminal is an SSH session (or `wsl.exe`)
-//! in the folder. Other editors can't reach them, which is said.
+//! in the folder. When the editor's command isn't on this computer, or the
+//! host is reached directly by address, the editor's own URL scheme opens
+//! the path over SSH instead ([`remote_url`]): `vscode://vscode-remote/…`,
+//! `cursor://`, `windsurf://`, `zed://ssh/…`, and JetBrains Gateway's
+//! `jetbrains://gateway/ssh/…`, with the host's own path (a Windows
+//! host's `C:\src` as `/C:/src`). Other editors can't reach them, which
+//! is said.
 
 use std::path::{Path, PathBuf};
 
@@ -210,6 +216,138 @@ fn remote_host(cx: &App) -> Option<orbit_net::remote::HostEntry> {
     (!entry.is_local()).then(|| entry.clone())
 }
 
+/// Where an editor reaches another computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RemoteDest {
+    Ssh { user: Option<String>, host: String, port: Option<u16> },
+    Wsl { distro: String },
+}
+
+/// The destination a host's paths are reached at: its SSH target, its
+/// distro, or the host name of a direct address (reached over SSH with the
+/// user's own SSH config).
+fn remote_dest(kind: &orbit_net::remote::HostKind) -> Option<RemoteDest> {
+    use orbit_net::remote::HostKind;
+    let split = |target: &str| match target.rsplit_once('@') {
+        Some((user, host)) if !user.is_empty() => (Some(user.to_owned()), host.to_owned()),
+        _ => (None, target.to_owned()),
+    };
+    match kind {
+        HostKind::Ssh { target, port, .. } => {
+            let (user, host) = split(target.trim());
+            (!host.is_empty()).then_some(RemoteDest::Ssh { user, host, port: *port })
+        }
+        HostKind::Wsl { distro } => Some(RemoteDest::Wsl { distro: distro.clone() }),
+        HostKind::Url { url, .. } => {
+            let rest = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+            let host = match authority.strip_prefix('[') {
+                Some(v6) => v6.split(']').next().unwrap_or_default(),
+                None => authority.split(':').next().unwrap_or_default(),
+            };
+            (!host.is_empty()).then(|| RemoteDest::Ssh { user: None, host: host.to_owned(), port: None })
+        }
+        HostKind::Local => None,
+    }
+}
+
+/// Percent-encodes everything but URL-safe characters (and `/` when
+/// `keep_slash`).
+fn encode(text: &str, keep_slash: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(byte as char),
+            b'/' if keep_slash => out.push('/'),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// The host's path as URLs carry it: forward slashes, rooted (a Windows
+/// host's `C:\src` is `/C:/src`).
+fn url_path(path: &str) -> String {
+    let posix = path.replace('\\', "/");
+    if posix.starts_with('/') { posix } else { format!("/{posix}") }
+}
+
+/// The JetBrains Gateway product code of an IDE.
+fn jetbrains_code(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "idea" => "IU",
+        "rustrover" => "RR",
+        "webstorm" => "WS",
+        "pycharm" => "PY",
+        "goland" => "GO",
+        "clion" => "CL",
+        _ => return None,
+    })
+}
+
+/// The URL that opens `path` on `dest` in editor `id`, when that editor has
+/// a scheme for it. A file gets its position (`:1:1` at least, which is
+/// what tells VS Code it is a file); a folder opens in a new window.
+fn remote_url(id: &str, dest: &RemoteDest, path: &str, line: Option<u32>, column: Option<u32>, is_file: bool) -> Option<String> {
+    let rooted = url_path(path);
+    let position = match position_suffix(line, column) {
+        p if p.is_empty() && is_file => ":1:1".to_owned(),
+        p => p,
+    };
+    if let Some(code) = jetbrains_code(id) {
+        let RemoteDest::Ssh { user, host, port } = dest else { return None };
+        let mut query = format!("h={}&launchIde=true&ideHint={code}&projectHint={}", encode(host, false), encode(&rooted, true));
+        if let Some(user) = user {
+            query.push_str(&format!("&u={}", encode(user, false)));
+        }
+        if let Some(port) = port {
+            query.push_str(&format!("&p={port}"));
+        }
+        return Some(format!("jetbrains://gateway/ssh/environment?{query}"));
+    }
+    if id == "zed" {
+        let RemoteDest::Ssh { user, host, port } = dest else { return None };
+        let user = user.as_deref().map(|u| format!("{}@", encode(u, false))).unwrap_or_default();
+        let port = port.map(|p| format!(":{p}")).unwrap_or_default();
+        let at = if is_file { position_suffix(line, column) } else { String::new() };
+        return Some(format!("zed://ssh/{user}{}{port}{}{at}", encode(host, false), encode(&rooted, true)));
+    }
+    let scheme = match id {
+        "vscode" => "vscode",
+        "cursor" => "cursor",
+        "windsurf" => "windsurf",
+        _ => return None,
+    };
+    let authority = match dest {
+        RemoteDest::Wsl { distro } => format!("wsl%2B{}", encode(distro, false)),
+        RemoteDest::Ssh { user, host, port } => {
+            let plain = match user {
+                Some(user) => format!("{user}@{host}"),
+                None => host.clone(),
+            };
+            // Remote - SSH splits its authority on `+`; a destination with
+            // one, or with a port, goes as hex-encoded JSON instead.
+            let destination = if plain.contains('+') || port.is_some() {
+                let mut json = format!("{{\"hostName\":\"{}\"", host.replace('"', ""));
+                if let Some(user) = user {
+                    json.push_str(&format!(",\"user\":\"{}\"", user.replace('"', "")));
+                }
+                if let Some(port) = port {
+                    json.push_str(&format!(",\"port\":{port}"));
+                }
+                json.push('}');
+                json.bytes().map(|b| format!("{b:02x}")).collect()
+            } else {
+                plain
+            };
+            format!("ssh-remote%2B{}", encode(&destination, false))
+        }
+    };
+    let tail = if is_file { position } else { "?windowId=_blank".to_owned() };
+    Some(format!("{scheme}://vscode-remote/{authority}{}{tail}", encode(&rooted, true)))
+}
+
 /// Opens `path` (a file at `line` and `column`, or a folder) on another
 /// computer.
 fn open_remote(
@@ -217,17 +355,32 @@ fn open_remote(
     path: &Path,
     line: Option<u32>,
     column: Option<u32>,
-    cx: &App,
+    is_file: bool,
+    cx: &mut App,
 ) -> Result<(), String> {
     use orbit_net::remote::HostKind;
     let label = host.label();
-    let unreachable = || format!("{} is on {label}. Open it there, or use VS Code with Remote - SSH or WSL.", path.display());
+    let unreachable = || {
+        format!(
+            "{} is on {label}. Open it there, or pick VS Code, Cursor, Windsurf, Zed or a JetBrains IDE to open it over SSH.",
+            path.display()
+        )
+    };
+    let choice = crate::prefs::get(cx).editor.clone();
+    // The editor's own command, when it is on this computer.
+    let cli = installed(cx).iter().find(|e| e.id == choice).cloned();
+    let by_url = |cx: &mut App| {
+        let dest = remote_dest(&host.kind).ok_or_else(unreachable)?;
+        let url = remote_url(&choice, &dest, &path.to_string_lossy(), line, column, is_file).ok_or_else(unreachable)?;
+        cx.open_url(&url);
+        Ok(())
+    };
     let remote = match &host.kind {
         HostKind::Ssh { .. } => format!("ssh-remote+{}", host.ssh_remote().unwrap_or_default()),
         HostKind::Wsl { distro } => format!("wsl+{distro}"),
-        _ => return Err(unreachable()),
+        _ => return by_url(cx),
     };
-    let editor = preferred(cx).ok_or_else(unreachable)?;
+    let Some(editor) = cli else { return by_url(cx) };
     match editor.goto {
         // VS Code, Cursor, Windsurf.
         Goto::Flag => {
@@ -244,7 +397,7 @@ fn open_remote(
             }
             _ => Err(unreachable()),
         },
-        _ => Err(unreachable()),
+        _ => by_url(cx),
     }
 }
 
@@ -257,7 +410,7 @@ pub fn open_file(file: &Path, line: Option<u32>, cx: &mut App) {
 /// editor. The column is used only with a line.
 pub fn open_file_at(file: &Path, line: Option<u32>, column: Option<u32>, cx: &mut App) {
     if let Some(host) = remote_host(cx) {
-        let result = open_remote(&host, file, line, column, cx);
+        let result = open_remote(&host, file, line, column, true, cx);
         report(result, cx);
         return;
     }
@@ -292,7 +445,7 @@ pub fn open_file_in(id: &str, file: &Path, line: Option<u32>, cx: &mut App) {
 /// Opens a folder (a worktree, a project) in the preferred editor.
 pub fn open_folder(folder: &Path, cx: &mut App) {
     if let Some(host) = remote_host(cx) {
-        let result = open_remote(&host, folder, None, None, cx);
+        let result = open_remote(&host, folder, None, None, false, cx);
         report(result, cx);
         return;
     }
@@ -638,8 +791,47 @@ pub fn settings_group() -> crate::settings::kit::SettingGroup {
 
 #[cfg(test)]
 mod tests {
-    use super::{Goto, custom_command, goto_args, split_command};
+    use super::{Goto, RemoteDest, custom_command, goto_args, remote_dest, remote_url, split_command};
+    use orbit_net::remote::HostKind;
     use std::path::Path;
+
+    #[test]
+    fn remote_hosts_open_through_the_editors_url_schemes() {
+        let ssh = |target: &str, port| remote_dest(&HostKind::Ssh { target: target.into(), port, identity: String::new() }).unwrap();
+        let dev = ssh("dev@box", None);
+        assert_eq!(dev, RemoteDest::Ssh { user: Some("dev".into()), host: "box".into(), port: None });
+        assert_eq!(
+            remote_url("vscode", &dev, "/home/dev/my app/src/a.rs", Some(12), Some(3), true).unwrap(),
+            "vscode://vscode-remote/ssh-remote%2Bdev%40box/home/dev/my%20app/src/a.rs:12:3"
+        );
+        assert_eq!(
+            remote_url("cursor", &dev, "/home/dev/app", None, None, false).unwrap(),
+            "cursor://vscode-remote/ssh-remote%2Bdev%40box/home/dev/app?windowId=_blank"
+        );
+        assert!(remote_url("windsurf", &dev, "/a.rs", None, None, true).unwrap().ends_with("/a.rs:1:1"), "a file always has a position");
+        // A port goes as hex JSON, which Remote - SSH also reads.
+        let ported = remote_url("vscode", &ssh("box", Some(2222)), "/a", None, None, false).unwrap();
+        let hex: String = r#"{"hostName":"box","port":2222}"#.bytes().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(ported, format!("vscode://vscode-remote/ssh-remote%2B{hex}/a?windowId=_blank"));
+        assert_eq!(remote_url("zed", &dev, "/srv/x.rs", Some(4), None, true).unwrap(), "zed://ssh/dev@box/srv/x.rs:4");
+        let gateway = remote_url("rustrover", &dev, "/srv/app", None, None, false).unwrap();
+        assert_eq!(gateway, "jetbrains://gateway/ssh/environment?h=box&launchIde=true&ideHint=RR&projectHint=/srv/app&u=dev");
+        assert_eq!(remote_url("sublime", &dev, "/a", None, None, false), None, "no scheme for it");
+        // A Windows host's paths are rooted with forward slashes.
+        assert_eq!(
+            remote_url("vscode", &dev, r"C:\src\a.rs", Some(1), None, true).unwrap(),
+            "vscode://vscode-remote/ssh-remote%2Bdev%40box/C%3A/src/a.rs:1"
+        );
+        // WSL through VS Code's scheme; a direct address by its host name.
+        let wsl = remote_dest(&HostKind::Wsl { distro: "Ubuntu".into() }).unwrap();
+        assert_eq!(remote_url("vscode", &wsl, "/home/u", None, None, false).unwrap(), "vscode://vscode-remote/wsl%2BUbuntu/home/u?windowId=_blank");
+        assert_eq!(remote_url("zed", &wsl, "/home/u", None, None, false), None);
+        let direct = remote_dest(&HostKind::Url { url: "ws://studio.tail1234.ts.net:7531/".into(), token: "t".into() }).unwrap();
+        assert_eq!(direct, RemoteDest::Ssh { user: None, host: "studio.tail1234.ts.net".into(), port: None });
+        let v6 = remote_dest(&HostKind::Url { url: "ws://[fd7a::1]:7531".into(), token: String::new() }).unwrap();
+        assert_eq!(v6, RemoteDest::Ssh { user: None, host: "fd7a::1".into(), port: None });
+        assert_eq!(remote_dest(&HostKind::Local), None);
+    }
 
     #[test]
     fn editors_are_told_where_to_go_their_own_way() {
