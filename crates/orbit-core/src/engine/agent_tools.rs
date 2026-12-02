@@ -184,6 +184,9 @@ impl Orchestrator {
                 let kind = RequestKind::Secret { name: name.clone(), prompt: prompt.trim().to_owned() };
                 self.ask_user(thread, kind, choices, Asked::Secret { scope, name })
             }
+            AgentToolCommand::RequestLink { .. } | AgentToolCommand::ProposeContinue { .. } if !self.linked_on() => {
+                Outcome::Ready(Err(super::guests::LINKED_OFF.into()))
+            }
             AgentToolCommand::RequestLink { machine, reason, .. } => {
                 let kind = RequestKind::Link { machine: machine.trim().to_owned(), reason: reason.trim().to_owned() };
                 self.ask_user(thread, kind, Vec::new(), Asked::Link)

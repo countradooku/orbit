@@ -542,6 +542,7 @@ fn agent_steps_pick_their_agent_model_mode_and_machine() {
         let unknown = "[[step]]\nid = \"x\"\nagent = \"hi\"\nprovider = \"nobody\"\n";
         let remote = "[[step]]\nid = \"far\"\nagent = \"build it\"\nhost = \"studio\"\n";
         let mut r = Rig::new(&[("planned", planned), ("unknown", unknown), ("remote", remote)]);
+        labs_on(&mut r);
         let id = r.start("planned", "");
         r.until("the agent's thread", |r| r.run(id).step("plan").unwrap().thread.is_some()).await;
         let thread = r.run(id).step("plan").unwrap().thread.unwrap();
@@ -740,10 +741,63 @@ fn outside_agents_poll_milestones_get_them_posted_and_sign_in_with_a_level() {
     });
 }
 
+/// Turns on the Labs switches for guest sharing and linked environments.
+fn labs_on(r: &mut Rig) {
+    let mut settings = r.o.store.settings().clone();
+    settings.labs.guest_sharing = true;
+    settings.labs.linked_environments = true;
+    r.o.handle_command(Command::UpdateSettings { settings: Box::new(settings) }).unwrap();
+}
+
+#[test]
+fn labs_switches_gate_guest_sharing_and_linked_environments() {
+    run(async || {
+        let mut r = Rig::new(&[]);
+        let Ok(Reply::Thread(thread)) = r.o.handle_command(Command::CreateThread { project: None, config: ThreadConfig::default(), worktree: false }) else {
+            panic!()
+        };
+        let create = Command::Host(HostCommand::Guest(GuestCommand::Create { thread, label: "Dana".into(), reply: false, hours: 1 }));
+        let link = Command::Host(HostCommand::Link { name: "studio".into(), address: "10.0.0.2:7878".into(), token: String::new() });
+        // Off by default: both are refused, and say where to turn them on.
+        for command in [create.clone(), link.clone()] {
+            let refused = r.o.handle_command(command).unwrap_err();
+            assert!(refused.contains("Settings › General › Labs"), "{refused}");
+        }
+        for command in [
+            Command::Host(HostCommand::LinkedThread { machine: "studio".into(), thread: "thr_1".into() }),
+            Command::Host(HostCommand::ContinueElsewhere { thread, machine: "studio".into() }),
+            Command::AgentTool(AgentToolCommand::RequestLink { thread, machine: "studio".into(), reason: String::new() }),
+        ] {
+            assert!(matches!(r.o.handle(command), crate::engine::Outcome::Ready(Err(ref e)) if e.contains("Labs")));
+        }
+        // Listing what exists still works, so it can be cleaned up.
+        assert!(r.o.handle_command(Command::Host(HostCommand::Linked)).is_ok());
+        assert!(r.o.handle_command(Command::Host(HostCommand::Guest(GuestCommand::List { thread: None }))).is_ok());
+
+        labs_on(&mut r);
+        let Ok(Reply::Host(HostReply::Guest(GuestReply::Created { url, .. }))) = r.o.handle_command(create) else { panic!() };
+        assert!(r.o.handle_command(link).is_ok());
+        let token = url.rsplit('/').next().unwrap().to_owned();
+        let get = || WebhookRequest { method: "GET".into(), path: format!("/guest/{token}"), ..Default::default() };
+        assert_eq!(r.o.webhook_answer(get()).status, 200);
+        let marker = r.o.store.dir().join(crate::engine::guests::LINKED_OFF_MARKER);
+        assert!(!marker.exists(), "the CLI's `--host <linked machine>` works while they are on");
+        // Switched off again, the link made while it was on stops answering,
+        // and the CLI refuses linked machines.
+        let mut settings = r.o.store.settings().clone();
+        settings.labs.guest_sharing = false;
+        settings.labs.linked_environments = false;
+        r.o.handle_command(Command::UpdateSettings { settings: Box::new(settings) }).unwrap();
+        assert_eq!(r.o.webhook_answer(get()).status, 404);
+        assert!(marker.exists());
+    });
+}
+
 #[test]
 fn machines_are_linked_listed_and_unlinked_and_their_threads_read_through_the_delegate() {
     run(async || {
         let mut r = Rig::new(&[]);
+        labs_on(&mut r);
         let host = |r: &mut Rig, c: HostCommand| r.o.handle_command(Command::Host(c));
         assert!(host(&mut r, HostCommand::Link { name: "a/b".into(), address: "x:1".into(), token: String::new() }).is_err());
         let linked = host(&mut r, HostCommand::Link { name: "studio".into(), address: "10.0.0.2:7878".into(), token: "t".into() });
@@ -770,6 +824,7 @@ fn machines_are_linked_listed_and_unlinked_and_their_threads_read_through_the_de
 fn an_agent_proposes_continuing_elsewhere_with_a_confirm_card() {
     run(async || {
         let mut r = Rig::new(&[]);
+        labs_on(&mut r);
         let Ok(Reply::Thread(thread)) = r.o.handle_command(Command::CreateThread { project: None, config: ThreadConfig::default(), worktree: false }) else {
             panic!()
         };
@@ -793,6 +848,7 @@ fn an_agent_proposes_continuing_elsewhere_with_a_confirm_card() {
 fn a_guest_reads_and_replies_to_one_thread_until_the_link_is_revoked() {
     run(async || {
         let mut r = Rig::new(&[]);
+        labs_on(&mut r);
         let Ok(Reply::Thread(thread)) = r.o.handle_command(Command::StartThread(ThreadStart {
             project: None,
             config: ThreadConfig::default(),

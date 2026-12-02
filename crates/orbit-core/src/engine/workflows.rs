@@ -1318,6 +1318,10 @@ impl Orchestrator {
     fn start_remote_agent_step(&mut self, run: WorkflowRun, index: usize, _def: &Workflow, step: &wf::Step, prompt: String, config: ThreadConfig) {
         let id = run.id;
         let machine = step.agent.host.clone();
+        if !self.linked_on() {
+            self.put_wf_run(run);
+            return self.fail_step(id, index, format!("“{machine}” is a linked machine, and {}", lower_first(super::guests::LINKED_OFF)));
+        }
         let Some(delegate) = self.delegate.clone() else {
             self.put_wf_run(run);
             return self.fail_step(id, index, format!("This host can't reach other machines, so “{machine}” can't run the step."));
@@ -1982,4 +1986,10 @@ fn pr_input(pr: &PullRequest) -> Vec<(String, String)> {
     vars.push(("title".into(), pr.title.clone()));
     vars.push(("url".into(), pr.url.clone()));
     vars
+}
+
+/// `text` with its first letter in lower case, to follow a comma.
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_lowercase().chain(chars).collect()).unwrap_or_default()
 }

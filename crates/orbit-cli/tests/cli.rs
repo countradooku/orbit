@@ -435,6 +435,27 @@ fn the_hosts_theme_is_set_shown_and_cleared() {
 }
 
 #[test]
+fn a_theme_file_is_published_with_its_background_listed_and_unpublished() {
+    let h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("harbor.json");
+    std::fs::write(&file, r#"{"name": "Harbor", "themes": [{"name": "Harbor Light", "mode": "light"}, {"name": "Harbor Dark", "mode": "dark"}]}"#).unwrap();
+    let image = dir.path().join("harbor.png");
+    std::fs::write(&image, b"\x89PNG\r\n\x1a\nnot really").unwrap();
+    assert_eq!(h.json("theme published", 0)["published"], serde_json::json!([]));
+    let made = h.json(&format!("theme publish \"{}\" --background \"{}\"", file.display(), image.display()), 0);
+    assert_eq!(made["published"][0]["name"], "Harbor");
+    assert_eq!(made["published"][0]["background"], "png");
+    assert_eq!(made["published"][0]["themes"], serde_json::json!(["Harbor Light", "Harbor Dark"]));
+    // Not an image of the type it claims: refused.
+    std::fs::write(&image, b"GIF89a").unwrap();
+    h.json(&format!("theme publish \"{}\" --background \"{}\"", file.display(), image.display()), 1);
+    h.json("theme set \"Harbor Dark\" --for dark", 0);
+    assert_eq!(h.json("theme show", 0)["dark"], "Harbor Dark");
+    assert_eq!(h.json("theme unpublish \"Harbor Dark\"", 0)["published"], serde_json::json!([]));
+}
+
+#[test]
 fn no_engine_is_exit_3() {
     let dir = tempfile::tempdir().unwrap();
     let env = Env { data: Some(dir.path().to_owned()), ..Env::default() };
@@ -907,6 +928,11 @@ fn a_signed_in_agent_is_held_to_its_level_until_revoked_and_reads_the_feed() {
 fn guest_links_are_made_listed_and_revoked_from_the_command_line() {
     let h = Harness::new();
     let thread = h.json("new hello", 0)["thread"].as_str().unwrap().to_owned();
+    // A Labs feature: refused until it is switched on.
+    h.json(&format!("guest create {thread} --label Dana"), 1);
+    let mut settings = orbit_proto::Settings::default();
+    settings.labs.guest_sharing = true;
+    h.engine.call(orbit_proto::Command::UpdateSettings { settings: Box::new(settings) }).recv().unwrap().unwrap();
     let made = h.json(&format!("guest create {thread} --label Dana --hours 3 --view-only"), 0);
     assert!(made["url"].as_str().unwrap().contains("/guest/"), "{made}");
     assert_eq!(made["reply"], false);
