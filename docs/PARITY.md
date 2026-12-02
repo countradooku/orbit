@@ -686,7 +686,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Schedules: interval, time of day with weekdays, once, webhook | srv/scheduling/Scheduler.ts | Partial | core/automations/schedule.rs:1, app/automations/builder.rs:10 | Hourly to monthly, interval, cron and RRULE in any time zone; no one-off or webhook schedule. | P2 |
 | Thread modes: new thread each run, continue a thread, fresh session in a thread | ct/scheduledTask.ts | Partial | proto/automation.rs:41, app/automations/editor.rs:37 | New thread per run or one thread; no fresh session inside a thread. | P2 |
 | Webhook options (HMAC check, filters, `{{body.x}}` templates, dedupe, coalesce, delivery log, token rotation) | srv/scheduledTasks/* | Missing | | | P2 |
-| Relay holds webhook deliveries while the environment is offline | ct/scheduledTask.ts | N/A | | Depends on T3 Connect's hosted relay. | P2 |
+| Relay holds webhook deliveries while the environment is offline | ct/scheduledTask.ts | Partial | crates/orbit-relay/src/server/store.rs (`Store::drop_into`, `Store::inbox`), crates/orbit-relay/src/server/mod.rs (`/v1/boxes`, `/v1/drop`, `/v1/inbox`), crates/orbit-relay/tests/relay.rs (`drop_boxes_hold_webhooks_and_answers_until_acknowledged`) | The self-hosted relay (docs/RELAY.md) holds deliveries in per-host drop boxes (7 days, 500 per host, persisted, long-polled inbox with acks, only identifying headers kept). Left: the host doesn't yet open webhook boxes or hand held deliveries to automations (webhook triggers are WP9's). | P2 |
 | Run now, enable / pause, last and next run status | web/components/settings/ScheduledTasksSettings.tsx | Done | app/automations/mod.rs:338, app/automations/history.rs:1 | Pause switch, last outcome, next run; detail has Run now, Resume, next 5 runs, history linked to threads. | P2 |
 
 ### Open in editor
@@ -793,7 +793,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | In-app toasts for thread events, closed when the thread is opened | web/components/ThreadNotificationCoordinator.tsx | Done | app/notify.rs:1, app/shell.rs:435 | Needs-you, failed and finished show as in-app toasts in front (OS notifications behind); opening the thread removes its toast. | P1 |
 | Suppression (archived, snoozed, hidden tags, first sighting) and de-duplication per request | web/components/ThreadNotificationCoordinator.logic.ts | Done | app/notify.rs:60 | Skips archived, snoozed, on-screen threads and first sightings; once per RequestId; bursts coalesce. No tags in Orbit. | P1 |
 | Dock / taskbar badge with the pending count, cleared on focus | `desktop:set-notification-badge` | Done | app/badge.rs, app/shell.rs (`observe_attention`) | The number of threads that need you on the dock or taskbar icon while the window is behind, cleared when it comes to the front. Linux: the LauncherEntry D-Bus signal (KDE Plasma, Ubuntu Dock, Dash to Dock, Plank). macOS: the dock tile's badge label (`NSDockTile`). Windows: an overlay icon on the taskbar button (`ITaskbarList3::SetOverlayIcon`), a red disc with the count (9+), drawn by Orbit (test: badge.rs). The macOS and Windows code is not compiled or run here (no such targets installed). | P1 |
-| Mobile push, Live Activities, widgets | srv/relay/AgentAwarenessRelay.ts | N/A | | Mobile app over T3 Connect. | P2 |
+| Mobile push, Live Activities, widgets | srv/relay/AgentAwarenessRelay.ts | Partial | net/push.rs (`Watcher`, `plan`, `Push`), proto/host.rs (`PushCommand`), crates/orbit-relay (`seal`, `payload`, `server::push`), app/hosts/push.rs (`group`), net/push/tests.rs (`alerts_go_sealed_through_the_relay_and_answers_come_back`) | Opt-in per host ("Publish agent activity"). Alerts (finished, failed, approval, question, input), Live Activity states and widget glances with usage limits, sealed per device (ChaCha20-Poly1305, HKDF per direction) and forwarded by a self-hostable relay to APNs, FCM or UnifiedPush; the relay sees only blobs. Answers from notification buttons come back sealed through the relay and resolve the request once. Left: the NSH app doesn't register with hosts yet, so no phone receives them (see the mobile push row). | P2 |
 
 ### Usage and limits
 
@@ -810,7 +810,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| T3 Connect (account sign-in and hosted relay; free tier of 3 machines) | srv/cloud/* | N/A | | Hosted T3 cloud and accounts. | P2 |
+| T3 Connect (account sign-in and hosted relay; free tier of 3 machines) | srv/cloud/* | Done | crates/orbit-relay, docs/RELAY.md | Deliberately different: Orbit has no accounts; peer-to-peer pairing plus an optional relay you host yourself (one binary or a Docker image, operator-issued host tokens) replace T3 Connect and its hosted free tier. | P2 |
 | Require approval for new devices (Connect device codes) | web/components/settings/ConnectDeviceApprovalSettings.tsx | N/A | | Part of T3 Connect. | P2 |
 | Connection troubleshooting | web/components/ConnectionDiagnosisDetails.tsx | Done | app/hosts/panel.rs, net/remote/mod.rs (`diagnose`) | SSH's stderr becomes the fix: install orbitd, accept a host key or sign in once in a terminal (the exact command), ssh-add, or wait for the network. See [REMOTE.md](REMOTE.md). | P2 |
 | Direct connection to a remote host with a token | srv/auth/*, web/routes/pair.tsx | Done | app/hosts/add.rs | Add host › Direct: an address with a token or a pairing code. ORBIT_HOST still works for one run. | P1 |
@@ -835,7 +835,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
 | Product telemetry to `ingest.t3.codes` | srv/telemetry/AnalyticsService.ts | N/A | app/settings.rs:131 | T3's hosted analytics. Orbit has none (T3 #4123, 46 reactions). | P2 |
-| Relay traces and mobile crash reports | srv/telemetry/* | N/A | | Hosted T3 services and mobile app. | P2 |
+| Relay traces and mobile crash reports | srv/telemetry/* | Done | crates/orbit-relay/src/server/mod.rs | Deliberately different: no telemetry. The relay keeps no traces or delivery logs beyond what it holds for an offline host, and sends nothing anywhere; mobile crash reports stay on the device and are shared by the user through Copy diagnostics (M7). | P2 |
 | Agent feedback modes (send to the T3 team) | ct/settings.ts (`agentFeedback.mode`) | N/A | | Hosted T3 feedback. | P2 |
 | User OTLP export (traces, metrics, logs, Test) | web/components/settings/TelemetryExportSettings.tsx | Missing | | Opt-in, local endpoint only. | P2 |
 | One update flow for providers, hosts and the app (progress, retry, Later) | web/components/ServerUpdateAction.tsx | Partial | app/update/ | The app: background download with progress, Try again, Restart to update or Later. Providers and hosts not yet. | P2 |
@@ -860,7 +860,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
 | Mobile app (pairing, threads, composer, voice, diffs, terminal, PRs, usage) | apps/mobile | N/A | | Mobile app. A later web client served by orbitd would cover approvals on the go. | P2 |
-| Push notifications, Live Activities, widgets | apps/mobile/modules/* | N/A | | Mobile app via T3 Connect. | P2 |
+| Push notifications, Live Activities, widgets | apps/mobile/modules/* | Partial | crates/orbit-relay/src/render.rs (`show`, `respond`), crates/orbit-push-shim (`orbit_push_open`, `orbit_push_answer`, JNI), apps/mobile/native/ios (NotificationService, OrbitWidgets: glance widget, `TurnLiveActivity`, `ApproveRequestIntent`, `OpenThreadIntent`), apps/mobile/native/android/push (`OrbitUnifiedPushService`, `OrbitFcmService`, `OrbitActionReceiver`, `OrbitGlanceWidget`) | Rust decides what each notice shows and what each button answers; thin Swift and Kotlin shims for the targets NSH can't host. Buttons that answer ask for Face ID / fingerprint first. UnifiedPush is the Android default (no relay needed). Left: the NSH app (`apps/mobile`, M0) must register with hosts, store keys for the shims and forward notification responses; extension targets aren't packaged by `nsh package` yet; the Kotlin shims are unbuilt (no Android SDK here); no device or simulator run. | P2 |
 | Hardware-keyboard shortcuts on iPad and Android | apps/mobile | N/A | | Mobile app. | P2 |
 
 ## E. Beyond T3: promises in docs/DESIGN.md
