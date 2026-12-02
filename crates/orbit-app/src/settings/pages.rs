@@ -206,6 +206,20 @@ pub(super) fn composer(cx: &App) -> SettingPage {
                  agent reads it. Off, the composer is a plain text box.",
             )
             .keywords(["markdown", "rich text", "lists", "bullets", "code block", "fence", "formatting"]),
+            SettingItem::new(
+                "Suggest the next prompt",
+                SettingField::switch(
+                    |cx| crate::prefs::get(cx).suggest_prompts,
+                    |v, cx| crate::prefs::update(cx, |p| p.suggest_prompts = v),
+                )
+                .default_value(false),
+            )
+            .description(
+                "After a turn, one quick model call guesses what you will ask next and shows it greyed in the \
+                 empty composer. Tab uses it; typing or Escape sets it aside. It spends a little of the agent's \
+                 usage after every turn.",
+            )
+            .keywords(["suggestion", "next prompt", "ghost text", "autocomplete", "predict"]),
         ]),
     )
 }

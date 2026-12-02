@@ -660,6 +660,10 @@ pub enum TextTask {
     PullRequest,
     /// Free-form: `instructions` applied to `input`.
     Custom { instructions: String },
+    /// The message the user most likely sends next, from the end of the
+    /// conversation in `input` (the composer's suggested next prompt).
+    /// Empty when nothing is a good guess.
+    NextPrompt,
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]

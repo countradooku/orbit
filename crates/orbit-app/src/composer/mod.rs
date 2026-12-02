@@ -35,6 +35,7 @@ mod queue;
 mod redirect;
 mod send;
 mod stash;
+mod suggest;
 mod trigger;
 
 use std::collections::HashMap;
@@ -265,6 +266,12 @@ pub struct Composer {
     pull_request_fetch: Option<Task<()>>,
     /// Why the `#` list is empty (no host, signed out), from the last fetch.
     pull_request_note: Option<SharedString>,
+    /// The suggested next prompt, shown greyed while the box is empty
+    /// (`suggest`), and the request for it.
+    suggestion: Option<suggest::Suggestion>,
+    suggest_task: Option<Task<()>>,
+    /// The text field's placeholder as last set.
+    placeholder: SharedString,
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -325,7 +332,7 @@ impl Composer {
             TextareaState::new(window, cx)
                 .auto_grow(MIN_ROWS, MAX_ROWS)
                 .submit_on_enter(enter_sends)
-                .placeholder("Describe a change, a fix or a question  ·  @ files  ·  $ skills  ·  / commands")
+                .placeholder(suggest::PLACEHOLDER)
         });
         let input_sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
             InputEvent::PressEnter { shift, secondary } => this.on_press_enter(*shift, *secondary, window, cx),
@@ -392,6 +399,9 @@ impl Composer {
             pull_requests: None,
             pull_request_fetch: None,
             pull_request_note: None,
+            suggestion: None,
+            suggest_task: None,
+            placeholder: suggest::PLACEHOLDER.into(),
         };
         composer._subscriptions.push(cx.on_release(|this, cx| this.flush_draft(cx)));
         crate::voice::register_composer(&composer.input, cx.weak_entity(), composer.voice_scope(), cx);
@@ -426,6 +436,11 @@ impl Composer {
             self.running = running;
             // A turn that ended has nothing left to stop.
             self.stopping &= running;
+            if running {
+                self.drop_suggestion(cx);
+            } else {
+                self.request_suggestion(cx);
+            }
             cx.notify();
         }
     }
@@ -1005,6 +1020,10 @@ impl Composer {
             cx.stop_propagation();
             return;
         }
+        if self.accept_suggestion(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.markdown_edit(|text, caret| markdown::on_tab(text, caret, false), window, cx) {
             cx.stop_propagation();
         }
@@ -1072,6 +1091,9 @@ impl Composer {
             self.stash_open = false;
             cx.stop_propagation();
             cx.notify();
+        } else if self.suggestion.is_some() && !self.has_text {
+            self.drop_suggestion(cx);
+            cx.stop_propagation();
         }
     }
 
@@ -1801,6 +1823,7 @@ fn access_description(level: Access) -> &'static str {
 
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_placeholder(window, cx);
         let theme = cx.theme().clone();
         let blocker = self.blocker(cx);
         let token_muted = theme.muted_foreground;

@@ -216,8 +216,17 @@ pub fn task_prompt(task: &TextTask, input: &str) -> String {
              the title and body only.\n\n<changes>\n{input}\n</changes>"
         ),
         TextTask::Custom { instructions } => format!("{instructions}\n\n<input>\n{input}\n</input>"),
+        TextTask::NextPrompt => format!(
+            "Here is the end of a conversation between a developer and a coding agent. Predict the developer's \
+             next message to the agent: one short sentence in their voice, as they would type it (for example \
+             \"Run the tests\" or \"Commit this\"). Do not answer or explain. If there is no clear next step, \
+             reply NONE. Reply with the message only.\n\n<conversation>\n{input}\n</conversation>"
+        ),
     }
 }
+
+/// Longest suggested next prompt kept, in characters.
+const NEXT_PROMPT_MAX: usize = 200;
 
 /// Tidies a model's answer for its task: no code fences, no labels or
 /// quotes around titles, bounded length.
@@ -241,6 +250,12 @@ pub fn clean(task: &TextTask, text: &str) -> String {
             }
             if title.eq_ignore_ascii_case("title") { String::new() } else { title }
         }
+        TextTask::NextPrompt => {
+            let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+            let line = line.trim_matches(['"', '\'', '`', '*', ' ']);
+            let refused = line.trim_end_matches('.').eq_ignore_ascii_case("none") || line.chars().count() > NEXT_PROMPT_MAX;
+            if refused { String::new() } else { line.to_owned() }
+        }
         _ => text.to_owned(),
     }
 }
@@ -256,6 +271,15 @@ mod tests {
         assert_eq!(clean(&TextTask::ThreadTitle, "title"), "");
         let long = "word ".repeat(30);
         assert!(clean(&TextTask::ThreadTitle, &long).chars().count() <= TITLE_MAX + 1);
+    }
+
+    #[test]
+    fn next_prompts_are_one_line_or_nothing() {
+        assert_eq!(clean(&TextTask::NextPrompt, "\"Run the tests\"\n\nBecause…"), "Run the tests");
+        assert_eq!(clean(&TextTask::NextPrompt, "NONE."), "");
+        assert_eq!(clean(&TextTask::NextPrompt, "none"), "");
+        assert_eq!(clean(&TextTask::NextPrompt, &"word ".repeat(60)), "", "too long to be a guess");
+        assert!(task_prompt(&TextTask::NextPrompt, "Agent: Done.").contains("Agent: Done."));
     }
 
     #[test]
