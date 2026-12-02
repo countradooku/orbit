@@ -292,6 +292,64 @@ pub enum Intent {
     /// `orbit://new?prompt=…`, see [`PromptLink`]. An unreadable link says
     /// why.
     NewThread(Result<PromptLink, &'static str>),
+    /// Fill a thread's composer (never sent): `orbit://thread/<id>?prompt=…`.
+    /// Asks before replacing a draft already there.
+    ThreadPrompt { thread: String, prompt: Result<CleanPrompt, &'static str> },
+}
+
+/// A link's prompt with what a person can't see taken out.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CleanPrompt {
+    pub text: String,
+    /// Invisible characters were taken out: the reader is told.
+    pub had_hidden: bool,
+}
+
+/// Takes invisible characters out of a link's prompt and refuses one too
+/// long, or with nothing readable left.
+pub fn clean_prompt(raw: &str) -> Result<CleanPrompt, &'static str> {
+    if raw.chars().count() > PROMPT_LINK_MAX {
+        return Err("This prompt is too long to open from a link.");
+    }
+    let visible: String = raw.chars().filter(|c| !is_invisible(*c)).collect();
+    let had_hidden = visible.len() != raw.len();
+    if !visible.chars().any(|c| !c.is_whitespace() && !c.is_control()) {
+        return Err("This link’s prompt has nothing readable in it, so Orbit didn’t open it.");
+    }
+    Ok(CleanPrompt { text: visible, had_hidden })
+}
+
+/// `owner/name` from what a link's `repo=` holds: `owner/name`, or the
+/// repository's web or clone address.
+pub fn repo_slug(text: &str) -> Option<String> {
+    let text = text.trim().trim_end_matches('/');
+    let path = match orbit_browser::Url::parse(text) {
+        Ok(url) if url.host_str().is_some() => url.path().trim_matches('/').to_owned(),
+        _ => text.strip_prefix("git@").and_then(|t| t.split_once(':')).map_or(text, |(_, p)| p).to_owned(),
+    };
+    let path = path.strip_suffix(".git").unwrap_or(&path);
+    let mut parts = path.split('/').filter(|p| !p.is_empty());
+    let (owner, name) = (parts.next()?, parts.next()?);
+    let valid = |s: &str| s.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c));
+    (valid(owner) && valid(name)).then(|| format!("{owner}/{name}"))
+}
+
+/// The repository and number a link's `pr=` names: `owner/name/123`, or
+/// the pull request's address (`https://github.com/owner/name/pull/123`).
+pub fn pull_request_ref(text: &str) -> Option<(String, u64)> {
+    let text = text.trim().trim_end_matches('/');
+    let path = match orbit_browser::Url::parse(text) {
+        Ok(url) if url.host_str().is_some() => url.path().trim_matches('/').to_owned(),
+        _ => text.to_owned(),
+    };
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let (repo, number) = match parts.as_slice() {
+        [owner, name, number] => (format!("{owner}/{name}"), number),
+        [owner, name, "pull" | "pulls" | "merge_requests", number, ..] => (format!("{owner}/{name}"), number),
+        _ => return None,
+    };
+    let number = number.trim_start_matches('#').parse().ok().filter(|n| *n > 0)?;
+    Some((repo_slug(&repo)?, number))
 }
 
 /// The longest prompt a link opens.
@@ -299,9 +357,12 @@ pub const PROMPT_LINK_MAX: usize = 16_000;
 
 /// A prompt to start a thread with, as a link someone can share:
 /// `orbit://new?prompt=…`, optionally with `project=` (a project's name or
-/// folder), `agent=` (a provider instance, `claude`, `codex`…) and
-/// `model=`. Opening it fills Home's composer and picks the project and
-/// model when this Orbit has them; it never sends.
+/// folder), `repo=` (a hosted repository, `owner/name`, for the project
+/// that is a clone of it), `agent=` (also `provider=`: a provider instance,
+/// `claude`, `codex`…), `model=` and `pr=` (a pull request, `owner/name/12`
+/// or its address: its thread, or a new one on its branch). Opening it fills
+/// the composer and picks the project and model when this Orbit has them; it
+/// never sends. With `pr=` the prompt may be left out.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PromptLink {
     pub prompt: String,
@@ -311,6 +372,10 @@ pub struct PromptLink {
     /// The link's prompt had invisible characters (zero-width spaces,
     /// direction marks, tags), which were taken out: the reader is told.
     pub had_hidden: bool,
+    /// `owner/name` of the repository the project should be a clone of.
+    pub repo: Option<String>,
+    /// The pull request: its repository (`owner/name`) and number.
+    pub pr: Option<(String, u64)>,
 }
 
 impl PromptLink {
@@ -319,12 +384,19 @@ impl PromptLink {
         let mut url = orbit_browser::Url::parse("orbit://new").expect("a valid base");
         {
             let mut query = url.query_pairs_mut();
-            for (key, value) in [("project", &self.project), ("agent", &self.agent), ("model", &self.model)] {
+            for (key, value) in
+                [("project", &self.project), ("repo", &self.repo), ("agent", &self.agent), ("model", &self.model)]
+            {
                 if let Some(value) = value.as_deref().filter(|v| !v.is_empty()) {
                     query.append_pair(key, value);
                 }
             }
-            query.append_pair("prompt", &self.prompt);
+            if let Some((repo, number)) = &self.pr {
+                query.append_pair("pr", &format!("{repo}/{number}"));
+            }
+            if !self.prompt.is_empty() || self.pr.is_none() {
+                query.append_pair("prompt", &self.prompt);
+            }
         }
         url.to_string()
     }
@@ -336,19 +408,32 @@ impl PromptLink {
             return None;
         }
         let value = |key: &str| url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.trim().to_owned()).filter(|v| !v.is_empty());
-        let Some(prompt) = url.query_pairs().find(|(k, _)| k == "prompt").map(|(_, v)| v.into_owned()) else {
-            return Some(Err("This link has no prompt."));
+        let pr = match value("pr") {
+            Some(text) => match pull_request_ref(&text) {
+                Some(pr) => Some(pr),
+                None => return Some(Err("This link’s pull request isn’t one Orbit can read (owner/name/123, or its address).")),
+            },
+            None => None,
         };
-        if prompt.chars().count() > PROMPT_LINK_MAX {
-            return Some(Err("This prompt is too long to open from a link."));
-        }
+        let repo = match value("repo") {
+            Some(text) => match repo_slug(&text) {
+                Some(repo) => Some(repo),
+                None => return Some(Err("This link’s repository isn’t one Orbit can read (owner/name, or its address).")),
+            },
+            None => None,
+        };
+        let raw = url.query_pairs().find(|(k, _)| k == "prompt").map(|(_, v)| v.into_owned());
         // What a person can't see before sending is taken out.
-        let visible: String = prompt.chars().filter(|c| !is_invisible(*c)).collect();
-        let had_hidden = visible.len() != prompt.len();
-        if !visible.chars().any(|c| !c.is_whitespace() && !c.is_control()) {
-            return Some(Err("This link’s prompt has nothing readable in it, so Orbit didn’t open it."));
-        }
-        Some(Ok(PromptLink { prompt: visible, project: value("project"), agent: value("agent"), model: value("model"), had_hidden }))
+        let (prompt, had_hidden) = match (raw, &pr) {
+            (Some(raw), _) if !raw.trim().is_empty() || pr.is_none() => match clean_prompt(&raw) {
+                Ok(clean) => (clean.text, clean.had_hidden),
+                Err(why) => return Some(Err(why)),
+            },
+            (_, Some(_)) => (String::new(), false),
+            (_, None) => return Some(Err("This link has no prompt.")),
+        };
+        let agent = value("agent").or_else(|| value("provider"));
+        Some(Ok(PromptLink { prompt, project: value("project"), agent, model: value("model"), had_hidden, repo, pr }))
     }
 }
 
@@ -368,7 +453,19 @@ pub fn intents(launch: &Launch) -> Vec<Intent> {
         } else if let Some(link) = PromptLink::parse(arg) {
             out.push(Intent::NewThread(link));
         } else if let Some(rest) = arg.strip_prefix("orbit://thread/") {
-            out.push(Intent::Thread(rest.trim_end_matches('/').to_owned()));
+            match rest.split_once('?') {
+                Some((thread, query)) => {
+                    let thread = thread.trim_end_matches('/').to_owned();
+                    let prompt = orbit_browser::Url::parse(&format!("orbit://x/?{query}"))
+                        .ok()
+                        .and_then(|u| u.query_pairs().find(|(k, _)| k == "prompt").map(|(_, v)| v.into_owned()));
+                    match prompt {
+                        Some(raw) => out.push(Intent::ThreadPrompt { thread, prompt: clean_prompt(&raw) }),
+                        None => out.push(Intent::Thread(thread)),
+                    }
+                }
+                None => out.push(Intent::Thread(rest.trim_end_matches('/').to_owned())),
+            }
         } else if arg == "--thread" {
             if let Some(id) = args.next() {
                 out.push(Intent::Thread(id.clone()));
@@ -435,13 +532,40 @@ mod tests {
     }
 
     #[test]
+    fn links_carry_repositories_pull_requests_and_thread_prompts() {
+        assert_eq!(repo_slug("pingdotgg/t3code").as_deref(), Some("pingdotgg/t3code"));
+        assert_eq!(repo_slug("https://github.com/pingdotgg/t3code.git").as_deref(), Some("pingdotgg/t3code"));
+        assert_eq!(repo_slug("git@github.com:o/r.git").as_deref(), Some("o/r"));
+        assert_eq!(repo_slug("nope"), None);
+        assert_eq!(pull_request_ref("o/r/123"), Some(("o/r".into(), 123)));
+        assert_eq!(pull_request_ref("https://github.com/o/r/pull/7/files"), Some(("o/r".into(), 7)));
+        assert_eq!(pull_request_ref("o/r/x"), None);
+        // A pull request link needs no prompt; `provider=` names the agent.
+        let link = PromptLink::parse("orbit://new?pr=o/r/12&provider=codex").unwrap().unwrap();
+        assert_eq!((link.pr.clone(), link.agent.as_deref(), link.prompt.as_str()), (Some(("o/r".into(), 12)), Some("codex"), ""));
+        assert_eq!(PromptLink::parse(&link.to_url()), Some(Ok(link)));
+        let with_repo = PromptLink { prompt: "Go".into(), repo: Some("o/r".into()), ..Default::default() };
+        assert_eq!(with_repo.to_url(), "orbit://new?repo=o%2Fr&prompt=Go");
+        assert!(matches!(PromptLink::parse("orbit://new?repo=%20&prompt=x"), Some(Ok(_))), "an empty value is no value");
+        assert!(matches!(PromptLink::parse("orbit://new?pr=garbage&prompt=x"), Some(Err(_))));
+        // A thread link with a prompt fills that thread's composer.
+        let launch = Launch { args: vec!["orbit://thread/thr_3?prompt=Look%20again".into()], cwd: String::new() };
+        assert_eq!(
+            intents(&launch),
+            vec![Intent::ThreadPrompt { thread: "thr_3".into(), prompt: Ok(CleanPrompt { text: "Look again".into(), had_hidden: false }) }]
+        );
+        let launch = Launch { args: vec!["orbit://thread/thr_3/?other=1".into()], cwd: String::new() };
+        assert_eq!(intents(&launch), vec![Intent::Thread("thr_3".into())]);
+    }
+
+    #[test]
     fn prompt_links_round_trip_and_refuse_what_cant_be_read() {
         let link = PromptLink {
             prompt: "Fix the login redirect & add a test\nthen run `cargo test` — 100%".into(),
             project: Some("storefront web".into()),
             agent: Some("claude".into()),
             model: Some("opus".into()),
-            had_hidden: false,
+            ..Default::default()
         };
         let url = link.to_url();
         assert!(url.starts_with("orbit://new?project=storefront+web&agent=claude&model=opus&prompt="), "{url}");

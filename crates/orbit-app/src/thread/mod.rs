@@ -1220,6 +1220,16 @@ impl ThreadView {
         cite::open(self.id, item, quote, self.composer.clone(), window, cx);
     }
 
+    /// A sent message's Copy prompt link (with this thread's project, agent
+    /// and model when `with_context`).
+    pub(crate) fn copy_prompt_link(&mut self, item: ItemId, with_context: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.app.read(cx).state();
+        let Some(ItemBody::User(message)) = state.timeline(self.id).and_then(|t| t.get(item)).map(|i| &i.body) else { return };
+        let Some(thread) = state.threads.get(&self.id) else { return };
+        let (text, thread, projects) = (message.text.clone(), thread.clone(), state.projects.clone());
+        crate::project::prompt_link::copy_message(&text, &thread, &projects, with_context, window, cx);
+    }
+
     /// Scrolls the timeline to `item` (a citation's reply), opening the
     /// fold it is hidden in.
     pub(crate) fn reveal_item(&mut self, item: ItemId, cx: &mut Context<Self>) {

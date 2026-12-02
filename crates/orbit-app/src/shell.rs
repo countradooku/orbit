@@ -1167,6 +1167,13 @@ impl Workspace {
                 Intent::Folder(path) => self.add_project_path(path.display().to_string(), window, cx),
                 Intent::Pair { url, code } => crate::hosts::add::open_pairing(url, code, window, cx),
                 Intent::NewThread(link) => crate::project::prompt_link::open(self, link, window, cx),
+                Intent::ThreadPrompt { thread, prompt } => {
+                    let id = thread.parse::<ThreadId>().ok().filter(|id| self.app.read(cx).state().threads.contains_key(id));
+                    match id {
+                        Some(id) => crate::project::prompt_link::fill_thread(self, id, prompt, window, cx),
+                        None => window.push_notification(crate::notify::error(format!("There is no thread “{thread}”.")), cx),
+                    }
+                }
             }
         }
     }

@@ -26,7 +26,7 @@ use std::ops::Range;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
@@ -904,6 +904,20 @@ fn render_user(
                 })
                 .child(time_label(("user-time", id.0), id.created_ms(), now, theme))
                 .child(Clipboard::new(("copy-user", id.0)).value(text.clone()))
+                .child({
+                    let weak = weak.clone();
+                    Button::new(("link-user", id.0)).ghost().xsmall().icon(Lucide::Link).tooltip("Copy prompt link").dropdown_menu(
+                        move |menu, _, _| {
+                            let (plain, full) = (weak.clone(), weak.clone());
+                            menu.item(PopupMenuItem::new("Copy prompt link").on_click(move |_, window, cx| {
+                                let _ = plain.update(cx, |this, cx| this.copy_prompt_link(id, false, window, cx));
+                            }))
+                            .item(PopupMenuItem::new("Copy prompt link with project and model").on_click(move |_, window, cx| {
+                                let _ = full.update(cx, |this, cx| this.copy_prompt_link(id, true, window, cx));
+                            }))
+                        },
+                    )
+                })
                 .when(!busy && !archived, |el| {
                     let weak = weak.clone();
                     el.child(

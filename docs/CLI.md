@@ -180,20 +180,22 @@ what the agents report. The failover policy, alerts and pins live in
 ## Links
 
 `orbit-desktop <link>` (or a second launch with one, which hands it to the
-running window) opens these. `orbit://` is not registered with the OS yet,
-so links are opened by passing them to `orbit-desktop`.
+running window) opens these. A release build registers `orbit://` with the
+OS, so the links open from a browser or a pull request comment too.
 
 | Link | Opens |
 | --- | --- |
-| `orbit://thread/<id>` | That thread (the palette's Copy thread link) |
+| `orbit://thread/<id>` | That thread (the palette's Copy thread link). Pasted into a composer, it becomes a thread chip. |
+| `orbit://thread/<id>?prompt=…` | That thread, its composer filled in; asks before replacing a draft there |
 | `orbit://pair?host=…&code=…` | Add host, filled in (Settings › Hosts › Share) |
-| `orbit://new?prompt=…[&project=…][&agent=…][&model=…]` | A prompt link: Home, its composer filled in |
+| `orbit://new?prompt=…[&project=…][&repo=…][&agent=…][&model=…][&pr=…]` | A prompt link: Home (or the pull request's thread), its composer filled in |
 
 A prompt link never sends and never changes the access level: it only fills
 Home's composer for you to read and send. The palette's **Copy prompt link**
 makes one from the open composer's draft (**with project and model** adds
 the open project's name, the agent instance and the model; a project's own
-submenu adds that project). By hand, percent-encode the values:
+submenu adds that project), and every sent message has **Copy prompt link**
+under it. By hand, percent-encode the values:
 
 ```text
 orbit://new?prompt=Fix%20the%20failing%20test
@@ -202,10 +204,12 @@ orbit://new?project=storefront&agent=claude&model=opus&prompt=Review%20the%20che
 
 | Parameter | Meaning |
 | --- | --- |
-| `prompt` | The draft, up to 16,000 characters. Required. |
+| `prompt` | The draft, up to 16,000 characters. Required unless `pr` is set. |
 | `project` | A project's name (any case), folder (`~/` allowed) or folder name. Without it, Home's current project stays. |
-| `agent` | A provider instance id (`claude-work`), a runtime (`claude`, `codex`) or an agent's name. |
+| `repo` | A hosted repository (`owner/name` or its address): the project that is a clone of it, the one used most lately. When none is, Orbit offers to clone it or to go on without a project. |
+| `agent` (or `provider`) | A provider instance id (`claude-work`), a runtime (`claude`, `codex`) or an agent's name. |
 | `model` | A model's id or name for that agent (else for the project's usual agent). |
+| `pr` | A pull request (`owner/name/123` or its address): the thread already working on it, or, once you confirm, a checkout of its branch in a new worktree. |
 
 What the link names but this Orbit doesn't have is said in a notice. An
 unknown agent or model leaves the usual one; an unknown project leaves the

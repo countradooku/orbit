@@ -334,6 +334,11 @@ impl Composer {
         Self::build(DraftTarget::Thread(thread), app, config, window, cx)
     }
 
+    /// The open composer of `thread`, if its view is open.
+    pub fn of_thread(thread: ThreadId, cx: &App) -> Option<Entity<Composer>> {
+        cx.try_global::<ThreadComposers>().and_then(|c| c.0.get(&thread)).and_then(|c| c.upgrade())
+    }
+
     /// Puts context in front of `thread`'s agent from anywhere in the app
     /// (the review sheet, a terminal): a chip in that thread's composer.
     /// Returns whether the thread's composer is open to take it.

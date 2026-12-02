@@ -748,6 +748,8 @@ impl Composer {
                     self.store_bytes(name, ContextKind::Paste.mime().into(), text.as_bytes().to_vec(), None, cx);
                     handled = true;
                 }
+                // A copied thread link (Copy thread reference) is a chip.
+                ClipboardEntry::String(text) if self.paste_thread_links(text.text(), cx) => handled = true,
                 // Mentions in it become chips once it is in (`tokens`).
                 ClipboardEntry::String(text) => {
                     self.chip_after_paste |= text.text().contains('@') || text.text().contains("model:")
@@ -755,6 +757,28 @@ impl Composer {
             }
         }
         handled
+    }
+
+    /// A paste that is only thread links (`orbit://thread/<id>`, as Copy
+    /// thread reference makes): each thread this host has becomes a thread
+    /// chip. Returns whether the paste was taken.
+    fn paste_thread_links(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let Some(ids) = pasted_thread_links(text) else { return false };
+        let state = self.app.read(cx).state();
+        let threads: Option<Vec<(ThreadId, String)>> = ids
+            .iter()
+            .map(|id| {
+                let id = id.parse::<ThreadId>().ok()?;
+                state.threads.get(&id).map(|t| (id, crate::thread::display_title(t).to_owned()))
+            })
+            .collect();
+        // A link to a thread this host doesn't have stays text.
+        let Some(threads) = threads else { return false };
+        for (id, title) in threads {
+            let pending = self.begin_pending(title, Retry::Thread(id), Stage::Storing);
+            self.export_thread(pending, id, cx);
+        }
+        true
     }
 
     /// Ctrl+Shift+V: the clipboard's text inline, however long.
@@ -778,6 +802,19 @@ impl Composer {
     fn focus_input_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
+}
+
+/// The thread ids of a paste made only of thread links, or `None`.
+fn pasted_thread_links(text: &str) -> Option<Vec<String>> {
+    let ids: Vec<String> = text
+        .split_whitespace()
+        .map(|word| {
+            let rest = word.strip_prefix("orbit://thread/")?;
+            let id = rest.split(['?', '#']).next()?.trim_end_matches('/');
+            (!id.is_empty() && !id.contains('/')).then(|| id.to_owned())
+        })
+        .collect::<Option<_>>()?;
+    (!ids.is_empty()).then_some(ids)
 }
 
 /// How a picked folder is mentioned: relative inside the workspace,
@@ -879,6 +916,17 @@ mod tests {
         assert_eq!(page_stem(None), "preview");
         assert_eq!(context_title("#go.md", ContextKind::Element), "#go");
         assert_eq!(context_title("terminal-selection.md", ContextKind::Terminal), "terminal-selection.md");
+    }
+
+    #[test]
+    fn a_paste_of_thread_links_is_read_as_threads() {
+        assert_eq!(super::pasted_thread_links(" orbit://thread/thr_1 \n"), Some(vec!["thr_1".to_owned()]));
+        assert_eq!(
+            super::pasted_thread_links("orbit://thread/thr_1/ orbit://thread/thr_2?prompt=x"),
+            Some(vec!["thr_1".to_owned(), "thr_2".to_owned()])
+        );
+        assert_eq!(super::pasted_thread_links("see orbit://thread/thr_1"), None, "words around it: text");
+        assert_eq!(super::pasted_thread_links(""), None);
     }
 
     #[test]
