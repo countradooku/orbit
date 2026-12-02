@@ -19,23 +19,27 @@ The table is computed from the rows by `scripts/parity-summary.sh` (run it after
 
 | Status | Rows | P0 | P1 | P2 |
 |---|---:|---:|---:|---:|
-| Done | 690 | 57 | 211 | 422 |
-| Partial | 28 | 0 | 4 | 24 |
-| Missing | 18 | 0 | 0 | 18 |
+| Done | 705 | 57 | 211 | 437 |
+| Partial | 24 | 0 | 4 | 20 |
+| Missing | 7 | 0 | 0 | 7 |
 | N/A | 0 | 0 | 0 | 0 |
 | **Total** | **736** | **57** | **215** | **464** |
 <!-- summary:end -->
 
-Where the gaps are (2026-12-02, after merging WP1 to WP14 and the mobile track M0 to M7):
+Where the gaps are (2026-12-02, after merging pass 2: WP1 to WP14 again, on top of pass 1 and the mobile track M0 to M7):
 
 * **P0 is closed.** Every P0 row is Done.
 * **P1: four rows, all Partial, all on the phone.** Every desktop P1 row is Done. The four left are the mobile thread list, timeline, composer and push notifications; each row's "Better" column says what is still missing.
-* **P2: 24 Partial and 18 Missing rows.** The Partial rows are mostly narrower UI over engine features that exist (preview browser profiles and screencast, workflow step options, webhook inspector, MCP Apps, settings for update channels and Labs). The Missing rows are the larger Orbit-native pieces: guest links, linked environments and continuing a thread on another machine, the localhost tunnel (and the phone's preview browser on top of it), Tailscale serve, workflow concurrency, store and forge calls, headless host administration, and on mobile the Devices panel and voice.
+* **Desktop P2: 17 Partial and 4 Missing rows.** Pass 2 closed most of the earlier Missing rows (guest links, linked environments and continuing a thread on another machine, Tailscale serve, workflow concurrency, store and forge calls, headless host administration, the webhook inspector). What is left falls in four groups:
+  * *Needs a protocol channel that isn't built yet:* the localhost tunnel, the remote headless browser screencast, the Devices panel for remote hosts and the phone, voice transcription on the thread's host, host-published theme assets, and the relay holding webhook deliveries while a host is offline.
+  * *Needs toolkit work in GPUI or GPUI Kit:* dragging files out to Finder or Explorer, and per-block alignment for right-to-left text in the composer.
+  * *Platform gaps:* browser profiles, cookie import, passkeys, favicons and mute on Windows' WebView2; the accessibility tree on Linux; the WSL backend.
+  * *Product or release decisions:* the Muse Code driver (no public protocol), translations (machine-drafted or reviewed), publishing update channels and the release key, the ACP flavour quirks (Grok, Kiro, Antigravity), Labs switches for features that are still Partial, read-only terminal observers (waiting on the read-only device grant, now merged), MCP Apps drawn inline with a host bridge, and PR, issue and run views as right-panel tabs.
 * **Mobile: 12 of 22 rows Done**, 7 Partial and 3 Missing. Push, Live Activities and widgets are Partial: the host and relay side works, but the notification extension, widgets and Android push services are still Swift and Kotlin shims (apps/mobile/native), which the move to an NSH-only mobile app has to replace or drop.
 * **No N/A rows remain.**
 * **Section F.14's defects are all fixed**, the last two (checkpoint pruning and the idle-session policy) on 2026-11-30.
 
-Work packages WP1 to WP14 and M0 to M7 (docs/plans/t3-parity-full-prompt.md) are all merged; the rows above are what they left. Protocol version 35.
+Pass 2's packages (docs/plans/t3-parity-full-prompt.md) are all merged; the rows above are what they left. Protocol version 45.
 
 ---
 
@@ -53,7 +57,7 @@ Work packages WP1 to WP14 and M0 to M7 (docs/plans/t3-parity-full-prompt.md) are
 | Checked-in project file (icon, workspace mode, submodules, ignoreRepositories, worktreeLayout, sparse patterns, scripts) | ct/t3ProjectFile.ts, srv/project/T3ProjectFileLoader.ts | Done | core/engine/workspaces/import/project_file.rs (`checked_in_file`, `t3_json`), proto/workspace/setup.rs (`ProjectFile`), docs/orbit-toml.md | Read an `orbit.toml`, and also read `t3.json` so teams can switch without rewriting config. `orbit.toml` gains icon_path, workspace_mode, submodules, sparse_patterns, ignore_repositories, worktree_layout; T3's `t3.json` is read as is (also imported as targets and setup). Applying submodules, sparse patterns and the layout commands when a worktree is made is the WP2 worktree rows' work. | P2 |
 | Settings resolution order: project, environment, checked-in file, default | doc/project-settings.md | Done | proto/workspace/setup.rs (`resolve`, `ProjectSetup::workspace_mode`, `submodules`), app/project/setup.rs (`inherited_item`) | Show the winning layer next to each value. Each inherited row says which layer won (Set for this project, From this machine's defaults, From the checked-in file, Orbit's default) and resets to Inherit. | P2 |
 | Tracked-folder rescan (every 30 s) | srv/project/ProjectService.ts:193 | Done | core/engine/workspaces/setup.rs (`watch_setup`, `folder_changed`, `rescan_project`) | File-watcher driven (core/git/watch.rs), never a timer; idle refresh loops caused CPU burn (#4773). A non-recursive file watcher on the project folder and the tracked folders' parents, settled for 400 ms; never a timer. Rescan by hand from Settings. | P2 |
-| Invalid checked-in project file reported to the user (every action and icon it declares is ignored, with a hint to fix the syntax) | web/components/settings/ProjectActionsSettings.tsx ("t3.json is invalid") | Missing |  | Orbit only logs a broken orbit.toml or t3.json (core/engine/workspaces/import.rs:36, :260, `log::warn!`). Neither project settings nor Import… say it failed to parse. | P2 |
+| Invalid checked-in project file reported to the user (every action and icon it declares is ignored, with a hint to fix the syntax) | web/components/settings/ProjectActionsSettings.tsx ("t3.json is invalid") | Done | proto/workspace/setup.rs (`ProjectFile::error`, `PROJECT_FILE_HINT`, `an_invalid_checked_in_file_declares_nothing`), core/engine/workspaces/import/project_file.rs (`a_broken_file_is_reported_and_declares_nothing`), app/project/setup.rs (`file_summary`, `the_file_summary_reports_errors_with_the_hint`), app/sidebar.rs (project row warning) | A broken orbit.toml or t3.json declares nothing (no actions, no icon) and says why in Settings › Projects and as a warning on the project's sidebar row, with the parser's message and a hint to fix the syntax. | P2 |
 
 ### Projects: adding
 
