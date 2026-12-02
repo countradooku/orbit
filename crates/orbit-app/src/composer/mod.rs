@@ -36,6 +36,7 @@ mod redirect;
 mod send;
 mod stash;
 mod suggest;
+mod tokens;
 mod trigger;
 
 use std::collections::HashMap;
@@ -272,6 +273,9 @@ pub struct Composer {
     suggest_task: Option<Task<()>>,
     /// The text field's placeholder as last set.
     placeholder: SharedString,
+    /// A paste with `@` mentions just went in: chip them on the next
+    /// change (`tokens`).
+    chip_after_paste: bool,
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -402,6 +406,7 @@ impl Composer {
             suggestion: None,
             suggest_task: None,
             placeholder: suggest::PLACEHOLDER.into(),
+            chip_after_paste: false,
         };
         composer._subscriptions.push(cx.on_release(|this, cx| this.flush_draft(cx)));
         crate::voice::register_composer(&composer.input, cx.weak_entity(), composer.voice_scope(), cx);
@@ -598,6 +603,9 @@ impl Composer {
         }
         if settings::get(cx).composer.submit == SubmitKey::ModEnterMultiline {
             self.sync_enter_key(cx);
+        }
+        if std::mem::take(&mut self.chip_after_paste) {
+            self.chip_pasted_mentions(cx);
         }
         self.update_completion(&text, cx);
         self.schedule_draft_save(cx);
@@ -1827,6 +1835,7 @@ impl Render for Composer {
         let theme = cx.theme().clone();
         let blocker = self.blocker(cx);
         let token_muted = theme.muted_foreground;
+        let token_warning = theme.warning;
         let this = cx.weak_entity();
         let pill = self.model_picker.render_pill(&self.config, &self.app, window, cx);
         let composer_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
@@ -1860,6 +1869,14 @@ impl Render for Composer {
                     .on_paste(move |item, window, cx| this.update(cx, |this, cx| this.paste(item, window, cx)).unwrap_or(false))
                     .token(move |token, _, _| {
                         let id = token.token().id();
+                        // A pasted mention this workspace doesn't have: dashed.
+                        if id.starts_with(tokens::MISSING) {
+                            return InputToken::new(token)
+                                .icon(Icon::new(IconName::TriangleAlert).text_color(token_warning))
+                                .border_dashed()
+                                .border_color(token_warning)
+                                .text_color(token_muted);
+                        }
                         let icon = if id.starts_with("skill:") {
                             Icon::new(Lucide::Sparkles)
                         } else if id.ends_with('/') {

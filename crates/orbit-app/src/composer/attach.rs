@@ -646,7 +646,8 @@ impl Composer {
                     self.store_bytes(name, ContextKind::Paste.mime().into(), text.as_bytes().to_vec(), None, cx);
                     handled = true;
                 }
-                ClipboardEntry::String(_) => {}
+                // Mentions in it become chips once it is in (`tokens`).
+                ClipboardEntry::String(text) => self.chip_after_paste |= text.text().contains('@'),
             }
         }
         handled
