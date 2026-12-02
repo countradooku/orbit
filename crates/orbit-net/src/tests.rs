@@ -218,3 +218,38 @@ fn a_restart_is_answered_before_the_host_stops() {
         engine.shutdown();
     }
 }
+
+/// A shared host speaks only the encrypted transport: an Orbit from before
+/// it is told to update, whether it pairs or connects.
+#[test]
+fn a_shared_host_tells_plain_clients_to_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(dir.path());
+    let control = std::sync::Arc::new(crate::host::HostControl::default());
+    let share = crate::share::Share::start(engine.clone(), control.clone(), dir.path());
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let status = share.command(ShareCommand::Enable { listen: format!("127.0.0.1:{port}") }).unwrap();
+    assert_eq!(crate::noise::parse_key(&status.key), Some(share.key().public));
+    let url = format!("ws://127.0.0.1:{port}/");
+    let request = crate::host::ControlRequest { op: "pair".into(), code: "ABCD-EFGH".into(), ..Default::default() };
+    let answer = block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut link, channel) = loop {
+            match crate::client::open_raw(&url, false).await {
+                Ok(open) => break open,
+                Err(e) => assert!(Instant::now() < deadline, "{e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(channel.is_none(), "plain, as an older Orbit connects");
+        link.send(&serde_json::to_vec(&request).unwrap()).await.unwrap();
+        link.next().await.unwrap().unwrap()
+    });
+    let challenge: crate::share::PairChallenge = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(challenge.error, crate::share::UPDATE_TO_CONNECT);
+    // Pairing through the encrypted transport gets as far as the code.
+    let err = crate::share::pair(&url, "ABCD-EFGH", "Laptop", |_| {}).unwrap_err();
+    assert!(err.contains("isn’t pairing"), "{err}");
+    share.command(ShareCommand::Disable).unwrap();
+    engine.shutdown();
+}

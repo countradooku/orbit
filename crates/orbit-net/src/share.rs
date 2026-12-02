@@ -14,15 +14,16 @@
 //!   keeps only the token's SHA-256.
 //! * **Devices** are listed with when they were last seen and revoked one
 //!   by one; revoking closes their connections at once.
-//! * The listener speaks the same protocol as the loopback endpoint, plain
-//!   WebSocket: on a network that does not encrypt (anything but Tailscale
-//!   or a VPN), traffic can be read and the token reused by someone on the
-//!   path. SSH hosts don't have this problem.
+//! * The listener speaks the same protocol as the loopback endpoint, inside
+//!   the encrypted transport of [`crate::noise`] (Noise XX). The host's
+//!   public key is in the pairing link, and paired devices pin it. A client
+//!   from before encryption is told to update.
 //!
-//! The pairing exchange is two JSON frames on a fresh connection: the
-//! client sends a control request with `op: "pair"`; the host answers
-//! `{"verify","nonce"}` at once and `{"token","device"}` (or `{"error"}`)
-//! once the user decided.
+//! The pairing exchange is two JSON frames on a fresh (encrypted)
+//! connection: the client sends a control request with `op: "pair"`; the
+//! host answers `{"verify","nonce"}` at once and `{"token","device"}` (or
+//! `{"error"}`) once the user decided. The digits bind the handshake, so a
+//! man in the middle shows different digits on the two screens.
 
 use std::io;
 use std::path::Path;
@@ -117,9 +118,17 @@ pub fn looks_like_code(text: &str) -> bool {
     code.len() == 8 && code.bytes().all(|b| ALPHABET.contains(&b)) && text.trim().len() <= 10
 }
 
-/// The six digits both screens show for one exchange.
-pub fn verify_digits(code: &str, client_nonce: &str, host_nonce: &str) -> String {
-    let digest = Sha256::digest(format!("orbit-pair\n{}\n{client_nonce}\n{host_nonce}", normalize_code(code)).as_bytes());
+/// What an Orbit from before the encrypted transport is told by a shared
+/// host (and what a device paired before it hears too).
+pub const UPDATE_TO_CONNECT: &str =
+    "That computer now encrypts its connections. Update Orbit on this device if it’s older, then pair it again.";
+
+/// The six digits both screens show for one exchange. `channel` is the
+/// encrypted transport's handshake hash ([`crate::noise::Established`]):
+/// someone relaying between two handshakes can't make the digits match.
+pub fn verify_digits(code: &str, client_nonce: &str, host_nonce: &str, channel: &[u8]) -> String {
+    let channel = crate::noise::to_hex(channel);
+    let digest = Sha256::digest(format!("orbit-pair\n{}\n{client_nonce}\n{host_nonce}\n{channel}", normalize_code(code)).as_bytes());
     let n = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
     format!("{:03} {:03}", n / 1000, n % 1000)
 }
@@ -141,8 +150,10 @@ pub fn pair_host(status: &orbit_proto::ShareStatus) -> Option<String> {
 }
 
 /// The pairing link another device opens (or pastes into Add host):
-/// `orbit://pair?host=<address>&code=<code>`, both percent-encoded.
-pub fn pair_link(host: &str, code: &str) -> String {
+/// `orbit://pair?host=<address>&code=<code>&key=<host key>`, percent-encoded.
+/// The key (from [`ShareStatus::key`](orbit_proto::ShareStatus)) is pinned
+/// by the device; an empty one is left out.
+pub fn pair_link(host: &str, code: &str, key: &str) -> String {
     fn encode(text: &str) -> String {
         let mut out = String::with_capacity(text.len());
         for byte in text.bytes() {
@@ -153,7 +164,62 @@ pub fn pair_link(host: &str, code: &str) -> String {
         }
         out
     }
-    format!("orbit://pair?host={}&code={}", encode(host), encode(code))
+    let mut link = format!("orbit://pair?host={}&code={}", encode(host), encode(code));
+    if !key.trim().is_empty() {
+        link.push_str(&format!("&key={}", encode(key.trim())));
+    }
+    link
+}
+
+/// The address (with the pinned key, see [`crate::noise::with_key`]) and
+/// the code a pairing link carries.
+pub fn parse_pair_link(text: &str) -> Option<(String, String)> {
+    fn decode(text: &str) -> Option<String> {
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut ix = 0;
+        while ix < bytes.len() {
+            match bytes[ix] {
+                b'%' => {
+                    let hex = std::str::from_utf8(bytes.get(ix + 1..ix + 3)?).ok()?;
+                    out.push(u8::from_str_radix(hex, 16).ok()?);
+                    ix += 3;
+                }
+                b'+' => {
+                    out.push(b' ');
+                    ix += 1;
+                }
+                byte => {
+                    out.push(byte);
+                    ix += 1;
+                }
+            }
+        }
+        String::from_utf8(out).ok()
+    }
+    let query = text.trim().strip_prefix("orbit://pair?")?;
+    let mut host = None;
+    let mut code = None;
+    let mut key = None;
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=')?;
+        let value = decode(value)?;
+        if value.is_empty() {
+            continue;
+        }
+        match name {
+            "host" => host = Some(value),
+            "code" => code = Some(value),
+            "key" => key = Some(value),
+            _ => {}
+        }
+    }
+    let host = host?;
+    let url = match key {
+        Some(key) => crate::noise::with_key(&host, &key),
+        None => host,
+    };
+    Some((url, code?))
 }
 
 /// The host's first answer to a pairing request.
@@ -174,10 +240,23 @@ pub struct PairResult {
     pub error: String,
 }
 
-/// Pairs with the host at `url` (`ws://ip:port/`) using `code`, naming
-/// this device `device`. `on_verify` gets the digits to show while the
-/// user at the host decides. Returns the device token. Blocking.
-pub fn pair(url: &str, code: &str, device: &str, on_verify: impl FnOnce(String)) -> Result<String, String> {
+/// A device paired with a host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paired {
+    /// The device's token.
+    pub token: String,
+    /// The host's address with its key pinned (`ws://ip:port/#key=…`):
+    /// what to connect to from now on.
+    pub url: String,
+    /// The host key's fingerprint, to show.
+    pub fingerprint: String,
+}
+
+/// Pairs with the host at `url` (`ws://ip:port/`, or with `#key=…` from a
+/// pairing link, which must then match) using `code`, naming this device
+/// `device`. `on_verify` gets the digits to show while the user at the
+/// host decides. Blocking.
+pub fn pair(url: &str, code: &str, device: &str, on_verify: impl FnOnce(String)) -> Result<Paired, String> {
     let nonce = random_hex(16).map_err(|e| e.to_string())?;
     let request = crate::host::ControlRequest {
         token: String::new(),
@@ -190,7 +269,8 @@ pub fn pair(url: &str, code: &str, device: &str, on_verify: impl FnOnce(String))
     let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async move {
-        let mut link = crate::client::open_raw(url).await?;
+        let (mut link, channel) = crate::client::open_raw(url, true).await?;
+        let (remote, channel) = channel.ok_or("The host didn’t encrypt the connection.")?;
         link.send(&body).await?;
         let first = tokio::time::timeout(std::time::Duration::from_secs(15), link.next())
             .await
@@ -200,7 +280,7 @@ pub fn pair(url: &str, code: &str, device: &str, on_verify: impl FnOnce(String))
         if !challenge.error.is_empty() {
             return Err(challenge.error);
         }
-        let ours = verify_digits(code, &nonce, &challenge.nonce);
+        let ours = verify_digits(code, &nonce, &challenge.nonce, &channel);
         if ours != challenge.verify {
             return Err("The host’s confirmation number doesn’t match this one; pairing stopped.".into());
         }
@@ -214,7 +294,12 @@ pub fn pair(url: &str, code: &str, device: &str, on_verify: impl FnOnce(String))
         if !result.error.is_empty() {
             return Err(result.error);
         }
-        Ok(result.token)
+        let (base, _) = crate::noise::split_key(url);
+        Ok(Paired {
+            token: result.token,
+            url: crate::noise::with_key(base, &crate::noise::to_hex(&remote)),
+            fingerprint: crate::noise::fingerprint(&remote),
+        })
     })
 }
 
@@ -271,6 +356,8 @@ mod serve {
     /// for the user, and the paired devices.
     pub struct Share {
         data_dir: PathBuf,
+        /// The encrypted transport's static key.
+        key: crate::noise::HostKey,
         engine: EngineHandle,
         control: Arc<HostControl>,
         inner: Mutex<Inner>,
@@ -312,8 +399,13 @@ mod serve {
         pub fn start(engine: EngineHandle, control: Arc<HostControl>, data_dir: &std::path::Path) -> Arc<Self> {
             let file = ShareFile::load(data_dir);
             let enabled = file.enabled;
+            let key = crate::noise::HostKey::load_or_create(data_dir).unwrap_or_else(|err| {
+                log::warn!("couldn’t keep the sharing key in {}: {err}", data_dir.display());
+                crate::noise::HostKey::generate().expect("a key")
+            });
             let share = Arc::new(Self {
                 data_dir: data_dir.to_owned(),
+                key,
                 engine,
                 control,
                 inner: Mutex::new(Inner {
@@ -330,6 +422,11 @@ mod serve {
                 share.listen();
             }
             share
+        }
+
+        /// The encrypted transport's key.
+        pub fn key(&self) -> &crate::noise::HostKey {
+            &self.key
         }
 
         fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -367,6 +464,7 @@ mod serve {
                         connected: inner.connected.contains_key(&d.id),
                     })
                     .collect(),
+                key: self.key.public_hex(),
             }
         }
 
@@ -501,6 +599,7 @@ mod serve {
             code: &str,
             device: &str,
             client_nonce: &str,
+            channel: &[u8],
             from: String,
         ) -> Result<(PairChallenge, u64, tokio::sync::oneshot::Receiver<bool>), String> {
             let mut inner = self.lock();
@@ -520,7 +619,7 @@ mod serve {
             // One device per code.
             inner.code = None;
             let host_nonce = random_hex(16).map_err(|e| e.to_string())?;
-            let verify = verify_digits(&code, client_nonce, &host_nonce);
+            let verify = verify_digits(&code, client_nonce, &host_nonce, channel);
             let id = inner.next_request;
             inner.next_request += 1;
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -571,10 +670,29 @@ mod tests {
 
     #[test]
     fn both_sides_derive_the_same_digits() {
-        let a = verify_digits("ABCD-EFGH", "c1", "h1");
-        assert_eq!(a, verify_digits("abcdefgh", "c1", "h1"));
-        assert_ne!(a, verify_digits("ABCD-EFGH", "c2", "h1"));
+        let a = verify_digits("ABCD-EFGH", "c1", "h1", b"hash");
+        assert_eq!(a, verify_digits("abcdefgh", "c1", "h1", b"hash"));
+        assert_ne!(a, verify_digits("ABCD-EFGH", "c2", "h1", b"hash"));
+        assert_ne!(a, verify_digits("ABCD-EFGH", "c1", "h1", b"another handshake"));
         assert_eq!(a.len(), 7);
+    }
+
+    #[test]
+    fn pairing_links_carry_the_address_the_code_and_the_key() {
+        let key = crate::noise::to_hex(&[7; 32]);
+        let link = pair_link("ws://100.101.102.103:7840/", "ABCD-EFGH", &key);
+        assert!(link.starts_with("orbit://pair?host=ws%3A%2F%2F"), "{link}");
+        assert!(link.ends_with(&format!("&key={key}")), "{link}");
+        let (url, code) = parse_pair_link(&format!("  {link}\n")).unwrap();
+        assert_eq!(code, "ABCD-EFGH");
+        assert_eq!(url, format!("ws://100.101.102.103:7840/#key={key}"));
+        assert_eq!(crate::noise::split_key(&url).1, Some([7; 32]));
+        // Without a key (an older host): the address alone.
+        let old = pair_link("ws://h:1/", "ABCD-EFGH", "");
+        assert!(!old.contains("key="));
+        assert_eq!(parse_pair_link(&old), Some(("ws://h:1/".into(), "ABCD-EFGH".into())));
+        assert_eq!(parse_pair_link("orbit://pair?host=ws://h:1/"), None);
+        assert_eq!(parse_pair_link("orbit://thread/thr_1"), None);
     }
 
     #[test]

@@ -71,7 +71,10 @@ fn pair_prints_a_link_that_pairs_one_device() {
     let url = format!("ws://127.0.0.1:{port}/");
     assert_eq!(result["host"], url.as_str());
     let pair_code = result["code"].as_str().unwrap().to_owned();
-    assert_eq!(result["link"], orbit_net::share::pair_link(&url, &pair_code).as_str());
+    let key = result["key"].as_str().unwrap().to_owned();
+    assert_eq!(key.len(), 64, "the host key rides in the link");
+    assert_eq!(result["link"], orbit_net::share::pair_link(&url, &pair_code, &key).as_str());
+    let link = result["link"].as_str().unwrap().to_owned();
     let expires = result["expires_ms"].as_u64().unwrap();
     assert!(expires > now_ms() + 9 * 60_000 && expires <= now_ms() + orbit_net::share::CODE_TTL_MS, "ten minutes");
     assert_eq!(host.share(ShareCommand::Status).code.map(|c| c.code), Some(pair_code.clone()));
@@ -103,8 +106,10 @@ fn pair_prints_a_link_that_pairs_one_device() {
     };
     let (digits_tx, digits_rx) = std::sync::mpsc::channel();
     let device = {
-        let url = url.clone();
-        std::thread::spawn(move || orbit_net::share::pair(&url, &code_now, "Laptop", |d| digits_tx.send(d).unwrap()))
+        // Through the link: the device pins the key it carries.
+        let (pinned, _) = orbit_net::share::parse_pair_link(&link).unwrap();
+        assert!(pinned.ends_with(&format!("#key={key}")));
+        std::thread::spawn(move || orbit_net::share::pair(&pinned, &code_now, "Laptop", |d| digits_tx.send(d).unwrap()))
     };
     let digits = digits_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let (code, out) = waiting.join().unwrap();
@@ -113,7 +118,8 @@ fn pair_prints_a_link_that_pairs_one_device() {
     // Allowed at the host, the device pairs, and the code is used up.
     let request = host.share(ShareCommand::Status).pending[0].id;
     host.share(ShareCommand::Confirm { request, accept: true });
-    assert!(device.join().unwrap().is_ok());
+    let paired = device.join().unwrap().unwrap();
+    assert_eq!(paired.url, format!("{url}#key={key}"));
     let status = host.share(ShareCommand::Status);
     assert_eq!(status.devices.len(), 1);
     assert!(status.code.is_none(), "one device per code");

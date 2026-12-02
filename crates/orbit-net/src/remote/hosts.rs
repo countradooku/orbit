@@ -131,7 +131,10 @@ impl HostEntry {
             HostKind::Local => "This computer".into(),
             HostKind::Ssh { target, .. } => target.clone(),
             HostKind::Wsl { distro } => format!("{distro} (WSL)"),
-            HostKind::Url { url, .. } => url.trim_start_matches("ws://").trim_start_matches("wss://").trim_end_matches('/').to_owned(),
+            HostKind::Url { url, .. } => {
+                let (url, _) = crate::noise::split_key(url);
+                url.trim_start_matches("ws://").trim_start_matches("wss://").trim_end_matches('/').to_owned()
+            }
         }
     }
 

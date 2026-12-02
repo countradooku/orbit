@@ -101,6 +101,9 @@ pub struct ShareStatus {
     pub code: Option<PairingCode>,
     pub pending: Vec<PairRequest>,
     pub devices: Vec<PairedDevice>,
+    /// The host's public key for the encrypted transport (64 hex digits):
+    /// pairing links carry it and paired devices pin it.
+    pub key: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]

@@ -19,6 +19,7 @@ use orbit_proto::link::ServerDecoder;
 use orbit_proto::*;
 use std::sync::{Arc, Mutex};
 
+use crate::noise;
 use crate::transport::{self, FrameReader, FrameWriter};
 use crate::ws_lite::{self, Incoming};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,36 +106,65 @@ impl RemoteClient {
 }
 
 /// One connection's halves, whichever the transport.
-enum Reader {
+enum RawReader {
     Ws(ws_lite::Reader),
     Local(FrameReader),
     /// A program's stdout (`exec:`); the program lives as long as this.
     Exec(FrameReader, Box<transport::ExecChild>),
 }
 
-enum Writer {
+enum RawWriter {
     Ws(ws_lite::Writer),
     Local(FrameWriter),
 }
 
-impl Reader {
-    /// The next message. Cancel-safe.
+/// A connection's reading half: frames opened when the link is encrypted
+/// ([`crate::noise`]).
+struct Reader {
+    raw: RawReader,
+    noise: Option<noise::RecvHalf>,
+}
+
+/// A connection's writing half: frames sealed when the link is encrypted.
+struct Writer {
+    raw: RawWriter,
+    noise: Option<noise::SendHalf>,
+}
+
+impl RawReader {
     async fn next(&mut self) -> Result<Incoming, String> {
         match self {
-            Reader::Ws(r) => r.next().await,
-            Reader::Local(r) | Reader::Exec(r, _) => match r.next().await {
+            RawReader::Ws(r) => r.next().await,
+            RawReader::Local(r) | RawReader::Exec(r, _) => match r.next().await {
                 Ok(Some(frame)) => Ok(Incoming::Binary(frame)),
                 Ok(None) => Ok(Incoming::Close),
                 Err(e) => Err(e.to_string()),
             },
         }
     }
+}
+
+impl Reader {
+    fn plain(raw: RawReader) -> Self {
+        Self { raw, noise: None }
+    }
+
+    /// The next message. Cancel-safe.
+    async fn next(&mut self) -> Result<Incoming, String> {
+        match self.raw.next().await? {
+            Incoming::Binary(data) => match &mut self.noise {
+                Some(noise) => Ok(Incoming::Binary(noise.open(&data)?.into())),
+                None => Ok(Incoming::Binary(data)),
+            },
+            other => Ok(other),
+        }
+    }
 
     /// Why the other side closed: for a program, what it said on stderr
     /// (SSH's "Permission denied", orbitd's own message).
     async fn closed(&mut self) -> String {
-        match self {
-            Reader::Exec(_, child) => {
+        match &mut self.raw {
+            RawReader::Exec(_, child) => {
                 let (status, stderr) = child.stderr_after_exit(Duration::from_secs(2)).await;
                 crate::remote::explain_exit(&stderr, status)
             }
@@ -143,41 +173,92 @@ impl Reader {
     }
 }
 
-impl Writer {
+impl RawWriter {
     async fn binary(&mut self, payload: &[u8]) -> Result<(), String> {
         match self {
-            Writer::Ws(w) => w.binary(payload).await,
-            Writer::Local(w) => w.send(payload).await.map_err(|e| e.to_string()),
-        }
-    }
-
-    async fn pong(&mut self, payload: &[u8]) -> Result<(), String> {
-        match self {
-            Writer::Ws(w) => w.pong(payload).await,
-            Writer::Local(_) => Ok(()),
-        }
-    }
-
-    async fn close(&mut self) {
-        match self {
-            Writer::Ws(w) => w.close().await,
-            Writer::Local(w) => w.close().await,
+            RawWriter::Ws(w) => w.binary(payload).await,
+            RawWriter::Local(w) => w.send(payload).await.map_err(|e| e.to_string()),
         }
     }
 }
 
+impl Writer {
+    fn plain(raw: RawWriter) -> Self {
+        Self { raw, noise: None }
+    }
+
+    async fn binary(&mut self, payload: &[u8]) -> Result<(), String> {
+        match &mut self.noise {
+            Some(noise) => {
+                let sealed = noise.seal(payload)?;
+                self.raw.binary(&sealed).await
+            }
+            None => self.raw.binary(payload).await,
+        }
+    }
+
+    async fn pong(&mut self, payload: &[u8]) -> Result<(), String> {
+        match &mut self.raw {
+            RawWriter::Ws(w) => w.pong(payload).await,
+            RawWriter::Local(_) => Ok(()),
+        }
+    }
+
+    async fn close(&mut self) {
+        match &mut self.raw {
+            RawWriter::Ws(w) => w.close().await,
+            RawWriter::Local(w) => w.close().await,
+        }
+    }
+}
+
+/// The host's key and the handshake hash of an encrypted link.
+pub(crate) type Channel = (noise::PublicKey, Vec<u8>);
+
 async fn open(url: &str) -> Result<(Reader, Writer), String> {
+    open_with(url, false).await.map(|(r, w, _)| (r, w))
+}
+
+/// Opens `url`. A `ws://` address with a pinned key (`#key=…`) is
+/// encrypted and must be that host; `learn` encrypts one without a key too
+/// (pairing), accepting the host's key and returning it.
+async fn open_with(url: &str, learn: bool) -> Result<(Reader, Writer, Option<Channel>), String> {
     if let Some(argv) = transport::exec_argv(url) {
         let (r, w, child) = transport::spawn_exec(&argv).map_err(|e| crate::remote::explain_spawn(&argv[0], &e))?;
-        return Ok((Reader::Exec(r, Box::new(child)), Writer::Local(w)));
+        return Ok((Reader::plain(RawReader::Exec(r, Box::new(child))), Writer::plain(RawWriter::Local(w)), None));
     }
     if transport::is_local(url) {
         let (r, w) = transport::connect(url).await.map_err(|e| e.to_string())?;
-        Ok((Reader::Local(r), Writer::Local(w)))
-    } else {
-        let (r, w) = ws_lite::connect(url, WS_SUBPROTOCOL).await?;
-        Ok((Reader::Ws(r), Writer::Ws(w)))
+        return Ok((Reader::plain(RawReader::Local(r)), Writer::plain(RawWriter::Local(w)), None));
     }
+    let (base, key) = noise::split_key(url);
+    let (r, w) = ws_lite::connect(base, WS_SUBPROTOCOL).await?;
+    let (mut reader, mut writer) = (Reader::plain(RawReader::Ws(r)), Writer::plain(RawWriter::Ws(w)));
+    let pin = match (key, learn) {
+        (Some(key), _) => noise::Pin::Key(key),
+        (None, true) => noise::Pin::Learn,
+        (None, false) => return Ok((reader, writer, None)),
+    };
+    let (initiator, first) = noise::Initiator::start(pin)?;
+    writer.binary(&first).await?;
+    let second = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match reader.next().await? {
+                Incoming::Binary(data) => return Ok(data),
+                Incoming::Ping(data) => writer.pong(&data).await?,
+                Incoming::Close => {
+                    return Err("That computer closed the connection instead of encrypting it: it may run an older Orbit. Update Orbit there.".to_owned());
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| "That computer didn’t answer the encrypted handshake.".to_owned())??;
+    let (third, established) = initiator.finish(&second)?;
+    writer.binary(&third).await?;
+    reader.noise = Some(established.recv);
+    writer.noise = Some(established.send);
+    Ok((reader, writer, Some((established.remote, established.handshake_hash))))
 }
 
 /// [`open`], and a program started per attempt (SSH) is tried less often
@@ -216,9 +297,11 @@ impl RawLink {
     }
 }
 
-pub(crate) async fn open_raw(url: &str) -> Result<RawLink, String> {
-    let (reader, writer) = open(url).await?;
-    Ok(RawLink { reader, writer })
+/// A bare connection; `learn` encrypts it even without a pinned key (see
+/// [`open_with`]).
+pub(crate) async fn open_raw(url: &str, learn: bool) -> Result<(RawLink, Option<Channel>), String> {
+    let (reader, writer, channel) = open_with(url, learn).await?;
+    Ok((RawLink { reader, writer }, channel))
 }
 
 /// Sends one frame and returns the first frame of the answer (a control
