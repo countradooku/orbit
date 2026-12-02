@@ -58,6 +58,11 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     // Project icons a project can pick (Settings › Projects › Icon).
     Rocket, Code, Globe, Database, Smartphone, Gamepad2, ShoppingCart, BookOpen, Cpu, Cloud, Box, Leaf,
     Flame, Heart, Music, Camera, Palette, Briefcase, GraduationCap, Shield, Wallet, Map, Coffee,
+    // Replies' Markdown: diagrams, math, previews, disclosures, templates,
+    // file chips, callouts, media and link menus (Code, Globe, Music above).
+    Workflow, Sigma, Eye, FileText, ChevronDown, ChevronRight, ChevronLeft, LayoutTemplate, FileCog,
+    FileArchive, Folder, File, Lightbulb, MessageSquareWarning, Info, Video, Pause, Copy,
+    ExternalLink, Table,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

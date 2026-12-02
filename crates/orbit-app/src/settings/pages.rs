@@ -183,7 +183,7 @@ pub(super) fn chat() -> SettingPage {
             .keywords(["streaming", "stream", "paragraph", "typing", "animation"]),
             SettingItem::new("Render math", switch(|s| s.chat.math, |s, v| s.chat.math = v, false))
                 .description(
-                    "Writes $…$ and $$…$$ in replies with math symbols (α, ∑, x², √x, a⁄b). Off, they show as the agent wrote them. Code is never touched.",
+                    "Typesets TeX in replies: $…$ and \\(…\\) in the line, $$…$$, \\[…\\] and ```math blocks on their own, with fractions, limits, roots, matrices and aligned equations laid out. Off, they show as the agent wrote them. Code is never touched.",
                 )
                 .managed("chat.math")
                 .keywords(["latex", "katex", "tex", "math", "equations", "formula"]),
@@ -233,6 +233,12 @@ pub(super) fn chat() -> SettingPage {
             )
             .managed("agents.generate_titles")
             .keywords(["title", "rename", "generate", "name"]),
+            // This computer's choice (`ShellPrefs`).
+            SettingItem::new("Open links", link_target_field())
+                .description(
+                    "Where a web link in a reply opens: the system's browser, or the preview beside the thread. Right-click a link to open it the other way or copy it.",
+                )
+                .keywords(["links", "browser", "preview", "integrated browser", "open in", "url"]),
             // This computer's choice (`ShellPrefs`).
             SettingItem::new(
                 "Wrap long lines in code blocks",
@@ -782,6 +788,23 @@ pub(super) fn format_bytes(bytes: u64) -> String {
 }
 
 /// Settings › Chat › Tool calls, over this computer's preferences.
+fn link_target_field() -> SettingField<SharedString> {
+    use crate::prefs::LinkTarget;
+    let key = |t: LinkTarget| SharedString::from(match t {
+        LinkTarget::System => "system",
+        LinkTarget::Preview => "preview",
+    });
+    SettingField::dropdown(
+        vec![(key(LinkTarget::System), "In the system browser".into()), (key(LinkTarget::Preview), "In the preview browser".into())],
+        move |cx| key(crate::prefs::get(cx).link_target),
+        |picked: SharedString, cx| {
+            let target = if picked == "preview" { LinkTarget::Preview } else { LinkTarget::System };
+            crate::prefs::update(cx, |p| p.link_target = target);
+        },
+    )
+    .default_value(key(LinkTarget::default()))
+}
+
 fn tool_calls_field() -> SettingField<SharedString> {
     use crate::prefs::ToolVisibility;
     let index = |v: ToolVisibility| ToolVisibility::ALL.iter().position(|t| *t == v).unwrap_or(0);

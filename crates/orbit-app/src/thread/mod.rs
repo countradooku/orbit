@@ -43,6 +43,9 @@ pub(crate) mod terminal;
 mod transcript;
 mod parent_bar;
 mod background;
+mod markdown;
+mod media;
+mod audio;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -272,6 +275,11 @@ pub struct ThreadView {
     /// against: a change of the setting clears them.
     code_wrap: HashSet<ItemId>,
     wrap_code: bool,
+    /// Task boxes clicked in replies, by item: where each marker is in the
+    /// prepared text and whether it is now checked (`markdown.rs`).
+    task_marks: HashMap<ItemId, std::collections::BTreeMap<usize, bool>>,
+    /// A right-clicked link's or reply's menu, where it opened.
+    link_menu: Option<(Point<Pixels>, Entity<gpui_kit::component::menu::PopupMenu>, Subscription)>,
     /// Paging earlier turns in (`history.rs`), the page on its way, and
     /// what waits for turns back to a reach.
     history: history::History,
@@ -421,6 +429,8 @@ impl ThreadView {
             header: Default::default(),
             pending_jump: None,
             code_wrap: HashSet::new(),
+            task_marks: HashMap::new(),
+            link_menu: None,
             wrap_code: crate::prefs::get(cx).wrap_code,
             history: Default::default(),
             history_task: Task::ready(()),
@@ -920,7 +930,7 @@ impl ThreadView {
                     && !touched.iter().any(|(id, _)| *id == item.id)
                 {
                     let text = match &item.body {
-                        ItemBody::Assistant { text } => Some(shown_reply(item, text, cx)),
+                        ItemBody::Assistant { text } => Some(shown_reply(item, text, self.task_marks.get(&item.id), cx)),
                         ItemBody::Reasoning { text } => Some(text.clone()),
                         _ => None,
                     };
@@ -1014,7 +1024,7 @@ impl ThreadView {
                     ItemBody::Assistant { text }
                         if full || i.status == ItemStatus::Streaming || !self.markdown.contains_key(&i.id) =>
                     {
-                        Some((i.id, shown_reply(i, text, cx)))
+                        Some((i.id, shown_reply(i, text, self.task_marks.get(&i.id), cx)))
                     }
                     ItemBody::Reasoning { text }
                         if full || i.status == ItemStatus::Streaming || !self.markdown.contains_key(&i.id) =>
@@ -1915,6 +1925,8 @@ impl Render for ThreadView {
             .on_action(cx.listener(Self::stop_target))
             .on_action(cx.listener(Self::run_default_target))
             .on_action(cx.listener(Self::project_settings))
+            // A right-clicked link's or reply's menu (`markdown.rs`).
+            .children(self.link_menu.as_ref().map(|(at, menu, _)| deferred(anchored().position(*at).snap_to_window().child(menu.clone())).with_priority(1)))
             .child(self.render_header(cx))
             .children(self.parent_bar(cx))
             .child({
@@ -1953,10 +1965,17 @@ impl Render for ThreadView {
 
 /// The reply as shown: while it streams, what Settings › Chat › Show
 /// replies allows (word by word, finished paragraphs, or nothing until the
-/// turn ends), once done all of it; with its math rendered when Render
-/// math is on.
-fn shown_reply(item: &Item, text: &str, cx: &App) -> String {
+/// turn ends), once done all of it; prepared for the Markdown view
+/// (`orbit_markdown::prepare`, math read when Render math is on), with the
+/// task boxes the reader clicked.
+fn shown_reply(item: &Item, text: &str, marks: Option<&std::collections::BTreeMap<usize, bool>>, cx: &App) -> String {
     let chat = &crate::settings::get(cx).chat;
     let text = if item.status == ItemStatus::Streaming { chat.streaming.visible(text) } else { text };
-    if chat.math { crate::math::render(text) } else { text.to_owned() }
+    let mut shown = orbit_markdown::prepare(text, &orbit_markdown::Options::reply(chat.math));
+    for (&at, &checked) in marks.into_iter().flatten() {
+        if matches!(shown.get(at..at + 3), Some("[ ]" | "[x]" | "[X]")) {
+            shown.replace_range(at..at + 3, if checked { "[x]" } else { "[ ]" });
+        }
+    }
+    shown
 }
