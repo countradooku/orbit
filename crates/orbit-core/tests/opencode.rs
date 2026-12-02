@@ -154,7 +154,7 @@ async fn compact_summarizes_with_the_default_model_and_hides_the_summary() {
     let started = events.iter().position(|e| matches!(e, AgentEvent::TurnStarted { prompt: Some(u) } if u == "u1")).expect("a turn");
     assert!(matches!(events[started + 1], AgentEvent::Compacting(true)), "{events:#?}");
     assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacting(false))), "Compacting… ends");
-    assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("compacted the conversation to free context"))));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacted { auto: false, .. })));
     assert!(!events.iter().any(|e| matches!(e, AgentEvent::Delta { .. } | AgentEvent::BlockDone { .. })), "the summary isn't a reply: {events:#?}");
     assert!(matches!(events.last(), Some(AgentEvent::TurnFinished { outcome: TurnOutcome::Completed, .. })));
     let summarize = &fake.sent("route", "POST /session/ses_1/summarize")[0];

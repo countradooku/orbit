@@ -22,6 +22,7 @@ mod teams;
 mod workspaces;
 mod worktrees;
 mod usage;
+mod lifecycle;
 
 /// A fake agent whose behavior is chosen by the prompt text:
 /// `ask` raises an approval, `crash` exits mid-turn, `slow` streams until
@@ -128,6 +129,7 @@ fn fake_launcher() -> Launcher {
                             "compact" => {
                                 emit(AgentEvent::Compacting(true));
                                 emit(AgentEvent::Compacting(false));
+                                emit(AgentEvent::Compacted { before: 120_000, after: 4_000, auto: false });
                                 emit(AgentEvent::BlockDone { block: block.clone(), kind: BlockKind::Text, text: "compacted".into() });
                                 finish(&emit);
                             }
@@ -561,6 +563,13 @@ fn compacting_is_a_live_state_of_the_turn() {
     let on = states.iter().position(|c| *c).expect("compacting was published");
     assert!(states[on..].contains(&false), "and cleared: {states:?}");
     assert!(!states.last().unwrap(), "{states:?}");
+    // The compaction stays in the timeline as a row with its sizes.
+    let row = h.items.values().find_map(|i| match &i.body {
+        ItemBody::Lifecycle(l @ Lifecycle::Compacted { .. }) => Some(l.clone()),
+        _ => None,
+    });
+    assert_eq!(row, Some(Lifecycle::Compacted { before: 120_000, after: 4_000, auto: false }));
+    assert_eq!(row.unwrap().label(), "Conversation compacted: 120K → 4K tokens");
 }
 
 #[test]
@@ -1097,7 +1106,7 @@ fn clear_starts_a_fresh_session_in_the_same_thread() {
     h.send(id, "  /clear ");
     h.wait("fresh session", |h| {
         h.thread(id).session.is_none()
-            && h.items.values().any(|i| matches!(&i.body, ItemBody::Notice { text, .. } if text.starts_with("New session")))
+            && h.items.values().any(|i| matches!(&i.body, ItemBody::Lifecycle(Lifecycle::NewSession)))
     });
     assert!(!h.items.values().any(|i| matches!(&i.body, ItemBody::User(m) if m.text.contains("/clear"))), "/clear never reaches the agent");
     assert_eq!(h.thread(id).turns, 1, "no turn was started");
@@ -1305,6 +1314,12 @@ fn queued_messages_reorder_and_send_ahead() {
         h.thread(id).queued == 2
             && h.items.values().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == "first" && m.steer) && i.status == ItemStatus::Done)
     });
+    // A row right before it says it came from the queue.
+    let steered = h.items.values().find(|i| matches!(&i.body, ItemBody::User(m) if m.text == "first")).unwrap();
+    let mut turn: Vec<&Item> = h.items.values().filter(|i| i.turn == steered.turn).collect();
+    turn.sort_by_key(|i| i.id);
+    let at = turn.iter().position(|i| i.id == steered.id).unwrap();
+    assert!(matches!(turn[at - 1].body, ItemBody::Lifecycle(Lifecycle::FromQueue)), "{turn:#?}");
     // The rest run in the new order once the turn is stopped and the held
     // queue resumed.
     h.call(Command::Interrupt { thread: id });

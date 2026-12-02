@@ -322,6 +322,10 @@ pub fn item(i: &Item, full: bool) -> Value {
                 v["context"] = json!(h.context);
             }
         }
+        ItemBody::Lifecycle(l) => {
+            v["kind"] = json!("lifecycle");
+            v["text"] = json!(l.label());
+        }
     }
     v
 }

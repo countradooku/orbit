@@ -134,6 +134,12 @@ pub(super) fn chat() -> SettingPage {
                 "Off, each line of code stays whole and the block scrolls sideways (with a trackpad, or Shift and the wheel). The wrap button on a code block changes one reply.",
             )
             .keywords(["wrap", "word wrap", "line wrap", "code block", "horizontal scroll", "long lines"]),
+            // This computer's choice (`ShellPrefs`).
+            SettingItem::new("Tool calls", tool_calls_field())
+                .description(
+                    "How much of the agent's work the timeline shows. Hide successful keeps steps that failed or still run; Zen shows only your messages, each turn's answer, and what needs you.",
+                )
+                .keywords(["tools", "steps", "work log", "zen", "hide", "commands", "quiet", "focus"]),
         ]),
     ])
 }
@@ -500,6 +506,23 @@ pub(super) fn format_bytes(bytes: u64) -> String {
     if unit == 0 { format!("{bytes} bytes") } else { format!("{value:.1} {}", UNITS[unit]) }
 }
 
+/// Settings › Chat › Tool calls, over this computer's preferences.
+fn tool_calls_field() -> SettingField<SharedString> {
+    use crate::prefs::ToolVisibility;
+    let index = |v: ToolVisibility| ToolVisibility::ALL.iter().position(|t| *t == v).unwrap_or(0);
+    let items = ToolVisibility::ALL.iter().enumerate().map(|(ix, v)| (SharedString::from(ix.to_string()), v.label().into())).collect();
+    SettingField::dropdown(
+        items,
+        move |cx| SharedString::from(index(crate::prefs::get(cx).tool_calls).to_string()),
+        |picked: SharedString, cx| {
+            if let Some(&v) = picked.parse::<usize>().ok().and_then(|ix| ToolVisibility::ALL.get(ix)) {
+                crate::prefs::update(cx, |p| p.tool_calls = v);
+            }
+        },
+    )
+    .default_value(SharedString::from(index(ToolVisibility::default()).to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use orbit_proto::ChatWidth;
@@ -521,3 +544,4 @@ mod tests {
         assert_eq!(super::width_name(ChatWidth::Full), "Full width");
     }
 }
+

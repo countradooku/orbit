@@ -737,12 +737,8 @@ impl Session {
                 if asked {
                     self.emit(AgentEvent::Compacting(false));
                 }
-                let text = if asked {
-                    "OpenCode compacted the conversation to free context."
-                } else {
-                    "OpenCode compacted the conversation to fit its context window."
-                };
-                self.emit(AgentEvent::Notice { level: NoticeLevel::Info, text: text.into() });
+                // Asked for (`/compact`), or on its own to fit the window.
+                self.emit(AgentEvent::Compacted { before: 0, after: 0, auto: !asked });
             }
             _ => {}
         }

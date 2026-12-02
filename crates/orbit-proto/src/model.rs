@@ -429,6 +429,59 @@ pub enum ItemBody {
     /// The thread moved to another agent, which received this summary of
     /// the conversation so far.
     Handoff(Handoff),
+    /// A turning point in the thread's life, drawn as a divider (a new
+    /// session, a fork, a compaction). Appended after schema 6's last
+    /// variant, so older logs decode unchanged.
+    Lifecycle(Lifecycle),
+}
+
+/// What a [`ItemBody::Lifecycle`] row marks.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum Lifecycle {
+    /// `/clear`: the agent starts a fresh session and no longer sees the
+    /// messages above.
+    NewSession,
+    /// This thread began as a copy of `thread` up to here.
+    ForkedFrom { thread: ThreadId, title: String },
+    /// A fork of this thread, `thread`, was made at this point.
+    ForkedInto { thread: ThreadId, title: String },
+    /// The provider compacted the conversation to free context. Token
+    /// counts are 0 when the provider didn't report them; `auto` when it
+    /// compacted on its own rather than when asked.
+    Compacted { before: u64, after: u64, auto: bool },
+    /// The message that follows was waiting in the queue and was sent into
+    /// the running turn ("Send now").
+    FromQueue,
+}
+
+impl Lifecycle {
+    /// The row's words, as plain text (the CLI, search, transcripts).
+    pub fn label(&self) -> String {
+        match self {
+            Lifecycle::NewSession => "New session: the agent starts fresh and no longer sees the messages above.".into(),
+            Lifecycle::ForkedFrom { title, .. } => format!("Forked from “{title}”"),
+            Lifecycle::ForkedInto { title, .. } => format!("Conversation forked into “{title}”"),
+            Lifecycle::Compacted { before, after, auto } => {
+                let how = if *auto { "Conversation compacted automatically" } else { "Conversation compacted" };
+                match (*before, *after) {
+                    (0, _) => how.to_owned(),
+                    (before, 0) => format!("{how} ({} tokens before)", compact_count(before)),
+                    (before, after) => format!("{how}: {} → {} tokens", compact_count(before), compact_count(after)),
+                }
+            }
+            Lifecycle::FromQueue => "Sent from the queue into the running turn".into(),
+        }
+    }
+}
+
+/// `27445` as `27.4K`, `1192` as `1.2K`, `950` as `950`.
+fn compact_count(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}K", n as f64 / 1_000.0).replace(".0K", "K"),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0).replace(".0M", "M"),
+    }
 }
 
 /// The context handed to a new agent when a thread switches provider or

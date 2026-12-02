@@ -37,6 +37,7 @@ use orbit_proto::*;
 
 use super::ThreadView;
 use super::find::Part;
+use crate::prefs::ToolVisibility;
 use crate::assets::Lucide;
 use crate::format;
 
@@ -74,6 +75,16 @@ pub enum Row {
     /// At the head, while earlier turns are still on the host: drawn, it
     /// pages them in (`history.rs`).
     Earlier,
+    /// A turning point (new session, fork, compaction), as a divider.
+    Lifecycle(ItemId),
+    /// A finished turn that said nothing: "(empty response)". Holds the
+    /// turn's end, which follows it.
+    EmptyReply(ItemId),
+    /// Where activity since the reader's last visit starts; holds that
+    /// visit's time.
+    NewSince(u64),
+    /// At the head of the whole thread: when it was created.
+    Created(u64),
 }
 
 /// A run of rows shown as one line until the reader opens it.
@@ -100,7 +111,7 @@ impl Row {
         match self {
             Row::Work { items, .. } => items.clone(),
             Row::Fold(fold) => fold.items.clone(),
-            Row::Day(_) | Row::Working | Row::Earlier => Vec::new(),
+            Row::Day(_) | Row::Working | Row::Earlier | Row::EmptyReply(_) | Row::NewSince(_) | Row::Created(_) => Vec::new(),
             Row::User(id)
             | Row::Assistant(id)
             | Row::Reasoning(id)
@@ -108,7 +119,8 @@ impl Row {
             | Row::Plan(id)
             | Row::Request(id)
             | Row::Notice(id)
-            | Row::TurnEnd(id) => vec![*id],
+            | Row::TurnEnd(id)
+            | Row::Lifecycle(id) => vec![*id],
         }
     }
 }
@@ -131,8 +143,60 @@ fn shown(item: &Item) -> bool {
         ItemBody::Reasoning { text } => !text.trim().is_empty() || item.status == ItemStatus::Streaming,
         // Questions and plan approvals are shown as request cards.
         ItemBody::Tool(call) => !matches!(call.name.as_str(), "AskUserQuestion" | "ExitPlanMode"),
+        // A badge on the message it sent instead (`steer_badges`).
+        ItemBody::Lifecycle(Lifecycle::FromQueue) => false,
         _ => true,
     }
+}
+
+/// What the layout leaves out or marks besides the items themselves.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// How much of the agent's work shows (Settings › Chat).
+    pub tools: ToolVisibility,
+    /// Items drawn as part of another row rather than on their own (a
+    /// bot's "Sent via" notice, shown as its message's author).
+    pub absorbed: HashSet<ItemId>,
+    /// The reader's last visit and when this one began (Unix ms): a
+    /// divider marks where what happened in between starts.
+    pub watermark: Option<(u64, u64)>,
+}
+
+/// Whether a step ended well: done, and with no failing exit code.
+fn succeeded(item: &Item) -> bool {
+    match &item.body {
+        ItemBody::Tool(call) => item.status == ItemStatus::Done && call.exit_code.is_none_or(|c| c == 0),
+        _ => false,
+    }
+}
+
+/// The items Settings › Chat › Tool calls leaves in. Zen keeps your
+/// messages, each turn's last reply, and what needs you or went wrong.
+fn visible<'a>(ordered: Vec<&'a Item>, opts: &Options) -> Vec<&'a Item> {
+    let tools = opts.tools;
+    let last_reply: HashSet<ItemId> = if tools == ToolVisibility::Zen {
+        let mut last: HashMap<u32, ItemId> = HashMap::new();
+        for item in &ordered {
+            if matches!(item.body, ItemBody::Assistant { .. }) {
+                last.insert(item.turn, item.id);
+            }
+        }
+        last.into_values().collect()
+    } else {
+        HashSet::new()
+    };
+    ordered
+        .into_iter()
+        .filter(|item| !opts.absorbed.contains(&item.id))
+        .filter(|item| match (&item.body, tools) {
+            (_, ToolVisibility::ShowAll) => true,
+            (ItemBody::Tool(call), ToolVisibility::HideSuccessful) => call.kind == ToolKind::Task || !succeeded(item),
+            (ItemBody::Tool(call), ToolVisibility::HideAll) => call.kind == ToolKind::Task,
+            (ItemBody::Tool(_) | ItemBody::Reasoning { .. } | ItemBody::Plan { .. }, ToolVisibility::Zen) => false,
+            (ItemBody::Assistant { .. }, ToolVisibility::Zen) => last_reply.contains(&item.id),
+            _ => true,
+        })
+        .collect()
 }
 
 /// The items in reading order: turn by turn, each turn in arrival order.
@@ -148,8 +212,14 @@ fn is_message(item: &Item, steer: bool) -> bool {
 
 /// Lays out the timeline. `open` holds the keys of folds the reader opened;
 /// `day` gives the local calendar day of a Unix time.
+#[cfg(test)]
 pub fn build(items: &[Item], busy: bool, open: &HashSet<ItemId>, day: impl Fn(u64) -> i32) -> Layout {
-    let ordered = display_order(items);
+    build_with(items, busy, open, day, &Options::default())
+}
+
+/// [`build`] with what Settings and the reader's visits change.
+pub fn build_with(items: &[Item], busy: bool, open: &HashSet<ItemId>, day: impl Fn(u64) -> i32, opts: &Options) -> Layout {
+    let ordered = visible(display_order(items), opts);
     let turns: Vec<&[&Item]> = ordered.chunk_by(|a, b| a.turn == b.turn).collect();
     let days: Vec<i32> = turns.iter().map(|t| day(t[0].id.created_ms())).collect();
     let several_days = days.windows(2).any(|w| w[0] != w[1]);
@@ -164,7 +234,23 @@ pub fn build(items: &[Item], busy: bool, open: &HashSet<ItemId>, day: impl Fn(u6
     if busy {
         layout.rows.push(Row::Working);
     }
+    if let Some((last, opened)) = opts.watermark {
+        mark_new(&mut layout.rows, items, last, opened);
+    }
     layout
+}
+
+/// Puts a "New" divider before the first row with something that happened
+/// between the reader's last visit and this one; none when that is the
+/// first row (all of it is new) or nothing is.
+fn mark_new(rows: &mut Vec<Row>, items: &[Item], last: u64, opened: u64) {
+    let created: HashMap<ItemId, u64> = items.iter().map(|i| (i.id, i.id.created_ms())).collect();
+    let fresh = |id: &ItemId| created.get(id).is_some_and(|ms| *ms > last && *ms <= opened);
+    let Some(at) = rows.iter().position(|row| row.items().iter().any(fresh)) else { return };
+    let before = rows[..at].iter().any(|r| !matches!(r, Row::Day(_) | Row::Earlier | Row::Created(_)));
+    if before {
+        rows.insert(at, Row::NewSince(last));
+    }
 }
 
 fn layout_turn(items: &[&Item], live: bool, open: &HashSet<ItemId>, out: &mut Layout) {
@@ -210,7 +296,7 @@ fn split_attempts<'a>(items: &'a [&'a Item]) -> Vec<&'a [&'a Item]> {
     for (ix, item) in items.iter().enumerate() {
         match &item.body {
             ItemBody::TurnEnd(_) => ended = true,
-            ItemBody::Notice { .. } => {}
+            ItemBody::Notice { .. } | ItemBody::Lifecycle(_) => {}
             _ if ended => {
                 attempts.push(&items[start..ix]);
                 start = ix;
@@ -225,23 +311,45 @@ fn split_attempts<'a>(items: &'a [&'a Item]) -> Vec<&'a [&'a Item]> {
     attempts
 }
 
+/// Rows a fold never hides: your steering messages and lifecycle dividers.
+fn stays(item: &Item) -> bool {
+    is_message(item, true) || matches!(item.body, ItemBody::Lifecycle(_))
+}
+
 /// A finished attempt: the work before the answer folds, the answer and the
-/// turn's footer stay. Your steering messages split the fold and stay.
+/// turn's footer stay. Your steering messages split the fold and stay. A
+/// turn that ended well but said nothing says "(empty response)".
 fn fold_work(items: &[&Item], open: &HashSet<ItemId>, out: &mut Layout) {
     let end = items.iter().position(|i| matches!(i.body, ItemBody::TurnEnd(_))).unwrap_or(items.len());
     let answer = items[..end].iter().rposition(|i| matches!(i.body, ItemBody::Assistant { .. }));
     let work_end = answer.unwrap_or(end);
     let mut start = 0;
     for ix in 0..=work_end {
-        if ix == work_end || is_message(items[ix], true) {
+        if ix == work_end || stays(items[ix]) {
             fold_chunk(&items[start..ix], open, out);
             if ix < work_end {
-                out.rows.push(Row::User(items[ix].id));
+                out.rows.extend(flat_rows(&items[ix..=ix], false));
             }
             start = ix + 1;
         }
     }
+    if answer.is_none() && end < items.len() && said_nothing(items, end) {
+        out.rows.push(Row::EmptyReply(items[end].id));
+    }
     out.rows.extend(flat_rows(&items[work_end..], false));
+}
+
+/// A turn with no reply that ended on its own, with no error and nothing
+/// else to show for it (a compaction, a request).
+fn said_nothing(items: &[&Item], end: usize) -> bool {
+    let ItemBody::TurnEnd(summary) = &items[end].body else { return false };
+    !summary.interrupted
+        && !items.iter().any(|i| {
+            matches!(
+                i.body,
+                ItemBody::Notice { level: NoticeLevel::Error, .. } | ItemBody::Lifecycle(_) | ItemBody::Request(_)
+            )
+        })
 }
 
 fn fold_chunk(items: &[&Item], open: &HashSet<ItemId>, out: &mut Layout) {
@@ -283,6 +391,7 @@ fn flat_rows(items: &[&Item], nested: bool) -> Vec<Row> {
             ItemBody::Request(_) => Row::Request(item.id),
             ItemBody::Notice { .. } | ItemBody::Handoff(_) => Row::Notice(item.id),
             ItemBody::TurnEnd(_) => Row::TurnEnd(item.id),
+            ItemBody::Lifecycle(_) => Row::Lifecycle(item.id),
         };
         rows.push(row);
     }
@@ -532,13 +641,7 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
                 })
                 .count();
             let compacting = state.live.get(&this.id).is_some_and(|l| l.compacting);
-            let label: SharedString = match (waiting, subagents) {
-                (true, _) => "Waiting for you".into(),
-                _ if compacting => "Compacting the conversation…".into(),
-                (false, 0) => "Working".into(),
-                (false, 1) => "Working · 1 subagent running".into(),
-                (false, n) => format!("Working · {n} subagents running").into(),
-            };
+            let label: SharedString = working_label(waiting, compacting, subagents).into();
             h_flex()
                 .pt_3()
                 .gap_2()
@@ -561,8 +664,58 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
             let ItemBody::TurnEnd(summary) = &item.body else { return empty() };
             render_turn_end(this, item, summary, busy, &theme).into_any_element()
         }
+        Row::Lifecycle(id) => {
+            let Some(item) = item(*id) else { return empty() };
+            let ItemBody::Lifecycle(lifecycle) = &item.body else { return empty() };
+            render_lifecycle(&weak, item.id, lifecycle, &theme)
+        }
+        Row::EmptyReply(id) => div()
+            .id(("empty-reply", id.0))
+            .pt_3()
+            .text_sm()
+            .italic()
+            .text_color(theme.muted_foreground)
+            .child("(empty response)")
+            .tooltip(|window, cx| Tooltip::new("The agent finished this turn without writing a reply.").build(window, cx))
+            .into_any_element(),
+        Row::NewSince(ms) => {
+            let since: SharedString = format!("New since your last visit, {}", format::timestamp(*ms, now)).into();
+            h_flex()
+                .id("new-since")
+                .pt_4()
+                .pb_1()
+                .gap_3()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.primary)
+                .child(div().h_px().flex_1().bg(theme.primary.opacity(0.5)))
+                .child("New")
+                .child(div().h_px().flex_1().bg(theme.primary.opacity(0.5)))
+                .tooltip(move |window, cx| Tooltip::new(since.clone()).build(window, cx))
+                .into_any_element()
+        }
+        Row::Created(ms) => h_flex()
+            .pt_4()
+            .justify_center()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(time_label("thread-created", *ms, now, &theme))
+            .child(div().child("· thread created"))
+            .into_any_element(),
     };
     column(content, crate::settings::chat_column(cx)).into_any_element()
+}
+
+/// The live line's words: what the agent is doing, and while it waits on
+/// its subagents, how many run (the count replaces "Working").
+pub fn working_label(waiting: bool, compacting: bool, subagents: usize) -> String {
+    match (waiting, subagents) {
+        (true, _) => "Waiting for you".into(),
+        _ if compacting => "Compacting the conversation…".into(),
+        (false, 0) => "Working".into(),
+        (false, 1) => "Working · 1 subagent running".into(),
+        (false, n) => format!("Working · {n} subagents running"),
+    }
 }
 
 /// One letter in a delivery of team mail.
@@ -655,11 +808,38 @@ fn render_user(
     let expanded = this.expanded.contains(&id);
     let hits = this.hits(id, Part::Body);
     let body = div().child(marked(text.clone().into(), &hits, theme));
+    let author = this.authors.get(&id).cloned();
+    let badge = this.steer_badges.get(&id).copied();
     v_flex()
         .items_end()
         .gap_1()
         .pt_5()
         .group("user-msg")
+        .when_some(author, |el, author| {
+            let sent_by = matches!(author, Author::Automation(_));
+            el.child(
+                h_flex()
+                    .mr_1()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .when(sent_by, |el| el.child(div().child("Sent by Orbit ·")))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(author.label())),
+            )
+        })
+        .when_some(badge, |el, badge| {
+            el.child(
+                h_flex()
+                    .id(("steer-badge", id.0))
+                    .mr_1()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(if badge == SteerBadge::Waiting { theme.warning } else { theme.muted_foreground })
+                    .child(Icon::new(Lucide::CornerUpRight).xsmall())
+                    .child(badge.label())
+                    .tooltip(move |window, cx| Tooltip::new(badge.tooltip()).build(window, cx)),
+            )
+        })
         .when(!text.is_empty(), |el| {
             el.child(
                 v_flex()
@@ -711,8 +891,8 @@ fn render_user(
                 .gap_0p5()
                 .opacity(0.)
                 .group_hover("user-msg", |s| s.opacity(1.))
-                .when(message.steer, |el| {
-                    el.child(div().text_xs().text_color(theme.muted_foreground).mr_1().child("Steered the turn"))
+                .when(!this.authors.contains_key(&id), |el| {
+                    el.child(div().text_xs().text_color(theme.muted_foreground).mr_0p5().child("You"))
                 })
                 .child(time_label(("user-time", id.0), id.created_ms(), now, theme))
                 .child(Clipboard::new(("copy-user", id.0)).value(text.clone()))
@@ -753,6 +933,8 @@ pub enum ReplyStatus {
     Done,
     Interrupted,
     Failed,
+    /// Cut short because you steered the turn while it was being written.
+    CutBySteer,
 }
 
 impl ReplyStatus {
@@ -761,8 +943,111 @@ impl ReplyStatus {
             ReplyStatus::Done => None,
             ReplyStatus::Interrupted => Some("interrupted"),
             ReplyStatus::Failed => Some("failed"),
+            ReplyStatus::CutBySteer => Some("cut off by a steer"),
         }
     }
+}
+
+/// A badge over one of your steering messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteerBadge {
+    /// In the running turn, and the agent hasn't taken a step since: it
+    /// reads steers between steps.
+    Waiting,
+    /// Steered the active turn.
+    Steered,
+    /// Waited in the queue, then was sent into the running turn.
+    FromQueue,
+}
+
+impl SteerBadge {
+    pub fn label(self) -> &'static str {
+        match self {
+            SteerBadge::Waiting => "Steer · waiting to be read",
+            SteerBadge::Steered => "Steered the active turn",
+            SteerBadge::FromQueue => "Promoted from the queue",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            SteerBadge::Waiting => "The agent reads steers between steps, after the step it is on finishes.",
+            SteerBadge::Steered => "Sent into the running turn instead of after it.",
+            SteerBadge::FromQueue => "Waited in the queue, then was sent into the running turn.",
+        }
+    }
+}
+
+/// Each steering message's badge. `busy`: the last turn is running.
+pub fn steer_badges(items: &[Item], busy: bool) -> HashMap<ItemId, SteerBadge> {
+    let last_turn = items.iter().map(|i| i.turn).max().unwrap_or(0);
+    let mut out = HashMap::new();
+    for (ix, item) in items.iter().enumerate() {
+        if !is_message(item, true) || item.status == ItemStatus::Queued {
+            continue;
+        }
+        let from_queue = ix > 0 && matches!(items[ix - 1].body, ItemBody::Lifecycle(Lifecycle::FromQueue));
+        let moved_on = items[ix + 1..].iter().any(|i| {
+            i.turn == item.turn && matches!(i.body, ItemBody::Assistant { .. } | ItemBody::Reasoning { .. } | ItemBody::Tool(_))
+        });
+        let badge = match () {
+            _ if busy && item.turn == last_turn && !moved_on => SteerBadge::Waiting,
+            _ if from_queue => SteerBadge::FromQueue,
+            _ => SteerBadge::Steered,
+        };
+        out.insert(item.id, badge);
+    }
+    out
+}
+
+/// Who sent a message, when it wasn't you.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Author {
+    /// An automation's run (its name).
+    Automation(String),
+    /// Someone on a chat bot's channel.
+    Via { user: String, channel: String },
+}
+
+impl Author {
+    pub fn label(&self) -> String {
+        match self {
+            Author::Automation(name) => format!("Automation · {name}"),
+            Author::Via { user, channel } => format!("{user} via {channel}"),
+        }
+    }
+}
+
+/// Messages someone other than you sent, and the notices that said so
+/// (drawn as the message's author instead). `automation_turns` maps the
+/// turn an automation's run began with to the automation's name.
+pub fn authors(items: &[Item], automation_turns: &HashMap<u32, String>) -> (HashMap<ItemId, Author>, HashSet<ItemId>) {
+    let mut out = HashMap::new();
+    let mut absorbed = HashSet::new();
+    let mut turns_seen = HashSet::new();
+    for (ix, item) in items.iter().enumerate() {
+        let ItemBody::User(message) = &item.body else { continue };
+        let opens = !message.steer && turns_seen.insert(item.turn);
+        let via = ix.checked_sub(1).and_then(|p| match &items[p].body {
+            ItemBody::Notice { level: NoticeLevel::Info, text } => via_notice(text).map(|v| (items[p].id, v)),
+            _ => None,
+        });
+        if let Some((notice, (user, channel))) = via {
+            absorbed.insert(notice);
+            out.insert(item.id, Author::Via { user, channel });
+        } else if opens && let Some(name) = automation_turns.get(&item.turn) {
+            out.insert(item.id, Author::Automation(name.clone()));
+        }
+    }
+    (out, absorbed)
+}
+
+/// `(user, channel)` from the notice the engine writes before a message
+/// sent from a chat bot ("Sent via Slack by ana").
+fn via_notice(text: &str) -> Option<(String, String)> {
+    let rest = text.strip_prefix("Sent via ").or_else(|| text.strip_prefix("Steered via "))?;
+    let (channel, user) = rest.split_once(" by ")?;
+    Some((user.to_owned(), channel.to_owned()))
 }
 
 /// Each reply's [`ReplyMeta`]: which reply is its turn's last (per attempt
@@ -794,6 +1079,19 @@ pub fn reply_meta(items: &[Item]) -> std::collections::HashMap<ItemId, ReplyMeta
             if stopped.contains(&turn) && meta.status == ReplyStatus::Done {
                 meta.status = ReplyStatus::Interrupted;
             }
+        }
+    }
+    // A reply that stopped short just before your steer was cut off by it.
+    let ordered = display_order(items);
+    for pair in ordered.windows(2) {
+        let (reply, next) = (pair[0], pair[1]);
+        if matches!(reply.body, ItemBody::Assistant { .. })
+            && reply.turn == next.turn
+            && is_message(next, true)
+            && matches!(reply.status, ItemStatus::Cancelled | ItemStatus::Failed)
+            && let Some(meta) = out.get_mut(&reply.id)
+        {
+            meta.status = ReplyStatus::CutBySteer;
         }
     }
     out
@@ -1189,6 +1487,42 @@ fn render_fold(
         .child(super::worklog::chevron(this, key, open, cx))
 }
 
+/// A lifecycle divider: what happened, with a way to the other thread of
+/// a fork.
+fn render_lifecycle(weak: &WeakEntity<ThreadView>, id: ItemId, lifecycle: &Lifecycle, theme: &gpui_kit::component::Theme) -> AnyElement {
+    let (icon, label, target): (Icon, SharedString, Option<ThreadId>) = match lifecycle {
+        Lifecycle::NewSession => (Icon::new(Lucide::RotateCcw), "New session · the agent no longer sees the messages above".into(), None),
+        Lifecycle::ForkedFrom { thread, .. } => (Icon::new(Lucide::GitFork), lifecycle.label().into(), Some(*thread)),
+        Lifecycle::ForkedInto { thread, .. } => (Icon::new(Lucide::GitFork), lifecycle.label().into(), Some(*thread)),
+        Lifecycle::Compacted { .. } => (Icon::new(Lucide::ListCollapse), lifecycle.label().into(), None),
+        Lifecycle::FromQueue => return div().into_any_element(),
+    };
+    h_flex()
+        .pt_4()
+        .pb_1()
+        .gap_2()
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(div().h_px().flex_1().bg(theme.border))
+        .child(icon.xsmall())
+        .child(div().min_w_0().truncate().child(label))
+        .when_some(target, |el, thread| {
+            let weak = weak.clone();
+            el.child(
+                Button::new(("lifecycle-open", id.0))
+                    .ghost()
+                    .xsmall()
+                    .label("Open")
+                    .tooltip("Open that thread")
+                    .on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |_, cx| cx.emit(super::ThreadViewEvent::Open(thread)));
+                    }),
+            )
+        })
+        .child(div().h_px().flex_1().bg(theme.border))
+        .into_any_element()
+}
+
 fn render_turn_end(
     this: &ThreadView,
     item: &Item,
@@ -1306,9 +1640,13 @@ Team mail, delivered by Orbit.";
         assert!(super::team_mail("Hello <mail>").is_none());
     }
 
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
-    use super::{Fold, FoldKind, Layout, Row, build, output_peek, splice};
+    use super::{
+        Author, Fold, FoldKind, Layout, Options, ReplyStatus, Row, SteerBadge, authors, build, build_with, clipped, output_peek,
+        reply_meta, splice, steer_badges, working_label,
+    };
+    use crate::prefs::ToolVisibility;
     use orbit_proto::*;
 
     const EPOCH: u64 = 1_704_067_200_000;
@@ -1404,8 +1742,175 @@ Team mail, delivered by Orbit.";
                 Row::Fold(Fold { kind: FoldKind::Attempt(_), .. }) => "attempt",
                 Row::Working => "working",
                 Row::Earlier => "earlier",
+                Row::Lifecycle(_) => "lifecycle",
+                Row::EmptyReply(_) => "empty",
+                Row::NewSince(_) => "new",
+                Row::Created(_) => "created",
             })
             .collect()
+    }
+
+    impl Builder {
+        fn status(mut self, status: ItemStatus) -> Self {
+            self.items.last_mut().unwrap().status = status;
+            self
+        }
+
+        fn lifecycle(self, turn: u32, l: Lifecycle) -> Self {
+            self.push(turn, ItemBody::Lifecycle(l))
+        }
+
+        fn notice(self, turn: u32, text: &str) -> Self {
+            self.push(turn, ItemBody::Notice { level: NoticeLevel::Info, text: text.into() })
+        }
+
+        fn layout_with(&self, busy: bool, opts: &Options) -> Layout {
+            build_with(&self.items, busy, &HashSet::new(), |ms| ((ms - EPOCH) / 86_400_000) as i32, opts)
+        }
+    }
+
+    #[test]
+    fn a_turn_that_said_nothing_says_so() {
+        let silent = Builder::new().user(1, "go").tool(1, ToolKind::Command).end(1);
+        assert_eq!(kinds(&silent.layout(false, &[]).rows), vec!["user", "work", "empty", "end"]);
+        let bare = Builder::new().user(1, "go").end(1);
+        assert_eq!(kinds(&bare.layout(false, &[]).rows), vec!["user", "empty", "end"]);
+        // Not while it runs, not when it failed, not for a compaction.
+        assert!(!kinds(&Builder::new().user(1, "go").tool(1, ToolKind::Command).layout(true, &[]).rows).contains(&"empty"));
+        assert!(!kinds(&Builder::new().user(1, "go").error(1).end(1).layout(false, &[]).rows).contains(&"empty"));
+        let compacted = Builder::new().user(1, "/compact").lifecycle(1, Lifecycle::Compacted { before: 9, after: 1, auto: false }).end(1);
+        assert_eq!(kinds(&compacted.layout(false, &[]).rows), vec!["user", "lifecycle", "end"]);
+        // An answer is never "empty".
+        assert!(!kinds(&turn().layout(false, &[]).rows).contains(&"empty"));
+    }
+
+    #[test]
+    fn lifecycle_rows_stay_out_of_folds_and_never_start_an_attempt() {
+        let b = Builder::new()
+            .user(1, "go")
+            .tool(1, ToolKind::Command)
+            .lifecycle(1, Lifecycle::Compacted { before: 9, after: 1, auto: true })
+            .tool(1, ToolKind::Read)
+            .thought(1)
+            .reply(1, "done")
+            .end(1)
+            .lifecycle(1, Lifecycle::ForkedInto { thread: ThreadId(9), title: "fork".into() });
+        assert_eq!(kinds(&b.layout(false, &[]).rows), vec!["user", "work", "lifecycle", "fold", "reply", "end", "lifecycle"]);
+        // A message sent from the queue is a badge, not a row.
+        let q = Builder::new().user(1, "go").lifecycle(1, Lifecycle::FromQueue).steer(1, "also").reply(1, "ok").end(1);
+        assert_eq!(kinds(&q.layout(false, &[]).rows), vec!["user", "user", "reply", "end"]);
+    }
+
+    #[test]
+    fn tool_call_visibility_hides_steps_by_setting() {
+        let b = Builder::new()
+            .user(1, "go")
+            .thought(1)
+            .tool(1, ToolKind::Command)
+            .tool(1, ToolKind::Read)
+            .status(ItemStatus::Failed)
+            .tool(1, ToolKind::Task)
+            .reply(1, "halfway")
+            .tool(1, ToolKind::Edit)
+            .reply(1, "Done.");
+        let rows = |tools| {
+            let layout = b.layout_with(true, &Options { tools, ..Default::default() });
+            let work: usize = layout.rows.iter().map(|r| if let Row::Work { items, .. } = r { items.len() } else { 0 }).sum();
+            (kinds(&layout.rows), work)
+        };
+        assert_eq!(rows(ToolVisibility::ShowAll).1, 3);
+        let (hide_ok, steps) = rows(ToolVisibility::HideSuccessful);
+        assert_eq!(steps, 1, "only the failed step: {hide_ok:?}");
+        assert!(hide_ok.contains(&"task"), "subagents stay");
+        let (none, steps) = rows(ToolVisibility::HideAll);
+        assert_eq!(steps, 0);
+        assert!(none.contains(&"task") && none.contains(&"thought"));
+        assert_eq!(rows(ToolVisibility::Zen).0, vec!["user", "reply", "working"], "your message and the answer so far");
+    }
+
+    #[test]
+    fn the_new_divider_marks_what_happened_since_the_last_visit() {
+        let b = Builder::new().user(1, "a").reply(1, "b").end(1).user(2, "c").reply(2, "d").end(2);
+        let at = |ix: usize| b.items[ix].id.created_ms();
+        let opts = |last, opened| Options { watermark: Some((last, opened)), ..Default::default() };
+        // Left after turn 1; turn 2 happened since.
+        let rows = b.layout_with(false, &opts(at(2), at(5) + 1)).rows;
+        assert_eq!(kinds(&rows), vec!["user", "reply", "end", "new", "user", "reply", "end"]);
+        // Nothing new: no divider. All of it new: no divider either.
+        assert!(!kinds(&b.layout_with(false, &opts(at(5), at(5) + 1)).rows).contains(&"new"));
+        assert!(!kinds(&b.layout_with(false, &opts(0, at(5) + 1)).rows).contains(&"new"));
+        // What arrives while the reader is here is not "new since the last visit".
+        assert!(!kinds(&b.layout_with(false, &opts(at(2), at(2) + 1)).rows).contains(&"new"));
+    }
+
+    #[test]
+    fn steering_messages_say_how_they_reached_the_turn() {
+        let b = Builder::new()
+            .user(1, "go")
+            .tool(1, ToolKind::Command)
+            .steer(1, "also this")
+            .reply(1, "on it")
+            .lifecycle(1, Lifecycle::FromQueue)
+            .steer(1, "and that");
+        let ids = b.ids();
+        let live = steer_badges(&b.items, true);
+        assert_eq!(live[&ids[2]], SteerBadge::Steered, "the agent moved on since");
+        assert_eq!(live[&ids[5]], SteerBadge::Waiting, "nothing since: not read yet");
+        let settled = steer_badges(&b.items, false);
+        assert_eq!(settled[&ids[5]], SteerBadge::FromQueue);
+        assert!(!settled.contains_key(&ids[0]), "only steers get a badge");
+    }
+
+    #[test]
+    fn a_reply_stopped_by_a_steer_says_it_was_cut_off() {
+        let b = Builder::new().user(1, "go").reply(1, "I will now").status(ItemStatus::Cancelled).steer(1, "wait").reply(1, "ok").end(1);
+        let meta = reply_meta(&b.items);
+        assert_eq!(meta[&b.ids()[1]].status, ReplyStatus::CutBySteer);
+        assert_eq!(meta[&b.ids()[3]].status, ReplyStatus::Done);
+        // Finished before the steer: not cut off.
+        let whole = Builder::new().user(1, "go").reply(1, "done").steer(1, "wait").reply(1, "ok").end(1);
+        assert_eq!(reply_meta(&whole.items)[&whole.ids()[1]].status, ReplyStatus::Done);
+    }
+
+    #[test]
+    fn messages_from_bots_and_automations_name_who_sent_them() {
+        let b = Builder::new()
+            .user(1, "nightly check")
+            .reply(1, "ok")
+            .end(1)
+            .notice(1, "Sent via Slack by ana")
+            .user(2, "can you look")
+            .reply(2, "yes")
+            .end(2)
+            .user(3, "thanks");
+        let ids = b.ids();
+        let turns: HashMap<u32, String> = [(1, "Nightly".to_owned())].into();
+        let (authors, absorbed) = authors(&b.items, &turns);
+        assert_eq!(authors[&ids[0]], Author::Automation("Nightly".into()));
+        assert_eq!(authors[&ids[4]], Author::Via { user: "ana".into(), channel: "Slack".into() });
+        assert!(!authors.contains_key(&ids[7]), "you");
+        assert_eq!(absorbed, [ids[3]].into());
+        assert_eq!(authors[&ids[4]].label(), "ana via Slack");
+        // The notice is the label now, not a row.
+        let layout = b.layout_with(false, &Options { absorbed, ..Default::default() });
+        assert!(!kinds(&layout.rows).contains(&"notice"));
+    }
+
+    #[test]
+    fn the_live_line_counts_subagents_instead_of_working() {
+        assert_eq!(working_label(false, false, 0), "Working");
+        assert_eq!(working_label(false, false, 1), "Working · 1 subagent running");
+        assert_eq!(working_label(false, false, 3), "Working · 3 subagents running");
+        assert_eq!(working_label(false, true, 2), "Compacting the conversation…");
+        assert_eq!(working_label(true, false, 2), "Waiting for you");
+    }
+
+    #[test]
+    fn long_messages_clip_by_wrapped_lines() {
+        assert!(!clipped("short"));
+        assert!(!clipped(&"line\n".repeat(8)));
+        assert!(clipped(&"line\n".repeat(9)));
+        assert!(clipped(&"x".repeat(90 * 9)), "one long line wraps to nine");
     }
 
     fn turn() -> Builder {
