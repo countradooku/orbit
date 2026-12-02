@@ -70,6 +70,8 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
             ("PinThread", "Pin or unpin"),
             ("OpenBeside", "Open beside, as a tile"),
             ("UndoLast", "Undo the last settle, snooze or archive"),
+            ("CopyReference", "Copy the pull request’s or thread’s link"),
+            ("CopyPullRequestNumber", "Copy the pull request’s number"),
         ],
     ),
     (

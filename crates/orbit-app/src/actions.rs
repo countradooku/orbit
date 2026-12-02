@@ -109,6 +109,11 @@ gpui_kit::actions!(
         CycleAppearance,
         /// Opens or closes the theme editor on the theme showing.
         ToggleThemeEditor,
+        /// Copies the open pull request's link, else the thread's
+        /// (`crate::copy_keys::reference`).
+        CopyReference,
+        /// Copies the open pull request's number (`#123`).
+        CopyPullRequestNumber,
     ]
 );
 
@@ -214,6 +219,9 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("mod-alt-a", ChangeTheme, None),
         bind("mod-alt-shift-a", CycleAppearance, None),
         bind("mod-alt-shift-t", ToggleThemeEditor, None),
+        // Not in a terminal, where Ctrl+Shift+C copies and Ctrl+Shift+K clears.
+        bind("mod-shift-c", CopyReference, OUTSIDE_TERMINAL),
+        bind("mod-shift-k", CopyPullRequestNumber, OUTSIDE_TERMINAL),
         // The sidebar's rows.
         bind("shift-f10", ShowRowMenu, ON_SIDEBAR_ROW),
         bind("menu", ShowRowMenu, ON_SIDEBAR_ROW),
