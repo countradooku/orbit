@@ -6,6 +6,7 @@
 //! it through an [`EngineHandle`] that can be cloned freely and used from
 //! any thread, including the UI thread, without blocking.
 
+mod agent_prefs;
 mod agent_tools;
 #[cfg(test)]
 pub(crate) use agent_tools::read_linked as agent_tools_linked;

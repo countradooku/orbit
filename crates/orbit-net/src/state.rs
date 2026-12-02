@@ -207,6 +207,9 @@ pub struct Changes {
     pub threads_state: bool,
     /// A workflow file or run changed.
     pub workflows: bool,
+    /// The host's agent preferences changed, or background activity paused
+    /// or resumed.
+    pub agent_prefs: bool,
 }
 
 impl Changes {
@@ -238,6 +241,7 @@ impl Changes {
             && self.git.is_empty()
             && self.runs.is_empty()
             && !self.quota
+            && !self.agent_prefs
             && !self.plugins
             && self.plugin_notices.is_empty()
             && self.clones.is_empty()
@@ -339,6 +343,8 @@ pub struct ClientState {
     pub project_setup: HashMap<ProjectId, ProjectSetup>,
     /// The environment's defaults for its projects.
     pub project_defaults: ProjectDefaults,
+    /// The host's agent preferences (see `orbit_proto::agent_prefs`).
+    pub agent_prefs: AgentPrefsState,
     /// The latest git status of each watched checkout.
     pub git: HashMap<WorkspaceRoot, GitSummary>,
     /// Run targets by thread and name, running or ended.
@@ -689,6 +695,7 @@ impl ClientState {
                     self.project_access = snapshot.project_access.into_iter().collect();
                     self.project_setup = snapshot.project_setup.into_iter().collect();
                     self.project_defaults = *snapshot.project_defaults;
+                    self.agent_prefs = *snapshot.agent_prefs;
                     self.git = snapshot.git.into_iter().collect();
                     self.runs = snapshot.runs.into_iter().map(|r| ((r.thread, r.target.clone()), r)).collect();
                     self.quota = *snapshot.quota;
@@ -810,6 +817,10 @@ impl ClientState {
             Event::ProjectDefaults(defaults) => {
                 self.project_defaults = *defaults;
                 changes.project_configs = true;
+            }
+            Event::AgentPrefs(state) => {
+                self.agent_prefs = *state;
+                changes.agent_prefs = true;
             }
             Event::ProjectAccess { project, access } => {
                 match access {

@@ -303,12 +303,18 @@ impl Session {
             args.extend(["--effort".into(), effort]);
         }
         let fast = model.and_then(|m| catalog::toggle(config, Some(m), catalog::OPT_FAST)).unwrap_or(false);
-        let mut settings = Vec::new();
+        let mut settings: Vec<String> = Vec::new();
         if key.thinking_off {
-            settings.push(r#""alwaysThinkingEnabled":false"#);
+            settings.push(r#""alwaysThinkingEnabled":false"#.into());
         }
         if fast {
-            settings.push(r#""fastMode":true"#);
+            settings.push(r#""fastMode":true"#.into());
+        }
+        // The flag-settings layer outranks the user's and project's files,
+        // so a skill switched off here is hidden from the model and the
+        // slash menu whatever they say.
+        if let Some(overrides) = super::claude_skill_overrides(&self.spec.disabled_skills) {
+            settings.push(overrides);
         }
         if !settings.is_empty() {
             args.extend(["--settings".into(), format!("{{{}}}", settings.join(","))]);
@@ -804,6 +810,7 @@ mod tests {
             mcp: vec![],
             tool_policy: Default::default(),
             models: vec![custom],
+            disabled_skills: Vec::new(),
         };
         let (events, _rx) = crossfire::mpsc::unbounded_blocking();
         let mut session = Session::new(spec, events).unwrap();

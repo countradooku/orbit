@@ -75,6 +75,7 @@ pub fn headless_spec(launch: &Launch) -> SessionSpec {
         guard: Default::default(),
         tool_policy: Default::default(),
         models: Vec::new(),
+        disabled_skills: Vec::new(),
         mcp: Vec::new(),
     }
 }

@@ -166,14 +166,13 @@ impl Orchestrator {
         config.provider != ProviderKind::Pi && self.teams.cli().is_some()
     }
 
-    /// The Orbit MCP server for a team member's session; for OpenCode its
-    /// inline configuration goes in the environment.
-    pub(crate) fn team_session(&mut self, thread: &Thread, env: &mut Vec<(String, String)>) -> Vec<McpServer> {
+    /// The Orbit MCP server for a team member's session.
+    pub(crate) fn team_session(&mut self, thread: &Thread) -> Vec<McpServer> {
         if !self.teams.member.get(&thread.id).is_some_and(|t| self.teams.teams.contains_key(t)) {
             return Vec::new();
         }
         let Some(cli) = self.teams.cli() else { return Vec::new() };
-        let mut server = McpServer {
+        let server = McpServer {
             name: "orbit".into(),
             command: cli,
             args: vec!["mcp".into()],
@@ -181,22 +180,31 @@ impl Orchestrator {
                 ("ORBIT_THREAD".into(), thread.id.to_string()),
                 ("ORBIT_DATA".into(), self.store.dir().display().to_string()),
             ],
-            config_file: None,
+            ..Default::default()
         };
+        vec![server]
+    }
+
+    /// Hands a session's MCP servers to runtimes that take them outside
+    /// their launch flags: Claude Code reads a file (written here, its path
+    /// on the first server), OpenCode an environment variable.
+    pub(crate) fn write_session_mcp(&mut self, thread: &Thread, servers: &mut [McpServer], env: &mut Vec<(String, String)>) {
+        if servers.is_empty() {
+            return;
+        }
         match thread.config.provider {
             ProviderKind::Claude => {
-                let json = McpServer::claude_config(std::slice::from_ref(&server));
+                let json = McpServer::claude_config(servers);
                 match self.teams.files.write_mcp_config(thread.id, &json) {
-                    Ok(path) => server.config_file = Some(path),
+                    Ok(path) => servers[0].config_file = Some(path),
                     Err(err) => log::warn!("writing the MCP config of {}: {err}", thread.id),
                 }
             }
             ProviderKind::OpenCode => {
-                env.push(("OPENCODE_CONFIG_CONTENT".into(), McpServer::opencode_config(std::slice::from_ref(&server))));
+                env.push(("OPENCODE_CONFIG_CONTENT".into(), McpServer::opencode_config(servers)));
             }
             _ => {}
         }
-        vec![server]
     }
 
     // ── Teams ────────────────────────────────────────────────────────────

@@ -202,6 +202,10 @@ pub struct Orchestrator {
     /// Orbit's own agent tools: requests waiting on the user, and who
     /// subagents' requests come from (`engine/agent_tools.rs`).
     pub(crate) agent_tools: super::agent_tools::AgentToolsState,
+    /// Default and fallback models, model list preferences, MCP servers,
+    /// skills, per-project agents and power pauses
+    /// (`engine/agent_prefs.rs`).
+    pub(crate) agent_prefs: super::agent_prefs::AgentPrefsEngine,
 }
 
 pub type CommandResult = Result<Reply, String>;
@@ -293,8 +297,11 @@ impl Orchestrator {
             processes: Default::default(),
             telemetry: Default::default(),
             agent_tools: Default::default(),
+            agent_prefs: Default::default(),
         };
         orchestrator.plugins_start();
+        // Read now, so the snapshot carries them.
+        let _ = orchestrator.agent_prefs();
         orchestrator
     }
 
@@ -577,6 +584,7 @@ impl Orchestrator {
             workflows: self.workflow_defs(),
             project_setup: self.project_setup_snapshot(),
             project_defaults: Box::new(self.project_defaults().clone()),
+            agent_prefs: Box::new(self.agent_prefs_snapshot()),
             ..self.store.snapshot(self.providers.clone())
         }
     }
@@ -662,6 +670,7 @@ impl Orchestrator {
         self.lifecycle_tick(Instant::now());
         self.processes_tick();
         self.telemetry_tick();
+        self.agent_power_tick();
         if self.last_persist.elapsed() >= STREAM_PERSIST && !self.dirty.is_empty() {
             for (thread, id) in std::mem::take(&mut self.dirty) {
                 if let Some(item) = self.item(thread, id) {
@@ -986,6 +995,7 @@ impl Orchestrator {
             Command::ReorderProjects { order } => self.reorder_projects(&order),
             Command::Threads(command) => self.threads_command(command),
             Command::KeepSession { thread } => self.keep_session(thread),
+            Command::AgentPrefs(command) => self.agent_prefs_command(command),
             Command::Policy => Ok(Reply::Policy(Box::new(self.policy.state.clone()))),
             // Its slow work finishes on the engine thread, which blocking
             // here would hold: it runs in a task as `handle` would run it,
@@ -1076,6 +1086,8 @@ impl Orchestrator {
         if worktree && project_record.is_none() {
             return Err("A worktree needs a project: pick one first.".into());
         }
+        // The fallback model when this agent can't take a new thread.
+        let config = self.agent_new_thread_config(project, config);
         let now = now_ms();
         // A worktree brings its own ports.
         let port_base = if worktree { None } else { self.new_port_block(project) };
@@ -1498,8 +1510,14 @@ impl Orchestrator {
         env.push(("ORBIT_THREAD".to_owned(), thread_id.to_string()));
         env.push(("ORBIT_DATA".to_owned(), self.store.dir().display().to_string()));
         let guard = self.guard().clone();
-        // A team member's Orbit tools, for this session only.
-        let mcp = self.team_session(&thread, &mut env);
+        // A team member's Orbit tools, and the user's servers for every
+        // session (the project's overrides applied), for this session only.
+        let mut mcp = self.team_session(&thread);
+        let (user_mcp, disabled_skills) = self.agent_session_tools(&thread);
+        // The team's own `orbit` server keeps its name.
+        let team = !mcp.is_empty();
+        mcp.extend(user_mcp.into_iter().filter(|s| !(team && s.name == "orbit")));
+        self.write_session_mcp(&thread, &mut mcp, &mut env);
         let tool_policy = self.plugin_tool_policy(thread_id, &cwd);
         let runtime = self.runtimes.entry(thread_id).or_default();
         let spec = SessionSpec {
@@ -1516,6 +1534,7 @@ impl Orchestrator {
             mcp,
             tool_policy,
             models: self.custom_model_infos(&thread.config),
+            disabled_skills,
         };
         let session = (self.launcher)(thread.config.provider, spec, self.agent_tx.clone());
         self.runtimes.get_mut(&thread_id).unwrap().session = Some(session);
@@ -1529,6 +1548,8 @@ impl Orchestrator {
         if self.runtimes.get_mut(&thread_id).and_then(|r| r.cleared.take()).is_some() {
             self.publish_live(thread_id);
         }
+        // An agent switched off for the project starts no new turn.
+        self.agent_turn_allowed(&thread)?;
         let number = thread.turns + 1;
         let Some(mut item) = self.item(thread_id, user_item) else {
             return Err("That message no longer exists.".into());

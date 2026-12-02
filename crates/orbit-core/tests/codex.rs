@@ -68,6 +68,7 @@ impl Fake {
             guard: Default::default(),
             tool_policy: Default::default(),
             models: Vec::new(),
+            disabled_skills: Vec::new(),
             mcp: Vec::new(),
         }
     }
@@ -774,6 +775,7 @@ async fn a_missing_binary_ends_the_session_with_a_helpful_error() {
         guard: Default::default(),
         tool_policy: Default::default(),
         models: Vec::new(),
+        disabled_skills: Vec::new(),
         mcp: Vec::new(),
     };
     let (tx, rx) = crossfire::mpsc::unbounded_async();

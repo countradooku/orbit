@@ -65,6 +65,7 @@ async fn real_cli_initialize_prompt_approval_and_interrupt() {
         guard: Default::default(),
         tool_policy: Default::default(),
         models: Vec::new(),
+        disabled_skills: Vec::new(),
         mcp: Vec::new(),
     };
     let session = provider::start(ProviderKind::Claude, spec, tx);
