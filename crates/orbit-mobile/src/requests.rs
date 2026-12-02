@@ -206,6 +206,10 @@ pub fn resolution_label(request: &AgentRequest, decision: &Decision) -> String {
         (Decision::Cancel, _) => "Denied and stopped".into(),
         (Decision::Answer { text }, _) => format!("Answered: {}", text.replace('\n', ", ")),
         (Decision::Choose { .. }, _) => "Answered".into(),
+        (Decision::Secret { save: true, .. }, _) => "Provided and saved".into(),
+        (Decision::Secret { .. }, _) => "Provided".into(),
+        (Decision::Link(link), _) => format!("Linked {}", link.machine),
+        (Decision::AnswerWith(answer), _) => format!("Answered: {}", answer.text.replace('\n', ", ")),
     }
 }
 
@@ -231,6 +235,13 @@ pub fn card(thread: u64, item: u64, request: &AgentRequest, provider: ProviderKi
             (RequestType::Question, title, question.clone(), String::new(), options, *multi_select)
         }
         RequestKind::Plan { plan } => (RequestType::Plan, "Carry out this plan?".into(), plan.clone(), String::new(), Vec::new(), false),
+        // Answered on the desktop (a secret's value, a machine's address);
+        // here they read as a tool request with its own words.
+        RequestKind::Secret { name, prompt } => (RequestType::Tool, format!("Provide {name}?"), prompt.clone(), String::new(), Vec::new(), false),
+        RequestKind::Link { machine, reason } => {
+            let title = if machine.trim().is_empty() { "Link a machine?".to_owned() } else { format!("Link {}?", machine.trim()) };
+            (RequestType::Tool, title, reason.clone(), String::new(), Vec::new(), false)
+        }
     };
     let (choices, more) = choices(request, provider != ProviderKind::Claude);
     RequestCard {

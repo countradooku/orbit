@@ -429,6 +429,11 @@ impl TimelineRow {
                         (title, if options.is_empty() { question.clone() } else { format!("{question}\n\n{options}") })
                     }
                     RequestKind::Plan { plan } => ("Carry out this plan?".into(), plan.clone()),
+                    RequestKind::Secret { name, prompt } => (format!("Provide {name}"), prompt.clone()),
+                    RequestKind::Link { machine, reason } => {
+                        let title = if machine.is_empty() { "Link a machine".to_owned() } else { format!("Link {machine}") };
+                        (title, reason.clone())
+                    }
                 };
                 request_card = Some(crate::requests::card(thread, item.id.0, request, provider, item.id.created_ms()));
                 (RowKind::Request, title, text, None, request.resolution.is_none())
@@ -463,6 +468,25 @@ impl TimelineRow {
             }
             // New session, fork, compaction and queue markers: an info notice
             // with the row's own words.
+            // What the agent sent through Orbit's own tools: a message reads
+            // as the agent's; files and pages as a titled notice.
+            ItemBody::Delivery(delivery) => {
+                use orbit_proto::DeliveryKind;
+                match delivery.kind {
+                    DeliveryKind::Message => (RowKind::Assistant, delivery.title.clone(), delivery.text.clone(), None, false),
+                    DeliveryKind::Files | DeliveryKind::Html => {
+                        let files = delivery.attachments.len();
+                        let title = if !delivery.title.is_empty() {
+                            delivery.title.clone()
+                        } else if delivery.kind == DeliveryKind::Html {
+                            "Visual reply".to_owned()
+                        } else {
+                            format!("{files} file{}", if files == 1 { "" } else { "s" })
+                        };
+                        (RowKind::Notice, title, delivery.text.clone(), None, false)
+                    }
+                }
+            }
             ItemBody::Lifecycle(lifecycle) => {
                 // A badge on the message it sent, on the desktop; nothing here.
                 hidden = matches!(lifecycle, Lifecycle::FromQueue);
