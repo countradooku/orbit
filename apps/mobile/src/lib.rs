@@ -13,6 +13,7 @@ pub mod hosts;
 pub mod inbox;
 pub mod pair;
 pub mod request;
+pub mod review;
 pub mod store;
 pub mod thread;
 pub mod threads;
@@ -112,6 +113,7 @@ fn main_view() -> impl IntoElement {
                         Route::Thread(id) => thread_page(id),
                         Route::Pair => pair_page(),
                         Route::Settings(id) => settings_page(id),
+                        Route::Review(id) => review_page(id),
                     };
                     // The user went back natively: drop this page and those above.
                     page.on_dismiss(move || store.truncate(index.get_untracked()))
@@ -153,7 +155,27 @@ fn thread_page(id: u64) -> NavPage {
         .title(move || SharedString::from(title()))
         .hides_bottom_bar_when_pushed(true)
         .header(back_header(move || SharedString::from(title())))
-        .child(view().flex_1().child(thread_view(id)).child(crate::composer::composer_bar(id)))
+        .child(view().flex_1().child(thread_tools(id)).child(thread_view(id)).child(crate::composer::composer_bar(id)))
+}
+
+/// The thread's code surfaces, a tap away from its timeline.
+fn thread_tools(id: u64) -> impl IntoElement {
+    let store = Store::get();
+    view()
+        .flex_row()
+        .gap_1()
+        .px_2()
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(text_button("Changes", move || store.push(Route::Review(id))))
+}
+
+fn review_page(id: u64) -> NavPage {
+    nav_page()
+        .title("Changes")
+        .hides_bottom_bar_when_pushed(true)
+        .header(back_header("Changes"))
+        .child(crate::review::review_view(id))
 }
 
 fn settings_page(id: u64) -> NavPage {

@@ -40,6 +40,8 @@ pub(crate) struct Sent {
     /// Settings asked for and not on the host's record yet: the next
     /// change builds on them, so two quick changes don't undo each other.
     pub(crate) pending_config: HashMap<ThreadId, orbit_proto::ThreadConfig>,
+    /// Diffs read for review, by thread.
+    pub(crate) diffs: crate::review::Diffs,
 }
 
 fn composer(view: &View, thread: ThreadId) -> Option<ComposerState> {

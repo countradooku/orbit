@@ -16,12 +16,11 @@ pub enum Tone {
 /// A button with `label`, pressed with `on_press`. Disabled while
 /// `enabled` is false.
 pub fn button(
-    label: impl Into<SharedString>,
+    label: impl IntoReactive<SharedString> + Clone,
     tone: Tone,
     enabled: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let label: SharedString = label.into();
     view()
         .role(AccessibilityRole::Button)
         .label(label.clone())
@@ -55,8 +54,7 @@ pub fn button(
 }
 
 /// A small text button (a link-like action in a row or a header).
-pub fn text_button(label: impl Into<SharedString>, on_press: impl Fn() + 'static) -> impl IntoElement {
-    let label: SharedString = label.into();
+pub fn text_button(label: impl IntoReactive<SharedString> + Clone, on_press: impl Fn() + 'static) -> impl IntoElement {
     text(label.clone())
         .role(AccessibilityRole::Button)
         .label(label)

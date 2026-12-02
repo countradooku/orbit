@@ -371,3 +371,62 @@ fn the_composer_continues_lists_queues_stops_and_changes_settings() {
     app.press("label:Full access").unwrap();
     wait(&mut app, "label:Full access, selected");
 }
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git").args(args).current_dir(dir).status().unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+/// A committed git repository as a project on `host`, and a thread titled
+/// `title` in it with one message sent.
+fn project_thread(host: &Host, repo: &std::path::Path, title: &str) -> ThreadId {
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["config", "user.email", "t@t"]);
+    git(repo, &["config", "user.name", "t"]);
+    git(repo, &["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "init"]);
+    let Reply::Project(project) = call(&host.engine, Command::AddProject { path: repo.display().to_string() }) else { panic!() };
+    let Reply::Thread(id) = call(&host.engine, Command::CreateThread { project: Some(project), config: ThreadConfig::default(), worktree: false })
+    else {
+        panic!()
+    };
+    call(&host.engine, Command::UpdateThread { id, patch: ThreadPatch { title: Some(title.into()), ..Default::default() } });
+    call(&host.engine, Command::Send { thread: id, text: format!("Hello from {title}"), attachments: vec![], steer: false });
+    id
+}
+
+#[test]
+fn changes_show_the_diff_take_comments_and_revert_a_file() {
+    let host = Host::start();
+    let repo = tempfile::tempdir().unwrap();
+    let id = project_thread(&host, repo.path(), "Edits");
+    host.finish(id);
+    std::fs::write(repo.path().join("a.txt"), "ONE\ntwo\nthree\n").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    open_thread(&mut app, "Edits");
+    app.press("Changes").unwrap();
+    wait(&mut app, "This thread");
+    // The agent changed nothing; the working tree did.
+    app.press("Uncommitted").unwrap();
+    wait(&mut app, "1 file · +1 −1");
+    wait(&mut app, "+ONE");
+
+    // A comment on the changed line goes to the agent with its quote.
+    app.press("label:1 +ONE").unwrap();
+    wait(&mut app, "Comment on line 1");
+    app.type_text("id:review-comment", "Keep it lowercase.").unwrap();
+    app.press("Add comment").unwrap();
+    app.press("Send 1 comment").unwrap();
+    wait_on_host("the comment", || {
+        host_items(&host, id).iter().any(|i| matches!(&i.body, ItemBody::User(m) if m.text.contains("Keep it lowercase.") && m.text.contains("+ONE")))
+    });
+
+    // Revert asks for a second tap, then the file is as it was.
+    app.press("Revert file").unwrap();
+    app.press("Confirm revert").unwrap();
+    wait(&mut app, "No changes.");
+    assert_eq!(std::fs::read_to_string(repo.path().join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+}

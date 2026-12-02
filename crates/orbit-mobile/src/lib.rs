@@ -20,6 +20,7 @@ pub mod hosts;
 pub mod markdown;
 pub mod model;
 pub mod requests;
+pub mod review;
 
 pub use crate::core::{
     InboxUpdate, Notice, OrbitCore, PairLink, ThreadAction, new_cache_key, normalize_address, parse_pair_link,
@@ -30,3 +31,4 @@ pub use crate::events::Subscription;
 pub use crate::hosts::{ConnectionProblem, HostRoute, HostSummary, host_route};
 pub use crate::model::*;
 pub use crate::requests::*;
+pub use crate::review::*;

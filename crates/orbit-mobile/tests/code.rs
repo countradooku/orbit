@@ -225,3 +225,80 @@ fn attachments_upload_and_pickers_change_the_thread() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git").args(args).current_dir(dir).status().unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+/// A git repository with two committed files, as a project on the phone's
+/// host, and a thread in it.
+fn project_thread(phone: &Phone, repo: &std::path::Path) -> ThreadId {
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["config", "user.email", "t@t"]);
+    git(repo, &["config", "user.name", "t"]);
+    git(repo, &["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "bee\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "init"]);
+    let Reply::Project(project) = call(&phone.engine, Command::AddProject { path: repo.display().to_string() }) else { panic!() };
+    let Reply::Thread(id) = call(&phone.engine, Command::CreateThread { project: Some(project), config: ThreadConfig::default(), worktree: false })
+    else {
+        panic!()
+    };
+    let deadline = Instant::now() + WAIT;
+    while phone.core.composer(id.0).is_none() {
+        assert!(Instant::now() < deadline, "the phone never heard of the thread");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    id
+}
+
+fn host_items(phone: &Phone, thread: ThreadId) -> Vec<Item> {
+    match call(&phone.engine, Command::ReadTimeline { id: thread, after: None, limit: 0 }) {
+        Reply::Timeline { items, .. } => items,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_diff_reads_by_window_reverts_a_hunk_and_a_file_and_sends_comments() {
+    let phone = Phone::start();
+    let repo = tempfile::tempdir().unwrap();
+    let thread = project_thread(&phone, repo.path());
+    std::fs::write(repo.path().join("a.txt"), "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nTEN\n").unwrap();
+    std::fs::write(repo.path().join("b.txt"), "bee\nbuzz\n").unwrap();
+
+    let summary = block_on(phone.core.load_diff(thread.0, ReviewScope::Uncommitted)).unwrap();
+    assert_eq!(summary.files.iter().map(|f| (f.path.as_str(), f.hunks)).collect::<Vec<_>>(), vec![("a.txt", 2), ("b.txt", 1)]);
+    assert_eq!((summary.additions, summary.deletions), (3, 2));
+    let rows = phone.core.diff_rows(thread.0, 0, summary.rows);
+    assert_eq!(rows.len() as u32, summary.rows);
+    assert!(rows.iter().any(|r| r.kind == DiffRowKind::Added && r.text == "ONE" && r.new_no == Some(1)));
+    // A window past the end is empty.
+    assert!(phone.core.diff_rows(thread.0, summary.rows, 10).is_empty());
+
+    // A comment quotes the lines it is about and goes to the agent.
+    let removed = rows.iter().position(|r| r.kind == DiffRowKind::Removed && r.text == "one").unwrap() as u32;
+    let comment = phone.core.comment_at(thread.0, removed, removed + 1, "Why uppercase?".into()).unwrap();
+    assert_eq!((comment.path.as_str(), comment.line, comment.before), ("a.txt", Some(1), true));
+    assert_eq!(comment.excerpt, "-one\n+ONE\n");
+    phone.core.send_comments(thread.0, &[comment]);
+    let deadline = Instant::now() + WAIT;
+    while !host_items(&phone, thread)
+        .iter()
+        .any(|i| matches!(&i.body, ItemBody::User(m) if m.text.contains("Why uppercase?") && m.text.contains("```diff\n-one\n+ONE\n```")))
+    {
+        assert!(Instant::now() < deadline, "the comments never reached the agent");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Revert the first change of a.txt, then the whole of b.txt.
+    let summary = block_on(phone.core.revert_hunk(thread.0, 0, 0)).unwrap();
+    assert_eq!(summary.files.iter().map(|f| (f.path.as_str(), f.hunks)).collect::<Vec<_>>(), vec![("a.txt", 1), ("b.txt", 1)]);
+    assert!(std::fs::read_to_string(repo.path().join("a.txt")).unwrap().starts_with("one\n"));
+    let summary = block_on(phone.core.revert_file(thread.0, 1)).unwrap();
+    assert_eq!(summary.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["a.txt"]);
+    assert_eq!(std::fs::read_to_string(repo.path().join("b.txt")).unwrap(), "bee\n");
+}

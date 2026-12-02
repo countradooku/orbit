@@ -37,6 +37,8 @@ pub enum Route {
     Pair,
     /// A thread's settings: model, options, mode, access.
     Settings(u64),
+    /// A thread's changes, for review.
+    Review(u64),
 }
 
 /// The open thread's timeline as the app holds it: the rows the core sent,
@@ -84,6 +86,8 @@ pub struct Store {
     pub undo: Signal<Option<UndoOffer>>,
     /// The open thread's composer.
     pub composer: Signal<Option<ComposerState>>,
+    /// Threads whose files changed on the host since their diff was read.
+    pub stale_diffs: Signal<Vec<u64>>,
 }
 
 impl Store {
@@ -118,6 +122,7 @@ impl Store {
             timeline: signal(TimelineView::default()),
             undo: signal(None),
             composer: signal(None),
+            stale_diffs: signal(Vec::new()),
         };
         match open_core() {
             Ok(core) => {
@@ -310,10 +315,17 @@ impl Store {
     }
 
     fn apply_code(&self, update: CodeUpdate) {
-        if let CodeUpdate::Composer(state) = update
-            && self.timeline.with_untracked(|t| t.thread == Some(state.thread))
-        {
-            self.composer.set(Some(state));
+        match update {
+            CodeUpdate::Composer(state) if self.timeline.with_untracked(|t| t.thread == Some(state.thread)) => {
+                self.composer.set(Some(state));
+            }
+            CodeUpdate::Workspace { thread }
+                if self.routes.with_untracked(|r| r.contains(&Route::Review(thread)))
+                    && !self.stale_diffs.with_untracked(|s| s.contains(&thread)) =>
+            {
+                self.stale_diffs.update(|s| s.push(thread));
+            }
+            _ => {}
         }
     }
 
