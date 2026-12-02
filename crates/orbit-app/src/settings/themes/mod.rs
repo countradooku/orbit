@@ -30,6 +30,7 @@
 pub mod contrast;
 pub mod custom;
 mod editor;
+mod openvsx;
 pub mod family;
 pub mod orb;
 mod roles;
@@ -566,6 +567,15 @@ impl Render for ThemeCards {
                     .on_click(|_, window, cx| import_files(window, cx)),
             )
             .child(
+                Button::new("theme-open-vsx")
+                    .outline()
+                    .small()
+                    .icon(Icon::new(IconName::Search))
+                    .label("Open VSX…")
+                    .tooltip("Find VS Code themes on open-vsx.org and add them")
+                    .on_click(|_, window, cx| openvsx::open(window, cx)),
+            )
+            .child(
                 Button::new("theme-create")
                     .outline()
                     .small()
@@ -798,7 +808,7 @@ fn import_files(window: &mut Window, cx: &mut App) {
 }
 
 /// Adds theme files to this computer's themes and says what happened.
-fn import_paths(paths: &[PathBuf], window: &mut Window, cx: &mut App) {
+pub(super) fn import_paths(paths: &[PathBuf], window: &mut Window, cx: &mut App) {
     let dir = theme::custom_dir(cx);
     let mut added = Vec::new();
     let mut problems = Vec::new();
