@@ -319,7 +319,7 @@ async fn turn_streams_reasoning_text_plan_and_usage() {
     let catalog = events.iter().find_map(|e| if let AgentEvent::Catalog(info) = e { Some(info.clone()) } else { None }).expect("catalog");
     assert_eq!(catalog.models.len(), 2);
     assert_eq!(catalog.modes.len(), 2);
-    assert_eq!(catalog.slash_commands.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["review"]);
+    assert_eq!(catalog.slash_commands.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["review", "goal", "feedback"]);
     assert!(events.contains(&AgentEvent::Quota { window: "5h".into(), utilization: Some(0.12), resets_ms: 1_900_000_000_000, rejected: false }));
 
     let turn: Vec<&AgentEvent> = events
@@ -847,6 +847,52 @@ async fn compact_waits_for_the_running_turn_and_an_old_codex_says_why_it_cant() 
     assert!(fake.requests(0, "turn/steer").is_empty(), "/compact is not a steer");
     let (events, outcome, _) = turn_finished(&rx).await;
     assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnStarted { prompt: Some(uuid) } if uuid == "u2")));
+    let TurnOutcome::Failed { message } = outcome else { panic!("{outcome:?}") };
+    assert!(message.contains("Update Codex"), "{message}");
+    session.send(SessionInput::Shutdown);
+}
+
+// ---------------------------------------------------------------------------
+// Codex's own commands
+
+#[tokio::test]
+async fn goal_sets_codex_working_toward_it_and_its_turns_follow() {
+    let fake = Fake::new(vec![run(vec![
+        expect("thread/goal/set", json!({"goal": {"objective": "Ship the parser", "status": "active"}})),
+        // Codex starts working toward the goal on its own.
+        turn_started("t-goal"),
+        turn_completed("t-goal", "completed"),
+        expect("feedback/upload", json!({"threadId": "fb_1"})),
+        json!({"expect": "thread/goal/get", "error": {"code": -32601, "message": "unknown method"}}),
+    ])]);
+    let (session, rx) = fake.start(fake.spec(codex_config()));
+    ready(&rx).await;
+    session.send(prompt("u1", "/goal Ship the parser", false));
+    let (events, outcome, _) = turn_finished(&rx).await;
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnStarted { prompt: Some(uuid) } if uuid == "u1")));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.starts_with("Goal set: Ship the parser"))));
+    assert_eq!(
+        fake.requests(0, "thread/goal/set"),
+        vec![json!({"threadId": "thr_1", "objective": "Ship the parser", "status": "active"})]
+    );
+    assert!(fake.requests(0, "turn/start").is_empty(), "the command never reaches the model as text");
+    // The goal's turn is one Codex started by itself.
+    let (events, _, _) = turn_finished(&rx).await;
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnStarted { prompt: None })));
+
+    session.send(prompt("u2", "/feedback it looped on the tests", false));
+    let (events, outcome, _) = turn_finished(&rx).await;
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("OpenAI"))));
+    assert_eq!(
+        fake.requests(0, "feedback/upload"),
+        vec![json!({"threadId": "thr_1", "classification": "bug", "includeLogs": true, "reason": "it looped on the tests"})]
+    );
+
+    // An older Codex without goals says so.
+    session.send(prompt("u3", "/goal", false));
+    let (_, outcome, _) = turn_finished(&rx).await;
     let TurnOutcome::Failed { message } = outcome else { panic!("{outcome:?}") };
     assert!(message.contains("Update Codex"), "{message}");
     session.send(SessionInput::Shutdown);

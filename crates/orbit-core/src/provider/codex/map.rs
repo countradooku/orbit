@@ -660,9 +660,156 @@ fn non_empty(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
+// ── Codex's own commands ─────────────────────────────────────────────────
+
+/// What `/goal` asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GoalAction {
+    /// `/goal`: say what the goal is.
+    Show,
+    /// `/goal <objective>`: Codex works toward it, turn after turn, until
+    /// it is done.
+    Set(String),
+    Pause,
+    Resume,
+    Clear,
+}
+
+/// A command Codex runs through its own call, never as text for the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodexCommand {
+    Goal(GoalAction),
+    /// `/feedback [what went wrong]`: sends the thread and Codex's logs to
+    /// OpenAI.
+    Feedback(String),
+}
+
+/// The commands Codex's catalog lists beside its skills, with their input
+/// hints.
+pub fn commands() -> Vec<SlashCommand> {
+    vec![
+        SlashCommand {
+            name: "goal".into(),
+            description: "Set a goal Codex keeps working toward until it is done".into(),
+            argument_hint: "objective, or pause, resume, clear".into(),
+        },
+        SlashCommand {
+            name: "feedback".into(),
+            description: "Send this thread and Codex's logs to OpenAI".into(),
+            argument_hint: "what went wrong (optional)".into(),
+        },
+    ]
+}
+
+/// The command a prompt is, if it is one (a prompt with attachments is a
+/// message).
+pub fn codex_command(text: &str, has_attachments: bool) -> Option<CodexCommand> {
+    if has_attachments {
+        return None;
+    }
+    let text = text.trim();
+    let word = |name: &str| -> Option<String> {
+        let rest = text.strip_prefix(name)?;
+        (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim().to_owned())
+    };
+    if let Some(rest) = word("/goal") {
+        let action = match rest.to_lowercase().as_str() {
+            "" => GoalAction::Show,
+            "pause" => GoalAction::Pause,
+            "resume" => GoalAction::Resume,
+            "clear" => GoalAction::Clear,
+            _ => GoalAction::Set(rest),
+        };
+        return Some(CodexCommand::Goal(action));
+    }
+    word("/feedback").map(CodexCommand::Feedback)
+}
+
+/// The call a command makes: its method and parameters.
+pub fn codex_call(command: &CodexCommand, thread_id: &str) -> (&'static str, Value) {
+    match command {
+        CodexCommand::Goal(GoalAction::Show) => ("thread/goal/get", json!({"threadId": thread_id})),
+        CodexCommand::Goal(GoalAction::Set(objective)) => {
+            ("thread/goal/set", json!({"threadId": thread_id, "objective": objective, "status": "active"}))
+        }
+        CodexCommand::Goal(GoalAction::Pause) => ("thread/goal/set", json!({"threadId": thread_id, "status": "paused"})),
+        CodexCommand::Goal(GoalAction::Resume) => ("thread/goal/set", json!({"threadId": thread_id, "status": "active"})),
+        CodexCommand::Goal(GoalAction::Clear) => ("thread/goal/clear", json!({"threadId": thread_id})),
+        CodexCommand::Feedback(reason) if reason.is_empty() => {
+            ("feedback/upload", json!({"threadId": thread_id, "classification": "bug", "includeLogs": true}))
+        }
+        CodexCommand::Feedback(reason) => (
+            "feedback/upload",
+            json!({"threadId": thread_id, "classification": "bug", "includeLogs": true, "reason": reason}),
+        ),
+    }
+}
+
+/// What the thread says once Codex answered a command.
+pub fn command_done(command: &CodexCommand, response: &str) -> String {
+    let goal = || {
+        let value: Value = sonic_rs::from_str(response).ok()?;
+        let goal = value.get("goal").filter(|g| !g.is_null())?;
+        let objective = goal.get("objective").and_then(|o| o.as_str()).unwrap_or_default().trim().to_owned();
+        let status = goal.get("status").and_then(|s| s.as_str()).unwrap_or("active").replace('_', " ");
+        Some((objective, status))
+    };
+    match command {
+        CodexCommand::Goal(GoalAction::Show) => match goal() {
+            Some((objective, status)) if !objective.is_empty() => format!("Goal ({status}): {objective}"),
+            _ => "No goal is set. /goal followed by an objective sets one.".into(),
+        },
+        CodexCommand::Goal(GoalAction::Set(objective)) => {
+            format!("Goal set: {objective}. Codex keeps working toward it until it is done; /goal pause stops it.")
+        }
+        CodexCommand::Goal(GoalAction::Pause) => "Goal paused. /goal resume picks it up again.".into(),
+        CodexCommand::Goal(GoalAction::Resume) => "Goal resumed: Codex carries on toward it.".into(),
+        CodexCommand::Goal(GoalAction::Clear) => "Goal cleared.".into(),
+        CodexCommand::Feedback(_) => "Sent this thread and Codex’s logs to OpenAI.".into(),
+    }
+}
+
+/// Why a command failed, for the turn's error.
+pub fn command_failed(command: &CodexCommand, code: i64, message: &str, method_not_found: i64) -> String {
+    let (what, verb) = match command {
+        CodexCommand::Goal(_) => ("goals", "/goal"),
+        CodexCommand::Feedback(_) => ("feedback uploads", "/feedback"),
+    };
+    if code == method_not_found {
+        format!("This version of Codex has no {what}. Update Codex to use {verb}.")
+    } else {
+        format!("Codex couldn’t run {verb}: {message}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goal_and_feedback_are_commands_only_at_the_start() {
+        assert_eq!(codex_command("/goal", false), Some(CodexCommand::Goal(GoalAction::Show)));
+        assert_eq!(codex_command(" /goal Pause ", false), Some(CodexCommand::Goal(GoalAction::Pause)));
+        assert_eq!(codex_command("/goal ship the parser", false), Some(CodexCommand::Goal(GoalAction::Set("ship the parser".into()))));
+        assert_eq!(codex_command("/feedback", false), Some(CodexCommand::Feedback(String::new())));
+        assert_eq!(codex_command("/feedback it looped", false), Some(CodexCommand::Feedback("it looped".into())));
+        assert_eq!(codex_command("/goals", false), None, "another word");
+        assert_eq!(codex_command("set a /goal", false), None);
+        assert_eq!(codex_command("/goal x", true), None, "with attachments it is a message");
+        let (method, params) = codex_call(&CodexCommand::Goal(GoalAction::Set("x".into())), "thr");
+        assert_eq!((method, params), ("thread/goal/set", json!({"threadId": "thr", "objective": "x", "status": "active"})));
+        assert!(commands().iter().all(|c| !c.argument_hint.is_empty()), "both take input");
+    }
+
+    #[test]
+    fn command_answers_read_as_notices() {
+        let show = CodexCommand::Goal(GoalAction::Show);
+        let answer = r#"{"goal": {"objective": "Ship it", "status": "budget_limited"}}"#;
+        assert_eq!(command_done(&show, answer), "Goal (budget limited): Ship it");
+        assert!(command_done(&show, r#"{"goal": null}"#).starts_with("No goal is set"));
+        assert!(command_failed(&show, -32601, "x", -32601).contains("Update Codex"));
+        assert!(command_failed(&CodexCommand::Feedback(String::new()), 1, "denied", -32601).ends_with("denied"));
+    }
 
     fn wire_model(json: &str) -> Model {
         sonic_rs::from_str(json).unwrap()
