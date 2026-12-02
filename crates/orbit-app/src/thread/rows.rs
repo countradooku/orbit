@@ -26,7 +26,7 @@ use std::ops::Range;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
@@ -505,7 +505,8 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
             let ItemBody::Assistant { text } = &item.body else { return empty() };
             let meta = this.replies.get(id).copied().unwrap_or_default();
             let wrap = this.wraps_code(item.id);
-            render_assistant(&weak, item, text, md, meta, wrap, now, &theme).into_any_element()
+            let math = crate::settings::get(cx).chat.math;
+            render_assistant(&weak, item, text, md, meta, wrap, math, now, &theme).into_any_element()
         }
         Row::Reasoning(id) => {
             let Some(item) = item(*id) else { return empty() };
@@ -809,13 +810,26 @@ fn render_user(
     let long = clipped(&text);
     let expanded = this.expanded.contains(&id);
     let hits = this.hits(id, Part::Body);
-    // Find's marks win over the skills' while it is open.
-    let body = div().child(if hits.is_empty() && !skills.is_empty() {
-        let style = HighlightStyle { color: Some(theme.primary), font_weight: Some(FontWeight::MEDIUM), ..Default::default() };
-        StyledText::new(SharedString::from(text.clone())).with_highlights(skills.iter().map(|r| (r.clone(), style)))
+    // Find's marks win over the skills' while it is open; Markdown (code
+    // blocks, lists, links) shows formatted, as the composer showed it.
+    let body = if hits.is_empty() && looks_like_markdown(&text) {
+        let reply = super::markdown::Reply { weak: weak.clone(), item: id, streaming: false, math: false, nested: true };
+        let shown = orbit_markdown::prepare(&text, &orbit_markdown::Options::sent_message());
+        div()
+            .child(
+                TextView::markdown(("user-md", id.0), shown)
+                    .selectable(true)
+                    .markdown_extensions(super::markdown::extensions(&reply).raw_html(false)),
+            )
     } else {
-        marked(text.clone().into(), &hits, theme)
-    });
+        div()
+            .child(if hits.is_empty() && !skills.is_empty() {
+                let style = HighlightStyle { color: Some(theme.primary), font_weight: Some(FontWeight::MEDIUM), ..Default::default() };
+                StyledText::new(SharedString::from(text.clone())).with_highlights(skills.iter().map(|r| (r.clone(), style)))
+            } else {
+                marked(text.clone().into(), &hits, theme)
+            })
+    };
     let author = this.authors.get(&id).cloned();
     let badge = this.steer_badges.get(&id).copied();
     v_flex()
@@ -918,6 +932,31 @@ fn render_user(
                     )
                 }),
         )
+}
+
+/// Whether a sent message uses Markdown worth drawing: code (fenced or
+/// inline), a list, a heading, a quote, a link, emphasis or a table. Plain
+/// prose stays plain text, with its skill names coloured.
+pub fn looks_like_markdown(text: &str) -> bool {
+    if text.contains("```") || text.contains("~~~") || text.contains("](") || text.contains("**") {
+        return true;
+    }
+    if text.matches('`').count() >= 2 {
+        return true;
+    }
+    text.lines().any(|l| {
+        let t = l.trim_start();
+        let numbered = t.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.len() <= 3 && n.chars().all(|c| c.is_ascii_digit()));
+        t.starts_with("- ")
+            || t.starts_with("* ")
+            || t.starts_with("+ ")
+            || t.starts_with("> ")
+            || t.starts_with("# ")
+            || t.starts_with("## ")
+            || t.starts_with("### ")
+            || (t.starts_with('|') && t.ends_with('|'))
+            || numbered
+    })
 }
 
 /// Where a message names one of the agent's commands or skills (`/review`,
@@ -1148,13 +1187,16 @@ fn render_assistant(
     md: Entity<gpui_kit::component::text::TextViewState>,
     meta: ReplyMeta,
     wrap: bool,
+    math: bool,
     now: u64,
     theme: &gpui_kit::component::Theme,
 ) -> impl IntoElement {
     let id = item.id;
     let streaming = item.status == ItemStatus::Streaming;
     let text: SharedString = text.to_owned().into();
-    let (links, code) = (weak.clone(), weak.clone());
+    let (links, code, tasks) = (weak.clone(), weak.clone(), weak.clone());
+    let reply = super::markdown::Reply { weak: weak.clone(), item: id, streaming, math, nested: false };
+    let copied: SharedString = orbit_markdown::directives::for_copy(&text).into();
     let body = div()
         .id(("agent-body", id.0))
         .child(
@@ -1162,29 +1204,52 @@ fn render_assistant(
                 .when(!wrap, |view| view.style(unwrapped_code()))
                 .selectable(true)
                 .stream_fade(streaming)
-                .on_link_click(move |url, _, window, cx| {
+                .markdown_extensions(super::markdown::extensions(&reply))
+                .on_link_click(move |url, event, window, cx| {
                     let url = url.to_string();
-                    let _ = links.update(cx, |this, cx| this.open_link(&url, window, cx));
+                    let right = matches!(event, ClickEvent::Mouse(click) if click.up.button == MouseButton::Right);
+                    let _ = links.update(cx, |this, cx| {
+                        if right {
+                            this.open_link_menu(&url, event.position(), window, cx);
+                        } else if url.starts_with('#') {
+                            this.jump_to_anchor(id, &url, cx);
+                        } else {
+                            this.open_link(&url, window, cx);
+                        }
+                    });
                 })
-                .code_block_actions(move |block, _, cx| code_block_actions(&code, id, wrap, block.lang(), block.code(), cx)),
+                .on_task_toggle(move |event, _, cx| {
+                    let _ = tasks.update(cx, |this, cx| this.toggle_task(id, event.marker_range(), event.checked(), cx));
+                })
+                .table_actions(|table, _, cx| super::markdown::table_actions(table, cx))
+                .code_block_actions(move |block, _, cx| {
+                    code_block_actions(&code, id, wrap, block.lang(), block.meta(), block.code(), cx)
+                }),
         )
-        .context_menu({
-            let (weak, text) = (weak.clone(), text.clone());
+        // The reply's menu on a right click away from its links (a link's
+        // own menu takes that click).
+        .on_mouse_up(MouseButton::Right, {
+            let (weak, text) = (weak.clone(), copied.clone());
             let links = super::file_links::reply_links(&text);
-            move |menu, _, cx| {
-                let (quote, copy, fork) = (weak.clone(), text.clone(), weak.clone());
-                let menu = menu
-                    .item(PopupMenuItem::new("Copy as Markdown").on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
-                    }))
-                    .item(PopupMenuItem::new("Quote in reply").on_click(move |_, window, cx| {
-                        let _ = quote.update(cx, |this, cx| this.quote_reply(id, window, cx));
-                    }))
-                    .separator()
-                    .item(PopupMenuItem::new("Fork from here").on_click(move |_, window, cx| {
-                        let _ = fork.update(cx, |this, cx| this.fork_at(id, window, cx));
-                    }));
-                link_items(menu, &weak, &links, cx)
+            move |event, window, cx| {
+                let (quote, copy, fork, view) = (weak.clone(), text.clone(), weak.clone(), weak.clone());
+                let (links, weak) = (links.clone(), weak.clone());
+                let Some(this) = view.upgrade() else { return };
+                let menu = gpui_kit::component::menu::PopupMenu::build(window, cx, move |menu, _, cx| {
+                    let menu = menu
+                        .item(PopupMenuItem::new("Copy as Markdown").on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
+                        }))
+                        .item(PopupMenuItem::new("Quote in reply").on_click(move |_, window, cx| {
+                            let _ = quote.update(cx, |this, cx| this.quote_reply(id, window, cx));
+                        }))
+                        .separator()
+                        .item(PopupMenuItem::new("Fork from here").on_click(move |_, window, cx| {
+                            let _ = fork.update(cx, |this, cx| this.fork_at(id, window, cx));
+                        }));
+                    link_items(menu, &weak, &links, cx)
+                });
+                this.update(cx, |this, cx| this.show_menu(menu, event.position, window, cx));
             }
         });
     let badge = meta.status.label();
@@ -1204,7 +1269,7 @@ fn render_assistant(
                     .gap_0p5()
                     .when(badge.is_none(), |el| el.opacity(0.).group_hover("agent-msg", |s| s.opacity(1.)))
                     .when_some(badge, |el, label| el.child(div().mr_1().child(status_badge(label, theme))))
-                    .child(Clipboard::new(("copy-agent", id.0)).value(text))
+                    .child(Clipboard::new(("copy-agent", id.0)).value(copied))
                     .child(
                         Button::new(("quote", id.0))
                             .ghost()
@@ -1344,6 +1409,7 @@ fn code_block_actions(
     item: ItemId,
     wrap: bool,
     lang: Option<SharedString>,
+    meta: Option<SharedString>,
     code: SharedString,
     cx: &App,
 ) -> AnyElement {
@@ -1355,9 +1421,22 @@ fn code_block_actions(
     let toggle = weak.clone();
     let weak = weak.clone();
     let run = code.clone();
+    // The file the block shows, from its fence (```ts title="a.ts"``).
+    let title = meta.and_then(|m| orbit_markdown::fence::title(&m));
     h_flex()
         .gap_1()
         .items_center()
+        .when_some(title, |el, title| {
+            el.child(
+                h_flex()
+                    .gap_1()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().foreground)
+                    .child(Icon::new(Lucide::FileCode).xsmall().text_color(cx.theme().muted_foreground))
+                    .child(title),
+            )
+        })
         .when_some(lang.filter(|l| !l.is_empty()), |el, lang| {
             el.child(div().text_xs().text_color(cx.theme().muted_foreground).child(lang))
         })
@@ -2075,6 +2154,17 @@ Team mail, delivered by Orbit.";
         assert_eq!(handoff_line(&h, true), "Context from Claude Code to Codex · 3 turns in full, 2 condensed, about 4.2K tokens · goes with your next message");
         let sent = b.user(2, "go on");
         assert!(!handoff_pending(&sent.items, &item));
+    }
+
+    #[test]
+    fn sent_messages_with_markdown_are_drawn_formatted() {
+        use super::looks_like_markdown;
+        for md in ["```rust\nfn a() {}\n```", "use `cargo test`", "- one\n- two", "1. first", "see [docs](https://x)", "**bold**", "# Title", "| a | b |"] {
+            assert!(looks_like_markdown(md), "{md}");
+        }
+        for plain in ["fix the bug", "costs $5 - $10", "/review the PR", "it's 3.5 now", "a*b*c"] {
+            assert!(!looks_like_markdown(plain), "{plain}");
+        }
     }
 
     #[test]

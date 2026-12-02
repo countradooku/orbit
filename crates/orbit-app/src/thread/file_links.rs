@@ -145,7 +145,14 @@ impl ThreadView {
         }
         match target(link, self.root.as_deref()) {
             Target::Thread(id) => cx.emit(super::ThreadViewEvent::Open(id)),
-            Target::Web(url) => cx.open_url(&url),
+            // Settings › Chat › Open links: the system's browser, or the
+            // preview beside the thread (web pages only; mail goes to the
+            // system).
+            Target::Web(url) => {
+                let preview = crate::prefs::get(cx).link_target == crate::prefs::LinkTarget::Preview
+                    && ["http://", "https://"].iter().any(|p| url.to_ascii_lowercase().starts_with(p));
+                self.open_web(&url, preview, window, cx);
+            }
             Target::Workspace { path, line } => {
                 self.panels.files.update(cx, |files, cx| files.open_file(&path, line, window, cx));
                 self.sync_dock_shell(cx);

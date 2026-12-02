@@ -91,6 +91,18 @@ pub struct ShellPrefs {
     pub preview: crate::thread::browser::PreviewPrefs,
     /// Which kinds of note play their tone (`crate::sounds`).
     pub sound_kinds: crate::sounds::SoundPrefs,
+    /// Where web links in replies open (Settings › Chat › Open links).
+    pub link_target: LinkTarget,
+}
+
+/// Where a web link clicked in a reply opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkTarget {
+    /// The system's browser.
+    #[default]
+    System,
+    /// The thread's preview browser, beside the conversation.
+    Preview,
 }
 
 /// Threads whose last visit is remembered.
@@ -247,6 +259,7 @@ impl Default for ShellPrefs {
             suggest_prompts: false,
             preview: Default::default(),
             sound_kinds: Default::default(),
+            link_target: LinkTarget::System,
         }
     }
 }

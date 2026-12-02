@@ -240,18 +240,23 @@ impl ThreadView {
 /// Zoom steps as a share of the dialog's width; 0 fits the picture.
 const ZOOMS: [f32; 5] = [0.0, 1.0, 1.5, 2.0, 3.0];
 
-fn step_zoom(current: f32, up: bool) -> f32 {
+pub(super) fn step_zoom(current: f32, up: bool) -> f32 {
     let ix = ZOOMS.iter().position(|z| (*z - current).abs() < 0.01).unwrap_or(0);
     let next = if up { (ix + 1).min(ZOOMS.len() - 1) } else { ix.saturating_sub(1) };
     ZOOMS[next]
 }
 
-fn zoom_label(zoom: f32) -> String {
+pub(super) fn zoom_label(zoom: f32) -> String {
     if zoom == 0.0 { "Fit".to_owned() } else { format!("{:.0}%", zoom * 100.0) }
 }
 
 /// The picture, fitted or zoomed, in a frame that scrolls both ways.
 fn viewer(image: Arc<Image>, zoom: Rc<Cell<f32>>, theme: &gpui_kit::component::Theme) -> AnyElement {
+    viewer_from(ImageSource::from(image), zoom, theme)
+}
+
+/// The viewer's frame for any picture (a file, an address, a diagram).
+pub(super) fn viewer_from(image: ImageSource, zoom: Rc<Cell<f32>>, theme: &gpui_kit::component::Theme) -> AnyElement {
     let z = zoom.get();
     div()
         .id("attachment-viewer")
@@ -325,7 +330,7 @@ pub(crate) fn render(this: &ThreadView, weak: &WeakEntity<ThreadView>, item: Ite
             .when_some(detail, |el, d| el.child(d))
     };
     let mut row = h_flex().gap_1().flex_wrap().justify_end().max_w(relative(0.85));
-    for a in images {
+    for a in images.iter().copied() {
         let thumb: AnyElement = match this.blobs.get(&a.hash) {
             Some(Blob::Image(image)) => img(image.clone()).size_full().object_fit(ObjectFit::Cover).into_any_element(),
             Some(Blob::Failed(_)) => Icon::new(Lucide::ImageOff).small().text_color(theme.muted_foreground).into_any_element(),
@@ -347,7 +352,25 @@ pub(crate) fn render(this: &ThreadView, weak: &WeakEntity<ThreadView>, item: Ite
                 .cursor_pointer()
                 .hover(|s| s.border_color(theme.ring))
                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx))
-                .on_click(open(a))
+                .on_click({
+                    // The message's pictures in the viewer, to step through;
+                    // until they are read, the one picture's dialog.
+                    let (weak, all, a) = (weak.clone(), images.iter().map(|i| (*i).clone()).collect::<Vec<_>>(), a.clone());
+                    move |_, window, cx| {
+                        let Some(view) = weak.upgrade() else { return };
+                        let loaded: Vec<(String, super::media::Media)> = all
+                            .iter()
+                            .filter_map(|i| match view.read(cx).blobs.get(&i.hash) {
+                                Some(Blob::Image(image)) => Some((i.hash.clone(), super::media::Media::image(i.name.clone(), super::media::Source::Image(image.clone())))),
+                                _ => None,
+                            })
+                            .collect();
+                        match loaded.iter().position(|(h, _)| *h == a.hash) {
+                            Some(index) => super::media::open(loaded.into_iter().map(|(_, m)| m).collect(), index, window, cx),
+                            None => view.update(cx, |this, cx| this.open_attachment(a.clone(), window, cx)),
+                        }
+                    }
+                })
                 .child(thumb),
         );
     }

@@ -40,7 +40,6 @@ mod hosts;
 mod inbox;
 mod instance;
 mod keymap;
-mod math;
 mod notify;
 mod onboarding;
 mod palette;

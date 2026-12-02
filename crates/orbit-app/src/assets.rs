@@ -55,6 +55,11 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     GitPullRequestArrow, TriangleAlert,
     // Settings: rows a managed policy locks.
     Lock,
+    // Replies' Markdown: diagrams, math, previews, disclosures, templates,
+    // file chips, callouts, media and link menus.
+    Workflow, Code, Sigma, Eye, FileText, ChevronDown, ChevronRight, ChevronLeft, LayoutTemplate, FileCog,
+    FileArchive, Folder, File, Lightbulb, MessageSquareWarning, Info, Video, Music, Pause, Copy, Globe,
+    ExternalLink, Table,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.
