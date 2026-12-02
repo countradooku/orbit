@@ -28,6 +28,7 @@ pub mod host;
 pub mod ids;
 pub mod legacy;
 pub mod link;
+pub mod mcp_app;
 pub mod model;
 pub mod models;
 pub mod plugin;
@@ -67,6 +68,7 @@ pub use git::*;
 pub use guard::*;
 pub use host::*;
 pub use ids::*;
+pub use mcp_app::*;
 pub use model::*;
 pub use models::*;
 pub use plugin::*;
@@ -170,6 +172,8 @@ pub use workspace::*;
 /// The chat and composer package adds dictation on the thread's host
 /// (`Command::Voice` with `VoiceCommand`, `Reply::Voice` with
 /// `VoiceReply`); it leaves the number to the merge.
+/// The Providers and MCP Apps package adds MCP Apps (`Command::McpApp`,
+/// `Reply::McpApp`; see [`mcp_app`]); it leaves the number to the merge.
 pub const PROTOCOL_VERSION: u16 = 48;
 
 /// WebSocket subprotocol name negotiated during the upgrade.

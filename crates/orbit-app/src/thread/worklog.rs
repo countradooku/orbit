@@ -186,7 +186,25 @@ pub(crate) fn render_work(
     }
     // Images the agent viewed stay in sight, the group open or closed.
     let images = super::viewed::render(this, weak, calls, theme);
-    v_flex().pt_2().when(!nested, |el| el.child(header)).children(images).when(open, |el| el.child(list)).into_any_element()
+    // A closed group still shows its apps: they are part of the answer.
+    let apps: Vec<_> = if open {
+        Vec::new()
+    } else {
+        calls
+            .iter()
+            .filter_map(|i| match &i.body {
+                ItemBody::Tool(c) => this.mcp_app(&c.call_id),
+                _ => None,
+            })
+            .collect()
+    };
+    v_flex()
+        .pt_2()
+        .when(!nested, |el| el.child(header))
+        .children(images)
+        .when(open, |el| el.child(list))
+        .children(apps)
+        .into_any_element()
 }
 
 /// Whether a step has anything to open below its line.
@@ -310,6 +328,7 @@ fn render_tool(
         })
         .when(open, |el| el.child(render_tool_details(this, weak, item, call, theme)))
         .children(tool_extras(this, weak, item, call, theme, cx))
+        .children(this.mcp_app(&call.call_id))
 }
 
 /// What a finished call links to: the thread it started, or the MCP App it
@@ -318,7 +337,8 @@ fn tool_extras(this: &ThreadView, weak: &WeakEntity<ThreadView>, item: &Item, ca
     if item.status == ItemStatus::Streaming {
         return None;
     }
-    if let Some(app) = super::delivery::mcp_app(&call.output) {
+    // An app already drawn in place under the step needs no page card.
+    if let Some(app) = super::delivery::mcp_app(&call.output).filter(|_| this.mcp_app(&call.call_id).is_none()) {
         let (weak, key) = (weak.clone(), item.id);
         let title = app.uri.trim_start_matches("ui://").to_owned();
         return Some(div().ml_6().child(super::delivery::page_card(("mcp-app", key.0), "App", &title, theme, move |window, cx| {

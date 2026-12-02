@@ -34,6 +34,7 @@ mod inspector;
 mod inspector_results;
 mod jump;
 mod message_edit;
+mod mcp_apps;
 mod missing;
 mod minimap;
 pub(crate) mod panels;
@@ -313,6 +314,10 @@ pub struct ThreadView {
     _load_poll: Task<()>,
     /// What the screen reader was last told (`announcer.rs`).
     announcer: announcer::Announcer,
+    /// MCP Apps of finished MCP tool calls, by call id (`mcp_apps.rs`).
+    mcp_apps: HashMap<String, mcp_apps::AppSlot>,
+    /// The window this view is in, for frames made when an answer arrives.
+    window: AnyWindowHandle,
     _ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -482,6 +487,8 @@ impl ThreadView {
             details_folded: HashSet::new(),
             _load_poll: Task::ready(()),
             announcer: Default::default(),
+            mcp_apps: HashMap::new(),
+            window: window.window_handle(),
             _ticker: None,
             _subscriptions: subscriptions,
         };
@@ -1116,6 +1123,7 @@ impl ThreadView {
                 }
             });
         }
+        self.request_mcp_apps(cx);
         cx.notify();
     }
 
@@ -1279,6 +1287,7 @@ impl ThreadView {
         if self.find.is_some() {
             self.search(false, cx);
         }
+        self.request_mcp_apps(cx);
         cx.notify();
     }
 
@@ -2059,7 +2068,20 @@ impl Render for ThreadView {
 
         let column = crate::settings::chat_column(cx);
         let find_bar = self.find.as_ref().map(|find| self.render_find(find, cx));
-        let timeline_ix = usize::from(find_bar.is_some());
+        // App frames are native views: each is hidden first and shows
+        // itself again only if its row is drawn (`mcp_apps.rs`).
+        let frames = self.mcp_app_frames(cx);
+        let conceal = canvas(
+            move |_, _, cx| {
+                for frame in &frames {
+                    frame.read(cx).conceal(cx);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0();
+        let timeline_ix = 1 + usize::from(find_bar.is_some());
         let pill = self.render_pill(cx);
         let conversation = v_flex()
             .size_full()
@@ -2089,6 +2111,7 @@ impl Render for ThreadView {
                         window.on_next_frame(move |_, cx| cx.notify(view_id));
                     }
                 })
+                .child(conceal)
                 .children(find_bar)
                 .child(timeline)
                 .child(self.minimap.clone())

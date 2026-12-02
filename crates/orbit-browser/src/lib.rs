@@ -78,6 +78,7 @@
 //! process, with its data under `%LOCALAPPDATA%\Orbit\WebView2`.
 
 mod address;
+mod app_frame;
 mod engine;
 mod probe;
 mod view;
@@ -91,6 +92,7 @@ mod options;
 mod tabs;
 
 pub use address::{AddressError, detect_urls, host_label, is_loopback, parse_address, port_url};
+pub use app_frame::{AppFrame, AppFrameEvent};
 pub use capture::{Capture, CaptureMode, PickedElement, Screenshot};
 pub use engines::{
     ActiveEngine, EnginePreference, active_engine, chrome_browser, configure, cookie_sources, embeds_pages,

@@ -43,8 +43,11 @@
 //! * **Changed files are always named** (T3 Code #42025): paths come from
 //!   diffs, `locations` and `rawInput`, merged across updates.
 //! * ACP has no steering: a steer waits for the running turn and is sent as
-//!   the next prompt.
+//!   the next prompt (except Kiro's, see [`flavour`]).
+//! * **Flavours.** Grok, Kiro, fx and Antigravity each bend the spec in
+//!   their own way; [`flavour`] says how and how Orbit meets it.
 
+pub(crate) mod flavour;
 pub(crate) mod map;
 mod session;
 

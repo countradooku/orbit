@@ -576,6 +576,9 @@ pub enum Command {
     /// recording to turn into text; see [`crate::VoiceCommand`]. Replies
     /// [`Reply::Voice`].
     Voice(crate::voice::VoiceCommand),
+    /// MCP Apps: open the app an MCP tool call drew, or relay what it asks
+    /// of its server. Returns [`Reply::McpApp`]; see [`crate::mcp_app`].
+    McpApp(crate::mcp_app::McpAppCommand),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -883,6 +886,7 @@ pub enum Reply {
     Telemetry(crate::telemetry::TelemetryReply),
     AgentPrefs(Box<crate::agent_prefs::AgentPrefsState>),
     Voice(crate::voice::VoiceReply),
+    McpApp(crate::mcp_app::McpAppReply),
 }
 
 /// A local merge of a thread's branch, previewed or done.

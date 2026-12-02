@@ -30,6 +30,7 @@ mod integrations;
 mod lifecycle;
 mod links;
 mod maintenance;
+mod mcp_apps;
 mod orchestrator;
 mod plugins;
 mod policy;

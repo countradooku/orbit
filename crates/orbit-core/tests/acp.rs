@@ -354,3 +354,190 @@ async fn an_agent_that_speaks_only_version_2_is_named_clearly() {
     assert_eq!(info.version.as_deref(), Some("2.0.0"));
     assert!(info.message.as_deref().is_some_and(|m| m.contains("version 2")), "{info:?}");
 }
+
+// ── Flavours (provider/acp/flavour.rs) ───────────────────────────────────
+
+fn text_blocks(events: &[AgentEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::BlockDone { kind: BlockKind::Text, text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn kiro_steers_the_running_turn_and_its_steering_note_is_dropped() {
+    let kiro_session = json!({"sessionId": "k-1", "configOptions": [
+        {"id": "autopilot", "name": "Autopilot", "type": "boolean", "currentValue": true}
+    ]});
+    let fake = Fake::new(
+        "kiro-cli",
+        json!({"protocol": "acp", "handlers": {"initialize": initialize(false), "session/new": kiro_session, "session/set_config_option": {}},
+          "steps": [
+            {"expect": "session/prompt", "reply": false},
+            {"expect": "_session/steer", "result": {"queued": true, "messageId": "m-7"}},
+            {"send": update("k-1", json!({"sessionUpdate": "session_info_update", "_meta": {"kiro": {"kind": "steering_injected", "messageId": "m-7"}}}))},
+            {"send": update("k-1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Using tabs now. [STEER"}}))},
+            {"send": update("k-1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ING steer-m-7: use tabs]"}}))},
+            {"respond": "session/prompt", "result": {"stopReason": "end_turn"}}
+          ]}),
+    );
+    let config = ThreadConfig { provider: ProviderKind::Acp, access: Access::Ask, ..Default::default() };
+    let (session, rx) = fake.start(ProviderKind::Acp, fake.spec(config));
+    session.send(SessionInput::Prompt { uuid: "u1".into(), text: "format it".into(), attachments: vec![], steer: false });
+    until(&rx, |e| matches!(e, AgentEvent::TurnStarted { .. })).await;
+    session.send(SessionInput::Prompt { uuid: "u2".into(), text: "use tabs".into(), attachments: vec![], steer: true });
+    let events = until(&rx, finished).await;
+    assert!(events.contains(&AgentEvent::PromptAccepted { uuid: "u2".into() }), "{events:#?}");
+    assert_eq!(text_blocks(&events), ["Using tabs now."]);
+    let steer = fake.sent("method", "_session/steer");
+    assert_eq!(str_at(&steer[0], &["params", "message"]), Some("use tabs"));
+    assert_eq!(fake.sent("method", "session/prompt").len(), 1, "the steer joined the turn");
+    let autopilot = fake.sent("method", "session/set_config_option");
+    assert_eq!(str_at(&autopilot[0], &["params", "configId"]), Some("autopilot"));
+    assert_eq!(at(&autopilot[0], &["params", "value"]).and_then(|v| v.as_bool()), Some(false), "autopilot is off unless full access");
+    session.send(SessionInput::Shutdown);
+}
+
+#[tokio::test]
+async fn kiro_allow_for_session_never_saves_its_workspace_wide_rule() {
+    let permission = |id: u64| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": {
+            "sessionId": "k-1",
+            "toolCall": {"toolCallId": format!("c{id}"), "title": "Run tests", "kind": "execute", "rawInput": {"command": "cargo test"}},
+            "options": [{"optionId": "once", "name": "Yes", "kind": "allow_once"}, {"optionId": "always", "name": "Always", "kind": "allow_always"},
+                        {"optionId": "no", "name": "No", "kind": "reject_once"}]
+        }})
+    };
+    let fake = Fake::new(
+        "kiro-cli",
+        json!({"protocol": "acp", "handlers": {"initialize": initialize(false), "session/new": {"sessionId": "k-1"}},
+          "steps": [
+            {"expect": "session/prompt", "reply": false},
+            {"send": permission(900)},
+            {"awaitResponse": 900},
+            {"send": permission(901)},
+            {"awaitResponse": 901},
+            {"respond": "session/prompt", "result": {"stopReason": "end_turn"}}
+          ]}),
+    );
+    let (session, rx) = fake.start(ProviderKind::Acp, fake.spec(ThreadConfig { provider: ProviderKind::Acp, ..Default::default() }));
+    session.send(SessionInput::Prompt { uuid: "u1".into(), text: "test".into(), attachments: vec![], steer: false });
+    let events = until(&rx, |e| matches!(e, AgentEvent::Request { .. })).await;
+    let AgentEvent::Request { provider_ref, .. } = events.last().unwrap().clone() else { panic!() };
+    session.send(SessionInput::Resolve { provider_ref, decision: Decision::AllowForSession });
+    let events = until(&rx, finished).await;
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::Request { .. })), "Orbit keeps the grant for the session");
+    let answers: Vec<Value> = fake.received().into_iter().filter(|m| m.get("method").is_none() && m.get("result").is_some()).collect();
+    assert_eq!(answers.len(), 2);
+    for answer in answers {
+        assert_eq!(str_at(&answer, &["result", "outcome", "optionId"]), Some("once"));
+    }
+    session.send(SessionInput::Shutdown);
+}
+
+#[tokio::test]
+async fn grok_models_come_from_the_handshake_and_replays_and_keepalives_are_ignored() {
+    let mut init = initialize(false);
+    init["_meta"] = json!({"modelState": {"currentModelId": "grok-4", "availableModels": [
+        {"modelId": "grok-4", "name": "Grok 4"}, {"modelId": "grok-code", "name": "Grok Code"}
+    ]}});
+    let replayed = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "g-1", "_meta": {"isReplay": true},
+        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "old answer"}}}});
+    let fake = Fake::new(
+        "grok",
+        json!({"protocol": "acp", "handlers": {"initialize": init, "session/new": {"sessionId": "g-1"}},
+          "steps": [
+            {"expect": "session/prompt", "reply": false},
+            {"send": replayed},
+            {"send": update("g-1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": ""}}))},
+            {"send": update("g-1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "new answer"}}))},
+            {"respond": "session/prompt", "result": {"stopReason": "end_turn"}}
+          ]}),
+    );
+    let (session, rx) = fake.start(ProviderKind::Acp, fake.spec(ThreadConfig { provider: ProviderKind::Acp, ..Default::default() }));
+    session.send(SessionInput::Prompt { uuid: "u1".into(), text: "hi".into(), attachments: vec![], steer: false });
+    let events = until(&rx, finished).await;
+    let catalog = events.iter().find_map(|e| match e { AgentEvent::Catalog(info) => Some(info.clone()), _ => None }).unwrap();
+    assert_eq!(catalog.models.iter().map(|m| m.slug.as_str()).collect::<Vec<_>>(), ["grok-4", "grok-code"]);
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Ready { model, .. } if model.as_deref() == Some("grok-4"))));
+    assert_eq!(text_blocks(&events), ["new answer"]);
+    session.send(SessionInput::Shutdown);
+}
+
+#[tokio::test]
+async fn fx_gets_its_mcp_servers_its_own_mode_names_and_asks_in_auto_review() {
+    let fx_session = json!({"sessionId": "f-1", "modes": {"currentModeId": "ask", "availableModes": [
+        {"id": "ask", "name": "Ask"}, {"id": "auto", "name": "Auto"}, {"id": "full-access", "name": "Full access"}
+    ]}});
+    let read = json!({"jsonrpc": "2.0", "id": 900, "method": "session/request_permission", "params": {
+        "sessionId": "f-1",
+        "toolCall": {"toolCallId": "c1", "title": "Read secrets", "kind": "read", "rawInput": {"path": "/etc/hosts"}},
+        "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"}, {"optionId": "no", "name": "Reject", "kind": "reject_once"}]
+    }});
+    let fake = Fake::new(
+        "fx",
+        json!({"protocol": "acp", "handlers": {"initialize": initialize(false), "session/new": fx_session, "session/set_mode": {}},
+          "steps": [
+            {"expect": "session/prompt", "reply": false},
+            {"send": read},
+            {"awaitResponse": 900},
+            {"respond": "session/prompt", "result": {"stopReason": "end_turn"}}
+          ]}),
+    );
+    let config = ThreadConfig { provider: ProviderKind::Acp, access: Access::AutoEdit, ..Default::default() };
+    let (session, rx) = fake.start(ProviderKind::Acp, fake.spec(config));
+    session.send(SessionInput::Prompt { uuid: "u1".into(), text: "look".into(), attachments: vec![], steer: false });
+    let events = until(&rx, |e| matches!(e, AgentEvent::Request { .. })).await;
+    let AgentEvent::Request { provider_ref, .. } = events.last().unwrap().clone() else { panic!() };
+    session.send(SessionInput::Resolve { provider_ref, decision: Decision::Allow });
+    until(&rx, finished).await;
+    let opened = fake.sent("method", "session/new");
+    assert_eq!(at(&opened[0], &["params", "_meta", "fx", "profileMcpServers"]).and_then(|v| v.as_bool()), Some(true));
+    let modes: Vec<String> =
+        fake.sent("method", "session/set_mode").iter().map(|m| str_at(m, &["params", "modeId"]).unwrap().to_owned()).collect();
+    assert_eq!(modes, ["auto"]);
+    session.send(SessionInput::Shutdown);
+}
+
+#[tokio::test]
+async fn antigravity_signs_in_before_its_first_session() {
+    let mut init = initialize(false);
+    init["authMethods"] = json!([{"id": "oauth-personal", "name": "Google account", "type": "agent"}]);
+    let fake = Fake::new(
+        "agy",
+        json!({"protocol": "acp", "handlers": {"initialize": init},
+          "steps": [
+            {"expect": "authenticate", "result": {}},
+            {"expect": "session/new", "result": session("a-1")}
+          ]}),
+    );
+    let (session, rx) = fake.start(ProviderKind::Acp, fake.spec(ThreadConfig { provider: ProviderKind::Acp, ..Default::default() }));
+    until(&rx, |e| matches!(e, AgentEvent::Ready { .. })).await;
+    let methods: Vec<String> =
+        fake.received().iter().filter_map(|m| m.get("method").and_then(|v| v.as_str()).map(str::to_owned)).collect();
+    assert_eq!(methods, ["initialize", "authenticate", "session/new"]);
+    session.send(SessionInput::Shutdown);
+}
+
+#[tokio::test]
+async fn antigravity_without_a_sign_in_or_a_browser_says_what_to_do() {
+    let mut init = initialize(false);
+    init["authMethods"] = json!([{"id": "oauth-personal", "name": "Google account", "type": "agent"}]);
+    let fake = Fake::new(
+        "agy",
+        json!({"protocol": "acp", "handlers": {"initialize": init},
+          "steps": [{"expect": "authenticate", "error": {"code": -32603, "message": "No browser is available here to sign in."}}]}),
+    );
+    let (session, rx) = fake.start(ProviderKind::Acp, fake.spec(ThreadConfig { provider: ProviderKind::Acp, ..Default::default() }));
+    let events = until(&rx, |e| matches!(e, AgentEvent::Exited { .. })).await;
+    let error = events.iter().find_map(|e| match e {
+        AgentEvent::Exited { error } => error.clone(),
+        _ => None,
+    });
+    assert!(error.as_deref().is_some_and(|e| e.contains("needs you to sign in first")), "{events:?}");
+    assert!(fake.sent("method", "session/new").is_empty());
+    session.send(SessionInput::Shutdown);
+}
