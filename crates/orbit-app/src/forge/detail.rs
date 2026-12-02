@@ -253,8 +253,8 @@ fn render_actions(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context
 /// The state changes that fit the pull request now, in an overflow menu.
 pub fn state_actions(detail: &PullRequestDetail) -> Vec<PrAction> {
     match detail.pr.state {
-        PrState::Draft => vec![PrAction::MarkReady, PrAction::UpdateBranch, PrAction::Close],
-        PrState::Open => vec![PrAction::MarkDraft, PrAction::UpdateBranch, PrAction::Close],
+        PrState::Draft => vec![PrAction::MarkReady, PrAction::UpdateBranch, PrAction::RebaseBranch, PrAction::Close],
+        PrState::Open => vec![PrAction::MarkDraft, PrAction::UpdateBranch, PrAction::RebaseBranch, PrAction::Close],
         PrState::Closed => vec![PrAction::Reopen, PrAction::DeleteBranch],
         PrState::Merged => vec![PrAction::DeleteBranch],
     }
@@ -278,12 +278,13 @@ fn render_more(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<Fo
                     PrAction::MarkReady => Icon::new(IconName::Eye),
                     PrAction::MarkDraft => Icon::new(IconName::EyeOff),
                     PrAction::UpdateBranch => Icon::new(IconName::RefreshCw),
+                    PrAction::RebaseBranch => Icon::new(Lucide::GitBranch),
                     PrAction::Close => Icon::new(IconName::CircleX),
                     PrAction::Reopen => Icon::new(Lucide::RotateCcw),
                     PrAction::DeleteBranch => Icon::new(Lucide::Trash),
                 })
                 // Updating helps only when the base moved on.
-                .disabled(action == PrAction::UpdateBranch && !behind)
+                .disabled(matches!(action, PrAction::UpdateBranch | PrAction::RebaseBranch) && !behind)
                 .on_click(move |_, window, cx| {
                     let _ = handle.update(cx, |this, cx| this.update_pr(action, window, cx));
                 });
@@ -562,7 +563,7 @@ mod tests {
     fn the_overflow_offers_what_fits_the_state() {
         let mut d = PullRequestDetail::default();
         d.pr.state = PrState::Draft;
-        assert_eq!(state_actions(&d), [PrAction::MarkReady, PrAction::UpdateBranch, PrAction::Close]);
+        assert_eq!(state_actions(&d), [PrAction::MarkReady, PrAction::UpdateBranch, PrAction::RebaseBranch, PrAction::Close]);
         d.pr.state = PrState::Open;
         assert_eq!(state_actions(&d)[0], PrAction::MarkDraft);
         d.pr.state = PrState::Closed;

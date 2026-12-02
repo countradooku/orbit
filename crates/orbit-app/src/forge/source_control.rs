@@ -363,6 +363,8 @@ fn host_state(host: &DetectedHost, cx: &App) -> (String, Hsla) {
         ForgeAuth::NotInstalled { program, .. } => (format!("{program} isn’t installed"), theme.warning),
         ForgeAuth::SignedOut { fix, .. } => (format!("Signed out: run {fix}"), theme.warning),
         ForgeAuth::Unsupported => ("Not supported yet".to_owned(), theme.muted_foreground),
+        ForgeAuth::Disabled => ("Turned off".to_owned(), theme.muted_foreground),
+        ForgeAuth::NeedsToken => ("Needs a token".to_owned(), theme.warning),
     }
 }
 
