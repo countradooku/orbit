@@ -9,6 +9,7 @@
 //! navigation stack.
 
 pub mod composer;
+pub mod files;
 pub mod hosts;
 pub mod inbox;
 pub mod pair;
@@ -117,6 +118,14 @@ fn main_view() -> impl IntoElement {
                         Route::Review(id) => review_page(id),
                         Route::Terminals(id) => simple_page("Terminals", crate::terminal::terminals_view(id).into_element()),
                         Route::Terminal(term) => simple_page("Terminal", crate::terminal::terminal_view(term).into_element()),
+                        Route::Files(id, path) => {
+                            let title = if path.is_empty() { "Files".to_owned() } else { path.clone() };
+                            simple_page(title, crate::files::folder_view(id, path).into_element())
+                        }
+                        Route::File(id, path) => {
+                            let title = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                            simple_page(title, crate::files::file_view(id, path).into_element())
+                        }
                     };
                     // The user went back natively: drop this page and those above.
                     page.on_dismiss(move || store.truncate(index.get_untracked()))
@@ -171,11 +180,13 @@ fn thread_tools(id: u64) -> impl IntoElement {
         .border_b_1()
         .border_color(move || theme().border)
         .child(text_button("Changes", move || store.push(Route::Review(id))))
+        .child(text_button("Files", move || store.push(Route::Files(id, String::new()))))
         .child(text_button("Terminal", move || store.push(Route::Terminals(id))))
 }
 
-fn simple_page(title: &'static str, content: AnyElement) -> NavPage {
-    nav_page().title(title).hides_bottom_bar_when_pushed(true).header(back_header(title)).child(content)
+fn simple_page(title: impl Into<SharedString>, content: AnyElement) -> NavPage {
+    let title: SharedString = title.into();
+    nav_page().title(title.clone()).hides_bottom_bar_when_pushed(true).header(back_header(title)).child(content)
 }
 
 fn review_page(id: u64) -> NavPage {

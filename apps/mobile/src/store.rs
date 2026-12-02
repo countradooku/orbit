@@ -43,6 +43,10 @@ pub enum Route {
     Terminals(u64),
     /// One terminal, live.
     Terminal(u64),
+    /// A folder of a thread (`""` is its own).
+    Files(u64, String),
+    /// A file of a thread.
+    File(u64, String),
 }
 
 /// The open thread's timeline as the app holds it: the rows the core sent,

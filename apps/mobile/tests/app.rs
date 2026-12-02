@@ -431,6 +431,31 @@ fn changes_show_the_diff_take_comments_and_revert_a_file() {
     assert_eq!(std::fs::read_to_string(repo.path().join("a.txt")).unwrap(), "one\ntwo\nthree\n");
 }
 
+#[test]
+fn files_browse_folders_find_by_name_and_show_highlighted_text() {
+    let host = Host::start();
+    let repo = tempfile::tempdir().unwrap();
+    let id = project_thread(&host, repo.path(), "Browsing");
+    host.finish(id);
+    std::fs::create_dir(repo.path().join("src")).unwrap();
+    std::fs::write(repo.path().join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    open_thread(&mut app, "Browsing");
+    app.press("Files").unwrap();
+    wait(&mut app, "src/");
+    wait(&mut app, "a.txt");
+    app.press("label:src/").unwrap();
+    wait(&mut app, "lib.rs");
+    app.press("label:src/lib.rs").unwrap();
+    app.wait_until("the file's text", WAIT, |s| s.texts().iter().any(|t| t.contains("pub fn answer() -> u32 { 42 }")))
+        .unwrap_or_else(|e| panic!("{e}"));
+    app.press("Back").unwrap();
+    app.press("Back").unwrap();
+    app.type_text("id:file-search", "lib").unwrap();
+    wait(&mut app, "label:src/lib.rs");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_terminal_opens_in_the_threads_folder_and_runs_what_is_typed() {

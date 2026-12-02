@@ -316,6 +316,26 @@ fn terminal_output(updates: &[CodeUpdate], term: u64) -> Vec<u8> {
         .collect()
 }
 
+#[test]
+fn files_list_read_and_search_in_the_threads_folder() {
+    let phone = Phone::start();
+    let repo = tempfile::tempdir().unwrap();
+    let thread = project_thread(&phone, repo.path());
+    std::fs::create_dir(repo.path().join("src")).unwrap();
+    std::fs::write(repo.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let top = block_on(phone.core.list_dir(thread.0, String::new())).unwrap();
+    assert_eq!(top.iter().map(|e| (e.path.as_str(), e.is_dir)).collect::<Vec<_>>(), vec![("src", true), ("a.txt", false), ("b.txt", false)]);
+    let src = block_on(phone.core.list_dir(thread.0, "src".into())).unwrap();
+    assert_eq!(src.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), vec!["src/main.rs"]);
+    let file = block_on(phone.core.read_file(thread.0, "src/main.rs".into())).unwrap();
+    assert_eq!(file.view, FileView::Text { text: "fn main() {}\n".into(), language: "rust".into(), truncated: false });
+    let found = block_on(phone.core.find_files(thread.0, "main".into(), 20)).unwrap();
+    assert!(found.iter().any(|f| f.path == "src/main.rs" && f.name == "main.rs"), "{found:?}");
+    // Paths that leave the folder are refused.
+    assert!(block_on(phone.core.read_file(thread.0, "../outside".into())).is_err());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_terminal_opens_on_the_host_takes_input_and_shows_its_output_on_the_grid() {

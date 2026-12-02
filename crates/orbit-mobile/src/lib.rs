@@ -16,6 +16,7 @@ pub mod code;
 pub mod composer;
 pub mod core;
 pub mod events;
+pub mod files;
 pub mod hosts;
 pub mod markdown;
 pub mod model;
@@ -29,6 +30,7 @@ pub use crate::core::{
 pub use crate::code::CodeUpdate;
 pub use crate::composer::*;
 pub use crate::events::Subscription;
+pub use crate::files::*;
 pub use crate::hosts::{ConnectionProblem, HostRoute, HostSummary, host_route};
 pub use crate::model::*;
 pub use crate::requests::*;
