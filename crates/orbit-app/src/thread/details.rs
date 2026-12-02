@@ -329,15 +329,11 @@ pub(crate) fn render(this: &mut ThreadView, _: &mut Window, cx: &mut Context<Thr
                 ))
                 .into_any_element(),
             ),
-            DetailItem::Context => context_percent(&usage).map(|pct| {
+            DetailItem::Context => context_percent(&usage).map(|_| {
                 h_flex()
                     .gap_2()
                     .child(crate::ui::ContextMeter::new("details-context", usage))
-                    .child(line(format!(
-                        "{pct}% · {} of {} tokens",
-                        format::tokens(usage.context_tokens),
-                        format::tokens(usage.context_window)
-                    )))
+                    .child(line(format!("{} of {} tokens", format::tokens(usage.context_tokens), format::tokens(usage.context_window))))
                     .into_any_element()
             }),
             DetailItem::Connectors => Some(if connectors.is_empty() {
