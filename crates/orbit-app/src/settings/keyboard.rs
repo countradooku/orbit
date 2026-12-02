@@ -131,7 +131,7 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
 
 /// Namespaces whose commands are listed: Orbit's own, the terminal's and
 /// dictation's (plugins and run targets have their own pages).
-const NAMESPACES: &[(&str, &str)] = &[("orbit", "Other commands"), ("terminal", "Terminal"), ("voice", "Dictation")];
+const NAMESPACES: &[(&str, &str)] = &[("orbit", "Other commands"), ("terminal", "Terminal"), ("voice", "Dictation"), ("orbit_usage", "Usage page")];
 
 /// What the page remembers between frames.
 struct Model {

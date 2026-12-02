@@ -18,7 +18,7 @@ use gpui_kit::*;
 use orbit_proto::*;
 
 use super::rings::{self, OpenThread};
-use super::RefreshUsage;
+use super::{RefreshUsage, ShowUsageCost, ShowUsageLimits, ShowUsageTokens, UsagePeriod};
 use crate::actions::OpenSettings;
 use crate::app_state::AppState;
 use crate::assets::Lucide;
@@ -29,6 +29,24 @@ use crate::ui;
 /// The ranges the page offers, in days (0: everything).
 const RANGES: [(&str, u64); 5] = [("Today", 1), ("7 days", 7), ("30 days", 30), ("90 days", 90), ("All time", 0)];
 const DAY_MS: u64 = 86_400_000;
+
+/// What the chart counts per day.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Metric {
+    #[default]
+    Tokens,
+    Cost,
+}
+
+impl Metric {
+    /// A day's bar.
+    fn value(self, totals: &UsageTotals) -> f64 {
+        match self {
+            Metric::Tokens => totals.tokens() as f64,
+            Metric::Cost => totals.cost_micros as f64 / 1_000_000.0,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Breakdown {
@@ -59,6 +77,7 @@ pub struct UsageView {
     /// Index into [`RANGES`].
     range: usize,
     breakdown: Breakdown,
+    metric: Metric,
     stats: Option<UsageStats>,
     loading: bool,
     error: Option<String>,
@@ -82,6 +101,7 @@ impl UsageView {
             scroll: ScrollHandle::new(),
             range: 1,
             breakdown: Breakdown::Model,
+            metric: Metric::default(),
             stats: None,
             loading: false,
             error: None,
@@ -142,8 +162,13 @@ impl UsageView {
         cx.notify();
     }
 
+    fn set_metric(&mut self, metric: Metric, cx: &mut Context<Self>) {
+        self.metric = metric;
+        cx.notify();
+    }
+
     fn set_range(&mut self, range: usize, cx: &mut Context<Self>) {
-        if self.range != range {
+        if range < RANGES.len() && self.range != range {
             self.range = range;
             self.load(cx);
         }
@@ -378,24 +403,46 @@ impl UsageView {
         let short = days.len() <= 8;
         let fill = theme.chart_2;
         let ticks = days.len().clamp(2, 8);
+        let metric = self.metric;
         v_flex()
             .gap_2()
             .p_4()
             .rounded(theme.radius_lg)
             .border_1()
             .border_color(theme.border)
-            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Tokens per day"))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(match metric {
+                        Metric::Tokens => "Tokens per day",
+                        Metric::Cost => "Cost per day",
+                    }))
+                    .child(
+                        TabBar::new("usage-metric")
+                            .segmented()
+                            .xsmall()
+                            .selected_index(usize::from(metric == Metric::Cost))
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                this.set_metric(if *ix == 1 { Metric::Cost } else { Metric::Tokens }, cx)
+                            }))
+                            .child(Tab::new().label("Tokens"))
+                            .child(Tab::new().label("Cost")),
+                    ),
+            )
             .child(
                 div().h(rems(13.)).w_full().child(
                     BarChart::new(days)
                         .id("usage-days")
                         .band(move |d: &DayUsage| day_label(&d.date, short))
-                        .value(|d: &DayUsage| d.totals.tokens() as f64)
+                        .value(move |d: &DayUsage| metric.value(&d.totals))
                         .fill(move |_, _, _, _| fill)
                         .corner_radii(Corners::all(px(2.)))
                         .value_axis(true)
                         .value_tick_count(4)
-                        .value_tick_format(|v| format::tokens(v.max(0.0) as u64))
+                        .value_tick_format(move |v| match metric {
+                            Metric::Tokens => format::tokens(v.max(0.0) as u64),
+                            Metric::Cost => format::cost((v.max(0.0) * 1_000_000.0) as u64),
+                        })
                         .band_tick_count(ticks)
                         .tooltip_title(|d: &DayUsage| SharedString::from(day_title(&d.date)))
                         .tooltip_value(|d: &DayUsage, _| {
@@ -549,6 +596,14 @@ impl Render for UsageView {
                 super::refresh(&this.app, None, window, cx);
                 this.load(cx);
             }))
+            .on_action(cx.listener(|this, _: &ShowUsageCost, _, cx| this.set_metric(Metric::Cost, cx)))
+            .on_action(cx.listener(|this, _: &ShowUsageTokens, _, cx| this.set_metric(Metric::Tokens, cx)))
+            // The limits are the page's first section.
+            .on_action(cx.listener(|this, _: &ShowUsageLimits, _, cx| {
+                this.scroll.scroll_to_top_of_item(0);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, period: &UsagePeriod, _, cx| this.set_range(period.index, cx)))
             .child(self.render_toolbar(cx))
             .child(
                 div().id("usage-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(
@@ -568,7 +623,26 @@ impl Render for UsageView {
 
 #[cfg(test)]
 mod tests {
-    use super::{DAY_MS, day_label, day_title, local_midnight};
+    use super::{DAY_MS, Metric, RANGES, day_label, day_title, local_midnight};
+
+    #[test]
+    fn the_period_keys_pick_t3s_periods_in_order() {
+        // mod+shift+1…4: a day, a week, a month, a quarter; 5: everything.
+        let days: Vec<u64> = RANGES.iter().map(|(_, d)| *d).collect();
+        assert_eq!(days, [1, 7, 30, 90, 0]);
+        let keys = crate::usage::page_bindings();
+        assert_eq!(keys.len(), 3 + RANGES.len(), "c, t, l and one key per range");
+        for binding in &keys {
+            assert!(binding.predicate().is_some_and(|p| p.to_string().contains("Usage")), "only on the page");
+        }
+    }
+
+    #[test]
+    fn the_chart_counts_tokens_or_dollars() {
+        let totals = orbit_proto::UsageTotals { input_tokens: 1_000, output_tokens: 500, cost_micros: 2_500_000, ..Default::default() };
+        assert_eq!(Metric::Tokens.value(&totals), totals.tokens() as f64);
+        assert_eq!(Metric::Cost.value(&totals), 2.5);
+    }
     use orbit_proto::now_ms;
 
     #[test]
