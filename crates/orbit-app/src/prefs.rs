@@ -360,6 +360,7 @@ pub fn update(cx: &mut App, edit: impl FnOnce(&mut ShellPrefs)) {
 
 /// Reads the preferences before the application exists (the display
 /// server is chosen before it starts).
+#[cfg(target_os = "linux")]
 pub fn read_from(data_dir: &Path) -> ShellPrefs {
     read(&data_dir.join(FILE_NAME))
 }

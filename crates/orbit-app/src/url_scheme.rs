@@ -62,6 +62,7 @@ pub enum Status {
 /// Runs a program and returns what it printed (`Err` when it could not run).
 pub type Run<'a> = &'a dyn Fn(&str, &[&str]) -> io::Result<Output>;
 
+#[cfg(any(target_os = "linux", windows))]
 fn run_program(program: &str, args: &[&str]) -> io::Result<Output> {
     let mut command = std::process::Command::new(program);
     // A release build on Windows has no console: `reg.exe` would flash one.
