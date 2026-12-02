@@ -42,6 +42,11 @@ pub(crate) struct AgentPrefsEngine {
     /// Reads the power state (blocking; run off the engine thread).
     /// Tests replace it.
     pub(crate) power_reader: Option<fn() -> PowerState>,
+    /// Idle Claude Code threads to compact: when (Unix ms) and after which
+    /// turn. Kept in memory: a restart skips them.
+    pub(crate) idle_compactions: std::collections::HashMap<ThreadId, (u64, u32)>,
+    /// Threads whose `/compact` Orbit sent, so that turn schedules none.
+    compacting: std::collections::HashSet<ThreadId>,
 }
 
 #[cfg(test)]
@@ -290,6 +295,54 @@ impl Orchestrator {
             out.push(entry);
         }
         (out, skills)
+    }
+
+    // ── Idle compaction ──────────────────────────────────────────────────
+
+    /// A turn ended: schedules (or drops) the thread's idle compaction.
+    pub(crate) fn agent_turn_ended(&mut self, thread: ThreadId, turn: u32, completed: bool, context_tokens: u64, ended_ms: u64) {
+        let engine = self.agent_prefs_engine();
+        engine.idle_compactions.remove(&thread);
+        // Never compact a compaction: one idle spell compacts at most once.
+        if engine.compacting.remove(&thread) || !completed {
+            return;
+        }
+        let mode = engine.prefs.idle_compaction;
+        let Some(t) = self.store.thread(thread).cloned() else { return };
+        if t.config.provider != ProviderKind::Claude {
+            return;
+        }
+        // An hour's cache on a subscription (the account names a plan),
+        // five minutes with an API key.
+        let instance = self.instance_of(&t.config).id;
+        let subscription = self.providers.iter().find(|p| p.instance_id() == instance).and_then(|p| p.account.as_deref()).is_some_and(|a| a.contains('('));
+        if let Some(due) = idle_compaction_due(mode, context_tokens, ended_ms, subscription) {
+            self.agent_prefs.idle_compactions.insert(thread, (due, turn));
+        }
+    }
+
+    /// Sends `/compact` to idle threads whose time came, if they are still
+    /// idle, on their last turn, and not archived, settled or snoozed.
+    pub(crate) fn agent_idle_compaction_tick(&mut self, now: u64) {
+        if self.agent_prefs.idle_compactions.is_empty() {
+            return;
+        }
+        let due: Vec<(ThreadId, u32)> =
+            self.agent_prefs.idle_compactions.iter().filter(|(_, (at, _))| *at <= now).map(|(t, (_, turn))| (*t, *turn)).collect();
+        for (thread, turn) in due {
+            self.agent_prefs.idle_compactions.remove(&thread);
+            let Some(t) = self.store.thread(thread) else { continue };
+            let busy = self.runtimes.get(&thread).is_some_and(|r| r.turn.is_some() || !r.queue.is_empty());
+            let away = t.archived || t.settled_ms.is_some() || t.snoozed_until.is_some_and(|s| s > now);
+            if busy || away || t.turns != turn || t.status != ThreadStatus::Idle || self.agent_prefs.prefs.idle_compaction != IdleCompaction::BeforeCacheExpires {
+                continue;
+            }
+            self.agent_prefs.compacting.insert(thread);
+            if let Err(e) = self.send(thread, "/compact".to_owned(), Vec::new(), false) {
+                self.agent_prefs.compacting.remove(&thread);
+                log::info!("idle compaction of {thread} skipped: {e}");
+            }
+        }
     }
 
     // ── Power ────────────────────────────────────────────────────────────

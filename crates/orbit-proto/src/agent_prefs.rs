@@ -80,6 +80,53 @@ pub struct AgentPrefs {
     /// What the host is drawn as in the host switcher and title bar;
     /// `None` draws the artwork made from its name.
     pub host_icon: Option<HostIcon>,
+    /// When an idle Claude Code thread with a long context is compacted.
+    pub idle_compaction: IdleCompaction,
+}
+
+/// When an idle Claude Code thread is compacted (T3 Code's idle
+/// compaction).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum IdleCompaction {
+    /// When you come back: a long session idle past its cache offers to
+    /// compact before the next message.
+    #[default]
+    OnReturn,
+    /// Orbit sends `/compact` shortly before the prompt cache of the last
+    /// request expires, while compacting is still cheap.
+    BeforeCacheExpires,
+    /// Never.
+    Off,
+}
+
+impl IdleCompaction {
+    pub const ALL: [IdleCompaction; 3] = [IdleCompaction::OnReturn, IdleCompaction::BeforeCacheExpires, IdleCompaction::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            IdleCompaction::OnReturn => "When you return",
+            IdleCompaction::BeforeCacheExpires => "Before the cache expires",
+            IdleCompaction::Off => "Never",
+        }
+    }
+}
+
+/// Contexts below this many tokens are never compacted when idle: a cold
+/// re-read of them is cheap.
+pub const IDLE_COMPACTION_MIN_TOKENS: u64 = 200_000;
+/// How long before the prompt cache expires the compaction is sent.
+pub const IDLE_COMPACTION_LEAD_MS: u64 = 2 * 60_000;
+
+/// When an idle thread whose last turn ended at `ended_ms` with
+/// `context_tokens` of context is compacted, if it is: before the prompt
+/// cache expires (an hour on a subscription, five minutes with an API key).
+pub fn idle_compaction_due(mode: IdleCompaction, context_tokens: u64, ended_ms: u64, subscription: bool) -> Option<u64> {
+    if mode != IdleCompaction::BeforeCacheExpires || context_tokens < IDLE_COMPACTION_MIN_TOKENS {
+        return None;
+    }
+    let ttl = if subscription { 60 * 60_000 } else { 5 * 60_000 };
+    Some(ended_ms + ttl - IDLE_COMPACTION_LEAD_MS)
 }
 
 impl AgentPrefs {
@@ -649,6 +696,15 @@ mod tests {
         let mut items = vec!["haiku", "opus", "", "sonnet", "new"];
         m.arrange(&mut items, |s| s);
         assert_eq!(items, ["", "sonnet", "opus", "haiku", "new"]);
+    }
+
+    #[test]
+    fn idle_compaction_is_due_just_before_the_cache_expires() {
+        let mode = IdleCompaction::BeforeCacheExpires;
+        assert_eq!(idle_compaction_due(mode, 250_000, 1_000, true), Some(1_000 + 58 * 60_000));
+        assert_eq!(idle_compaction_due(mode, 250_000, 1_000, false), Some(1_000 + 3 * 60_000));
+        assert_eq!(idle_compaction_due(mode, 150_000, 1_000, true), None, "short contexts are cheap to read again");
+        assert_eq!(idle_compaction_due(IdleCompaction::OnReturn, 900_000, 1_000, true), None);
     }
 
     #[test]

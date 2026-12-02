@@ -671,6 +671,7 @@ impl Orchestrator {
         self.processes_tick();
         self.telemetry_tick();
         self.agent_power_tick();
+        self.agent_idle_compaction_tick(now_ms());
         if self.last_persist.elapsed() >= STREAM_PERSIST && !self.dirty.is_empty() {
             for (thread, id) in std::mem::take(&mut self.dirty) {
                 if let Some(item) = self.item(thread, id) {
@@ -1889,6 +1890,9 @@ impl Orchestrator {
                 error,
             };
             self.telemetry_turn(record);
+            // Claude Code: compact the idle thread before its cache expires.
+            let completed = matches!(outcome, TurnOutcome::Completed) && !interrupted;
+            self.agent_turn_ended(thread_id, turn.number, completed, total.context_tokens, ended_ms);
         }
         let end_item = ItemId::new();
         self.put_item(

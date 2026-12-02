@@ -930,6 +930,39 @@ fn set_skills(prefs: &mut AgentPrefs, project: ProjectId, hidden: bool, text: &s
     own.skills.extend(skill_names(text).into_iter().map(|n| (n, hidden)));
 }
 
+// ── Claude Code › Idle compaction ────────────────────────────────────────
+
+fn idle_key(mode: IdleCompaction) -> &'static str {
+    match mode {
+        IdleCompaction::OnReturn => "return",
+        IdleCompaction::BeforeCacheExpires => "cache",
+        IdleCompaction::Off => "off",
+    }
+}
+
+/// When an idle Claude Code thread is compacted, for its agent card.
+pub(super) fn idle_compaction_item(app: &Entity<AppState>) -> SettingItem {
+    let (get_app, set_app) = (app.clone(), app.clone());
+    SettingItem::new(
+        "Idle compaction",
+        SettingField::dropdown(
+            IdleCompaction::ALL.into_iter().map(|m| (idle_key(m).into(), m.label().into())).collect(),
+            move |cx| idle_key(current(&get_app, cx).idle_compaction).into(),
+            move |v: SharedString, cx| {
+                let mode = IdleCompaction::ALL.into_iter().find(|m| idle_key(*m) == v.as_ref()).unwrap_or_default();
+                edit(&set_app, cx, move |p| p.idle_compaction = mode)
+            },
+        )
+        .default_value(SharedString::from(idle_key(IdleCompaction::default()))),
+    )
+    .description(
+        "A thread left with more than 200,000 tokens of context: When you return, the composer offers to compact it before your next message once its cache has expired; \
+         Before the cache expires, Orbit sends /compact two minutes before the prompt cache runs out (an hour on a plan, \
+         five minutes with an API key), while it is still cheap. For every Claude Code agent on this host.",
+    )
+    .keywords(["compact", "idle", "cache", "context", "compaction"])
+}
+
 // ── Hosts ────────────────────────────────────────────────────────────────
 
 /// The Lucide icon drawn for a host icon.

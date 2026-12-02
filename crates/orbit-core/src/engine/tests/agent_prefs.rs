@@ -169,3 +169,34 @@ fn background_activity_pauses_on_battery_and_for_a_client_in_low_power() {
     o.handle_command(Command::AgentPrefs(AgentPrefsCommand::ClientLowPower { low: false })).unwrap();
     assert!(!o.background_paused());
 }
+
+#[test]
+fn an_idle_claude_thread_is_compacted_before_its_cache_expires_once() {
+    let dir = tempfile::tempdir().unwrap();
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let mut o = rig(dir.path());
+        let Reply::Thread(thread) =
+            o.handle_command(Command::CreateThread { project: None, config: ThreadConfig::default(), worktree: false }).unwrap()
+        else {
+            panic!()
+        };
+        let now = now_ms();
+        // Off by default (Claude Code asks itself when you return).
+        o.agent_turn_ended(thread, 0, true, 300_000, now - 2 * 3_600_000);
+        assert!(o.agent_prefs.idle_compactions.is_empty());
+
+        let prefs = AgentPrefs { idle_compaction: IdleCompaction::BeforeCacheExpires, ..Default::default() };
+        o.handle_command(Command::AgentPrefs(AgentPrefsCommand::Set(Box::new(prefs)))).unwrap();
+        o.agent_turn_ended(thread, 0, true, 100_000, now);
+        assert!(o.agent_prefs.idle_compactions.is_empty(), "a short context is cheap to read again");
+        o.agent_turn_ended(thread, 0, true, 300_000, now - 2 * 3_600_000);
+        assert!(o.agent_prefs.idle_compactions.contains_key(&thread));
+        o.agent_idle_compaction_tick(now);
+        assert!(o.agent_prefs.idle_compactions.is_empty());
+        let sent = o.store.load_timeline(thread).unwrap().items().iter().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == "/compact"));
+        assert!(sent, "the compaction is a visible turn");
+        // Its own end schedules nothing: one idle spell compacts once.
+        o.agent_turn_ended(thread, 1, true, 300_000, now - 2 * 3_600_000);
+        assert!(o.agent_prefs.idle_compactions.is_empty());
+    });
+}
