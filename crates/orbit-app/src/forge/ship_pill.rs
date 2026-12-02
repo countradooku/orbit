@@ -17,7 +17,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::menu::PopupMenuItem;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
@@ -216,7 +216,7 @@ pub fn menu_actions(state: &ShipState) -> Vec<(ShipAction, bool)> {
         ShipStage::Pushed | ShipStage::ChecksRunning | ShipStage::ChecksFailed | ShipStage::Blocked | ShipStage::Mergeable
     ) || state.pr.is_some();
     let can_pr = state.forge.is_some() && state.note.is_none() && state.pr.as_ref().is_none_or(|p| !p.state.is_open()) && !state.on_default;
-    vec![
+    [
         (ShipAction::Commit, state.files > 0),
         (ShipAction::Push, state.ahead > 0),
         (ShipAction::Pull, state.behind > 0 || pushed),
@@ -224,6 +224,31 @@ pub fn menu_actions(state: &ShipState) -> Vec<(ShipAction, bool)> {
         (ShipAction::Publish, !pushed && state.branch.is_some()),
         (ShipAction::CreatePullRequest, can_pr),
     ]
+    .into_iter()
+    .map(|(action, enabled)| (action, enabled && disabled_reason(state, action).is_none()))
+    .collect()
+}
+
+/// Why `action` can't run in `state`, for the hint beside a disabled menu
+/// item; `None` when nothing stands in its way.
+pub fn disabled_reason(state: &ShipState, action: ShipAction) -> Option<String> {
+    use ShipAction::*;
+    let remote_needed = matches!(action, Push | Pull | Sync | Publish | CreatePullRequest);
+    let noun = state.forge.map(|f| f.review_noun()).unwrap_or("pull request");
+    Some(match action {
+        Commit if state.files == 0 => "No changes to commit".into(),
+        _ if remote_needed && state.detached => "HEAD is detached: check out a branch first".into(),
+        _ if remote_needed && !state.has_remote => "No remote: add one to share this branch".into(),
+        Push if state.ahead == 0 => "Nothing to push".into(),
+        Pull | Sync if !state.upstream && state.pr.is_none() => "Not on the remote yet: publish the branch first".into(),
+        Publish if state.upstream => "Already on the remote".into(),
+        CreatePullRequest if state.on_default => format!("Can’t open a {noun} from the default branch"),
+        CreatePullRequest if state.pr.as_ref().is_some_and(|p| p.state.is_open()) => format!("A {noun} is already open"),
+        CreatePullRequest if state.forge.is_none() || state.note.is_some() => {
+            state.note.clone().unwrap_or_else(|| "The remote isn’t on a host Orbit knows".into())
+        }
+        _ => return None,
+    })
 }
 
 type OnAction = Rc<dyn Fn(ShipAction, &mut Window, &mut App)>;
@@ -384,6 +409,7 @@ impl RenderOnce for ShipPill {
             (Some(_), Some(handler)) => {
                 let actions = menu_actions(&state);
                 let forge = state.forge;
+                let hint_state = state.clone();
                 DropdownButton::new(menu_id)
                     .button(main)
                     .small()
@@ -396,12 +422,22 @@ impl RenderOnce for ShipPill {
                             if a == ShipAction::CreatePullRequest {
                                 menu = menu.separator();
                             }
-                            menu = menu.item(
-                                PopupMenuItem::new(a.label(forge))
-                                    .icon(action_icon(a))
-                                    .disabled(!enabled)
-                                    .on_click(move |_, window, cx| handler(a, window, cx)),
-                            );
+                            // A disabled item says why (behind, no remote, detached).
+                            let hint = (!enabled).then(|| disabled_reason(&hint_state, a)).flatten();
+                            let item = match hint {
+                                Some(hint) => {
+                                    let label = a.label(forge);
+                                    PopupMenuItem::element(move |_, cx| {
+                                        let theme = cx.theme();
+                                        v_flex()
+                                            .min_w_0()
+                                            .child(label.clone())
+                                            .child(div().text_xs().text_color(theme.muted_foreground).child(hint.clone()))
+                                    })
+                                }
+                                None => PopupMenuItem::new(a.label(forge)),
+                            };
+                            menu = menu.item(item.icon(action_icon(a)).disabled(!enabled).on_click(move |_, window, cx| handler(a, window, cx)));
                         }
                         menu
                     })
@@ -429,10 +465,30 @@ fn action_icon(action: ShipAction) -> Icon {
 mod tests {
     use orbit_proto::*;
 
-    use super::{ShipAction, menu_actions, next_action, status_text};
+    use super::{ShipAction, disabled_reason, menu_actions, next_action, status_text};
 
     fn with(stage: ShipStage) -> ShipState {
-        ShipState { stage, forge: Some(ForgeKind::GitHub), ..Default::default() }
+        ShipState { stage, forge: Some(ForgeKind::GitHub), has_remote: true, ..Default::default() }
+    }
+
+    #[test]
+    fn disabled_actions_say_why() {
+        let mut s = with(ShipStage::Committed);
+        s.branch = Some("topic".into());
+        s.ahead = 1;
+        assert_eq!(disabled_reason(&s, ShipAction::Pull).as_deref(), Some("Not on the remote yet: publish the branch first"));
+        assert_eq!(disabled_reason(&s, ShipAction::Push), None);
+        assert_eq!(disabled_reason(&s, ShipAction::Commit).as_deref(), Some("No changes to commit"));
+        s.has_remote = false;
+        assert_eq!(disabled_reason(&s, ShipAction::Push).as_deref(), Some("No remote: add one to share this branch"));
+        s.detached = true;
+        assert_eq!(disabled_reason(&s, ShipAction::Push).as_deref(), Some("HEAD is detached: check out a branch first"));
+        let mut s = with(ShipStage::Pushed);
+        s.upstream = true;
+        assert_eq!(disabled_reason(&s, ShipAction::Publish).as_deref(), Some("Already on the remote"));
+        s.on_default = true;
+        assert_eq!(disabled_reason(&s, ShipAction::CreatePullRequest).as_deref(), Some("Can’t open a pull request from the default branch"));
+        assert!(menu_actions(&s).iter().all(|(a, on)| *on == disabled_reason(&s, *a).is_none() || !on));
     }
 
     #[test]
@@ -463,6 +519,7 @@ mod tests {
         s.stage = ShipStage::Pushed;
         s.files = 0;
         s.behind = 2;
+        s.upstream = true;
         assert_eq!(enabled(&s), [ShipAction::Pull, ShipAction::Sync, ShipAction::CreatePullRequest]);
         s.on_default = true;
         assert!(!enabled(&s).contains(&ShipAction::CreatePullRequest), "no pull request from the default branch");

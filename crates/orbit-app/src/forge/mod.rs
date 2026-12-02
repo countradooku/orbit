@@ -22,6 +22,7 @@ mod issues;
 pub mod links;
 mod list;
 pub mod ship_pill;
+pub mod source_control;
 pub mod viewed;
 
 use std::collections::HashMap;
@@ -65,7 +66,8 @@ gpui_kit::actions!(orbit_forge, [GoPullRequests, RefreshForge, SelectNextItem, S
 
 /// Installs the integration settings model and the page's key bindings.
 pub fn init(app: Entity<AppState>, cx: &mut App) {
-    integrations::init(app, cx);
+    integrations::init(app.clone(), cx);
+    source_control::init(app, cx);
     cx.bind_keys([
         KeyBinding::new(crate::actions::platform("cmd-shift-g", "ctrl-shift-g"), GoPullRequests, None),
         KeyBinding::new("f5", RefreshForge, Some("Forge")),

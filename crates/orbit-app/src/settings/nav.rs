@@ -51,6 +51,7 @@ pub(super) const PAGES: &[NavPage] = &[
     page(crate::usage::settings::PAGE_TITLE, "Agents", Lucide::Gauge),
     page(crate::project::settings::PAGE_TITLE, "Code", Lucide::Folder),
     page(WORKSPACE, "Code", Lucide::GitBranch),
+    page(crate::forge::source_control::PAGE_TITLE, "Code", Lucide::GitMerge),
     page(DIFFS, "Code", Lucide::FileDiff),
     page(crate::hosts::page::PAGE_TITLE, "Connections", Lucide::Server),
     page(INTEGRATIONS, "Connections", Lucide::Plug),
