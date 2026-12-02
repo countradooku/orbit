@@ -359,7 +359,8 @@ pub(crate) fn changes(this: &ThreadView, cx: &mut Context<ThreadView>) -> AnyEle
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{context_percent, plan_progress, previous_agents};
+    use orbit_proto::*;
 
     fn item(id: u64, body: ItemBody) -> Item {
         Item { id: ItemId(id), turn: 1, status: ItemStatus::Done, body }

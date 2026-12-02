@@ -136,15 +136,6 @@ impl Tabs {
         self.add(surface, None)
     }
 
-    /// Adds `surface` without showing it, when it has no tab yet.
-    pub fn ensure(&mut self, surface: Surface) {
-        if !self.has(&surface) {
-            let active = self.active;
-            self.add(surface, None);
-            self.active = active.or(self.active);
-        }
-    }
-
     fn add(&mut self, surface: Surface, name: Option<String>) -> u64 {
         self.next += 1;
         let key = self.next;
@@ -679,7 +670,7 @@ impl ThreadView {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Surface, Tabs};
 
     fn surfaces(tabs: &Tabs) -> Vec<Surface> {
         tabs.tabs().iter().map(|t| t.surface.clone()).collect()

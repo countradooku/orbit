@@ -1476,6 +1476,20 @@ fn render_task(
                 .when(running, |el| el.child(super::worklog::spinner(("task-spin", key.0), theme)))
                 .child(div().flex_none().text_xs().text_color(color).child(status)),
         )
+        // A workflow the subagent runs: its name and phases.
+        .when_some(super::subagent::workflow_opening(&call.input), |el, opening| {
+            let name = opening.name.clone().or(opening.description.clone()).unwrap_or_else(|| "Workflow".into());
+            let phases = if opening.phases.is_empty() { String::new() } else { format!(" · {}", opening.phases.join(" → ")) };
+            el.child(
+                h_flex()
+                    .pl_6()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(Icon::new(Lucide::Workflow).xsmall())
+                    .child(div().min_w_0().truncate().child(format!("Workflow started: {name}{phases}"))),
+            )
+        })
         .when(running && !steps.is_empty(), |el| {
             el.child(div().pl_6().text_xs().text_color(theme.muted_foreground).child(format!(
                 "{} step{} so far",
@@ -1914,6 +1928,7 @@ Team mail, delivered by Orbit.";
                 Row::Working => "working",
                 Row::Earlier => "earlier",
                 Row::Lifecycle(_) => "lifecycle",
+                Row::Delivery(_) => "delivery",
                 Row::EmptyReply(_) => "empty",
                 Row::NewSince(_) => "new",
                 Row::Created(_) => "created",

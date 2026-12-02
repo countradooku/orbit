@@ -219,8 +219,8 @@ mod tests {
 
     #[test]
     fn an_empty_file_gets_the_defaults() {
-        let prefs: DetailsPrefs = serde_json::from_str("{}").unwrap();
+        let prefs: DetailsPrefs = sonic_rs::from_str("{}").unwrap();
         assert_eq!(prefs, DetailsPrefs::default());
-        assert_eq!(serde_json::from_str::<Announcements>("\"Everything\"").unwrap(), Announcements::Everything);
+        assert_eq!(sonic_rs::from_str::<Announcements>("\"Everything\"").unwrap(), Announcements::Everything);
     }
 }

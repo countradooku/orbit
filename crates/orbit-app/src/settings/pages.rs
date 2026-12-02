@@ -249,7 +249,10 @@ pub(super) fn chat() -> SettingPage {
                     "How much of the agent's work the timeline shows. Hide successful keeps steps that failed or still run; Zen shows only your messages, each turn's answer, and what needs you.",
                 )
                 .keywords(["tools", "steps", "work log", "zen", "hide", "commands", "quiet", "focus"]),
-        ]),
+        ]
+        .into_iter()
+        .chain(super::thread_view::items())
+        .collect::<Vec<_>>()),
     ])
 }
 

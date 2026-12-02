@@ -234,7 +234,7 @@ pub(crate) fn page_card(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{mcp_app, sandboxed};
 
     #[test]
     fn pages_get_the_policy_first_in_their_head() {

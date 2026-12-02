@@ -27,6 +27,7 @@ mod focus;
 mod header;
 mod history;
 mod inspector;
+mod inspector_results;
 mod jump;
 mod message_edit;
 mod minimap;
@@ -49,6 +50,7 @@ pub(crate) mod right_panel;
 mod details;
 mod linked;
 mod viewed;
+mod announcer;
 pub(crate) mod delivery;
 
 use std::collections::{HashMap, HashSet};
@@ -283,6 +285,8 @@ pub struct ThreadView {
     machine_load: Option<HostResources>,
     load_polling: bool,
     _load_poll: Task<()>,
+    /// What the screen reader was last told (`announcer.rs`).
+    announcer: announcer::Announcer,
     _ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -354,6 +358,8 @@ impl ThreadView {
         let panels = panels::Panels::new(&app, id, window, cx);
         subscriptions.extend(panels.subscribe(window, cx));
         let side = cx.new(|cx| side::SidePanel::new(id, app.clone(), window, cx));
+        // A side chat opening by itself (the Inbox, Show side chat) adds its tab.
+        subscriptions.push(cx.observe(&side, |_, _, cx| cx.notify()));
         // "Add to chat": the side chat's conversation becomes context here.
         subscriptions.push(cx.subscribe_in(&side, window, |this, _, event: &side::SideEvent, window, cx| match event {
             side::SideEvent::AddToChat { chat, title } => {
@@ -442,6 +448,7 @@ impl ThreadView {
             machine_load: None,
             load_polling: false,
             _load_poll: Task::ready(()),
+            announcer: Default::default(),
             _ticker: None,
             _subscriptions: subscriptions,
         };
@@ -828,6 +835,7 @@ impl ThreadView {
     /// with the thread record.
     fn sync_thread_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.thread(cx).cloned() else { return };
+        self.announce(cx);
         let state = self.app.read(cx).state();
         let usage = state.usage(self.id);
         let project = thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p));
@@ -882,6 +890,7 @@ impl ThreadView {
     }
 
     fn apply_changes(&mut self, changes: &[ItemChange], cx: &mut Context<Self>) {
+        self.announce(cx);
         let found: Vec<Url> = self
             .app
             .read(cx)
@@ -1253,7 +1262,7 @@ impl ThreadView {
     ) {
         let Some(questions) = &self.questions else { return };
         for (request, text) in questions.answers(submission) {
-            let decision = Decision::Answer { text };
+            let decision = questions::decision(text, questions.files.get(&request));
             self.app.update(cx, |app, cx| app.run(Command::Resolve { thread: self.id, request, decision }, window, cx));
         }
         Composer::focus(&self.composer.clone(), window, cx);
@@ -1927,6 +1936,7 @@ impl Render for ThreadView {
             .on_action(cx.listener(Self::run_default_target))
             .on_action(cx.listener(Self::project_settings))
             .child(self.render_header(cx))
+            .child(self.render_announcer())
             .children(self.parent_bar(cx))
             .child({
                 self.sync_right(window, cx);

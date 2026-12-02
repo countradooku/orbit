@@ -65,7 +65,7 @@ use crate::{settings, ui};
 
 pub use attach::ContextChip;
 pub use banner::Banner;
-pub use attach::{ContextKind, context_kind, context_title};
+pub use attach::{ContextKind, context_kind, context_title, mime_for};
 use history::Recall;
 use menu::{Builtin, Suggestion};
 pub use queue::QueuePanel;
@@ -715,8 +715,13 @@ impl Composer {
                     items.extend(menu::rank_links(query, &thread.links, menu::MAX_LINK_ROWS));
                 }
                 let projects: HashMap<ProjectId, &str> = state.projects.iter().map(|p| (p.id, p.name.as_str())).collect();
-                let threads = state.threads.values().filter(|t| !t.archived).map(|t| {
-                    (t.id, t.title.as_str(), t.project.and_then(|p| projects.get(&p).copied()), t.updated_ms)
+                // This thread's side chats come first ("@" links one into the
+                // message); other threads' side chats belong to them.
+                let me = self.thread_id();
+                let threads = state.threads.values().filter(|t| !t.archived && (!t.side || t.parent == me)).map(|t| {
+                    let own_side = t.side && t.parent == me;
+                    let title = if own_side && t.title.trim().is_empty() { "Side chat" } else { t.title.as_str() };
+                    (t.id, title, t.project.and_then(|p| projects.get(&p).copied()), if own_side { u64::MAX } else { t.updated_ms })
                 });
                 items.extend(menu::rank_threads(query, threads, self.thread_id(), menu::MAX_THREAD_ROWS));
                 items

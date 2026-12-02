@@ -263,15 +263,15 @@ fn open_link_dialog(weak: WeakEntity<ThreadView>, id: RequestId, wanted: String,
                 let decision = match *picked.read(cx) {
                     Some(ix) => {
                         let m = &known[ix];
-                        Decision::Link { machine: m.name.clone(), address: m.address.clone(), code: m.token.clone() }
+                        Decision::link(m.name.clone(), m.address.clone(), m.token.clone())
                     }
-                    None => Decision::Link {
-                        machine: machine_name(&name.read(cx).value()),
-                        address: address.read(cx).value().trim().to_owned(),
-                        code: code.read(cx).value().trim().to_owned(),
-                    },
+                    None => Decision::link(
+                        machine_name(&name.read(cx).value()),
+                        address.read(cx).value().trim().to_owned(),
+                        code.read(cx).value().trim().to_owned(),
+                    ),
                 };
-                if matches!(&decision, Decision::Link { address, .. } if address.is_empty()) {
+                if matches!(&decision, Decision::Link(link) if link.address.is_empty()) {
                     return false;
                 }
                 let _ = weak.update(cx, |this, cx| this.decide(id, decision, window, cx));
@@ -307,7 +307,7 @@ fn open_link_dialog(weak: WeakEntity<ThreadView>, id: RequestId, wanted: String,
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{machine_name, machines};
 
     #[test]
     fn machine_names_work_with_host() {

@@ -58,7 +58,7 @@ impl Panels {
     /// The conversation with the bottom dock (unless the right panel shows
     /// it). The files show in the right panel.
     pub fn wrap(&self, conversation: AnyElement, terminal_split: &Entity<ResizableState>, dock_here: bool, cx: &mut Context<ThreadView>) -> AnyElement {
-        let main = if dock_here && self.dock.read(cx).visible() {
+        if dock_here && self.dock.read(cx).visible() {
             v_resizable("thread-split")
                 .with_state(terminal_split)
                 .child(resizable_panel().child(conversation))
@@ -69,8 +69,7 @@ impl Panels {
                 .into_any_element()
         } else {
             conversation
-        };
-        main
+        }
     }
 }
 

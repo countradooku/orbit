@@ -163,7 +163,8 @@ pub(crate) fn render(this: &ThreadView, weak: &WeakEntity<ThreadView>, calls: &[
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::viewed_image_path;
+    use orbit_proto::*;
 
     fn read(name: &str, kind: ToolKind, input: &str) -> ToolCall {
         ToolCall {

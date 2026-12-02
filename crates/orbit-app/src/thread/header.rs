@@ -188,6 +188,25 @@ impl ThreadView {
             )
             .child(browser_button)
             .children(team_button)
+            .children(self.render_related(cx))
+            .child(
+                Button::new("toggle-details")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(Lucide::Info))
+                    .selected(self.right.showing(&super::right_panel::Surface::Details))
+                    .tooltip_with_action("Thread details", &super::right_panel::ToggleThreadDetails, Some("Thread"))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_details(&super::right_panel::ToggleThreadDetails, window, cx))),
+            )
+            .child(
+                Button::new("toggle-right-panel")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(Lucide::PanelRight))
+                    .selected(self.right.shown())
+                    .tooltip_with_action("Right panel", &crate::actions::ToggleRightPanel, Some("Thread"))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_right_panel(window, cx))),
+            )
             .child(
                 Button::new("review")
                     .ghost()
@@ -250,7 +269,85 @@ impl ThreadView {
                     )
                     .dropdown_menu(move |menu, _, cx| thread_menu(&menu_view, &menu_app, menu, &menu_thread, path.clone(), cx)),
             )
+            // Issue and pull request numbers in the title open what they name.
+            .children(title_links(display_title(thread), &thread.links).into_iter().map(|link| {
+                let (view, url) = (cx.weak_entity(), link.url.clone());
+                let surface = match link.kind {
+                    LinkKind::PullRequest => super::right_panel::Surface::PullRequest(url),
+                    LinkKind::Issue => super::right_panel::Surface::Issue(url),
+                };
+                Button::new(SharedString::from(format!("title-link-{}", link.key)))
+                    .ghost()
+                    .xsmall()
+                    .flex_none()
+                    .label(link.key.clone())
+                    .text_color(theme.primary)
+                    .tooltip(if link.title.is_empty() { link.url.clone() } else { link.title.clone() })
+                    .on_click(move |_, window, cx| {
+                        let surface = surface.clone();
+                        let _ = view.update(cx, |this, cx| this.open_surface(surface, window, cx));
+                    })
+            }))
             .into_any_element()
+    }
+
+    /// The related threads control: the thread's parent, forks, the threads
+    /// it started, its side chats and subagents, with how many run.
+    fn render_related(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let related = super::linked::related(self, cx);
+        let subagents: Vec<(ItemId, String, bool)> = self
+            .app
+            .read(cx)
+            .state()
+            .timeline(self.id)
+            .map(|t| {
+                t.items()
+                    .iter()
+                    .filter_map(|i| match &i.body {
+                        ItemBody::Tool(c) if c.kind == ToolKind::Task => {
+                            Some((i.id, if c.title.is_empty() { "Subagent".to_owned() } else { c.title.clone() }, i.status == ItemStatus::Streaming))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let count = related.len() + subagents.len();
+        if count == 0 {
+            return None;
+        }
+        let running = related.iter().filter(|r| r.running).count() + subagents.iter().filter(|s| s.2).count();
+        let view = cx.weak_entity();
+        Some(
+            Button::new("related-threads")
+                .ghost()
+                .small()
+                .icon(Icon::new(Lucide::GitFork))
+                .label(if running > 0 { format!("{count} · {running} running") } else { count.to_string() })
+                .tooltip("Related threads: parent, forks, side chats and subagents")
+                .dropdown_menu(move |menu, _, _| {
+                    let mut menu = menu;
+                    for r in &related {
+                        let (view, id) = (view.clone(), r.thread);
+                        let label = format!("{} · {}{}", r.relation.label(), r.label, if r.running { " (running)" } else { "" });
+                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.open_linked(id, window, cx));
+                        }));
+                    }
+                    if !subagents.is_empty() && !related.is_empty() {
+                        menu = menu.separator();
+                    }
+                    for (item, title, running) in &subagents {
+                        let (view, item) = (view.clone(), *item);
+                        let label = format!("Subagent · {title}{}", if *running { " (running)" } else { "" });
+                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.open_subagent(item, window, cx));
+                        }));
+                    }
+                    menu
+                })
+                .into_any_element(),
+        )
     }
 
     /// The header's browser control: "Open preview localhost:3000" once the
@@ -372,5 +469,25 @@ mod tests {
         assert!(is_compact(COMPACT_BELOW - px(1.)));
         assert!(!is_compact(COMPACT_BELOW));
         assert!(!is_compact(px(1200.)));
+    }
+}
+
+/// The thread's links whose key (`#12`, `!4`, `ENG-7`) is a word of `title`.
+pub fn title_links<'a>(title: &str, links: &'a [ThreadLink]) -> Vec<&'a ThreadLink> {
+    let words: Vec<&str> = title.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ':' | ';')).collect();
+    links.iter().filter(|l| !l.key.is_empty() && words.contains(&l.key.as_str())).collect()
+}
+
+#[cfg(test)]
+mod title_link_tests {
+    use super::title_links;
+    use orbit_proto::*;
+
+    #[test]
+    fn refs_in_the_title_name_the_threads_links() {
+        let link = |key: &str| ThreadLink { kind: LinkKind::Issue, url: format!("https://x/{key}"), key: key.into(), title: String::new(), manual: false };
+        let links = [link("#12"), link("#1"), link("ENG-7")];
+        let found: Vec<&str> = title_links("Fix login loop (#12), ENG-7", &links).iter().map(|l| l.key.as_str()).collect();
+        assert_eq!(found, ["#12", "ENG-7"], "#1 is not a word of the title");
     }
 }
