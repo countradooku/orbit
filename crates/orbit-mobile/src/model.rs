@@ -1,9 +1,9 @@
-//! The UI-shaped values the apps see: a few coarse records, not the
+//! The UI-shaped values the app sees: a few coarse records, not the
 //! protocol's hundred types. Everything here is built from `orbit-proto`
-//! values by the core; Swift and Kotlin never decode the wire format.
+//! values by the core; the app never decodes the wire format.
 //!
 //! Ids cross the boundary as `u64` (the protocol's raw ids), so they are
-//! stable across snapshots and the apps can key lists by them.
+//! stable across snapshots and the app can key lists by them.
 
 use orbit_proto::{
     Item, ItemBody, ItemStatus, Lifecycle, LiveStatus, NoticeLevel, Project, ProviderKind, StepState, Thread, ThreadLive,
@@ -12,7 +12,6 @@ use orbit_proto::{
 use serde::{Deserialize, Serialize};
 
 /// What kind of failure a [`MobileError`] is.
-#[boltffi::data]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MobileErrorKind {
     /// The address, code or link can't be used.
@@ -27,10 +26,7 @@ pub enum MobileErrorKind {
     WrongThread,
 }
 
-/// Why a core call failed: its kind and the words the app shows. Swift
-/// throws it as an `Error`, Kotlin as an `Exception` whose `message` is
-/// the text.
-#[boltffi::error]
+/// Why a core call failed: its kind and the words the app shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MobileError {
     pub kind: MobileErrorKind,
@@ -78,7 +74,6 @@ impl From<crate::cache::CacheError> for MobileError {
 }
 
 /// A host this device is paired with.
-#[boltffi::data]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostInfo {
     /// Local id, random, stable while paired.
@@ -99,7 +94,6 @@ pub(crate) struct HostRecord {
     pub token: String,
 }
 
-#[boltffi::data]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionPhase {
@@ -111,7 +105,6 @@ pub enum ConnectionPhase {
     Disconnected,
 }
 
-#[boltffi::data]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionState {
@@ -126,7 +119,6 @@ pub struct ConnectionState {
 }
 
 /// Where a thread sits in the list, most urgent first.
-#[boltffi::data]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ThreadSection {
     /// An approval, a question or a failure the user has not seen.
@@ -142,7 +134,6 @@ pub enum ThreadSection {
 }
 
 /// The status glyph, the same vocabulary as the desktop sidebar.
-#[boltffi::data]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThreadGlyph {
     Permission,
@@ -174,7 +165,6 @@ impl From<LiveStatus> for ThreadGlyph {
     }
 }
 
-#[boltffi::data]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectRow {
@@ -189,7 +179,6 @@ impl From<&Project> for ProjectRow {
     }
 }
 
-#[boltffi::data]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadRow {
@@ -258,7 +247,6 @@ pub fn sort_rows(rows: &mut [ThreadRow]) {
     rows.sort_by(|a, b| a.section.cmp(&b.section).then(b.updated_ms.cmp(&a.updated_ms)).then(b.id.cmp(&a.id)));
 }
 
-#[boltffi::data]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadList {
@@ -270,7 +258,6 @@ pub struct ThreadList {
 }
 
 /// What changed in the thread list since the last diff.
-#[boltffi::data]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadListDiff {
     /// Replace the whole list with `upserted` (and `projects`).
@@ -283,7 +270,6 @@ pub struct ThreadListDiff {
     pub from_cache: bool,
 }
 
-#[boltffi::data]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RowKind {
@@ -302,7 +288,6 @@ pub enum RowKind {
     Handoff,
 }
 
-#[boltffi::data]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RowStatus {
@@ -328,7 +313,6 @@ impl From<ItemStatus> for RowStatus {
 /// One timeline item, flattened for a list cell. `text` is the body as
 /// Markdown or plain output; `title` the one-line heading (a tool's
 /// command, a request's question).
-#[boltffi::data]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineRow {
     pub id: u64,
@@ -591,7 +575,6 @@ pub fn row_at(items: &[Item], ix: usize, folds: &[(u32, String)], thread: u64, p
     row
 }
 
-#[boltffi::data]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeKind {
@@ -602,7 +585,6 @@ pub enum ChangeKind {
 
 /// One row change, applied in order. `index` is the row's position after
 /// the changes before it.
-#[boltffi::data]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowChange {
     pub kind: ChangeKind,
@@ -613,7 +595,6 @@ pub struct RowChange {
 
 /// What changed in one open timeline. A `reset` means: drop what is shown
 /// and read the rows again with `timeline_rows` (only the visible window).
-#[boltffi::data]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineDiff {
     pub thread: u64,

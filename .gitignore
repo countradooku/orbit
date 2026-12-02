@@ -6,14 +6,6 @@ dist/
 # Machine-local cargo settings (e.g. a short target-dir on Windows).
 /.cargo/config.toml
 
-# Mobile: built by scripts/mobile/build-core.sh, never committed.
-# The Swift package BoltFFI makes (XCFramework, C module, bindings, Package.swift).
-/apps/ios/OrbitCore/
-/apps/ios/**/xcuserdata/
-/apps/ios/**/project.xcworkspace/
-/apps/android/app/src/main/jniLibs/
-/apps/android/app/src/main/java/dev/orbit/core/
-/apps/android/**/build/
-/apps/android/.gradle/
-/apps/android/.kotlin/
-/apps/android/local.properties
+# Mobile: the NSH app's build output (apps/mobile/.gitignore has the rest).
+/apps/mobile/target/
+/apps/mobile/.nsh/

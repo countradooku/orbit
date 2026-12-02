@@ -79,20 +79,14 @@ enum Heard {
 
 /// Reads one of the core's streams on its own thread, as an app's task
 /// would, until the stream ends (the core is dropped).
-fn read<T: Send + 'static>(subscription: Arc<boltffi::EventSubscription<T>>, recorder: Arc<Recorder>, heard: fn(T) -> Heard) {
+fn read<T: Send + 'static>(subscription: Arc<Subscription<T>>, recorder: Arc<Recorder>, heard: fn(T) -> Heard) {
     std::thread::spawn(move || {
-        loop {
-            subscription.wait_for_events(50);
-            while let Some(event) = subscription.pop_event() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            while let Some(event) = subscription.next().await {
                 recorder.push(heard(event));
             }
-            if !subscription.is_active() {
-                while let Some(event) = subscription.pop_event() {
-                    recorder.push(heard(event));
-                }
-                break;
-            }
-        }
+        });
     });
 }
 

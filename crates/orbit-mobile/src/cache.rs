@@ -3,12 +3,12 @@
 //! last-known state with no connection.
 //!
 //! It is one SQLite file. Every value is sealed with ChaCha20-Poly1305
-//! under a 32-byte key the app keeps in the Keychain (iOS) or the Android
-//! Keystore, with the row's table and keys as associated data, so a value
+//! under a 32-byte key the app keeps apart from the file (in its private
+//! storage), with the row's table and keys as associated data, so a value
 //! can neither be read without the key nor moved to another row. Only row
 //! keys are in the clear: host ids (random), the kind of value and thread
 //! ids. A cache that does not open with the key it is given (a reinstalled
-//! app whose Keychain item is gone) is emptied rather than trusted.
+//! app that lost its key) is emptied rather than trusted.
 //!
 //! Paired hosts' device tokens live here too, sealed like everything else;
 //! the key that unseals them never leaves the platform's secure storage

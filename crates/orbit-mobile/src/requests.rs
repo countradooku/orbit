@@ -1,6 +1,6 @@
-//! Approvals, questions and plans as the apps show them: one
+//! Approvals, questions and plans as the app shows them: one
 //! [`RequestCard`] shape for the timeline's inline cards and the Inbox,
-//! with the buttons already chosen and labelled, so the apps never decide
+//! with the buttons already chosen and labelled, so the app never decides
 //! what a provider's request offers.
 //!
 //! The Inbox is every unanswered request across the host's threads, read
@@ -11,7 +11,6 @@ use orbit_proto::{AgentRequest, ChoiceKind, Decision, ProviderKind, RequestKind,
 use serde::{Deserialize, Serialize};
 
 /// What a request asks.
-#[boltffi::data]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequestType {
     /// Run a command.
@@ -27,7 +26,6 @@ pub enum RequestType {
 }
 
 /// How a button reads (its colour and place).
-#[boltffi::data]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChoiceTone {
     Allow,
@@ -52,7 +50,6 @@ impl From<ChoiceKind> for ChoiceTone {
 }
 
 /// An answer to a request.
-#[boltffi::data]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Answer {
     Allow,
@@ -84,7 +81,6 @@ impl From<Answer> for Decision {
 }
 
 /// One button.
-#[boltffi::data]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestChoiceRow {
     pub label: String,
@@ -93,7 +89,6 @@ pub struct RequestChoiceRow {
 }
 
 /// A question's suggested answer.
-#[boltffi::data]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionOptionRow {
     pub label: String,
@@ -101,7 +96,6 @@ pub struct QuestionOptionRow {
 }
 
 /// A request, ready to draw and answer.
-#[boltffi::data]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestCard {
     pub thread: u64,
@@ -129,7 +123,6 @@ pub struct RequestCard {
 }
 
 /// An Inbox entry: a request and the thread it waits in.
-#[boltffi::data]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxItem {
     pub card: RequestCard,

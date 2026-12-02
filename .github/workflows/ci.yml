@@ -122,11 +122,19 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # The mobile apps (docs/MOBILE.md): the Rust core built for iOS, the
-  # SwiftUI app built and its XCTests run on a simulator.
+
+  # The mobile app (docs/MOBILE.md, apps/mobile): a Native Shell app written
+  # in Rust on the orbit-mobile core. On macOS: the Rust and headless tests
+  # (`nsh test`: cargo test against a real host in process, then
+  # App.test.tsx headless), the iOS simulator build, and the TypeScript
+  # tests again on a simulator.
   mobile-ios:
     name: Mobile (iOS)
     runs-on: macos-latest
+    env:
+      # The app is its own workspace; keep its builds apart from the
+      # repository's.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/apps/mobile/target
     steps:
       - uses: actions/checkout@v4
 
@@ -137,26 +145,39 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: mobile-ios
+          workspaces: apps/mobile
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Build the core
-        run: scripts/mobile/build-core.sh ios
+      - name: Install nsh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Build and test the app
-        working-directory: apps/ios
+      - name: Rust and headless tests
+        working-directory: apps/mobile
+        run: nsh test --junit nsh-test.xml
+
+      - name: Build for the simulator
+        working-directory: apps/mobile
+        run: nsh package --target ios-simulator
+
+      - name: Tests on a simulator
+        working-directory: apps/mobile
         run: |
           # The newest iPhone simulator this runner has.
           device=$(xcrun simctl list devices available -j \
             | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print([x["udid"] for r in sorted(d) if "iOS" in r for x in d[r] if x["name"].startswith("iPhone")][-1])')
-          xcodebuild -project Orbit.xcodeproj -scheme Orbit \
-            -destination "platform=iOS Simulator,id=$device" \
-            CODE_SIGNING_ALLOWED=NO test
+          xcrun simctl boot "$device" || true
+          nsh test App.test.tsx --target ios --device "$device"
 
-  # The Rust core through BoltFFI, the Compose app's unit tests, and a
-  # smoke test of the core on an emulator.
+  # The same app for Android: the headless tests, the APK (the Rust app's
+  # libnsh.so per ABI, built with the runner image's NDK), and the
+  # TypeScript tests on an emulator.
   mobile-android:
     name: Mobile (Android)
     runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/apps/mobile/target
     steps:
       - uses: actions/checkout@v4
 
@@ -172,20 +193,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: mobile-android
+          workspaces: apps/mobile
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install the BoltFFI CLI and the SDK platform
+      - name: Install nsh and GTK (the headless runner links the Linux backend)
         run: |
-          cargo install boltffi_cli --version 0.32.1 --locked
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      # The runner image's newest NDK.
-      - name: Build the core
-        run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" scripts/mobile/build-core.sh android
+      - name: Rust and headless tests
+        working-directory: apps/mobile
+        run: nsh test --junit nsh-test.xml
 
-      - name: Unit tests and build
-        working-directory: apps/android
-        run: ./gradlew -Porbit.skipCore=true :app:testDebugUnitTest :app:assembleDebug
+      - name: Build the APK
+        working-directory: apps/mobile
+        run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" nsh package --target android
 
       - name: Enable KVM
         run: |
@@ -193,11 +217,11 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: Emulator smoke test
+      - name: Tests on an emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
           arch: x86_64
           target: google_apis
-          working-directory: apps/android
-          script: ./gradlew -Porbit.skipCore=true :app:connectedDebugAndroidTest
+          working-directory: apps/mobile
+          script: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" nsh test App.test.tsx --target android

@@ -14,14 +14,14 @@
 //! * applies the host's updates to `orbit-net`'s [`ClientState`] and turns
 //!   them into diffs of UI-shaped rows: the thread list, and each open
 //!   timeline as a window the app reads on demand. The diffs, the Inbox,
-//!   the connection and notices arrive on BoltFFI streams
+//!   the connection and notices arrive on [`Subscription`] streams
 //!   ([`OrbitCore::thread_updates`] and its siblings), each starting with
 //!   the current state;
 //! * writes the thread list and the last-opened timelines to the encrypted
 //!   cache, so the next launch starts on them with no connection.
 //!
-//! The streams are read on the app's own executor (an `AsyncStream` in
-//! Swift, a `Flow` in Kotlin). The blocking methods ([`OrbitCore::pair`],
+//! The streams are read on the app's own executor (an NSH task on the
+//! engine thread, `next().await`). The blocking methods ([`OrbitCore::pair`],
 //! [`OrbitCore::ping`], [`OrbitCore::unpair_host`]) belong off the main
 //! thread; called from the core's own thread they fail with
 //! [`MobileErrorKind::WrongThread`].
@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use boltffi::{EventSubscription, export};
+use crate::events::Subscription;
 use crossfire::{AsyncRx, mpsc};
 use orbit_net::state::{ClientState, ItemChange};
 use orbit_net::{ConnectionStatus, RemoteClient, Update};
@@ -51,7 +51,6 @@ const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Every unanswered request across the host's threads, oldest first
 /// (the whole list each time: it is short).
-#[boltffi::data]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboxUpdate {
     pub items: Vec<InboxItem>,
@@ -59,7 +58,6 @@ pub struct InboxUpdate {
 
 /// Something the user asked for failed (an action, an answer): show it
 /// briefly.
-#[boltffi::data]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
     pub message: String,
@@ -106,7 +104,6 @@ impl Events {
 
 /// What a swipe or menu does to a thread. [`OrbitCore::act`] returns the
 /// action that undoes it.
-#[boltffi::data]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadAction {
     Pin,
@@ -177,7 +174,6 @@ impl ThreadAction {
 }
 
 /// The address and code an `orbit://pair` link carries.
-#[boltffi::data]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairLink {
     pub address: String,
@@ -186,14 +182,12 @@ pub struct PairLink {
 
 /// Reads an `orbit://pair?host=…&code=…` link (a scanned QR code or an
 /// opened app link).
-#[export]
 pub fn parse_pair_link(text: String) -> Option<PairLink> {
     orbit_net::share::parse_pair_link(&text).map(|(address, code)| PairLink { address, code })
 }
 
 /// A fresh random key for the cache, for the app to keep in its secure
 /// storage on first launch.
-#[export]
 pub fn new_cache_key() -> Vec<u8> {
     let mut key = vec![0u8; 32];
     getrandom::fill(&mut key).expect("system randomness");
@@ -229,7 +223,6 @@ pub fn normalize_address(text: &str) -> Result<String, MobileError> {
     Ok(format!("ws://{authority}/"))
 }
 
-#[export]
 pub struct OrbitCore {
     /// Dropped with the core, from the app's thread: tasks stop with it.
     runtime: Option<tokio::runtime::Runtime>,
@@ -344,22 +337,27 @@ fn now_ms() -> u64 {
     orbit_proto::now_ms()
 }
 
+/// The core's own runtime names its threads this.
+const CORE_THREAD: &str = "orbit-mobile";
+
+/// The blocking calls wait on the core's runtime, so they must not run on
+/// one of its threads. Any other thread may call them, a blocking thread
+/// of the app's own Tokio runtime (NSH's `blocking`) included.
 fn not_on_core_thread() -> Result<(), MobileError> {
-    match tokio::runtime::Handle::try_current() {
-        Ok(_) => Err(MobileError::wrong_thread()),
-        Err(_) => Ok(()),
+    match std::thread::current().name() {
+        Some(CORE_THREAD) => Err(MobileError::wrong_thread()),
+        _ => Ok(()),
     }
 }
 
-#[export]
 impl OrbitCore {
     /// Opens the core on `data_dir` (the app's private folder) with the
-    /// 32-byte `cache_key` from the Keychain or Keystore.
+    /// 32-byte `cache_key` the app keeps apart from the file.
     pub fn new(data_dir: String, cache_key: Vec<u8>) -> Result<Self, MobileError> {
         let cache = Cache::open(&PathBuf::from(data_dir), &cache_key)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
-            .thread_name("orbit-mobile")
+            .thread_name(CORE_THREAD)
             .enable_all()
             .build()
             .map_err(|e| MobileError::storage(e.to_string()))?;
@@ -375,35 +373,30 @@ impl OrbitCore {
     // ── Streams ──────────────────────────────────────────────────────────
 
     /// The connection to the selected host: now, then each change.
-    #[ffi_stream(item = ConnectionState)]
-    pub fn connection_updates(&self) -> Arc<EventSubscription<ConnectionState>> {
+    pub fn connection_updates(&self) -> Arc<Subscription<ConnectionState>> {
         let now = connection_state(&self.inner.lock());
         self.inner.events.connection.subscribe(vec![now])
     }
 
     /// The thread list: the whole list as a reset (when a host is
     /// selected), then diffs.
-    #[ffi_stream(item = ThreadListDiff)]
-    pub fn thread_updates(&self) -> Arc<EventSubscription<ThreadListDiff>> {
+    pub fn thread_updates(&self) -> Arc<Subscription<ThreadListDiff>> {
         self.inner.events.threads.subscribe(self.inner.list_resync())
     }
 
     /// The open timelines' diffs, a reset for each open one first.
-    #[ffi_stream(item = TimelineDiff)]
-    pub fn timeline_updates(&self) -> Arc<EventSubscription<TimelineDiff>> {
+    pub fn timeline_updates(&self) -> Arc<Subscription<TimelineDiff>> {
         self.inner.events.timelines.subscribe(self.inner.timeline_resync())
     }
 
     /// The Inbox: now, then whenever it changes.
-    #[ffi_stream(item = InboxUpdate)]
-    pub fn inbox_updates(&self) -> Arc<EventSubscription<InboxUpdate>> {
+    pub fn inbox_updates(&self) -> Arc<Subscription<InboxUpdate>> {
         let items = self.inner.lock().view.inbox.clone();
         self.inner.events.inbox.subscribe(vec![InboxUpdate { items }])
     }
 
     /// Failures of what the user asked for, to show briefly.
-    #[ffi_stream(item = Notice)]
-    pub fn notices(&self) -> Arc<EventSubscription<Notice>> {
+    pub fn notices(&self) -> Arc<Subscription<Notice>> {
         self.inner.events.notices.subscribe(Vec::new())
     }
 
