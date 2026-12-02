@@ -468,7 +468,7 @@ impl Composer {
     /// Dropped files and folders: what is in the workspace becomes a
     /// mention (the agent reads the live file), images and outside files are
     /// attached, outside folders are mentioned by absolute path.
-    pub(super) fn drop_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn drop_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.workspace_root(cx);
         let mut attach = Vec::new();
         for path in paths {

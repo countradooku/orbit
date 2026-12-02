@@ -36,7 +36,9 @@ pub enum ServerMsg {
     /// Reply to `Hello`. `snapshot` is `None` when the client's `since` was
     /// replayable; the missed events follow in `Events`.
     /// Boxed: a snapshot is large, and `Box<T>` encodes exactly like `T`.
-    Welcome { version: u16, snapshot: Option<Box<Snapshot>> },
+    /// `read_only`: the host lets this device read and triage threads
+    /// only ([`Command::allowed_read_only`]).
+    Welcome { version: u16, snapshot: Option<Box<Snapshot>>, read_only: bool },
     /// Events in order. Ephemeral events have `seq == 0`.
     Events(Vec<Envelope>),
     Reply { id: u32, result: Result<Reply, String> },

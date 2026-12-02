@@ -62,6 +62,7 @@ mod undo;
 mod nav_history;
 mod search_files;
 mod regions;
+mod row_layout;
 mod ui;
 mod usage;
 mod cli_install;

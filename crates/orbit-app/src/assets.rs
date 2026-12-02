@@ -65,6 +65,9 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     ExternalLink, Table,
     // Thread views: the right panel, viewed images, details.
     PanelRight, Images, GripVertical, Accessibility,
+    // The sidebar: its edge handle (the card layout's grip and read-only
+    // hosts' eye are above).
+    PanelLeftOpen,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

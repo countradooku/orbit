@@ -352,6 +352,13 @@ impl AppState {
         self.active.state.connection.as_ref()
     }
 
+    /// The host lets this device read and triage its threads only (settle,
+    /// snooze, wake, mark read): anything else it would refuse, so menus and
+    /// drags leave it out.
+    pub fn read_only(&self) -> bool {
+        self.active.state.read_only
+    }
+
     // ── Hosts ────────────────────────────────────────────────────────────
 
     pub fn data_dir(&self) -> &Path {

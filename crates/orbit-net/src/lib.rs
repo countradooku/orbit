@@ -61,6 +61,8 @@ pub enum Update {
     ///
     /// [`ClientState::apply`]: state::ClientState::apply
     Reply(PendingReply),
+    /// The host lets this connection read and triage threads only.
+    ReadOnly(bool),
 }
 
 /// A remote call's result, held until the updates before it are applied.

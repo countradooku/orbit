@@ -14,6 +14,7 @@
 //! with a length + CRC32 header so torn writes on disk are detected and
 //! truncated on recovery.
 
+pub mod access;
 pub mod agent_tools;
 pub mod automation;
 pub mod bots;
@@ -43,6 +44,7 @@ pub mod wire;
 pub mod workflow;
 pub mod workspace;
 
+pub use access::READ_ONLY_REFUSAL;
 pub use agent_tools::*;
 pub use automation::*;
 pub use codec::{

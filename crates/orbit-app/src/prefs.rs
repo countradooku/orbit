@@ -106,6 +106,17 @@ pub struct ShellPrefs {
     pub announcements: crate::thread::view_prefs::Announcements,
     /// The thread details card's items and order (Settings › Chat).
     pub thread_details: crate::thread::view_prefs::DetailsPrefs,
+    /// The sidebar's Working section (Settings › Threads): threads at work
+    /// gather there, and Recent lists the latest to come back first, so
+    /// arranging Recent by hand pauses. Off, working threads stay in
+    /// Recent, in the order set there.
+    pub working_section: bool,
+    /// The sidebar was hidden (mod-b, or dragged narrower than its
+    /// minimum): the next window opens without it.
+    pub sidebar_hidden: bool,
+    /// What a sidebar thread card shows on which line
+    /// (`crate::row_layout`); empty is the default card.
+    pub row_layout: crate::row_layout::StoredRowLayout,
 }
 
 /// Where a web link clicked in a reply opens.
@@ -278,6 +289,9 @@ impl Default for ShellPrefs {
             side_thread_target: Default::default(),
             announcements: Default::default(),
             thread_details: Default::default(),
+            working_section: true,
+            sidebar_hidden: false,
+            row_layout: Default::default(),
         }
     }
 }

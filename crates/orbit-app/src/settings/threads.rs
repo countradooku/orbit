@@ -11,7 +11,8 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
@@ -20,6 +21,7 @@ use super::kit::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, Se
 use super::nav;
 use crate::app_state::AppState;
 use crate::assets::Lucide;
+use crate::row_layout::{RowItem, RowLayout, RowLine, RowToken};
 use crate::thread_menu;
 
 /// The host's thread preferences as last received.
@@ -146,13 +148,15 @@ pub(super) fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
                 "Thread order",
                 choice(
                     app,
-                    vec![(ThreadSort::Created, "Newest first"), (ThreadSort::Updated, "Recently active first")],
-                    |p| if p.thread_sort == ThreadSort::Manual { ThreadSort::Created } else { p.thread_sort },
+                    vec![(ThreadSort::Created, "Newest first"), (ThreadSort::Updated, "Recently active first"), (ThreadSort::Manual, "As arranged")],
+                    |p| p.thread_sort,
                     |p, v| p.thread_sort = v,
                     defaults.thread_sort,
                 ),
             )
-            .description("Pinned threads keep the order you give them (Move up and Move down in a pinned thread’s menu).")
+            .description(
+                "With the Working section on, Recent lists threads by when they came back instead. As arranged keeps the order threads are dragged into (new ones on top); dragging a thread within Recent picks it. Pinned threads always keep the order you give them.",
+            )
             .keywords(["sort", "order", "recent", "created"]),
             SettingItem::new(
                 "Project order",
@@ -166,6 +170,15 @@ pub(super) fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
             )
             .description("When the sidebar is grouped by project. Pinned projects stay first.")
             .keywords(["sort", "order", "projects", "alphabetical"]),
+            SettingItem::new(
+                "Working section",
+                SettingField::switch(|cx| crate::prefs::get(cx).working_section, |v, cx| crate::prefs::update(cx, |p| p.working_section = v)).default_value(true),
+            )
+            .description(
+                "Threads at work gather in Working and come back to the top of Recent when they finish, fail or need you; Recent lists the latest to come back first, so arranging it by hand pauses. Off, working threads stay in Recent, in the order set above. This computer only.",
+            )
+            .keywords(["working", "shelf", "running", "sort", "return", "beta"]),
+            row_layout_editor(),
             SettingItem::new("Two-line titles", switch(app, |p| p.multiline_rows, |p, v| p.multiline_rows = v, defaults.multiline_rows))
                 .description("Long titles wrap to a second line instead of being cut.")
                 .keywords(["multiline", "wrap", "rows", "density"]),
@@ -376,4 +389,194 @@ fn archived(app: Entity<AppState>) -> SettingItem {
             el.child(div().text_sm().text_color(theme.muted_foreground).child("No archived threads."))
         })
     })
+}
+
+// ── Thread card layout ───────────────────────────────────────────────────
+
+/// A card item being dragged to another line or place.
+#[derive(Clone)]
+struct DraggedRowToken {
+    from: (RowLine, usize),
+    label: SharedString,
+}
+
+impl Render for DraggedRowToken {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .h_6()
+            .px_2()
+            .gap_1()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.drag_border)
+            .bg(theme.popover)
+            .shadow_md()
+            .text_xs()
+            .child(Icon::new(Lucide::GripVertical).xsmall().text_color(theme.muted_foreground))
+            .child(self.label.clone())
+    }
+}
+
+/// Changes this computer's card layout.
+fn edit_layout(cx: &mut App, edit: impl FnOnce(&mut RowLayout)) {
+    let mut layout = RowLayout::resolve(&crate::prefs::get(cx).row_layout);
+    edit(&mut layout);
+    let stored = layout.stored();
+    crate::prefs::update(cx, move |p| p.row_layout = stored);
+}
+
+/// Settings › Threads › Thread card: what each sidebar card shows on which
+/// line. Items are dragged between lines (or moved from their menu); those
+/// with two looks switch on a click.
+fn row_layout_editor() -> SettingItem {
+    SettingItem::render(move |_, _, cx| {
+        let theme = cx.theme().clone();
+        let layout = RowLayout::resolve(&crate::prefs::get(cx).row_layout);
+        let at_default = layout == RowLayout::default();
+        let line = |line: RowLine| {
+            let tokens = layout.line(line).to_vec();
+            let count = tokens.len();
+            let chip_theme = theme.clone();
+            let chips = tokens.into_iter().enumerate().map(move |(ix, token)| {
+                let theme = chip_theme.clone();
+                let label: SharedString = token.label().into();
+                let forms = token.item.forms();
+                let id = SharedString::from(format!("row-token-{}-{ix}", line.label()));
+                h_flex()
+                    .id(id)
+                    .h_6()
+                    .px_2()
+                    .gap_1()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(if line == RowLine::Hidden { theme.muted } else { theme.background })
+                    .text_xs()
+                    .when(line == RowLine::Hidden, |el| el.text_color(theme.muted_foreground))
+                    .cursor_grab()
+                    .child(Icon::new(Lucide::GripVertical).xsmall().text_color(theme.muted_foreground))
+                    .child(label.clone())
+                    .when(forms.len() > 1, |el| {
+                        el.hover(|s| s.border_color(theme.ring)).on_click(move |_, _, cx| edit_layout(cx, |l| l.cycle_form((line, ix))))
+                    })
+                    .tooltip({
+                        let hint: SharedString = if forms.len() > 1 {
+                            format!("Click for {}; drag to another line", next_form(token).to_lowercase()).into()
+                        } else {
+                            "Drag to another line or place".into()
+                        };
+                        move |window, cx| gpui_kit::component::tooltip::Tooltip::new(hint.clone()).build(window, cx)
+                    })
+                    .on_drag(DraggedRowToken { from: (line, ix), label }, |drag: &DraggedRowToken, _, _, cx| cx.new(|_| drag.clone()))
+                    .drag_over::<DraggedRowToken>(|style, _, _, cx| style.border_color(cx.theme().primary))
+                    .on_drop(move |drag: &DraggedRowToken, _, cx| {
+                        let from = drag.from;
+                        edit_layout(cx, |l| l.move_token(from, (line, ix)))
+                    })
+                    // The same moves from the keyboard and for screen readers.
+                    .context_menu(move |mut menu, _, _| {
+                        for to in RowLine::ALL.into_iter().filter(|to| *to != line) {
+                            if token.item == RowItem::Title && to == RowLine::Hidden {
+                                continue;
+                            }
+                            let label = if to == RowLine::Hidden { "Hide".to_owned() } else { format!("Move to the {}", to.label().to_lowercase()) };
+                            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                edit_layout(cx, |l| {
+                                    let end = l.line(to).len();
+                                    l.move_token((line, ix), (to, end))
+                                })
+                            }));
+                        }
+                        if ix > 0 {
+                            menu = menu.item(PopupMenuItem::new("Move left").on_click(move |_, _, cx| edit_layout(cx, |l| l.move_token((line, ix), (line, ix - 1)))));
+                        }
+                        if ix + 1 < count {
+                            menu = menu.item(PopupMenuItem::new("Move right").on_click(move |_, _, cx| edit_layout(cx, |l| l.move_token((line, ix), (line, ix + 2)))));
+                        }
+                        for form in forms.iter().copied().filter(|f| Some(*f) != token.form) {
+                            menu = menu.item(PopupMenuItem::new(form.label()).on_click(move |_, _, cx| edit_layout(cx, |l| l.cycle_form((line, ix)))));
+                        }
+                        menu
+                    })
+            });
+            let empty = layout.line(line).is_empty();
+            v_flex()
+                .gap_1()
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(theme.muted_foreground).child(line.label()))
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("row-line-{}", line.label())))
+                        .min_h_9()
+                        .p_1p5()
+                        .gap_1()
+                        .flex_wrap()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(theme.border)
+                        .when(line == RowLine::Hidden, |el| el.border_dashed())
+                        .drag_over::<DraggedRowToken>(|style, _, _, cx| style.bg(cx.theme().drop_target).border_color(cx.theme().drag_border))
+                        .on_drop(move |drag: &DraggedRowToken, _, cx| {
+                            let from = drag.from;
+                            edit_layout(cx, |l| {
+                                let end = l.line(line).len();
+                                l.move_token(from, (line, end))
+                            })
+                        })
+                        .children(chips)
+                        .when(empty, |el| {
+                            el.child(div().px_1().text_xs().text_color(theme.muted_foreground).child(if line == RowLine::Hidden {
+                                "Drag items here to hide them"
+                            } else {
+                                "Empty: the card leaves this line out"
+                            }))
+                        })
+                        .when(line != RowLine::Hidden, |el| {
+                            el.child(div().flex_1()).child(
+                                Button::new(SharedString::from(format!("add-spacer-{}", line.label())))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label("Spacer")
+                                    .tooltip("A spacer pushes what follows it to the line’s end")
+                                    .on_click(move |_, _, cx| edit_layout(cx, |l| l.add_spacer(line))),
+                            )
+                        }),
+                )
+        };
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_0p5()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Thread card"))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                "What each card in the sidebar shows, line by line, on this computer. Drag items between lines or right-click one to move it; click Branch, Computer or the title to switch between their looks. The status always ends the title’s line.",
+                            )),
+                    )
+                    .child(
+                        Button::new("reset-row-layout")
+                            .small()
+                            .ghost()
+                            .label("Reset")
+                            .disabled(at_default)
+                            .on_click(|_, _, cx| crate::prefs::update(cx, |p| p.row_layout = Default::default())),
+                    ),
+            )
+            .children(RowLine::ALL.into_iter().map(line))
+    })
+    .titled("Thread card")
+    .keywords(["row layout", "card", "sidebar", "customize", "branch", "worktree", "compact", "items", "lines"])
+}
+
+/// The look a click switches an item to.
+fn next_form(token: RowToken) -> &'static str {
+    let forms = token.item.forms();
+    let ix = forms.iter().position(|f| Some(*f) == token.form).unwrap_or(0);
+    forms.get((ix + 1) % forms.len().max(1)).map_or("", |f| f.label())
 }

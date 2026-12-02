@@ -26,6 +26,9 @@ pub const MAX_INSTRUCTION_CHARS: usize = 2_000;
 /// The wake time of a snooze that lasts until the thread is woken: by hand,
 /// or early by an approval, a question, an error or a new message.
 pub const SNOOZE_INDEFINITELY: u64 = u64::MAX;
+/// Return times kept at most ([`ThreadsState::returned`]); older threads
+/// sort by when they were made.
+pub const MAX_RETURNS: usize = 1_000;
 
 /// How the host treats threads, and how its sidebar lists them.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -307,6 +310,11 @@ pub struct ThreadsState {
     pub pinned_order: Vec<ThreadId>,
     /// Active threads in the order arranged ([`ThreadSort::Manual`]).
     pub active_order: Vec<ThreadId>,
+    /// When each thread last came back to the list (Unix ms): a turn ended,
+    /// it was brought back from Settled or woken. With the sidebar's
+    /// Working section on, Recent lists the latest return first. Newest
+    /// first, at most [`MAX_RETURNS`].
+    pub returned: Vec<(ThreadId, u64)>,
 }
 
 impl ThreadsState {
@@ -339,6 +347,20 @@ impl ThreadsState {
             ThreadList::Active => &self.active_order,
         };
         order.iter().position(|t| *t == thread)
+    }
+
+    /// When `thread` last came back to the list, if it is remembered.
+    pub fn returned_ms(&self, thread: ThreadId) -> Option<u64> {
+        self.returned.iter().find(|(id, _)| *id == thread).map(|(_, at)| *at)
+    }
+
+    /// Remembers that `thread` came back at `at`; the oldest are forgotten
+    /// past [`MAX_RETURNS`].
+    pub fn note_return(&mut self, thread: ThreadId, at: u64) {
+        self.returned.retain(|(id, _)| *id != thread);
+        let ix = self.returned.iter().position(|(_, t)| *t <= at).unwrap_or(self.returned.len());
+        self.returned.insert(ix, (thread, at));
+        self.returned.truncate(MAX_RETURNS);
     }
 }
 
@@ -528,6 +550,23 @@ mod tests {
         assert!(state.hidden(ThreadId(1)));
         assert!(!state.hidden(ThreadId(2)));
         assert_eq!(state.all_tags(), vec!["later".to_owned()]);
+    }
+
+    #[test]
+    fn returns_are_kept_newest_first_and_bounded() {
+        let mut state = ThreadsState::default();
+        state.note_return(ThreadId(1), 10);
+        state.note_return(ThreadId(2), 30);
+        state.note_return(ThreadId(3), 20);
+        state.note_return(ThreadId(1), 40);
+        assert_eq!(state.returned, vec![(ThreadId(1), 40), (ThreadId(2), 30), (ThreadId(3), 20)]);
+        assert_eq!(state.returned_ms(ThreadId(3)), Some(20));
+        assert_eq!(state.returned_ms(ThreadId(9)), None);
+        for n in 0..(MAX_RETURNS as u64 + 5) {
+            state.note_return(ThreadId(100 + n), 100 + n);
+        }
+        assert_eq!(state.returned.len(), MAX_RETURNS);
+        assert_eq!(state.returned[0].0, ThreadId(100 + MAX_RETURNS as u64 + 4));
     }
 
     #[test]

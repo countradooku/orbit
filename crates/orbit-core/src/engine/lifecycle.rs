@@ -8,7 +8,8 @@
 //! [`Thread`] and [`Settings`] keep their layouts; it goes out as
 //! [`Event::Threads`] and in the snapshot. Version 1 files (before scripts,
 //! worktree preferences and "keep threads with a pull request") are read
-//! through the frozen [`v1`] copy.
+//! through the frozen [`v1`] copy, version 2 files (before return times)
+//! through [`v2`].
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -19,7 +20,9 @@ use orbit_proto::*;
 use super::orchestrator::{CommandResult, Orchestrator};
 
 pub(crate) const FILE: &str = "threads.bin";
-const VERSION: u8 = 2;
+/// Version 3 added [`ThreadsState::returned`]; version 2 files are read
+/// with [`v2::ThreadsState`], version 1 files with [`v1::ThreadsState`].
+const VERSION: u8 = 3;
 const DAY_MS: u64 = 86_400_000;
 /// How often the auto-settle sweep runs.
 const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
@@ -48,10 +51,33 @@ impl LifecycleState {
     }
 }
 
+/// The file's layout at version 2 (before [`ThreadsState::returned`]),
+/// frozen.
+mod v2 {
+    use orbit_proto::*;
+
+    pub(super) const VERSION: u8 = 2;
+
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub(super) struct ThreadsState {
+        pub prefs: ThreadPrefs,
+        pub meta: Vec<(ThreadId, ThreadMeta)>,
+        pub pinned_order: Vec<ThreadId>,
+        pub active_order: Vec<ThreadId>,
+    }
+
+    impl From<ThreadsState> for orbit_proto::ThreadsState {
+        fn from(old: ThreadsState) -> Self {
+            Self { prefs: old.prefs, meta: old.meta, pinned_order: old.pinned_order, active_order: old.active_order, returned: Vec::new() }
+        }
+    }
+}
+
 fn load(path: &Path) -> ThreadsState {
     let Ok(bytes) = std::fs::read(path) else { return ThreadsState::default() };
     let decoded = match bytes.split_first() {
         Some((&VERSION, rest)) => decode::<ThreadsState>(rest),
+        Some((&v2::VERSION, rest)) => decode::<v2::ThreadsState>(rest).map(ThreadsState::from),
         Some((&1, rest)) => decode::<v1::ThreadsState>(rest).map(ThreadsState::from),
         _ => return ThreadsState::default(),
     };
@@ -131,7 +157,7 @@ mod v1 {
                 .into_iter()
                 .map(|(id, m)| (id, orbit_proto::ThreadMeta { tags: m.tags, auto_settle: m.auto_settle, ..Default::default() }))
                 .collect();
-            Self { prefs, meta, pinned_order: old.pinned_order, active_order: old.active_order }
+            Self { prefs, meta, pinned_order: old.pinned_order, active_order: old.active_order, returned: Vec::new() }
         }
     }
 }
@@ -187,6 +213,15 @@ pub(crate) fn inactive_long_enough(thread: &Thread, days: u16, now: u64) -> bool
     }
     let active = thread.updated_ms.max(thread.created_ms).max(thread.snoozed_until.unwrap_or(0));
     active.saturating_add(days as u64 * DAY_MS) <= now
+}
+
+/// Whether a change brings a thread back to the list: its turn ended, it
+/// was brought back from Settled, or it woke.
+pub(crate) fn returned(before: &Thread, after: &Thread) -> bool {
+    let turn_ended = before.status == ThreadStatus::Running && after.status != ThreadStatus::Running;
+    let unsettled = before.settled_ms.is_some() && after.settled_ms.is_none();
+    let woke = before.snoozed_until.is_some() && after.snoozed_until.is_none();
+    turn_ended || unsettled || woke
 }
 
 /// `new` first, then the threads of `old` it leaves out, in their order.
@@ -282,9 +317,24 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// A thread came back to the list when its turn ended, it was brought
+    /// back from Settled or woken: the sidebar's Recent lists the latest
+    /// return first while its Working section is on.
+    pub(crate) fn lifecycle_thread_changed(&mut self, before: &Thread, after: &Thread) {
+        if !returned(before, after) {
+            return;
+        }
+        let mut next = self.lifecycle.state.clone();
+        next.note_return(after.id, after.updated_ms);
+        if let Err(e) = self.set_threads_state(next) {
+            log::warn!("{e}");
+        }
+    }
+
     /// A deleted thread's tags and places go with it.
     pub(crate) fn lifecycle_thread_removed(&mut self, thread: ThreadId) {
         let mut next = self.lifecycle.state.clone();
+        next.returned.retain(|(t, _)| *t != thread);
         next.meta.retain(|(t, _)| *t != thread);
         next.pinned_order.retain(|t| *t != thread);
         next.active_order.retain(|t| *t != thread);
@@ -804,9 +854,23 @@ mod tests {
             meta: vec![(ThreadId(4), ThreadMeta { tags: vec!["later".into()], auto_settle: AutoSettle::Never, scripts_refused: true })],
             pinned_order: vec![ThreadId(9)],
             active_order: vec![],
+            returned: vec![(ThreadId(9), 5)],
         };
         save(&path, &state).unwrap();
         assert_eq!(load(&path), state);
+        // A version 2 file keeps everything it had.
+        let old = v2::ThreadsState {
+            prefs: state.prefs.clone(),
+            meta: state.meta.clone(),
+            pinned_order: state.pinned_order.clone(),
+            active_order: vec![ThreadId(3)],
+        };
+        let mut bytes = vec![v2::VERSION];
+        encode_into(&old, &mut bytes);
+        std::fs::write(&path, bytes).unwrap();
+        let back = load(&path);
+        assert_eq!((back.prefs.auto_settle_days, back.pinned_order, back.active_order), (3, vec![ThreadId(9)], vec![ThreadId(3)]));
+        assert!(back.returned.is_empty());
         std::fs::write(&path, [VERSION, 0xff]).unwrap();
         assert_eq!(load(&path), ThreadsState::default());
     }
