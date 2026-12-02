@@ -60,6 +60,53 @@ pub fn parse_pr_url(text: &str) -> Option<PrUrl> {
     None
 }
 
+/// Which part of a pull request an address points at, from its path tab
+/// (`/files`, `/diffs`, `/commits`) and its `#fragment`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrAnchor {
+    /// The description, or a heading in it (`#summary`, `#how-to-test`).
+    Summary(String),
+    /// A comment, review or event in the conversation (`#issuecomment-1`,
+    /// `#pullrequestreview-2`, GitLab's `#note_3`). Lower-case.
+    Timeline(String),
+    /// The changes, or a file or line in them (`/files#diff-…`,
+    /// `#discussion_r4`, GitLab's `/diffs`).
+    Changes(String),
+    /// The commit list.
+    Commits,
+}
+
+/// Where in a pull request `url` points. A GitHub description heading may
+/// be called `note_1` too: only on a GitLab merge request is `#note_<n>` a
+/// comment (T3 Code sent such headings to the timeline).
+pub fn pr_anchor(url: &str) -> Option<PrAnchor> {
+    let pr = parse_pr_url(url)?;
+    let text = url.trim();
+    let fragment = text.split_once('#').map(|(_, f)| f).unwrap_or("");
+    let path = text.split(['#', '?']).next().unwrap_or("");
+    // The segment after the number: `files`, `changes`, `diffs`, `commits`.
+    let after = path.trim_end_matches('/').rsplit('/').next().filter(|seg| seg.parse::<u64>().is_err()).unwrap_or("");
+    let tab = after.to_ascii_lowercase();
+    let anchor = fragment.to_ascii_lowercase();
+    let numbered = |prefix: &str| anchor.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let gitlab = pr.kind == ForgeKind::GitLab;
+    let review_comment = numbered("discussion_r") || numbered("r") || anchor.starts_with("discussion-diff-");
+    if review_comment || anchor.starts_with("diff-") || matches!(tab.as_str(), "files" | "changes" | "diffs") {
+        // A GitLab note on the changes tab is still a comment.
+        if gitlab && numbered("note_") {
+            return Some(PrAnchor::Timeline(anchor));
+        }
+        return Some(PrAnchor::Changes(anchor));
+    }
+    if ["issuecomment-", "pullrequestreview-", "commitcomment-", "event-", "comment-"].iter().any(|p| numbered(p)) || (gitlab && numbered("note_")) {
+        return Some(PrAnchor::Timeline(anchor));
+    }
+    if tab == "commits" {
+        return Some(PrAnchor::Commits);
+    }
+    Some(PrAnchor::Summary(fragment.to_owned()))
+}
+
 /// The pull requests a finished command opened, from its command line and
 /// output: `gh pr create` and `glab mr create` print the new address last.
 /// Other commands (a `gh pr view`, a `curl` of some page) link nothing.
@@ -135,6 +182,36 @@ mod tests {
         assert_eq!(gl.link("Fix".into(), false).key, "!7");
         assert_eq!(parse_pr_url("https://github.com/acme/widgets/issues/3"), None);
         assert_eq!(parse_pr_url("not a url"), None);
+    }
+
+    #[test]
+    fn an_address_says_which_part_of_the_pull_request_it_means() {
+        let gh = "https://github.com/acme/widgets/pull/7";
+        let gl = "https://gitlab.com/group/app/-/merge_requests/7";
+        let at = |url: String| pr_anchor(&url).unwrap();
+        assert_eq!(at(gh.into()), PrAnchor::Summary(String::new()));
+        assert_eq!(at(format!("{gh}#how-to-test")), PrAnchor::Summary("how-to-test".into()));
+        for anchor in ["issuecomment-12", "pullrequestreview-9", "commitcomment-3", "event-4", "comment-5"] {
+            assert_eq!(at(format!("{gh}#{anchor}")), PrAnchor::Timeline(anchor.into()), "{anchor}");
+        }
+        assert_eq!(at(format!("{gh}#IssueComment-12")), PrAnchor::Timeline("issuecomment-12".into()));
+        assert_eq!(at(format!("{gh}/files")), PrAnchor::Changes(String::new()));
+        assert_eq!(at(format!("{gh}/files#diff-abc123R5")), PrAnchor::Changes("diff-abc123r5".into()));
+        assert_eq!(at(format!("{gh}#discussion_r123")), PrAnchor::Changes("discussion_r123".into()));
+        assert_eq!(at(format!("{gh}/commits")), PrAnchor::Commits);
+        assert_eq!(at(format!("{gl}/diffs")), PrAnchor::Changes(String::new()));
+        assert_eq!(pr_anchor("https://github.com/acme/widgets/issues/7"), None);
+    }
+
+    #[test]
+    fn a_note_anchor_is_a_comment_only_on_gitlab() {
+        let gh = "https://github.com/acme/widgets/pull/7";
+        let gl = "https://gitlab.com/group/app/-/merge_requests/7";
+        // A GitHub description heading named "Note 1" stays in the summary.
+        assert_eq!(pr_anchor(&format!("{gh}#note_1")), Some(PrAnchor::Summary("note_1".into())));
+        assert_eq!(pr_anchor(&format!("{gl}#note_1")), Some(PrAnchor::Timeline("note_1".into())));
+        assert_eq!(pr_anchor(&format!("{gl}#NOTE_5")), Some(PrAnchor::Timeline("note_5".into())));
+        assert_eq!(pr_anchor(&format!("{gl}/diffs#note_5")), Some(PrAnchor::Timeline("note_5".into())));
     }
 
     #[test]

@@ -114,8 +114,11 @@ pub use workspace::*;
 /// switch (`ProvidersCommand::SetUpdateChecks`,
 /// `ProvidersState::auto_update_checks`), side chats opened empty and closed
 /// (`Command::OpenSideChat`, `CloseSideChat`) and turn prompts for the review
-/// picker (`Command::TurnPrompts`, `Reply::TurnPrompts`).
-pub const PROTOCOL_VERSION: u16 = 21;
+/// picker (`Command::TurnPrompts`, `Reply::TurnPrompts`); version 22,
+/// pull requests and issues: one change to several pull requests
+/// (`ForgeCommand::UpdateMany`, `ForgeReply::Batch`) and an issue linked
+/// to an existing thread (`ForgeCommand::LinkIssue`).
+pub const PROTOCOL_VERSION: u16 = 22;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";

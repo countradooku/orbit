@@ -441,6 +441,51 @@ impl PrAction {
             PrAction::UpdateBranch => "Update branch",
         }
     }
+
+    /// What was done, to start a sentence: `Closed 2 pull requests`.
+    pub fn past(self) -> &'static str {
+        match self {
+            PrAction::MarkReady => "Marked ready",
+            PrAction::MarkDraft => "Converted to draft",
+            PrAction::Close => "Closed",
+            PrAction::Reopen => "Reopened",
+            PrAction::DeleteBranch => "Deleted the branches of",
+            PrAction::UpdateBranch => "Updated",
+        }
+    }
+}
+
+/// What one action on several pull requests did: the ones it changed and
+/// the ones the host refused, each with its reason. Replied to
+/// [`ForgeCommand::UpdateMany`].
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct BatchOutcome {
+    pub action: PrAction,
+    /// In the order asked.
+    pub done: Vec<u64>,
+    /// `(number, why)`, in the order asked.
+    pub failed: Vec<(u64, String)>,
+}
+
+impl BatchOutcome {
+    pub fn total(&self) -> usize {
+        self.done.len() + self.failed.len()
+    }
+
+    /// The summary line: `Closed 3 pull requests`, or with a failure
+    /// `Closed 1 of 2 pull requests` and `Closed 0 of 1 pull request`
+    /// (the noun agrees with the total asked, not with the count done).
+    /// `noun` is the host's singular: `pull request`, `merge request`.
+    pub fn title(&self, noun: &str) -> String {
+        let total = self.total();
+        let nouns = if total == 1 { noun.to_owned() } else { format!("{noun}s") };
+        if self.failed.is_empty() {
+            format!("{} {total} {nouns}", self.action.past())
+        } else {
+            format!("{} {} of {total} {nouns}", self.action.past(), self.done.len())
+        }
+    }
 }
 
 /// A submitted review's verdict.
@@ -691,6 +736,13 @@ pub enum ForgeCommand {
     /// (refused while it has uncommitted changes) and returns the thread
     /// working there. Replies `Reply::Thread`.
     CheckoutHere { project: ProjectId, number: u64, config: ThreadConfig },
+    /// The same change to several pull requests, one after another (a
+    /// refusal doesn't stop the rest). Replies [`ForgeReply::Batch`].
+    UpdateMany { project: ProjectId, numbers: Vec<u64>, action: PrAction },
+    /// Links an issue to an existing thread (made by hand, so it stays).
+    /// `project` picks the repository for GitHub and GitLab issues.
+    /// Replies [`ForgeReply::Links`].
+    LinkIssue { thread: ThreadId, project: Option<ProjectId>, tracker: TrackerKind, key: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -704,6 +756,7 @@ pub enum ForgeReply {
     Ship(Box<ShipState>),
     Integrations(IntegrationSettings),
     Links(Vec<LinkState>),
+    Batch(BatchOutcome),
 }
 
 // ── Integration settings ─────────────────────────────────────────────────
@@ -823,5 +876,23 @@ mod tests {
         let reply = ForgeReply::PullRequest(Box::new(detail));
         let back: ForgeReply = decode(&encode(&reply)).unwrap();
         assert_eq!(back, reply);
+        let batch = ForgeReply::Batch(BatchOutcome { action: PrAction::Close, done: vec![3], failed: vec![(4, "No".into())] });
+        assert_eq!(decode::<ForgeReply>(&encode(&batch)).unwrap(), batch);
+        let link = ForgeCommand::LinkIssue { thread: ThreadId::new(), project: None, tracker: TrackerKind::Linear, key: "ENG-1".into() };
+        assert_eq!(decode::<ForgeCommand>(&encode(&link)).unwrap(), link);
+    }
+
+    #[test]
+    fn a_batch_title_agrees_with_how_many_were_asked() {
+        let outcome = |done: &[u64], failed: &[u64]| BatchOutcome {
+            action: PrAction::Close,
+            done: done.to_vec(),
+            failed: failed.iter().map(|n| (*n, "Permission denied".to_owned())).collect(),
+        };
+        // T3 Code said "Closed 0 of 1 pull requests" for a batch of one.
+        assert_eq!(outcome(&[], &[1]).title("pull request"), "Closed 0 of 1 pull request");
+        assert_eq!(outcome(&[2], &[3]).title("pull request"), "Closed 1 of 2 pull requests");
+        assert_eq!(outcome(&[1], &[]).title("pull request"), "Closed 1 pull request");
+        assert_eq!(outcome(&[1, 2, 3], &[]).title("merge request"), "Closed 3 merge requests");
     }
 }

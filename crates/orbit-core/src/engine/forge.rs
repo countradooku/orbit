@@ -239,7 +239,11 @@ impl Orchestrator {
             }
             ForgeCommand::Integrations => Ok(Outcome::Ready(Ok(Reply::Forge(ForgeReply::Integrations(self.integrations().clone()))))),
             ForgeCommand::SetIntegrations { settings } => Ok(Outcome::Ready(self.set_integrations(settings))),
-            command @ (ForgeCommand::Links { .. } | ForgeCommand::Link { .. } | ForgeCommand::Unlink { .. } | ForgeCommand::Watch { .. }) => {
+            command @ (ForgeCommand::Links { .. }
+            | ForgeCommand::Link { .. }
+            | ForgeCommand::Unlink { .. }
+            | ForgeCommand::Watch { .. }
+            | ForgeCommand::LinkIssue { .. }) => {
                 Ok(self.links_command(command))
             }
             ForgeCommand::PullRequestDiff { project, number } => {
@@ -277,6 +281,25 @@ impl Orchestrator {
                 deferred(Box::pin(async move {
                     service.update(&config, &git, &path, number, action).await.map_err(|e| e.to_string())?;
                     Ok(Reply::Done)
+                }))
+            }
+            ForgeCommand::UpdateMany { project, numbers, action } => {
+                let path = self.project_path(project)?;
+                if numbers.is_empty() {
+                    return Err("Pick the pull requests first.".into());
+                }
+                deferred(Box::pin(async move {
+                    let mut outcome = BatchOutcome { action, done: Vec::new(), failed: Vec::new() };
+                    // One at a time, in order: the host sees the same calls
+                    // as clicking through them, and a refusal stops nothing.
+                    let mut seen = std::collections::HashSet::new();
+                    for number in numbers.into_iter().filter(|n| seen.insert(*n)) {
+                        match service.update(&config, &git, &path, number, action).await {
+                            Ok(()) => outcome.done.push(number),
+                            Err(e) => outcome.failed.push((number, e.to_string())),
+                        }
+                    }
+                    Ok(Reply::Forge(ForgeReply::Batch(outcome)))
                 }))
             }
             ForgeCommand::CheckoutHere { project, number, config: thread_config } => {
@@ -474,7 +497,7 @@ impl Orchestrator {
         ForgeConfig::new(self.store.settings(), &integrations)
     }
 
-    fn project_path(&self, project: ProjectId) -> Result<PathBuf, String> {
+    pub(crate) fn project_path(&self, project: ProjectId) -> Result<PathBuf, String> {
         self.store.project(project).map(|p| PathBuf::from(&p.path)).ok_or_else(|| "That project no longer exists.".into())
     }
 }
