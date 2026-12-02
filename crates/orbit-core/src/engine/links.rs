@@ -357,12 +357,12 @@ impl Orchestrator {
             let mut wait = first;
             loop {
                 tokio::time::sleep(wait).await;
-                let Some((targets, config, profile)) = ask(&tx, |o| {
+                let Some((targets, config, profile, paused)) = ask(&tx, |o| {
                     let targets = o.watch_targets();
                     if targets.is_empty() {
                         o.forge.links.running = false;
                     }
-                    (targets, o.forge_config(), o.store.settings().activity)
+                    (targets, o.forge_config(), o.store.settings().activity, o.background_paused())
                 })
                 .await
                 else {
@@ -370,6 +370,11 @@ impl Orchestrator {
                 };
                 if targets.is_empty() {
                     return;
+                }
+                // Paused for power: look again later, read nothing now.
+                if paused {
+                    wait = profile.interval(WATCH_MAX.max(first));
+                    continue;
                 }
                 let mut changed = false;
                 let mut failed = false;

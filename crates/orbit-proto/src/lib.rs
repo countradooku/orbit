@@ -15,6 +15,7 @@
 //! truncated on recovery.
 
 pub mod access;
+pub mod agent_prefs;
 pub mod agent_tools;
 pub mod automation;
 pub mod bots;
@@ -45,6 +46,7 @@ pub mod workflow;
 pub mod workspace;
 
 pub use access::READ_ONLY_REFUSAL;
+pub use agent_prefs::*;
 pub use agent_tools::*;
 pub use automation::*;
 pub use codec::{

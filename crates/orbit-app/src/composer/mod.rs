@@ -697,6 +697,9 @@ impl Composer {
     fn suggestions(&self, trigger: &Trigger, cx: &App) -> Vec<Suggestion> {
         let state = self.app.read(cx).state();
         let query = trigger.query.as_str();
+        // Skills hidden in Settings › Agents (and the thread's project).
+        let project = self.thread_id().and_then(|t| state.threads.get(&t)).and_then(|t| t.project).or(self.project);
+        let hidden = |c: &SlashCommand| state.agent_prefs.prefs.skill_hidden(project, &c.name);
         match trigger.kind {
             TriggerKind::Command => {
                 let mut items: Vec<Suggestion> = menu::rank_builtins(query, self.thread_id().is_some(), self.compaction(cx))
@@ -710,7 +713,7 @@ impl Composer {
                     items.extend(
                         menu::rank_commands(query, &listed, menu::MAX_ROWS)
                             .into_iter()
-                            .filter(|c| !Builtin::replaces(&c.name))
+                            .filter(|c| !Builtin::replaces(&c.name) && !hidden(c))
                             .map(Suggestion::Command),
                     );
                 }
@@ -742,6 +745,7 @@ impl Composer {
                 .map(|p| menu::rank_commands(query, &menu::skill_menu_commands(p), menu::MAX_ROWS))
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|c| !hidden(c))
                 .map(Suggestion::Command)
                 .collect(),
             TriggerKind::Mention => {
@@ -2039,7 +2043,10 @@ impl Render for Composer {
         let token_warning = theme.warning;
         let unresolved = self.unresolved_chips.clone();
         let this = cx.weak_entity();
-        let pill = self.model_picker.render_pill(&self.config, &self.app, window, cx);
+        let listed = self.picker_providers(cx);
+        let ultrathink_typed =
+            self.config.provider == ProviderKind::Claude && orbit_core::provider::claude::catalog::has_ultrathink_keyword(&self.input.read(cx).value());
+        let pill = self.model_picker.render_pill(&self.config, &self.app, listed, ultrathink_typed, window, cx);
         let composer_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         // The completion list floats over what is above the box (banners,
         // the end of the timeline) instead of pushing it up.

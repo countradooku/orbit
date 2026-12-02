@@ -79,8 +79,9 @@ pub fn add_dropped_folders(
 /// which apply before the host echoes them.
 pub fn new_thread_config(app: &Entity<crate::app_state::AppState>, project: Option<ProjectId>, cx: &App) -> ThreadConfig {
     let state = app.read(cx).state();
+    // The host's default model for new threads, else the last used.
     orbit_proto::new_thread_config(
-        &state.defaults,
+        state.agent_prefs.prefs.default_model.as_ref().unwrap_or(&state.defaults),
         project.and_then(|p| state.project_configs.get(&p)),
         project.and_then(|p| state.project_access.get(&p).copied()),
         crate::settings::get(cx).agents.default_access,

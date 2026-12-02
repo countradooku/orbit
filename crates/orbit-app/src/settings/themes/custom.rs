@@ -151,6 +151,40 @@ pub fn theme_from(name: &str, dark: bool, colors: &BTreeMap<&str, String>) -> Th
     theme
 }
 
+/// Gives `theme` the code colours of an imported VS Code theme (its
+/// `tokenColors`) and its editor page, so code reads as in VS Code.
+pub fn set_syntax(theme: &mut ThemeConfig, imported: &vscode::Imported) {
+    if imported.syntax.is_empty() {
+        return;
+    }
+    let mut syntax = sonic_rs::Object::new();
+    for (key, style) in &imported.syntax {
+        let mut entry = sonic_rs::Object::new();
+        entry.insert("color", style.color.as_str());
+        if style.italic {
+            entry.insert("font_style", "italic");
+        }
+        if style.bold {
+            entry.insert("font_weight", 700);
+        }
+        syntax.insert(key, entry);
+    }
+    let mut highlight = sonic_rs::Object::new();
+    if let Some((page, text)) = &imported.editor {
+        highlight.insert("editor.background", page.as_str());
+        highlight.insert("editor.foreground", text.as_str());
+    }
+    highlight.insert("syntax", syntax);
+    let Ok(mut value) = sonic_rs::to_value(&*theme) else { return };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("highlight", highlight);
+    }
+    match sonic_rs::from_value::<ThemeConfig>(&value) {
+        Ok(with) => *theme = with,
+        Err(e) => log::warn!("imported theme: its code colours don’t read ({e})"),
+    }
+}
+
 /// What an imported file was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportKind {
@@ -172,7 +206,9 @@ pub fn import(text: &str, taken: &dyn Fn(&str) -> bool) -> Result<(ThemeSet, Imp
         let name = unique_name(&imported.name, taken);
         let mut set = ThemeSet::default();
         set.name = name.clone().into();
-        set.themes = vec![theme_from(&name, imported.dark, &imported.colors)];
+        let mut theme = theme_from(&name, imported.dark, &imported.colors);
+        set_syntax(&mut theme, &imported);
+        set.themes = vec![theme];
         return Ok((set, ImportKind::VsCode));
     }
     if value.get("themes").is_some_and(|t| t.is_array()) {
@@ -304,5 +340,17 @@ mod tests {
         assert!(import("not json", &|_| false).is_err());
         assert!(import(r#"{"hello": 1}"#, &|_| false).is_err());
         assert!(import(r#"{"themes": []}"#, &|_| false).is_err());
+    }
+
+    #[test]
+    fn an_imported_vscode_theme_colours_code_with_its_tokens() {
+        let text = r##"{ "name": "tokens", "type": "dark",
+            "colors": { "editor.background": "#101820" },
+            "tokenColors": [ { "scope": "keyword", "settings": { "foreground": "#81a1c1", "fontStyle": "italic" } } ] }"##;
+        let (set, _) = import(text, &|_| false).unwrap();
+        let value = sonic_rs::to_value(&set.themes[0]).unwrap();
+        let keyword = &value["highlight"]["syntax"]["keyword"];
+        assert!(keyword["color"].as_str().unwrap().to_lowercase().starts_with("#81a1c1"), "{keyword:?}");
+        assert_eq!(keyword["font_style"].as_str(), Some("italic"));
     }
 }

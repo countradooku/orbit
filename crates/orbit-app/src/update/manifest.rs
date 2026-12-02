@@ -50,6 +50,11 @@ pub struct Manifest {
     pub notes: String,
     /// Downloads by platform key ([`platform_key`]).
     pub platforms: BTreeMap<String, Artifact>,
+    /// The newest data schema the release reads (its meta log version);
+    /// absent: no check. A release that can't read the data this build
+    /// wrote is never offered (T3 Code refuses such a channel switch too).
+    #[serde(default)]
+    pub schema: Option<u32>,
 }
 
 /// One platform's download.
@@ -104,6 +109,13 @@ pub fn evaluate(manifest: Manifest, channel: Channel, current: &str, platform: &
     if offered <= current {
         return Ok(Check::UpToDate);
     }
+    if let Some(schema) = manifest.schema
+        && schema < orbit_proto::legacy::META_VERSION
+    {
+        return Err(format!(
+            "Orbit {offered} reads an older data format than this version wrote, so it can’t be installed over it. Stay on this channel until a newer release."
+        ));
+    }
     let Some(artifact) = manifest.platforms.get(platform).cloned() else { return Ok(Check::UpToDate) };
     if artifact.sha256.len() != 64 || !artifact.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("The update information has a malformed checksum.".to_owned());
@@ -128,7 +140,7 @@ mod tests {
             "x86_64-pc-windows-msvc".to_owned(),
             Artifact { url: "https://example.test/a.zip".into(), sha256: "ab".repeat(32), size: Some(10), signature: "sig".into() },
         );
-        Manifest { version: version.into(), channel: None, pub_date: None, notes: "## Notes".into(), platforms }
+        Manifest { version: version.into(), channel: None, pub_date: None, notes: "## Notes".into(), platforms, schema: None }
     }
 
     #[test]
@@ -179,5 +191,15 @@ mod tests {
         assert_eq!(m.channel, Some(Channel::Beta));
         assert_eq!(m.platforms["aarch64-apple-darwin"].size, None);
         assert_eq!(platform_key("x86_64-unknown-linux-gnu", true), "x86_64-unknown-linux-gnu.appimage");
+    }
+
+    #[test]
+    fn a_release_that_cant_read_this_data_is_never_offered() {
+        let platform = "x86_64-pc-windows-msvc";
+        let older = Manifest { schema: Some(orbit_proto::legacy::META_VERSION - 1), ..manifest("9.0.0") };
+        let refused = evaluate(older, Channel::Stable, "1.0.0", platform).unwrap_err();
+        assert!(refused.contains("older data format"), "{refused}");
+        let same = Manifest { schema: Some(orbit_proto::legacy::META_VERSION), ..manifest("9.0.0") };
+        assert!(matches!(evaluate(same, Channel::Stable, "1.0.0", platform), Ok(Check::Available(_))));
     }
 }

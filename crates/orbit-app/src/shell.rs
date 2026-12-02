@@ -1842,7 +1842,9 @@ impl Workspace {
                             .tooltip_with_action("Scheduled and triggered runs", &GoAutomations, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(GoAutomations), cx)),
                     )
-                    .child({
+                    // Workflows are a Labs feature: shown once switched on,
+                    // or while the host has workflows.
+                    .when(workflows_shown(&self.app, cx), |el| el.child({
                         let needs = self.app.read(cx).state().workflows_needing_you();
                         Button::new("title-workflows")
                             .ghost()
@@ -1852,7 +1854,7 @@ impl Workspace {
                             .selected(self.route == Route::Workflows)
                             .tooltip_with_action("Durable multi-step runs", &crate::workflows::GoWorkflows, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::workflows::GoWorkflows), cx))
-                    })
+                    }))
                 })
                 .when(in_settings && !in_guide, |el| {
                     el.child(
@@ -2238,6 +2240,8 @@ impl Render for Workspace {
             // Push-to-talk ends on release wherever focus is, and Escape
             // cancels dictation into any field.
             .capture_key_up(crate::voice::key_up)
+            // Letting go of the quit shortcut before it is held long enough.
+            .capture_key_up(crate::quit_key::key_up)
             .capture_key_down(|event, _, cx| {
                 if event.keystroke.key == "escape" && crate::voice::active(cx).is_some_and(|d| d.read(cx).is_running(cx)) {
                     crate::voice::cancel(cx);
@@ -2251,11 +2255,19 @@ impl Render for Workspace {
             .children(self.render_mini_player(cx))
             .children(crate::snapshot::overlay(cx))
             .children(crate::voice::floating_pill(cx))
+            .children(crate::quit_key::overlay(cx))
     }
 }
 
 /// The mini player's size.
 const MINI_PLAYER: (f32, f32) = (360., 240.);
+
+/// Whether the title bar offers Workflows: Settings › General › Labs ›
+/// Workflows, or the host has workflow files or runs already.
+fn workflows_shown(app: &Entity<AppState>, cx: &App) -> bool {
+    let state = app.read(cx).state();
+    settings::get(cx).labs.workflows || !state.workflows.is_empty() || !state.workflow_runs.is_empty()
+}
 
 // ── Quitting ─────────────────────────────────────────────────────────────
 

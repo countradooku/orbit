@@ -235,6 +235,7 @@ pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
             .keywords(["voice", "dictation", "vocabulary", "dictionary", "words"])
             .disabled(none)
         }]),
+        crate::settings::agent_prefs::project_group(app, id, cx),
         SettingGroup::new().title("Worktree scripts").items([
             SettingItem::new(
                 "Setup",

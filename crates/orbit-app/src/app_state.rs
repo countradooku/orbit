@@ -137,6 +137,8 @@ struct Session {
     was_connected: bool,
     /// The last measured round trip (remote hosts).
     latency: Option<Duration>,
+    /// What this computer last told the host about its low-power mode.
+    client_low_power: Option<bool>,
     _pump: Task<()>,
     _ping: Option<Task<()>>,
 }
@@ -241,6 +243,7 @@ impl AppState {
             kept_terminals: HashMap::new(),
             was_connected: false,
             latency: None,
+            client_low_power: None,
             _pump: pump,
             _ping: ping,
         }
@@ -266,6 +269,22 @@ impl AppState {
                 }) else {
                     continue;
                 };
+                // A host that pauses its background work while a client is
+                // in low-power mode learns this computer's state.
+                let wants = this
+                    .read_with(cx, |this, _| this.find(serial).is_some_and(|s| s.state.agent_prefs.prefs.power.pause_when_client_low_power))
+                    .unwrap_or(false);
+                if wants {
+                    let low = cx.background_executor().spawn(async { orbit_core::power::read().low_power }).await;
+                    let _ = this.update(cx, |this, _| {
+                        if let Some(session) = this.find_mut(serial)
+                            && session.client_low_power != Some(low)
+                        {
+                            session.client_low_power = Some(low);
+                            session.backend.send(Command::AgentPrefs(AgentPrefsCommand::ClientLowPower { low }));
+                        }
+                    });
+                }
                 let started = Instant::now();
                 let answered = reply.await.is_ok_and(|r| r.is_ok());
                 let took = started.elapsed();

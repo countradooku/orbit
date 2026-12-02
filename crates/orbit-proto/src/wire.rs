@@ -97,6 +97,9 @@ pub struct Snapshot {
     pub project_setup: Vec<(ProjectId, ProjectSetup)>,
     /// The environment's defaults for its projects.
     pub project_defaults: Box<ProjectDefaults>,
+    /// Host-kept agent preferences (see [`crate::agent_prefs`]). Boxed
+    /// like `settings`.
+    pub agent_prefs: Box<crate::agent_prefs::AgentPrefsState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -218,6 +221,9 @@ pub enum Event {
     /// The environment's project defaults changed. Ephemeral; the latest
     /// value is in the snapshot.
     ProjectDefaults(Box<ProjectDefaults>),
+    /// The host's agent preferences changed, or background activity paused
+    /// or resumed. Ephemeral; the latest state is in the snapshot.
+    AgentPrefs(Box<crate::agent_prefs::AgentPrefsState>),
 }
 
 impl Event {
@@ -252,6 +258,7 @@ impl Event {
                 | Event::WorkflowDefs(_)
                 | Event::ProjectSetup { .. }
                 | Event::ProjectDefaults(_)
+                | Event::AgentPrefs(_)
         )
     }
 }
@@ -552,6 +559,11 @@ pub enum Command {
     /// Orbit's own tools for the agent (`orbit mcp` inside a thread); see
     /// [`crate::AgentToolCommand`]. Replies `Done` or `Text`.
     AgentTool(crate::agent_tools::AgentToolCommand),
+    /// Default and fallback models, model list preferences, MCP servers,
+    /// skills, per-project agents, power pauses and the host icon; see
+    /// [`crate::agent_prefs::AgentPrefsCommand`]. Replies
+    /// [`Reply::AgentPrefs`].
+    AgentPrefs(crate::agent_prefs::AgentPrefsCommand),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -857,6 +869,7 @@ pub enum Reply {
     MaintenanceRuns(Vec<MaintenanceRun>),
     Policy(Box<crate::policy::PolicyState>),
     Telemetry(crate::telemetry::TelemetryReply),
+    AgentPrefs(Box<crate::agent_prefs::AgentPrefsState>),
 }
 
 /// A local merge of a thread's branch, previewed or done.

@@ -63,6 +63,8 @@ mod tiles;
 mod undo;
 mod nav_history;
 mod search_files;
+mod quit_key;
+mod recovery;
 mod regions;
 mod row_layout;
 mod ui;
@@ -216,6 +218,17 @@ fn main() {
             }
             None => cx.quit(),
         });
+        // The shortcut first goes through its gesture (`quit_key`).
+        cx.on_action(|_: &actions::QuitShortcut, cx| match cx.active_window().or_else(|| cx.windows().first().copied()) {
+            Some(window) => {
+                let _ = window.update(cx, |_, window, cx| quit_key::pressed(window, cx));
+            }
+            None => cx.quit(),
+        });
+        cx.on_action(|_: &actions::HideApp, cx| cx.hide());
+        cx.on_action(|_: &actions::HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &actions::ShowAll, cx| cx.unhide_other_apps());
+        cx.on_action(|_: &actions::BringAllToFront, cx| cx.activate(true));
         // Orbit is one window. Windows quits when its last window closes;
         // macOS and Linux keep the process alive with nothing to show, so
         // quit there too (and shut the engine down via `on_app_quit`).
@@ -260,6 +273,10 @@ fn main() {
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", gpui_kit::SystemMenuType::Services),
                 MenuItem::separator(),
+                MenuItem::action("Hide Orbit", actions::HideApp),
+                MenuItem::action("Hide Others", actions::HideOthers),
+                MenuItem::action("Show All", actions::ShowAll),
+                MenuItem::separator(),
                 MenuItem::action("Quit Orbit", actions::Quit),
             ]),
             Menu::new("Edit").items([
@@ -285,6 +302,8 @@ fn main() {
             Menu::new("Window").items([
                 MenuItem::action("Minimize", actions::MinimizeWindow),
                 MenuItem::action("Zoom", actions::ZoomWindow),
+                MenuItem::separator(),
+                MenuItem::action("Bring All to Front", actions::BringAllToFront),
             ]),
             Menu::new("Help").items([
                 MenuItem::action("Keyboard Shortcuts", actions::ShowShortcuts),
@@ -294,13 +313,19 @@ fn main() {
                 MenuItem::action("Collect Diagnostics…", diagnostics::CollectDiagnostics),
             ]),
         ]);
+        // An engine that can't start opens the recovery window instead
+        // (`recovery`): why, and the ways out.
         let (connection, hosts, startup) = match starting.join() {
             Ok(Ok(started)) => started,
             Ok(Err(err)) => {
                 eprintln!("Orbit couldn’t start its engine: {err}");
-                std::process::exit(1);
+                recovery::open(err.to_string(), quit_data_dir.clone(), cx);
+                return;
             }
-            Err(_) => std::process::exit(1),
+            Err(_) => {
+                recovery::open("The startup thread stopped unexpectedly.".to_owned(), quit_data_dir.clone(), cx);
+                return;
+            }
         };
         let fallback = connection.fallback.clone();
         let endpoint = control_endpoint(&connection.backend, &startup.data_dir);

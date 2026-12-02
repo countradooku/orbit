@@ -98,6 +98,12 @@ pub fn open_about(window: &mut Window, cx: &mut App) {
                             }),
                     )
                     .child(
+                        Button::new("about-licences").ghost().small().label("Licences").on_click(|_, window, cx| {
+                            window.close_dialog(cx);
+                            super::licenses::open(window, cx);
+                        }),
+                    )
+                    .child(
                         Button::new("about-whats-new").ghost().small().label("What’s new").on_click(|_, window, cx| {
                             window.close_dialog(cx);
                             window.dispatch_action(Box::new(crate::update::ShowWhatsNew), cx);

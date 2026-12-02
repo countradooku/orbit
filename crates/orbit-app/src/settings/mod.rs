@@ -24,6 +24,7 @@
 //! ([`nav::PAGES`]); [`open_at`] opens Settings at a page, section or row.
 
 mod agent_editor;
+pub(crate) mod agent_prefs;
 mod agents;
 mod anatomy;
 mod appearance;
@@ -42,6 +43,7 @@ pub mod search;
 pub mod themes;
 mod view;
 mod telemetry;
+mod trace;
 mod thread_view;
 
 use std::path::{Path, PathBuf};
@@ -256,7 +258,7 @@ pub fn focus_search(window: &mut Window, cx: &mut App) {
 /// One page by its name in the navigation.
 fn build_page(title: &str, app: &Entity<AppState>, cx: &mut App) -> kit::SettingPage {
     let page = match title {
-        nav::GENERAL => pages::general(),
+        nav::GENERAL => pages::general(app),
         nav::APPEARANCE => appearance::page(cx),
         nav::CHAT => pages::chat(),
         nav::COMPOSER => pages::composer(cx),

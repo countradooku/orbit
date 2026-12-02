@@ -19,10 +19,10 @@ use super::{get, update};
 
 // ── Pages ────────────────────────────────────────────────────────────────
 
-pub(super) fn general() -> SettingPage {
+pub(super) fn general(app: &Entity<crate::app_state::AppState>) -> SettingPage {
     SettingPage::new(nav::GENERAL)
         .groups([
-            SettingGroup::new().title("New threads").item(
+            SettingGroup::new().title("New threads").items(super::agent_prefs::new_thread_items(app)).item(
                 SettingItem::new(
                     "Access",
                     choice(
@@ -83,7 +83,8 @@ pub(super) fn general() -> SettingPage {
                 )
                 .managed("activity")
                 .keywords(["battery", "power", "performance", "polling", "profile", "energy"]),
-            ]),
+            ])
+            .items(super::agent_prefs::power_items(app)),
             SettingGroup::new().title("Confirmations").items([
                 SettingItem::new(
                     "Confirm before deleting a thread",
@@ -121,7 +122,23 @@ pub(super) fn general() -> SettingPage {
                 )
                 .description("Asks when quitting would stop agents that are working. Agents the background host keeps running don’t count.")
                 .keywords(["quit", "close", "exit", "ctrl+q"]),
+                SettingItem::new(
+                    "Quit shortcut",
+                    SettingField::dropdown(
+                        crate::quit_key::QuitKey::ALL.into_iter().map(|k| (k.key().into(), k.label().into())).collect(),
+                        |cx| crate::prefs::get(cx).quit_key.key().into(),
+                        |v: SharedString, cx| crate::prefs::update(cx, |p| p.quit_key = crate::quit_key::QuitKey::from_key(&v)),
+                    )
+                    .default_value(SharedString::from(crate::quit_key::QuitKey::default().key())),
+                )
+                .description(if cfg!(target_os = "macos") {
+                    "What ⌘Q does: quit once held for a second, quit on a second press, or quit at once. Orbit › Quit Orbit always quits at once."
+                } else {
+                    "What Ctrl+Q does: quit once held for a second, quit on a second press, or quit at once."
+                })
+                .keywords(["quit", "hold", "double", "press", "ctrl+q", "cmd+q", "accident"]),
             ]),
+            labs_group(),
             crate::host::settings_group(),
         ])
         .groups(crate::display::settings_groups())
@@ -129,6 +146,26 @@ pub(super) fn general() -> SettingPage {
         .groups(crate::thread::browser::settings_groups())
         .groups(crate::snapshot::settings_groups())
         .group(crate::cli_install::settings_group())
+}
+
+/// Experimental features, off until switched on (T3 Code's Labs).
+fn labs_group() -> SettingGroup {
+    SettingGroup::new()
+        .title("Labs")
+        .description("Features still taking shape. Each is off until you switch it on.")
+        .items([
+            SettingItem::new("Workflows", switch(|s| s.labs.workflows, |s, v| s.labs.workflows = v, false))
+                .description("Durable runs of several steps that can ask you questions on the way, in the title bar beside Automations. Shown anyway while this host has workflows.")
+                .managed("labs.workflows")
+                .keywords(["labs", "experimental", "workflow", "pipeline"]),
+            SettingItem::new(
+                "Prompt suggestions",
+                SettingField::switch(|cx| crate::prefs::get(cx).suggest_prompts, |v, cx| crate::prefs::update(cx, |p| p.suggest_prompts = v))
+                    .default_value(false),
+            )
+            .description("After a turn, a guess at your next message shows greyed in the empty composer; Tab takes it. Each guess spends a little of the agent’s usage. The same switch as in Composer.")
+            .keywords(["labs", "experimental", "suggest", "next prompt", "autocomplete"]),
+        ])
 }
 
 pub(super) fn chat() -> SettingPage {
@@ -682,6 +719,7 @@ pub(super) fn data(cx: &App) -> SettingPage {
                 .keywords(["analytics", "tracking", "privacy"]),
         ),
         super::telemetry::group(),
+        super::trace::group(),
     ])
 }
 
@@ -699,6 +737,21 @@ pub(super) fn about(cx: &App) -> SettingPage {
             SettingItem::new("Protocol", static_value(format!("OWP/{PROTOCOL_VERSION}"))),
             SettingItem::new("Engine", static_value(engine)),
             SettingItem::new("Platform", static_value(platform)),
+            SettingItem::new(
+                "Open source licences",
+                SettingField::render(|_, _, _| {
+                    Button::new("about-licences")
+                        .outline()
+                        .small()
+                        .label("Show…")
+                        .on_click(|_, window, cx| crate::diagnostics::licenses::open(window, cx))
+                }),
+            )
+            .description("The crates Orbit is built from, with their licences and repositories.")
+            .keywords(["licence", "license", "open source", "credits", "third party", "attribution"]),
+            SettingItem::new("Privacy", SettingField::render(|_, _, _| div()))
+                .description(crate::diagnostics::licenses::PRIVACY)
+                .keywords(["privacy", "telemetry", "tracking", "data", "network"]),
         ]),
         crate::onboarding::help_settings_group(),
     ])

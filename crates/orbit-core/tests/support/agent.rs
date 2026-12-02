@@ -62,6 +62,7 @@ impl Fake {
             guard: Default::default(),
             tool_policy: Default::default(),
             models: Vec::new(),
+            disabled_skills: Vec::new(),
             mcp: Vec::new(),
         }
     }

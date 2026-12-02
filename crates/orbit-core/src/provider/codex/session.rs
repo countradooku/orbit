@@ -270,7 +270,7 @@ impl Session {
         };
         let (mut conn, mut lines) = match Connection::spawn_with(
             &binary,
-            &super::super::McpServer::codex_overrides(&self.spec.mcp),
+            &[super::super::McpServer::codex_overrides(&self.spec.mcp), super::super::codex_skill_overrides(&self.spec.disabled_skills)].concat(),
             &self.spec.cwd,
             &self.spec.env,
         ) {

@@ -44,6 +44,7 @@ fn make_update_fixture() {
     let manifest = super::manifest::Manifest {
         version: version.clone(),
         channel: None,
+        schema: Some(orbit_proto::legacy::META_VERSION),
         pub_date: Some("2026-11-25T12:00:00Z".into()),
         notes: format!(
             "## Orbit {version}\n\nA local test release.\n\n- **Faster startup**: the window opens before agents are probed.\n\

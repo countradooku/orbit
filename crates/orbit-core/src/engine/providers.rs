@@ -835,7 +835,7 @@ impl Orchestrator {
     /// Whether update checks nobody asked for run: the switch is on and
     /// the background activity profile allows them (not on battery saver).
     fn background_update_checks(&self) -> bool {
-        self.providers_extra.auto_checks && self.store.settings().activity.checks_updates()
+        self.providers_extra.auto_checks && self.store.settings().activity.checks_updates() && !self.background_paused()
     }
 
     fn check_updates(&mut self, force: bool) -> Outcome {

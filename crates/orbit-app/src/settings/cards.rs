@@ -333,6 +333,7 @@ pub(super) fn group(app: &Entity<AppState>, card: AgentCard, cx: &mut App) -> Se
     items.push(models(app, &id, dim));
     if card.instance.kind == ProviderKind::Claude {
         items.push(compaction(&card, dim));
+        items.push(super::agent_prefs::idle_compaction_item(app));
     }
     if let Some(var) = card.instance.kind.config_dir_env() {
         items.push(match card.origin {

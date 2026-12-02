@@ -130,6 +130,34 @@ impl RenderOnce for Banner {
 }
 
 /// Where the provider's own usage page is, for "Manage usage".
+/// How old (minutes) and how long (tokens) an idle Claude Code session is,
+/// when it is worth compacting before the next message: the mode is When
+/// you return, its cache (an hour) has expired, and its context is long.
+pub(super) fn stale_session(thread: &Thread, mode: IdleCompaction, now_ms: u64) -> Option<(u64, u64)> {
+    let age = now_ms.saturating_sub(thread.updated_ms);
+    let tokens = thread.usage.context_tokens;
+    let idle = thread.status == ThreadStatus::Idle && thread.turns > 0 && !thread.archived;
+    (mode == IdleCompaction::OnReturn
+        && idle
+        && thread.config.provider == ProviderKind::Claude
+        && tokens >= IDLE_COMPACTION_MIN_TOKENS
+        && age >= 60 * 60_000)
+        .then_some((age / 60_000, tokens))
+}
+
+/// `1234567` as `1,234,567`.
+fn group_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (ix, c) in digits.chars().enumerate() {
+        if ix > 0 && (digits.len() - ix).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub(super) fn usage_url(kind: ProviderKind) -> Option<&'static str> {
     match kind {
         ProviderKind::Claude => Some("https://claude.ai/settings/usage"),
@@ -286,6 +314,7 @@ impl Composer {
         out.extend(self.host_update_banner(cx));
         out.extend(self.balance_update_banner(cx));
         out.extend(self.clone_banners(cx));
+        out.extend(self.stale_session_banner(cx));
         out
     }
 
@@ -467,6 +496,37 @@ impl Composer {
             out.push(banner.into_any_element());
         }
         out
+    }
+
+    /// A long Claude Code session left idle past its cache (Settings ›
+    /// Agents › Idle compaction › When you return): compact it first.
+    fn stale_session_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let thread_id = self.thread_id()?;
+        let state = self.app.read(cx).state();
+        let thread = state.threads.get(&thread_id)?;
+        let (age_minutes, tokens) = stale_session(thread, state.agent_prefs.prefs.idle_compaction, now_ms())?;
+        if self.has_text {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let compact = Button::new("stale-session-compact")
+            .small()
+            .ghost()
+            .label("Compact first")
+            .tooltip("Sends /compact: the agent summarizes the conversation so far")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let command = Command::Send { thread: thread_id, text: "/compact".into(), attachments: vec![], steer: false };
+                this.app.update(cx, |app, cx| app.run(command, window, cx));
+            }))
+            .into_any_element();
+        let age = if age_minutes >= 60 { format!("{}h {}m", age_minutes / 60, age_minutes % 60) } else { format!("{age_minutes}m") };
+        Some(
+            Banner::new(SharedString::from(format!("stale-session-{}", thread_id.0)), Icon::new(Lucide::Hourglass), theme.info)
+                .title(format!("This session is {age} old and uses {} tokens", group_thousands(tokens)))
+                .detail("Its prompt cache has expired: compacting first makes the next message cheaper.")
+                .action(compact)
+                .into_any_element(),
+        )
     }
 
     fn fresh_session_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -665,6 +725,24 @@ mod tests {
         let clone = CloneState { id: 1, url: "https://github.com/o/r.git".into(), folder: "/code/r".into(), phase: ClonePhase::Failed("x".into()), stage: String::new(), percent: None, stalled: false };
         let request = retry_request(&clone);
         assert_eq!((request.source.as_str(), request.parent.as_str(), request.name.as_str()), ("https://github.com/o/r.git", "/code", "r"));
+    }
+
+    #[test]
+    fn a_long_idle_claude_session_offers_to_compact_on_return() {
+        let hour = 60 * 60_000;
+        let thread = Thread {
+            turns: 3,
+            updated_ms: 1_000,
+            usage: Usage { context_tokens: 250_000, ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(super::stale_session(&thread, IdleCompaction::OnReturn, 1_000 + 2 * hour), Some((120, 250_000)));
+        assert_eq!(super::stale_session(&thread, IdleCompaction::OnReturn, 1_000 + hour / 2), None, "the cache is still warm");
+        assert_eq!(super::stale_session(&thread, IdleCompaction::Off, 1_000 + 2 * hour), None);
+        let short = Thread { usage: Usage { context_tokens: 50_000, ..Default::default() }, ..thread.clone() };
+        assert_eq!(super::stale_session(&short, IdleCompaction::OnReturn, 1_000 + 2 * hour), None);
+        assert_eq!(super::group_thousands(1_234_567), "1,234,567");
+        assert_eq!(super::group_thousands(999), "999");
     }
 
     #[test]

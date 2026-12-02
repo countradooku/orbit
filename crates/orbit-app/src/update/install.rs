@@ -540,6 +540,27 @@ pub fn boot_guard(data_dir: &Path, version: &str) -> Boot {
     }
 }
 
+/// Whether the updater kept the version `version` replaced (it does until
+/// `version` has started properly once).
+pub fn previous_kept(data_dir: &Path, version: &str) -> bool {
+    read_json::<Pending>(&pending_path(data_dir)).is_some_and(|p| p.plan.to_version == version && p.plan.swaps.iter().all(|s| s.backup().exists()))
+}
+
+/// Puts back the version `version` replaced and starts it (the startup
+/// recovery window's Reinstall the last working version). The caller quits.
+pub fn reinstall_previous(data_dir: &Path, version: &str) -> Result<(), String> {
+    let path = pending_path(data_dir);
+    let Some(pending) = read_json::<Pending>(&path).filter(|p| p.plan.to_version == version) else {
+        return Err("No earlier version is kept on this computer.".to_owned());
+    };
+    restore_swaps(&pending.plan.swaps).map_err(|e| format!("Couldn’t put the earlier version back: {e}"))?;
+    let _ = fs::remove_file(&path);
+    let reason = format!("Orbit {version} couldn’t start, and you went back to {}.", pending.plan.from_version);
+    record_outcome(data_dir, &Outcome::RolledBack { from: pending.plan.from_version.clone(), to: version.to_owned(), reason });
+    spawn_detached(&pending.plan.relaunch, &pending.plan.args).map_err(|e| format!("The earlier version is back, but didn’t start: {e}"))?;
+    Ok(())
+}
+
 /// The new version started properly: keep it, and tidy up.
 pub fn mark_healthy(data_dir: &Path, version: &str) {
     let _ = fs::create_dir_all(updates_dir(data_dir));

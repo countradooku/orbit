@@ -41,6 +41,8 @@ pub struct ShellPrefs {
     pub window: Option<WindowPlace>,
     /// Ask before quitting while agents work.
     pub confirm_quit: bool,
+    /// What the quit shortcut does (hold, press twice, or at once).
+    pub quit_key: crate::quit_key::QuitKey,
     /// What the command palette picked lately and for which queries, to
     /// rank by (`crate::palette`).
     pub palette: crate::palette::PaletteMemory,
@@ -269,6 +271,7 @@ impl Default for ShellPrefs {
             display_server: Default::default(),
             window: None,
             confirm_quit: true,
+            quit_key: Default::default(),
             palette: crate::palette::PaletteMemory::default(),
             favourite_models: Vec::new(),
             sidebar_projects: Vec::new(),

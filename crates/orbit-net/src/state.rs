@@ -207,6 +207,9 @@ pub struct Changes {
     pub threads_state: bool,
     /// A workflow file or run changed.
     pub workflows: bool,
+    /// The host's agent preferences changed, or background activity paused
+    /// or resumed.
+    pub agent_prefs: bool,
 }
 
 impl Changes {
@@ -238,6 +241,7 @@ impl Changes {
             && self.git.is_empty()
             && self.runs.is_empty()
             && !self.quota
+            && !self.agent_prefs
             && !self.plugins
             && self.plugin_notices.is_empty()
             && self.clones.is_empty()
@@ -342,6 +346,8 @@ pub struct ClientState {
     pub project_setup: HashMap<ProjectId, ProjectSetup>,
     /// The environment's defaults for its projects.
     pub project_defaults: ProjectDefaults,
+    /// The host's agent preferences (see `orbit_proto::agent_prefs`).
+    pub agent_prefs: AgentPrefsState,
     /// The latest git status of each watched checkout.
     pub git: HashMap<WorkspaceRoot, GitSummary>,
     /// Run targets by thread and name, running or ended.
@@ -539,8 +545,9 @@ impl ClientState {
     }
 
     pub fn new_thread_config(&self, project: Option<ProjectId>) -> ThreadConfig {
+        // The host's default model for new threads, else the last used.
         orbit_proto::new_thread_config(
-            &self.defaults,
+            self.agent_prefs.prefs.default_model.as_ref().unwrap_or(&self.defaults),
             project.and_then(|p| self.project_configs.get(&p)),
             project.and_then(|p| self.project_access.get(&p).copied()),
             self.settings.agents.default_access,
@@ -692,6 +699,7 @@ impl ClientState {
                     self.project_access = snapshot.project_access.into_iter().collect();
                     self.project_setup = snapshot.project_setup.into_iter().collect();
                     self.project_defaults = *snapshot.project_defaults;
+                    self.agent_prefs = *snapshot.agent_prefs;
                     self.git = snapshot.git.into_iter().collect();
                     self.runs = snapshot.runs.into_iter().map(|r| ((r.thread, r.target.clone()), r)).collect();
                     self.quota = *snapshot.quota;
@@ -817,6 +825,10 @@ impl ClientState {
             Event::ProjectDefaults(defaults) => {
                 self.project_defaults = *defaults;
                 changes.project_configs = true;
+            }
+            Event::AgentPrefs(state) => {
+                self.agent_prefs = *state;
+                changes.agent_prefs = true;
             }
             Event::ProjectAccess { project, access } => {
                 match access {
@@ -1273,6 +1285,24 @@ mod tests {
         let changes = state.apply(events(vec![Event::ProjectAccess { project, access: None }]));
         assert!(changes.project_configs && changes.affects_shell());
         assert_eq!(state.new_thread_config(Some(project)).access, Access::Readonly, "back to the setting");
+    }
+
+    #[test]
+    fn the_hosts_default_model_comes_before_the_last_used_and_after_the_projects() {
+        let mut state = ClientState::default();
+        let project = ProjectId(1);
+        let snapshot = Snapshot { defaults: ThreadConfig { model: "last".into(), ..Default::default() }, ..Default::default() };
+        state.apply(vec![Update::Reset(Box::new(snapshot))]);
+        assert_eq!(state.new_thread_config(None).model, "last");
+        let host = ThreadConfig { provider: ProviderKind::Codex, model: "host".into(), ..Default::default() };
+        let prefs = AgentPrefsState { prefs: AgentPrefs { default_model: Some(host), ..Default::default() }, paused: None };
+        let changes = state.apply(events(vec![Event::AgentPrefs(Box::new(prefs))]));
+        assert!(changes.agent_prefs);
+        assert_eq!((state.new_thread_config(None).provider, state.new_thread_config(None).model.as_str()), (ProviderKind::Codex, "host"));
+        let own = ThreadConfig { model: "own".into(), ..Default::default() };
+        let config = ProjectConfig { default_config: Some(own), ..Default::default() };
+        state.apply(events(vec![Event::ProjectConfigChanged { project, config: Box::new(config) }]));
+        assert_eq!(state.new_thread_config(Some(project)).model, "own");
     }
 
     #[test]

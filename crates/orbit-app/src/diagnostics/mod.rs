@@ -7,6 +7,7 @@ mod about;
 pub mod build;
 mod bundle;
 mod crash;
+pub mod licenses;
 pub mod logging;
 pub mod processes;
 pub mod redact;

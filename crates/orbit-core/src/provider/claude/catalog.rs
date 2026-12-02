@@ -13,6 +13,12 @@ use serde::Deserialize;
 pub const OPT_EFFORT: &str = "effort";
 pub const OPT_FAST: &str = "fast";
 pub const OPT_THINKING: &str = "thinking";
+/// Claude Code's Ultracode: extra high effort with multi-agent workflow
+/// orchestration (its `ultracode` setting).
+pub const OPT_ULTRACODE: &str = "ultracode";
+/// The effort choice that asks for the most thinking by the prompt keyword
+/// (`Ultrathink:` before the message) instead of an effort level.
+pub const EFFORT_ULTRATHINK: &str = "ultrathink";
 /// The effort choice that leaves the level to Claude Code.
 pub const EFFORT_DEFAULT: &str = "default";
 
@@ -206,6 +212,12 @@ fn model_options(m: &Model) -> Vec<OptionDescriptor> {
             description: None,
             is_default: false,
         }));
+        choices.push(OptionChoice {
+            id: EFFORT_ULTRATHINK.to_owned(),
+            label: "Ultrathink".to_owned(),
+            description: Some("Thinks as long as it needs: each message starts with Ultrathink".to_owned()),
+            is_default: false,
+        });
         options.push(OptionDescriptor {
             id: OPT_EFFORT.to_owned(),
             label: "Effort".to_owned(),
@@ -219,6 +231,14 @@ fn model_options(m: &Model) -> Vec<OptionDescriptor> {
             label: "Thinking".to_owned(),
             description: Some("Let the model think before it answers".to_owned()),
             kind: OptionKind::Toggle { default: true },
+        });
+    }
+    if m.supported_effort_levels.iter().any(|l| l == "xhigh") {
+        options.push(OptionDescriptor {
+            id: OPT_ULTRACODE.to_owned(),
+            label: "Ultracode".to_owned(),
+            description: Some("Extra high effort with multi-agent workflow orchestration".to_owned()),
+            kind: OptionKind::Toggle { default: false },
         });
     }
     if m.supports_fast_mode {
@@ -273,7 +293,7 @@ pub fn option<'c>(config: &'c ThreadConfig, model: Option<&ModelInfo>, id: &str)
 /// The effort level to request, `None` for Claude Code's default.
 pub fn effort(config: &ThreadConfig, model: Option<&ModelInfo>) -> Option<String> {
     match option(config, model, OPT_EFFORT)? {
-        OptionSetting::Choice(c) if c != EFFORT_DEFAULT && !c.is_empty() => {
+        OptionSetting::Choice(c) if c != EFFORT_DEFAULT && c != EFFORT_ULTRATHINK && !c.is_empty() => {
             // Only levels the model reports, when the catalog is known.
             let valid = model.is_none_or(|m| {
                 m.options.iter().any(|o| match &o.kind {
@@ -285,6 +305,28 @@ pub fn effort(config: &ThreadConfig, model: Option<&ModelInfo>) -> Option<String
         }
         _ => None,
     }
+}
+
+/// Whether the chosen effort is Ultrathink.
+pub fn ultrathink(config: &ThreadConfig, model: Option<&ModelInfo>) -> bool {
+    matches!(option(config, model, OPT_EFFORT), Some(OptionSetting::Choice(c)) if c == EFFORT_ULTRATHINK)
+}
+
+/// Whether `text` asks for Ultrathink by its keyword anywhere in it.
+pub fn has_ultrathink_keyword(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.eq_ignore_ascii_case("ultrathink"))
+}
+
+/// The message as sent with Ultrathink chosen: `Ultrathink:` on a line
+/// before it, unless it already starts so or is a slash command (which a
+/// prefix would stop Claude Code from running).
+pub fn with_ultrathink(text: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = text.trim();
+    let command = trimmed.strip_prefix('/').is_some_and(|rest| rest.split_whitespace().next().is_some_and(|name| !name.contains('/')));
+    if trimmed.is_empty() || command || trimmed.starts_with("Ultrathink:") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(format!("Ultrathink:\n{trimmed}"))
 }
 
 pub fn toggle(config: &ThreadConfig, model: Option<&ModelInfo>, id: &str) -> Option<bool> {
@@ -315,13 +357,33 @@ mod tests {
         assert!(def.is_default);
         let OptionKind::Select { choices } = &def.options[0].kind else { panic!() };
         let ids: Vec<_> = choices.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, ["default", "low", "high", "xhigh"]);
+        assert_eq!(ids, ["default", "low", "high", "xhigh", "ultrathink"]);
         assert_eq!(choices[3].label, "Extra high");
-        assert_eq!(def.options[1].id, OPT_FAST);
+        assert_eq!(def.options[1].id, OPT_ULTRACODE, "offered where extra high is");
+        assert_eq!(def.options[2].id, OPT_FAST);
         let haiku = c.model("claude-haiku-4-5").unwrap();
         assert_eq!(haiku.options.len(), 1);
         assert_eq!(haiku.options[0].id, OPT_THINKING);
         assert_eq!(c.api_model(""), "claude-opus-5-5");
+    }
+
+    #[test]
+    fn ultrathink_is_a_prompt_prefix_not_an_effort_level() {
+        let resp: InitResponse = sonic_rs::from_str(INIT).unwrap();
+        let c = Catalog::from_init(&resp, None);
+        let config = ThreadConfig {
+            options: vec![OptionValue { id: OPT_EFFORT.into(), value: OptionSetting::Choice(EFFORT_ULTRATHINK.into()) }],
+            ..Default::default()
+        };
+        let model = c.model("");
+        assert_eq!(effort(&config, model), None, "no --effort: the keyword does it");
+        assert!(ultrathink(&config, model));
+        assert_eq!(with_ultrathink("  fix the bug "), "Ultrathink:\nfix the bug");
+        assert_eq!(with_ultrathink("Ultrathink:\nfix it"), "Ultrathink:\nfix it");
+        assert_eq!(with_ultrathink("/review 12"), "/review 12", "a slash command still runs");
+        assert_eq!(with_ultrathink("/usr/bin is odd"), "Ultrathink:\n/usr/bin is odd");
+        assert!(has_ultrathink_keyword("please ULTRATHINK about it"));
+        assert!(!has_ultrathink_keyword("ultrathinking"));
     }
 
     #[test]

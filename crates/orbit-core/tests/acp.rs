@@ -266,7 +266,7 @@ async fn a_team_members_orbit_tools_ride_on_its_session_only() {
         command: "/opt/orbit/orbit".into(),
         args: vec!["mcp".into()],
         env: vec![("ORBIT_THREAD".into(), "thr_42".into())],
-        config_file: None,
+        ..Default::default()
     }];
     let (session, rx) = fake.start(ProviderKind::Acp, spec);
     session.send(SessionInput::Prompt { uuid: "u1".into(), text: "plan it".into(), attachments: vec![], steer: false });

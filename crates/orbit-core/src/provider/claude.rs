@@ -136,6 +136,8 @@ pub fn permission_mode(config: &ThreadConfig) -> &'static str {
 struct SpawnKey {
     readonly: bool,
     thinking_off: bool,
+    /// Ultracode is a flag setting: switching it restarts with resume.
+    ultracode: bool,
 }
 
 /// What the running process was told, so only real changes are sent.
@@ -151,6 +153,7 @@ fn spawn_key(config: &ThreadConfig, model: Option<&ModelInfo>) -> SpawnKey {
     SpawnKey {
         readonly: config.access == Access::Readonly,
         thinking_off: catalog::toggle(config, model, catalog::OPT_THINKING) == Some(false),
+        ultracode: catalog::toggle(config, model, catalog::OPT_ULTRACODE) == Some(true),
     }
 }
 
@@ -304,12 +307,21 @@ impl Session {
             args.extend(["--effort".into(), effort]);
         }
         let fast = model.and_then(|m| catalog::toggle(config, Some(m), catalog::OPT_FAST)).unwrap_or(false);
-        let mut settings = Vec::new();
+        let mut settings: Vec<String> = Vec::new();
         if key.thinking_off {
-            settings.push(r#""alwaysThinkingEnabled":false"#);
+            settings.push(r#""alwaysThinkingEnabled":false"#.into());
         }
         if fast {
-            settings.push(r#""fastMode":true"#);
+            settings.push(r#""fastMode":true"#.into());
+        }
+        if key.ultracode {
+            settings.push(r#""ultracode":true"#.into());
+        }
+        // The flag-settings layer outranks the user's and project's files,
+        // so a skill switched off here is hidden from the model and the
+        // slash menu whatever they say.
+        if let Some(overrides) = super::claude_skill_overrides(&self.spec.disabled_skills) {
+            settings.push(overrides);
         }
         if !settings.is_empty() {
             args.extend(["--settings".into(), format!("{{{}}}", settings.join(","))]);
@@ -488,6 +500,9 @@ impl Session {
                 {
                     return Flow::Stop;
                 }
+                // Ultrathink is asked for by its keyword before the message.
+                let ultrathink = catalog::ultrathink(&self.spec.config, self.model_info().as_ref());
+                let text = if ultrathink { catalog::with_ultrathink(&text).into_owned() } else { text };
                 let line = user_message(&uuid, &text, &attachments, steer).await;
                 self.write(&line).await;
                 self.has_history = true;
@@ -805,6 +820,7 @@ mod tests {
             mcp: vec![],
             tool_policy: Default::default(),
             models: vec![custom],
+            disabled_skills: Vec::new(),
         };
         let (events, _rx) = crossfire::mpsc::unbounded_blocking();
         let mut session = Session::new(spec, events).unwrap();

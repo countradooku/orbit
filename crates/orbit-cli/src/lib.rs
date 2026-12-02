@@ -24,6 +24,7 @@ pub mod select;
 pub mod service;
 pub mod spec;
 pub mod teams;
+pub mod trace;
 pub mod usage;
 pub mod workflow;
 

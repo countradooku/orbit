@@ -597,7 +597,7 @@ impl Orchestrator {
     /// Starts the reads that are due, while a client is in front.
     fn usage_schedule(&mut self) {
         let now = Instant::now();
-        if !self.usage.settings.poll || !self.usage.front_until.is_some_and(|t| now < t) {
+        if !self.usage.settings.poll || !self.usage.front_until.is_some_and(|t| now < t) || self.background_paused() {
             return;
         }
         self.usage_schedule_sources();

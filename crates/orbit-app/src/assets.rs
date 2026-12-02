@@ -70,6 +70,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     PanelLeftOpen,
     // File previews: locked documents, audio, archives, saving, the viewer.
     Rewind, FastForward, Save, FileType, FileMusic, BookOpenText,
+    // Hosts: what a host is drawn as (Settings › Hosts › Icon).
+    Square, PcCase,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

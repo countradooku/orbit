@@ -62,6 +62,10 @@ pub struct SessionSpec {
     /// models, with the options the user gave them), so an adapter can
     /// send their options although the agent doesn't list them.
     pub models: Vec<ModelInfo>,
+    /// Skills (by name) the user switched off for this session's project:
+    /// adapters whose runtime can hide a skill pass them on (Claude Code's
+    /// `skillOverrides`, Codex's `skills.config`).
+    pub disabled_skills: Vec<String>,
 }
 
 type ToolCheck = dyn Fn(&RequestKind) -> Option<String> + Send + Sync;
@@ -97,34 +101,38 @@ impl std::fmt::Debug for ToolPolicy {
     }
 }
 
-/// A stdio MCP server to give one session.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An MCP server to give one session: a program the agent starts (stdio),
+/// or a server it reaches over HTTP (`url`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct McpServer {
     pub name: String,
     pub command: PathBuf,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Set for an HTTP server; `command`, `args` and `env` are then unused.
+    pub url: Option<String>,
+    /// An HTTP server's request headers.
+    pub headers: Vec<(String, String)>,
     /// For Claude Code, which takes the configuration as a file: where it
     /// was written.
     pub config_file: Option<PathBuf>,
 }
 
-impl McpServer {
-    fn json_env(&self, pairs: bool) -> String {
-        let items: Vec<String> = self
-            .env
-            .iter()
-            .map(|(k, v)| {
-                if pairs {
-                    format!("{{\"name\":{},\"value\":{}}}", json_str(k), json_str(v))
-                } else {
-                    format!("{}:{}", json_str(k), json_str(v))
-                }
-            })
-            .collect();
-        if pairs { format!("[{}]", items.join(",")) } else { format!("{{{}}}", items.join(",")) }
-    }
+fn json_map(items: &[(String, String)], pairs: bool) -> String {
+    let items: Vec<String> = items
+        .iter()
+        .map(|(k, v)| {
+            if pairs {
+                format!("{{\"name\":{},\"value\":{}}}", json_str(k), json_str(v))
+            } else {
+                format!("{}:{}", json_str(k), json_str(v))
+            }
+        })
+        .collect();
+    if pairs { format!("[{}]", items.join(",")) } else { format!("{{{}}}", items.join(",")) }
+}
 
+impl McpServer {
     fn json_args(&self) -> String {
         let args: Vec<String> = self.args.iter().map(|a| json_str(a)).collect();
         format!("[{}]", args.join(","))
@@ -134,14 +142,20 @@ impl McpServer {
     pub fn claude_config(servers: &[McpServer]) -> String {
         let entries: Vec<String> = servers
             .iter()
-            .map(|s| {
-                format!(
+            .map(|s| match &s.url {
+                Some(url) => format!(
+                    "{}:{{\"type\":\"http\",\"url\":{},\"headers\":{}}}",
+                    json_str(&s.name),
+                    json_str(url),
+                    json_map(&s.headers, false)
+                ),
+                None => format!(
                     "{}:{{\"type\":\"stdio\",\"command\":{},\"args\":{},\"env\":{}}}",
                     json_str(&s.name),
                     json_str(&s.command.display().to_string()),
                     s.json_args(),
-                    s.json_env(false)
-                )
+                    json_map(&s.env, false)
+                ),
             })
             .collect();
         format!("{{\"mcpServers\":{{{}}}}}", entries.join(","))
@@ -151,14 +165,20 @@ impl McpServer {
     pub fn acp_params(servers: &[McpServer]) -> String {
         let entries: Vec<String> = servers
             .iter()
-            .map(|s| {
-                format!(
+            .map(|s| match &s.url {
+                Some(url) => format!(
+                    "{{\"type\":\"http\",\"name\":{},\"url\":{},\"headers\":{}}}",
+                    json_str(&s.name),
+                    json_str(url),
+                    json_map(&s.headers, true)
+                ),
+                None => format!(
                     "{{\"name\":{},\"command\":{},\"args\":{},\"env\":{}}}",
                     json_str(&s.name),
                     json_str(&s.command.display().to_string()),
                     s.json_args(),
-                    s.json_env(true)
-                )
+                    json_map(&s.env, true)
+                ),
             })
             .collect();
         format!("[{}]", entries.join(","))
@@ -167,14 +187,24 @@ impl McpServer {
     /// Codex `-c` overrides that add the servers to its configuration.
     pub fn codex_overrides(servers: &[McpServer]) -> Vec<String> {
         let mut out = Vec::new();
+        let table = |items: &[(String, String)]| {
+            let items: Vec<String> = items.iter().map(|(k, v)| format!("{}={}", toml_key(k), toml_str(v))).collect();
+            format!("{{{}}}", items.join(","))
+        };
         for s in servers {
             let key = format!("mcp_servers.{}", s.name);
+            if let Some(url) = &s.url {
+                out.extend(["-c".to_owned(), format!("{key}.url={}", toml_str(url))]);
+                if !s.headers.is_empty() {
+                    out.extend(["-c".to_owned(), format!("{key}.http_headers={}", table(&s.headers))]);
+                }
+                continue;
+            }
             out.extend(["-c".to_owned(), format!("{key}.command={}", toml_str(&s.command.display().to_string()))]);
             let args: Vec<String> = s.args.iter().map(|a| toml_str(a)).collect();
             out.extend(["-c".to_owned(), format!("{key}.args=[{}]", args.join(","))]);
             if !s.env.is_empty() {
-                let env: Vec<String> = s.env.iter().map(|(k, v)| format!("{k}={}", toml_str(v))).collect();
-                out.extend(["-c".to_owned(), format!("{key}.env={{{}}}", env.join(","))]);
+                out.extend(["-c".to_owned(), format!("{key}.env={}", table(&s.env))]);
             }
         }
         out
@@ -184,19 +214,52 @@ impl McpServer {
     pub fn opencode_config(servers: &[McpServer]) -> String {
         let entries: Vec<String> = servers
             .iter()
-            .map(|s| {
-                let mut command = vec![json_str(&s.command.display().to_string())];
-                command.extend(s.args.iter().map(|a| json_str(a)));
-                format!(
-                    "{}:{{\"type\":\"local\",\"command\":[{}],\"environment\":{},\"enabled\":true}}",
+            .map(|s| match &s.url {
+                Some(url) => format!(
+                    "{}:{{\"type\":\"remote\",\"url\":{},\"headers\":{},\"enabled\":true}}",
                     json_str(&s.name),
-                    command.join(","),
-                    s.json_env(false)
-                )
+                    json_str(url),
+                    json_map(&s.headers, false)
+                ),
+                None => {
+                    let mut command = vec![json_str(&s.command.display().to_string())];
+                    command.extend(s.args.iter().map(|a| json_str(a)));
+                    format!(
+                        "{}:{{\"type\":\"local\",\"command\":[{}],\"environment\":{},\"enabled\":true}}",
+                        json_str(&s.name),
+                        command.join(","),
+                        json_map(&s.env, false)
+                    )
+                }
             })
             .collect();
         format!("{{\"mcp\":{{{}}}}}", entries.join(","))
     }
+}
+
+/// Claude Code's `"skillOverrides"` settings entry that switches `skills`
+/// off; `None` when there are none.
+pub fn claude_skill_overrides(skills: &[String]) -> Option<String> {
+    if skills.is_empty() {
+        return None;
+    }
+    let entries: Vec<String> = skills.iter().map(|s| format!("{}:\"off\"", json_str(s))).collect();
+    Some(format!("\"skillOverrides\":{{{}}}", entries.join(",")))
+}
+
+/// Codex `-c` overrides that switch `skills` off (its `skills.config`
+/// rules, read beside the user's `config.toml`).
+pub fn codex_skill_overrides(skills: &[String]) -> Vec<String> {
+    if skills.is_empty() {
+        return Vec::new();
+    }
+    let rules: Vec<String> = skills.iter().map(|s| format!("{{name={},enabled=false}}", toml_str(s))).collect();
+    vec!["-c".to_owned(), format!("skills.config=[{}]", rules.join(","))]
+}
+
+/// A TOML key: bare when it can be, else quoted.
+fn toml_key(k: &str) -> String {
+    if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') { k.to_owned() } else { toml_str(k) }
 }
 
 /// A JSON string literal.
@@ -231,7 +294,7 @@ mod mcp_tests {
             command: PathBuf::from(r"C:\Program Files\Orbit\orbit.exe"),
             args: vec!["mcp".into()],
             env: vec![("ORBIT_THREAD".into(), "thr_1".into())],
-            config_file: None,
+            ..Default::default()
         }
     }
 
@@ -249,6 +312,37 @@ mod mcp_tests {
         assert_eq!(codex[1], r#"mcp_servers.orbit.command="C:\\Program Files\\Orbit\\orbit.exe""#);
         assert_eq!(codex[3], r#"mcp_servers.orbit.args=["mcp"]"#);
         assert_eq!(codex[5], r#"mcp_servers.orbit.env={ORBIT_THREAD="thr_1"}"#);
+    }
+
+    #[test]
+    fn skills_are_switched_off_per_runtime() {
+        assert_eq!(claude_skill_overrides(&[]), None);
+        let claude = claude_skill_overrides(&["deploy".into(), "re\"view".into()]).unwrap();
+        let parsed: sonic_rs::Value = sonic_rs::from_str(&format!("{{{claude}}}")).unwrap();
+        assert_eq!(parsed["skillOverrides"]["deploy"].as_str(), Some("off"));
+        assert_eq!(parsed["skillOverrides"]["re\"view"].as_str(), Some("off"));
+        assert_eq!(codex_skill_overrides(&["deploy".into()]), ["-c", r#"skills.config=[{name="deploy",enabled=false}]"#]);
+    }
+
+    #[test]
+    fn http_servers_reach_every_runtime_with_their_headers() {
+        let s = [McpServer {
+            name: "linear".into(),
+            url: Some("https://mcp.linear.app/mcp".into()),
+            headers: vec![("Authorization".into(), "Bearer t0k".into())],
+            ..Default::default()
+        }];
+        let claude: sonic_rs::Value = sonic_rs::from_str(&McpServer::claude_config(&s)).unwrap();
+        assert_eq!(claude["mcpServers"]["linear"]["type"].as_str(), Some("http"));
+        assert_eq!(claude["mcpServers"]["linear"]["headers"]["Authorization"].as_str(), Some("Bearer t0k"));
+        let acp: sonic_rs::Value = sonic_rs::from_str(&McpServer::acp_params(&s)).unwrap();
+        assert_eq!(acp[0]["url"].as_str(), Some("https://mcp.linear.app/mcp"));
+        assert_eq!(acp[0]["headers"][0]["name"].as_str(), Some("Authorization"));
+        let opencode: sonic_rs::Value = sonic_rs::from_str(&McpServer::opencode_config(&s)).unwrap();
+        assert_eq!(opencode["mcp"]["linear"]["type"].as_str(), Some("remote"));
+        let codex = McpServer::codex_overrides(&s);
+        assert_eq!(codex[1], r#"mcp_servers.linear.url="https://mcp.linear.app/mcp""#);
+        assert_eq!(codex[3], r#"mcp_servers.linear.http_headers={Authorization="Bearer t0k"}"#);
     }
 }
 

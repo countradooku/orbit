@@ -6,7 +6,7 @@
 //! nothing.
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::h_flex;
+use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::HostMark;
@@ -58,12 +58,16 @@ pub fn title_item(app: &Entity<AppState>, cx: &App) -> Option<AnyElement> {
     let theme = cx.theme();
     let art = artwork(&name);
     let color = hsla(art.hue, 0.62, if theme.is_dark() { 0.62 } else { 0.45 }, 1.);
-    let pattern = (mark == HostMark::Artwork).then(|| {
-        div().flex().flex_col().gap(px(1.)).children(art.cells.iter().map(|row| {
+    // An icon chosen for the host (Settings › Hosts › Icon) stands in for
+    // the artwork.
+    let icon = app.read(cx).state().agent_prefs.prefs.host_icon;
+    let pattern = (mark == HostMark::Artwork).then(|| match icon {
+        Some(icon) => gpui_kit::component::Icon::new(crate::settings::agent_prefs::host_icon(icon)).xsmall().text_color(color).into_any_element(),
+        None => div().flex().flex_col().gap(px(1.)).children(art.cells.iter().map(|row| {
             div().flex().gap(px(1.)).children(
                 row.iter().map(|on| div().size(px(3.)).rounded(px(0.5)).when(*on, |el| el.bg(color))),
             )
-        }))
+        })).into_any_element(),
     });
     Some(
         h_flex()

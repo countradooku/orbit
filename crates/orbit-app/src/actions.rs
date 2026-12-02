@@ -142,6 +142,15 @@ gpui_kit::actions!(
         MinimizeWindow,
         ZoomWindow,
         ToggleFullScreen,
+        /// The quit shortcut: quits through the gesture Settings › General
+        /// picks (hold, press twice, or at once; [`crate::quit_key`]).
+        QuitShortcut,
+        /// macOS: Hide Orbit, Hide Others, Show All, and Bring All to Front,
+        /// as the app and Window menus offer them.
+        HideApp,
+        HideOthers,
+        ShowAll,
+        BringAllToFront,
     ]
 );
 
@@ -230,7 +239,7 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("mod-l", FocusComposer, IN_WORKSPACE),
         bind("ctrl-`", ToggleTerminal, None),
         bind("mod-j", ToggleTerminal, IN_WORKSPACE),
-        bind("mod-q", Quit, None),
+        bind("mod-q", QuitShortcut, None),
         bind("mod-+", ZoomIn, None),
         bind("mod-=", ZoomIn, None),
         bind("mod--", ZoomOut, None),
@@ -312,6 +321,11 @@ pub fn defaults() -> Vec<DefaultBinding> {
     }
     for (index, keys) in JUMPS.into_iter().enumerate() {
         out.push(bind(keys, JumpToThread { index }, IN_WORKSPACE));
+    }
+    // The standard macOS keys of the app menu's Hide items.
+    if cfg!(target_os = "macos") {
+        out.push(bind("cmd-h", HideApp, None));
+        out.push(bind("cmd-alt-h", HideOthers, None));
     }
     out
 }

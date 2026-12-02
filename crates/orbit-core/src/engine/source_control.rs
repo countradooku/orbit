@@ -129,7 +129,9 @@ impl Orchestrator {
                     if !enabled {
                         o.forge.fetching = false;
                     }
-                    (enabled, fetch_interval(secs), o.fetch_roots())
+                    // Paused for power: nothing is fetched this round.
+                    let roots = if o.background_paused() { Vec::new() } else { o.fetch_roots() };
+                    (enabled, fetch_interval(secs), roots)
                 })
                 .await
                 else {
