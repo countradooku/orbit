@@ -70,7 +70,7 @@ impl Composer {
             return; // our own save coming back
         }
         let local = self.current_draft(cx);
-        let unsaved_edits = !local.same_content(&self.saved) || self.save_task.is_some();
+        let unsaved_edits = !local.same_content(&self.saved) || self.save_task.is_some() || self.citation_edit.is_some();
         if unsaved_edits || self.input_focused(window, cx) {
             return;
         }

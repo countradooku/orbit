@@ -462,6 +462,12 @@ impl Drop for FolderLock {
     }
 }
 
+/// The key a blob is stored under: the hex BLAKE3 of its bytes. A client
+/// can know an attachment's hash before the host answers.
+pub fn blob_hash(data: &[u8]) -> String {
+    blake3::hash(data).to_hex().to_string()
+}
+
 /// All durable state of one engine.
 pub struct Store {
     _lock: FolderLock,
@@ -897,7 +903,7 @@ impl Store {
     /// [`put_blob`](Self::put_blob) for background tasks that hold only the
     /// data directory.
     pub fn put_blob_in(dir: &Path, name: String, mime: String, data: &[u8]) -> io::Result<Attachment> {
-        let hash = blake3::hash(data).to_hex().to_string();
+        let hash = blob_hash(data);
         let path = dir.join("blobs").join(&hash[..2]).join(&hash);
         if !path.exists() {
             crate::private_fs::create_dir_all(path.parent().unwrap())?;
