@@ -154,19 +154,18 @@ impl HostBrowserView {
     }
 
     /// A window position as the page's CSS pixels.
-    fn page_point(&self, position: Point<Pixels>, window: &Window) -> Option<(i32, i32)> {
+    fn page_point(&self, position: Point<Pixels>) -> Option<(i32, i32)> {
         let bounds = self.bounds.get()?;
         let (_, frame) = self.frame.as_ref()?;
         let point = (f32::from(position.x - bounds.origin.x), f32::from(position.y - bounds.origin.y));
         let area = (f32::from(bounds.size.width), f32::from(bounds.size.height));
         let (x, y) = crate::devices::fit_point(point, area, (frame.width, frame.height))?;
         let scale = f32::from(self.sent_size.2) / 100.;
-        let _ = window;
         Some(((x as f32 / scale) as i32, (y as f32 / scale) as i32))
     }
 
-    fn mouse(&self, kind: MouseKind, position: Point<Pixels>, button: PointerButton, clicks: usize, modifiers: &Modifiers, window: &Window, cx: &mut Context<Self>) {
-        let Some((x, y)) = self.page_point(position, window) else { return };
+    fn mouse(&self, kind: MouseKind, position: Point<Pixels>, button: PointerButton, clicks: usize, modifiers: &Modifiers, cx: &mut Context<Self>) {
+        let Some((x, y)) = self.page_point(position) else { return };
         let modifiers = modifier_bits(modifiers);
         self.input(HostBrowserInput::Mouse { kind, x, y, button, clicks: clicks.min(3) as u8, modifiers }, cx);
     }
@@ -272,23 +271,23 @@ impl Render for HostBrowserView {
             .child(screen)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, window, cx| {
                 window.focus(&this.focus, cx);
-                this.mouse(MouseKind::Press, e.position, button(e.button), e.click_count, &e.modifiers, window, cx);
+                this.mouse(MouseKind::Press, e.position, button(e.button), e.click_count, &e.modifiers, cx);
             }))
-            .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, window, cx| {
-                this.mouse(MouseKind::Press, e.position, button(e.button), e.click_count, &e.modifiers, window, cx);
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                this.mouse(MouseKind::Press, e.position, button(e.button), e.click_count, &e.modifiers, cx);
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, e: &MouseUpEvent, window, cx| {
-                this.mouse(MouseKind::Release, e.position, button(e.button), e.click_count, &e.modifiers, window, cx);
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, e: &MouseUpEvent, _, cx| {
+                this.mouse(MouseKind::Release, e.position, button(e.button), e.click_count, &e.modifiers, cx);
             }))
-            .on_mouse_up(MouseButton::Right, cx.listener(|this, e: &MouseUpEvent, window, cx| {
-                this.mouse(MouseKind::Release, e.position, button(e.button), e.click_count, &e.modifiers, window, cx);
+            .on_mouse_up(MouseButton::Right, cx.listener(|this, e: &MouseUpEvent, _, cx| {
+                this.mouse(MouseKind::Release, e.position, button(e.button), e.click_count, &e.modifiers, cx);
             }))
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 let pressed = e.pressed_button.map(button).unwrap_or(PointerButton::None);
-                this.mouse(MouseKind::Move, e.position, pressed, 0, &e.modifiers, window, cx);
+                this.mouse(MouseKind::Move, e.position, pressed, 0, &e.modifiers, cx);
             }))
-            .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| {
-                let Some((x, y)) = this.page_point(e.position, window) else { return };
+            .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
+                let Some((x, y)) = this.page_point(e.position) else { return };
                 let (dx, dy) = wheel_delta(e.delta);
                 this.input(HostBrowserInput::Wheel { x, y, dx, dy, modifiers: modifier_bits(&e.modifiers) }, cx);
             }))

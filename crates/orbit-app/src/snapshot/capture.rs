@@ -14,8 +14,8 @@
 //!   then its screenshot action), GNOME (`gnome-screenshot -w`), KDE Plasma (`spectacle -a`)
 //!   and X11 (`xdotool` + `import`). Each says what to install when its tool
 //!   is missing. Its text, when asked, from the AT-SPI tree of the active
-//!   window (Python's `gi` bindings to `libatspi`, which GNOME and KDE
-//!   Plasma install; without them the capture has no text).
+//!   window (Python's `gi` bindings to `libatspi`: `python3-gi` and the Atspi
+//!   typelib, which GNOME usually has; without them the capture has no text).
 //!
 //! All of this is slow (a process or two): call it off the UI thread.
 
