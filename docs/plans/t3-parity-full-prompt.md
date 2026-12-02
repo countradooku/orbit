@@ -12,7 +12,7 @@ Orbit is a native Rust/GPUI (gpui-kit) desktop app for running coding agents. T3
 
 1. Bring every Missing and Partial row in `docs/PARITY.md` to **Done**. The only exception is a row on the "deliberately different" list below. Such a row ends with a written reason, never silently.
 2. Turn every N/A row into an Orbit-native equivalent. N/A rows are tied to T3's hosted cloud or to the mobile app. Each one gets a self-hostable or peer-to-peer equivalent, or a written "deliberately different" reason.
-3. Build **native mobile apps**: SwiftUI for iOS and iPadOS, and Jetpack Compose for Android. Don't use React Native, Flutter, Kotlin Multiplatform UI or a web view. They share one Rust client core through UniFFI (see "Mobile track").
+3. Build **native mobile apps**: SwiftUI for iOS and iPadOS, and Jetpack Compose for Android. Don't use React Native, Flutter, Kotlin Multiplatform UI or a web view. They share one Rust client core through BoltFFI (see "Mobile track").
 4. Don't regress anything on the "Keep" list at the end.
 
 ### Ground rules
@@ -407,10 +407,10 @@ T3's mobile app is a remote-only client (Expo, React Native) with native modules
 
 ### Architecture (decided; don't re-litigate)
 
-- **`crates/orbit-mobile`:** a Rust library exposing a client API with **UniFFI** (proc-macro mode), built as a static library or XCFramework for iOS and an `.so` per ABI for Android (`cargo-ndk`).
+- **`crates/orbit-mobile`:** a Rust library exposing a client API with **BoltFFI** (`#[data]` / `#[export]`, `boltffi pack apple` and `boltffi pack android`; it replaced UniFFI on 2026-12-02 because it passes primitives and plain structs without serializing them), built as a static library or XCFramework for iOS and an `.so` per ABI for Android (`cargo-ndk`).
   - It wraps `orbit-net`'s client, the transport (WebSocket plus the WP10 Noise layer), `orbit-proto`, and `ClientState` (`crates/orbit-net/src/state.rs`).
   - The wire format is `wincode` (`orbit-proto/src/codec.rs`), so it must never be reimplemented in Swift or Kotlin. Only the Rust core speaks the protocol.
-  - The API is coarse and UI-shaped: observable snapshots (thread list, timeline window, composer state, requests) delivered as diffs through a UniFFI callback interface, plus command methods. Don't expose about a hundred fine-grained types.
+  - The API is coarse and UI-shaped: observable snapshots (thread list, timeline window, composer state, requests) delivered as diffs through BoltFFI streams (async sequences in Swift, Flows in Kotlin), plus command methods. Don't expose about a hundred fine-grained types.
   - **`orbit-net` must build without GPUI.** Check that it does, and split out any GPUI dependency so the mobile core doesn't pull it in.
   - The core keeps a small encrypted on-device cache (SQLite) so the app starts on the last-known state with no connection.
 - **iOS / iPadOS (`apps/ios`):** Swift 6, SwiftUI, iOS 17+, Observation framework.
@@ -427,7 +427,7 @@ T3's mobile app is a remote-only client (Expo, React Native) with native modules
 
 ### M0: Core and transport (after WP0; blocks M1–M7)
 
-- Build `orbit-mobile` with: connect, pair (code + nonce + six digits, then a token), reconnect with back-off, ping, host switching, a cached snapshot, and the thread list and timeline windows as UniFFI-observable state.
+- Build `orbit-mobile` with: connect, pair (code + nonce + six digits, then a token), reconnect with back-off, ping, host switching, a cached snapshot, and the thread list and timeline windows as observable state (BoltFFI streams).
 - Rust tests against a real `orbitd` in-process, as `crates/orbitd/tests/remote.rs` does.
 - The encrypted transport from WP10 is required before M2 merges.
 
