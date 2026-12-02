@@ -189,6 +189,25 @@ pub(super) fn composer(cx: &App) -> SettingPage {
             .keywords(["steer", "queue", "follow-up"]),
         ]),
     )
+    .group(
+        SettingGroup::new().title("Writing").items([
+            // This computer's choice (`ShellPrefs`).
+            SettingItem::new(
+                "Markdown editing",
+                SettingField::switch(
+                    |cx| crate::prefs::get(cx).markdown_editing,
+                    |v, cx| crate::prefs::update(cx, |p| p.markdown_editing = v),
+                )
+                .default_value(true),
+            )
+            .description(
+                "Lists continue on a new line and nest with Tab, Backspace after a marker removes it, a code fence \
+                 offers languages and closes itself, and code keeps its indent. The message stays Markdown, as the \
+                 agent reads it. Off, the composer is a plain text box.",
+            )
+            .keywords(["markdown", "rich text", "lists", "bullets", "code block", "fence", "formatting"]),
+        ]),
+    )
 }
 
 pub(super) fn notifications() -> SettingPage {

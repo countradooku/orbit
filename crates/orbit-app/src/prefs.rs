@@ -66,6 +66,10 @@ pub struct ShellPrefs {
     /// What renders the preview browser's pages (`crate::thread::browser`):
     /// it depends on what is installed here.
     pub preview_engine: crate::thread::browser::PreviewEngine,
+    /// The composer helps write Markdown (Settings › Composer): lists
+    /// continue and nest, code blocks indent and close, a fence offers
+    /// languages (`crate::composer` `markdown`). Off, it is a plain text box.
+    pub markdown_editing: bool,
 }
 
 impl ShellPrefs {
@@ -153,6 +157,7 @@ impl Default for ShellPrefs {
             wrap_code: true,
             url_scheme_offered: false,
             preview_engine: Default::default(),
+            markdown_editing: true,
         }
     }
 }

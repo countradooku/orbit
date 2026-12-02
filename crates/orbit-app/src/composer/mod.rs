@@ -28,6 +28,7 @@ mod debug;
 mod drafts;
 mod history;
 mod images;
+mod markdown;
 mod menu;
 mod model_picker;
 mod queue;
@@ -43,8 +44,8 @@ use gpui_kit::component::attachment::{
 };
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _, Toggle};
 use gpui_kit::component::input::{
-    Enter as InputEnter, Escape as InputEscape, IndentInline, InlineToken, InputContent, InputEvent, InputToken, MoveDown,
-    MoveUp, Textarea, TextareaState,
+    Backspace as InputBackspace, Enter as InputEnter, Escape as InputEscape, IndentInline, InlineToken, InputContent,
+    InputEvent, InputToken, MoveDown, MoveUp, OutdentInline, Textarea, TextareaState,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
@@ -524,6 +525,12 @@ impl Composer {
         let selection_empty = input.selected_range().is_empty();
         let in_token = input.tokens().iter().any(|t| t.range().start < caret && caret <= t.range().end);
         let trigger = trigger::active_trigger(text, caret).filter(|_| selection_empty && !in_token);
+        // A code fence being opened offers languages.
+        let markdown_editing = crate::prefs::get(cx).markdown_editing;
+        let trigger = trigger.or_else(|| {
+            let (query, range) = markdown::fence_at(text, caret).filter(|_| selection_empty && markdown_editing)?;
+            Some(Trigger { kind: TriggerKind::Fence, range, query })
+        });
         let Some(trigger) = trigger else {
             self.completion = None;
             self.dismissed = None;
@@ -574,6 +581,15 @@ impl Composer {
                 items.truncate(menu::MAX_ROWS);
                 items
             }
+            // A bare fence offers "no language" first, so Enter on it just
+            // opens the block.
+            TriggerKind::Fence => query
+                .is_empty()
+                .then_some("")
+                .into_iter()
+                .chain(markdown::rank_languages(query, menu::MAX_ROWS - 1))
+                .map(Suggestion::Language)
+                .collect(),
             TriggerKind::Skill => state
                 .provider_for(&self.config)
                 .map(|p| menu::rank_commands(query, &p.slash_commands, menu::MAX_ROWS))
@@ -664,6 +680,11 @@ impl Composer {
             Suggestion::Link(link) => {
                 self.replace_range(range, "", window, cx);
                 self.add_context(ContextChip::Link(link), window, cx);
+            }
+            Suggestion::Language(language) => {
+                let text = self.input.read(cx).value();
+                let edit = markdown::fence_for(&text[range.clone()], language, range.start);
+                self.apply_edit(edit, window, cx);
             }
             Suggestion::Command(command) if completion.trigger.kind == TriggerKind::Command => {
                 self.replace_range(range, &format!("/{} ", command.name), window, cx);
@@ -823,18 +844,80 @@ impl Composer {
         }
     }
 
-    fn on_enter_action(&mut self, _: &InputEnter, window: &mut Window, cx: &mut Context<Self>) {
-        if self.input_focused(window, cx) && self.has_menu() {
+    fn on_enter_action(&mut self, action: &InputEnter, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.input_focused(window, cx) {
+            return;
+        }
+        if self.has_menu() {
             self.accept_completion(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // A new line (not a send) in Markdown: lists continue, code indents.
+        let text = self.input.read(cx).value();
+        let submit = settings::get(cx).composer.submit;
+        let new_line = !action.secondary && (action.shift || send::needs_modifier(submit, &text));
+        if new_line && self.markdown_edit(markdown::on_newline, window, cx) {
             cx.stop_propagation();
         }
     }
 
     fn on_tab(&mut self, _: &IndentInline, window: &mut Window, cx: &mut Context<Self>) {
-        if self.input_focused(window, cx) && self.has_menu() {
+        if !self.input_focused(window, cx) {
+            return;
+        }
+        if self.has_menu() {
             self.accept_completion(window, cx);
             cx.stop_propagation();
+            return;
         }
+        if self.markdown_edit(|text, caret| markdown::on_tab(text, caret, false), window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_outdent(&mut self, _: &OutdentInline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_focused(window, cx) && self.markdown_edit(|text, caret| markdown::on_tab(text, caret, true), window, cx)
+        {
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_backspace(&mut self, _: &InputBackspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_focused(window, cx) && self.markdown_edit(markdown::on_backspace, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Runs a Markdown helper at the caret (nothing selected, Markdown
+    /// editing on) and applies what it returns. Returns whether it did
+    /// something, so the key's own action should not run.
+    fn markdown_edit(
+        &mut self,
+        helper: impl FnOnce(&str, usize) -> Option<markdown::Edit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !crate::prefs::get(cx).markdown_editing {
+            return false;
+        }
+        let input = self.input.read(cx);
+        if !input.selected_range().is_empty() {
+            return false;
+        }
+        let text = input.value();
+        let Some(edit) = helper(&text, input.cursor()) else { return false };
+        self.apply_edit(edit, window, cx);
+        true
+    }
+
+    fn apply_edit(&mut self, edit: markdown::Edit, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            input.set_selected_range(edit.range, cx);
+            input.replace(edit.text, window, cx);
+            input.set_selected_range(edit.caret..edit.caret, cx);
+        });
+        self.on_text_changed(cx);
     }
 
     fn on_escape(&mut self, _: &InputEscape, window: &mut Window, cx: &mut Context<Self>) {
@@ -1077,6 +1160,9 @@ impl Composer {
                     _ => format!("No skills match “{}”", completion.trigger.query).into(),
                 },
                 TriggerKind::Command => return None,
+                TriggerKind::Fence => {
+                    format!("No language matches “{}”; Esc keeps what you typed", completion.trigger.query).into()
+                }
             })
         } else {
             None
@@ -1090,6 +1176,7 @@ impl Composer {
                 Suggestion::Thread { .. } => "Threads",
                 Suggestion::Link(_) => "Pull requests and issues",
                 Suggestion::Command(_) | Suggestion::Builtin(_) => "Commands",
+                Suggestion::Language(_) => "Languages",
             };
             if completion.trigger.kind == TriggerKind::Mention && previous_section != Some(section) {
                 list = list.child(
@@ -1220,6 +1307,12 @@ impl Composer {
                     })
                     .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(command.description.clone()))
             }
+            Suggestion::Language(language) => row
+                .child(Icon::new(Lucide::SquareCode).xsmall().text_color(muted))
+                .when(language.is_empty(), |el| el.child(div().flex_1().child("No language")))
+                .when(!language.is_empty(), |el| {
+                    el.child(div().flex_1().font_family(theme.mono_font_family.clone()).child(*language))
+                }),
             Suggestion::Builtin(builtin) => row
                 .child(Icon::new(Lucide::Orbit).xsmall().text_color(muted))
                 .child(div().flex_none().font_family(theme.mono_font_family.clone()).child(format!("/{}", builtin.name())))
@@ -1626,6 +1719,8 @@ impl Render for Composer {
             .capture_action(cx.listener(Self::on_move_down))
             .capture_action(cx.listener(Self::on_enter_action))
             .capture_action(cx.listener(Self::on_tab))
+            .capture_action(cx.listener(Self::on_outdent))
+            .capture_action(cx.listener(Self::on_backspace))
             .capture_action(cx.listener(Self::on_escape))
             .on_action(cx.listener(Self::on_paste_as_text))
             .on_action(cx.listener(Self::on_edit_last_queued))

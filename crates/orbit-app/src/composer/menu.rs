@@ -28,6 +28,8 @@ pub enum Suggestion {
     Command(SlashCommand),
     /// Orbit's own commands.
     Builtin(Builtin),
+    /// A code block's language, from the fence picker.
+    Language(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

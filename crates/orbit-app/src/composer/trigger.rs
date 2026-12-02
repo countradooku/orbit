@@ -14,6 +14,9 @@ pub enum TriggerKind {
     Skill,
     /// `/name` at the very start of the message: a command.
     Command,
+    /// ```` ```lang ```` on a line of its own: a code block's language
+    /// (`markdown::fence_at`).
+    Fence,
 }
 
 /// The word being completed.
