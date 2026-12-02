@@ -24,6 +24,7 @@
 
 mod attach;
 mod banner;
+mod chips;
 mod debug;
 mod drafts;
 mod history;
@@ -193,6 +194,9 @@ pub struct Composer {
     file_search: u64,
     /// The latest file results, shown while a newer search runs.
     files: Vec<FileMatch>,
+    /// Pasted chips (token ids) that did not resolve in this draft: drawn
+    /// dashed (`chips.rs`).
+    unresolved_chips: std::collections::HashSet<SharedString>,
     recall: Recall,
     /// The last draft handed to the host.
     saved: Draft,
@@ -317,6 +321,7 @@ impl Composer {
             dismissed: None,
             file_search: 0,
             files: Vec::new(),
+            unresolved_chips: Default::default(),
             recall: Recall::default(),
             saved: Draft::default(),
             save_task: None,
@@ -480,6 +485,7 @@ impl Composer {
 
     /// Sets the text, showing `@` mentions as tokens, caret at the end.
     fn replace_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.unresolved_chips.clear();
         let mut content = InputContent::new(text.to_owned());
         for range in trigger::mention_ranges(text) {
             let mention = &text[range.clone()];
@@ -706,6 +712,8 @@ impl Composer {
     /// Replaces `range` with a token and a space after it.
     fn insert_token(&mut self, range: std::ops::Range<usize>, token: InlineToken, window: &mut Window, cx: &mut Context<Self>) {
         let plain = token.text().to_string();
+        // Picked from this draft's own list: it resolves.
+        self.unresolved_chips.remove(token.id());
         self.input.update(cx, |input, cx| {
             if input.replace_range_with_token(range.clone(), token, window, cx).is_ok() {
                 input.insert(" ", window, cx);
@@ -1553,6 +1561,7 @@ impl Render for Composer {
         let theme = cx.theme().clone();
         let blocker = self.blocker(cx);
         let token_muted = theme.muted_foreground;
+        let unresolved = self.unresolved_chips.clone();
         let this = cx.weak_entity();
         let pill = self.model_picker.render_pill(&self.config, &self.app, window, cx);
         let composer_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
@@ -1590,7 +1599,10 @@ impl Render for Composer {
                         } else {
                             Icon::new(IconName::File)
                         };
-                        InputToken::new(token).icon(icon.text_color(token_muted))
+                        // Not found in this draft (a pasted chip): dashed.
+                        InputToken::new(token)
+                            .icon(icon.text_color(token_muted))
+                            .when(unresolved.contains(id), |chip| chip.border_dashed().text_color(token_muted))
                     }),
             )
             .child(
@@ -1626,6 +1638,8 @@ impl Render for Composer {
             .capture_action(cx.listener(Self::on_enter_action))
             .capture_action(cx.listener(Self::on_tab))
             .capture_action(cx.listener(Self::on_escape))
+            .capture_action(cx.listener(Self::on_copy))
+            .capture_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste_as_text))
             .on_action(cx.listener(Self::on_edit_last_queued))
             .on_action(cx.listener(Self::on_cycle_effort))

@@ -610,7 +610,7 @@ impl Composer {
     /// Images and files on the clipboard become attachments; a very long
     /// text paste becomes a text attachment; other text pastes normally.
     /// Returns whether the paste was handled here.
-    pub(super) fn paste(&mut self, item: &ClipboardItem, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn paste(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut handled = false;
         for entry in item.entries() {
             match entry {
@@ -646,7 +646,8 @@ impl Composer {
                     self.store_bytes(name, ContextKind::Paste.mime().into(), text.as_bytes().to_vec(), None, cx);
                     handled = true;
                 }
-                ClipboardEntry::String(_) => {}
+                // Chips from another draft, and `@` mentions, come back as chips.
+                ClipboardEntry::String(text) => handled |= self.paste_text(text, window, cx),
             }
         }
         handled
