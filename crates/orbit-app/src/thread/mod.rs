@@ -41,6 +41,7 @@ pub(crate) mod side;
 pub(crate) mod terminal;
 mod transcript;
 mod parent_bar;
+mod background;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -160,6 +161,8 @@ pub struct ThreadView {
     watermark: Option<(u64, u64)>,
     /// Settings › Chat › Tool calls, as last laid out.
     tool_calls: crate::prefs::ToolVisibility,
+    /// The background work strip is open (`background.rs`).
+    background_open: bool,
     /// Turns that ended: a subagent still running in one works in the
     /// background.
     ended_turns: HashSet<u32>,
@@ -335,6 +338,7 @@ impl ThreadView {
             authors: HashMap::new(),
             watermark: crate::prefs::get(cx).visit(id.0).map(|last| (last, now_ms())),
             tool_calls: crate::prefs::get(cx).tool_calls,
+            background_open: false,
             ended_turns: HashSet::new(),
             toggled: HashMap::new(),
             output_scroll: Default::default(),
@@ -1684,6 +1688,7 @@ impl Render for ThreadView {
                             .max_w(column)
                             .children(self.crew_strip(cx))
                             .children(self.questions.as_ref().map(|q| q.render(cx)))
+                            .children(self.render_background(cx))
                             .child(crate::composer::QueuePanel::new(self.id, &self.composer))
                             // Banners sit on the composer's top edge.
                             .children(self.render_banner(cx))
