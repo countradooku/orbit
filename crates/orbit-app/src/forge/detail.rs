@@ -84,6 +84,7 @@ pub fn render(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeView>)
             .into_any_element();
     }
     let checks = render_checks(view, &detail, cx);
+    let runs = crate::workflows::runs_section(&view.app.read(cx).state().workflow_runs, &pr.url, view.workspace.clone(), cx);
     let toolbar = super::edit::toolbar(view, super::edit::Subject::Pr, cx);
     let tasks = super::edit::task_list(view, super::edit::Subject::Pr, &detail.body, cx);
     let conversation = render_conversation(&detail, cx).child(toolbar);
@@ -96,7 +97,7 @@ pub fn render(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeView>)
         .size_full()
         .overflow_y_scroll()
         .child(top)
-        .child(v_flex().w_full().max_w(rems(60.)).px_6().pt_5().pb_5().gap_6().child(checks).child(conversation))
+        .child(v_flex().w_full().max_w(rems(60.)).px_6().pt_5().pb_5().gap_6().child(checks).children(runs).child(conversation))
         .into_any_element()
 }
 

@@ -753,6 +753,12 @@ impl Workspace {
         self.navigate(Route::Forge, window, cx);
     }
 
+    /// The Workflows page on one run (from an issue or pull request page).
+    pub fn open_workflow_run(&mut self, run: WorkflowRunId, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Route::Workflows, window, cx);
+        self.workflows.update(cx, |view, cx| view.select_run(run, cx));
+    }
+
     pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         self.nav.visit(&self.route, &route);
         // A theme previewed in Settings never outlives it.

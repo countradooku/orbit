@@ -202,6 +202,7 @@ fn render_detail(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeVie
         )
     });
     let tasks = if editable { super::edit::task_list(view, super::edit::Subject::Issue, &detail.body, cx) } else { None };
+    let runs = crate::workflows::runs_section(&view.app.read(cx).state().workflow_runs, &issue.url, view.workspace.clone(), cx);
     v_flex()
         .id(SharedString::from(format!("forge-issue-detail-{}", issue.key)))
         .size_full()
@@ -273,6 +274,7 @@ fn render_detail(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeVie
                         .into_any_element()
                 })
                 .children(tasks)
+                .children(runs)
                 .when(!detail.comments.is_empty(), |el| {
                     el.child(
                         v_flex()
