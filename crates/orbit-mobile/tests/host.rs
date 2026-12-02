@@ -1,0 +1,317 @@
+//! The mobile core against a real host in process: the engine, its
+//! WebSocket server and the sharing listener `orbitd` runs, on ephemeral
+//! ports and temporary folders. Nothing is mocked between the core and the
+//! wire.
+//!
+//! * a phone pairs with a code and the matching digits, connects with its
+//!   token, sees the thread list and a timeline, and measures its ping;
+//! * the next launch starts on the cached list and timeline with the host
+//!   gone, and a cache opened with another key holds nothing;
+//! * switching hosts replaces the list; suspending closes the connection
+//!   and resuming brings it back.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crossfire::mpsc;
+use orbit_core::provider::SessionHandle;
+use orbit_core::{EngineHandle, EngineOptions};
+use orbit_mobile::*;
+use orbit_net::host::HostControl;
+use orbit_net::share::Share;
+use orbit_proto::*;
+
+const WAIT: Duration = Duration::from_secs(15);
+
+fn engine(dir: &std::path::Path) -> EngineHandle {
+    EngineHandle::start_with(
+        EngineOptions { data_dir: dir.to_owned(), probe_providers: false },
+        Box::new(|_, _, _| {
+            let (input, _rx) = mpsc::bounded_blocking(1);
+            SessionHandle { input }
+        }),
+    )
+    .unwrap()
+}
+
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+}
+
+fn call(engine: &EngineHandle, command: Command) -> Reply {
+    block_on(engine.call(command)).unwrap().unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// A thread titled `title` on `engine`, with one message sent.
+fn thread(engine: &EngineHandle, title: &str) -> ThreadId {
+    let Reply::Thread(id) = call(engine, Command::CreateThread { project: None, config: ThreadConfig::default(), worktree: false })
+    else {
+        panic!("no thread")
+    };
+    call(engine, Command::UpdateThread { id, patch: ThreadPatch { title: Some(title.into()), ..Default::default() } });
+    call(engine, Command::Send { thread: id, text: format!("Hello from {title}"), attachments: vec![], steer: false });
+    id
+}
+
+/// A plain host on an ephemeral port with a fixed token (what a paired
+/// device's token gives access to).
+fn token_host(engine: EngineHandle, token: &str) -> String {
+    let token = token.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(listener.local_addr().unwrap()).unwrap();
+            orbit_net::server::serve_on(engine, listener, token).await.unwrap();
+        })
+    });
+    format!("ws://{}/", rx.recv().unwrap())
+}
+
+#[derive(Debug, Clone)]
+enum Heard {
+    Connection(ConnectionState),
+    Threads(ThreadListDiff),
+    Timeline(TimelineDiff),
+}
+
+/// Records what the core says and keeps a copy of the thread list, applied
+/// from the diffs exactly as an app would.
+#[derive(Default)]
+struct Recorder {
+    heard: Mutex<(Vec<Heard>, Vec<ThreadRow>)>,
+    changed: Condvar,
+}
+
+impl Recorder {
+    fn push(&self, heard: Heard) {
+        let mut guard = self.heard.lock().unwrap();
+        if let Heard::Threads(diff) = &heard {
+            let list = &mut guard.1;
+            if diff.reset {
+                list.clear();
+            }
+            list.retain(|r| !diff.removed.contains(&r.id) && !diff.upserted.iter().any(|u| u.id == r.id));
+            list.extend(diff.upserted.iter().cloned());
+        }
+        guard.0.push(heard);
+        self.changed.notify_all();
+    }
+
+    /// Waits until `done` holds for what was heard and the applied list.
+    fn wait(&self, what: &str, done: impl Fn(&[Heard], &[ThreadRow]) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        let mut guard = self.heard.lock().unwrap();
+        while !done(&guard.0, &guard.1) {
+            let left = deadline.checked_duration_since(Instant::now()).unwrap_or_else(|| panic!("timed out waiting for {what}; heard {:#?}", guard.0));
+            guard = self.changed.wait_timeout(guard, left).unwrap().0;
+        }
+    }
+
+    fn titles(&self) -> Vec<String> {
+        let mut titles: Vec<String> = self.heard.lock().unwrap().1.iter().map(|r| r.title.clone()).collect();
+        titles.sort();
+        titles
+    }
+
+    fn clear(&self) {
+        let mut guard = self.heard.lock().unwrap();
+        guard.0.clear();
+    }
+}
+
+impl CoreObserver for Recorder {
+    fn connection_changed(&self, state: ConnectionState) {
+        self.push(Heard::Connection(state));
+    }
+    fn threads_changed(&self, diff: ThreadListDiff) {
+        self.push(Heard::Threads(diff));
+    }
+    fn timeline_changed(&self, diff: TimelineDiff) {
+        self.push(Heard::Timeline(diff));
+    }
+}
+
+fn connected(heard: &[Heard]) -> bool {
+    heard.iter().any(|h| matches!(h, Heard::Connection(c) if c.phase == ConnectionPhase::Connected))
+}
+
+fn timeline_reset(heard: &[Heard], thread: u64, from_cache: bool) -> bool {
+    heard.iter().any(|h| matches!(h, Heard::Timeline(d) if d.thread == thread && d.reset && d.from_cache == from_cache && d.total > 0))
+}
+
+struct Digits(Mutex<Option<String>>);
+
+impl PairingListener for Digits {
+    fn verify(&self, digits: String) {
+        *self.0.lock().unwrap() = Some(digits);
+    }
+}
+
+#[test]
+fn a_phone_pairs_connects_reads_and_starts_offline_from_its_cache() {
+    let host_dir = tempfile::tempdir().unwrap();
+    let phone_dir = tempfile::tempdir().unwrap();
+    let engine = engine(host_dir.path());
+    let fixed = thread(&engine, "Fix the parser");
+    let control = Arc::new(HostControl::default());
+    let share = Share::start(engine.clone(), control, host_dir.path());
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let status = share.command(ShareCommand::Enable { listen: format!("127.0.0.1:{port}") }).unwrap();
+    assert!(status.error.is_none(), "{status:?}");
+    let code = share.command(ShareCommand::NewCode).unwrap().code.unwrap().code;
+    let link = orbit_net::share::pair_link(&format!("ws://127.0.0.1:{port}/"), &code);
+
+    let key = new_cache_key();
+    let recorder = Arc::new(Recorder::default());
+    let core = OrbitCore::new(phone_dir.path().to_string_lossy().into_owned(), key.clone(), recorder.clone()).unwrap();
+    assert!(core.hosts().is_empty());
+    // A bad code is refused before anything is sent.
+    let digits = Arc::new(Digits(Mutex::new(None)));
+    assert!(matches!(core.pair("127.0.0.1".into(), "nope".into(), "Phone".into(), digits.clone()), Err(MobileError::Invalid { .. })));
+
+    // Pair: the phone shows digits, the host sees the same and allows it.
+    let pairing = {
+        let (core, digits) = (core.clone(), digits.clone());
+        std::thread::spawn(move || core.pair(link, String::new(), "Test phone".into(), digits))
+    };
+    let deadline = Instant::now() + WAIT;
+    let request = loop {
+        if let Some(request) = share.status().pending.first().cloned() {
+            break request;
+        }
+        assert!(Instant::now() < deadline, "no pairing request");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    while digits.0.lock().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "no digits shown");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(digits.0.lock().unwrap().as_deref(), Some(request.verify.as_str()));
+    assert_eq!(request.device, "Test phone");
+    share.command(ShareCommand::Confirm { request: request.id, accept: true }).unwrap();
+    let host = pairing.join().unwrap().unwrap();
+    assert_eq!((host.name.as_str(), host.address.clone()), ("127.0.0.1", format!("ws://127.0.0.1:{port}/")));
+    assert_eq!(core.hosts(), vec![host.clone()]);
+
+    // Connect: the host's list arrives as a reset.
+    core.connect(host.id.clone()).unwrap();
+    recorder.wait("connected with the thread list", |heard, list| connected(heard) && list.iter().any(|r| r.title == "Fix the parser"));
+    assert!(core.ping().unwrap() < 5_000);
+    assert_eq!(core.connection().phase, ConnectionPhase::Connected);
+    assert!(core.hosts()[0].last_connected_ms > 0);
+
+    // A new thread arrives as a diff of just that row.
+    recorder.clear();
+    let later = thread(&engine, "Write the docs");
+    recorder.wait("the new row", |heard, _| {
+        heard.iter().any(|h| matches!(h, Heard::Threads(d) if !d.reset && d.upserted.iter().any(|r| r.id == later.0 && r.title == "Write the docs")))
+    });
+    assert!(
+        !recorder.heard.lock().unwrap().0.iter().any(|h| matches!(h, Heard::Threads(d) if d.reset)),
+        "a change is a diff, not a reset"
+    );
+    assert_eq!(recorder.titles(), vec!["Fix the parser", "Write the docs"]);
+
+    // A timeline: the newest turns, read by window.
+    core.open_timeline(fixed.0);
+    recorder.wait("the timeline", |heard, _| timeline_reset(heard, fixed.0, false));
+    let rows = core.timeline_rows(fixed.0, 0, 100);
+    assert!(rows.iter().any(|r| r.kind == RowKind::User && r.text == "Hello from Fix the parser"), "{rows:#?}");
+    assert!(core.timeline_rows(fixed.0, 1000, 10).is_empty(), "a window past the end is empty");
+    // New items arrive as inserts at the end.
+    recorder.clear();
+    call(&engine, Command::Send { thread: fixed, text: "And the tests".into(), attachments: vec![], steer: false });
+    recorder.wait("an inserted row", |heard, _| {
+        heard.iter().any(|h| match h {
+            Heard::Timeline(d) if d.thread == fixed.0 && d.reset => true,
+            Heard::Timeline(d) if d.thread == fixed.0 => d.changes.iter().any(|c| {
+                c.kind == orbit_mobile::ChangeKind::Inserted && c.row.as_ref().is_some_and(|r| r.text == "And the tests")
+            }),
+            _ => false,
+        })
+    });
+    assert!(core.timeline_rows(fixed.0, 0, 100).iter().any(|r| r.text == "And the tests"));
+
+    // The next launch, with the host unreachable, starts on the cache.
+    drop(core);
+    share.command(ShareCommand::Disable).unwrap();
+    engine.shutdown();
+    let recorder = Arc::new(Recorder::default());
+    let core = OrbitCore::new(phone_dir.path().to_string_lossy().into_owned(), key, recorder.clone()).unwrap();
+    assert_eq!(core.hosts().len(), 1);
+    core.connect(host.id.clone()).unwrap();
+    let list = core.thread_list();
+    assert!(list.from_cache);
+    assert_eq!(recorder.titles(), vec!["Fix the parser", "Write the docs"]);
+    core.open_timeline(fixed.0);
+    recorder.wait("the cached timeline", |heard, _| timeline_reset(heard, fixed.0, true));
+    assert!(core.timeline_rows(fixed.0, 0, 100).iter().any(|r| r.text == "And the tests"));
+    recorder.wait("the host to be unreachable", |heard, _| {
+        heard.iter().any(|h| matches!(h, Heard::Connection(c) if c.phase == ConnectionPhase::Disconnected && !c.reason.is_empty()))
+    });
+    drop(core);
+
+    // Another key (a reinstall that lost its Keychain item) holds nothing.
+    let core = OrbitCore::new(phone_dir.path().to_string_lossy().into_owned(), new_cache_key(), Arc::new(Recorder::default())).unwrap();
+    assert!(core.hosts().is_empty());
+}
+
+#[test]
+fn switching_hosts_replaces_the_list_and_suspend_closes_the_connection() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let engines = [engine(dirs[0].path()), engine(dirs[1].path())];
+    thread(&engines[0], "On the desk");
+    thread(&engines[1], "On the server");
+    let urls = [token_host(engines[0].clone(), "desk-token"), token_host(engines[1].clone(), "server-token")];
+
+    let phone = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let core = OrbitCore::new(phone.path().to_string_lossy().into_owned(), new_cache_key(), recorder.clone()).unwrap();
+    let desk = core.add_host(urls[0].clone(), "desk-token".into(), "Desk".into()).unwrap();
+    let server = core.add_host(urls[1].clone(), "server-token".into(), String::new()).unwrap();
+    assert_eq!(server.name, "127.0.0.1");
+    core.rename_host(server.id.clone(), "Server".into()).unwrap();
+
+    core.connect(desk.id.clone()).unwrap();
+    recorder.wait("the desk's list", |heard, list| connected(heard) && list.len() == 1 && list[0].title == "On the desk");
+    recorder.clear();
+    core.connect(server.id.clone()).unwrap();
+    recorder.wait("the server's list", |heard, list| connected(heard) && list.len() == 1 && list[0].title == "On the server");
+    assert_eq!(core.connection().host_id, Some(server.id.clone()));
+    let names: Vec<String> = core.hosts().into_iter().map(|h| h.name).collect();
+    assert_eq!(names, vec!["Server", "Desk"], "most recently connected first");
+
+    // Background: no connection. Foreground: back, with the list.
+    core.suspend();
+    assert_eq!(core.connection().phase, ConnectionPhase::Offline);
+    assert!(core.ping().is_err());
+    recorder.clear();
+    core.resume();
+    recorder.wait("the connection to come back", |heard, list| connected(heard) && list.len() == 1);
+
+    // Removing the connected host disconnects it.
+    core.remove_host(server.id.clone()).unwrap();
+    assert_eq!(core.connection(), ConnectionState { host_id: None, phase: ConnectionPhase::Offline, reason: String::new() });
+    assert_eq!(core.hosts().len(), 1);
+    assert!(matches!(core.connect(server.id), Err(MobileError::UnknownHost)));
+    for engine in engines {
+        engine.shutdown();
+    }
+}
+
+#[test]
+fn a_wrong_token_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(dir.path());
+    let url = token_host(engine.clone(), "right");
+    let phone = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let core = OrbitCore::new(phone.path().to_string_lossy().into_owned(), new_cache_key(), recorder.clone()).unwrap();
+    let host = core.add_host(url, "wrong".into(), String::new()).unwrap();
+    core.connect(host.id).unwrap();
+    recorder.wait("the refusal", |heard, _| {
+        heard.iter().any(|h| matches!(h, Heard::Connection(c) if c.phase == ConnectionPhase::Disconnected && c.reason.contains("token")))
+    });
+    engine.shutdown();
+}
