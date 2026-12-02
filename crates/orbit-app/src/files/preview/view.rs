@@ -515,8 +515,12 @@ impl FilePreview {
         }
         let rx = doc.render(index, scale);
         let zoom = self.zoom;
+        // Waited for off the UI thread: the PDF worker's reply then never
+        // wakes a UI task from its own thread (which GPUI's test scheduler
+        // rejects as non-deterministic).
+        let rendered = cx.background_executor().spawn(async move { futures::executor::block_on(rx).ok().flatten() });
         cx.spawn(async move |this, cx| {
-            let page = rx.await.ok().flatten();
+            let page = rendered.await;
             let _ = this.update(cx, |this, cx| {
                 this.pending.remove(&index);
                 // Drawn at an old zoom: drawn again when next shown.
