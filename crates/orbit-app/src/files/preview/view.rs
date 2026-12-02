@@ -494,7 +494,8 @@ impl FilePreview {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(FilePreviewEvent::OpenInBrowser))),
             );
         }
-        if let Some(text) = self.copy_text() {
+        // The file viewer copies the text of a file it shows itself.
+        if let Some(text) = self.copy_text().filter(|_| !self.rendered_only) {
             bar = bar.child(
                 Button::new("preview-copy").ghost().xsmall().icon(IconName::Copy).tooltip("Copy contents").on_click(move |_, window, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
@@ -1109,5 +1110,104 @@ impl Render for FilePreview {
             let _ = window.drop_image(image);
         }
         v_flex().size_full().min_h_0().child(self.render_body(window, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+    use std::sync::Arc;
+
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions};
+
+    use super::{FilePreview, Mode, Shown};
+    use crate::files::preview::Format;
+
+    fn zip(password: Option<&str>) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let mut options = zip::write::SimpleFileOptions::default();
+        if let Some(password) = password {
+            options = options.with_aes_encryption(zip::AesMode::Aes256, password);
+        }
+        zip.start_file("notes/readme.md", options).unwrap();
+        zip.write_all(b"# From the archive\n").unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn open(cx: &mut TestAppContext, name: &'static str, bytes: Vec<u8>) -> (AnyWindowHandle, Entity<FilePreview>) {
+        cx.update(gpui_kit::init);
+        let bytes: Arc<[u8]> = bytes.into();
+        let (handle, view) = cx.update(|cx| {
+            let opened = gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                cx.new(|cx| FilePreview::new(name, bytes.clone(), window, cx))
+            })
+            .unwrap();
+            (opened.0, opened.1)
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+        (handle, view)
+    }
+
+    #[gpui_kit::test]
+    fn an_archive_lists_its_entries_and_opens_one_behind_its_password(cx: &mut TestAppContext) {
+        let (handle, view) = open(cx, "bundle.zip", zip(Some("s3cret")));
+        let entry = cx.update(|cx| match &view.read(cx).shown {
+            Shown::Archive(listing) => listing.entries[0].clone(),
+            _ => panic!("the archive is listed"),
+        });
+        assert!(entry.encrypted);
+        let try_open = |cx: &mut TestAppContext, password: Option<&str>| {
+            let password = password.map(str::to_owned);
+            let entry = entry.clone();
+            cx.update_window(handle, |_, window, cx| view.update(cx, |p, cx| p.open_entry(entry, password, window, cx))).unwrap();
+            cx.run_until_parked();
+        };
+        // No password yet: the entry asks for one; a wrong one says so.
+        try_open(cx, None);
+        assert!(cx.update(|cx| view.read(cx).entry_lock.as_ref().is_some_and(|(_, _, wrong)| !wrong)));
+        try_open(cx, Some("nope"));
+        assert!(cx.update(|cx| view.read(cx).entry_lock.as_ref().is_some_and(|(_, _, wrong)| *wrong)));
+        try_open(cx, Some("s3cret"));
+        let inner = cx.update(|cx| view.read(cx).entry.as_ref().map(|(_, p)| p.clone())).expect("the entry opens");
+        cx.update(|cx| {
+            let inner = inner.read(cx);
+            assert_eq!(inner.format, Format::Markdown);
+            assert_eq!(inner.copy_text().as_deref(), Some("# From the archive\n"));
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn rendered_kinds_switch_to_their_source_and_wrap(cx: &mut TestAppContext) {
+        let (handle, view) = open(cx, "costs.csv", b"name,cost\nAda,3\n".to_vec());
+        cx.update(|cx| {
+            let preview = view.read(cx);
+            assert!(matches!(preview.shown, Shown::Table(ref t) if t.rows.len() == 1));
+            assert!(!preview.shows_source());
+        });
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |p, cx| {
+                p.mode = Mode::Source;
+                p.set_wrap(true, window, cx);
+            })
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+        cx.update(|cx| {
+            let preview = view.read(cx);
+            assert!(preview.shows_source() && preview.wrap);
+            assert_eq!(preview.copy_text().as_deref(), Some("name,cost\nAda,3\n"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pdf_and_binary_files_show_pages_and_hex(cx: &mut TestAppContext) {
+        let (_, pdf) = open(cx, "report.pdf", crate::files::preview::pdf::tests::one_page());
+        cx.update(|cx| assert!(matches!(pdf.read(cx).shown, Shown::Pdf(ref doc, _) if doc.pages.len() == 1)));
+        // The worker draws pages on its own thread (unit-tested in `pdf`).
+        let (_, binary) = open(cx, "blob.bin", vec![0, 1, 2, 3, 255]);
+        cx.update(|cx| assert!(matches!(binary.read(cx).shown, Shown::Binary(ref lines) if lines.len() == 1)));
     }
 }

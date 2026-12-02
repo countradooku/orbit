@@ -124,7 +124,7 @@ fn worker(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The smallest PDF with one blank US Letter page.
