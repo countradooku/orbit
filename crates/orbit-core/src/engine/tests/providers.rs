@@ -1008,7 +1008,7 @@ fn update_all_runs_each_updater_after_the_one_before() {
 
         // When the first ends, the second starts, and then ends too.
         r.until("the second updater", Duration::from_secs(20), |r| {
-            r.o.providers_extra.running.values().any(|i| i == "opencode")
+            r.o.providers_extra.running.values().any(|u| u.instance == "opencode")
         })
         .await;
         assert!(!r.state().await.update("opencode").unwrap().queued);
