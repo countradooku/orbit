@@ -80,7 +80,8 @@ fn split_url(url: &str) -> Option<(String, String)> {
         return None;
     }
     let host = before.rsplit('@').next()?;
-    (!host.is_empty()).then(|| (host.to_owned(), path.to_owned()))
+    // ssh would read a host that starts with `-` as an option.
+    (!host.is_empty() && !host.starts_with('-')).then(|| (host.to_owned(), path.to_owned()))
 }
 
 /// Azure DevOps paths: `org/project/_git/repo` (HTTPS),
@@ -131,6 +132,14 @@ mod tests {
 
     fn parse(url: &str) -> Option<(ForgeKind, String, String)> {
         parse_remote("origin", url).map(|r| (r.kind, r.host, r.path))
+    }
+
+    #[test]
+    fn a_host_that_starts_with_a_dash_is_refused() {
+        assert_eq!(parse("-oProxyCommand=x.github.com:acme/widgets"), None);
+        assert_eq!(parse("git@-oProxyCommand=x.github.com:acme/widgets"), None);
+        assert_eq!(parse_host("-oProxyCommand=x.github.com:acme/widgets"), None);
+        assert_eq!(parse_host("git-host.example.com:acme/widgets").as_deref(), Some("git-host.example.com"));
     }
 
     #[test]

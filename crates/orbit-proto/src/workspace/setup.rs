@@ -258,7 +258,12 @@ pub fn parse_remote(source: &str) -> Option<RemoteAddress> {
         (host.split(':').next().unwrap_or(host), path)
     } else if let Some((user_host, path)) = source.split_once(':').filter(|(h, _)| h.contains('@') || (h.contains('.') && !h.contains('/'))) {
         // scp-like `git@host:owner/name`; a Windows drive (`C:`) has no dot.
-        (user_host.rsplit_once('@').map_or(user_host, |(_, h)| h), path)
+        // A host that starts with `-` would be read by ssh as an option.
+        let host = user_host.rsplit_once('@').map_or(user_host, |(_, h)| h);
+        if host.starts_with('-') {
+            return None;
+        }
+        (host, path)
     } else if !source.starts_with(['/', '.', '~', '\\']) && source.matches('/').count() == 1 && !source.contains(['\\', ' ', ':']) {
         ("github.com", source)
     } else {
@@ -591,6 +596,13 @@ mod tests {
         assert_eq!(key("/Users/me/code/app"), None);
         assert_eq!(key("C:\\code\\app"), None);
         assert_eq!(key("./app"), None);
+    }
+
+    #[test]
+    fn a_remote_whose_host_starts_with_a_dash_is_not_a_remote() {
+        assert_eq!(parse_remote("-oProxyCommand=x.github.com:o/n"), None);
+        assert_eq!(parse_remote("git@-oProxyCommand=x.github.com:o/n"), None);
+        assert!(parse_remote("git-host.example.com:o/n").is_some());
     }
 
     #[test]
