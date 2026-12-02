@@ -263,19 +263,11 @@ impl Browser {
 
     #[cfg(unix)]
     fn start(program: &Path, profile: &Path, scale: f32, keychain: bool) -> Result<Arc<Self>> {
-        use std::os::fd::AsRawFd as _;
-        use std::os::unix::process::CommandExt as _;
-
         std::fs::create_dir_all(profile).with_context(|| format!("creating {}", profile.display()))?;
         // What an earlier run left half downloaded goes.
         let staging = super::downloads::staging_dir(profile);
         let _ = std::fs::remove_dir_all(&staging);
         std::fs::create_dir_all(&staging).with_context(|| format!("creating {}", staging.display()))?;
-        // Orbit writes commands into `to_chrome`, Chrome reads them as fd 3;
-        // Chrome writes to fd 4, Orbit reads `from_chrome`.
-        let (chrome_reads, to_chrome) = pipe()?;
-        let (from_chrome, chrome_writes) = pipe()?;
-        let (read_fd, write_fd) = (chrome_reads.as_raw_fd(), chrome_writes.as_raw_fd());
 
         let mut command = Command::new(program);
         let screens = screens(scale);
@@ -284,50 +276,8 @@ impl Browser {
             args.retain(|a| a != "--use-mock-keychain" && a != "--password-store=basic");
         }
         command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        #[cfg(target_os = "linux")]
-        let parent = unsafe { libc::getpid() };
-        // SAFETY: only async-signal-safe calls between fork and exec.
-        unsafe {
-            command.pre_exec(move || {
-                // Its own process group, so the whole browser can be killed at once.
-                libc::setpgid(0, 0);
-                #[cfg(target_os = "linux")]
-                {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    // Orbit ended before the line above: don't run orphaned.
-                    if libc::getppid() != parent {
-                        libc::_exit(1);
-                    }
-                }
-                // Move the pipe ends out of the way first, then onto 3 and 4
-                // (dup2 clears close-on-exec on the copies).
-                let read_high = libc::fcntl(read_fd, libc::F_DUPFD_CLOEXEC, 10);
-                let write_high = libc::fcntl(write_fd, libc::F_DUPFD_CLOEXEC, 10);
-                if read_high < 0
-                    || write_high < 0
-                    || libc::dup2(read_high, 3) < 0
-                    || libc::dup2(write_high, 4) < 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = command.spawn().with_context(|| format!("starting {}", program.display()))?;
-        // Chrome's ends now live in Chrome only: closing ours lets each side
-        // see the other go away.
-        drop(chrome_reads);
-        drop(chrome_writes);
-
-        let connection = Connection::new(std::fs::File::from(to_chrome));
-        let reader = std::fs::File::from(from_chrome);
-        let reading = connection.clone();
-        std::thread::Builder::new()
-            .name("orbit-chrome-pipe".into())
-            .spawn(move || reading.read_from(reader))
-            .context("starting the browser's reader")?;
+        // Pages are started from the UI thread, which lives as long as Orbit.
+        let (child, connection) = orbit_cdp::pipe::spawn(command, "orbit-chrome-pipe", true)?;
         Ok(Arc::new(Self {
             connection,
             child: Mutex::new(Some(child)),
@@ -345,21 +295,12 @@ impl Browser {
 
     /// Stops the browser and every process it started.
     pub(crate) fn kill(&self) {
-        let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-        #[cfg(unix)]
-        unsafe {
-            // The group's id is the browser's own pid (`setpgid(0, 0)`).
-            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-        }
-        let _ = child.kill();
+        let Some(child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         // Reaped off the caller's thread: it may be the UI thread.
-        std::thread::Builder::new()
-            .name("orbit-chrome-reap".into())
-            .spawn(move || {
-                let _ = child.wait();
-            })
-            .map(drop)
-            .unwrap_or_default();
+        #[cfg(unix)]
+        orbit_cdp::pipe::kill_group(child);
+        #[cfg(not(unix))]
+        drop(child);
         self.connection.close();
     }
 }
@@ -403,28 +344,6 @@ pub(crate) fn arguments(profile: &Path, screens: &[Screen]) -> Vec<String> {
         args.push("--password-store=basic".to_owned());
     }
     args
-}
-
-#[cfg(unix)]
-fn pipe() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
-    use std::os::fd::FromRawFd as _;
-    let mut fds = [0; 2];
-    // Close-on-exec, so no other child Orbit starts inherits the pipe.
-    #[cfg(target_os = "linux")]
-    let result = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-    #[cfg(not(target_os = "linux"))]
-    let result = unsafe {
-        let result = libc::pipe(fds.as_mut_ptr());
-        if result == 0 {
-            libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
-            libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-        result
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error()).context("creating the browser's pipe");
-    }
-    Ok(unsafe { (std::os::fd::OwnedFd::from_raw_fd(fds[0]), std::os::fd::OwnedFd::from_raw_fd(fds[1])) })
 }
 
 /// What starting the shared browser needs.

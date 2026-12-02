@@ -1,0 +1,17 @@
+[package]
+name = "orbit-cdp"
+description = "Orbit's Chrome DevTools Protocol client: the pipe, finding the browser, starting it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+futures = "0.3"
+serde_json = "1"
+memchr = { workspace = true }
+log = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

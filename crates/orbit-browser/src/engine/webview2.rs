@@ -18,6 +18,22 @@
 //! (one per process, shared by every view) and the controller are created
 //! with WebView2's completion callbacks, which run on the UI thread from the
 //! message loop and only send results to a GPUI task.
+//!
+//! **Profiles, cookies, passkeys.** A named preview profile is a WebView2
+//! profile of its own (its cookies, storage and cache), named after the
+//! profile's folder; the default profile is WebView2's "Default". Cookies
+//! imported from an installed browser wait in
+//! [`crate::engines::take_pending_cookies`] and are set with the DevTools
+//! Protocol's `Network.setCookies` as the next page of the profile is
+//! created; WebView2 keeps them in the profile from then on. Passkeys are
+//! WebView2's own WebAuthn, which goes to Windows Hello (the system's
+//! platform authenticator), so a passkey a site makes is the user's, kept
+//! by Windows.
+//!
+//! **Icons and sound.** The page script every engine shares
+//! ([`super::page_script`]) reports the page's icon and whether it plays
+//! sound through `window.chrome.webview.postMessage`; muting is WebView2's
+//! own (`ICoreWebView2_8::SetIsMuted`), which holds across navigations.
 
 use std::{
     cell::{Cell, RefCell},
@@ -35,12 +51,13 @@ use gpui_kit::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use url::Url;
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler, CoTaskMemPWSTR,
+    AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    CallDevToolsProtocolMethodCompletedHandler, CoTaskMemPWSTR,
     CoreWebView2EnvironmentOptions,
     CreateCoreWebView2CompositionControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     CursorChangedEventHandler, DocumentTitleChangedEventHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
     Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler,
 };
 use windows::{
     Win32::{
@@ -84,6 +101,10 @@ struct Shared {
     /// The mouse buttons WebView2 was told are down. GPUI can report the
     /// same press twice; WebView2 must see it once.
     pressed: Cell<u8>,
+    /// The preview profile's folder, as configured when the page was made.
+    profile: Option<PathBuf>,
+    /// Whether the page's sound is muted, for a controller still being made.
+    muted: Cell<bool>,
 }
 
 struct Web {
@@ -106,7 +127,8 @@ impl Engine {
     /// asynchronously; [`EngineEvent::Ready`] or [`EngineEvent::Unavailable`]
     /// follows. `initial` loads as soon as the controller exists.
     pub(crate) fn new(initial: Option<&Url>, events: EngineEvents, window: &mut Window, cx: &mut App) -> Self {
-        let shared = match Shared::new(window, events.clone(), cx) {
+        let profile = crate::engines::profile(cx);
+        let shared = match Shared::new(window, events.clone(), profile, cx) {
             Ok(shared) => Rc::new(shared),
             Err(error) => {
                 report(&events, EngineEvent::Unavailable(format!("{error:#}")));
@@ -138,6 +160,7 @@ impl Engine {
             *self.shared.pending.borrow_mut() = Some(url.to_string());
             return;
         };
+        set_pending_cookies(&web.webview, self.shared.profile.as_deref());
         let uri = HSTRING::from(url.as_str());
         if let Err(error) = unsafe { web.webview.Navigate(&uri) } {
             log::error!("WebView2 navigation to {url} failed: {error}");
@@ -160,8 +183,11 @@ impl Engine {
         self.with_webview(|webview| unsafe { webview.Stop() });
     }
 
-    /// Sound is not muted per page in WebView2 here.
-    pub(crate) fn set_muted(&self, _: bool, _: &mut App) {}
+    /// Mutes or unmutes the page's sound (WebView2 keeps it across navigations).
+    pub(crate) fn set_muted(&self, muted: bool, _: &mut App) {
+        self.shared.muted.set(muted);
+        self.with_webview(|webview| apply_muted(webview, muted));
+    }
 
     /// Reloads bypassing the cache, through the page's DevTools Protocol.
     pub(crate) fn hard_reload(&self, _: &mut App) {
@@ -178,15 +204,7 @@ impl Engine {
     }
 
     fn devtools_call(&self, method: &'static str, params: &'static str) {
-        self.with_webview(|webview| unsafe {
-            let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, _| {
-                if let Err(error) = result {
-                    log::warn!("WebView2 {method}: {error}");
-                }
-                Ok(())
-            }));
-            webview.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params), &handler)
-        });
+        self.with_webview(|webview| devtools_call(webview, method, params));
     }
 
     /// Opens the developer tools in their own window. WebView2 has no call
@@ -254,8 +272,41 @@ impl Drop for Engine {
     }
 }
 
+/// Calls a DevTools Protocol method on the page, logging a failure.
+fn devtools_call(webview: &ICoreWebView2, method: &'static str, params: &str) -> windows::core::Result<()> {
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, _| {
+        if let Err(error) = result {
+            log::warn!("WebView2 {method}: {error}");
+        }
+        Ok(())
+    }));
+    unsafe { webview.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params), &handler) }
+}
+
+/// Sets the cookies imported for `profile` since its last page, if any.
+fn set_pending_cookies(webview: &ICoreWebView2, profile: Option<&std::path::Path>) {
+    let Some(profile) = profile else { return };
+    let cookies = crate::engines::take_pending_cookies(profile);
+    if cookies.is_empty() {
+        return;
+    }
+    let params = serde_json::json!({ "cookies": cookies }).to_string();
+    if let Err(error) = devtools_call(webview, "Network.setCookies", &params) {
+        log::warn!("setting imported cookies in WebView2: {error}");
+    }
+}
+
+fn apply_muted(webview: &ICoreWebView2, muted: bool) -> windows::core::Result<()> {
+    let webview = webview.cast::<ICoreWebView2_8>()?;
+    unsafe { webview.SetIsMuted(muted) }
+}
+
+/// How the shared page script reports to Orbit in WebView2.
+const WEBVIEW2_SEND: &str =
+    "(kind, value) => { try { window.chrome.webview.postMessage(JSON.stringify([kind, value])); } catch (_) {} }";
+
 impl Shared {
-    fn new(window: &mut Window, events: EngineEvents, cx: &App) -> Result<Self> {
+    fn new(window: &mut Window, events: EngineEvents, profile: Option<PathBuf>, cx: &App) -> Result<Self> {
         let hwnd = match HasWindowHandle::window_handle(window).map_err(|error| anyhow!("{error:?}"))?.as_raw() {
             RawWindowHandle::Win32(handle) => HWND(handle.hwnd.get() as _),
             _ => anyhow::bail!("the window is not a Win32 window"),
@@ -288,6 +339,8 @@ impl Shared {
             cursor: Cell::new(CursorStyle::Arrow),
             hovered: Cell::new(false),
             pressed: Cell::new(0),
+            profile,
+            muted: Cell::new(false),
         })
     }
 
@@ -305,6 +358,8 @@ impl Shared {
             cursor: Cell::new(CursorStyle::Arrow),
             hovered: Cell::new(false),
             pressed: Cell::new(0),
+            profile: None,
+            muted: Cell::new(false),
         }
     }
 
@@ -564,15 +619,29 @@ async fn environment() -> Result<ICoreWebView2Environment3> {
 /// Creates the controller for `shared`'s surface and starts loading.
 async fn create_web(shared: Weak<Shared>) -> Result<()> {
     let environment = environment().await?;
-    let hwnd = shared.upgrade().context("closed")?.hwnd;
+    let (hwnd, profile_name) = {
+        let shared = shared.upgrade().context("closed")?;
+        (shared.hwnd, shared.profile.as_deref().and_then(crate::engines::webview2_profile_name))
+    };
     let (tx, rx) = oneshot::channel();
     let handler =
         CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(move |result, controller| {
             let _ = tx.send(result.and_then(|()| controller.ok_or_else(|| E_POINTER.into())));
             Ok(())
         }));
-    unsafe { environment.CreateCoreWebView2CompositionController(hwnd, &handler) }
-        .context("starting the WebView2 controller")?;
+    match profile_name {
+        // A named profile: its own cookies, storage and cache.
+        Some(name) => unsafe {
+            let environment = environment
+                .cast::<ICoreWebView2Environment10>()
+                .context("the WebView2 Runtime is too old for profiles")?;
+            let options = environment.CreateCoreWebView2ControllerOptions()?;
+            options.SetProfileName(&HSTRING::from(name))?;
+            environment.CreateCoreWebView2CompositionControllerWithOptions(hwnd, &options, &handler)
+        },
+        None => unsafe { environment.CreateCoreWebView2CompositionController(hwnd, &handler) },
+    }
+    .context("starting the WebView2 controller")?;
     let composition =
         rx.await.context("WebView2 controller creation was abandoned")?.context("creating the WebView2 controller")?;
 
@@ -595,6 +664,22 @@ async fn create_web(shared: Weak<Shared>) -> Result<()> {
         settings.SetIsBuiltInErrorPageEnabled(false)?;
     }
     subscribe(&shared, &composition, &controller, &webview).context("subscribing to WebView2 events")?;
+    unsafe {
+        let script = HSTRING::from(super::page_script(WEBVIEW2_SEND));
+        let added = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|result, _| {
+            if let Err(error) = result {
+                log::warn!("WebView2 page script: {error}");
+            }
+            Ok(())
+        }));
+        webview.AddScriptToExecuteOnDocumentCreated(&script, &added)?;
+    }
+    if shared.muted.get()
+        && let Err(error) = apply_muted(&webview, true)
+    {
+        log::warn!("muting WebView2: {error}");
+    }
+    set_pending_cookies(&webview, shared.profile.as_deref());
 
     *shared.web.borrow_mut() = Some(Web { composition, controller, webview: webview.clone() });
     let (bounds, scale) = shared.geometry.get();
@@ -689,6 +774,22 @@ fn subscribe(
                     args.Uri(&mut uri)?;
                     args.SetHandled(true)?;
                     report(&events, EngineEvent::NewWindowRequested(CoTaskMemPWSTR::from(uri).to_string()));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        // The page script's reports: its icon, and whether it plays sound.
+        let events = shared.events.clone();
+        webview.add_WebMessageReceived(
+            &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut message = PWSTR::null();
+                if args.TryGetWebMessageAsString(&mut message).is_ok()
+                    && let Some(event) = super::page_message(&CoTaskMemPWSTR::from(message).to_string())
+                {
+                    report(&events, event);
                 }
                 Ok(())
             })),

@@ -245,7 +245,7 @@ impl Engine {
         None
     }
 
-    /// Mutes or unmutes the page's sound (not in WebView2).
+    /// Mutes or unmutes the page's sound.
     pub(crate) fn set_muted(&self, muted: bool, cx: &mut App) {
         each!(self, engine => engine.set_muted(muted, cx))
     }

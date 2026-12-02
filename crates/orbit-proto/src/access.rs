@@ -89,6 +89,7 @@ impl Command {
                     // Watching a terminal: no input, no resize, no wake.
                     | HostCommand::ObserveTerminal { .. }
                     | HostCommand::TerminalReady { .. }
+                    | HostCommand::Devices(DeviceCommand::List | DeviceCommand::Screen { .. })
             ),
             Command::Maintenance(command) => matches!(command, MaintenanceCommand::LastRuns),
             _ => false,

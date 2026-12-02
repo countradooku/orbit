@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 
 /// Names a Chromium browser to use instead of looking for one.
-pub(crate) const ENV: &str = "ORBIT_CHROME";
+pub const ENV: &str = "ORBIT_CHROME";
 
 /// Program names looked up on `PATH`, in order of preference.
 #[cfg(target_os = "linux")]
@@ -69,7 +69,7 @@ fn known_places(_home: Option<&Path>) -> Vec<PathBuf> {
 
 /// What to look through: the override, `PATH`, and the home folder.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Search {
+pub struct Search {
     pub explicit: Option<PathBuf>,
     pub path: Option<std::ffi::OsString>,
     pub home: Option<PathBuf>,
@@ -77,7 +77,7 @@ pub(crate) struct Search {
 
 impl Search {
     /// This process's environment.
-    pub(crate) fn from_env() -> Self {
+    pub fn from_env() -> Self {
         Self {
             explicit: std::env::var_os(ENV).filter(|v| !v.is_empty()).map(PathBuf::from),
             path: std::env::var_os("PATH"),
@@ -87,7 +87,7 @@ impl Search {
 }
 
 /// The browser to run, if one is installed.
-pub(crate) fn find(search: &Search) -> Option<PathBuf> {
+pub fn find(search: &Search) -> Option<PathBuf> {
     if let Some(explicit) = &search.explicit {
         return is_executable(explicit).then(|| explicit.clone());
     }
@@ -128,7 +128,7 @@ fn is_executable(path: &Path) -> bool {
 
 /// The browser's name for the interface, from its path: "Google Chrome",
 /// "Chromium", "Brave", "Microsoft Edge".
-pub(crate) fn display_name(path: &Path) -> &'static str {
+pub fn display_name(path: &Path) -> &'static str {
     let text = path.to_string_lossy().to_ascii_lowercase();
     if text.contains("brave") {
         "Brave"

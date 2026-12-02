@@ -7743,6 +7743,7 @@ dependencies = [
  "libc",
  "log",
  "memchr",
+ "orbit-cdp",
  "raw-window-handle",
  "serde_json",
  "tempfile",
@@ -7750,6 +7751,18 @@ dependencies = [
  "webview2-com 0.39.1",
  "windows 0.62.2",
  "zune-jpeg 0.5.15",
+]
+
+[[package]]
+name = "orbit-cdp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "libc",
+ "log",
+ "memchr",
+ "serde_json",
 ]
 
 [[package]]
@@ -7791,6 +7804,7 @@ dependencies = [
  "log",
  "memchr",
  "notify 9.0.0",
+ "orbit-cdp",
  "orbit-plugin",
  "orbit-proto",
  "orbit-voice",
@@ -7799,6 +7813,7 @@ dependencies = [
  "ring",
  "rustls",
  "serde",
+ "serde_json",
  "similar",
  "sonic-rs",
  "sysinfo",

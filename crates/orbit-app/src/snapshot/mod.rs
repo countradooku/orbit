@@ -438,7 +438,7 @@ pub fn settings_groups() -> Vec<SettingGroup> {
         })
         .keywords(["snapshot", "shortcut", "hotkey"]),
         SettingItem::new("Include the window’s text", SettingField::switch(|cx| prefs(cx).accessibility, update(|p, on| p.accessibility = on)))
-            .description("Reads the window’s text from its accessibility tree (macOS asks for Accessibility access; Windows uses UI Automation) and adds it beside the image.")
+            .description("Reads the window’s text from its accessibility tree (macOS asks for Accessibility access; Windows uses UI Automation; Linux reads AT-SPI through Python’s gi bindings) and adds it beside the image.")
             .keywords(["snapshot", "accessibility", "text"]),
         SettingItem::new("Sound", SettingField::switch(|cx| prefs(cx).sound, update(|p, on| p.sound = on)))
             .description("A short pop when a capture is taken.")

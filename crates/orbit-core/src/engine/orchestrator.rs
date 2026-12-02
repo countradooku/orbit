@@ -213,6 +213,8 @@ pub struct Orchestrator {
     /// Reaches linked machines, when whoever runs the engine installed it
     /// ([`crate::delegate`]).
     pub(crate) delegate: Option<std::sync::Arc<dyn crate::delegate::Delegate>>,
+    /// Headless browser pages for clients (`host_browser.rs`).
+    pub(crate) host_browser: std::sync::Arc<crate::host_browser::HostBrowser>,
     /// Outside agents' sign-ins and the milestone feed
     /// (`engine/outside.rs`).
     pub(crate) outside: super::outside::OutsideState,
@@ -316,6 +318,7 @@ impl Orchestrator {
             agent_tools: Default::default(),
             agent_prefs: Default::default(),
             delegate: None,
+            host_browser: Default::default(),
             outside: Default::default(),
             continuation: Default::default(),
             guests: Default::default(),
@@ -833,6 +836,16 @@ impl Orchestrator {
                     let view = LinkedThreadView { machine: linked.machine, thread: linked.thread, items: linked.items };
                     Ok(Reply::Host(HostReply::LinkedThread(Box::new(view))))
                 }))
+            }
+            Command::Host(HostCommand::Devices(command)) => Outcome::Deferred(Box::pin(async move {
+                tokio::task::spawn_blocking(move || super::host::devices_command(command))
+                    .await
+                    .map_err(|e| format!("Couldn’t reach the devices: {e}"))?
+            })),
+            Command::Host(HostCommand::Browser(command)) => {
+                let browser = self.host_browser.clone();
+                let data_dir = self.store.dir().to_owned();
+                Outcome::Deferred(Box::pin(browser.command(command, data_dir)))
             }
             Command::Host(HostCommand::Servers) => {
                 let owners = self.server_owners();

@@ -135,6 +135,13 @@ pub enum HostCommand {
     /// Tailscale HTTPS serve of the web listener. Replies
     /// [`HostReply::Tailscale`].
     Tailscale(crate::guest::TailscaleCommand),
+    /// The iOS Simulators and Android devices the host sees: their list,
+    /// screens and input (see [`crate::devices`]). Replies
+    /// [`HostReply::Devices`] or `Done`.
+    Devices(crate::devices::DeviceCommand),
+    /// Pages of a headless browser on the host, streamed as a screencast
+    /// (see [`crate::devices`]). Replies [`HostReply::Browser`] or `Done`.
+    Browser(crate::devices::HostBrowserCommand),
 }
 
 /// A thread on its way to another machine ([`HostCommand::ContinueElsewhere`]).
@@ -367,6 +374,8 @@ pub enum HostReply {
     LinkedThread(Box<LinkedThreadView>),
     Guest(crate::guest::GuestReply),
     Tailscale(crate::guest::TailscaleStatus),
+    Devices(crate::devices::DeviceReply),
+    Browser(crate::devices::HostBrowserReply),
 }
 
 /// A computer's load, as [`HostCommand::Resources`] reports it.

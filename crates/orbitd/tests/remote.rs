@@ -400,6 +400,29 @@ fn stdio_round_trips_and_the_host_outlives_the_connection() {
     assert!(listing.entries.iter().any(|e| e.name == "endpoint.json" && !e.is_dir), "{listing:?}");
     assert!(listing.parent.is_some());
     assert_eq!(listing.os, std::env::consts::OS);
+    // The host's devices and a page of its headless browser, over the same
+    // link (the page only where a Chromium browser is installed).
+    let devices = app.call(Command::Host(HostCommand::Devices(DeviceCommand::List)));
+    assert!(matches!(devices, Ok(Reply::Host(HostReply::Devices(DeviceReply::List(_))))), "{devices:?}");
+    let open = HostBrowserCommand::Open {
+        url: "data:text/html,<title>Host</title><p>on the host".into(),
+        width: 320,
+        height: 240,
+        scale_percent: 100,
+    };
+    match app.call(Command::Host(HostCommand::Browser(open))) {
+        Ok(Reply::Host(HostReply::Browser(HostBrowserReply::Opened { page }))) => {
+            let frame = (0..20).find_map(|_| match app.call(Command::Host(HostCommand::Browser(HostBrowserCommand::Frame { page, after: 0 }))) {
+                Ok(Reply::Host(HostReply::Browser(HostBrowserReply::Frame(frame)))) => frame,
+                other => panic!("{other:?}"),
+            });
+            let frame = frame.expect("a frame from the host's browser");
+            assert!(frame.jpeg.starts_with(&[0xFF, 0xD8]) && frame.width == 320, "{} {}", frame.width, frame.height);
+            assert_eq!(app.call(Command::Host(HostCommand::Browser(HostBrowserCommand::Close { page }))), Ok(Reply::Done));
+        }
+        Err(message) if message.contains("No Chromium browser") => eprintln!("  host browser skipped: {message}"),
+        other => panic!("{other:?}"),
+    }
     let thread = run_turn(&mut app, "over stdio");
     app.close();
 

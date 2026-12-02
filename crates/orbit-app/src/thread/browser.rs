@@ -133,7 +133,7 @@ impl PreviewEngine {
 
 /// The folder in the data folder where Chrome keeps the preview's cookies,
 /// storage and cache: never the user's own Chrome profile.
-pub const CHROME_PROFILE: &str = "chrome-preview";
+pub const CHROME_PROFILE: &str = orbit_browser::DEFAULT_PROFILE_FOLDER;
 
 /// Tells the preview which engine to use and what new pages start with;
 /// call once the preferences are read.
@@ -203,12 +203,12 @@ fn profile_items() -> Vec<SettingItem> {
     })
     .titled("Import cookies")
     .description(
-        "Signs the preview in where your browser is: its cookies are copied into the preview’s profile. Your browser decrypts them itself (macOS asks once for its keychain item); nothing leaves this computer. Needs the Chrome engine.",
+        "Signs the preview in where your browser is: its cookies are copied into the preview’s profile. Your browser decrypts them itself (macOS asks once for its keychain item); nothing leaves this computer. Chrome engine on macOS and Linux; on Windows the next preview page sets them.",
     )
     .keywords(["browser", "preview", "cookies", "import", "sign in", "login"]);
     vec![
         SettingItem::new("Profile", profile)
-            .description("Empty for the default profile, or a name: each profile keeps its own cookies, storage and passkeys. Pages opened after a change use it. Passkeys a site makes in the preview are kept in its profile (Chrome).")
+            .description("Empty for the default profile, or a name: each profile keeps its own cookies, storage and passkeys. Pages opened after a change use it. Passkeys a site makes in the preview are kept in its profile (Chrome); on Windows they go to Windows Hello.")
             .keywords(["browser", "preview", "profile", "passkey", "webauthn"]),
         import,
     ]

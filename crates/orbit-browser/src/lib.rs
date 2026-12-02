@@ -84,6 +84,9 @@ mod probe;
 mod view;
 
 mod capture;
+mod cookie_import;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod keys;
 mod engines;
 mod annotate;
 mod favicon;
@@ -95,7 +98,7 @@ pub use address::{AddressError, detect_urls, host_label, is_loopback, parse_addr
 pub use app_frame::{AppFrame, AppFrameEvent};
 pub use capture::{Capture, CaptureMode, PickedElement, Screenshot};
 pub use engines::{
-    ActiveEngine, EnginePreference, active_engine, chrome_browser, configure, cookie_sources, embeds_pages,
+    ActiveEngine, DEFAULT_PROFILE_FOLDER, EnginePreference, active_engine, chrome_browser, configure, cookie_sources, embeds_pages,
     import_cookies, preference, set_preference, set_profile,
 };
 pub use options::{
@@ -127,6 +130,36 @@ impl DevToolsSession {
     }
 }
 pub use recording::Recording;
+
+/// How a page sees a key press, as the DevTools Protocol's
+/// `Input.dispatchKeyEvent` takes it: for driving a page that isn't
+/// embedded here (a page of a remote host's browser).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageKey {
+    /// `KeyboardEvent.key`: the character, or the key's name.
+    pub key: String,
+    /// `KeyboardEvent.code`: the physical key on a US layout.
+    pub code: String,
+    /// The Windows virtual key code (`keyCode`).
+    pub key_code: u32,
+    /// What the key types (empty for none).
+    pub text: String,
+    /// The DevTools modifier bits: Alt 1, Ctrl 2, Meta 4, Shift 8.
+    pub modifiers: u8,
+}
+
+/// The page's view of `keystroke`; `None` for keys a page never sees (a
+/// bare modifier, or a name Orbit doesn't know).
+pub fn page_key(keystroke: &gpui_kit::Keystroke) -> Option<PageKey> {
+    let info = keys::key_info(keystroke)?;
+    Some(PageKey {
+        key: info.key,
+        code: info.code.to_owned(),
+        key_code: info.key_code,
+        text: info.text.unwrap_or_default(),
+        modifiers: keys::modifier_bits(&keystroke.modifiers),
+    })
+}
 pub use view::{BrowserEvent, BrowserView, ServerOffer};
 
 use gpui_kit::{App, KeyBinding, actions};

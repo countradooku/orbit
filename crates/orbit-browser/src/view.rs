@@ -75,6 +75,10 @@ pub enum BrowserEvent {
     /// [`BrowserTabs`](crate::BrowserTabs): the user asked for the running
     /// simulators and emulators.
     OpenDevices,
+    /// [`BrowserTabs`](crate::BrowserTabs): the user asked to open the shown
+    /// address (if any) in the host's own browser (offered with
+    /// [`BrowserTabs::set_host_browser`](crate::BrowserTabs::set_host_browser)).
+    OpenOnHost(Option<Url>),
 }
 
 /// A local server the empty page offers: its address, who runs it, and
@@ -1545,8 +1549,6 @@ impl BrowserView {
         let finds = has_page && self.engine.as_ref().is_some_and(Engine::finds);
         let has_engine = self.engine.is_some() && self.engine_ready;
         let muted = self.muted;
-        // WebView2 pages aren't muted here.
-        let mutes = !cfg!(windows) || self.engine.as_ref().is_some_and(Engine::is_chrome);
         // Before a page exists, what new pages will run on decides.
         let (zooms, emulates) = match &self.engine {
             Some(engine) => (engine.zooms(), engine.emulates()),
@@ -1599,7 +1601,6 @@ impl BrowserView {
                     .item(
                         PopupMenuItem::new(if muted { "Unmute tab" } else { "Mute tab" })
                             .icon(if muted { IconName::VolumeX } else { IconName::Volume2 })
-                            .disabled(!mutes)
                             .on_click(set(&this, Box::new(move |view, cx| view.set_muted(!muted, cx)))),
                     )
                     .separator()

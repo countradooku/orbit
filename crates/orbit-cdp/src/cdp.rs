@@ -30,26 +30,26 @@ use serde_json::{Value, json};
 
 /// A protocol event: `Page.frameNavigated`, `Page.screencastFrame`…
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Event {
+pub struct Event {
     pub method: String,
     pub params: Value,
 }
 
 /// The method of the event a handler gets once the browser has gone away.
-pub(crate) const CLOSED: &str = "Orbit.closed";
+pub const CLOSED: &str = "Orbit.closed";
 
 impl Event {
     /// What handlers get when the pipe closes.
-    pub(crate) fn closed() -> Self {
+    pub fn closed() -> Self {
         Self { method: CLOSED.into(), params: Value::Null }
     }
 
-    pub(crate) fn is_closed(&self) -> bool {
+    pub fn is_closed(&self) -> bool {
         self.method == CLOSED
     }
 
     /// A string parameter, or `""`.
-    pub(crate) fn str(&self, key: &str) -> &str {
+    pub fn str(&self, key: &str) -> &str {
         self.params.get(key).and_then(Value::as_str).unwrap_or_default()
     }
 }
@@ -60,7 +60,7 @@ type Reply = Option<oneshot::Sender<Result<Value>>>;
 
 /// One side of the pipe: commands out, replies and events in.
 #[derive(Clone)]
-pub(crate) struct Connection {
+pub struct Connection {
     inner: Arc<Inner>,
 }
 
@@ -75,7 +75,7 @@ struct Inner {
 }
 
 /// Unsubscribes a browser-level handler when dropped.
-pub(crate) struct BrowserSubscription {
+pub struct BrowserSubscription {
     connection: Connection,
     id: u64,
 }
@@ -89,7 +89,7 @@ impl Drop for BrowserSubscription {
 impl Connection {
     /// A connection that writes commands to `writer`. Feed what the browser
     /// writes back to [`Connection::read_from`] on a thread of its own.
-    pub(crate) fn new(writer: impl Write + Send + 'static) -> Self {
+    pub fn new(writer: impl Write + Send + 'static) -> Self {
         Self {
             inner: Arc::new(Inner {
                 writer: Mutex::new(Box::new(writer)),
@@ -104,13 +104,13 @@ impl Connection {
     }
 
     /// Whether the browser has gone away.
-    pub(crate) fn is_closed(&self) -> bool {
+    pub fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::Acquire)
     }
 
     /// Sends `method` to the browser (`session` `None`) or to a page, and
     /// resolves with the reply's `result`, or its `error` as an error.
-    pub(crate) fn call(
+    pub fn call(
         &self,
         session: Option<&str>,
         method: &str,
@@ -125,7 +125,7 @@ impl Connection {
     }
 
     /// Sends `method` without waiting for its reply; an error reply is logged.
-    pub(crate) fn send(&self, session: Option<&str>, method: &str, params: Value) {
+    pub fn send(&self, session: Option<&str>, method: &str, params: Value) {
         if let Err(err) = self.register(session, method, params, None) {
             log::debug!("{err:#}");
         }
@@ -145,7 +145,7 @@ impl Connection {
 
     /// Sends `method` without waiting for or reading its reply: for the
     /// many small messages input and frame acknowledgements make.
-    pub(crate) fn notify(&self, session: Option<&str>, method: &str, params: Value) {
+    pub fn notify(&self, session: Option<&str>, method: &str, params: Value) {
         if self.is_closed() {
             return;
         }
@@ -156,18 +156,18 @@ impl Connection {
     }
 
     /// Routes the events of `session` to `handler`.
-    pub(crate) fn subscribe(&self, session: &str, handler: impl Fn(Event) + Send + Sync + 'static) {
+    pub fn subscribe(&self, session: &str, handler: impl Fn(Event) + Send + Sync + 'static) {
         self.lock_sessions().insert(session.to_owned(), Arc::new(handler));
     }
 
     /// Stops routing the events of `session`.
-    pub(crate) fn unsubscribe(&self, session: &str) {
+    pub fn unsubscribe(&self, session: &str) {
         self.lock_sessions().remove(session);
     }
 
     /// Routes browser-level events (those without a session) to `handler`
     /// until the returned subscription is dropped.
-    pub(crate) fn subscribe_browser(&self, handler: impl Fn(Event) + Send + Sync + 'static) -> BrowserSubscription {
+    pub fn subscribe_browser(&self, handler: impl Fn(Event) + Send + Sync + 'static) -> BrowserSubscription {
         let id = self.inner.next_subscription.fetch_add(1, Ordering::Relaxed);
         self.inner.browser.lock().unwrap_or_else(|e| e.into_inner()).push((id, Arc::new(handler)));
         BrowserSubscription { connection: self.clone(), id }
@@ -175,7 +175,7 @@ impl Connection {
 
     /// Reads messages from `reader` until it ends, dispatching each; then
     /// closes the connection. Blocking: run it on its own thread.
-    pub(crate) fn read_from(&self, reader: impl Read) {
+    pub fn read_from(&self, reader: impl Read) {
         let mut frames = FrameReader::new(reader);
         loop {
             match frames.next_frame() {
@@ -191,7 +191,7 @@ impl Connection {
     }
 
     /// Handles one message from the browser: a reply or an event.
-    pub(crate) fn dispatch(&self, frame: &[u8]) {
+    pub fn dispatch(&self, frame: &[u8]) {
         let message: Value = match serde_json::from_slice(frame) {
             Ok(message) => message,
             Err(err) => {
@@ -240,7 +240,7 @@ impl Connection {
     }
 
     /// The browser has gone away: fail what waits and tell every handler.
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         if self.inner.closed.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -285,7 +285,7 @@ fn command(id: u64, session: Option<&str>, method: &str, params: Value) -> Vec<u
 }
 
 /// Splits what the browser writes into its NUL-terminated messages.
-pub(crate) struct FrameReader<R> {
+pub struct FrameReader<R> {
     reader: R,
     buffer: Vec<u8>,
     /// Where the next search for a NUL starts: everything before it was
@@ -294,13 +294,13 @@ pub(crate) struct FrameReader<R> {
 }
 
 impl<R: Read> FrameReader<R> {
-    pub(crate) fn new(reader: R) -> Self {
+    pub fn new(reader: R) -> Self {
         Self { reader, buffer: Vec::with_capacity(64 * 1024), scanned: 0 }
     }
 
     /// The next message without its NUL, or `None` at the end of the
     /// stream. A partial message at the end is dropped.
-    pub(crate) fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
+    pub fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
             if let Some(offset) = memchr::memchr(0, &self.buffer[self.scanned..]) {
                 let end = self.scanned + offset;

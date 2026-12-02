@@ -177,6 +177,19 @@ pub(crate) fn list_servers(owners: &crate::ports::Owners) -> CommandResult {
         .map_err(|e| format!("Couldn’t list the local servers: {e}"))
 }
 
+/// [`HostCommand::Devices`]. Blocking: short commands (simctl, adb, idb).
+pub(crate) fn devices_command(command: DeviceCommand) -> CommandResult {
+    let reply = match command {
+        DeviceCommand::List => DeviceReply::List(crate::devices::list()),
+        DeviceCommand::Screen { device } => {
+            let (png, width, height) = crate::devices::screenshot(&device)?;
+            DeviceReply::Screen { png, width, height }
+        }
+        DeviceCommand::Input { device, input } => return crate::devices::send(&device, &input).map(|()| Reply::Done),
+    };
+    Ok(Reply::Host(HostReply::Devices(reply)))
+}
+
 /// [`HostCommand::StopServer`]. Blocking.
 pub(crate) fn stop_server(port: u16, pid: u32, owners: &crate::ports::Owners) -> CommandResult {
     crate::ports::stop(port, pid, owners).map(|_| Reply::Done)
@@ -257,7 +270,9 @@ impl Orchestrator {
             HostCommand::LinkedThread { .. }
             | HostCommand::ContinueElsewhere { .. }
             | HostCommand::ReceiveContinuation(_)
-            | HostCommand::Tailscale(_) => {
+            | HostCommand::Tailscale(_)
+            | HostCommand::Devices(_)
+            | HostCommand::Browser(_) => {
                 Err("That is handled elsewhere.".into())
             }
             HostCommand::Resources => {
