@@ -133,6 +133,9 @@ pub(crate) struct ProvidersExtra {
     last_state: Option<ProvidersState>,
     pub(crate) fetch: Fetcher,
     pub(crate) host: HostProbe,
+    /// The managed policy, read when the engine starts
+    /// (`engine/policy.rs`).
+    pub(crate) policy: Option<ManagedPolicy>,
 }
 
 impl ProvidersExtra {
@@ -164,6 +167,7 @@ impl ProvidersExtra {
             last_state: None,
             fetch: http_fetcher(),
             host: Arc::new(Host::here),
+            policy: super::policy::load(),
         }
     }
 
@@ -383,6 +387,7 @@ impl Orchestrator {
             updates,
             secret_storage: self.providers_extra.secret_storage(),
             auto_update_checks: self.providers_extra.auto_checks,
+            policy: self.providers_extra.policy.clone(),
         }
     }
 

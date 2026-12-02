@@ -18,6 +18,7 @@
 use bitcode::{Decode, Encode};
 
 use crate::ids::TermId;
+use crate::model::Access;
 use crate::settings::EnvVar;
 
 /// Provider instance extras, the ACP registry and update checks. Replies
@@ -114,6 +115,8 @@ pub struct ProvidersState {
     /// Whether the engine checks for new agent versions by itself (on
     /// unless the user switched it off).
     pub auto_update_checks: bool,
+    /// The organization's managed policy, when this computer has one.
+    pub policy: Option<ManagedPolicy>,
 }
 
 impl ProvidersState {
@@ -190,6 +193,50 @@ pub enum SecretStorage {
     /// A file in the data folder only the user can read: there is no usable
     /// keychain.
     File,
+}
+
+// ── Managed policy ───────────────────────────────────────────────────────
+
+/// What an administrator decided for every user of this computer, read
+/// from a policy file only administrators can write (see
+/// `docs/POLICY.md`). The engine enforces it for every
+/// client, local or remote.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ManagedPolicy {
+    /// Shown wherever the policy limits something ("Example Corp allows at
+    /// most Auto-edit").
+    pub organization: String,
+    /// Where users ask for an exception.
+    pub support_url: Option<String>,
+    /// The most an agent may do without asking, on every thread. `None`
+    /// allows every level.
+    pub max_access: Option<Access>,
+    /// The file it was read from.
+    pub source: String,
+    /// Why the file could not be read as written. The engine then allows at
+    /// most [`Access::Ask`] until it is fixed: a broken policy never grants
+    /// more than a working one could.
+    pub problem: Option<String>,
+}
+
+impl ManagedPolicy {
+    /// `access` when the policy allows it, else the highest level it does.
+    pub fn cap(&self, access: Access) -> Access {
+        access.capped(self.max_access)
+    }
+
+    /// Whether `access` is above the policy's ceiling.
+    pub fn forbids(&self, access: Access) -> bool {
+        self.cap(access) != access
+    }
+
+    /// Why `access` is not allowed, as one sentence.
+    pub fn refusal(&self, access: Access) -> String {
+        let cap = self.max_access.unwrap_or(Access::Ask);
+        let org = if self.organization.trim().is_empty() { "Your organization" } else { self.organization.trim() };
+        format!("{org}’s policy allows at most {} here, not {}.", cap.label(), access.label())
+    }
 }
 
 // ── Update checks ────────────────────────────────────────────────────────
@@ -422,6 +469,17 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_caps_access_and_says_who_decided() {
+        let policy = ManagedPolicy { organization: "Example Corp".into(), max_access: Some(Access::AutoEdit), ..Default::default() };
+        assert_eq!(policy.cap(Access::Full), Access::AutoEdit);
+        assert_eq!(policy.cap(Access::Auto), Access::AutoEdit);
+        assert_eq!(policy.cap(Access::Ask), Access::Ask);
+        assert!(policy.forbids(Access::Auto) && !policy.forbids(Access::AutoEdit));
+        assert_eq!(policy.refusal(Access::Full), "Example Corp’s policy allows at most Auto-edit here, not Full access.");
+        assert!(!ManagedPolicy::default().forbids(Access::Full), "no ceiling allows every level");
+    }
+
+    #[test]
     fn state_round_trips() {
         let state = ProvidersState {
             instances: vec![InstanceExtras {
@@ -442,6 +500,7 @@ mod tests {
             }],
             secret_storage: SecretStorage::Keychain,
             auto_update_checks: true,
+            policy: Some(ManagedPolicy { organization: "Example".into(), max_access: Some(Access::AutoEdit), ..Default::default() }),
         };
         let reply = crate::Reply::Providers(ProvidersReply::State(Box::new(state)));
         let back: crate::Reply = decode(&encode(&reply)).unwrap();

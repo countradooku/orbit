@@ -859,6 +859,7 @@ impl Orchestrator {
                 Ok(Reply::Done)
             }
             Command::SetDefaults { config } => {
+                let config = self.within_policy(config);
                 self.emit(Event::DefaultsChanged(Box::new(config)));
                 Ok(Reply::Done)
             }
@@ -1046,6 +1047,9 @@ impl Orchestrator {
     pub(crate) fn patch_thread(&mut self, id: ThreadId, patch: ThreadPatch) -> CommandResult {
         if self.store.thread(id).is_none() {
             return Err("That thread no longer exists.".into());
+        }
+        if let Some(config) = &patch.config {
+            self.check_policy(config)?;
         }
         let config = patch.config.clone();
         let previous = self.store.thread(id).map(|t| t.config.clone()).unwrap_or_default();
@@ -1357,6 +1361,8 @@ impl Orchestrator {
         let thread = self.store.thread(thread_id).cloned().ok_or("That thread no longer exists.")?;
         let cwd = self.workspace_dir(&thread);
         let launch = self.launch_of(&self.instance_of(&thread.config));
+        // Never above the managed policy's ceiling.
+        let config = self.within_policy(thread.config.clone());
         let (binary, args, mut env) = (launch.binary, launch.args, launch.env);
         if let Some(port) = thread.workspace.port_base {
             env.push(("PORT".to_owned(), port.to_string()));
@@ -1374,7 +1380,7 @@ impl Orchestrator {
         let spec = SessionSpec {
             thread: thread_id,
             cwd,
-            config: thread.config.clone(),
+            config,
             resume: thread.session.clone(),
             resume_at: runtime.resume_at.take(),
             binary,
@@ -1391,6 +1397,7 @@ impl Orchestrator {
     }
 
     pub(crate) fn start_turn(&mut self, thread_id: ThreadId, user_item: ItemId) -> Result<(), String> {
+        self.lower_to_policy(thread_id);
         let thread = self.store.thread(thread_id).cloned().ok_or("That thread no longer exists.")?;
         let number = thread.turns + 1;
         let Some(mut item) = self.item(thread_id, user_item) else {

@@ -475,7 +475,7 @@ impl Session {
             service_tier,
             summary: self.reasoning_summary.as_deref().unwrap_or("auto"),
             approval_policy,
-            approvals_reviewer: "user",
+            approvals_reviewer: map::reviewer(config.access),
             sandbox_policy,
             collaboration_mode,
         };
@@ -942,7 +942,7 @@ impl Session {
             cwd: &cwd,
             model,
             approval_policy,
-            approvals_reviewer: "user",
+            approvals_reviewer: map::reviewer(self.spec.config.access),
             sandbox,
         };
         // A thread this session already opened wins over the spec: after a

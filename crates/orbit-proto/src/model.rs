@@ -198,17 +198,91 @@ pub enum Access {
     Ask,
     AutoEdit,
     Full,
+    /// The agent's own automatic review approves routine actions and asks
+    /// about risky ones (Claude Code's `auto` permission mode, Codex's
+    /// auto-review). Ranks between `AutoEdit` and `Full`; agents without a
+    /// review ask instead (see [`Access::fallback`]). Appended last so the
+    /// logged variant indices stay.
+    Auto,
 }
 
 impl Access {
-    pub const ALL: [Access; 4] = [Access::Readonly, Access::Ask, Access::AutoEdit, Access::Full];
+    /// Every level, least to most trusting.
+    pub const ALL: [Access; 5] = [Access::Readonly, Access::Ask, Access::AutoEdit, Access::Auto, Access::Full];
 
     pub fn label(self) -> &'static str {
         match self {
             Access::Readonly => "Readonly",
             Access::Ask => "Ask first",
             Access::AutoEdit => "Auto-edit",
+            Access::Auto => "Auto",
             Access::Full => "Full access",
+        }
+    }
+
+    /// How much the level lets the agent do without asking: 0 (Readonly)
+    /// to 4 (Full access).
+    pub fn rank(self) -> u8 {
+        match self {
+            Access::Readonly => 0,
+            Access::Ask => 1,
+            Access::AutoEdit => 2,
+            Access::Auto => 3,
+            Access::Full => 4,
+        }
+    }
+
+    /// The id used in files and on the command line (`readonly`, `ask`,
+    /// `auto-edit`, `auto`, `full`).
+    pub fn id(self) -> &'static str {
+        match self {
+            Access::Readonly => "readonly",
+            Access::Ask => "ask",
+            Access::AutoEdit => "auto-edit",
+            Access::Auto => "auto",
+            Access::Full => "full",
+        }
+    }
+
+    /// Reads [`Access::id`], also accepting T3 Code's runtime mode names
+    /// (`approval-required`, `auto-accept-edits`, `full-access`).
+    pub fn from_id(id: &str) -> Option<Access> {
+        Some(match id.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "readonly" | "read-only" => Access::Readonly,
+            "ask" | "approval-required" | "supervised" => Access::Ask,
+            "auto-edit" | "autoedit" | "auto-accept-edits" => Access::AutoEdit,
+            "auto" => Access::Auto,
+            "full" | "full-access" => Access::Full,
+            _ => return None,
+        })
+    }
+
+    /// This level, lowered to `cap` when it is above it.
+    pub fn capped(self, cap: Option<Access>) -> Access {
+        match cap {
+            Some(cap) if self.rank() > cap.rank() => cap,
+            _ => self,
+        }
+    }
+
+    /// What `kind` actually does at this level when it can't do it as
+    /// asked: the level it behaves as and why, in one sentence for the
+    /// access menu. `None` when the agent runs the level as it is.
+    pub fn fallback(self, kind: ProviderKind) -> Option<(Access, &'static str)> {
+        match (kind, self) {
+            (ProviderKind::Claude | ProviderKind::Codex, _) => None,
+            (ProviderKind::OpenCode, Access::Auto) => {
+                Some((Access::AutoEdit, "OpenCode has no automatic review: it edits freely and asks before commands."))
+            }
+            (ProviderKind::Acp, Access::Auto) => Some((
+                Access::Ask,
+                "Uses the agent’s own auto mode when it has one; otherwise it asks, as in Ask first.",
+            )),
+            (ProviderKind::Pi, Access::Auto | Access::AutoEdit | Access::Ask) => Some((
+                Access::Full,
+                "Pi has no approval step: Orbit asks once before the first prompt, then Pi runs freely.",
+            )),
+            _ => None,
         }
     }
 }

@@ -756,3 +756,39 @@ fn a_switched_off_instance_leaves_the_picker_and_keeps_its_extras() {
         assert!(r.provider("claude").installed);
     });
 }
+
+#[test]
+fn a_managed_policy_caps_access_for_every_thread() {
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rig::new(dir.path());
+        // A thread at full access from before the policy came.
+        let full = ThreadConfig { access: Access::Full, ..Default::default() };
+        let id = match r.o.handle_command(Command::CreateThread { project: None, config: full.clone(), worktree: false }) {
+            Ok(Reply::Thread(id)) => id,
+            other => panic!("{other:?}"),
+        };
+        r.o.providers_extra.policy =
+            Some(ManagedPolicy { organization: "Example Corp".into(), max_access: Some(Access::AutoEdit), ..Default::default() });
+        assert_eq!(r.state().await.policy.unwrap().organization, "Example Corp", "clients see the policy");
+
+        // Raising a thread above the ceiling is refused, with who decided.
+        let auto = ThreadConfig { access: Access::Auto, ..Default::default() };
+        let refused = r.o.handle_command(Command::UpdateThread { id, patch: ThreadPatch { config: Some(auto), ..Default::default() } });
+        assert_eq!(refused.unwrap_err(), "Example Corp’s policy allows at most Auto-edit here, not Auto.");
+        // Defaults are lowered to it.
+        r.o.handle_command(Command::SetDefaults { config: full }).unwrap();
+        assert!(r.drain().iter().any(|e| matches!(e, Event::DefaultsChanged(c) if c.access == Access::AutoEdit)));
+
+        // The thread set before is lowered before its next turn, and its
+        // agent never starts above the ceiling.
+        r.o.handle_command(Command::Send { thread: id, text: "hi".into(), attachments: vec![], steer: false }).unwrap();
+        r.until("the session", Duration::from_secs(5), |r| !r.specs.lock().unwrap().is_empty()).await;
+        assert_eq!(r.specs.lock().unwrap()[0].config.access, Access::AutoEdit);
+        assert_eq!(r.o.store.thread(id).unwrap().config.access, Access::AutoEdit);
+        // Within the ceiling, changes go through.
+        let ask = ThreadConfig { access: Access::Ask, ..Default::default() };
+        r.o.handle_command(Command::UpdateThread { id, patch: ThreadPatch { config: Some(ask), ..Default::default() } }).unwrap();
+        assert_eq!(r.o.store.thread(id).unwrap().config.access, Access::Ask);
+    });
+}

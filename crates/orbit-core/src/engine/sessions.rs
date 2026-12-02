@@ -164,7 +164,7 @@ impl Orchestrator {
     pub(crate) fn apply_config_change(&mut self, thread: ThreadId, old: &ThreadConfig, new: &ThreadConfig) {
         if old.same_instance(new) {
             if let Some(session) = self.runtimes.get(&thread).and_then(|r| r.session.as_ref()) {
-                session.send(SessionInput::Configure(new.clone()));
+                session.send(SessionInput::Configure(self.within_policy(new.clone())));
             }
             return;
         }

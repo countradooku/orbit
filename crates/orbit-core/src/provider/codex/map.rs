@@ -190,7 +190,7 @@ pub fn policy(access: Access) -> (Value, &'static str, Value) {
     match access {
         Access::Readonly => (json!("never"), "read-only", json!({"type": "readOnly"})),
         Access::Ask => (json!("untrusted"), "workspace-write", json!({"type": "workspaceWrite"})),
-        Access::AutoEdit => (json!("on-request"), "workspace-write", json!({"type": "workspaceWrite"})),
+        Access::AutoEdit | Access::Auto => (json!("on-request"), "workspace-write", json!({"type": "workspaceWrite"})),
         Access::Full => (
             json!({"granular": {
                 "mcp_elicitations": true,
@@ -202,6 +202,16 @@ pub fn policy(access: Access) -> (Value, &'static str, Value) {
             "danger-full-access",
             json!({"type": "dangerFullAccess"}),
         ),
+    }
+}
+
+/// Who reviews what leaves the sandbox: Codex's own automatic review at
+/// [`Access::Auto`] (it approves routine requests and raises risky ones),
+/// the user otherwise.
+pub fn reviewer(access: Access) -> &'static str {
+    match access {
+        Access::Auto => "auto_review",
+        _ => "user",
     }
 }
 
@@ -725,6 +735,9 @@ mod tests {
         assert_eq!((approval, mode), (json!("untrusted"), "danger-full-access"), "guarded Full still has no sandbox");
         assert_eq!(guarded_policy(Access::Full, false), policy(Access::Full));
         assert_eq!(guarded_policy(Access::AutoEdit, true), policy(Access::AutoEdit));
+        // Auto is Auto-edit's sandbox with Codex's own reviewer.
+        assert_eq!(policy(Access::Auto), policy(Access::AutoEdit));
+        assert_eq!((reviewer(Access::Auto), reviewer(Access::AutoEdit), reviewer(Access::Full)), ("auto_review", "user", "user"));
     }
 
     #[test]

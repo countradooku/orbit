@@ -55,15 +55,6 @@ fn into_future(outcome: Outcome) -> Deferred {
     }
 }
 
-fn access_rank(a: Access) -> u8 {
-    match a {
-        Access::Readonly => 0,
-        Access::Ask => 1,
-        Access::AutoEdit => 2,
-        Access::Full => 3,
-    }
-}
-
 impl Orchestrator {
     pub(crate) fn team_command(&mut self, command: TeamCommand) -> Outcome {
         match command {
@@ -269,7 +260,7 @@ impl Orchestrator {
         let actor_config = self.store.thread(actor).map(|t| t.config.clone()).unwrap_or_default();
         let mut config = config.or_else(|| team.worker_config.clone()).unwrap_or_else(|| actor_config.clone());
         // A worker never gets more access than whoever spawned it.
-        if access_rank(config.access) > access_rank(actor_config.access) {
+        if Access::rank(config.access) > Access::rank(actor_config.access) {
             config.access = actor_config.access;
         }
         let title = match title.trim() {

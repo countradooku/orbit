@@ -744,6 +744,8 @@ mod tests {
         assert_eq!(permission_mode(&c), "default");
         c.access = Access::AutoEdit;
         assert_eq!(permission_mode(&c), "acceptEdits");
+        c.access = Access::Auto;
+        assert_eq!(permission_mode(&c), "auto");
         c.access = Access::Full;
         assert_eq!(permission_mode(&c), "bypassPermissions");
         c.mode = Mode::Plan;

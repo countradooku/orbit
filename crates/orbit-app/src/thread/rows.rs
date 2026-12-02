@@ -470,7 +470,11 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
                 _ => None,
             };
             let always = super::approvals::offers_always(thread.map(|t| t.config.provider));
-            super::approvals::render(this, &weak, item.id, request, always, diff, &hits, &theme)
+            let full_access = thread.and_then(|t| {
+                let agent = state.provider_for(&t.config).map(|p| p.display_name().to_owned()).unwrap_or_else(|| t.config.provider.label().to_owned());
+                super::approvals::full_access_note(&t.config, &agent)
+            });
+            super::approvals::render(this, &weak, item.id, request, always, diff, &hits, full_access, &theme)
         }
         Row::Notice(id) => {
             let Some(item) = item(*id) else { return empty() };
