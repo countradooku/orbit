@@ -969,6 +969,7 @@ impl Session {
             models: self.models.clone(),
             modes: self.modes.clone(),
             slash_commands: self.skills.iter().cloned().chain(map::commands()).collect(),
+            skills: self.skills.iter().map(|s| s.name.clone()).collect(),
             message: self.account_message.clone(),
             ..super::provider_info(super::resolve(self.spec.binary.as_deref()).as_deref())
         }));

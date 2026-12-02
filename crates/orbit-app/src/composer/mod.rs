@@ -696,8 +696,11 @@ impl Composer {
                     .map(Suggestion::Builtin)
                     .collect();
                 if let Some(provider) = state.provider_for(&self.config) {
+                    // Skills too, unless Settings › Composer keeps them under `$`.
+                    let skills_here = crate::prefs::get(cx).skills_in_slash_menu;
+                    let listed = menu::slash_menu_commands(provider, skills_here);
                     items.extend(
-                        menu::rank_commands(query, &provider.slash_commands, menu::MAX_ROWS)
+                        menu::rank_commands(query, &listed, menu::MAX_ROWS)
                             .into_iter()
                             .filter(|c| !Builtin::replaces(&c.name))
                             .map(Suggestion::Command),
@@ -728,7 +731,7 @@ impl Composer {
                 .collect(),
             TriggerKind::Skill => state
                 .provider_for(&self.config)
-                .map(|p| menu::rank_commands(query, &p.slash_commands, menu::MAX_ROWS))
+                .map(|p| menu::rank_commands(query, &menu::skill_menu_commands(p), menu::MAX_ROWS))
                 .unwrap_or_default()
                 .into_iter()
                 .map(Suggestion::Command)

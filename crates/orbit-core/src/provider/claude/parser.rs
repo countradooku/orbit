@@ -98,6 +98,9 @@ struct Frame<'a> {
     model: Option<Cow<'a, str>>,
     #[serde(borrow, default, rename = "permissionMode")]
     permission_mode: Option<Cow<'a, str>>,
+    /// `init`: the skills among the slash commands.
+    #[serde(borrow, default)]
+    skills: Option<Vec<Cow<'a, str>>>,
     #[serde(borrow, default)]
     commands: Option<Vec<catalog::Command<'a>>>,
     #[serde(borrow, default)]
@@ -916,6 +919,15 @@ impl Parser {
                 }
                 if let Some(mode) = &f.permission_mode {
                     self.permission_mode = Some(mode.to_string());
+                }
+                // Which commands are skills: the composer keeps them apart.
+                if let (Some(skills), Some(catalog)) = (&f.skills, self.catalog.as_mut()) {
+                    let next: Vec<String> = skills.iter().map(|s| s.to_string()).collect();
+                    if next != catalog.info.skills {
+                        catalog.info.skills = next;
+                        catalog::remember(catalog);
+                        out.events.push(AgentEvent::Catalog(catalog.info.clone()));
+                    }
                 }
                 self.ensure_turn(Self::first_prompt(f), out);
             }
@@ -1822,6 +1834,23 @@ mod tests {
         let mut out = Output::default();
         parser.feed(br#"{"type":"system","subtype":"status","status":null,"session_id":"s"}"#, &mut out);
         assert!(!out.events.iter().any(|e| matches!(e, AgentEvent::Compacting(_))), "reported once");
+    }
+
+    #[test]
+    fn init_says_which_commands_are_skills() {
+        let mut parser = Parser::new("/repo".into(), "s".into(), Access::Ask, None);
+        parser.catalog = Some(Catalog { info: ProviderInfo::default(), resolved: Default::default(), windows: Default::default() });
+        let mut out = Output::default();
+        let init = br#"{"type":"system","subtype":"init","session_id":"s","slash_commands":["review","deep-research"],"skills":["deep-research"]}"#;
+        parser.feed(init, &mut out);
+        let catalog = out.events.iter().find_map(|e| match e {
+            AgentEvent::Catalog(info) => Some(info.clone()),
+            _ => None,
+        });
+        assert_eq!(catalog.map(|c| c.skills), Some(vec!["deep-research".to_owned()]));
+        let mut again = Output::default();
+        parser.feed(init, &mut again);
+        assert!(!again.events.iter().any(|e| matches!(e, AgentEvent::Catalog(_))), "said once");
     }
 
     #[test]

@@ -254,6 +254,27 @@ impl Builtin {
     }
 }
 
+/// What the `/` menu offers of an agent's list: its commands, and its
+/// skills when `with_skills` (Settings › Composer › Skills in the / menu).
+/// An agent that doesn't say which are skills keeps them all.
+pub fn slash_menu_commands(provider: &ProviderInfo, with_skills: bool) -> Vec<SlashCommand> {
+    provider
+        .slash_commands
+        .iter()
+        .filter(|c| with_skills || !provider.skills.iter().any(|s| *s == c.name))
+        .cloned()
+        .collect()
+}
+
+/// What the `$` menu offers: the agent's skills, or its whole list when it
+/// doesn't say which are skills.
+pub fn skill_menu_commands(provider: &ProviderInfo) -> Vec<SlashCommand> {
+    if provider.skills.is_empty() {
+        return provider.slash_commands.clone();
+    }
+    provider.slash_commands.iter().filter(|c| provider.skills.iter().any(|s| *s == c.name)).cloned().collect()
+}
+
 /// Provider commands and skills for `query`, best first. Names match
 /// before descriptions; `__internal` commands are hidden; duplicates by name
 /// keep the first.
@@ -552,6 +573,18 @@ mod tests {
         let found: Vec<&str> = model_mention_ranges(text).into_iter().map(|r| &text[r]).collect();
         assert_eq!(found, vec!["model:claude-work/opus", "model:codex/gpt-5.5"]);
         assert_eq!(model_mention_parts("model:codex/gpt-5.5"), Some(("codex", "gpt-5.5")));
+    }
+
+    #[test]
+    fn skills_stay_under_dollar_when_the_setting_says_so() {
+        let mut provider = agent(ProviderKind::Claude, "", "", &[]);
+        provider.slash_commands = vec![cmd("review", "Review"), cmd("deep-research", "Research")];
+        let names = |list: Vec<SlashCommand>| list.into_iter().map(|c| c.name).collect::<Vec<_>>();
+        assert_eq!(names(slash_menu_commands(&provider, false)), vec!["review", "deep-research"], "no skills said: all stay");
+        provider.skills = vec!["deep-research".into()];
+        assert_eq!(names(slash_menu_commands(&provider, true)), vec!["review", "deep-research"]);
+        assert_eq!(names(slash_menu_commands(&provider, false)), vec!["review"]);
+        assert_eq!(names(skill_menu_commands(&provider)), vec!["deep-research"]);
     }
 
     #[test]

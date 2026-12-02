@@ -346,6 +346,19 @@ pub(super) fn composer(cx: &App) -> SettingPage {
             )
             .keywords(["spelling", "spell check", "dictionary", "typo", "language"]),
             SettingItem::new(
+                "Skills in the / menu",
+                SettingField::switch(
+                    |cx| crate::prefs::get(cx).skills_in_slash_menu,
+                    |v, cx| crate::prefs::update(cx, |p| p.skills_in_slash_menu = v),
+                )
+                .default_value(true),
+            )
+            .description(
+                "The / menu lists the agent's skills beside its commands. Off, skills are listed only under $, and \
+                 / keeps to commands.",
+            )
+            .keywords(["skills", "slash", "commands", "$", "menu"]),
+            SettingItem::new(
                 "Suggest the next prompt",
                 SettingField::switch(
                     |cx| crate::prefs::get(cx).suggest_prompts,

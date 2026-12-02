@@ -884,6 +884,9 @@ pub struct ProviderInfo {
     /// The [`crate::settings::ProviderInstance`] this describes, and its display name.
     pub instance: String,
     pub name: String,
+    /// Which of `slash_commands` are skills (by name), for the agents that
+    /// say: the composer lists them under `$` and, as a setting chooses, `/`.
+    pub skills: Vec<String>,
 }
 
 impl ProviderInfo {

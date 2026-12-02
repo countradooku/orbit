@@ -216,6 +216,7 @@ pub mod v1 {
                 quota: p.quota,
                 instance: String::new(),
                 name: String::new(),
+                skills: Vec::new(),
             }
         }
     }

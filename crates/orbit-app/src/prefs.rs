@@ -85,6 +85,9 @@ pub struct ShellPrefs {
     /// Misspelt words in the composer are underlined, with suggestions in
     /// the right-click menu (Settings › Composer; `crate::composer` `spell`).
     pub spell_check: bool,
+    /// The `/` menu lists the agent's skills beside its commands (Settings ›
+    /// Composer); off, skills are only under `$`.
+    pub skills_in_slash_menu: bool,
     /// After a turn, guess the next prompt and offer it in the empty
     /// composer (Settings › Composer). Off by default: one quick model call
     /// per turn.
@@ -248,6 +251,7 @@ impl Default for ShellPrefs {
             sidebar_width: None,
             markdown_editing: true,
             spell_check: true,
+            skills_in_slash_menu: true,
             suggest_prompts: false,
             preview: Default::default(),
             sound_kinds: Default::default(),
