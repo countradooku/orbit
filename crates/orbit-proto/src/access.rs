@@ -62,13 +62,13 @@ impl Command {
                     | ForgeCommand::PullRequest { .. }
                     | ForgeCommand::Issues { .. }
                     | ForgeCommand::Issue { .. }
-                    | ForgeCommand::Integrations { .. }
+                    | ForgeCommand::Integrations
                     | ForgeCommand::Links { .. }
                     | ForgeCommand::PullRequestDiff { .. }
                     | ForgeCommand::CheckLog { .. }
-                    | ForgeCommand::SourceControl { .. }
+                    | ForgeCommand::SourceControl
             ),
-            Command::Usage(command) => matches!(command, UsageCommand::Board { .. } | UsageCommand::Stats { .. }),
+            Command::Usage(command) => matches!(command, UsageCommand::Board | UsageCommand::Stats { .. }),
             Command::Git(command) => {
                 matches!(command, GitCommand::Branches { .. } | GitCommand::Status { .. } | GitCommand::Progress { .. } | GitCommand::FileContext { .. })
             }
@@ -77,16 +77,16 @@ impl Command {
             }
             Command::Host(command) => matches!(
                 command,
-                HostCommand::Activity { .. }
-                    | HostCommand::AttachUi { .. }
+                HostCommand::Activity
+                    | HostCommand::AttachUi
                     | HostCommand::Hold { .. }
-                    | HostCommand::Ping { .. }
-                    | HostCommand::Resources { .. }
-                    | HostCommand::Servers { .. }
-                    | HostCommand::Processes { .. }
-                    | HostCommand::Terminals { .. }
+                    | HostCommand::Ping
+                    | HostCommand::Resources
+                    | HostCommand::Servers
+                    | HostCommand::Processes
+                    | HostCommand::Terminals
             ),
-            Command::Maintenance(command) => matches!(command, MaintenanceCommand::LastRuns { .. }),
+            Command::Maintenance(command) => matches!(command, MaintenanceCommand::LastRuns),
             _ => false,
         }
     }

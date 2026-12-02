@@ -437,7 +437,7 @@ fn row_layout_editor() -> SettingItem {
                 let label: SharedString = token.label().into();
                 let forms = token.item.forms();
                 let id = SharedString::from(format!("row-token-{}-{ix}", line.label()));
-                let chip = h_flex()
+                h_flex()
                     .id(id)
                     .h_6()
                     .px_2()
@@ -492,8 +492,7 @@ fn row_layout_editor() -> SettingItem {
                             menu = menu.item(PopupMenuItem::new(form.label()).on_click(move |_, _, cx| edit_layout(cx, |l| l.cycle_form((line, ix)))));
                         }
                         menu
-                    });
-                chip
+                    })
             });
             let empty = layout.line(line).is_empty();
             v_flex()
