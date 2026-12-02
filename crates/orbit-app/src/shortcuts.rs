@@ -91,6 +91,7 @@ fn groups() -> Vec<(&'static str, Vec<Row>)> {
                 row("Focus the tile below", FocusTileDown),
                 row("Maximize or restore the tile", MaximizeTile),
                 row("Close the tile", CloseTile),
+                row("Reopen a closed tile", ReopenClosedView),
                 fixed("Open a thread beside", &["mod-click"]),
             ],
         ),

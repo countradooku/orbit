@@ -100,6 +100,7 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("ToggleSidebar", "Show or hide the sidebar"),
             ("ResetSidebarWidth", "Reset sidebar width"),
+            ("ReopenClosedView", "Reopen a closed tile"),
             ("NextRow", "Next row"),
             ("PreviousRow", "Previous row"),
             ("ShowRowMenu", "The row’s menu"),

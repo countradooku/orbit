@@ -114,6 +114,8 @@ gpui_kit::actions!(
         CopyThreadReference,
         /// Puts the sidebar back to its default width.
         ResetSidebarWidth,
+        /// Opens the latest closed tile again (up to 20 back).
+        ReopenClosedView,
     ]
 );
 
@@ -233,6 +235,7 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("space", ActivateRow, ON_ROW),
         // Tiles.
         bind("mod-w", CloseTile, IN_TILES),
+        bind("mod-shift-t", ReopenClosedView, IN_WORKSPACE),
         bind("mod-alt-enter", MaximizeTile, IN_TILES),
         bind("mod-alt-left", FocusTileLeft, IN_TILES),
         bind("mod-alt-right", FocusTileRight, IN_TILES),

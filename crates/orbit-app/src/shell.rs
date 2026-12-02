@@ -106,6 +106,8 @@ pub struct Workspace {
     shown_threads: Vec<ThreadId>,
     /// Tiles from least to most recently focused, to pick one to replace.
     tile_recency: Vec<ThreadId>,
+    /// Tiles closed, for Reopen closed view.
+    closed_views: tiles::ClosedViews,
     maximized: bool,
     tile_focus: HashMap<ThreadId, Subscription>,
     focus: FocusHandle,
@@ -261,6 +263,7 @@ impl Workspace {
             tiles: Vec::new(),
             shown_threads: Vec::new(),
             tile_recency: Vec::new(),
+            closed_views: Default::default(),
             maximized: false,
             tile_focus: HashMap::new(),
             focus,
@@ -1025,11 +1028,31 @@ impl Workspace {
         if let Route::Thread(id) = self.route
             && self.tiles.contains(&id)
         {
+            self.closed_views.push(id);
             self.remove_tile(id, window, cx);
         }
     }
 
+    /// The newest closed tile that still exists, beside the thread on show.
+    fn reopen_closed_view(&mut self, _: &ReopenClosedView, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.app.read(cx).state();
+        let Some(id) = self.closed_views.pop(|id| state.threads.get(&id).is_some_and(|t| !t.archived)) else { return };
+        match self.route {
+            Route::Thread(current) if current != id => self.open_beside(id, window, cx),
+            _ => self.navigate(Route::Thread(id), window, cx),
+        }
+    }
+
     fn close_other_tiles(&mut self, _: &CloseOtherTiles, _: &mut Window, cx: &mut Context<Self>) {
+        let current = match self.route {
+            Route::Thread(id) => Some(id),
+            _ => None,
+        };
+        for id in self.tiles.clone() {
+            if Some(id) != current {
+                self.closed_views.push(id);
+            }
+        }
         self.tiles.clear();
         self.tile_recency.clear();
         self.tile_focus.clear();
@@ -1868,6 +1891,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_thread_beside))
             .on_action(cx.listener(Self::close_tile))
             .on_action(cx.listener(Self::close_other_tiles))
+            .on_action(cx.listener(Self::reopen_closed_view))
             .on_action(cx.listener(Self::maximize_tile))
             .on_action(cx.listener(|this, _: &FocusTileLeft, window, cx| this.focus_tile_toward(Direction::Left, window, cx)))
             .on_action(cx.listener(|this, _: &FocusTileRight, window, cx| this.focus_tile_toward(Direction::Right, window, cx)))
