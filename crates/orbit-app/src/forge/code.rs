@@ -63,6 +63,35 @@ pub struct PrCode {
     guide: Vec<GuideStop>,
     /// Drafts kept from before a restart are put back once.
     restored: bool,
+    /// The repository an address beside a thread named, read through
+    /// `Command::ForgeOnRepo` (not the project's own).
+    via: Option<ForgeRepo>,
+    /// The file an address pointed at (GitHub's `#diff-<sha256 of its
+    /// path>`, GitLab's `#<sha1 of its path>_<old>_<new>`), to scroll to
+    /// once the diff is read.
+    reveal: Option<String>,
+}
+
+/// The file a diff anchor names: GitHub's `diff-` and the SHA-256 of its
+/// path in hex, maybe followed by a line (`R12`, `L5-R7`); GitLab's line
+/// code, the SHA-1 of its path and the line numbers (`<sha1>_3_4`).
+pub fn file_for_anchor<'a>(paths: impl IntoIterator<Item = &'a str>, anchor: &str) -> Option<&'a str> {
+    use sha2::Digest as _;
+    let anchor = anchor.trim().to_ascii_lowercase();
+    let hex_of = |s: &str| -> String { s.chars().take_while(|c| c.is_ascii_hexdigit()).collect() };
+    let to_hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let (hex, sha256) = match anchor.strip_prefix("diff-") {
+        Some(rest) => (hex_of(rest), true),
+        None => (hex_of(&anchor), false),
+    };
+    let gitlab_code = !sha256 && hex.len() == 40 && anchor[40..].starts_with('_');
+    if !(sha256 && hex.len() == 64) && !gitlab_code {
+        return None;
+    }
+    paths.into_iter().find(|path| {
+        let digest = if sha256 { to_hex(&sha2::Sha256::digest(path.as_bytes())) } else { to_hex(&sha1::Sha1::digest(path.as_bytes())) };
+        digest == hex
+    })
 }
 
 /// A review was submitted: the pull request's conversation changed.
@@ -71,7 +100,14 @@ pub struct ReviewSubmitted;
 impl EventEmitter<ReviewSubmitted> for PrCode {}
 
 impl PrCode {
-    pub fn new(app: Entity<AppState>, project: ProjectId, detail: &PullRequestDetail, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        app: Entity<AppState>,
+        project: ProjectId,
+        detail: &PullRequestDetail,
+        via: Option<ForgeRepo>,
+        reveal: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let diff = cx.new(|cx| DiffState::new(Vec::new(), cx).with_inline_unit(Some(DiffInlineUnit::Word)));
         let viewed =
             super::viewed::on_head(&detail.pr.url, &detail.head_sha, cx).into_iter().map(SharedString::from).collect();
@@ -93,15 +129,42 @@ impl PrCode {
             scope: None,
             guide: Vec::new(),
             restored: false,
+            via,
+            reveal,
         };
         this.load(cx);
         this.load_guide(cx);
         this
     }
 
+    /// `command` for this pull request's repository: the project's, or the
+    /// one an address named.
+    fn command(&self, command: ForgeCommand) -> Command {
+        match &self.via {
+            Some(repo) => Command::ForgeOnRepo { repo: Box::new(repo.clone()), command: Box::new(command) },
+            None => Command::Forge(command),
+        }
+    }
+
+    /// Scrolls to the file `anchor` names once the diff is read (now, when
+    /// it is).
+    pub fn reveal(&mut self, anchor: String, cx: &mut Context<Self>) {
+        self.reveal = Some(anchor);
+        self.apply_reveal(cx);
+    }
+
+    fn apply_reveal(&mut self, cx: &mut Context<Self>) {
+        let Some(Ok(files)) = &self.files else { return };
+        let Some(anchor) = self.reveal.take() else { return };
+        if let Some(path) = file_for_anchor(files.iter().map(|(p, ..)| p.as_ref()), &anchor) {
+            let path = path.to_owned();
+            self.diff.update(cx, |d, cx| d.scroll_to_file(&path, cx));
+        }
+    }
+
     /// The review guide written for this pull request, if any.
     fn load_guide(&mut self, cx: &mut Context<Self>) {
-        let command = Command::Forge(ForgeCommand::ReviewGuide { project: self.project, number: self.number });
+        let command = self.command(ForgeCommand::ReviewGuide { project: self.project, number: self.number });
         let task = self.app.update(cx, |app, cx| app.call(command, cx));
         cx.spawn(async move |this, cx| {
             if let Ok(Reply::Forge(ForgeReply::Guide(stops))) = task.await {
@@ -158,8 +221,8 @@ impl PrCode {
 
     fn load(&mut self, cx: &mut Context<Self>) {
         let command = match &self.scope {
-            Some(sha) => Command::Forge(ForgeCommand::CommitDiff { project: self.project, sha: sha.clone() }),
-            None => Command::Forge(ForgeCommand::PullRequestDiff { project: self.project, number: self.number }),
+            Some(sha) => self.command(ForgeCommand::CommitDiff { project: self.project, sha: sha.clone() }),
+            None => self.command(ForgeCommand::PullRequestDiff { project: self.project, number: self.number }),
         };
         let task = self.app.update(cx, |app, cx| app.call(command, cx));
         cx.spawn(async move |this, cx| {
@@ -201,6 +264,7 @@ impl PrCode {
                                 }
                             }
                         });
+                        this.apply_reveal(cx);
                     }
                     Err(message) => this.files = Some(Err(message)),
                 }
@@ -316,7 +380,8 @@ impl PrCode {
             comments,
             head_sha: self.head_sha.clone(),
         };
-        let task = self.app.update(cx, |app, cx| app.call(Command::Forge(command), cx));
+        let command = self.command(command);
+        let task = self.app.update(cx, |app, cx| app.call(command, cx));
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -629,7 +694,19 @@ fn location(range: &DiffLineRange) -> String {
 mod tests {
     use gpui_kit::component::diff::{DiffLineRange, DiffSide};
 
-    use super::review_draft;
+    use super::{file_for_anchor, review_draft};
+
+    #[test]
+    fn a_diff_anchor_names_its_file_by_the_hash_of_its_path() {
+        let paths = ["README.md", "src/lib.rs"];
+        let anchor = "diff-b1a35a68f14e696205874893c07fd24fdb88882b47c23cc0e0c80a30c7d53759";
+        assert_eq!(file_for_anchor(paths, anchor), Some("src/lib.rs"));
+        assert_eq!(file_for_anchor(paths, &format!("{}R12", anchor.to_uppercase())), Some("src/lib.rs"), "with a line, any case");
+        assert_eq!(file_for_anchor(paths, "diff-abc123"), None, "not a whole hash");
+        assert_eq!(file_for_anchor(paths, "b24749917179fb5e3e613ed2a703fcdcc6cdf9da_10_12"), Some("src/lib.rs"), "a GitLab line code");
+        assert_eq!(file_for_anchor(paths, "b24749917179fb5e3e613ed2a703fcdcc6cdf9da"), None, "a bare hash is no line code");
+        assert_eq!(file_for_anchor(paths, "discussion_r5"), None);
+    }
 
     #[test]
     fn a_drafted_range_becomes_a_host_line_comment() {

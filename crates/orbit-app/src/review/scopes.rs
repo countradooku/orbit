@@ -16,7 +16,7 @@ const SAVED_SCOPES: usize = 200;
 
 /// Review choices kept with this computer's preferences
 /// (`ShellPrefs::review`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReviewShellPrefs {
     /// New sheets leave out whitespace-only changes.
@@ -25,11 +25,18 @@ pub struct ReviewShellPrefs {
     /// [`PROACTIVE_LINES`] lines, the review opens on that turn by itself
     /// (for the thread on screen, when no sheet is open).
     pub proactive: bool,
-    /// Pull request links in replies open the pull request's page here
-    /// rather than in the browser.
+    /// Pull request links in replies open the pull request beside the
+    /// thread, on the part they point at, rather than in the browser (on
+    /// unless turned off, as T3 Code does).
     pub prs_in_app: bool,
     /// Each thread's last scope, most recent last.
     pub scopes: Vec<SavedScope>,
+}
+
+impl Default for ReviewShellPrefs {
+    fn default() -> Self {
+        Self { ignore_whitespace: false, proactive: false, prs_in_app: true, scopes: Vec::new() }
+    }
 }
 
 /// The size of turn that opens the review by itself.
@@ -157,6 +164,14 @@ pub fn forge_link(url: &str) -> Option<ForgeLink> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pull_request_links_open_beside_the_thread_unless_turned_off() {
+        let fresh: ReviewShellPrefs = serde_json::from_str("{}").unwrap();
+        assert!(fresh.prs_in_app, "on for a new install");
+        let chosen: ReviewShellPrefs = serde_json::from_str(r#"{"prs_in_app":false}"#).unwrap();
+        assert!(!chosen.prs_in_app, "a saved choice stays");
+    }
 
     #[test]
     fn scope_keys_round_trip() {

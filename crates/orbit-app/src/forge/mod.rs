@@ -98,6 +98,98 @@ pub enum PrTab {
     Code,
 }
 
+/// What a view opened beside a thread shows (a tab of the thread's right
+/// panel) in place of the whole page: one pull request, the pull request
+/// list, or one issue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Docked {
+    PullRequest { number: u64 },
+    PullRequests,
+    Issue { tracker: TrackerKind, key: String },
+}
+
+/// What a docked view asks of the thread it sits beside.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DockEvent {
+    /// A row of the docked list was picked: open that pull request in a tab
+    /// of its own.
+    OpenPullRequest(String),
+    /// A workflow run of the pull request or issue: open it beside the
+    /// thread too.
+    OpenWorkflowRun(WorkflowRunId),
+}
+
+impl EventEmitter<DockEvent> for ForgeView {}
+
+/// Whether a view opened from an address reads that address's repository
+/// through `Command::ForgeOnRepo` rather than through the project: the
+/// project has no hosted repository, or the address is in another one.
+pub fn reads_through_link(project_repo: Option<&ForgeRepo>, link: &ForgeRepo) -> bool {
+    project_repo.is_none_or(|r| !(r.host.eq_ignore_ascii_case(&link.host) && r.path.eq_ignore_ascii_case(&link.path)))
+}
+
+/// What a pull request address opens on: the Code tab for its changes
+/// (with the file its anchor names), and the comment a conversation anchor
+/// names.
+pub fn landing(url: &str) -> (PrTab, Option<String>) {
+    use orbit_core::forge::links::{PrAnchor, pr_anchor};
+    match pr_anchor(url) {
+        Some(PrAnchor::Changes(anchor)) => (PrTab::Code, Some(anchor).filter(|a| !a.is_empty())),
+        Some(PrAnchor::Timeline(anchor)) => (PrTab::Overview, Some(anchor)),
+        _ => (PrTab::Overview, None),
+    }
+}
+
+/// A pull request's or issue's address without the part it points at
+/// (`/files`, `#issuecomment-…`): how its tab beside a thread is named, so
+/// every link to it shows one tab.
+pub fn item_address(url: &str) -> String {
+    if let Some(pr) = orbit_core::forge::links::parse_pr_url(url) {
+        return pr.url;
+    }
+    let clean = url.trim().split(['#', '?']).next().unwrap_or("").trim_end_matches('/');
+    // Forgejo's and Bitbucket's `…/pulls/4/files`: up to the number.
+    let parts: Vec<&str> = clean.split('/').collect();
+    match parts.iter().rposition(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+        Some(ix) => parts[..=ix].join("/"),
+        None => clean.to_owned(),
+    }
+}
+
+/// What a pull request address opens beside a thread: its number, when
+/// it is one (`…/pull/12/files`, `…/-/merge_requests/7`, `…/pulls/4`).
+pub fn docked_pull_request(url: &str) -> Option<u64> {
+    match preview::parse(&item_address(url))? {
+        (_, LinkKind::PullRequest, number) => number.parse().ok(),
+        _ => None,
+    }
+}
+
+/// The tracker and key an issue address names, to open it beside a
+/// thread: a GitHub, GitLab or Forgejo issue (`…/issues/3` is `#3`), a
+/// Linear one (`linear.app/<team>/issue/ENG-7/…`) or a Jira one
+/// (`…/browse/ENG-7`). `key` is the thread link's own key, for a Linear or
+/// Jira address that doesn't say it.
+pub fn docked_issue(url: &str, key: &str) -> Option<(TrackerKind, String)> {
+    if let Some((repo, LinkKind::Issue, number)) = preview::parse(url) {
+        return Some((TrackerKind::of_host(repo.kind).unwrap_or(TrackerKind::GitHub), format!("#{number}")));
+    }
+    let rest = url.trim().strip_prefix("https://").or_else(|| url.trim().strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let segments: Vec<&str> = path.split(['/', '?', '#']).filter(|s| !s.is_empty()).collect();
+    let after = |marker: &str| segments.iter().position(|s| *s == marker).and_then(|ix| segments.get(ix + 1)).map(|s| s.to_ascii_uppercase());
+    let tracker = if host.eq_ignore_ascii_case("linear.app") {
+        TrackerKind::Linear
+    } else if host.to_ascii_lowercase().ends_with(".atlassian.net") || segments.first() == Some(&"browse") {
+        TrackerKind::Jira
+    } else {
+        return None;
+    };
+    let named = if tracker == TrackerKind::Linear { after("issue") } else { after("browse") };
+    let key = named.or_else(|| (!key.trim().is_empty()).then(|| key.trim().to_owned()))?;
+    Some((tracker, key))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     PullRequests,
@@ -222,6 +314,22 @@ pub struct ForgeView {
     /// The project picker once there are more projects than a menu shows
     /// well: a list with a search field, by the projects it was made for.
     project_select: Option<ProjectSelect>,
+    /// Shown beside a thread instead of as the page.
+    pub(crate) docked: Option<Docked>,
+    /// The address a docked view was opened from (its "Open on the host").
+    pub(crate) docked_url: String,
+    /// The repository the address names, when it is read through
+    /// `Command::ForgeOnRepo` (not the project's own).
+    via_link: Option<ForgeRepo>,
+    /// The repository the address names, kept to compare with the
+    /// project's once its host is known.
+    link_repo: Option<ForgeRepo>,
+    /// The conversation entry an address named, to scroll to once the pull
+    /// request shows; then the one it scrolled to, marked.
+    pub(crate) reveal: Option<String>,
+    pub(crate) revealed: Option<String>,
+    /// The pull request overview's scroll.
+    pub(crate) detail_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -274,8 +382,10 @@ impl ForgeView {
                 }
             }),
             cx.observe(&app, |this, app, cx| {
-                // The project may have been removed.
-                if let Some(id) = this.project
+                // The project may have been removed. (A view beside a thread
+                // may stand on no project: it reads the address's repository.)
+                if this.docked.is_none()
+                    && let Some(id) = this.project
                     && !app.read(cx).state().projects.iter().any(|p| p.id == id)
                 {
                     this.project = None;
@@ -349,12 +459,98 @@ impl ForgeView {
             method_for: None,
             route: None,
             project_select: None,
+            docked: None,
+            docked_url: String::new(),
+            via_link: None,
+            link_repo: None,
+            reveal: None,
+            revealed: None,
+            detail_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         }
     }
 
+    /// A view beside a thread: `docked` of `project` (the thread's), opened
+    /// from `url`. An address in another repository (or a thread without a
+    /// hosted project) is read through this machine's sign-in for that
+    /// repository; a pull request address opens on the part it points at.
+    pub fn docked(
+        app: Entity<AppState>,
+        workspace: WeakEntity<Workspace>,
+        project: Option<ProjectId>,
+        docked: Docked,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(app, workspace, window, cx);
+        let link = preview::parse(&item_address(url)).map(|(repo, ..)| repo);
+        this.via_link = if project.is_none() { link.clone() } else { None };
+        this.link_repo = link;
+        this.project = project.or(Some(ProjectId(0)));
+        this.docked_url = url.to_owned();
+        this.selected_pr = None;
+        this.pr_tab = PrTab::Overview;
+        this.refine = list::Refine::default();
+        this.filter = PrFilter::Open;
+        match &docked {
+            Docked::PullRequest { number } => {
+                this.page = Page::PullRequests;
+                this.selected_pr = Some(*number);
+                let (tab, reveal) = landing(url);
+                this.pr_tab = tab;
+                this.reveal = reveal;
+            }
+            Docked::PullRequests => this.page = Page::PullRequests,
+            Docked::Issue { tracker, key } => {
+                this.page = Page::Issues;
+                this.tracker = *tracker;
+                this.selected_issue = Some(key.clone());
+            }
+        }
+        this.docked = Some(docked);
+        this.load_info(cx);
+        this
+    }
+
+    /// What a "Workflow runs" row does: beside a thread it opens the run in
+    /// a tab there, on the page it opens the Workflows page.
+    pub(crate) fn run_opener(&self, cx: &Context<Self>) -> impl Fn(WorkflowRunId, &mut Window, &mut App) + Clone + 'static {
+        let (docked, weak, workspace) = (self.docked.is_some(), cx.weak_entity(), self.workspace.clone());
+        move |id, window, cx| {
+            if docked {
+                let _ = weak.update(cx, |_, cx| cx.emit(DockEvent::OpenWorkflowRun(id)));
+            } else {
+                let _ = workspace.update(cx, |w, cx| w.open_workflow_run(id, window, cx));
+            }
+        }
+    }
+
+    /// Opens a docked pull request on the part `url` points at (a link to
+    /// it clicked again, to another comment).
+    pub fn reveal_at(&mut self, url: &str, cx: &mut Context<Self>) {
+        let (tab, reveal) = landing(url);
+        self.revealed = None;
+        match (tab, reveal, &self.code) {
+            // The Code tab is open already: it scrolls to the file.
+            (PrTab::Code, Some(anchor), Some(code)) => code.update(cx, |code, cx| code.reveal(anchor, cx)),
+            (_, reveal, _) => self.reveal = reveal,
+        }
+        self.set_pr_tab(tab, cx);
+    }
+
+    /// Loads what a docked view shows once its host is known.
+    fn load_docked(&mut self, cx: &mut Context<Self>) {
+        match self.docked {
+            Some(Docked::PullRequest { .. }) => self.load_pr(false, cx),
+            Some(Docked::PullRequests) => self.load_prs(false, cx),
+            Some(Docked::Issue { .. }) => self.load_issue(false, cx),
+            None => {}
+        }
+    }
+
     fn is_shown(&self, cx: &App) -> bool {
-        self.workspace.upgrade().is_some_and(|w| *w.read(cx).route() == Route::Forge)
+        self.docked.is_some() || self.workspace.upgrade().is_some_and(|w| *w.read(cx).route() == Route::Forge)
     }
 
     /// The page became visible: pick a project if none, and refresh.
@@ -464,6 +660,15 @@ impl ForgeView {
             self.load_info(cx);
             return;
         }
+        if self.docked.is_some() {
+            match self.docked {
+                Some(Docked::PullRequest { .. }) => self.load_pr(true, cx),
+                Some(Docked::PullRequests) => self.load_prs(true, cx),
+                Some(Docked::Issue { .. }) => self.load_issue(true, cx),
+                None => {}
+            }
+            return;
+        }
         match self.page {
             Page::PullRequests => {
                 self.load_prs(true, cx);
@@ -483,6 +688,10 @@ impl ForgeView {
     // ── Loading ──────────────────────────────────────────────────────────
 
     fn call(&self, command: ForgeCommand, cx: &mut Context<Self>) -> Task<Result<Reply, String>> {
+        if let Some(repo) = &self.via_link {
+            let command = Command::ForgeOnRepo { repo: Box::new(repo.clone()), command: Box::new(command) };
+            return self.app.update(cx, |app, cx| app.call(command, cx));
+        }
         if let Some(route) = &self.route
             && !matches!(command, ForgeCommand::Info { .. } | ForgeCommand::Issues { .. } | ForgeCommand::ListIssues { .. } | ForgeCommand::Issue { .. })
         {
@@ -506,6 +715,22 @@ impl ForgeView {
             });
             let _ = this.update(cx, |this, cx| {
                 if this.info.finish(generation, result) {
+                    if this.docked.is_some() {
+                        // An address in another repository than the
+                        // project's: read that one instead.
+                        let project_repo = this.info.value.as_ref().and_then(|i| i.repo.as_ref());
+                        if this.via_link.is_none()
+                            && let Some(link) = this.link_repo.clone()
+                            && reads_through_link(project_repo, &link)
+                        {
+                            this.via_link = Some(link);
+                            this.load_info(cx);
+                            return;
+                        }
+                        this.load_docked(cx);
+                        cx.notify();
+                        return;
+                    }
                     // This machine can't reach the host: try the machines it
                     // routes pull requests through.
                     if let Some(info) = &this.info.value
@@ -623,6 +848,9 @@ impl ForgeView {
     }
 
     fn load_pr(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        if self.docked == Some(Docked::PullRequests) {
+            return; // A docked list opens pull requests in tabs of their own.
+        }
         let (Some(project), Some(number)) = (self.project, self.selected_pr) else { return };
         let generation = self.pr.begin();
         let task = self.call(ForgeCommand::PullRequest { project, number, refresh }, cx);
@@ -797,6 +1025,12 @@ impl ForgeView {
 
     /// Picks a pull request of another project (every project listed).
     pub(crate) fn select_listed(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
+        if self.docked == Some(Docked::PullRequests) {
+            self.selected_pr = Some(pr.number);
+            cx.emit(DockEvent::OpenPullRequest(pr.url.clone()));
+            cx.notify();
+            return;
+        }
         if let Some(project) = self.sources.get(&pr.url).copied()
             && self.project != Some(project)
         {
@@ -849,10 +1083,9 @@ impl ForgeView {
         self.pr_search = if target.is_some() { query::PrQuery::default() } else { query::PrQuery::parse(&raw, &me) };
         if let Some(target) = target {
             self.select_pr(target.number, cx);
-            let tab = match orbit_core::forge::links::pr_anchor(&raw) {
-                Some(orbit_core::forge::links::PrAnchor::Changes(_)) => PrTab::Code,
-                _ => PrTab::Overview,
-            };
+            let (tab, reveal) = landing(&raw);
+            self.reveal = reveal;
+            self.revealed = None;
             self.set_pr_tab(tab, cx);
         }
         self.keep_selection_visible(cx);
@@ -965,6 +1198,9 @@ impl ForgeView {
     /// Keeps the selection while it is in the list, else takes the first
     /// one shown, so the detail is never blank.
     fn keep_selection_visible(&mut self, cx: &mut Context<Self>) {
+        if self.docked.is_some() {
+            return;
+        }
         let shown: Vec<u64> = self.visible_prs().iter().map(|p| p.number).collect();
         let keep = self.selected_pr.filter(|n| shown.contains(n));
         let next = self.url_target.or(keep).or(shown.first().copied());
@@ -996,7 +1232,8 @@ impl ForgeView {
         });
         if !current {
             let (app, detail) = (self.app.clone(), detail.clone());
-            let code = cx.new(|cx| code::PrCode::new(app, project, &detail, cx));
+            let (via, reveal) = (self.via_link.clone(), self.reveal.take());
+            let code = cx.new(|cx| code::PrCode::new(app, project, &detail, via, reveal, cx));
             // A submitted review shows in the conversation and the list.
             self.code_subscription = Some(cx.subscribe(&code, |this, _, _: &code::ReviewSubmitted, cx| {
                 this.load_prs(true, cx);
@@ -1019,6 +1256,7 @@ impl ForgeView {
     pub(crate) fn select_pr(&mut self, number: u64, cx: &mut Context<Self>) {
         if self.selected_pr != Some(number) {
             self.selected_pr = Some(number);
+            self.revealed = None;
             self.pr.clear();
             self.code = None;
             self.logs.clear();
@@ -1647,13 +1885,91 @@ impl Focusable for ForgeView {
     }
 }
 
+impl ForgeView {
+    /// A docked view's bar: what it is, Refresh, and Open on the host.
+    fn render_dock_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let loading = self.info.loading || self.pr.loading || self.prs.loading || self.issue.loading;
+        let noun = self.forge_kind().review_noun();
+        let what = match &self.docked {
+            Some(Docked::PullRequest { number }) => format!("{}{number}", self.forge_kind().review_sigil()),
+            Some(Docked::PullRequests) => {
+                let repo = self.info.value.as_ref().and_then(|i| i.repo.as_ref()).map(|r| r.path.clone());
+                repo.map(|r| format!("{} · {r}", capitalized(noun))).unwrap_or_else(|| format!("{}s", capitalized(noun)))
+            }
+            Some(Docked::Issue { key, .. }) => key.clone(),
+            None => String::new(),
+        };
+        let url = if self.docked == Some(Docked::PullRequests) {
+            self.info.value.as_ref().and_then(|i| i.repo.as_ref()).map(|r| r.web_url.clone()).unwrap_or_default()
+        } else {
+            self.docked_url.clone()
+        };
+        h_flex()
+            .flex_none()
+            .h_8()
+            .px_2()
+            .gap_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(what))
+            .when(self.via_link.is_some(), |el| {
+                el.child(div().text_xs().text_color(theme.muted_foreground).child("another repository"))
+            })
+            .child(
+                Button::new("forge-dock-refresh")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::RefreshCw)
+                    .loading(loading)
+                    .tooltip_with_action("Refresh", &RefreshForge, Some("Forge"))
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(true, cx))),
+            )
+            .when(!url.is_empty(), |el| {
+                el.child(
+                    Button::new("forge-dock-host")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ExternalLink)
+                        .tooltip("Open on the host")
+                        .on_click(move |_, _, cx| Self::open_url(&url, cx)),
+                )
+            })
+    }
+}
+
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
 impl Render for ForgeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        if let Some(docked) = self.docked.clone() {
+            let body = match self.render_blocked(cx) {
+                Some(blocked) => blocked,
+                None => match docked {
+                    Docked::PullRequest { .. } => detail::render(self, window, cx),
+                    Docked::PullRequests => list::render_pull_requests(self, window, cx),
+                    Docked::Issue { .. } => issues::render_detail(self, window, cx),
+                },
+            };
+            return v_flex()
+                .size_full()
+                .key_context("Forge")
+                .track_focus(&self.focus)
+                .bg(theme.background)
+                .on_action(cx.listener(|this, _: &RefreshForge, _, cx| this.refresh(true, cx)))
+                .on_action(cx.listener(|this, _: &SelectNextItem, _, cx| this.step(1, cx)))
+                .on_action(cx.listener(|this, _: &SelectPreviousItem, _, cx| this.step(-1, cx)))
+                .child(self.render_dock_bar(cx))
+                .child(div().flex_1().min_h_0().child(body));
+        }
         let body = match self.render_blocked(cx) {
             Some(blocked) => v_flex().flex_1().min_h_0().child(blocked).into_any_element(),
             None => match self.page {
-                Page::PullRequests => list::render_pull_requests(self, window, cx).into_any_element(),
+                Page::PullRequests => list::render_pull_requests(self, window, cx),
                 Page::Issues => issues::render(self, window, cx).into_any_element(),
             },
         };
@@ -1682,6 +1998,33 @@ mod tests {
     use orbit_proto::ProjectId;
 
     use super::{PROJECT_SEARCH_THRESHOLD, project_labels};
+
+    #[test]
+    fn an_address_opens_the_right_item_beside_a_thread() {
+        use orbit_proto::{ForgeKind, ForgeRepo, TrackerKind};
+
+        use super::{PrTab, docked_issue, docked_pull_request, landing, reads_through_link};
+        assert_eq!(docked_pull_request("https://github.com/acme/widgets/pull/42/files#diff-1"), Some(42));
+        assert_eq!(docked_pull_request("https://gitlab.com/g/app/-/merge_requests/7"), Some(7));
+        assert_eq!(docked_pull_request("https://github.com/acme/widgets/issues/3"), None);
+        assert_eq!(docked_issue("https://github.com/acme/widgets/issues/3", "#3"), Some((TrackerKind::GitHub, "#3".into())));
+        assert_eq!(docked_issue("https://gitlab.com/g/app/-/issues/9", ""), Some((TrackerKind::GitLab, "#9".into())));
+        assert_eq!(docked_issue("https://linear.app/acme/issue/eng-7/fix-the-header", ""), Some((TrackerKind::Linear, "ENG-7".into())));
+        assert_eq!(docked_issue("https://acme.atlassian.net/browse/OPS-12", ""), Some((TrackerKind::Jira, "OPS-12".into())));
+        assert_eq!(docked_issue("https://linear.app/acme/view/123", "ENG-8"), Some((TrackerKind::Linear, "ENG-8".into())), "the link's own key");
+        assert_eq!(docked_issue("https://example.com/somewhere", "X-1"), None);
+        // A pull request address lands on the part it points at.
+        assert_eq!(landing("https://github.com/acme/widgets/pull/42#issuecomment-5"), (PrTab::Overview, Some("issuecomment-5".into())));
+        assert_eq!(landing("https://github.com/acme/widgets/pull/42/files"), (PrTab::Code, None));
+        assert_eq!(landing("https://github.com/acme/widgets/pull/42/files#diff-AB12"), (PrTab::Code, Some("diff-ab12".into())));
+        assert_eq!(landing("https://github.com/acme/widgets/pull/42#how-to-test"), (PrTab::Overview, None));
+        // The project's own repository is read through the project; another
+        // one through this machine's sign-in for it.
+        let repo = |path: &str| ForgeRepo { kind: ForgeKind::GitHub, host: "github.com".into(), path: path.into(), web_url: String::new(), remote: "origin".into() };
+        assert!(!reads_through_link(Some(&repo("acme/widgets")), &repo("Acme/Widgets")));
+        assert!(reads_through_link(Some(&repo("acme/widgets")), &repo("acme/other")));
+        assert!(reads_through_link(None, &repo("acme/widgets")), "a project without a hosted repository");
+    }
 
     #[test]
     fn every_project_label_names_one_project() {

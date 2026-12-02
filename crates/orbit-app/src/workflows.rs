@@ -83,10 +83,28 @@ pub fn runs_concerning<'a>(runs: &'a [WorkflowRun], reference: &str) -> Vec<&'a 
 /// "Workflow runs" for an issue or pull request page: each run about or
 /// touching it, with its state; clicking one opens it on the Workflows
 /// page. `None` when no run concerns it.
+/// The runs a thread's right panel offers: the ones its agent steps ran in
+/// `thread`, about the thread (`thread:<id>`) or about one of its linked
+/// pull requests and issues, newest first.
+pub fn runs_for_thread<'a>(runs: &'a [WorkflowRun], thread: ThreadId, links: &[String]) -> Vec<&'a WorkflowRun> {
+    let own = format!("thread:{thread}");
+    let mut found: Vec<&WorkflowRun> = runs
+        .iter()
+        .filter(|r| {
+            let info = RunInfo::of(r);
+            r.threads().any(|t| t == thread) || info.concerns(&own) || links.iter().any(|l| info.concerns(l))
+        })
+        .collect();
+    found.sort_by_key(|r| std::cmp::Reverse(r.created_ms));
+    found
+}
+
+/// The "Workflow runs" section of an issue or pull request; a row opens
+/// its run through `open` (the Workflows page, or a tab beside the thread).
 pub fn runs_section(
     runs: &[WorkflowRun],
     reference: &str,
-    workspace: WeakEntity<Workspace>,
+    open: impl Fn(WorkflowRunId, &mut Window, &mut App) + Clone + 'static,
     cx: &App,
 ) -> Option<AnyElement> {
     let found = runs_concerning(runs, reference);
@@ -106,7 +124,7 @@ pub fn runs_section(
             if touched { " · touched it" } else { "" },
             format::relative_time(run.created_ms, now)
         );
-        let workspace = workspace.clone();
+        let open = open.clone();
         h_flex()
             .id(("subject-run", id.0))
             .gap_2()
@@ -115,9 +133,7 @@ pub fn runs_section(
             .rounded(theme.radius)
             .cursor_default()
             .hover(|s| s.bg(theme.list_hover))
-            .on_click(move |_, window, cx| {
-                let _ = workspace.update(cx, |w, cx| w.open_workflow_run(id, window, cx));
-            })
+            .on_click(move |_, window, cx| open(id, window, cx))
             .child(status_icon_of(run, cx))
             .child(
                 v_flex()
@@ -180,6 +196,8 @@ pub struct WorkflowsView {
     editing: Option<String>,
     error: Option<String>,
     busy: bool,
+    /// Shown beside a thread: this run alone, without the list.
+    docked: Option<WorkflowRunId>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -217,8 +235,18 @@ impl WorkflowsView {
             editing: None,
             error: None,
             busy: false,
+            docked: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// One run beside a thread (a tab of its right panel).
+    pub fn docked(app: Entity<AppState>, workspace: WeakEntity<Workspace>, run: WorkflowRunId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::new(app, workspace, window, cx);
+        this.filter = Filter::All;
+        this.selected = Some(run);
+        this.docked = Some(run);
+        this
     }
 
     pub fn focus(this: &Entity<Self>, window: &mut Window, cx: &mut App) {
@@ -1114,6 +1142,9 @@ fn code_block(text: &str, cx: &App) -> Div {
 impl Render for WorkflowsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        if let Some(run) = self.docked {
+            return v_flex().size_full().key_context("Workflows").track_focus(&self.focus).bg(theme.background).child(self.render_run(run, cx));
+        }
         let (list, detail) = if self.filter == Filter::Files {
             (self.render_files(cx), self.render_editor(cx))
         } else {
@@ -1198,5 +1229,35 @@ mod tests {
         assert!(!narrows(&run, "#13") && !narrows(&run, "nightly"));
         assert_eq!(short_subject("https://github.com/a/b/pull/12"), "#12");
         assert_eq!(short_subject("thread:thr_1"), "thread thr_1");
+    }
+
+    #[test]
+    fn a_thread_offers_the_runs_it_took_part_in_or_is_about() {
+        let thread = ThreadId::new();
+        let about = |subject: String, created_ms: u64| {
+            let info = orbit_proto::workflow_info::RunInfo {
+                tags: Vec::new(),
+                subjects: vec![orbit_proto::workflow_info::Subject { reference: subject, primary: true }],
+            };
+            let record = StepRecord { id: "@run".into(), status: StepStatus::Done, output: info.to_output(), ..Default::default() };
+            WorkflowRun { id: WorkflowRunId::new(), steps: vec![record], created_ms, ..Default::default() }
+        };
+        let ran_here = WorkflowRun {
+            id: WorkflowRunId::new(),
+            steps: vec![StepRecord { id: "fix".into(), thread: Some(thread), ..Default::default() }],
+            created_ms: 1,
+            ..Default::default()
+        };
+        let pr = "https://github.com/a/b/pull/12";
+        let runs = vec![
+            ran_here.clone(),
+            about(format!("thread:{thread}"), 2),
+            about(pr.into(), 3),
+            about("https://github.com/a/b/pull/13".into(), 4),
+            about(format!("thread:{}", ThreadId::new()), 5),
+        ];
+        let found: Vec<u64> = super::runs_for_thread(&runs, thread, &[pr.to_owned()]).iter().map(|r| r.created_ms).collect();
+        assert_eq!(found, [3, 2, 1], "newest first; another pull request and another thread are left out");
+        assert!(super::runs_for_thread(&runs, ThreadId::new(), &[]).is_empty());
     }
 }

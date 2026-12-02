@@ -644,7 +644,7 @@ pub(super) fn diffs() -> SettingPage {
                 "Open pull requests in Orbit",
                 SettingField::switch(|cx| crate::prefs::get(cx).review.prs_in_app, |v, cx| crate::prefs::update(cx, |p| p.review.prs_in_app = v)),
             )
-            .description("A pull request link in a reply opens its page here instead of in the browser. Commit links always open in the review when the repository has the commit.")
+            .description("A pull request link in a reply opens beside the thread, on the part it points at (its changes, a comment), instead of in the browser. Commit links always open in the review when the repository has the commit.")
             .keywords(["pull request", "merge request", "link", "browser"]),
         ),
     ])

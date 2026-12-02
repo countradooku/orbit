@@ -100,7 +100,7 @@ fn involvement_label(filter: PrFilter) -> &'static str {
     if filter == PrFilter::Open { "Everyone" } else { filter.label() }
 }
 
-pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut Context<ForgeView>) -> impl IntoElement {
+pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut Context<ForgeView>) -> AnyElement {
     let theme = cx.theme().clone();
     let open = view.filter.open_only();
     let state_ix = if open { 0 } else { STATES.iter().position(|f| *f == view.filter).unwrap_or(0) };
@@ -304,8 +304,12 @@ pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut 
         .child(body)
         .children(more)
         .children(close_zone);
+    // Beside a thread the list stands alone: a row opens its own tab.
+    if view.docked.is_some() {
+        return list.into_any_element();
+    }
     let detail = super::detail::render(view, window, cx);
-    split(view, "forge-prs", list, detail, cx)
+    split(view, "forge-prs", list, detail, cx).into_any_element()
 }
 
 /// What the ticked pull requests can do together: close them all.

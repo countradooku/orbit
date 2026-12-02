@@ -3,6 +3,12 @@
 //! `<video>` tag) as a player; the Markdown view can't play one, so the body
 //! is cut around each video and the video gets a card of its own.
 //!
+//! Play opens the video in a small picture-in-picture window of Orbit's own
+//! (the system web view's player, or Chrome's when that engine is chosen),
+//! floating above the others so the description stays readable; where
+//! pages can't be embedded (Wayland without Chrome) it opens in the
+//! browser. The card also opens it in the browser on demand.
+//!
 //! Cutting a document breaks what one part says about another: a link
 //! reference (`[docs][1]` with `[1]: https://…` further down) and a
 //! footnote (`[^1]` with `[^1]: …` at the end). Link definitions are
@@ -11,7 +17,7 @@
 //! italics), so it still points at the note below the video. T3 Code lost
 //! those links when a video sat between a footnote and its note.
 
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
@@ -123,8 +129,30 @@ pub fn split(body: &str) -> Vec<Segment> {
     parts
 }
 
-/// The description: Markdown with a card for each video, which plays in
-/// the browser (the Markdown view has no player).
+/// The address Play opens in Orbit's player window: a web address only.
+pub fn playable(url: &str) -> Option<orbit_browser::Url> {
+    let lower = url.trim().to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return None;
+    }
+    orbit_browser::parse_address(url).ok()
+}
+
+/// Plays `url` in a picture-in-picture window; in the browser where Orbit
+/// can't show pages.
+fn play(url: &str, name: &str, window: &mut Window, cx: &mut App) {
+    match playable(url).filter(|_| orbit_browser::embeds_pages(cx)) {
+        Some(address) => {
+            if crate::thread::preview_window::open(None, name, vec![address], 0, true, window.window_handle(), cx).is_none() {
+                super::ForgeView::open_url(url, cx);
+            }
+        }
+        None => super::ForgeView::open_url(url, cx),
+    }
+}
+
+/// The description: Markdown with a card for each video, which plays in a
+/// picture-in-picture window (the Markdown view has no player).
 pub fn render(id: &str, body: &str, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let parts = split(body);
@@ -148,16 +176,25 @@ pub fn render(id: &str, body: &str, cx: &App) -> AnyElement {
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_sm().truncate().child(name))
+                        .child(div().text_sm().truncate().child(name.clone()))
                         .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(url.clone())),
                 )
-                .child(
+                .child({
+                    let (url, name) = (url.clone(), name.clone());
                     Button::new(SharedString::from(format!("{id}-play-{i}")))
                         .outline()
                         .xsmall()
-                        .icon(Icon::new(IconName::ExternalLink))
+                        .icon(Icon::new(IconName::Play))
                         .label("Play")
-                        .tooltip("Play it in the browser")
+                        .tooltip("Play it in a picture-in-picture window")
+                        .on_click(move |_, window, cx| play(&url, &name, window, cx))
+                })
+                .child(
+                    Button::new(SharedString::from(format!("{id}-browser-{i}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::ExternalLink))
+                        .tooltip("Open it in the browser")
                         .on_click(move |_, _, cx| super::ForgeView::open_url(&url, cx)),
                 )
                 .into_any_element(),
@@ -167,9 +204,17 @@ pub fn render(id: &str, body: &str, cx: &App) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{Segment, split, video_url};
+    use super::{Segment, playable, split, video_url};
 
     const VIDEO: &str = "https://github.com/user-attachments/assets/1b2c3d4e-0000-4000-8000-000000000000";
+
+    #[test]
+    fn play_opens_web_addresses_only() {
+        assert_eq!(playable(VIDEO).map(|u| u.to_string()), Some(VIDEO.to_owned()));
+        assert!(playable("https://cdn.example.com/demo.mp4").is_some());
+        assert!(playable("file:///etc/passwd").is_none());
+        assert!(playable("javascript:alert(1)").is_none());
+    }
 
     #[test]
     fn a_body_without_video_stays_whole() {

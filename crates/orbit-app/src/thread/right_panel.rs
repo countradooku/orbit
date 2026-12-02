@@ -1,8 +1,15 @@
 //! The right panel: one tab strip for everything shown beside a thread.
 //! Its surfaces are the thread's details card, a linked thread (a side
 //! chat, a fork, the parent, a thread the agent started), a subagent's
-//! transcript, the files, the preview, the terminal dock, the changes, and
-//! a linked pull request or issue.
+//! transcript, the files, the preview, the terminal dock, the changes, a
+//! pull request (any address: the project's own, or another repository's
+//! read through this machine's sign-in), the project's pull request list,
+//! an issue, and a workflow run.
+//!
+//! * A pull request opens on the part its address points at: its changes
+//!   on the Code tab, a comment scrolled to in the conversation. A row of
+//!   the docked list opens its pull request in a tab of its own, and a
+//!   "Workflow runs" row its run.
 //!
 //! * A surface opens once: opening it again shows its tab; Duplicate makes
 //!   a second tab of it.
@@ -56,8 +63,12 @@ pub enum Surface {
     Browser,
     Terminal,
     Changes,
+    /// A pull request, by its address (without the part it points at).
     PullRequest(String),
+    /// The project's pull requests.
+    PullRequests,
     Issue(String),
+    WorkflowRun(WorkflowRunId),
 }
 
 impl Surface {
@@ -70,8 +81,9 @@ impl Surface {
             Surface::Browser => Lucide::AppWindow,
             Surface::Terminal => Lucide::SquareTerminal,
             Surface::Changes => Lucide::FileDiff,
-            Surface::PullRequest(_) => Lucide::GitPullRequest,
+            Surface::PullRequest(_) | Surface::PullRequests => Lucide::GitPullRequest,
             Surface::Issue(_) => Lucide::CircleDot,
+            Surface::WorkflowRun(_) => Lucide::ListChecks,
         })
     }
 
@@ -228,7 +240,79 @@ impl Tabs {
     }
 }
 
+/// The views behind the pull request, list, issue and workflow run tabs,
+/// by surface (a duplicated tab shares its view).
+#[derive(Default)]
+pub struct Docks {
+    forge: Vec<(Surface, Entity<crate::forge::ForgeView>, Subscription)>,
+    runs: Vec<(WorkflowRunId, Entity<crate::workflows::WorkflowsView>)>,
+}
+
+impl Docks {
+    /// Lets go of the views no tab shows any more.
+    fn drop_gone(&mut self, gone: &[Surface]) {
+        self.forge.retain(|(s, ..)| !gone.contains(s));
+        self.runs.retain(|(id, _)| !gone.contains(&Surface::WorkflowRun(*id)));
+    }
+}
+
 impl ThreadView {
+    /// Opens the pull request `link` names beside the thread, on the part
+    /// it points at (a link clicked in a reply, a chip under one).
+    pub(crate) fn open_pull_request_beside(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let surface = Surface::PullRequest(crate::forge::item_address(link));
+        match self.docks.forge.iter().find(|(s, ..)| *s == surface).map(|(_, view, _)| view.clone()) {
+            Some(view) => view.update(cx, |view, cx| view.reveal_at(link, cx)),
+            None => {
+                self.forge_dock(&surface, Some(link), window, cx);
+            }
+        }
+        self.open_surface(surface, window, cx);
+    }
+
+    /// The view behind a pull request, list or issue tab, made the first
+    /// time it shows; `link` is the address it opens on (the tab's own
+    /// address when `None`).
+    fn forge_dock(&mut self, surface: &Surface, link: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<crate::forge::ForgeView>> {
+        use crate::forge::{DockEvent, Docked, ForgeView};
+        if let Some((_, view, _)) = self.docks.forge.iter().find(|(s, ..)| s == surface) {
+            return Some(view.clone());
+        }
+        let (docked, url) = match surface {
+            Surface::PullRequest(url) => {
+                let url = link.unwrap_or(url).to_owned();
+                (Docked::PullRequest { number: crate::forge::docked_pull_request(&url)? }, url)
+            }
+            Surface::PullRequests => (Docked::PullRequests, String::new()),
+            Surface::Issue(url) => {
+                let key = self.thread(cx).and_then(|t| t.links.iter().find(|l| l.url == *url)).map(|l| l.key.clone()).unwrap_or_default();
+                let (tracker, key) = crate::forge::docked_issue(url, &key)?;
+                (Docked::Issue { tracker, key }, url.clone())
+            }
+            _ => return None,
+        };
+        let project = self.thread(cx).and_then(|t| t.project);
+        let (app, workspace) = (self.app.clone(), self.workspace.clone());
+        let view = cx.new(|cx| ForgeView::docked(app, workspace, project, docked, &url, window, cx));
+        let events = cx.subscribe_in(&view, window, |this, _, event: &DockEvent, window, cx| match event {
+            DockEvent::OpenPullRequest(url) => this.open_pull_request_beside(url, window, cx),
+            DockEvent::OpenWorkflowRun(run) => this.open_surface(Surface::WorkflowRun(*run), window, cx),
+        });
+        self.docks.forge.push((surface.clone(), view.clone(), events));
+        Some(view)
+    }
+
+    /// The view behind a workflow run tab, made the first time it shows.
+    fn run_dock(&mut self, run: WorkflowRunId, window: &mut Window, cx: &mut Context<Self>) -> Entity<crate::workflows::WorkflowsView> {
+        if let Some((_, view)) = self.docks.runs.iter().find(|(id, _)| *id == run) {
+            return view.clone();
+        }
+        let (app, workspace) = (self.app.clone(), self.workspace.clone());
+        let view = cx.new(|cx| crate::workflows::WorkflowsView::docked(app, workspace, run, window, cx));
+        self.docks.runs.push((run, view.clone()));
+        view
+    }
+
     /// Shows `surface` in the right panel, starting what it needs.
     pub(crate) fn open_surface(&mut self, surface: Surface, window: &mut Window, cx: &mut Context<Self>) {
         match &surface {
@@ -247,6 +331,7 @@ impl ThreadView {
 
     /// Ends what closed tabs showed.
     fn closed_surfaces(&mut self, gone: Vec<Surface>, window: &mut Window, cx: &mut Context<Self>) {
+        self.docks.drop_gone(&gone);
         for surface in gone {
             match surface {
                 Surface::Files => self.panels.files.update(cx, |f, cx| f.set_open(false, window, cx)),
@@ -372,6 +457,7 @@ impl ThreadView {
             self.thread(cx)
                 .and_then(|t| t.links.iter().find(|l| l.url == url))
                 .map(|l| if l.title.is_empty() { l.key.clone() } else { format!("{} {}", l.key, l.title) })
+                .or_else(|| crate::forge::docked_pull_request(url).map(|n| format!("{}{n}", if url.contains("/-/merge_requests/") { "!" } else { "#" })))
                 .unwrap_or_else(|| url.rsplit('/').next().unwrap_or(url).to_owned())
         };
         match &tab.surface {
@@ -387,6 +473,8 @@ impl ThreadView {
             Surface::Terminal => "Terminal".into(),
             Surface::Changes => "Changes".into(),
             Surface::PullRequest(url) | Surface::Issue(url) => link_title(url),
+            Surface::PullRequests => "Pull requests".into(),
+            Surface::WorkflowRun(id) => state.workflow_run(*id).map(|r| r.title.clone()).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Workflow run".into()),
         }
     }
 
@@ -400,9 +488,18 @@ impl ThreadView {
             ("Changes".to_owned(), Surface::Changes),
         ];
         if let Some(thread) = self.thread(cx) {
+            if thread.project.is_some() {
+                out.push(("Pull requests".to_owned(), Surface::PullRequests));
+            }
             for link in &thread.links {
                 let label = if link.title.is_empty() { link.key.clone() } else { format!("{} {}", link.key, link.title) };
                 out.push((label, if link.kind == LinkKind::Issue { Surface::Issue(link.url.clone()) } else { Surface::PullRequest(link.url.clone()) }));
+            }
+            let links: Vec<String> = thread.links.iter().map(|l| l.url.clone()).collect();
+            let state = self.app.read(cx).state();
+            for run in crate::workflows::runs_for_thread(&state.workflow_runs, self.id, &links).into_iter().take(8) {
+                let title = if run.title.trim().is_empty() { run.workflow.clone() } else { run.title.clone() };
+                out.push((format!("Run: {title}"), Surface::WorkflowRun(run.id)));
             }
         }
         for (title, id) in super::linked::related(self, cx).into_iter().map(|r| (r.label, r.thread)) {
@@ -440,6 +537,18 @@ impl ThreadView {
                 }
             }
             Surface::Issue(url) => cx.open_url(url),
+            Surface::PullRequests => {
+                let project = self.thread(cx).and_then(|t| t.project);
+                if let Some(workspace) = self.workspace.upgrade() {
+                    workspace.update(cx, |w, cx| w.open_pull_requests(project, window, cx));
+                }
+            }
+            Surface::WorkflowRun(run) => {
+                let run = *run;
+                if let Some(workspace) = self.workspace.upgrade() {
+                    workspace.update(cx, |w, cx| w.open_workflow_run(run, window, cx));
+                }
+            }
             Surface::Details | Surface::Files | Surface::Terminal => {}
         }
     }
@@ -612,7 +721,13 @@ impl ThreadView {
             },
             Surface::Terminal => self.panels.dock.clone().into_any_element(),
             Surface::Changes => padded(super::details::changes(self, cx)),
+            Surface::PullRequest(_) | Surface::Issue(_) | Surface::PullRequests if let Some(view) = self.forge_dock(surface, None, window, cx) => {
+                view.into_any_element()
+            }
+            Surface::WorkflowRun(run) => self.run_dock(*run, window, cx).into_any_element(),
+            Surface::PullRequests => div().into_any_element(),
             Surface::PullRequest(url) | Surface::Issue(url) => {
+                // An address Orbit can't read: what it is, and where it opens.
                 let link = self.thread(cx).and_then(|t| t.links.iter().find(|l| l.url == *url)).cloned();
                 let (view, url_owned, surface) = (cx.weak_entity(), url.clone(), surface.clone());
                 padded(
@@ -653,6 +768,7 @@ impl ThreadView {
             (Surface::Browser, Some(rems)) => (window.rem_size() * rems).clamp(px(320.), px(1600.)),
             (Surface::Browser, None) => px(1100.),
             (Surface::Files, _) if self.panels.files.read(cx).has_viewer() => px(760.),
+            (Surface::PullRequest(_) | Surface::Issue(_) | Surface::WorkflowRun(_), _) => px(640.),
             _ => px(420.),
         };
         let column = v_flex()
@@ -677,6 +793,24 @@ impl ThreadView {
 #[cfg(test)]
 mod tests {
     use super::{Surface, Tabs};
+    use crate::forge::item_address as pull_request_key;
+
+    #[test]
+    fn every_link_to_a_pull_request_shows_one_tab() {
+        let pr = "https://github.com/acme/widgets/pull/42";
+        for link in [pr.to_owned(), format!("{pr}/files#diff-1"), format!("{pr}#issuecomment-7"), format!("{pr}/")] {
+            assert_eq!(pull_request_key(&link), pr, "{link}");
+        }
+        assert_eq!(pull_request_key("https://gitlab.com/g/app/-/merge_requests/7/diffs#note_3"), "https://gitlab.com/g/app/-/merge_requests/7");
+        assert_eq!(pull_request_key("https://codeberg.org/o/r/pulls/4/files"), "https://codeberg.org/o/r/pulls/4", "Forgejo, up to the number");
+        let mut tabs = Tabs::default();
+        let first = tabs.open(Surface::PullRequest(pull_request_key(&format!("{pr}#issuecomment-7"))));
+        assert_eq!(tabs.open(Surface::PullRequest(pull_request_key(&format!("{pr}/files")))), first, "the same tab, shown again");
+        tabs.open(Surface::PullRequests);
+        tabs.open(Surface::WorkflowRun(orbit_proto::WorkflowRunId::new()));
+        assert_eq!(tabs.tabs().len(), 3);
+        assert_eq!(tabs.close_all().len(), 3, "each one's view is let go");
+    }
 
     fn surfaces(tabs: &Tabs) -> Vec<Surface> {
         tabs.tabs().iter().map(|t| t.surface.clone()).collect()

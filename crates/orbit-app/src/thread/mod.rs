@@ -302,6 +302,9 @@ pub struct ThreadView {
     right_focus: FocusHandle,
     /// The panels that were open at the last look, to add or drop their tab.
     seen_open: Vec<right_panel::Surface>,
+    /// Pull requests, the pull request list, issues and workflow runs
+    /// opened in the right panel, made when their tab first shows.
+    docks: right_panel::Docks,
     /// The host's load for the details card, and the task reading it.
     machine_load: Option<HostResources>,
     load_polling: bool,
@@ -473,6 +476,7 @@ impl ThreadView {
             right_split: cx.new(|_| ResizableState::default()),
             right_focus: cx.focus_handle(),
             seen_open: Vec::new(),
+            docks: Default::default(),
             machine_load: None,
             load_polling: false,
             details_folded: HashSet::new(),
