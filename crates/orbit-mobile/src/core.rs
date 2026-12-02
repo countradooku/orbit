@@ -30,11 +30,13 @@ use std::time::{Duration, Instant};
 use crossfire::{AsyncRx, mpsc};
 use orbit_net::state::{ClientState, ItemChange};
 use orbit_net::{ConnectionStatus, RemoteClient, Update};
-use orbit_proto::{Command, HostCommand, Reach, Reply, ThreadId};
+use orbit_proto::{Command, HostCommand, Reach, Reply, RequestId, ThreadId, ThreadPatch};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{self, Cache};
+use crate::hosts::{ConnectionProblem, HostSummary};
 use crate::model::*;
+use crate::requests::{Answer, InboxItem};
 
 /// How often changed state is written to the cache.
 const FLUSH_EVERY: Duration = Duration::from_secs(2);
@@ -47,6 +49,83 @@ pub trait CoreObserver: Send + Sync {
     fn connection_changed(&self, state: ConnectionState);
     fn threads_changed(&self, diff: ThreadListDiff);
     fn timeline_changed(&self, diff: TimelineDiff);
+    /// Every unanswered request across the host's threads, oldest first,
+    /// whenever that changes (the whole list: it is short).
+    fn inbox_changed(&self, items: Vec<InboxItem>);
+    /// Something the user asked for failed (an action, an answer): show
+    /// it briefly.
+    fn notice(&self, message: String);
+}
+
+/// What a swipe or menu does to a thread. [`OrbitCore::act`] returns the
+/// action that undoes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ThreadAction {
+    Pin,
+    Unpin,
+    /// Done for now: out of the active list.
+    Settle,
+    Unsettle,
+    /// Hidden until `until_ms` (Unix ms); it wakes early when it needs you.
+    Snooze { until_ms: u64 },
+    Unsnooze,
+    Archive,
+    Unarchive,
+    MarkRead,
+    MarkUnread,
+}
+
+impl ThreadAction {
+    fn patch(self) -> ThreadPatch {
+        let mut patch = ThreadPatch::default();
+        match self {
+            ThreadAction::Pin => patch.pinned = Some(true),
+            ThreadAction::Unpin => patch.pinned = Some(false),
+            ThreadAction::Settle => patch.settled = Some(true),
+            ThreadAction::Unsettle => patch.settled = Some(false),
+            ThreadAction::Snooze { until_ms } => patch.snooze_until = Some(Some(until_ms)),
+            ThreadAction::Unsnooze => patch.snooze_until = Some(None),
+            ThreadAction::Archive => patch.archived = Some(true),
+            ThreadAction::Unarchive => patch.archived = Some(false),
+            ThreadAction::MarkRead => patch.unread = Some(false),
+            ThreadAction::MarkUnread => patch.unread = Some(true),
+        }
+        patch
+    }
+
+    /// The action that puts `thread` back as it is now.
+    fn undo(self, thread: &orbit_proto::Thread, now: u64) -> ThreadAction {
+        match self {
+            ThreadAction::Pin | ThreadAction::Unpin => if thread.pinned { ThreadAction::Pin } else { ThreadAction::Unpin },
+            ThreadAction::Settle | ThreadAction::Unsettle => {
+                if thread.settled_ms.is_some() { ThreadAction::Settle } else { ThreadAction::Unsettle }
+            }
+            ThreadAction::Snooze { .. } | ThreadAction::Unsnooze => match thread.snoozed_until {
+                Some(until_ms) if until_ms > now => ThreadAction::Snooze { until_ms },
+                _ => ThreadAction::Unsnooze,
+            },
+            ThreadAction::Archive | ThreadAction::Unarchive => {
+                if thread.archived { ThreadAction::Archive } else { ThreadAction::Unarchive }
+            }
+            ThreadAction::MarkRead | ThreadAction::MarkUnread => {
+                if thread.unread { ThreadAction::MarkUnread } else { ThreadAction::MarkRead }
+            }
+        }
+    }
+
+    fn failed(self) -> &'static str {
+        match self {
+            ThreadAction::Pin => "Couldn’t pin the thread",
+            ThreadAction::Unpin => "Couldn’t unpin the thread",
+            ThreadAction::Settle => "Couldn’t settle the thread",
+            ThreadAction::Unsettle => "Couldn’t wake the thread",
+            ThreadAction::Snooze { .. } => "Couldn’t snooze the thread",
+            ThreadAction::Unsnooze => "Couldn’t wake the thread",
+            ThreadAction::Archive => "Couldn’t archive the thread",
+            ThreadAction::Unarchive => "Couldn’t restore the thread",
+            ThreadAction::MarkRead | ThreadAction::MarkUnread => "Couldn’t mark the thread",
+        }
+    }
 }
 
 /// Told the digits to show while the person at the host decides.
@@ -129,6 +208,9 @@ struct Shared {
     /// stops.
     serial: u64,
     view: View,
+    /// Stopped retrying: the host doesn't know this device any more. The
+    /// reason it gave.
+    halted: Option<String>,
 }
 
 /// The cached thread list.
@@ -136,6 +218,12 @@ struct Shared {
 struct CachedList {
     projects: Vec<ProjectRow>,
     threads: Vec<ThreadRow>,
+    /// The Inbox when it was saved.
+    #[serde(default)]
+    inbox: Vec<InboxItem>,
+    /// When it was saved (Unix ms).
+    #[serde(default)]
+    saved_ms: u64,
 }
 
 #[derive(Default)]
@@ -152,6 +240,11 @@ struct View {
     dirty_list: bool,
     dirty_timelines: HashSet<ThreadId>,
     last_flush: Option<Instant>,
+    /// The Inbox as the app has it.
+    inbox: Vec<InboxItem>,
+    /// Per open timeline, each row's attempt and fold as last sent, so a
+    /// retry that folds earlier rows sends them as updates.
+    folds: HashMap<ThreadId, Vec<(u32, String)>>,
 }
 
 /// What a batch produced for the observer, sent once the lock is released.
@@ -160,6 +253,7 @@ struct Out {
     connection: Option<ConnectionState>,
     threads: Option<ThreadListDiff>,
     timelines: Vec<TimelineDiff>,
+    inbox: Option<Vec<InboxItem>>,
 }
 
 impl Out {
@@ -170,9 +264,33 @@ impl Out {
         if let Some(diff) = self.threads {
             observer.threads_changed(diff);
         }
+        if let Some(items) = self.inbox {
+            observer.inbox_changed(items);
+        }
         for diff in self.timelines {
             observer.timeline_changed(diff);
         }
+    }
+}
+
+impl View {
+    /// The provider of a thread, which decides its requests' buttons.
+    fn provider(&self, thread: ThreadId) -> orbit_proto::ProviderKind {
+        self.state.threads.get(&thread).map(|t| t.config.provider).unwrap_or_default()
+    }
+
+    /// The Inbox from the threads, oldest request first.
+    fn compute_inbox(&self) -> Vec<InboxItem> {
+        let names: HashMap<u64, &str> = self.state.projects.iter().map(|p| (p.id.0, p.name.as_str())).collect();
+        let mut items: Vec<InboxItem> = self
+            .state
+            .threads
+            .values()
+            .filter(|t| !t.side)
+            .flat_map(|t| crate::requests::inbox_items(t, t.project.and_then(|p| names.get(&p.0).copied()).unwrap_or_default()))
+            .collect();
+        crate::requests::sort_inbox(&mut items);
+        items
     }
 }
 
@@ -292,6 +410,52 @@ impl OrbitCore {
         Ok(())
     }
 
+    /// Removes this device from the host too, then forgets the host here.
+    /// Blocks while it asks the host (up to ten seconds or so). When the
+    /// host can't be reached or is too old to do it, nothing is forgotten
+    /// and the error says so: the app offers to forget it here only
+    /// (`remove_host`) and to remove the device on the computer by hand.
+    pub fn unpair_host(&self, host_id: String) -> Result<(), MobileError> {
+        not_on_core_thread()?;
+        let record = self.inner.record(&host_id).ok_or(MobileError::UnknownHost)?;
+        orbit_net::share::unpair(&record.info.address, &record.token).map_err(|why| {
+            MobileError::host(format!("{why} Remove this device on {} in Settings › Hosts › Share, or forget it here only.", record.info.name))
+        })?;
+        self.remove_host(host_id)
+    }
+
+    /// Every paired host with how it is reached and what waits there: live
+    /// counts for the connected host, the cached ones for the others.
+    pub fn host_summaries(&self) -> Vec<HostSummary> {
+        let (current, live) = {
+            let shared = self.inner.lock();
+            let current = shared.host.as_ref().map(|h| h.info.id.clone());
+            // Rows the host sent (not the cache's): counts as of now.
+            let live = (shared.host.is_some() && !shared.view.from_cache && shared.view.state.connection.is_some())
+                .then(|| shared.view.rows.values().cloned().collect::<Vec<_>>());
+            (current, live)
+        };
+        self.hosts()
+            .into_iter()
+            .map(|host| {
+                let is_current = current.as_deref() == Some(host.id.as_str());
+                match (&live, is_current) {
+                    (Some(rows), true) => crate::hosts::summary_of(host, true, Some((rows, now_ms()))),
+                    _ => {
+                        let cached = self.inner.cache().get::<CachedList>(&host.id, "threads", "").ok().flatten();
+                        match cached {
+                            Some(list) => {
+                                let at = if list.saved_ms > 0 { list.saved_ms } else { host.last_connected_ms };
+                                crate::hosts::summary_of(host, is_current, Some((&list.threads, at)))
+                            }
+                            None => crate::hosts::summary_of(host, is_current, None),
+                        }
+                    }
+                }
+            })
+            .collect()
+    }
+
     // ── The connection ───────────────────────────────────────────────────
 
     /// Connects to `host_id`, replacing any other connection. The cached
@@ -307,15 +471,19 @@ impl OrbitCore {
             shared.serial += 1;
             shared.host = Some(record.clone());
             shared.view = View::default();
+            shared.halted = None;
             let mut out = Out::default();
             if let Ok(Some(list)) = self.inner.cache().get::<CachedList>(&host_id, "threads", "") {
                 shared.view.from_cache = true;
                 shared.view.projects = list.projects.clone();
                 shared.view.rows = list.threads.iter().map(|r| (r.id, r.clone())).collect();
+                shared.view.inbox = list.inbox.clone();
                 let mut threads = list.threads;
                 sort_rows(&mut threads);
                 out.threads = Some(ThreadListDiff { reset: true, upserted: threads, removed: vec![], projects: Some(list.projects), from_cache: true });
             }
+            // The Inbox always starts afresh for a new host: cached, or empty.
+            out.inbox = Some(shared.view.inbox.clone());
             self.inner.start_client(&mut shared, &record);
             out.connection = Some(connection_state(&shared));
             out
@@ -335,6 +503,7 @@ impl OrbitCore {
             shared.serial += 1;
             shared.host = None;
             shared.view = View::default();
+            shared.halted = None;
             connection_state(&shared)
         };
         self.inner.observer.connection_changed(state);
@@ -363,14 +532,22 @@ impl OrbitCore {
                 return;
             }
             shared.serial += 1;
+            shared.halted = None;
             self.inner.start_client(&mut shared, &record);
             connection_state(&shared)
         };
         self.inner.observer.connection_changed(state);
     }
 
-    /// While disconnected, try now instead of after the back-off.
+    /// While disconnected, try now instead of after the back-off (also
+    /// after the host said it doesn't know this device: maybe it was
+    /// paired again meanwhile).
     pub fn reconnect_now(&self) {
+        let halted = self.inner.lock().halted.is_some();
+        if halted {
+            self.resume();
+            return;
+        }
         if let Some(client) = &self.inner.lock().client {
             client.reconnect_now();
         }
@@ -409,6 +586,37 @@ impl OrbitCore {
         ThreadList { projects: shared.view.projects.clone(), threads, from_cache: shared.view.from_cache }
     }
 
+    /// The Inbox as it is now (`inbox_changed` keeps it current).
+    pub fn inbox(&self) -> Vec<InboxItem> {
+        self.inner.lock().view.inbox.clone()
+    }
+
+    // ── Commands ─────────────────────────────────────────────────────────
+
+    /// Pins, settles, snoozes, archives or marks a thread. Returns the
+    /// action that undoes it (for an Undo snackbar), or `None` when the
+    /// thread isn't known. The host's update arrives as a list diff; a
+    /// failure arrives as a `notice`.
+    pub fn act(&self, thread: u64, action: ThreadAction) -> Option<ThreadAction> {
+        let id = ThreadId(thread);
+        let (undo, client) = {
+            let shared = self.inner.lock();
+            let current = shared.view.state.threads.get(&id)?;
+            (action.undo(current, now_ms()), shared.client.clone())
+        };
+        self.inner.send(client, Command::UpdateThread { id, patch: action.patch() }, action.failed());
+        Some(undo)
+    }
+
+    /// Answers a request (an approval, a question, a plan) inline or from
+    /// the Inbox. The request leaves the Inbox when the host has it; a
+    /// failure arrives as a `notice`.
+    pub fn answer(&self, thread: u64, request: u64, answer: Answer) {
+        let client = self.inner.lock().client.clone();
+        let command = Command::Resolve { thread: ThreadId(thread), request: RequestId(request), decision: answer.into() };
+        self.inner.send(client, command, "Couldn’t send the answer");
+    }
+
     /// Starts showing a thread's timeline: its cached rows arrive at once
     /// (when there are any), then the host's newest turns as a reset, then
     /// changes as they happen.
@@ -431,9 +639,25 @@ impl OrbitCore {
             if shared.client.is_some() {
                 self.inner.fetch(&mut shared, id);
             }
+            // Opening it is reading it.
+            if shared.view.state.threads.get(&id).is_some_and(|t| t.unread) {
+                let client = shared.client.clone();
+                self.inner.send(client, Command::UpdateThread { id, patch: ThreadAction::MarkRead.patch() }, "");
+            }
             out
         };
         out.emit(self.inner.observer.as_ref());
+    }
+
+    /// The ids of an open timeline's rows, in order: stable keys for the
+    /// app's list, cheap to read whole while the rows themselves are read
+    /// by window.
+    pub fn timeline_ids(&self, thread: u64) -> Vec<u64> {
+        let shared = self.inner.lock();
+        if let Some(timeline) = shared.view.state.timeline(ThreadId(thread)) {
+            return timeline.items().iter().map(|i| i.id.0).collect();
+        }
+        shared.view.cached.get(&thread).map(|rows| rows.iter().map(|r| r.id).collect()).unwrap_or_default()
     }
 
     /// Stops showing a thread's timeline.
@@ -444,6 +668,7 @@ impl OrbitCore {
             return;
         }
         shared.view.cached.remove(&thread);
+        shared.view.folds.remove(&id);
         shared.view.state.drop_timeline(id);
         shared.view.state.cancel_fetch(id);
         if let Some(client) = &shared.client {
@@ -458,9 +683,11 @@ impl OrbitCore {
             let start = (start as usize).min(len);
             start..(start + count as usize).min(len)
         };
-        if let Some(timeline) = shared.view.state.timeline(ThreadId(thread)) {
+        let id = ThreadId(thread);
+        if let Some(timeline) = shared.view.state.timeline(id) {
             let items = timeline.items();
-            return items[range(items.len())].iter().map(TimelineRow::from).collect();
+            let folds = attempts(items);
+            return rows_of(items, range(items.len()), &folds, thread, shared.view.provider(id));
         }
         match shared.view.cached.get(&thread) {
             Some(rows) => rows[range(rows.len())].to_vec(),
@@ -492,7 +719,7 @@ impl OrbitCore {
                 match result {
                     Ok(Ok(Reply::TimelinePage(page))) => {
                         if shared.view.state.finish_earlier(id, page) {
-                            Some(reset_diff(&shared.view, id))
+                            Some(reset_diff(&mut shared.view, id))
                         } else {
                             None
                         }
@@ -534,39 +761,56 @@ fn host_label(address: &str) -> String {
 
 fn connection_state(shared: &Shared) -> ConnectionState {
     let host_id = shared.host.as_ref().map(|h| h.info.id.clone());
-    if shared.client.is_none() {
-        return ConnectionState { host_id, phase: ConnectionPhase::Offline, reason: String::new() };
-    }
-    let (phase, reason) = match &shared.view.state.connection {
-        None | Some(ConnectionStatus::Connecting) => (ConnectionPhase::Connecting, String::new()),
-        Some(ConnectionStatus::Connected) => (ConnectionPhase::Connected, String::new()),
-        Some(ConnectionStatus::Disconnected { reason }) => (ConnectionPhase::Disconnected, reason.clone()),
+    let (phase, reason) = if let Some(reason) = &shared.halted {
+        (ConnectionPhase::Disconnected, reason.clone())
+    } else if shared.client.is_none() {
+        (ConnectionPhase::Offline, String::new())
+    } else {
+        match &shared.view.state.connection {
+            None | Some(ConnectionStatus::Connecting) => (ConnectionPhase::Connecting, String::new()),
+            Some(ConnectionStatus::Connected) => (ConnectionPhase::Connected, String::new()),
+            Some(ConnectionStatus::Disconnected { reason }) => (ConnectionPhase::Disconnected, reason.clone()),
+        }
     };
-    ConnectionState { host_id, phase, reason }
+    let problem = crate::hosts::problem_of(&reason);
+    let fix = match &shared.host {
+        Some(host) => crate::hosts::fix_for(problem, &host.info.name, &host.info.address),
+        None => String::new(),
+    };
+    ConnectionState { host_id, phase, reason, problem, fix }
 }
 
-fn reset_diff(view: &View, thread: ThreadId) -> TimelineDiff {
-    let (total, has_earlier) = match view.state.timeline(thread) {
-        Some(t) => (t.items().len() as u32, t.earlier().is_some()),
-        None => (0, false),
+/// "Read the timeline again": the app drops what it shows and reads its
+/// visible window.
+fn reset_diff(view: &mut View, thread: ThreadId) -> TimelineDiff {
+    let (total, has_earlier, folds) = match view.state.timeline(thread) {
+        Some(t) => (t.items().len() as u32, t.earlier().is_some(), attempts(t.items())),
+        None => (0, false, Vec::new()),
     };
+    view.folds.insert(thread, folds);
     TimelineDiff { thread: thread.0, reset: true, total, has_earlier, changes: vec![], from_cache: false }
 }
 
 /// A batch's item changes as row changes, or `None` when they can't be
 /// replayed in order from the final state (a removal, or an insert before
-/// the end): then the app resets the timeline.
-fn incremental(view: &View, thread: ThreadId, changes: &[ItemChange]) -> Option<TimelineDiff> {
+/// the end): then the app resets the timeline. Rows a retry folded (or
+/// unfolded) are sent as updates too.
+fn incremental(view: &mut View, thread: ThreadId, changes: &[ItemChange]) -> Option<TimelineDiff> {
+    let provider = view.provider(thread);
     let timeline = view.state.timeline(thread)?;
     let items = timeline.items();
+    let folds = attempts(items);
     let inserts = changes.iter().filter(|c| matches!(c, ItemChange::Inserted(_))).count();
-    let mut len = items.len().checked_sub(inserts)?;
+    let before = items.len().checked_sub(inserts)?;
+    let mut len = before;
     let mut out = Vec::with_capacity(changes.len());
+    let mut touched = HashSet::new();
     for change in changes {
         match *change {
             ItemChange::Inserted(ix) if ix == len => {
                 len += 1;
-                out.push(RowChange { kind: ChangeKind::Inserted, index: ix as u32, row: Some(TimelineRow::from(&items[ix])) });
+                touched.insert(ix);
+                out.push(RowChange { kind: ChangeKind::Inserted, index: ix as u32, row: Some(row_at(items, ix, &folds, thread.0, provider)) });
             }
             ItemChange::Updated(ix) if ix < len => {
                 // Collapse a run of updates to one row (streaming deltas).
@@ -576,19 +820,29 @@ fn incremental(view: &View, thread: ThreadId, changes: &[ItemChange]) -> Option<
                 {
                     continue;
                 }
-                out.push(RowChange { kind: ChangeKind::Updated, index: ix as u32, row: Some(TimelineRow::from(&items[ix])) });
+                touched.insert(ix);
+                out.push(RowChange { kind: ChangeKind::Updated, index: ix as u32, row: Some(row_at(items, ix, &folds, thread.0, provider)) });
             }
             _ => return None,
         }
     }
-    Some(TimelineDiff {
+    if let Some(sent) = view.folds.get(&thread) {
+        for ix in 0..before.min(sent.len()) {
+            if sent[ix] != folds[ix] && !touched.contains(&ix) {
+                out.push(RowChange { kind: ChangeKind::Updated, index: ix as u32, row: Some(row_at(items, ix, &folds, thread.0, provider)) });
+            }
+        }
+    }
+    let diff = TimelineDiff {
         thread: thread.0,
         reset: false,
         total: items.len() as u32,
         has_earlier: timeline.earlier().is_some(),
         changes: out,
         from_cache: false,
-    })
+    };
+    view.folds.insert(thread, folds);
+    Some(diff)
 }
 
 impl Inner {
@@ -677,6 +931,27 @@ impl Inner {
                 self.fetch(shared, thread);
             }
         }
+        if changes.reset || !changes.threads.is_empty() || !changes.removed_threads.is_empty() || changes.projects {
+            let inbox = shared.view.compute_inbox();
+            if inbox != shared.view.inbox {
+                shared.view.inbox = inbox.clone();
+                shared.view.dirty_list = true;
+                out.inbox = Some(inbox);
+            }
+        }
+        // The host doesn't know this device any more: stop retrying (the
+        // app offers to pair again or forget the host).
+        if changes.connection
+            && let Some(ConnectionStatus::Disconnected { reason }) = &shared.view.state.connection
+            && crate::hosts::problem_of(reason) == ConnectionProblem::Removed
+        {
+            shared.halted = Some(reason.clone());
+            shared.serial += 1;
+            if let Some(client) = shared.client.take() {
+                client.close();
+            }
+            out.connection = Some(connection_state(shared));
+        }
         let view = &mut shared.view;
         for &thread in changes.loaded.iter().chain(&changes.earlier) {
             if view.open.contains(&thread) {
@@ -690,7 +965,11 @@ impl Inner {
                 continue;
             }
             view.dirty_timelines.insert(*thread);
-            out.timelines.push(incremental(view, *thread, items).unwrap_or_else(|| reset_diff(view, *thread)));
+            let diff = match incremental(view, *thread, items) {
+                Some(diff) => diff,
+                None => reset_diff(view, *thread),
+            };
+            out.timelines.push(diff);
         }
         out
     }
@@ -755,7 +1034,7 @@ impl Inner {
                         if shared.view.state.finish_fetch_page(thread, page) {
                             shared.view.cached.remove(&thread.0);
                             shared.view.dirty_timelines.insert(thread);
-                            Some(reset_diff(&shared.view, thread))
+                            Some(reset_diff(&mut shared.view, thread))
                         } else {
                             None
                         }
@@ -769,6 +1048,30 @@ impl Inner {
             };
             if let Some(diff) = diff {
                 inner.observer.timeline_changed(diff);
+            }
+        });
+    }
+
+    /// Sends `command` without waiting; when it fails, the observer hears
+    /// `failed` (nothing when it is empty) with the reason.
+    fn send(&self, client: Option<RemoteClient>, command: Command, failed: &str) {
+        let failed = failed.to_owned();
+        let Some(client) = client else {
+            if !failed.is_empty() {
+                self.observer.notice(format!("{failed}: not connected to the host."));
+            }
+            return;
+        };
+        let reply = client.call(command);
+        let observer = self.observer.clone();
+        self.handle.spawn(async move {
+            let error = match reply.await {
+                Ok(Ok(_)) => return,
+                Ok(Err(message)) => message,
+                Err(_) => "the connection closed before the host answered.".to_owned(),
+            };
+            if !failed.is_empty() {
+                observer.notice(format!("{failed}: {error}"));
             }
         });
     }
@@ -787,14 +1090,16 @@ impl Inner {
             let list = std::mem::take(&mut view.dirty_list).then(|| {
                 let mut threads: Vec<ThreadRow> = view.rows.values().cloned().collect();
                 sort_rows(&mut threads);
-                CachedList { projects: view.projects.clone(), threads }
+                CachedList { projects: view.projects.clone(), threads, inbox: view.inbox.clone(), saved_ms: now_ms() }
             });
             let timelines: Vec<(ThreadId, Vec<TimelineRow>)> = std::mem::take(&mut view.dirty_timelines)
                 .into_iter()
                 .filter_map(|thread| {
+                    let provider = view.provider(thread);
                     let items = view.state.timeline(thread)?.items();
                     let from = items.len().saturating_sub(cache::KEEP_ROWS);
-                    Some((thread, items[from..].iter().map(TimelineRow::from).collect()))
+                    let folds = attempts(items);
+                    Some((thread, rows_of(items, from..items.len(), &folds, thread.0, provider)))
                 })
                 .collect();
             (host, list, timelines)

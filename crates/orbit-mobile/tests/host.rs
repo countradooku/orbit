@@ -73,6 +73,8 @@ enum Heard {
     Connection(ConnectionState),
     Threads(ThreadListDiff),
     Timeline(TimelineDiff),
+    Inbox(Vec<InboxItem>),
+    Notice(String),
 }
 
 /// Records what the core says and keeps a copy of the thread list, applied
@@ -130,6 +132,77 @@ impl CoreObserver for Recorder {
     fn timeline_changed(&self, diff: TimelineDiff) {
         self.push(Heard::Timeline(diff));
     }
+    fn inbox_changed(&self, items: Vec<InboxItem>) {
+        self.push(Heard::Inbox(items));
+    }
+    fn notice(&self, message: String) {
+        self.push(Heard::Notice(message));
+    }
+}
+
+/// The Inbox as last heard.
+fn last_inbox(heard: &[Heard]) -> Option<&Vec<InboxItem>> {
+    heard.iter().rev().find_map(|h| match h {
+        Heard::Inbox(items) => Some(items),
+        _ => None,
+    })
+}
+
+/// The row of thread `id` in the applied list.
+fn row(list: &[ThreadRow], id: ThreadId) -> Option<&ThreadRow> {
+    list.iter().find(|r| r.id == id.0)
+}
+
+/// An engine whose agent sessions are driven by the test: each session's
+/// event sender and input are handed over as the engine starts it.
+type Sessions = Arc<Mutex<Vec<(ThreadId, orbit_core::provider::EventSender, crossfire::Rx<mpsc::Array<orbit_core::provider::SessionInput>>)>>>;
+
+fn scripted_engine(dir: &std::path::Path) -> (EngineHandle, Sessions) {
+    let sessions: Sessions = Arc::default();
+    let keep = sessions.clone();
+    let engine = EngineHandle::start_with(
+        EngineOptions { data_dir: dir.to_owned(), probe_providers: false },
+        Box::new(move |_, spec, events| {
+            let (input, rx) = mpsc::bounded_blocking(16);
+            keep.lock().unwrap().push((spec.thread, events, rx));
+            SessionHandle { input }
+        }),
+    )
+    .unwrap();
+    (engine, sessions)
+}
+
+/// Pairs `core` with the sharing host through `link`, allowing it there.
+fn pair_phone(core: &Arc<OrbitCore>, share: &Arc<Share>, link: String, name: &str) -> HostInfo {
+    let digits = Arc::new(Digits(Mutex::new(None)));
+    let pairing = {
+        let (core, digits, name) = (core.clone(), digits.clone(), name.to_owned());
+        std::thread::spawn(move || core.pair(link, String::new(), name, digits))
+    };
+    let deadline = Instant::now() + WAIT;
+    let request = loop {
+        if let Some(request) = share.status().pending.first().cloned() {
+            break request;
+        }
+        assert!(Instant::now() < deadline, "no pairing request");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    share.command(ShareCommand::Confirm { request: request.id, accept: true }).unwrap();
+    pairing.join().unwrap().unwrap()
+}
+
+/// A sharing host on an ephemeral port, and a pairing link with a fresh code.
+fn sharing(engine: &EngineHandle, dir: &std::path::Path) -> (Arc<Share>, u16) {
+    let share = Share::start(engine.clone(), Arc::new(HostControl::default()), dir);
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let status = share.command(ShareCommand::Enable { listen: format!("127.0.0.1:{port}") }).unwrap();
+    assert!(status.error.is_none(), "{status:?}");
+    (share, port)
+}
+
+fn new_link(share: &Arc<Share>, port: u16) -> String {
+    let status = share.command(ShareCommand::NewCode).unwrap();
+    orbit_net::share::pair_link(&format!("ws://127.0.0.1:{port}/"), &status.code.unwrap().code, &status.key)
 }
 
 fn connected(heard: &[Heard]) -> bool {
@@ -293,7 +366,16 @@ fn switching_hosts_replaces_the_list_and_suspend_closes_the_connection() {
 
     // Removing the connected host disconnects it.
     core.remove_host(server.id.clone()).unwrap();
-    assert_eq!(core.connection(), ConnectionState { host_id: None, phase: ConnectionPhase::Offline, reason: String::new() });
+    assert_eq!(
+        core.connection(),
+        ConnectionState {
+            host_id: None,
+            phase: ConnectionPhase::Offline,
+            reason: String::new(),
+            problem: ConnectionProblem::None,
+            fix: String::new()
+        }
+    );
     assert_eq!(core.hosts().len(), 1);
     assert!(matches!(core.connect(server.id), Err(MobileError::UnknownHost)));
     for engine in engines {
@@ -314,5 +396,173 @@ fn a_wrong_token_says_why() {
     recorder.wait("the refusal", |heard, _| {
         heard.iter().any(|h| matches!(h, Heard::Connection(c) if c.phase == ConnectionPhase::Disconnected && c.reason.contains("token")))
     });
+    let state = core.connection();
+    assert_eq!(state.problem, ConnectionProblem::Removed);
+    assert!(state.fix.contains("Pair it again"), "{}", state.fix);
+    engine.shutdown();
+}
+
+#[test]
+fn the_inbox_answers_requests_and_swipes_change_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, sessions) = scripted_engine(dir.path());
+    let quiet = thread(&engine, "Quiet one");
+    let asking = thread(&engine, "Needs a yes");
+    // The agent asks to run a command in the second thread.
+    let deadline = Instant::now() + WAIT;
+    let events = loop {
+        if let Some((_, events, _)) = sessions.lock().unwrap().iter().find(|(t, _, _)| *t == asking) {
+            break events.clone();
+        }
+        assert!(Instant::now() < deadline, "no session started");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    use crossfire::BlockingTxTrait as _;
+    use orbit_core::provider::{AgentEvent, SessionInput, TurnOutcome};
+    // The first thread's turn ends; it sits idle.
+    events.send((quiet, AgentEvent::TurnStarted { prompt: None })).unwrap();
+    events
+        .send((quiet, AgentEvent::TurnFinished { outcome: TurnOutcome::Completed, usage: Usage::default(), duration_ms: 5 }))
+        .unwrap();
+    events.send((asking, AgentEvent::TurnStarted { prompt: None })).unwrap();
+    events
+        .send((
+            asking,
+            AgentEvent::Request {
+                provider_ref: "r1".into(),
+                kind: RequestKind::Command { command: "npm test".into(), cwd: "/work".into(), reason: String::new() },
+                choices: vec![],
+            },
+        ))
+        .unwrap();
+
+    let url = token_host(engine.clone(), "t");
+    let phone = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let core = OrbitCore::new(phone.path().to_string_lossy().into_owned(), new_cache_key(), recorder.clone()).unwrap();
+    let host = core.add_host(url, "t".into(), "Desk".into()).unwrap();
+    core.connect(host.id.clone()).unwrap();
+    recorder.wait("the request in the Inbox", |heard, list| {
+        last_inbox(heard).is_some_and(|items| items.len() == 1) && row(list, asking).is_some_and(|r| r.section == ThreadSection::NeedsYou)
+    });
+    let item = core.inbox().remove(0);
+    assert_eq!((item.thread_title.as_str(), item.card.title.as_str(), item.card.detail.as_str()), ("Needs a yes", "Run this command?", "npm test"));
+    assert_eq!(item.card.choices.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["Deny", "Allow for this session", "Allow"]);
+
+    // The same card inline in the timeline.
+    core.open_timeline(asking.0);
+    recorder.wait("the timeline", |heard, _| timeline_reset(heard, asking.0, false));
+    let rows = core.timeline_rows(asking.0, 0, 100);
+    let request = rows.iter().find(|r| r.kind == RowKind::Request).expect("a request row");
+    assert_eq!(request.request.as_ref().map(|c| c.request), Some(item.card.request));
+    assert_eq!(core.timeline_ids(asking.0), rows.iter().map(|r| r.id).collect::<Vec<_>>());
+
+    // Answered from the Inbox: the agent gets it, the Inbox empties and the
+    // card says how it was answered.
+    recorder.clear();
+    core.answer(item.card.thread, item.card.request, Answer::Allow);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let got = {
+            let sessions = sessions.lock().unwrap();
+            let (_, _, input) = sessions.iter().find(|(t, _, _)| *t == asking).unwrap();
+            input.recv_timeout(Duration::from_millis(100))
+        };
+        match got {
+            Ok(SessionInput::Resolve { provider_ref, decision }) => {
+                assert_eq!((provider_ref.as_str(), decision), ("r1", Decision::Allow));
+                break;
+            }
+            _ => assert!(Instant::now() < deadline, "the agent never got the answer"),
+        }
+    }
+    recorder.wait("the Inbox to empty", |heard, _| last_inbox(heard).is_some_and(|items| items.is_empty()));
+    recorder.wait("the card to read as answered", |_, _| {
+        core.timeline_rows(asking.0, 0, 100).iter().any(|r| r.request.as_ref().is_some_and(|c| c.resolution == "Allowed") && !r.awaiting)
+    });
+
+    // Swipes: each returns its undo, and the list follows the host.
+    assert_eq!(core.act(quiet.0, ThreadAction::Pin), Some(ThreadAction::Unpin));
+    recorder.wait("pinned", |_, list| row(list, quiet).is_some_and(|r| r.pinned && r.section == ThreadSection::Pinned));
+    assert_eq!(core.act(quiet.0, ThreadAction::Unpin), Some(ThreadAction::Pin));
+    recorder.wait("unpinned", |_, list| row(list, quiet).is_some_and(|r| !r.pinned));
+    let until = orbit_proto::now_ms() + 3_600_000;
+    assert_eq!(core.act(quiet.0, ThreadAction::Snooze { until_ms: until }), Some(ThreadAction::Unsnooze));
+    recorder.wait("snoozed", |_, list| row(list, quiet).is_some_and(|r| r.section == ThreadSection::Snoozed && r.snoozed_until == Some(until)));
+    assert_eq!(core.act(quiet.0, ThreadAction::Unsnooze), Some(ThreadAction::Snooze { until_ms: until }));
+    recorder.wait("awake", |_, list| row(list, quiet).is_some_and(|r| r.section != ThreadSection::Snoozed));
+    assert_eq!(core.act(quiet.0, ThreadAction::Settle), Some(ThreadAction::Unsettle));
+    recorder.wait("settled", |_, list| row(list, quiet).is_some_and(|r| r.section == ThreadSection::Settled));
+    assert_eq!(core.act(quiet.0, ThreadAction::Archive), Some(ThreadAction::Unarchive));
+    recorder.wait("archived: out of the list", |_, list| row(list, quiet).is_none());
+    // Undo brings it back.
+    assert_eq!(core.act(quiet.0, ThreadAction::Unarchive), Some(ThreadAction::Archive));
+    recorder.wait("back", |_, list| row(list, quiet).is_some());
+    assert_eq!(core.act(999_999, ThreadAction::Pin), None, "an unknown thread");
+
+    // Offline, an action says why it didn't happen.
+    core.suspend();
+    recorder.clear();
+    core.act(quiet.0, ThreadAction::Pin);
+    recorder.wait("the notice", |heard, _| heard.iter().any(|h| matches!(h, Heard::Notice(n) if n.contains("Couldn’t pin"))));
+    engine.shutdown();
+}
+
+#[test]
+fn hosts_say_what_waits_and_removing_one_removes_the_phone_there() {
+    let host_dir = tempfile::tempdir().unwrap();
+    let engine = engine(host_dir.path());
+    thread(&engine, "Fix the parser");
+    let (share, port) = sharing(&engine, host_dir.path());
+    let phone = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let core = OrbitCore::new(phone.path().to_string_lossy().into_owned(), new_cache_key(), recorder.clone()).unwrap();
+
+    let host = pair_phone(&core, &share, new_link(&share, port), "Phone");
+    // Before connecting: nothing known yet.
+    let summary = core.host_summaries().remove(0);
+    assert_eq!((summary.summary.as_str(), summary.route, summary.current), ("Not opened yet", HostRoute::ThisDevice, false));
+    assert_eq!(summary.fingerprint, orbit_net::noise::fingerprint(&share.key().public));
+    core.connect(host.id.clone()).unwrap();
+    recorder.wait("connected", |heard, list| connected(heard) && !list.is_empty());
+    let summary = core.host_summaries().remove(0);
+    assert!(summary.current && summary.threads == 1 && summary.as_of_ms > 0, "{summary:?}");
+
+    // Removed on the computer: the phone says so with the fix, and stops
+    // retrying.
+    let device = share.status().devices[0].id.clone();
+    share.command(ShareCommand::Revoke { device }).unwrap();
+    recorder.wait("told it was removed", |heard, _| {
+        heard.iter().any(|h| matches!(h, Heard::Connection(c) if c.problem == ConnectionProblem::Removed))
+    });
+    let state = core.connection();
+    assert_eq!((state.phase, state.problem), (ConnectionPhase::Disconnected, ConnectionProblem::Removed));
+    assert!(state.fix.contains("removed on 127.0.0.1"), "{}", state.fix);
+    recorder.clear();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        !recorder.heard.lock().unwrap().0.iter().any(|h| matches!(h, Heard::Connection(c) if c.phase == ConnectionPhase::Connecting)),
+        "no retrying once removed"
+    );
+    // Cached counts stay for the Hosts screen.
+    core.remove_host(host.id.clone()).unwrap();
+
+    // Paired again, then removed from the phone: gone on the computer too.
+    let again = pair_phone(&core, &share, new_link(&share, port), "Phone again");
+    assert_eq!(share.status().devices.len(), 1);
+    core.connect(again.id.clone()).unwrap();
+    recorder.wait("connected again", |heard, _| connected(heard));
+    core.unpair_host(again.id.clone()).unwrap();
+    assert!(share.status().devices.is_empty(), "the computer forgot the phone");
+    assert!(core.hosts().is_empty());
+    assert_eq!(core.connection().phase, ConnectionPhase::Offline);
+
+    // A host that can't be reached: nothing is forgotten, and the error
+    // says what to do instead.
+    let third = pair_phone(&core, &share, new_link(&share, port), "Phone");
+    share.command(ShareCommand::Disable).unwrap();
+    let err = core.unpair_host(third.id.clone()).unwrap_err().to_string();
+    assert!(err.contains("forget it here only"), "{err}");
+    assert_eq!(core.hosts().len(), 1);
     engine.shutdown();
 }

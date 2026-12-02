@@ -7519,6 +7519,7 @@ dependencies = [
  "crossfire",
  "getrandom 0.3.4",
  "log",
+ "markdown",
  "orbit-core",
  "orbit-net",
  "orbit-proto",

@@ -12,9 +12,17 @@
 
 pub mod cache;
 pub mod core;
+pub mod hosts;
+pub mod markdown;
 pub mod model;
+pub mod requests;
 
-pub use crate::core::{CoreObserver, OrbitCore, PairLink, PairingListener, new_cache_key, normalize_address, parse_pair_link};
+pub use crate::core::{
+    CoreObserver, OrbitCore, PairLink, PairingListener, ThreadAction, new_cache_key, normalize_address, parse_pair_link,
+};
+pub use crate::hosts::{ConnectionProblem, HostRoute, HostSummary, host_route};
+pub use crate::markdown::*;
 pub use crate::model::*;
+pub use crate::requests::*;
 
 uniffi::setup_scaffolding!();
