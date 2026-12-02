@@ -13,10 +13,25 @@ use crossfire::{BlockingTxTrait as _, mpsc};
 use gpui_kit::component::speech::{AudioFormat, AudioInput, AudioSink, SpeechError};
 use gpui_kit::*;
 
-/// Captures from the device named `device` (or the system default).
+/// Captures from the device named `device`, else `backup`, else the system
+/// default: the first of them that is connected.
 #[derive(Clone, Debug, Default)]
 pub struct Mic {
     pub device: String,
+    pub backup: String,
+}
+
+impl Mic {
+    /// The microphones Settings › Voice picked, in order.
+    pub fn from_prefs(prefs: &super::VoicePrefs) -> Self {
+        Self { device: prefs.microphone.clone(), backup: prefs.backup_microphone.clone() }
+    }
+}
+
+/// The first of `wanted` (in priority order, empty names skipped) that is
+/// among the `connected` devices; `None` means the system default.
+pub fn choose<'a>(wanted: &[&'a str], connected: &[String]) -> Option<&'a str> {
+    wanted.iter().copied().filter(|w| !w.is_empty()).find(|w| connected.iter().any(|c| c == w))
 }
 
 /// The names of the input devices, for the picker.
@@ -28,15 +43,15 @@ pub fn devices() -> Vec<String> {
     names
 }
 
-fn open_device(name: &str) -> Result<cpal::Device, SpeechError> {
+fn open_device(wanted: &[&str]) -> Result<cpal::Device, SpeechError> {
     let host = cpal::default_host();
-    if !name.is_empty()
+    if let Some(name) = choose(wanted, &devices())
         && let Ok(mut devices) = host.input_devices()
         && let Some(device) = devices.find(|d| d.name().is_ok_and(|n| n == name))
     {
         return Ok(device);
     }
-    // The picked device is gone (unplugged): the default stands in.
+    // Neither picked device is connected (unplugged): the default stands in.
     host.default_input_device().ok_or(SpeechError::NoInputDevice)
 }
 
@@ -50,7 +65,7 @@ impl AudioInput for Mic {
         if is_blocked() {
             return Err(SpeechError::PermissionDenied);
         }
-        let device = open_device(&self.device)?;
+        let device = open_device(&[&self.device, &self.backup])?;
         let supported = device.default_input_config().map_err(|e| map_error(&e.to_string()))?;
         let sample_format = supported.sample_format();
         let config: StreamConfig = supported.into();
@@ -232,5 +247,19 @@ mod macos {
         // SAFETY: `audio` is a media type the method accepts.
         let status = unsafe { AVCaptureDevice::authorizationStatusForMediaType(audio) };
         status == AVAuthorizationStatus::Denied || status == AVAuthorizationStatus::Restricted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose;
+
+    #[test]
+    fn the_first_connected_microphone_wins() {
+        let connected = vec!["MacBook Mic".to_owned(), "Studio Display".to_owned()];
+        assert_eq!(choose(&["Headset", "Studio Display"], &connected), Some("Studio Display"), "the backup stands in");
+        assert_eq!(choose(&["MacBook Mic", "Studio Display"], &connected), Some("MacBook Mic"));
+        assert_eq!(choose(&["Headset", ""], &connected), None, "neither: the system default");
+        assert_eq!(choose(&["", ""], &connected), None);
     }
 }

@@ -111,7 +111,7 @@ impl Dictation {
         let live = Rc::new(RefCell::new(Live::default()));
         let worker = cx.global::<Voice>().worker.clone();
         let recognizer = Rc::new(WhisperRecognizer { worker, loader, config, live: live.clone() });
-        let mic = Rc::new(Mic { device: crate::prefs::get(cx).voice.microphone.clone() });
+        let mic = Rc::new(Mic::from_prefs(&crate::prefs::get(cx).voice));
         Self::new(target, purpose, Sources { recognizer, input: mic, live }, release, by_key, window, cx)
     }
 

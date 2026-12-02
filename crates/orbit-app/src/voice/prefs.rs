@@ -31,6 +31,9 @@ pub struct VoicePrefs {
     pub gpu: bool,
     /// Unload the model after this many idle minutes.
     pub unload_minutes: u32,
+    /// The input used when `microphone` isn't connected (a headset left at
+    /// the office); empty falls back to the system default.
+    pub backup_microphone: String,
 }
 
 impl Default for VoicePrefs {
@@ -46,6 +49,7 @@ impl Default for VoicePrefs {
             tidy: true,
             live_preview: true,
             microphone: String::new(),
+            backup_microphone: String::new(),
             silence_timeout: 30,
             gpu: true,
             unload_minutes: 5,

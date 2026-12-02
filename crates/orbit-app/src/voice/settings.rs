@@ -86,7 +86,10 @@ pub fn page(cx: &App) -> SettingPage {
             SettingItem::new("Fix punctuation and capitals", switch(|p| p.tidy, |p, v| p.tidy = v, true)),
         ]),
         SettingGroup::new().title("Microphone").items([
-            SettingItem::new("Input", microphone_field(cx)).keywords(["microphone", "input", "device", "headset"]),
+            SettingItem::new("Input", microphone_field(cx, false)).keywords(["microphone", "input", "device", "headset"]),
+            SettingItem::new("When it isn’t connected", microphone_field(cx, true))
+                .description("The input to use instead (a headset left at the office), before the system default.")
+                .keywords(["backup", "fallback", "priority", "microphone", "second"]),
             SettingItem::render(|_, window, cx| mic_test(window, cx)).keywords(["test", "level", "microphone"]),
         ]),
         SettingGroup::new().title("Performance").items([
@@ -426,15 +429,19 @@ fn device_names(cx: &mut App) {
 
 /// The input picker, over the devices last read (the test row below keeps
 /// the list fresh while the page is open).
-fn microphone_field(cx: &App) -> SettingField<SharedString> {
+fn microphone_field(cx: &App, backup: bool) -> SettingField<SharedString> {
     let devices = cx.try_global::<MicPage>().map(|p| p.devices.clone()).unwrap_or_default();
-    let current = prefs(cx).microphone.clone();
+    let current = if backup { prefs(cx).backup_microphone.clone() } else { prefs(cx).microphone.clone() };
     let mut items: Vec<(SharedString, SharedString)> = vec![("".into(), "System default".into())];
     items.extend(devices.iter().map(|d| (SharedString::from(d.clone()), SharedString::from(d.clone()))));
     if !current.is_empty() && !devices.contains(&current) {
         items.push((current.clone().into(), format!("{current} (not connected)").into()));
     }
-    dropdown(items, |p| p.microphone.clone(), |p, v| p.microphone = v, "", true)
+    if backup {
+        dropdown(items, |p| p.backup_microphone.clone(), |p, v| p.backup_microphone = v, "", true)
+    } else {
+        dropdown(items, |p| p.microphone.clone(), |p, v| p.microphone = v, "", true)
+    }
 }
 
 fn mic_test(_: &mut Window, cx: &mut App) -> AnyElement {
@@ -483,8 +490,8 @@ fn toggle_test(cx: &mut App) {
         cx.refresh_windows();
         return;
     }
-    let device = prefs(cx).microphone.clone();
-    let state = cx.new(|cx| SpeechState::new(cx).recognizer(LevelOnly).input(Mic { device }).system_fallback(false));
+    let mic = Mic::from_prefs(prefs(cx));
+    let state = cx.new(|cx| SpeechState::new(cx).recognizer(LevelOnly).input(mic).system_fallback(false));
     state.update(cx, |s, cx| s.start(cx));
     // Redraw as levels arrive; stop on its own after half a minute.
     let observe = Rc::new(cx.observe(&state, |_, cx| cx.refresh_windows()));
