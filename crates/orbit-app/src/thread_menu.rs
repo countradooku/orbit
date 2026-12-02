@@ -521,6 +521,62 @@ pub fn edit_tags(app: Entity<AppState>, thread: &Thread, window: &mut Window, cx
     });
 }
 
+/// A full path as typed, `~` being the home folder.
+fn expand_home(path: &str) -> String {
+    let path = path.trim();
+    match (path.strip_prefix("~/").or(if path == "~" { Some("") } else { None }), std::env::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest).display().to_string(),
+        _ => path.to_owned(),
+    }
+}
+
+/// Moves a thread without a project out of its scratch folder into a new
+/// folder of the user's choosing, which becomes a project.
+pub fn turn_into_project(app: Entity<AppState>, thread: &Thread, window: &mut Window, cx: &mut App) {
+    let id = thread.id;
+    let slug: String = crate::thread::display_title(thread)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(4)
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join("-");
+    let suggested = format!("~/{}", if slug.is_empty() { "new-project".to_owned() } else { slug });
+    let input = cx.new(|cx| InputState::new(window, cx).default_value(suggested));
+    let focus = input.clone();
+    window.defer(cx, move |window, cx| focus.update(cx, |input, cx| input.focus(window, cx)));
+    crate::ui::open_dialog(window, cx, move |dialog, _, cx| {
+        let (input, app) = (input.clone(), app.clone());
+        dialog
+            .title("Turn into project")
+            .w(px(460.))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(Input::new(&input))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
+                        "The thread’s scratch folder moves here, a new folder, and is added as a project. Its side chats come along.",
+                    )),
+            )
+            .footer(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(DialogClose::new().child(Button::new("cancel").outline().label("Cancel")))
+                    .child(DialogAction::new().child(Button::new("turn-into-project").primary().label("Move"))),
+            )
+            .on_ok(move |_, window, cx| {
+                let folder = expand_home(&input.read(cx).value());
+                if folder.is_empty() {
+                    return false;
+                }
+                let command = Command::Threads(ThreadsCommand::TurnIntoProject { thread: id, folder });
+                app.update(cx, |app, cx| app.run(command, window, cx));
+                true
+            })
+    });
+}
+
 /// A menu item's command.
 type MenuAction = Box<dyn Fn(&mut Window, &mut App)>;
 
@@ -669,6 +725,14 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
         let tags = state.threads_state.tags(id);
         let label = if tags.is_empty() { "Tags…".to_owned() } else { format!("Tags: {}…", tags.join(", ")) };
         menu = menu.item(PopupMenuItem::new(label).icon(Lucide::ListTodo).on_click(move |_, window, cx| edit_tags(a.clone(), &t, window, cx)));
+    }
+    if thread.project.is_none() && !thread.side && !thread.archived {
+        let (a, t) = (app.clone(), t.clone());
+        menu = menu.item(
+            PopupMenuItem::new("Turn into project…")
+                .icon(Lucide::FolderPlus)
+                .on_click(move |_, window, cx| turn_into_project(a.clone(), &t, window, cx)),
+        );
     }
     let reference_text = reference(thread);
     let reference_label = if reference_text.starts_with("orbit://") { "Copy thread link" } else { "Copy pull request link" };

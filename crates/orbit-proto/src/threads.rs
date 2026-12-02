@@ -324,6 +324,11 @@ pub enum ThreadsCommand {
     /// passed, ignoring the days. Replies with the state; the threads
     /// settle as updates.
     SettleInactive,
+    /// A thread without a project becomes one: its scratch folder moves to
+    /// `folder` (a full path that doesn't exist yet), which is added as a
+    /// project, and the thread and its side chats move into it. Replies
+    /// [`crate::Reply::Project`] with the new project.
+    TurnIntoProject { thread: ThreadId, folder: String },
 }
 
 /// A tag as it is kept: trimmed, lower-case, inner spaces as `-`, at most

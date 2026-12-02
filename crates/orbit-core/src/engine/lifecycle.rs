@@ -146,6 +146,7 @@ impl Orchestrator {
                 next.pinned_order.retain(exists);
                 next.active_order.retain(exists);
             }
+            ThreadsCommand::TurnIntoProject { thread, folder } => return self.turn_into_project(thread, &folder),
             ThreadsCommand::SettleInactive => {
                 let candidates = self.auto_settle_candidates();
                 for id in candidates {
@@ -270,6 +271,59 @@ impl Orchestrator {
         }
     }
 
+    /// `MaintenanceCommand::ScratchFolders`: lists (and with `clean`
+    /// removes) the scratch folders under `<data>/scratch`, off the engine
+    /// thread.
+    pub(crate) fn scratch_folders(&mut self, clean: bool) -> super::orchestrator::Deferred {
+        let root = self.store.dir().join("scratch");
+        let live: std::collections::HashSet<ThreadId> = self.store.threads().map(|t| t.id).collect();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || scratch_report(&root, &live, clean))
+                .await
+                .map_err(|e| format!("Couldn’t read the scratch folders: {e}"))
+                .map(|report| Reply::ScratchFolders(Box::new(report)))
+        })
+    }
+
+    /// `ThreadsCommand::TurnIntoProject`.
+    fn turn_into_project(&mut self, thread: ThreadId, folder: &str) -> CommandResult {
+        let record = self.store.thread(thread).cloned().ok_or("That thread no longer exists.")?;
+        if record.project.is_some() || record.side {
+            return Err("Only a thread without a project works in a scratch folder.".into());
+        }
+        if self.runtimes.get(&thread).is_some_and(|r| r.turn.is_some() || !r.background.is_empty()) {
+            return Err("The agent is working. Turn it into a project once it stops.".into());
+        }
+        let target = std::path::PathBuf::from(folder.trim());
+        if !target.is_absolute() {
+            return Err(format!("“{}” isn’t a full path.", folder.trim()));
+        }
+        if target.exists() {
+            return Err(format!("“{}” already exists. Pick a new folder.", target.display()));
+        }
+        if !target.parent().is_some_and(Path::is_dir) {
+            return Err(format!("The folder to put “{}” in doesn’t exist.", target.display()));
+        }
+        let source = self.workspace_dir(&record);
+        move_folder(&source, &target).map_err(|e| format!("Couldn’t move the scratch folder: {e}"))?;
+        let reply = self.add_project(&target.display().to_string())?;
+        let Reply::Project(project) = reply else { return Ok(reply) };
+        // The agent's process worked in the old folder: it starts again in
+        // the new one with the next message.
+        if let Some(session) = self.runtimes.get_mut(&thread).and_then(|r| r.session.take()) {
+            session.send(crate::provider::SessionInput::Shutdown);
+        }
+        let mut moving = vec![thread];
+        moving.extend(self.side_chats(thread));
+        for id in moving {
+            self.update_thread(id, |t| t.project = Some(project));
+        }
+        if self.store.load_timeline(thread).is_ok() {
+            self.notice(thread, NoticeLevel::Info, format!("Turned into a project in {}.", target.display()));
+        }
+        Ok(Reply::Project(project))
+    }
+
     /// The branch a new worktree of `thread` gets: the prefix from
     /// Settings › Threads and a short id.
     pub(crate) fn new_branch_name(&self, thread: ThreadId) -> String {
@@ -351,6 +405,74 @@ impl Orchestrator {
             log::warn!("the settle script of {thread} didn’t start: {e}");
         }
     }
+}
+
+/// Renames `from` to `to`, or copies and removes it across file systems.
+fn move_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    if !from.exists() {
+        return std::fs::create_dir(to);
+    }
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    copy_tree(from, to)?;
+    std::fs::remove_dir_all(from)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+fn tree_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(kind) if kind.is_dir() => tree_size(&e.path()),
+            Ok(kind) if kind.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The scratch folders under `root` (one per thread, named by its id);
+/// with `clean`, those of threads not in `live` are removed.
+fn scratch_report(root: &Path, live: &std::collections::HashSet<ThreadId>, clean: bool) -> ScratchReport {
+    let mut report = ScratchReport::default();
+    let Ok(entries) = std::fs::read_dir(root) else { return report };
+    for entry in entries.flatten() {
+        let Ok(thread) = entry.file_name().to_string_lossy().parse::<ThreadId>() else { continue };
+        if !entry.file_type().is_ok_and(|k| k.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let bytes = tree_size(&path);
+        let alive = live.contains(&thread);
+        if clean && !alive {
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => {
+                    report.removed += 1;
+                    report.removed_bytes += bytes;
+                    continue;
+                }
+                Err(e) => log::warn!("couldn’t remove {}: {e}", path.display()),
+            }
+        }
+        report.folders.push(ScratchFolder { thread, path: path.display().to_string(), bytes, live: alive });
+    }
+    report.folders.sort_by_key(|f| (std::cmp::Reverse(f.bytes), f.thread));
+    report
 }
 
 /// A branch name made of a title: lower-case words joined by `-`, at most
@@ -439,6 +561,26 @@ mod tests {
         assert_eq!(branch_slug("`add-dark-mode`\n"), "add-dark-mode");
         assert_eq!(branch_slug("  "), "");
         assert!(branch_slug(&"word ".repeat(40)).len() <= 48);
+    }
+
+    #[test]
+    fn scratch_folders_of_deleted_threads_are_cleaned_and_live_ones_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (kept, gone) = (ThreadId::new(), ThreadId::new());
+        for id in [kept, gone] {
+            std::fs::create_dir_all(dir.path().join(id.to_string())).unwrap();
+            std::fs::write(dir.path().join(id.to_string()).join("notes.md"), "12345").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("not-a-thread")).unwrap();
+        let live = [kept].into_iter().collect();
+        let report = scratch_report(dir.path(), &live, false);
+        assert_eq!(report.folders.len(), 2);
+        assert!(report.folders.iter().all(|f| f.bytes == 5));
+        let report = scratch_report(dir.path(), &live, true);
+        assert_eq!((report.removed, report.removed_bytes), (1, 5));
+        assert_eq!(report.folders.iter().map(|f| (f.thread, f.live)).collect::<Vec<_>>(), vec![(kept, true)]);
+        assert!(!dir.path().join(gone.to_string()).exists());
+        assert!(dir.path().join("not-a-thread").exists(), "only thread folders are touched");
     }
 
     #[test]

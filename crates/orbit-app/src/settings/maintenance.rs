@@ -38,6 +38,27 @@ pub(super) fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
         ),
         checkpoints(app.clone()),
         worktrees(app.clone()),
+        SettingGroup::new().title("Scratch folders").item(
+            SettingItem::new(
+                "Clean up scratch folders",
+                SettingField::render({
+                    let app = app.clone();
+                    move |_, _, _| {
+                        let app = app.clone();
+                        Button::new("clean-scratch")
+                            .outline()
+                            .small()
+                            .icon(IconName::Delete)
+                            .label("Clean up")
+                            .on_click(move |_, window, cx| clean_scratch(&app, window, cx))
+                    }
+                }),
+            )
+            .description(
+                "Threads without a project work in a scratch folder in Orbit’s data folder. A deleted thread’s folder is kept, in case it held something; this removes those. A thread’s menu can turn its folder into a project.",
+            )
+            .keywords(["scratch", "cleanup", "disk", "no project", "folders"]),
+        ),
         diagnostics(cx),
     ])
 }
@@ -104,6 +125,31 @@ fn prune_now(app: &Entity<AppState>, window: &mut Window, cx: &mut App) {
                 .title("Checkpoints pruned"),
                 Ok(_) => crate::notify::error("The engine answered something unexpected."),
                 Err(message) => crate::notify::error(message).title("Couldn’t prune checkpoints"),
+            };
+            cx.update(|window, cx| window.push_notification(note, cx)).ok();
+        })
+        .detach();
+}
+
+fn clean_scratch(app: &Entity<AppState>, window: &mut Window, cx: &mut App) {
+    let task = app.update(cx, |app, cx| app.call(Command::Maintenance(MaintenanceCommand::ScratchFolders { clean: true }), cx));
+    window
+        .spawn(cx, async move |cx| {
+            let note = match task.await {
+                Ok(Reply::ScratchFolders(r)) if r.removed == 0 => {
+                    let live = r.folders.iter().filter(|f| f.live).count();
+                    Notification::info(format!("Nothing to remove. {live} scratch folder{} belong to threads.", if live == 1 { "" } else { "s" }))
+                        .title("Scratch folders")
+                }
+                Ok(Reply::ScratchFolders(r)) => Notification::success(format!(
+                    "Removed {} folder{} of deleted threads ({}).",
+                    r.removed,
+                    if r.removed == 1 { "" } else { "s" },
+                    format_bytes(r.removed_bytes),
+                ))
+                .title("Scratch folders cleaned"),
+                Ok(_) => crate::notify::error("The engine answered something unexpected."),
+                Err(message) => crate::notify::error(message).title("Couldn’t clean the scratch folders"),
             };
             cx.update(|window, cx| window.push_notification(note, cx)).ok();
         })

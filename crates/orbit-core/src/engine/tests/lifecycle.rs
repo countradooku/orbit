@@ -214,3 +214,44 @@ fn a_merged_pull_request_settles_its_thread_and_a_closed_one_only_when_asked() {
         assert!(o.store.thread(closed).unwrap().settled_ms.is_some());
     });
 }
+
+#[test]
+fn a_scratch_thread_turns_into_a_project_with_its_files() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "write");
+    h.wait("the turn", |h| h.thread(id).turns == 1 && h.thread(id).status == ThreadStatus::Idle);
+    let parent = tempfile::tempdir().unwrap();
+    let folder = parent.path().join("notes-app");
+    let command = |folder: &std::path::Path| Command::Threads(ThreadsCommand::TurnIntoProject { thread: id, folder: folder.display().to_string() });
+    let reply = h.call(command(&folder));
+    let Reply::Project(project) = reply else { panic!("{reply:?}") };
+    h.wait("moved", |h| h.thread(id).project == Some(project));
+    assert!(folder.join("written-by-agent.txt").exists(), "the agent's file came along");
+    // Once only: it has a project now.
+    assert!(h.engine.call(command(&parent.path().join("other"))).recv().unwrap().is_err());
+    // Its next message works in the project's folder.
+    h.send(id, "write");
+    h.wait("the next turn", |h| h.thread(id).turns == 2 && h.thread(id).status == ThreadStatus::Idle);
+}
+
+#[test]
+fn scratch_folders_are_listed_and_a_deleted_threads_is_cleaned() {
+    let mut h = Harness::new();
+    let (kept, gone) = (h.new_thread(), h.new_thread());
+    for id in [kept, gone] {
+        h.send(id, "write");
+        h.wait("the turn", |h| h.thread(id).turns == 1 && h.thread(id).status == ThreadStatus::Idle);
+    }
+    h.call(Command::DeleteThread { id: gone });
+    let report = |h: &Harness, clean| match h.call(Command::Maintenance(MaintenanceCommand::ScratchFolders { clean })) {
+        Reply::ScratchFolders(report) => *report,
+        other => panic!("{other:?}"),
+    };
+    let found = report(&h, false);
+    assert_eq!(found.folders.len(), 2, "{found:?}");
+    assert!(found.folders.iter().any(|f| f.thread == gone && !f.live));
+    let cleaned = report(&h, true);
+    assert_eq!(cleaned.removed, 1);
+    assert_eq!(cleaned.folders.iter().map(|f| f.thread).collect::<Vec<_>>(), vec![kept]);
+}

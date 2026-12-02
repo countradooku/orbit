@@ -555,6 +555,32 @@ pub enum MaintenanceCommand {
     /// worktree kept when its thread was deleted is left alone. Replies
     /// [`Reply::WorktreeCleanup`].
     CleanWorktrees { dry_run: bool },
+    /// The scratch folders of threads without a project, and with `clean`,
+    /// removes the ones whose thread was deleted. Replies
+    /// [`Reply::ScratchFolders`].
+    ScratchFolders { clean: bool },
+}
+
+/// The scratch folders [`MaintenanceCommand::ScratchFolders`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ScratchReport {
+    /// Folders still there, largest first.
+    pub folders: Vec<ScratchFolder>,
+    /// Folders removed by this request.
+    pub removed: u32,
+    /// Bytes they held.
+    pub removed_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ScratchFolder {
+    pub thread: ThreadId,
+    pub path: String,
+    pub bytes: u64,
+    /// Its thread still exists (a deleted thread's folder is left over).
+    pub live: bool,
 }
 
 /// What [`MaintenanceCommand::CleanWorktrees`] found or did.
@@ -711,6 +737,8 @@ pub enum Reply {
     TurnPrompts(Vec<TurnPrompt>),
     /// The thread lifecycle state now in force ([`Command::Threads`]).
     Threads(Box<crate::threads::ThreadsState>),
+    /// Scratch folders found or cleaned ([`MaintenanceCommand::ScratchFolders`]).
+    ScratchFolders(Box<ScratchReport>),
 }
 
 /// A local merge of a thread's branch, previewed or done.

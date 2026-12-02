@@ -176,6 +176,7 @@ impl Orchestrator {
                 Outcome::Deferred(self.run_prune(plan))
             }
             MaintenanceCommand::CleanWorktrees { dry_run } => Outcome::Deferred(self.clean_worktrees(dry_run, None)),
+            MaintenanceCommand::ScratchFolders { clean } => Outcome::Deferred(self.scratch_folders(clean)),
         }
     }
 }
