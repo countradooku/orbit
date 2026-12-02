@@ -1288,6 +1288,9 @@ impl Orchestrator {
             || self.runtimes.get(&thread_id).is_some_and(|r| r.checkpointing)
             || thread.status == ThreadStatus::Starting;
         let rate_limited = matches!(thread.status, ThreadStatus::RateLimited { .. });
+        // The agent's own commands wait for the turn to end instead of
+        // steering it (`engine/queue.rs`).
+        let steer = steer && !self.opens_with_agent_command(&thread.config, &text);
         let item_id = ItemId::new();
         let current_turn = thread.turns;
         let steering = in_turn && steer;

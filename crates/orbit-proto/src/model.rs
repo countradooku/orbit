@@ -819,6 +819,22 @@ pub struct SlashCommand {
     pub argument_hint: String,
 }
 
+impl SlashCommand {
+    /// The command word a message opens with: `/review the diff` →
+    /// `review`. Only the very start counts; `/` later in a message, or a
+    /// path (`/usr/bin`), is just text.
+    pub fn leading(text: &str) -> Option<&str> {
+        let rest = text.trim_start().strip_prefix('/')?;
+        let word = rest.split(char::is_whitespace).next().unwrap_or_default();
+        (!word.is_empty() && !word.contains('/')).then_some(word)
+    }
+
+    /// Whether `text` opens with one of `commands`.
+    pub fn opens(text: &str, commands: &[SlashCommand]) -> bool {
+        Self::leading(text).is_some_and(|word| commands.iter().any(|c| c.name.eq_ignore_ascii_case(word)))
+    }
+}
+
 /// Which composer a draft belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]

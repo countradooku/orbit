@@ -83,6 +83,9 @@ pub(super) struct Situation {
     pub approval_pending: bool,
     pub draft: bool,
     pub steer_by_default: bool,
+    /// The message opens with one of the agent's own commands, which waits
+    /// for the turn instead of steering it.
+    pub agent_command: bool,
 }
 
 /// The primary action, with the modifier held (`secondary`) or not.
@@ -94,7 +97,7 @@ pub(super) fn primary(s: Situation, secondary: bool) -> Primary {
     } else if s.approval_pending && s.has_content && !secondary {
         Primary::Deny
     } else if s.running {
-        if s.steer_by_default != secondary { Primary::Steer } else { Primary::Queue }
+        if s.steer_by_default != secondary && !s.agent_command { Primary::Steer } else { Primary::Queue }
     } else if s.draft && secondary {
         Primary::Background
     } else {
@@ -142,7 +145,15 @@ impl Composer {
             approval_pending: self.attachments.is_empty() && self.pending_approval(cx).is_some(),
             draft: self.thread_id().is_none(),
             steer_by_default: settings::get(cx).composer.follow_up == FollowUp::Steer,
+            agent_command: self.running && self.opens_with_agent_command(cx),
         }
+    }
+
+    /// Whether the text opens with one of the agent's own commands; the
+    /// host queues those behind a running turn instead of steering it.
+    pub(super) fn opens_with_agent_command(&self, cx: &App) -> bool {
+        let text = self.input.read(cx).value();
+        self.app.read(cx).state().provider_for(&self.config).is_some_and(|p| SlashCommand::opens(&text, &p.slash_commands))
     }
 
     /// Runs the primary action as a click does; `secondary` is the
@@ -385,5 +396,8 @@ mod tests {
         assert_eq!(primary(approval, false), Primary::Deny);
         assert_eq!(primary(approval, true), Primary::Steer, "the modifier sends it as a message instead");
         assert_eq!(primary(Situation { editing_queued: true, ..approval }, false), Primary::SaveEdit);
+        let command = Situation { agent_command: true, ..steering };
+        assert_eq!(primary(command, false), Primary::Queue, "an agent's command waits for the turn");
+        assert_eq!(primary(command, true), Primary::Queue);
     }
 }

@@ -139,3 +139,30 @@ impl Orchestrator {
         }
     }
 }
+
+impl Orchestrator {
+    /// Whether `text` opens with one of the agent's own slash commands
+    /// (as its catalog lists them). Such a command acts on the session
+    /// between turns, so it is never steered into a running turn: it waits
+    /// for the turn to end, like a queued message.
+    pub(crate) fn opens_with_agent_command(&self, config: &ThreadConfig, text: &str) -> bool {
+        self.providers.iter().filter(|p| p.serves(config)).any(|p| SlashCommand::opens(text, &p.slash_commands))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use orbit_proto::SlashCommand;
+
+    #[test]
+    fn only_the_opening_word_is_a_command() {
+        assert_eq!(SlashCommand::leading("/review the diff"), Some("review"));
+        assert_eq!(SlashCommand::leading("  /compact"), Some("compact"));
+        assert_eq!(SlashCommand::leading("look at /usr/bin"), None);
+        assert_eq!(SlashCommand::leading("/usr/bin is missing"), None, "a path, not a command");
+        assert_eq!(SlashCommand::leading("/"), None);
+        let listed = [SlashCommand { name: "Review".into(), description: String::new(), argument_hint: String::new() }];
+        assert!(SlashCommand::opens("/review now", &listed));
+        assert!(!SlashCommand::opens("/reviews", &listed));
+    }
+}

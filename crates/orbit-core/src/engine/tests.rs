@@ -182,6 +182,30 @@ fn fake_launcher() -> Launcher {
                                 // first line of their first message.
                                 finish(&emit);
                             }
+                            // Lists the agent's own commands, then works like `slow`.
+                            "slow-commands" => {
+                                emit(AgentEvent::Catalog(ProviderInfo {
+                                    kind: spec.config.provider,
+                                    installed: true,
+                                    slash_commands: vec![SlashCommand {
+                                        name: "review".into(),
+                                        description: "Review the diff".into(),
+                                        argument_hint: "[focus]".into(),
+                                    }],
+                                    ..Default::default()
+                                }));
+                                emit(AgentEvent::Delta { block: block.clone(), kind: BlockKind::Text, text: "listed".into() });
+                                while let Ok(msg) = rx.recv().await {
+                                    if matches!(msg, SessionInput::Interrupt) {
+                                        emit(AgentEvent::TurnFinished {
+                                            outcome: TurnOutcome::Interrupted,
+                                            usage: Usage::default(),
+                                            duration_ms: 1,
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
                             "slow" => {
                                 emit(AgentEvent::Delta { block: block.clone(), kind: BlockKind::Text, text: "working".into() });
                                 while let Ok(msg) = rx.recv().await {
@@ -1329,6 +1353,34 @@ fn sent_messages_cannot_be_moved_or_sent_again() {
     h.wait("steered", |h| h.thread(id).queued == 0);
     let again = h.engine.call(Command::SteerQueued { thread: id, item }).recv().unwrap();
     assert!(again.is_err());
+}
+
+#[test]
+fn an_agent_command_sent_mid_turn_waits_for_the_turn() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "slow-commands");
+    // The reply starts after the catalog, so the engine has it by then.
+    h.wait("running with its commands listed", |h| {
+        h.thread(id).status == ThreadStatus::Running
+            && h.items.values().any(|i| matches!(&i.body, ItemBody::Assistant { text } if text.contains("listed")))
+    });
+    // A steered plain message still joins the turn.
+    h.call(Command::Send { thread: id, text: "and this".into(), attachments: vec![], steer: true });
+    h.wait("plain steer joined the turn", |h| {
+        h.items.values().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == "and this" && m.steer))
+    });
+    // The agent's own command does not steer: it queues.
+    h.call(Command::Send { thread: id, text: "/review the parser".into(), attachments: vec![], steer: true });
+    h.wait("command queued", |h| h.thread(id).queued == 1);
+    let command = h.items.values().find(|i| matches!(&i.body, ItemBody::User(m) if m.text == "/review the parser")).unwrap();
+    assert_eq!(command.status, ItemStatus::Queued);
+    // A slash word the agent does not list is just text and steers.
+    h.call(Command::Send { thread: id, text: "/usr/bin is missing".into(), attachments: vec![], steer: true });
+    h.wait("path steered", |h| {
+        h.items.values().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == "/usr/bin is missing" && m.steer))
+    });
+    assert_eq!(h.thread(id).queued, 1);
 }
 
 #[test]
