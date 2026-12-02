@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/orbit-proto", "crates/orbit-core", "crates/orbit-net", "crates/orbitd", "crates/orbit-bench", "crates/orbit-terminal", "crates/orbit-browser", "crates/orbit-app", "crates/orbit-cli", "crates/orbit-bots", "crates/orbit-plugin", "crates/orbit-voice"]
+members = ["crates/orbit-proto", "crates/orbit-core", "crates/orbit-net", "crates/orbitd", "crates/orbit-bench", "crates/orbit-terminal", "crates/orbit-browser", "crates/orbit-app", "crates/orbit-cli", "crates/orbit-bots", "crates/orbit-plugin", "crates/orbit-voice", "crates/orbit-mobile"]
 
 [workspace.package]
 version = "0.1.0"
@@ -60,3 +60,13 @@ debug = false
 inherits = "release"
 strip = false
 debug = 1
+
+# The mobile core's libraries (`scripts/mobile/build-core.sh`): optimised
+# like a release, but panics unwind so UniFFI turns them into errors instead
+# of killing the app, and symbols stay for the app's own linker to strip.
+[profile.mobile]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+panic = "unwind"
+strip = "debuginfo"

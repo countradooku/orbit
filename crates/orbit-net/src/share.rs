@@ -156,6 +156,58 @@ pub fn pair_link(host: &str, code: &str) -> String {
     format!("orbit://pair?host={}&code={}", encode(host), encode(code))
 }
 
+/// The address and code a pairing link carries (the inverse of
+/// [`pair_link`]). Tolerates surrounding whitespace; `None` for anything
+/// that is not an `orbit://pair` link with both values.
+pub fn parse_pair_link(text: &str) -> Option<(String, String)> {
+    let text = text.trim();
+    let scheme_end = text.find("://")?;
+    if !text[..scheme_end].eq_ignore_ascii_case("orbit") {
+        return None;
+    }
+    let rest = &text[scheme_end + 3..];
+    let (target, query) = rest.split_once('?')?;
+    if !target.trim_end_matches('/').eq_ignore_ascii_case("pair") {
+        return None;
+    }
+    let query = query.split('#').next().unwrap_or_default();
+    let value = |key: &str| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| percent_decode(v))
+            .filter(|v| !v.is_empty())
+    };
+    Some((value("host")?, value("code")?))
+}
+
+/// `%XX` escapes and `+` as a space; `None` on a broken escape or bytes
+/// that are not UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = text.get(i + 1..i + 3)?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// The host's first answer to a pairing request.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -567,6 +619,18 @@ mod tests {
         assert_eq!(normalize_code(" abcd-efgh "), "ABCDEFGH");
         assert!(!looks_like_code("0123456789abcdef0123456789abcdef"), "a token is not a code");
         assert!(!looks_like_code("ABCD-EFG0"), "0 is not in the alphabet");
+    }
+
+    #[test]
+    fn a_pairing_link_reads_back() {
+        let link = pair_link("ws://100.101.102.103:7840/", "ABCD-EFGH");
+        assert_eq!(parse_pair_link(&link), Some(("ws://100.101.102.103:7840/".into(), "ABCD-EFGH".into())));
+        assert_eq!(parse_pair_link(&format!("  {link}\n")).map(|(_, code)| code), Some("ABCD-EFGH".into()));
+        assert_eq!(parse_pair_link("ORBIT://pair/?code=WXYZ-2345&host=ws%3A%2F%2Fh%3A1%2F"), Some(("ws://h:1/".into(), "WXYZ-2345".into())));
+        assert_eq!(parse_pair_link("ws://100.101.102.103:7840/"), None);
+        assert_eq!(parse_pair_link("orbit://thread/thr_1"), None);
+        assert_eq!(parse_pair_link("orbit://pair?host=ws://h:1/"), None, "no code");
+        assert_eq!(parse_pair_link("orbit://pair?host=%ZZ&code=A"), None, "a broken escape");
     }
 
     #[test]
