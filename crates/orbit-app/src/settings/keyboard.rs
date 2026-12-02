@@ -147,6 +147,11 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
             ("InstallCli", "Install the orbit command"),
             ("UninstallCli", "Remove the orbit command"),
             ("Quit", "Quit"),
+            ("QuitShortcut", "Quit (the shortcut’s gesture)"),
+            ("HideApp", "Hide Orbit"),
+            ("HideOthers", "Hide other apps"),
+            ("ShowAll", "Show all apps"),
+            ("BringAllToFront", "Bring all windows to the front"),
         ],
     ),
 ];

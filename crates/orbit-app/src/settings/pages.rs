@@ -122,6 +122,21 @@ pub(super) fn general(app: &Entity<crate::app_state::AppState>) -> SettingPage {
                 )
                 .description("Asks when quitting would stop agents that are working. Agents the background host keeps running don’t count.")
                 .keywords(["quit", "close", "exit", "ctrl+q"]),
+                SettingItem::new(
+                    "Quit shortcut",
+                    SettingField::dropdown(
+                        crate::quit_key::QuitKey::ALL.into_iter().map(|k| (k.key().into(), k.label().into())).collect(),
+                        |cx| crate::prefs::get(cx).quit_key.key().into(),
+                        |v: SharedString, cx| crate::prefs::update(cx, |p| p.quit_key = crate::quit_key::QuitKey::from_key(&v)),
+                    )
+                    .default_value(SharedString::from(crate::quit_key::QuitKey::default().key())),
+                )
+                .description(if cfg!(target_os = "macos") {
+                    "What ⌘Q does: quit once held for a second, quit on a second press, or quit at once. Orbit › Quit Orbit always quits at once."
+                } else {
+                    "What Ctrl+Q does: quit once held for a second, quit on a second press, or quit at once."
+                })
+                .keywords(["quit", "hold", "double", "press", "ctrl+q", "cmd+q", "accident"]),
             ]),
             crate::host::settings_group(),
         ])

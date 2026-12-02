@@ -2026,6 +2026,8 @@ impl Render for Workspace {
             // Push-to-talk ends on release wherever focus is, and Escape
             // cancels dictation into any field.
             .capture_key_up(crate::voice::key_up)
+            // Letting go of the quit shortcut before it is held long enough.
+            .capture_key_up(crate::quit_key::key_up)
             .capture_key_down(|event, _, cx| {
                 if event.keystroke.key == "escape" && crate::voice::active(cx).is_some_and(|d| d.read(cx).is_running(cx)) {
                     crate::voice::cancel(cx);
@@ -2037,6 +2039,7 @@ impl Render for Workspace {
             .child(self.render_title_bar(cx))
             .child(body)
             .children(crate::voice::floating_pill(cx))
+            .children(crate::quit_key::overlay(cx))
     }
 }
 

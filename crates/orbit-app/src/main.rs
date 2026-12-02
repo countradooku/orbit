@@ -61,6 +61,7 @@ mod tiles;
 mod undo;
 mod nav_history;
 mod search_files;
+mod quit_key;
 mod regions;
 mod ui;
 mod usage;
@@ -209,6 +210,17 @@ fn main() {
             }
             None => cx.quit(),
         });
+        // The shortcut first goes through its gesture (`quit_key`).
+        cx.on_action(|_: &actions::QuitShortcut, cx| match cx.active_window().or_else(|| cx.windows().first().copied()) {
+            Some(window) => {
+                let _ = window.update(cx, |_, window, cx| quit_key::pressed(window, cx));
+            }
+            None => cx.quit(),
+        });
+        cx.on_action(|_: &actions::HideApp, cx| cx.hide());
+        cx.on_action(|_: &actions::HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &actions::ShowAll, cx| cx.unhide_other_apps());
+        cx.on_action(|_: &actions::BringAllToFront, cx| cx.activate(true));
         // Orbit is one window. Windows quits when its last window closes;
         // macOS and Linux keep the process alive with nothing to show, so
         // quit there too (and shut the engine down via `on_app_quit`).
@@ -253,6 +265,10 @@ fn main() {
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", gpui_kit::SystemMenuType::Services),
                 MenuItem::separator(),
+                MenuItem::action("Hide Orbit", actions::HideApp),
+                MenuItem::action("Hide Others", actions::HideOthers),
+                MenuItem::action("Show All", actions::ShowAll),
+                MenuItem::separator(),
                 MenuItem::action("Quit Orbit", actions::Quit),
             ]),
             Menu::new("Edit").items([
@@ -278,6 +294,8 @@ fn main() {
             Menu::new("Window").items([
                 MenuItem::action("Minimize", actions::MinimizeWindow),
                 MenuItem::action("Zoom", actions::ZoomWindow),
+                MenuItem::separator(),
+                MenuItem::action("Bring All to Front", actions::BringAllToFront),
             ]),
             Menu::new("Help").items([
                 MenuItem::action("Keyboard Shortcuts", actions::ShowShortcuts),

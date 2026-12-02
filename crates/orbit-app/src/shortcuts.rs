@@ -117,7 +117,7 @@ fn groups() -> Vec<(&'static str, Vec<Row>)> {
                 row("Zoom in", ZoomIn),
                 row("Zoom out", ZoomOut),
                 row("Actual size", ResetZoom),
-                row("Quit", Quit),
+                row("Quit", QuitShortcut),
             ],
         ),
     ]
