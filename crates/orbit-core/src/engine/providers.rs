@@ -218,7 +218,7 @@ impl ProvidersExtra {
         }
     }
 
-    fn secrets(&self) -> Arc<Secrets> {
+    pub(crate) fn secrets(&self) -> Arc<Secrets> {
         self.secrets.get_or_init(|| Arc::new(Secrets::open_as("Orbit agents", &self.dir.join(SECRETS_DIR), self.keychain))).clone()
     }
 

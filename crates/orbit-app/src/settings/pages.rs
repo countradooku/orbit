@@ -127,6 +127,7 @@ pub(super) fn general() -> SettingPage {
         .groups(crate::display::settings_groups())
         .groups(crate::url_scheme::settings_groups())
         .groups(crate::thread::browser::settings_groups())
+        .group(crate::cli_install::settings_group())
 }
 
 pub(super) fn chat() -> SettingPage {
@@ -637,10 +638,12 @@ pub(super) fn data(cx: &App) -> SettingPage {
             SettingItem::new("Telemetry", static_value("None".to_owned()))
                 .description(
                     "Orbit collects nothing about you or how you use it, and has no account. It talks only to the agent \
-                     CLIs you installed, which use your own sign-in, and to git hosts through your own git and gh.",
+                     CLIs you installed, which use your own sign-in, and to git hosts through your own git and gh. \
+                     Telemetry export, below, sends only to a receiver you set up.",
                 )
                 .keywords(["analytics", "tracking", "privacy"]),
         ),
+        super::telemetry::group(),
     ])
 }
 

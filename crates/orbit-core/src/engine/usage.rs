@@ -115,6 +115,8 @@ struct Account {
     failures: u32,
     last_read: Option<Instant>,
     last_used: Option<Instant>,
+    /// Banked resets from the last provider reading.
+    resets: Option<ResetCredits>,
 }
 
 impl Account {
@@ -157,7 +159,35 @@ pub(crate) struct UsageState {
     /// An automation's pinned account, for the thread its run creates.
     pin_override: Option<String>,
     pub(crate) reader: Option<Reader>,
+    /// Redeems a banked reset; tests replace it.
+    pub(crate) use_reset: Option<ResetUser>,
+    /// External limit sources' last readings, by source id.
+    sources: BTreeMap<String, SourceState>,
+    /// Reads one external source; tests replace it.
+    pub(crate) source_reader: Option<SourceReader>,
 }
+
+/// Reads an external limit source with its key.
+pub(crate) type SourceReader =
+    Arc<dyn Fn(LimitSource, Option<String>) -> Pin<Box<dyn Future<Output = Result<Vec<AccountQuota>, String>> + Send>> + Send + Sync>;
+
+#[derive(Default)]
+struct SourceState {
+    accounts: Vec<AccountQuota>,
+    error: Option<String>,
+    reading: bool,
+    next_read: Option<Instant>,
+    failures: u32,
+}
+
+/// The keychain entry of a limit source's key.
+fn source_secret(id: &str) -> String {
+    format!("usage-source:{id}")
+}
+
+/// Redeems a banked reset: (the account's launch, credit, request id).
+pub(crate) type ResetUser =
+    Arc<dyn Fn(Launch, String, String) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> + Send + Sync>;
 
 fn display_title(thread: &Thread) -> String {
     if thread.title.trim().is_empty() { "New thread".into() } else { thread.title.clone() }
@@ -269,6 +299,7 @@ impl Orchestrator {
         let rows = state.ledger.as_ref().map(Ledger::rows).unwrap_or_default();
         let labels = Labels {
             threads: self.store.threads().map(|t| (t.id, display_title(t))).collect(),
+            pricing: state.settings.clone(),
             ..Default::default()
         };
         let accounts = self
@@ -294,9 +325,27 @@ impl Orchestrator {
                     updated_ms: a.updated_ms,
                     source: a.source,
                     top: ledger::consumers(rows, &instance.id, now.saturating_sub(span), &labels, TOP),
+                    resets: a.resets.clone(),
+                    external: None,
                 }
             })
             .collect();
+        let mut accounts: Vec<AccountQuota> = accounts;
+        for source in state.settings.sources.iter().filter(|s| s.enabled) {
+            let name = source.display_name();
+            match state.sources.get(&source.id) {
+                Some(s) if !s.accounts.is_empty() && s.error.is_none() => accounts.extend(s.accounts.iter().cloned()),
+                found => {
+                    let status = match found {
+                        Some(SourceState { error: Some(e), .. }) => QuotaStatus::Unavailable(e.clone()),
+                        Some(SourceState { reading: true, .. }) => QuotaStatus::Loading,
+                        Some(_) => QuotaStatus::NoPlan("The source lists no accounts.".into()),
+                        None => QuotaStatus::Unknown,
+                    };
+                    accounts.push(AccountQuota { instance: source.id.clone(), name: name.clone(), status, external: Some(name), ..Default::default() });
+                }
+            }
+        }
         QuotaBoard { accounts, settings: state.settings.clone() }
     }
 
@@ -353,7 +402,19 @@ impl Orchestrator {
                 Ok(Reply::Done)
             }
             UsageCommand::SetSettings(settings) => {
-                self.usage.settings = settings.sanitized();
+                let mut settings = settings.sanitized();
+                // Whether a source has a key is the engine's to say.
+                for source in &mut settings.sources {
+                    source.has_key = self.usage.settings.sources.iter().any(|s| s.id == source.id && s.has_key);
+                }
+                let kept: Vec<String> = settings.sources.iter().map(|s| s.id.clone()).collect();
+                self.usage.sources.retain(|id, _| kept.contains(id));
+                for source in &settings.sources {
+                    if self.usage.settings.sources.iter().find(|s| s.id == source.id) != Some(source) {
+                        self.usage.sources.remove(&source.id);
+                    }
+                }
+                self.usage.settings = settings;
                 self.usage_save();
                 self.usage_changed();
                 Ok(Reply::Usage(Box::new(UsageReply::Board(self.usage_board()))))
@@ -369,8 +430,131 @@ impl Orchestrator {
                 Ok(Reply::Text(ledger::csv(&rows, &query, &labels, now_ms())))
             }
             UsageCommand::Failover { thread, instance } => self.usage_failover(thread, &instance, false),
+            UsageCommand::UseReset { instance, credit } => return self.usage_use_reset(instance, credit),
+            UsageCommand::SetSourceKey { source, key } => return self.usage_set_source_key(source, key),
         };
         Outcome::Ready(result)
+    }
+
+    /// Redeems a banked reset, then reads the account again.
+    fn usage_use_reset(&mut self, instance: String, credit: String) -> Outcome {
+        let Some(found) = self.usage_instances().into_iter().find(|i| i.id == instance) else {
+            return Outcome::Ready(Err("That account isn’t set up any more.".into()));
+        };
+        let listed = self.usage.accounts.get(&instance).and_then(|a| a.resets.as_ref()).is_some_and(|r| r.options.iter().any(|o| o.credit == credit));
+        if !listed {
+            return Outcome::Ready(Err("That reset isn’t banked on this account any more.".into()));
+        }
+        if !matches!(found.kind, ProviderKind::Claude | ProviderKind::Codex) {
+            return Outcome::Ready(Err("Only Claude and Codex accounts bank resets.".into()));
+        }
+        let launch = self.launch_of(&found);
+        let kind = found.kind;
+        // The claim's idempotency key: Claude answers a repeat of it with
+        // the first answer instead of using a second reset.
+        let request = uuid::Uuid::new_v4().simple().to_string();
+        let use_reset = self.usage.use_reset.clone().unwrap_or_else(|| {
+            Arc::new(move |launch: Launch, credit, request| match kind {
+                ProviderKind::Codex => Box::pin(crate::provider::codex::use_reset(launch.binary, launch.env, request)),
+                _ => Box::pin(crate::usage::claude::use_reset(launch.env, credit, request)),
+            })
+        });
+        let tx = self.internal_tx.clone();
+        Outcome::Deferred(Box::pin(async move {
+            let result = use_reset(launch, credit, request).await;
+            let _ = tx.send(Internal::Run(Box::new(move |o| {
+                o.usage_front();
+                if let Some(account) = o.usage.accounts.get_mut(&instance) {
+                    account.next_read = Some(Instant::now());
+                }
+                o.usage_schedule();
+            })));
+            result.map(Reply::Text)
+        }))
+    }
+
+    /// Stores or forgets a limit source's key, then reads the source.
+    fn usage_set_source_key(&mut self, source: String, key: Option<String>) -> Outcome {
+        if !self.usage.settings.sources.iter().any(|s| s.id == source) {
+            return Outcome::Ready(Err("That limit source isn’t set up any more.".into()));
+        }
+        let key = key.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty());
+        let secrets = self.providers_extra.secrets();
+        let tx = self.internal_tx.clone();
+        Outcome::Deferred(Box::pin(async move {
+            let (id, stored) = (source.clone(), key.is_some());
+            tokio::task::spawn_blocking(move || match &key {
+                Some(k) => secrets.set(&source_secret(&id), "key", k),
+                None => secrets.delete(&source_secret(&id), "key"),
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            let _ = tx.send(Internal::Run(Box::new(move |o| {
+                if let Some(s) = o.usage.settings.sources.iter_mut().find(|s| s.id == source) {
+                    s.has_key = stored;
+                }
+                o.usage.sources.remove(&source);
+                o.usage_save();
+                o.usage_changed();
+                o.usage_schedule();
+            })));
+            Ok(Reply::Done)
+        }))
+    }
+
+    /// Reads the external sources that are due (while a client is in front).
+    fn usage_schedule_sources(&mut self) {
+        let now = Instant::now();
+        let due: Vec<LimitSource> = self
+            .usage
+            .settings
+            .sources
+            .iter()
+            .filter(|s| s.enabled)
+            .filter(|s| self.usage.sources.get(&s.id).is_none_or(|st| !st.reading && st.next_read.is_none_or(|t| t <= now)))
+            .cloned()
+            .collect();
+        for source in due {
+            let state = self.usage.sources.entry(source.id.clone()).or_default();
+            state.reading = true;
+            let reader = self.usage.source_reader.clone().unwrap_or_else(|| {
+                Arc::new(|source, key| Box::pin(crate::usage::sources::read(source, key)))
+            });
+            let secrets = self.providers_extra.secrets();
+            let tx = self.internal_tx.clone();
+            let id = source.id.clone();
+            tokio::spawn(async move {
+                let secret = source_secret(&source.id);
+                let key = if source.has_key {
+                    tokio::task::spawn_blocking(move || secrets.get(&secret, "key").ok().flatten()).await.ok().flatten()
+                } else {
+                    None
+                };
+                let result = reader(source, key).await;
+                let _ = tx.send(Internal::Run(Box::new(move |o| o.usage_source_read(id, result))));
+            });
+        }
+    }
+
+    fn usage_source_read(&mut self, id: String, result: Result<Vec<AccountQuota>, String>) {
+        let now = Instant::now();
+        let state = self.usage_state().sources.entry(id).or_default();
+        state.reading = false;
+        match result {
+            Ok(accounts) => {
+                state.failures = 0;
+                state.accounts = accounts;
+                state.error = None;
+                state.next_read = Some(now + BUSY_EVERY);
+            }
+            Err(message) => {
+                state.failures += 1;
+                let backoff = Duration::from_secs(60) * 2u32.saturating_pow(state.failures.saturating_sub(1).min(6));
+                state.next_read = Some(now + backoff.min(MAX_BACKOFF));
+                state.error = Some(message);
+            }
+        }
+        self.usage_changed();
     }
 
     fn usage_labels(&self) -> Labels {
@@ -379,6 +563,7 @@ impl Orchestrator {
             projects: self.store.projects().iter().map(|p| (p.id, p.name.clone())).collect(),
             instances: self.providers.iter().map(|p| (p.instance_id().to_owned(), p.display_name().to_owned())).collect(),
             models: HashMap::new(),
+            pricing: self.usage.settings.clone(),
         };
         for p in &self.providers {
             for m in &p.models {
@@ -415,6 +600,7 @@ impl Orchestrator {
         if !self.usage.settings.poll || !self.usage.front_until.is_some_and(|t| now < t) {
             return;
         }
+        self.usage_schedule_sources();
         for instance in self.usage_instances() {
             if !crate::usage::readable(instance.kind) {
                 continue;
@@ -453,6 +639,7 @@ impl Orchestrator {
                 if reading.plan.is_some() {
                     account.plan = reading.plan;
                 }
+                account.resets = reading.resets;
                 account.status = QuotaStatus::Ok;
                 account.updated_ms = at_ms;
                 account.source = QuotaSource::Provider;

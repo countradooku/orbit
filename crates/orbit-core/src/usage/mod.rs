@@ -11,6 +11,8 @@
 //!   from it.
 //! * [`failover`]: which account a thread at its limit can continue on.
 //! * [`saved`]: settings, last readings and history in `usage.bin`.
+//! * [`sources`]: external limit sources (HTTP quota endpoints and
+//!   CLIProxyAPI hubs) that report other accounts' limits.
 //!
 //! Nothing here refreshes a token or signs in: Orbit only reads what the
 //! agents' own sign-in left on disk, so it can never log a CLI out.
@@ -20,6 +22,7 @@ pub mod claude;
 pub mod failover;
 pub mod ledger;
 pub mod saved;
+pub mod sources;
 
 use orbit_proto::*;
 
@@ -28,6 +31,8 @@ use orbit_proto::*;
 pub struct Reading {
     pub windows: Vec<QuotaWindow>,
     pub plan: Option<String>,
+    /// Banked resets, when the provider reports them.
+    pub resets: Option<ResetCredits>,
 }
 
 /// Why limits could not be read.

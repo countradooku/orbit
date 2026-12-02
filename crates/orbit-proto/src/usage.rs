@@ -61,6 +61,36 @@ pub struct AccountQuota {
     pub source: QuotaSource,
     /// The threads that used this account most in its shortest window.
     pub top: Vec<Consumer>,
+    /// Banked resets the plan offers (Claude's "Use reset"), when known.
+    pub resets: Option<ResetCredits>,
+    /// The external limit source this account was read from (its label),
+    /// for accounts that aren't one of this computer's agents.
+    pub external: Option<String>,
+}
+
+/// Resets an account has banked: each refills a limit window at once.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ResetCredits {
+    /// Resets usable now, of every kind.
+    pub available: u32,
+    /// When the next one to be used expires (Unix ms; 0: never or unknown).
+    pub next_expires_ms: u64,
+    /// One per kind of reset, in the order the provider lists them.
+    pub options: Vec<ResetOption>,
+}
+
+/// One kind of banked reset (`5-hour reset`, `Weekly reset`, …).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ResetOption {
+    /// What [`UsageCommand::UseReset`] redeems.
+    pub credit: String,
+    pub label: String,
+    pub description: String,
+    pub available: u32,
+    /// Unix ms; 0 when it doesn't expire or that is unknown.
+    pub expires_ms: u64,
 }
 
 impl AccountQuota {
@@ -205,12 +235,113 @@ pub struct UsageSettings {
     /// front. Off: only what running sessions report.
     pub poll: bool,
     pub pins: Vec<AccountPin>,
+    /// Prices that replace what providers report (or fill in for those that
+    /// report none), one per model slug.
+    pub prices: Vec<ModelPrice>,
+    /// Models counted as another one in stats and pricing ("Map to").
+    pub aliases: Vec<ModelAlias>,
+    /// Hubs that report other accounts' limits (CLIProxyAPI, or any HTTP
+    /// endpoint answering Orbit's quota format). Their keys are kept in the
+    /// system keychain, never here.
+    pub sources: Vec<LimitSource>,
+}
+
+/// What kind of hub a [`LimitSource`] is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum LimitSourceKind {
+    /// Any endpoint answering `{"version": 1, "accounts": [...]}` (the
+    /// format `orbit_core::usage::sources` documents).
+    #[default]
+    Http,
+    /// A CLIProxyAPI hub: its accounts are read through its management API.
+    Cliproxy,
+}
+
+impl LimitSourceKind {
+    pub const ALL: [LimitSourceKind; 2] = [LimitSourceKind::Http, LimitSourceKind::Cliproxy];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LimitSourceKind::Http => "HTTP quota endpoint",
+            LimitSourceKind::Cliproxy => "CLIProxyAPI hub",
+        }
+    }
+}
+
+/// An external limit source.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct LimitSource {
+    /// Stable id (the account ids on the board start with it).
+    pub id: String,
+    pub kind: LimitSourceKind,
+    /// Interface copy; the URL's host when empty.
+    pub label: String,
+    pub url: String,
+    pub enabled: bool,
+    /// A token or management key is stored for it.
+    pub has_key: bool,
+}
+
+impl LimitSource {
+    /// The label, else the URL's host.
+    pub fn display_name(&self) -> String {
+        if !self.label.trim().is_empty() {
+            return self.label.trim().to_owned();
+        }
+        let rest = self.url.split_once("://").map_or(self.url.as_str(), |(_, r)| r);
+        rest.split(['/', '?', '#']).next().filter(|h| !h.is_empty()).unwrap_or("Limit source").to_owned()
+    }
 }
 
 impl Default for UsageSettings {
     fn default() -> Self {
-        Self { failover: FailoverPolicy::Ask, alert_80: true, alert_95: true, poll: true, pins: Vec::new() }
+        Self {
+            failover: FailoverPolicy::Ask,
+            alert_80: true,
+            alert_95: true,
+            poll: true,
+            pins: Vec::new(),
+            prices: Vec::new(),
+            aliases: Vec::new(),
+            sources: Vec::new(),
+        }
     }
+}
+
+/// A model's price per million tokens, in millionths of a US dollar
+/// (`3_000_000` is $3 per million tokens). Cache rates default to the input
+/// rate.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ModelPrice {
+    /// The model slug as the ledger records it.
+    pub model: String,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+}
+
+impl ModelPrice {
+    /// What `usage` costs at this price, in millionths of a dollar.
+    pub fn cost(&self, usage: &Usage) -> u64 {
+        let at = |tokens: u64, rate: u64| (tokens as u128 * rate as u128 / 1_000_000) as u64;
+        at(usage.input_tokens, self.input)
+            + at(usage.output_tokens, self.output)
+            + at(usage.cache_read_tokens, self.cache_read.unwrap_or(self.input))
+            + at(usage.cache_write_tokens, self.cache_write.unwrap_or(self.input))
+    }
+}
+
+/// Count `model` as `maps_to`: one row in the model breakdown, and the
+/// target's price override.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ModelAlias {
+    pub model: String,
+    pub maps_to: String,
 }
 
 impl UsageSettings {
@@ -228,7 +359,61 @@ impl UsageSettings {
         for pin in &mut self.pins {
             pin.instance = pin.instance.trim().to_owned();
         }
+        // One price per model (the last wins), no empty slug.
+        let mut prices: Vec<ModelPrice> = Vec::new();
+        for mut price in std::mem::take(&mut self.prices) {
+            price.model = price.model.trim().to_owned();
+            if price.model.is_empty() {
+                continue;
+            }
+            prices.retain(|p| p.model != price.model);
+            prices.push(price);
+        }
+        self.prices = prices;
+        // One alias per model, none to itself, no chains (a model that is
+        // an alias's target is never aliased itself).
+        let mut aliases: Vec<ModelAlias> = Vec::new();
+        for alias in std::mem::take(&mut self.aliases) {
+            let (model, maps_to) = (alias.model.trim().to_owned(), alias.maps_to.trim().to_owned());
+            if model.is_empty() || maps_to.is_empty() || model == maps_to {
+                continue;
+            }
+            aliases.retain(|a| a.model != model);
+            aliases.push(ModelAlias { model, maps_to });
+        }
+        let targets: Vec<String> = aliases.iter().map(|a| a.maps_to.clone()).collect();
+        aliases.retain(|a| !targets.contains(&a.model));
+        self.aliases = aliases;
+        // One source per id, each with an id and an address.
+        let mut sources: Vec<LimitSource> = Vec::new();
+        for mut source in std::mem::take(&mut self.sources) {
+            source.id = source.id.trim().to_owned();
+            source.url = source.url.trim().to_owned();
+            source.label = source.label.trim().to_owned();
+            if source.id.is_empty() || source.url.is_empty() || sources.iter().any(|s| s.id == source.id) {
+                continue;
+            }
+            sources.push(source);
+        }
+        self.sources = sources;
         self
+    }
+
+    /// The model `slug` is counted as.
+    pub fn alias_of<'a>(&'a self, slug: &'a str) -> &'a str {
+        self.aliases.iter().find(|a| a.model == slug).map_or(slug, |a| a.maps_to.as_str())
+    }
+
+    /// The price override for `slug` (through its alias first).
+    pub fn price_of(&self, slug: &str) -> Option<&ModelPrice> {
+        let mapped = self.alias_of(slug);
+        self.prices.iter().find(|p| p.model == mapped).or_else(|| self.prices.iter().find(|p| p.model == slug))
+    }
+
+    /// What a turn of `model` that used `usage` costs: the override's
+    /// price when there is one, else what the provider reported.
+    pub fn cost_of(&self, model: &str, usage: &Usage) -> u64 {
+        self.price_of(model).map_or(usage.cost_micros, |p| p.cost(usage))
     }
 
     /// The instance `target` is pinned to.
@@ -376,6 +561,13 @@ pub enum UsageCommand {
     /// the conversation is handed off and the limited turn sent again
     /// there. Replies `Done`.
     Failover { thread: ThreadId, instance: String },
+    /// Redeem one of an account's banked resets (`credit` names it, from
+    /// [`ResetOption::credit`]). Replies `Text` with what happened; the
+    /// account is read again.
+    UseReset { instance: String, credit: String },
+    /// Store (or, with `None`, forget) a limit source's token or
+    /// management key, in the system keychain. Replies [`UsageReply::Board`].
+    SetSourceKey { source: String, key: Option<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -476,6 +668,35 @@ mod tests {
         let mut s = s;
         s.set_pin(p, None);
         assert!(s.pins.is_empty());
+    }
+
+    #[test]
+    fn prices_and_aliases_price_turns() {
+        let mut s = UsageSettings::default();
+        s.prices.push(ModelPrice { model: " opus ".into(), input: 5_000_000, output: 25_000_000, cache_read: Some(500_000), cache_write: None });
+        s.prices.push(ModelPrice { model: "".into(), input: 1, output: 1, ..Default::default() });
+        s.aliases.push(ModelAlias { model: "claude-opus-4-5".into(), maps_to: "opus".into() });
+        s.aliases.push(ModelAlias { model: "x".into(), maps_to: "x".into() });
+        s.aliases.push(ModelAlias { model: "opus".into(), maps_to: "sonnet".into() });
+        let s = s.sanitized();
+        assert_eq!(s.prices.len(), 1);
+        assert_eq!(s.prices[0].model, "opus");
+        assert_eq!(s.aliases.len(), 1, "self-aliases and chains are dropped: {:?}", s.aliases);
+        assert_eq!(s.clone().sanitized(), s);
+        let usage = Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 100_000,
+            cache_read_tokens: 2_000_000,
+            cache_write_tokens: 10_000,
+            cost_micros: 42,
+            ..Default::default()
+        };
+        // $5 + $2.50 + $1 + $0.05.
+        assert_eq!(s.cost_of("claude-opus-4-5", &usage), 8_550_000);
+        assert_eq!(s.cost_of("opus", &usage), 8_550_000);
+        assert_eq!(s.cost_of("gpt-5", &usage), 42, "no override: what the provider reported");
+        assert_eq!(s.alias_of("claude-opus-4-5"), "opus");
+        assert_eq!(s.alias_of("gpt-5"), "gpt-5");
     }
 
     #[test]

@@ -391,6 +391,8 @@ mod tests {
                     updated_ms: now - 61_000,
                     source: QuotaSource::Provider,
                     top: vec![Consumer { thread: ThreadId(1), title: "Refactor".into(), tokens: 12_000, cost_micros: 0 }],
+                    resets: None,
+                    external: None,
                 },
                 AccountQuota {
                     instance: "codex".into(),

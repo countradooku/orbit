@@ -92,6 +92,24 @@ pub fn page(app: &Entity<AppState>, _: &mut App) -> SettingPage {
             .items([SettingItem::new("Projects and automations", SettingField::render(move |_, _, cx| pins(&pins_app, cx)))
                 .layout(Axis::Vertical)
                 .keywords(["pin", "account", "project", "automation"])]),
+        SettingGroup::new()
+            .title("Limit sources")
+            .description(
+                "Hubs that report other accounts’ limits: an HTTP endpoint answering Orbit’s quota format, or a \
+                 CLIProxyAPI hub. Their accounts join the limit rings and the Usage page, read while Orbit is in front.",
+            )
+            .items([SettingItem::new("Sources", SettingField::render(|_, _, cx| super::sources::list(cx)))
+                .layout(Axis::Vertical)
+                .keywords(["cliproxy", "cliproxyapi", "hub", "http", "quota", "limits", "external", "source"])]),
+        SettingGroup::new()
+            .title("Prices")
+            .description(
+                "Prices per million tokens that replace what an agent reports for a model (or fill in for agents that \
+                 report no cost), and models counted as another one. Past turns are repriced too.",
+            )
+            .items([SettingItem::new("Model prices", SettingField::render(|_, _, cx| super::prices::list(cx)))
+                .layout(Axis::Vertical)
+                .keywords(["price", "cost", "override", "alias", "map to", "model", "dollar"])]),
     ])
 }
 

@@ -41,6 +41,7 @@ mod threads;
 pub mod search;
 pub mod themes;
 mod view;
+mod telemetry;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -83,6 +84,11 @@ impl SettingsModel {
     pub fn app(&self) -> &Entity<AppState> {
         &self.app
     }
+}
+
+/// "Update to x.y.z" for an agent (Settings › Updates lists them all).
+pub fn agent_update_button(app: &Entity<AppState>, instance: &str, name: &str, cx: &App) -> Option<AnyElement> {
+    providers::update_button(app, instance, name, cx)
 }
 
 /// Where the client runs and connects, decided before the engine starts.

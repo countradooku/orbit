@@ -44,6 +44,8 @@ mod workspaces;
 mod usage;
 mod workflows;
 mod storage;
+mod processes;
+mod telemetry;
 
 pub use review::ReviewInternal;
 pub use sessions::{CLEAR_COMMANDS, HANDOFF_TOKENS, build_handoff};

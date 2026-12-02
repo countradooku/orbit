@@ -133,6 +133,15 @@ gpui_kit::actions!(
         ResetSidebarWidth,
         /// Opens the latest closed tile again (up to 20 back).
         ReopenClosedView,
+        /// Puts the `orbit` command on PATH ([`crate::cli_install`]).
+        InstallCli,
+        /// Removes the `orbit` command Orbit put on PATH.
+        UninstallCli,
+        /// The window: minimize, zoom (fill the screen's free space), and
+        /// full screen, as the Window menu offers them.
+        MinimizeWindow,
+        ZoomWindow,
+        ToggleFullScreen,
     ]
 );
 

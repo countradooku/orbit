@@ -22,7 +22,8 @@ notify = "9"
 portable-pty = { workspace = true }
 log = { workspace = true }
 dirs = { workspace = true }
-# CPU and memory for load balancing (HostCommand::Resources).
+# CPU and memory for load balancing (HostCommand::Resources) and the
+# engine's process tree in Settings › Diagnostics (`engine/processes.rs`).
 sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 memchr = { workspace = true }
 similar = { workspace = true }

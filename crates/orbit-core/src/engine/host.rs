@@ -233,6 +233,8 @@ impl Orchestrator {
             }
             HostCommand::Servers => list_servers(&self.server_owners()),
             HostCommand::StopServer { port, pid } => stop_server(port, pid, &self.server_owners()),
+            HostCommand::Processes => Ok(Reply::Host(HostReply::Processes(self.processes_report()))),
+            HostCommand::Signal { pid, signal } => self.processes_signal(pid, signal),
         }
     }
 

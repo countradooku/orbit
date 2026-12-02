@@ -1,12 +1,14 @@
 //! Diagnostics: the log file, crash reports, the redacted diagnostics
-//! bundle, and About. All of it stays on this computer; telemetry is none,
-//! as Settings › Data & Privacy promises.
+//! bundle, the engine's process tree ([`processes`]), and About. All of it
+//! stays on this computer; telemetry is none, as Settings › Data & Privacy
+//! promises.
 
 mod about;
 pub mod build;
 mod bundle;
 mod crash;
 pub mod logging;
+pub mod processes;
 pub mod redact;
 mod view;
 

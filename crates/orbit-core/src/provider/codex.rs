@@ -233,6 +233,47 @@ async fn probe_at(path: &Path, env: &[(String, String)]) -> ProviderInfo {
     info
 }
 
+/// Redeems one of the account's banked resets on a short-lived app-server
+/// (`account/rateLimitResetCredit/consume`). `key` is the claim's
+/// idempotency key.
+pub async fn use_reset(binary: Option<PathBuf>, env: Vec<(String, String)>, key: String) -> Result<String, String> {
+    let Some(path) = resolve(binary.as_deref()) else {
+        return Err(not_found_message(binary.as_deref()));
+    };
+    let exchange = async move {
+        let cwd = std::env::temp_dir();
+        let (mut conn, mut lines) = Connection::spawn(&path, &cwd, &env).map_err(|e| format!("Couldn't start Codex: {e}"))?;
+        let init = conn.request("initialize", &initialize_params());
+        let mut consume = None;
+        loop {
+            let Some(line) = lines.recv().await else {
+                return Err(conn.exit_reason().await);
+            };
+            let Ok(envelope) = sonic_rs::from_slice::<RpcLine>(&line) else { continue };
+            let Some(id) = envelope.id.as_ref() else { continue };
+            if envelope.method.is_some() {
+                conn.respond_error(id.as_raw_str(), METHOD_NOT_FOUND, "Orbit is only redeeming a reset");
+                continue;
+            }
+            let Ok(id) = id.as_raw_str().parse::<u64>() else { continue };
+            if let Some(err) = envelope.error {
+                return Err(format!("Codex couldn’t redeem the reset: {}", err.message));
+            }
+            if id == init {
+                conn.notify("initialized");
+                consume = Some(conn.request("account/rateLimitResetCredit/consume", &json!({ "idempotencyKey": key })));
+            } else if Some(id) == consume {
+                let result = envelope.result.as_ref().map(LazyValue::as_raw_str);
+                let outcome = result.and_then(|r| sonic_rs::from_str::<ConsumeResetResponse>(r).ok()).map(|r| r.outcome);
+                return map::reset_outcome(outcome.as_deref().unwrap_or_default());
+            }
+        }
+    };
+    tokio::time::timeout(PROBE_TIMEOUT, exchange)
+        .await
+        .unwrap_or_else(|_| Err(format!("Codex didn't answer within {} seconds.", PROBE_TIMEOUT.as_secs())))
+}
+
 /// Reads the signed-in account's plan limits on a short-lived app-server:
 /// `initialize`, then `account/read` (the plan) and
 /// `account/rateLimits/read`. Used for the quota rings; bounded by
@@ -298,7 +339,11 @@ pub async fn read_limits(
             }
         }
         let response = snapshot.expect("loop ends with a snapshot");
-        Ok(Reading { windows: map::limit_windows(&response), plan: plan.or_else(|| map::limit_plan(&response)) })
+        Ok(Reading {
+            windows: map::limit_windows(&response),
+            plan: plan.or_else(|| map::limit_plan(&response)),
+            resets: map::reset_credits(&response),
+        })
     };
     tokio::time::timeout(PROBE_TIMEOUT, exchange).await.unwrap_or_else(|_| {
         Err(ReadError::transient(format!("Codex didn't answer within {} seconds.", PROBE_TIMEOUT.as_secs())))

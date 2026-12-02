@@ -60,7 +60,7 @@ pub(super) fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
             .keywords(["scratch", "cleanup", "disk", "no project", "folders"]),
         ),
         cleanup(app.clone()),
-        diagnostics(cx),
+        diagnostics(app.clone(), cx),
     ])
 }
 
@@ -379,9 +379,38 @@ fn worktrees(app: Entity<AppState>) -> SettingGroup {
         ])
 }
 
-fn diagnostics(cx: &App) -> SettingGroup {
+fn diagnostics(app: Entity<AppState>, cx: &App) -> SettingGroup {
     let logs = crate::diagnostics::logging::logs_dir(&super::data_dir(cx));
+    let log = logs.join(crate::diagnostics::logging::LOG_FILE);
     SettingGroup::new().title("Diagnostics").items([
+        SettingItem::new(
+            "Processes",
+            SettingField::render(move |_, _, _| {
+                let app = app.clone();
+                Button::new("open-processes")
+                    .outline()
+                    .small()
+                    .icon(gpui_kit::component::Icon::new(crate::assets::Lucide::Gauge))
+                    .label("Show processes…")
+                    .on_click(move |_, window, cx| crate::diagnostics::processes::open(app.clone(), window, cx))
+            }),
+        )
+        .description("The engine, the agents it started, their tools and the terminals’ shells, with CPU and memory and their recent history. Any of them but the engine can be interrupted, terminated or killed.")
+        .keywords(["process", "cpu", "memory", "kill", "signal", "tree", "resources", "task manager"]),
+        SettingItem::new(
+            "Open the log",
+            SettingField::render(move |_, _, _| {
+                let log = log.clone();
+                Button::new("open-log")
+                    .outline()
+                    .small()
+                    .icon(IconName::File)
+                    .label("Open log")
+                    .on_click(move |_, _, cx| cx.open_with_system(&log))
+            }),
+        )
+        .description("This app’s current log file, in the system’s app for text files.")
+        .keywords(["logs", "debug", "open"]),
         SettingItem::new(
             "Diagnostics bundle",
             SettingField::render(|_, _, _| {

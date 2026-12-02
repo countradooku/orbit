@@ -4,6 +4,7 @@
 //! Usage page.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
@@ -163,6 +164,9 @@ pub fn account(a: &AccountQuota, now: u64, open: Option<OpenThread>, cx: &App) -
                 .child(ui::provider_icon(a.kind, cx).small())
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(a.name.clone()))
                 .when_some(a.plan.clone(), |el, plan| el.child(div().text_xs().text_color(theme.muted_foreground).child(plan)))
+                .when_some(a.external.clone(), |el, source| {
+                    el.child(div().text_xs().text_color(theme.muted_foreground).truncate().child(format!("via {source}")))
+                })
                 .child(div().flex_1())
                 .when_some(updated, |el, updated| el.child(div().text_xs().text_color(theme.muted_foreground).child(updated))),
         )
@@ -211,6 +215,31 @@ pub fn account(a: &AccountQuota, now: u64, open: Option<OpenThread>, cx: &App) -
                         .when_some(pace_line(w, now), |el, pace| el.child(pace)),
                 )
         }))
+        .when_some(a.resets.clone().filter(|r| r.available > 0), |el, resets| {
+            let (instance, name) = (a.instance.clone(), a.name.clone());
+            el.child(
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .child(div().flex_1().text_color(theme.muted_foreground).child(super::resets_line(&resets, now)))
+                    .child(
+                        Button::new(SharedString::from(format!("quota-use-reset-{instance}")))
+                            .outline()
+                            .xsmall()
+                            .label("Use reset…")
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for option in resets.options.iter().filter(|o| o.available > 0) {
+                                    let (instance, name, option) = (instance.clone(), name.clone(), option.clone());
+                                    let label = format!("{} ({} banked)", option.label, option.available);
+                                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                        super::confirm_reset(instance.clone(), name.clone(), option.clone(), window, cx)
+                                    }));
+                                }
+                                menu
+                            }),
+                    ),
+            )
+        })
         .when(!a.top.is_empty(), |el| {
             el.child(
                 v_flex()

@@ -531,6 +531,9 @@ pub enum Command {
     Workflow(WorkflowCommand),
     /// The managed policy the engine applies. Returns [`Reply::Policy`].
     Policy,
+    /// Telemetry export to the user's own OTLP receiver; see
+    /// [`crate::TelemetryCommand`]. Replies [`Reply::Telemetry`].
+    Telemetry(crate::telemetry::TelemetryCommand),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -835,6 +838,7 @@ pub enum Reply {
     /// The last run of each maintenance task that ever ran.
     MaintenanceRuns(Vec<MaintenanceRun>),
     Policy(Box<crate::policy::PolicyState>),
+    Telemetry(crate::telemetry::TelemetryReply),
 }
 
 /// A local merge of a thread's branch, previewed or done.

@@ -65,6 +65,7 @@ mod search_files;
 mod regions;
 mod ui;
 mod usage;
+mod cli_install;
 mod update;
 mod url_scheme;
 mod voice;
@@ -219,15 +220,65 @@ fn main() {
             }
         })
         .detach();
-        // macOS shows an application menu even without one; give it About,
-        // updates, Quit and a Help menu.
+        // The window commands the Window menu and the palette run.
+        cx.on_action(|_: &actions::MinimizeWindow, cx| on_active_window(cx, |window| window.minimize_window()));
+        cx.on_action(|_: &actions::ZoomWindow, cx| on_active_window(cx, |window| window.zoom_window()));
+        cx.on_action(|_: &actions::ToggleFullScreen, cx| on_active_window(cx, |window| window.toggle_fullscreen()));
+        cx.on_action(|_: &actions::InstallCli, cx| {
+            let result = cli_install::install();
+            notify_active_window(cx, match result {
+                Ok(text) => gpui_kit::component::notification::Notification::success(text).title("Command line tool installed"),
+                Err(message) => notify::error(message).title("Couldn’t install the command line tool"),
+            });
+        });
+        cx.on_action(|_: &actions::UninstallCli, cx| {
+            let note = match cli_install::uninstall() {
+                Ok(()) => gpui_kit::component::notification::Notification::info("The orbit command is no longer on PATH."),
+                Err(message) => notify::error(message).title("Couldn’t remove the command line tool"),
+            };
+            notify_active_window(cx, note);
+        });
+        // macOS has a menu bar: Orbit (About, Settings, updates, the command
+        // line tool, Services, Hide, Quit), Edit (with Paste as Text), View
+        // (zoom, sidebar, full screen), Window and Help. Windows and Linux
+        // draw their own title bar with no menu bar (see docs/DESIGN.md);
+        // every one of these commands is in the palette and has a key.
         #[cfg(target_os = "macos")]
         cx.set_menus([
             Menu::new("Orbit").items([
                 MenuItem::action("About Orbit", diagnostics::ShowAbout),
                 MenuItem::action("Check for Updates…", update::CheckForUpdates),
                 MenuItem::separator(),
+                MenuItem::action("Settings…", actions::OpenSettings),
+                MenuItem::action("Install Command Line Tool", actions::InstallCli),
+                MenuItem::separator(),
+                MenuItem::os_submenu("Services", gpui_kit::SystemMenuType::Services),
+                MenuItem::separator(),
                 MenuItem::action("Quit Orbit", actions::Quit),
+            ]),
+            Menu::new("Edit").items([
+                MenuItem::os_action("Undo", gpui_kit::component::input::Undo, gpui_kit::OsAction::Undo),
+                MenuItem::os_action("Redo", gpui_kit::component::input::Redo, gpui_kit::OsAction::Redo),
+                MenuItem::separator(),
+                MenuItem::os_action("Cut", gpui_kit::component::input::Cut, gpui_kit::OsAction::Cut),
+                MenuItem::os_action("Copy", gpui_kit::component::input::Copy, gpui_kit::OsAction::Copy),
+                MenuItem::os_action("Paste", gpui_kit::component::input::Paste, gpui_kit::OsAction::Paste),
+                MenuItem::action("Paste as Text", composer::PasteAsText),
+                MenuItem::os_action("Select All", gpui_kit::component::input::SelectAll, gpui_kit::OsAction::SelectAll),
+            ]),
+            Menu::new("View").items([
+                MenuItem::action("Zoom In", actions::ZoomIn),
+                MenuItem::action("Zoom Out", actions::ZoomOut),
+                MenuItem::action("Actual Size", actions::ResetZoom),
+                MenuItem::separator(),
+                MenuItem::action("Toggle Sidebar", actions::ToggleSidebar),
+                MenuItem::action("Command Palette", actions::OpenPalette),
+                MenuItem::separator(),
+                MenuItem::action("Enter Full Screen", actions::ToggleFullScreen),
+            ]),
+            Menu::new("Window").items([
+                MenuItem::action("Minimize", actions::MinimizeWindow),
+                MenuItem::action("Zoom", actions::ZoomWindow),
             ]),
             Menu::new("Help").items([
                 MenuItem::action("Keyboard Shortcuts", actions::ShowShortcuts),
@@ -377,4 +428,21 @@ fn main() {
             }
         }
     });
+}
+
+/// Runs `f` on the window in front (or the first one).
+fn on_active_window(cx: &mut App, f: impl FnOnce(&mut Window)) {
+    if let Some(handle) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+        let _ = handle.update(cx, |_, window, _| f(window));
+    }
+}
+
+/// Shows a notification in the window in front.
+fn notify_active_window(cx: &mut App, note: gpui_kit::component::notification::Notification) {
+    if let Some(handle) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+        let _ = handle.update(cx, |_, window, cx| {
+            use gpui_kit::component::WindowExt as _;
+            window.push_notification(note, cx);
+        });
+    }
 }

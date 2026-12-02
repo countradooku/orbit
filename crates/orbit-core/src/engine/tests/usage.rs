@@ -394,6 +394,35 @@ fn hidden_models_leave_the_stats_and_old_turns_leave_the_ledger() {
 }
 
 #[test]
+fn price_overrides_and_aliases_reprice_past_turns_and_persist() {
+    run(async || {
+        let mut r = Rig::new();
+        r.warm_up().await;
+        let stats = |r: &mut Rig| {
+            let Ok(Reply::Usage(reply)) = r.usage(UsageCommand::Stats(UsageQuery { tz: "UTC".into(), ..Default::default() })) else {
+                panic!()
+            };
+            let UsageReply::Stats(stats) = *reply else { panic!() };
+            stats
+        };
+        assert_eq!(stats(&mut r).totals.cost_micros, 2_000, "as the agent reported");
+        r.settings(|s| {
+            s.aliases.push(ModelAlias { model: "Opus 5.5".into(), maps_to: "opus".into() });
+            s.prices.push(ModelPrice { model: "opus".into(), input: 10_000_000, output: 50_000_000, ..Default::default() });
+        });
+        // 100 input at $10 and 20 output at $50 per million: $0.002 a turn.
+        let priced = stats(&mut r);
+        assert_eq!(priced.totals.cost_micros, 4_000);
+        assert_eq!(priced.models.len(), 1);
+        assert_eq!(priced.models[0].key, "opus", "counted as the alias");
+        r.o.shutdown();
+        let saved = crate::usage::saved::load(r.dir.path());
+        assert_eq!(saved.settings.prices.len(), 1);
+        assert_eq!(saved.settings.aliases[0].maps_to, "opus");
+    });
+}
+
+#[test]
 fn limits_are_read_only_while_a_client_is_in_front() {
     run(async || {
         let mut r = Rig::new();
@@ -414,6 +443,11 @@ fn limits_are_read_only_while_a_client_is_in_front() {
                         QuotaWindow { window: "seven_day".into(), utilization: Some(0.1), resets_ms: now_ms() + 86_400_000, rejected: false },
                     ],
                     plan: Some("Max 20x".into()),
+                    resets: Some(ResetCredits {
+                        available: 2,
+                        next_expires_ms: 0,
+                        options: vec![ResetOption { credit: "g_week".into(), label: "Weekly reset".into(), available: 2, ..Default::default() }],
+                    }),
                 })
             })
         }));
@@ -445,6 +479,27 @@ fn limits_are_read_only_while_a_client_is_in_front() {
         r.usage(UsageCommand::Refresh { instance: Some("claude".into()) }).unwrap();
         r.until("the refresh", |_| reads.load(Ordering::SeqCst) == 3).await;
 
+        // Banked resets are on the board; using one redeems it and reads
+        // the account again.
+        assert_eq!(r.o.usage_board().account("claude").and_then(|a| a.resets.clone()).map(|x| x.available), Some(2));
+        let redeemed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = redeemed.clone();
+        r.o.usage_state().use_reset = Some(Arc::new(move |_launch, credit, request| {
+            seen.lock().push((credit, request));
+            Box::pin(async { Ok("Reset used: the limit is refilled.".to_owned()) })
+        }));
+        let unknown = r.o.handle(Command::Usage(UsageCommand::UseReset { instance: "claude".into(), credit: "nope".into() }));
+        assert!(matches!(unknown, crate::engine::orchestrator::Outcome::Ready(Err(_))), "only a listed reset");
+        let crate::engine::orchestrator::Outcome::Deferred(work) =
+            r.o.handle(Command::Usage(UsageCommand::UseReset { instance: "claude".into(), credit: "g_week".into() }))
+        else {
+            panic!("redeeming goes out to Claude")
+        };
+        assert_eq!(work.await, Ok(Reply::Text("Reset used: the limit is refilled.".into())));
+        assert_eq!(redeemed.lock()[0].0, "g_week");
+        assert_eq!(redeemed.lock()[0].1.len(), 32, "a fresh idempotency key");
+        r.until("the read after the reset", |_| reads.load(Ordering::SeqCst) == 4).await;
+
         // Readings and settings survive a restart.
         r.settings(|s| s.alert_80 = false);
         r.o.shutdown();
@@ -459,5 +514,149 @@ fn limits_are_read_only_while_a_client_is_in_front() {
         o.usage_state();
         assert!(!o.usage_board().settings.alert_80);
         assert_eq!(o.usage_board().account("claude").map(|a| a.windows.len()), Some(2), "both windows are remembered");
+    });
+}
+
+/// A stand-in OTLP receiver on loopback: answers 200 to every request and
+/// keeps each request's path and body.
+async fn receiver() -> (String, Arc<parking_lot::Mutex<Vec<(String, String)>>>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let got: Arc<parking_lot::Mutex<Vec<(String, String)>>> = Arc::default();
+    let seen = got.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                loop {
+                    let mut chunk = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut chunk).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let Some(end) = text.find("\r\n\r\n") else { continue };
+                    let length: usize = text[..end]
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                        .unwrap_or(0);
+                    if buf.len() < end + 4 + length {
+                        continue;
+                    }
+                    let path = text.split_whitespace().nth(1).unwrap_or_default().to_owned();
+                    let body = String::from_utf8_lossy(&buf[end + 4..end + 4 + length]).into_owned();
+                    seen.lock().push((path, body));
+                    buf.drain(..end + 4 + length);
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").await;
+                }
+            });
+        }
+    });
+    (base, got)
+}
+
+#[test]
+fn turns_are_exported_to_the_users_otlp_receiver() {
+    run(async || {
+        let mut r = Rig::new();
+        let (base, got) = receiver().await;
+        // Nothing is set up: nothing is sent.
+        r.warm_up().await;
+        r.o.telemetry_flush();
+        r.pump().await;
+        assert!(got.lock().is_empty());
+
+        let refused = r.o.handle_command(Command::Telemetry(TelemetryCommand::Set(TelemetrySettings {
+            traces_url: "http://otel.example.com/v1/traces".into(),
+            ..Default::default()
+        })));
+        assert!(refused.unwrap_err().contains("https"), "plain http only to this computer");
+        let settings = TelemetrySettings {
+            traces_url: format!("{base}/v1/traces"),
+            metrics_url: format!("{base}/v1/metrics"),
+            logs_url: format!("{base}/v1/logs"),
+        };
+        r.call(Command::Telemetry(TelemetryCommand::Set(settings.clone())));
+        let crate::engine::orchestrator::Outcome::Deferred(test) =
+            r.o.handle(Command::Telemetry(TelemetryCommand::Test { url: settings.traces_url.clone() }))
+        else {
+            panic!("a test goes out over the network")
+        };
+        let Ok(Reply::Telemetry(TelemetryReply::Check(check))) = test.await else { panic!() };
+        assert!(check.ok(), "{check:?}");
+
+        let id = r.thread_in(None, WORK);
+        r.finish(id, "export me").await;
+        r.o.telemetry_flush();
+        r.until("the export", |_| got.lock().len() >= 3).await;
+        let got = got.lock().clone();
+        let traces = got.iter().filter(|(p, _)| p == "/v1/traces").map(|(_, b)| b.as_str()).collect::<Vec<_>>();
+        let turn = r.thread(id).turns;
+        let trace_id = crate::telemetry::turn_trace_id(id, turn);
+        assert!(traces.iter().any(|b| b.contains(&trace_id)), "the turn's span: {traces:?}");
+        assert!(got.iter().any(|(p, b)| p == "/v1/metrics" && b.contains("gen_ai.client.token.usage")));
+        // The settings survive a restart.
+        assert_eq!(super::super::telemetry::tests_load(r.dir.path()), settings);
+    });
+}
+
+#[test]
+fn external_limit_sources_add_accounts_and_keep_their_keys_out_of_settings() {
+    run(async || {
+        let mut r = Rig::new();
+        let keys = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = keys.clone();
+        r.o.usage_state().source_reader = Some(Arc::new(move |source, key: Option<String>| {
+            seen.lock().push(key.clone());
+            Box::pin(async move {
+                match key {
+                    None => Err("The source didn’t accept the key.".to_owned()),
+                    Some(_) => Ok(vec![AccountQuota {
+                        instance: format!("{}:a1", source.id),
+                        name: "Team Claude".into(),
+                        status: QuotaStatus::Ok,
+                        external: Some(source.display_name()),
+                        ..Default::default()
+                    }]),
+                }
+            })
+        }));
+        r.settings(|s| {
+            s.sources.push(LimitSource {
+                id: "hub".into(),
+                kind: LimitSourceKind::Http,
+                url: "https://hub.example.com/quota".into(),
+                enabled: true,
+                has_key: true, // a client can't claim one
+                ..Default::default()
+            })
+        });
+        assert!(!r.o.usage_board().settings.sources[0].has_key);
+        r.usage(UsageCommand::Seen).unwrap();
+        r.until("the source's error", |r| {
+            r.o.usage_board().account("hub").is_some_and(|a| matches!(a.status, QuotaStatus::Unavailable(_)))
+        })
+        .await;
+        assert_eq!(r.o.usage_board().account("hub").unwrap().external.as_deref(), Some("hub.example.com"));
+
+        let crate::engine::orchestrator::Outcome::Deferred(store) =
+            r.o.handle(Command::Usage(UsageCommand::SetSourceKey { source: "hub".into(), key: Some(" s3cret ".into()) }))
+        else {
+            panic!("the key goes to the keychain off the engine thread")
+        };
+        assert_eq!(store.await, Ok(Reply::Done));
+        r.until("the source's accounts", |r| r.o.usage_board().account("hub:a1").is_some()).await;
+        let board = r.o.usage_board();
+        assert!(board.settings.sources[0].has_key);
+        assert_eq!(keys.lock().last().cloned().flatten().as_deref(), Some("s3cret"));
+        r.o.shutdown();
+        let saved = std::fs::read(r.dir.path().join("usage.bin")).unwrap();
+        assert!(!saved.windows(6).any(|w| w == b"s3cret"), "the key is never in usage.bin");
+        // Removing the source removes its accounts.
+        r.settings(|s| s.sources.clear());
+        assert!(r.o.usage_board().account("hub:a1").is_none());
     });
 }

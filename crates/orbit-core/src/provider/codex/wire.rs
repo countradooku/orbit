@@ -202,6 +202,36 @@ pub struct RateLimitsResponse {
     /// server has more than one.
     #[serde(default)]
     pub rate_limits_by_limit_id: Option<std::collections::BTreeMap<String, RateLimitSnapshot>>,
+    /// Banked resets the plan offers, when it has any.
+    #[serde(default)]
+    pub rate_limit_reset_credits: Option<ResetCreditsSummary>,
+}
+
+/// `rateLimitResetCredits`: how many banked resets are available, and each
+/// credit's state and expiry (Unix seconds).
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetCreditsSummary {
+    #[serde(default)]
+    pub available_count: i64,
+    #[serde(default)]
+    pub credits: Option<Vec<ResetCredit>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetCredit {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub expires_at: Option<f64>,
+}
+
+/// `account/rateLimitResetCredit/consume`'s answer.
+#[derive(Deserialize)]
+pub struct ConsumeResetResponse {
+    #[serde(default)]
+    pub outcome: String,
 }
 
 // ---------------------------------------------------------------------------

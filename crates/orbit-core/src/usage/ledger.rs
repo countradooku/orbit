@@ -180,6 +180,9 @@ pub struct Labels {
     pub instances: HashMap<String, String>,
     /// Model slug → display name.
     pub models: HashMap<String, String>,
+    /// Price overrides and aliases ("Map to"): applied when stats are
+    /// read, so an edit reprices every past turn.
+    pub pricing: UsageSettings,
 }
 
 impl Labels {
@@ -198,6 +201,13 @@ impl Labels {
         self.instances.get(&row.instance).cloned().unwrap_or_else(|| {
             if row.instance == row.kind.id() { row.kind.label().to_owned() } else { row.instance.clone() }
         })
+    }
+
+    /// The turn as stats count it: its model through the aliases, its cost
+    /// at the override's price.
+    fn priced(&self, row: &TurnUsage) -> (String, Usage) {
+        let usage = Usage { cost_micros: self.pricing.cost_of(&row.model, &row.usage), ..row.usage };
+        (self.pricing.alias_of(&row.model).to_owned(), usage)
     }
 
     fn model(&self, slug: &str) -> String {
@@ -246,14 +256,15 @@ pub fn stats(rows: &[TurnUsage], query: &UsageQuery, labels: &Labels, now_ms: u6
     let mut days: HashMap<jiff::civil::Date, UsageTotals> = HashMap::new();
     let mut first: Option<u64> = None;
     for row in rows.iter().filter(|r| matches(r, query, to)) {
-        out.totals.add(&row.usage);
+        let (model, usage) = labels.priced(row);
+        out.totals.add(&usage);
         first = Some(first.map_or(row.ended_ms, |f| f.min(row.ended_ms)));
-        days.entry(local_date(&tz, row.ended_ms)).or_default().add(&row.usage);
-        bump(&mut models, row.model.clone(), || labels.model(&row.model), &row.usage);
-        bump(&mut accounts, row.instance.clone(), || labels.instance(row), &row.usage);
+        days.entry(local_date(&tz, row.ended_ms)).or_default().add(&usage);
+        bump(&mut models, model.clone(), || labels.model(&model), &usage);
+        bump(&mut accounts, row.instance.clone(), || labels.instance(row), &usage);
         let (key, label) = labels.project(row.project);
-        bump(&mut projects, key, || label, &row.usage);
-        bump(&mut threads, row.thread.to_string(), || labels.thread(row.thread), &row.usage);
+        bump(&mut projects, key, || label, &usage);
+        bump(&mut threads, row.thread.to_string(), || labels.thread(row.thread), &usage);
     }
     // Every day of the range, empty ones included, so a chart's bars are
     // evenly spaced in time.
@@ -284,7 +295,7 @@ pub fn consumers(rows: &[TurnUsage], instance: &str, since_ms: u64, labels: &Lab
     for row in rows.iter().rev().take_while(|r| r.ended_ms >= since_ms).filter(|r| r.instance == instance) {
         let entry = by_thread.entry(row.thread).or_default();
         entry.0 += row.usage.input_tokens + row.usage.output_tokens + row.usage.cache_read_tokens + row.usage.cache_write_tokens;
-        entry.1 += row.usage.cost_micros;
+        entry.1 += labels.priced(row).1.cost_micros;
     }
     let mut out: Vec<Consumer> = by_thread
         .into_iter()
@@ -310,7 +321,7 @@ pub fn csv(rows: &[TurnUsage], query: &UsageQuery, labels: &Labels, now_ms: u64)
                 (dt.date().to_string(), format!("{:02}:{:02}:{:02}", dt.hour(), dt.minute(), dt.second()))
             })
             .unwrap_or_default();
-        let u = &row.usage;
+        let (model, u) = labels.priced(row);
         let fields = [
             date,
             time,
@@ -319,7 +330,7 @@ pub fn csv(rows: &[TurnUsage], query: &UsageQuery, labels: &Labels, now_ms: u64)
             labels.project(row.project).1,
             row.kind.label().to_owned(),
             labels.instance(row),
-            labels.model(&row.model),
+            labels.model(&model),
             u.input_tokens.to_string(),
             u.output_tokens.to_string(),
             u.cache_read_tokens.to_string(),
@@ -408,6 +419,28 @@ mod tests {
         };
         assert_eq!(at("UTC"), ["2026-11-20"]);
         assert_eq!(at("Europe/Bucharest"), ["2026-11-21"]);
+    }
+
+    #[test]
+    fn overrides_reprice_and_aliases_merge_models() {
+        let rows = vec![
+            row(NOON, 7, "claude", "claude-opus-4-5", 1_000_000, 50),
+            row(NOON + 1, 7, "claude", "opus", 1_000_000, 70),
+            row(NOON + 2, 8, "codex", "gpt-5-codex", 2_000_000, 0),
+        ];
+        let mut l = labels();
+        l.pricing.aliases.push(ModelAlias { model: "claude-opus-4-5".into(), maps_to: "opus".into() });
+        l.pricing.prices.push(ModelPrice { model: "gpt-5-codex".into(), input: 1_250_000, output: 10_000_000, ..Default::default() });
+        let query = UsageQuery { tz: "UTC".into(), ..Default::default() };
+        let stats = stats(&rows, &query, &l, NOON + 10);
+        let models: Vec<(&str, u32, u64)> = stats.models.iter().map(|m| (m.label.as_str(), m.totals.turns, m.totals.cost_micros)).collect();
+        // gpt-5-codex: 2M input at $1.25 + 200k output at $10 = $4.50.
+        assert_eq!(models, [("Opus 5.5", 2, 120), ("gpt-5-codex", 1, 4_500_000)], "equal tokens: by name");
+        assert_eq!(stats.totals.cost_micros, 4_500_120);
+        let text = csv(&rows, &query, &l, NOON + 10);
+        assert!(text.lines().nth(1).unwrap().contains(",Opus 5.5,"), "the CSV names the alias");
+        assert!(text.lines().nth(3).unwrap().ends_with(",4.500000"), "{text}");
+        assert_eq!(consumers(&rows, "codex", 0, &l, 3)[0].cost_micros, 4_500_000);
     }
 
     #[test]
