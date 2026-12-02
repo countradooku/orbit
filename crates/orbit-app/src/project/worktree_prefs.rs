@@ -43,7 +43,7 @@ fn found(app: &Entity<AppState>, project: ProjectId, cx: &mut App) -> Option<Pro
     let task = app.update(cx, |app, cx| app.call(Command::Git(GitCommand::ProjectWorktree { project }), cx));
     cx.spawn(async move |cx| {
         if let Ok(Reply::Git(GitReply::ProjectWorktree(info))) = task.await {
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 cx.default_global::<Found>().info.insert(project, *info);
                 cx.refresh_windows();
             });

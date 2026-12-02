@@ -99,7 +99,7 @@ fn a_project_can_turn_cleanup_off_or_use_its_own_rules() {
     init_repo(dir.path());
     let project = add_project(&h, dir.path());
     policies(&mut h, WorktreeCleanup { after_settle: true, ..off() });
-    let (id, _) = new_worktree(&mut h, project);
+    let (id, path) = new_worktree(&mut h, project);
     // Its project keeps every worktree: settling takes nothing.
     threads(&h, ThreadsCommand::SetProjectWorktrees { project, overrides: Box::new(ProjectWorktrees { cleanup: CleanupOverride::Off, ..Default::default() }) }).unwrap();
     settle(&mut h, id);
@@ -110,8 +110,12 @@ fn a_project_can_turn_cleanup_off_or_use_its_own_rules() {
     assert!(cleanup(&h).worktrees.is_empty(), "settled is not one of its rules");
     h.call(Command::UpdateThread { id, patch: ThreadPatch { archived: Some(true), ..Default::default() } });
     h.wait("archived", |h| h.thread(id).archived);
-    let report = cleanup(&h);
-    assert_eq!(report.worktrees.iter().map(|w| w.reason).collect::<Vec<_>>(), vec![CleanupReason::Archived]);
+    // Archiving lets it go under the project's own rule.
+    let deadline = std::time::Instant::now() + SLOW;
+    while path.exists() {
+        assert!(std::time::Instant::now() < deadline, "the archived thread's worktree stayed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

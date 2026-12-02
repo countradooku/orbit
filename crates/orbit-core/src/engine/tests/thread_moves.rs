@@ -320,4 +320,10 @@ fn each_repository_of_a_workspace_has_its_own_git_actions() {
     let list = repos(git_call(GitCommand::Repos { thread: id }));
     assert!(list.iter().all(|r| r.changed == 0), "{list:?}");
     assert!(git_call(GitCommand::InRepo { thread: id, repo: "../x".into(), action: RepoAction::Status }).is_err());
+    std::fs::write(dir.path().join("orbit.toml"), "ignore_repositories = [\"web\"]\n[worktree_layout]\nremove = \"make clean\"\n").unwrap();
+    let Ok(Reply::Git(GitReply::ProjectWorktree(info))) = git_call(GitCommand::ProjectWorktree { project }) else { panic!() };
+    assert!(!info.repo);
+    assert_eq!(info.repos.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), vec!["api", "web"]);
+    assert_eq!((info.create.as_deref(), info.remove.as_deref()), (None, Some("make clean")));
+    assert_eq!(info.ignored, vec!["web".to_owned()]);
 }

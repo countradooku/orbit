@@ -846,7 +846,7 @@ impl ThreadView {
             .filter_map(|(target, run)| {
                 let run = run.filter(|r| r.status.is_running())?;
                 let url = run.url.clone()?;
-                scripts.flags(project, config, &target.name).open_preview.then(|| (target.name, run.started_ms, url))
+                scripts.flags(project, config, &target.name).open_preview.then_some((target.name, run.started_ms, url))
             })
             // Only a start just seen: reopening a thread whose server runs
             // opens nothing.
