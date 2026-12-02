@@ -184,6 +184,15 @@ pub struct BrowserView {
     /// Whether the page plays sound, and whether Orbit mutes it.
     audible: bool,
     muted: bool,
+    /// Annotating: the tool, the marks so far, the one being drawn and the
+    /// note. While the screenshot for "Add to message" is taken, the marks
+    /// wait in `annotation_pending` with the page's drawn size.
+    annotating: bool,
+    annotate_tool: crate::AnnotateTool,
+    marks: Vec<crate::annotate::Mark>,
+    drawing: Option<crate::annotate::Mark>,
+    note: Entity<InputState>,
+    annotation_pending: Option<(Vec<crate::annotate::Mark>, (f32, f32), String)>,
     /// When the screen recording being made started.
     recording_since: Option<std::time::Instant>,
     /// Repaints the recording's elapsed time each second.
@@ -207,6 +216,7 @@ impl BrowserView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("Search, address or port"));
         let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find on page"));
+        let note = cx.new(|cx| InputState::new(window, cx).placeholder("Add a note about the marks"));
         let defaults = crate::page_defaults(cx);
         let subscriptions = vec![
             cx.subscribe_in(&address, window, Self::on_address_event),
@@ -249,6 +259,12 @@ impl BrowserView {
             favicon: None,
             audible: false,
             muted: false,
+            annotating: false,
+            annotate_tool: crate::AnnotateTool::Pen,
+            marks: Vec::new(),
+            drawing: None,
+            note,
+            annotation_pending: None,
             recording_since: None,
             _recording_clock: Task::ready(()),
             _engine_events: Task::ready(()),
@@ -490,6 +506,220 @@ impl BrowserView {
         if let Some(url) = &self.url {
             cx.open_url(url.as_str());
         }
+    }
+
+    /// The annotation note's field, for an owner that adds dictation to it.
+    pub fn annotation_note(&self) -> &Entity<InputState> {
+        &self.note
+    }
+
+    /// Whether the page is being annotated.
+    pub fn is_annotating(&self) -> bool {
+        self.annotating
+    }
+
+    /// Starts annotating the page (Chrome): drags draw strokes or boxes over
+    /// it, and "Add to message" sends a screenshot with them and the note
+    /// as [`BrowserEvent::Captured`].
+    pub fn start_annotating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(engine) = &self.engine else { return };
+        if !engine.captures() || !self.engine_ready || self.page != Page::Live {
+            return;
+        }
+        if self.capture_mode != CaptureMode::None {
+            engine.set_capture_mode(CaptureMode::None, window, cx);
+        }
+        self.annotating = true;
+        self.marks.clear();
+        self.drawing = None;
+        self.note.update(cx, |note, cx| note.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// Leaves annotating, dropping the marks.
+    pub fn cancel_annotating(&mut self, cx: &mut Context<Self>) {
+        self.annotating = false;
+        self.marks.clear();
+        self.drawing = None;
+        cx.notify();
+    }
+
+    /// Picks what a drag draws.
+    pub fn set_annotate_tool(&mut self, tool: crate::AnnotateTool, cx: &mut Context<Self>) {
+        self.annotate_tool = tool;
+        cx.notify();
+    }
+
+    /// Removes the last mark.
+    pub fn undo_mark(&mut self, cx: &mut Context<Self>) {
+        self.marks.pop();
+        cx.notify();
+    }
+
+    /// Takes a screenshot, draws the marks onto it and reports it with the
+    /// note; annotating ends.
+    pub fn finish_annotating(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = &self.engine else { return };
+        if self.marks.is_empty() && self.note.read(cx).value().trim().is_empty() {
+            return;
+        }
+        let bounds = self.content_bounds.get();
+        let layout = PageLayout::new((f32::from(bounds.size.width), f32::from(bounds.size.height)), self.viewport, self.zoom);
+        let note = self.note.read(cx).value().to_string();
+        self.annotation_pending = Some((std::mem::take(&mut self.marks), layout.drawn, note));
+        self.annotating = false;
+        self.drawing = None;
+        engine.capture_view(cx);
+        cx.notify();
+    }
+
+    /// A window position as a point on the drawn page.
+    fn page_point(&self, position: Point<Pixels>) -> (f32, f32) {
+        let bounds = self.content_bounds.get();
+        let layout = PageLayout::new((f32::from(bounds.size.width), f32::from(bounds.size.height)), self.viewport, self.zoom);
+        (
+            f32::from(position.x - bounds.origin.x) - layout.offset.0,
+            f32::from(position.y - bounds.origin.y) - layout.offset.1,
+        )
+    }
+
+    fn annotate_down(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let at = self.page_point(position);
+        self.drawing = Some(match self.annotate_tool {
+            crate::AnnotateTool::Pen => crate::annotate::Mark::Stroke(vec![at]),
+            crate::AnnotateTool::Box => crate::annotate::Mark::Box { from: at, to: at },
+        });
+        cx.notify();
+    }
+
+    fn annotate_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let at = self.page_point(position);
+        match &mut self.drawing {
+            Some(crate::annotate::Mark::Stroke(points)) => points.push(at),
+            Some(crate::annotate::Mark::Box { to, .. }) => *to = at,
+            None => return,
+        }
+        cx.notify();
+    }
+
+    fn annotate_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(mark) = self.drawing.take()
+            && !mark.is_empty()
+        {
+            self.marks.push(mark);
+        }
+        cx.notify();
+    }
+
+    /// The marks over the page while annotating, and the bar with the tools,
+    /// the note, Cancel and Add to message.
+    fn render_annotation(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let ink = theme.danger;
+        let bounds = self.content_bounds.get();
+        let layout = PageLayout::new((f32::from(bounds.size.width), f32::from(bounds.size.height)), self.viewport, self.zoom);
+        let marks: Vec<crate::annotate::Mark> = self.marks.iter().chain(self.drawing.iter()).cloned().collect();
+        let offset = layout.offset;
+        let tool = self.annotate_tool;
+        let has_marks = !self.marks.is_empty();
+        let ready = has_marks || !self.note.read(cx).value().trim().is_empty();
+        let painter = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let at = |(x, y): (f32, f32)| point(bounds.origin.x + px(x + offset.0), bounds.origin.y + px(y + offset.1));
+                for mark in &marks {
+                    let mut path = PathBuilder::stroke(px(3.));
+                    match mark {
+                        crate::annotate::Mark::Stroke(points) => {
+                            let Some(first) = points.first() else { continue };
+                            path.move_to(at(*first));
+                            for p in &points[1..] {
+                                path.line_to(at(*p));
+                            }
+                        }
+                        crate::annotate::Mark::Box { from, to } => {
+                            path.move_to(at(*from));
+                            path.line_to(at((to.0, from.1)));
+                            path.line_to(at(*to));
+                            path.line_to(at((from.0, to.1)));
+                            path.line_to(at(*from));
+                        }
+                    }
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, ink);
+                    }
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        let tool_button = |id: &'static str, icon: IconName, label: &'static str, this_tool: crate::AnnotateTool| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(icon)
+                .selected(tool == this_tool)
+                .tooltip(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_annotate_tool(this_tool, cx)))
+        };
+        let bar = h_flex()
+            .id("browser-annotate-bar")
+            .absolute()
+            .top_2()
+            .left_2()
+            .right_2()
+            .gap_1()
+            .p_1()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(tool_button("browser-annotate-pen", IconName::PenLine, "Draw", crate::AnnotateTool::Pen))
+            .child(tool_button("browser-annotate-box", IconName::SquareDashed, "Box a region", crate::AnnotateTool::Box))
+            .child(
+                Button::new("browser-annotate-undo")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Undo2)
+                    .disabled(!has_marks)
+                    .tooltip("Undo the last mark")
+                    .on_click(cx.listener(|this, _, _, cx| this.undo_mark(cx))),
+            )
+            .child(div().flex_1().min_w_0().child(Input::new(&self.note).small()))
+            .child(
+                Button::new("browser-annotate-cancel")
+                    .ghost()
+                    .small()
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_annotating(cx))),
+            )
+            .child(
+                Button::new("browser-annotate-add")
+                    .primary()
+                    .small()
+                    .label("Add to message")
+                    .disabled(!ready)
+                    .on_click(cx.listener(|this, _, _, cx| this.finish_annotating(cx))),
+            );
+        div()
+            .id("browser-annotate")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .cursor(CursorStyle::Crosshair)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| this.annotate_down(event.position, cx)))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    this.annotate_move(event.position, cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.annotate_up(cx)))
+            .child(painter)
+            .child(bar)
+            .into_any_element()
     }
 
     /// Whether a screen recording is being made.
@@ -820,6 +1050,8 @@ impl BrowserView {
         self.can_go_back = false;
         self.can_go_forward = false;
         self.devtools_open = false;
+        self.annotating = false;
+        self.annotation_pending = None;
         self.recording_since = None;
         self._recording_clock = Task::ready(());
         self.find_open = false;
@@ -919,6 +1151,21 @@ impl BrowserView {
                     cx.emit(BrowserEvent::CaptureModeChanged(mode));
                     cx.notify();
                 }
+            }
+            EngineEvent::Captured(Capture::Screenshot(shot)) if self.annotation_pending.is_some() => {
+                let Some((marks, drawn, note)) = self.annotation_pending.take() else { return };
+                let png = shot.png_bytes();
+                let url = self.url.clone();
+                let composing =
+                    cx.background_spawn(async move { crate::annotate::compose(&png, drawn, &marks, note) });
+                cx.spawn(async move |this, cx| {
+                    if let Some(annotation) = composing.await {
+                        let _ = this.update(cx, |_, cx| {
+                            cx.emit(BrowserEvent::Captured(Capture::Annotation(annotation.with_url(url))))
+                        });
+                    }
+                })
+                .detach();
             }
             EngineEvent::Captured(capture) => cx.emit(BrowserEvent::Captured(capture.with_url(self.url.clone()))),
             EngineEvent::Found { matches, active } => {
@@ -1121,6 +1368,22 @@ impl BrowserView {
                     .tooltip_with_action(chrome_only("Add screenshot"), &CaptureRegion, Some(KEY_CONTEXT))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_capture_mode(CaptureMode::Region, window, cx)
+                    })),
+            )
+            .child(
+                Button::new("browser-annotate")
+                    .ghost()
+                    .small()
+                    .icon(IconName::PenLine)
+                    .selected(self.annotating)
+                    .disabled(!(page_shown && captures))
+                    .tooltip(chrome_only("Annotate the page"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.annotating {
+                            this.cancel_annotating(cx);
+                        } else {
+                            this.start_annotating(window, cx);
+                        }
                     })),
             )
             .child(match self.recording_since {
@@ -1489,6 +1752,7 @@ impl BrowserView {
                     })
                     .child(if engine.emulates() { engine.page() } else { self.device_box(engine.page(), cx) })
                     .when_some(self.render_freeform_handles(cx), |page, handles| page.child(handles))
+                    .when(self.annotating, |page| page.child(self.render_annotation(cx)))
                     .when(self.capture_mode != CaptureMode::None, |page| {
                         page.child(self.render_capture_hint(cx))
                     })
@@ -1962,6 +2226,36 @@ type ViewEdit = Box<dyn Fn(&mut BrowserView, &mut Context<BrowserView>)>;
 mod tests {
     use super::{BrowserView, FreeformDrag, FreeformEdge, Viewport, freeform_size};
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions, point, px};
+
+    #[gpui_kit::test]
+    fn drags_draw_strokes_and_boxes_and_clicks_draw_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| cx.new(|cx| BrowserView::new(window, cx))).unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                // Without a Chrome page there is nothing to annotate.
+                assert!(!view.is_annotating());
+                view.annotating = true;
+                view.annotate_down(point(px(10.), px(10.)), cx);
+                view.annotate_move(point(px(40.), px(30.)), cx);
+                view.annotate_up(cx);
+                view.set_annotate_tool(crate::AnnotateTool::Box, cx);
+                view.annotate_down(point(px(50.), px(50.)), cx);
+                view.annotate_up(cx);
+                assert_eq!(view.marks.len(), 1, "a click is not a box");
+                view.annotate_down(point(px(50.), px(50.)), cx);
+                view.annotate_move(point(px(90.), px(80.)), cx);
+                view.annotate_up(cx);
+                assert!(matches!(view.marks[1], crate::annotate::Mark::Box { from: (50., 50.), to: (90., 80.) }));
+                view.undo_mark(cx);
+                assert_eq!(view.marks.len(), 1);
+                view.cancel_annotating(cx);
+                assert!(view.marks.is_empty() && !view.is_annotating());
+            })
+            .unwrap();
+    }
 
     #[test]
     fn recording_time_reads_as_minutes_and_seconds() {

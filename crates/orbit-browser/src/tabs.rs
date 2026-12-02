@@ -368,6 +368,11 @@ impl BrowserTabs {
         }
     }
 
+    /// Every tab's annotation note field, for an owner that adds dictation to them.
+    pub fn annotation_notes(&self, cx: &App) -> Vec<Entity<gpui_kit::component::input::InputState>> {
+        self.tabs.iter().map(|t| t.view.read(cx).annotation_note().clone()).collect()
+    }
+
     /// Offers addresses opened lately on every tab's empty page.
     pub fn set_recent_urls(&mut self, urls: Vec<Url>, cx: &mut Context<Self>) {
         self.recent = urls.clone();

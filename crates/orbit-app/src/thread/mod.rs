@@ -597,6 +597,9 @@ impl ThreadView {
             let memory = browser::remembered(self.id, cx);
             let recent = crate::prefs::get(cx).preview.recent();
             browser.update(cx, |b, cx| b.set_recent_urls(recent, cx));
+            for note in browser.read(cx).annotation_notes(cx) {
+                crate::voice::register_field(crate::voice::Field::input(&note), cx);
+            }
             browser.update(cx, |b, cx| b.restore(memory.tab_urls(), memory.active_tab(), window, cx));
             self._subscriptions.push(cx.subscribe_in(&browser, window, |this, tabs, event: &BrowserEvent, window, cx| match event {
                 BrowserEvent::UrlChanged(url) => {
@@ -611,6 +614,10 @@ impl ThreadView {
                 BrowserEvent::TabsChanged | BrowserEvent::ActiveTabChanged => {
                     let memory = this.browser_memory(cx);
                     browser::remember(this.id, memory, cx);
+                    // An annotation's note takes dictation (Ctrl+M).
+                    for note in tabs.read(cx).annotation_notes(cx) {
+                        crate::voice::register_field(crate::voice::Field::input(&note), cx);
+                    }
                 }
                 BrowserEvent::ForgetRecent(url) => {
                     let recent = browser::forget_visit(url, cx);

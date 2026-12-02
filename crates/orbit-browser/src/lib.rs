@@ -84,6 +84,7 @@ mod view;
 
 mod capture;
 mod engines;
+mod annotate;
 mod favicon;
 mod recording;
 mod options;
@@ -101,6 +102,7 @@ pub use options::{
 };
 pub use tabs::{BrowserTabs, MAX_TABS, RELEASE_HIDDEN_TAB};
 pub use url::Url;
+pub use annotate::{AnnotateTool, Annotation};
 pub use recording::Recording;
 pub use view::{BrowserEvent, BrowserView, ServerOffer};
 
