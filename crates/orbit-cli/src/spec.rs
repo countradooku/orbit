@@ -810,6 +810,7 @@ pub static SPECS: &[Spec] = &[
                 arg("after", Kind::Str, "For --on after: the automation whose runs start this one."),
                 arg("when", Kind::Choice(CHAIN_WHEN), "For --on after: which endings count.").default("succeeded"),
                 arg("target", Kind::Choice(TARGETS), "Where each run works; default: a new worktree."),
+                arg("base", Kind::Str, "The branch each run's new worktree starts from; default: the project's base branch."),
                 arg("thread", Kind::Thread, "Continue this thread on every run instead.").short('t'),
                 arg("fresh-session", Kind::Flag, "With --thread: start a fresh agent session in it on every run."),
                 arg("at", Kind::Str, "Run once at this local time (`2026-12-24 09:00`)."),
@@ -1614,6 +1615,32 @@ pub static SPECS: &[Spec] = &[
         details: "Puts Orbit's own theme back for light mode, dark mode or both.",
         examples: &["orbit theme clear", "orbit theme clear --for dark"],
         ..spec(&["theme", "clear"], "Go back to Orbit's own theme", &[arg("for", Kind::Choice(THEME_MODES), "Which mode.").default("both")])
+    },
+    Spec {
+        details: "Publishes a theme file (a GPUI Kit theme set: one family of light and dark themes) on the host, with a \
+                  background image (WebP, PNG or JPEG, up to 16 MB) or none. A window connected to this host that \
+                  doesn't have the theme fetches it, background included; `orbit theme set` then picks it. Publishing \
+                  a family again replaces it.",
+        examples: &["orbit theme publish harbor.json --background harbor.png", "orbit theme set \"Harbor Dark\" --for dark"],
+        ..spec(
+            &["theme", "publish"],
+            "Publish a theme file to the host's clients",
+            &[
+                pos("file", Kind::Str, "The theme file (JSON)."),
+                arg("background", Kind::Str, "A background image shown behind the window with this theme."),
+            ],
+        )
+    },
+    Spec {
+        details: "Stops publishing a theme family (by its name or one of its themes'). Windows that already have it keep \
+                  their copy until the host names another theme.",
+        examples: &["orbit theme unpublish Harbor"],
+        ..spec(&["theme", "unpublish"], "Stop publishing a theme", &[pos("name", Kind::Str, "The family's or a theme's name.")])
+    },
+    Spec {
+        details: "The theme files the host publishes, their themes and whether each has a background image.",
+        examples: &["orbit theme published", "orbit theme published --json"],
+        ..spec(&["theme", "published"], "List the themes the host publishes", &[])
     },
     // What went wrong lately, from the engine's own spans and warnings.
     Spec {

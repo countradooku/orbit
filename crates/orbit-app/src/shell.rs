@@ -2261,6 +2261,7 @@ impl Render for Workspace {
             .relative()
             .child(self.render_title_bar(cx))
             .child(body)
+            .children(crate::theme::background_layer(cx))
             .children(self.render_mini_player(cx))
             .children(crate::snapshot::overlay(cx))
             .children(crate::voice::floating_pill(cx))

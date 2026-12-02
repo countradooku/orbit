@@ -40,6 +40,7 @@ pub mod status;
 pub mod teams;
 pub mod threads;
 pub mod telemetry;
+pub mod theme;
 pub mod usage;
 pub mod wire;
 pub mod workflow;
@@ -71,6 +72,7 @@ pub use models::*;
 pub use plugin::*;
 pub use policy::*;
 pub use prefs::*;
+pub use theme::*;
 pub use provider::*;
 pub use review::*;
 pub use settings::*;
@@ -162,6 +164,13 @@ pub use workspace::*;
 /// Version 48, the T3 file preview package (`FileBody::Text::not_utf8`)
 /// and the T3 git package (`expected`, the branch the user confirmed, on
 /// `GitCommand::Commit`, `Sync` and `Publish`).
+/// The automations, settings, appearance and updates package adds a run's
+/// base branch (`AutomationSpec::base_branch`, meta log schema 8) and
+/// host-published themes with a background image (`Command::Theme`,
+/// `Reply::Theme`, `Event::ThemesPublished`), and Tailscale serve for the
+/// shared host (`ShareCommand::Serve`, `ShareStatus::serve_url`,
+/// `serve_busy` and `serve_error`, with `HostReply::Share` boxed); it
+/// leaves the number to the merge.
 pub const PROTOCOL_VERSION: u16 = 48;
 
 /// WebSocket subprotocol name negotiated during the upgrade.

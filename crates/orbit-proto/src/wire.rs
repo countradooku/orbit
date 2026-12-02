@@ -227,6 +227,10 @@ pub enum Event {
     /// The threads with a watched pull request (sent when it changes and
     /// on each watch round). Ephemeral.
     WatchedThreads(Vec<ThreadId>),
+    /// The themes this host publishes, when they change
+    /// ([`crate::theme::ThemeCommand`]). Ephemeral: clients ask for the
+    /// list when they connect.
+    ThemesPublished(Vec<crate::theme::PublishedTheme>),
 }
 
 impl Event {
@@ -263,6 +267,7 @@ impl Event {
                 | Event::ProjectDefaults(_)
                 | Event::AgentPrefs(_)
                 | Event::WatchedThreads(_)
+                | Event::ThemesPublished(_)
         )
     }
 }
@@ -572,6 +577,9 @@ pub enum Command {
     /// sign-in, for another machine that can't reach the host (pull
     /// request routing). Commands that need a checkout are refused.
     ForgeOnRepo { repo: Box<crate::forge::ForgeRepo>, command: Box<ForgeCommand> },
+    /// Themes this host publishes to its clients; see
+    /// [`crate::theme::ThemeCommand`]. Replies [`Reply::Theme`].
+    Theme(crate::theme::ThemeCommand),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -878,6 +886,7 @@ pub enum Reply {
     Policy(Box<crate::policy::PolicyState>),
     Telemetry(crate::telemetry::TelemetryReply),
     AgentPrefs(Box<crate::agent_prefs::AgentPrefsState>),
+    Theme(Box<crate::theme::ThemeReply>),
 }
 
 /// A local merge of a thread's branch, previewed or done.

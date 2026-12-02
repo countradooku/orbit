@@ -210,6 +210,8 @@ pub struct Changes {
     /// The host's agent preferences changed, or background activity paused
     /// or resumed.
     pub agent_prefs: bool,
+    /// The themes the host publishes changed.
+    pub themes: bool,
 }
 
 impl Changes {
@@ -248,6 +250,7 @@ impl Changes {
             && self.terminal_processes.is_empty()
             && !self.threads_state
             && !self.workflows
+            && !self.themes
     }
 
     /// The shell (sidebar, inbox, fleet) needs a render.
@@ -368,6 +371,9 @@ pub struct ClientState {
     pub threads_state: ThreadsState,
     /// Threads with a watched pull request (they count as working).
     pub watched: std::collections::HashSet<ThreadId>,
+    /// The themes the host publishes, once read (`ThemeCommand::List`) or
+    /// broadcast.
+    pub published_themes: Option<Vec<PublishedTheme>>,
     timelines: HashMap<ThreadId, Timeline>,
     /// Timelines being fetched: the reply and the stream are separate
     /// channels, so events are held until both the reply and its mark have
@@ -823,6 +829,10 @@ impl ClientState {
             Event::WatchedThreads(threads) => {
                 self.watched = threads.into_iter().collect();
                 changes.threads_state = true;
+            }
+            Event::ThemesPublished(list) => {
+                self.published_themes = Some(list);
+                changes.themes = true;
             }
             Event::ProjectSetup { project, setup } => {
                 self.project_setup.insert(project, *setup);

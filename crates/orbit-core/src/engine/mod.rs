@@ -57,6 +57,7 @@ mod guests;
 mod storage;
 mod processes;
 mod telemetry;
+mod themes;
 
 pub use review::ReviewInternal;
 pub use sessions::{CLEAR_COMMANDS, HANDOFF_TOKENS, build_handoff};
