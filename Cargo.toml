@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/orbit-proto", "crates/orbit-core", "crates/orbit-net", "crates/orbitd", "crates/orbit-bench", "crates/orbit-terminal", "crates/orbit-browser", "crates/orbit-app", "crates/orbit-cli", "crates/orbit-bots", "crates/orbit-plugin", "crates/orbit-voice", "crates/orbit-mobile", "crates/orbit-markdown", "crates/orbit-relay", "crates/orbit-push-shim"]
+members = ["crates/orbit-proto", "crates/orbit-core", "crates/orbit-net", "crates/orbitd", "crates/orbit-bench", "crates/orbit-terminal", "crates/orbit-browser", "crates/orbit-cdp", "crates/orbit-app", "crates/orbit-cli", "crates/orbit-bots", "crates/orbit-plugin", "crates/orbit-voice", "crates/orbit-mobile", "crates/orbit-markdown", "crates/orbit-relay", "crates/orbit-push-shim"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,6 +17,7 @@ orbit-plugin = { path = "crates/orbit-plugin" }
 orbit-voice = { path = "crates/orbit-voice" }
 orbit-markdown = { path = "crates/orbit-markdown" }
 orbit-relay = { path = "crates/orbit-relay" }
+orbit-cdp = { path = "crates/orbit-cdp" }
 
 # Wire + data
 bitcode = "0.6"

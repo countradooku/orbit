@@ -20,6 +20,7 @@ pub mod agent_tools;
 pub mod automation;
 pub mod bots;
 pub mod codec;
+pub mod devices;
 pub mod diff;
 pub mod forge;
 pub mod git;
@@ -57,6 +58,7 @@ pub use codec::{
     Codec, FRAME_HEADER, FrameError, FrameReader, MAX_FRAME, Wire, WireConfig, bitcode_decode, decode, encode, encode_into,
     write_frame, write_raw_frame,
 };
+pub use devices::*;
 pub use diff::{
     DiffLine, FileDiff, FileDiffKind, Hunk, LineKind, LineRanges, Span, file_patch, hunk_patch, hunks_patch, word_diff,
 };
@@ -162,6 +164,10 @@ pub use workspace::*;
 /// Version 48, the T3 file preview package (`FileBody::Text::not_utf8`)
 /// and the T3 git package (`expected`, the branch the user confirmed, on
 /// `GitCommand::Commit`, `Sync` and `Publish`).
+/// The preview browser, SnapShot and Devices package adds the host's
+/// devices and headless browser pages (`HostCommand::Devices` and
+/// `Browser`, `HostReply::Devices` and `Browser`; see [`devices`]); it
+/// leaves the number to the merge.
 pub const PROTOCOL_VERSION: u16 = 48;
 
 /// WebSocket subprotocol name negotiated during the upgrade.

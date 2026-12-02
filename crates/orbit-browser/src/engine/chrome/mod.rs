@@ -25,8 +25,7 @@
 pub(crate) mod capture;
 pub(crate) mod cookies;
 pub(crate) mod passkeys;
-pub(crate) mod cdp;
-pub(crate) mod discover;
+pub(crate) use orbit_cdp::{cdp, discover};
 mod downloads;
 mod frames;
 mod keys;

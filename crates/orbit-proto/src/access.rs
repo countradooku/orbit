@@ -85,6 +85,7 @@ impl Command {
                     | HostCommand::Servers
                     | HostCommand::Processes
                     | HostCommand::Terminals
+                    | HostCommand::Devices(DeviceCommand::List | DeviceCommand::Screen { .. })
             ),
             Command::Maintenance(command) => matches!(command, MaintenanceCommand::LastRuns),
             _ => false,

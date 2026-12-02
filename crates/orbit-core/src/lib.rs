@@ -2,11 +2,13 @@
 
 pub mod automations;
 pub mod delegate;
+pub mod devices;
 pub mod edits;
 pub mod engine;
 pub mod forge;
 pub mod fuzzy;
 pub mod git;
+pub mod host_browser;
 pub mod keep_awake;
 pub mod ports;
 pub mod power;
