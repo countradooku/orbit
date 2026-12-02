@@ -433,6 +433,9 @@ fn pull_requests_and_issues_list_open_review_merge_and_triage() {
     block_on(phone.core.change_pull_request(project, 7, detail.head_sha.clone(), PrChange::Approve("LGTM".into()))).unwrap();
     assert!(block_on(phone.core.change_pull_request(project, 7, detail.head_sha.clone(), PrChange::RequestChanges(" ".into()))).is_err());
     block_on(phone.core.change_pull_request(project, 7, detail.head_sha.clone(), PrChange::Merge { method: "squash".into(), auto: false, delete_branch: false })).unwrap();
+    let diff = block_on(phone.core.load_pr_diff(project, 7)).unwrap();
+    assert_eq!(diff.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["search.rs"]);
+    assert!(phone.core.diff_rows(diff.thread, 0, diff.rows).iter().any(|r| r.text == "fn search() {}"));
     let log = calls();
     assert!(log.contains("Looks good from the phone"), "{log}");
     assert!(log.contains("pulls/7/reviews") && log.contains("APPROVE"), "{log}");

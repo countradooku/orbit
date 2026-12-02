@@ -15,7 +15,10 @@ use crate::ui::{Tone, button, caption, card, text_button};
 /// The review page's own state.
 #[derive(Clone, Copy)]
 struct Review {
+    /// The thread, or for a pull request the key its diff is kept under.
     thread: u64,
+    /// A pull request's diff (project, number): read only.
+    pr: Option<(u64, u64)>,
     scope: Signal<ReviewScope>,
     summary: Signal<Option<DiffSummary>>,
     loading: Signal<bool>,
@@ -39,7 +42,10 @@ impl Review {
         store.stale_diffs.update(|s| s.retain(|t| *t != thread));
         let scope = self.scope.get_untracked();
         spawn(async move {
-            let result = core.load_diff(self.thread, scope).await;
+            let result = match self.pr {
+                Some((project, number)) => core.load_pr_diff(project, number).await,
+                None => core.load_diff(self.thread, scope).await,
+            };
             self.finish(result);
         });
     }
@@ -86,9 +92,19 @@ pub fn counts(summary: &DiffSummary) -> String {
 
 /// The review page of `thread`.
 pub fn review_view(thread: u64) -> impl IntoElement {
+    diff_page(thread, None)
+}
+
+/// A pull request's changed files, read only.
+pub fn pr_diff_view(project: u64, number: u64) -> impl IntoElement {
+    diff_page(orbit_mobile::pr_diff_key(project, number), Some((project, number)))
+}
+
+fn diff_page(thread: u64, pr: Option<(u64, u64)>) -> impl IntoElement {
     let store = Store::get();
     let review = Review {
         thread,
+        pr,
         scope: signal(ReviewScope::Thread),
         summary: signal(None),
         loading: signal(false),
@@ -117,7 +133,7 @@ pub fn review_view(thread: u64) -> impl IntoElement {
                 .gap_1()
                 .px_3()
                 .py_1()
-                .child([ReviewScope::Thread, ReviewScope::Uncommitted].map(|scope| {
+                .child(pr.is_none().then(|| view().flex_row().child([ReviewScope::Thread, ReviewScope::Uncommitted].map(|scope| {
                     let label = scope.label();
                     let chosen = scope.clone();
                     text(label.clone())
@@ -132,7 +148,7 @@ pub fn review_view(thread: u64) -> impl IntoElement {
                             review.scope.set(chosen.clone());
                             review.load();
                         })
-                }))
+                }))))
                 .child(view().flex_1())
                 .child(text_button("Refresh", move || review.load())),
         )
@@ -160,7 +176,7 @@ pub fn review_view(thread: u64) -> impl IntoElement {
             .empty(view().p_6().items_center().child(when(move || review.summary.with(Option::is_some), || caption("No changes."))))
             .flex_1(),
         )
-        .child(comment_bar(review))
+        .child(pr.is_none().then(|| comment_bar(review)))
 }
 
 fn mono(content: String) -> Text {
@@ -185,11 +201,12 @@ fn diff_row(review: Review, row: DiffRow) -> impl IntoElement {
             .py_2()
             .bg(move || theme().muted)
             .child(text(row.text.clone()).flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(14.0)).text_color(move || theme().foreground))
-            .child(text_button("Comment", move || review.commenting.set(Some(index))))
-            .child(text_button(
-                move || if review.armed.get() == Some((file, None)) { "Confirm revert" } else { "Revert file" },
-                move || review.revert(file, None),
-            ))
+            .child(review.pr.is_none().then(|| {
+                view().flex_row().child(text_button("Comment", move || review.commenting.set(Some(index)))).child(text_button(
+                    move || if review.armed.get() == Some((file, None)) { "Confirm revert" } else { "Revert file" },
+                    move || review.revert(file, None),
+                ))
+            }))
             .into_element(),
         DiffRowKind::Hunk => {
             let hunk = row.hunk;
@@ -200,10 +217,12 @@ fn diff_row(review: Review, row: DiffRow) -> impl IntoElement {
                 .px_3()
                 .py_1()
                 .child(mono(row.text.clone()).flex_1().number_of_lines(1).text_color(move || theme().muted_foreground))
-                .child(text_button(
-                    move || if review.armed.get() == Some((file, hunk)) { "Confirm revert" } else { "Revert change" },
-                    move || review.revert(file, hunk),
-                ))
+                .child(review.pr.is_none().then(|| {
+                    text_button(
+                        move || if review.armed.get() == Some((file, hunk)) { "Confirm revert" } else { "Revert change" },
+                        move || review.revert(file, hunk),
+                    )
+                }))
                 .into_element()
         }
         kind => {
@@ -223,7 +242,11 @@ fn diff_row(review: Review, row: DiffRow) -> impl IntoElement {
                     Some(false) => theme().destructive.opacity(0.15),
                     None => theme().background,
                 })
-                .on_press(move || review.commenting.set(Some(index)))
+                .on_press(move || {
+                    if review.pr.is_none() {
+                        review.commenting.set(Some(index));
+                    }
+                })
                 .child(mono(line_number(row.old_no)).w(px(36.0)).text_color(move || theme().muted_foreground))
                 .child(mono(line_number(row.new_no)).w(px(36.0)).text_color(move || theme().muted_foreground))
                 .child(mono(format!("{marker}{}", row.text)).flex_1().text_color(move || theme().foreground))

@@ -42,6 +42,7 @@ echo "$*" >> "$dir/calls"
 case "$*" in
   *"auth status"*) printf 'github.com\n  ✓ Logged in to github.com account octo (keyring)\n  - Active account: true\n' ;;
   *"pr view 7"*) cat "$dir/pr_view.json" ;;
+  *"pr diff 7"*) printf 'diff --git a/search.rs b/search.rs\nnew file mode 100644\n--- /dev/null\n+++ b/search.rs\n@@ -0,0 +1 @@\n+fn search() {{}}\n' ;;
   *"pr list"*) cat "$dir/pr_list.json" ;;
   *"repo view"*) printf '{{"mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":false}}' ;;
   *"pr merge 7"*|*"pr close 7"*) ;;

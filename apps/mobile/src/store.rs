@@ -61,6 +61,8 @@ pub enum Route {
     Issues,
     /// One issue: its project, tracker and key.
     Issue(Option<u64>, String, String),
+    /// A pull request's changed files: its project and number.
+    PullRequestDiff(u64, u64),
 }
 
 /// The open thread's timeline as the app holds it: the rows the core sent,

@@ -211,6 +211,7 @@ pub fn pull_request_view(project: u64, number: u64) -> impl IntoElement {
                     .child(caption(SharedString::from(d.mergeable.clone()))),
             )
             .child((!d.body.trim().is_empty()).then(|| view().px_4().pt_2().child(text_view().markdown(Some(SharedString::from(d.body.clone()))).text_color(move || theme().foreground))))
+            .child(view().px_3().pt_2().child(text_button(format!("Changed files ({})", d.changed_files), move || store.push(Route::PullRequestDiff(project, number)))))
             .child((!checks.is_empty()).then(|| view().child(section_title("Checks")).child(caption(SharedString::from(checks)).px_4())))
             .child(section_title("Conversation"))
             .child(conversation(d.conversation.clone()))

@@ -127,6 +127,9 @@ fn main_view() -> impl IntoElement {
                         Route::PullRequest(project, number) => {
                             simple_page(format!("#{number}"), crate::forge::pull_request_view(project, number).into_element())
                         }
+                        Route::PullRequestDiff(project, number) => {
+                            simple_page(format!("#{number} changes"), crate::review::pr_diff_view(project, number).into_element())
+                        }
                         Route::Issues => simple_page("Issues", crate::forge::issues_view().into_element()),
                         Route::Issue(project, tracker, key) => simple_page(key.clone(), crate::forge::issue_view(project, tracker, key).into_element()),
                         Route::Files(id, path) => {

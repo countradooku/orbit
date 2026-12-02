@@ -523,10 +523,16 @@ fn pull_requests_merge_and_issues_are_triaged_from_the_phone() {
     app.press("label:Make search fast").unwrap();
     wait(&mut app, "Ready to merge");
     wait(&mut app, "test · failed");
+    // Its changed files, read only.
+    app.press("Changed files (3)").unwrap();
+    wait(&mut app, "+fn search() {}");
+    app.press("Back").unwrap();
     app.type_text("id:pr-reply", "Lovely").unwrap();
     app.press("Comment").unwrap();
     wait(&mut app, "Commented");
-    app.press("Merge").unwrap();
+    // The notice goes after a few seconds; it covers the buttons meanwhile.
+    app.wait_for_gone("Commented", WAIT).unwrap_or_else(|e| panic!("{e}"));
+    app.press("label:Merge").unwrap();
     wait_on_host("the merge", || calls().contains("pr merge 7 --squash"));
     assert!(calls().contains("Lovely"));
     app.press("Back").unwrap();

@@ -249,6 +249,12 @@ impl LoadedDiff {
     }
 }
 
+/// The key a pull request's diff is kept under, in place of a thread's
+/// id (thread ids never reach the top bit).
+pub fn pr_diff_key(project: u64, number: u64) -> u64 {
+    (1 << 63) | (project.wrapping_mul(1_000_003) ^ number) & !(1 << 63)
+}
+
 /// The follow-up message that hands review comments to the agent, each
 /// with its file, line and the quoted diff it is about: the desktop
 /// review's message.
@@ -302,6 +308,22 @@ impl OrbitCore {
         let loaded = LoadedDiff::new(scope, diff::parse(&patch), truncated);
         let summary = loaded.summary(thread);
         self.inner.lock().view.code.diffs.0.insert(ThreadId(thread), loaded);
+        Ok(summary)
+    }
+
+    /// Reads pull request `number`'s whole diff from `project`'s host,
+    /// kept like a thread's under [`pr_diff_key`] for [`Self::diff_rows`].
+    /// Read only: nothing of it reverts.
+    pub async fn load_pr_diff(&self, project: u64, number: u64) -> Result<DiffSummary, MobileError> {
+        let command = Command::Forge(orbit_proto::ForgeCommand::PullRequestDiff { project: orbit_proto::ProjectId(project), number });
+        let patch = match self.inner.ask(command).await? {
+            Reply::Diff(patch) => patch,
+            _ => return Err(MobileError::host("The computer answered something else.")),
+        };
+        let key = pr_diff_key(project, number);
+        let loaded = LoadedDiff::new(ReviewScope::Base(format!("#{number}")), diff::parse(&patch), false);
+        let summary = loaded.summary(key);
+        self.inner.lock().view.code.diffs.0.insert(ThreadId(key), loaded);
         Ok(summary)
     }
 
