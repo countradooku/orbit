@@ -185,6 +185,21 @@ fn update_prefs(cx: &mut App, edit: impl FnOnce(&mut super::UpdatePrefs) + 'stat
     }
 }
 
+/// What Later put off (see [`super::everything`]).
+pub(super) fn later_list(cx: &App) -> Vec<String> {
+    with_updater(cx, |u| u.prefs().later.clone()).unwrap_or_default()
+}
+
+pub(super) fn add_later(key: String, cx: &mut App) {
+    update_prefs(cx, move |p| {
+        // One entry per thing: a newer Later replaces the older one.
+        let thing = key.split('@').next().unwrap_or_default().to_owned();
+        p.later.retain(|k| k.split('@').next() != Some(thing.as_str()));
+        p.later.push(key);
+    });
+    cx.refresh_windows();
+}
+
 fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
@@ -364,6 +379,10 @@ pub fn settings_page(cx: &App) -> SettingPage {
             .description("Downloads and verifies new releases in the background. Nothing changes until you restart.")
             .disabled(!configured),
         ]),
+        match cx.try_global::<crate::settings::SettingsModel>() {
+            Some(model) => super::everything::settings_group(model.app()),
+            None => SettingGroup::new().title("Agents and hosts"),
+        },
         SettingGroup::new().title("Release notes").item(
             SettingItem::new(
                 format!("Orbit {VERSION}"),

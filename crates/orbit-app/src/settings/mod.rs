@@ -83,6 +83,11 @@ impl SettingsModel {
     }
 }
 
+/// "Update to x.y.z" for an agent (Settings › Updates lists them all).
+pub fn agent_update_button(app: &Entity<AppState>, instance: &str, name: &str, cx: &App) -> Option<AnyElement> {
+    providers::update_button(app, instance, name, cx)
+}
+
 /// Where the client runs and connects, decided before the engine starts.
 pub struct Startup {
     pub data_dir: PathBuf,

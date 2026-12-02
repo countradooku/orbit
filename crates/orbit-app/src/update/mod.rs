@@ -15,6 +15,7 @@
 //! bundles and the installer's records under `<data folder>/updates/`.
 
 pub mod download;
+pub mod everything;
 #[cfg(test)]
 mod fixture;
 pub mod host;
@@ -74,11 +75,21 @@ pub struct UpdatePrefs {
     /// A version that was installed and rolled back: not offered again
     /// automatically.
     pub failed_version: Option<String>,
+    /// Agent and host updates put off with Later (`agent:<id>@<version>`,
+    /// `host:<id>@<version>`), shown again for a newer version.
+    pub later: Vec<String>,
 }
 
 impl Default for UpdatePrefs {
     fn default() -> Self {
-        Self { channel: Channel::Stable, auto_check: true, auto_download: true, last_check_ms: None, failed_version: None }
+        Self {
+            channel: Channel::Stable,
+            auto_check: true,
+            auto_download: true,
+            last_check_ms: None,
+            failed_version: None,
+            later: Vec::new(),
+        }
     }
 }
 

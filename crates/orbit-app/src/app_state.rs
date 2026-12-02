@@ -135,6 +135,18 @@ struct Session {
     _ping: Option<Task<()>>,
 }
 
+/// A host's `orbitd` version ([`AppState::host_versions`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostVersion {
+    pub id: String,
+    pub label: String,
+    pub version: String,
+    /// The host the window shows.
+    pub active: bool,
+    /// It speaks another protocol: it must be updated to connect.
+    pub needs_install: bool,
+}
+
 /// What the host switcher shows about one host.
 #[derive(Clone, Debug, Default)]
 pub struct HostSummary {
@@ -356,6 +368,23 @@ impl AppState {
     /// The host came from `ORBIT_HOST` (not saved, not removable).
     pub fn is_ephemeral(&self, id: &str) -> bool {
         self.ephemeral.as_deref() == Some(id)
+    }
+
+    /// The `orbitd` version of every host this window reached through a
+    /// link (SSH, WSL), the shown one first.
+    pub fn host_versions(&self) -> Vec<HostVersion> {
+        std::iter::once((&self.active, true))
+            .chain(self.parked.iter().map(|s| (s, false)))
+            .filter_map(|(session, active)| {
+                let link = session.link.as_ref()?;
+                let (version, needs_install) = match link.phase() {
+                    orbit_net::remote::LinkPhase::Ready(info) => (info.version, false),
+                    orbit_net::remote::LinkPhase::NeedsInstall(orbit_net::remote::Probe::Outdated(info)) => (info.version, true),
+                    _ => return None,
+                };
+                Some(HostVersion { id: session.entry.id.clone(), label: session.entry.label(), version, active, needs_install })
+            })
+            .collect()
     }
 
     /// The shown host's SSH or WSL link.
