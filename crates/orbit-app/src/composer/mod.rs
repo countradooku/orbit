@@ -1343,6 +1343,13 @@ impl Composer {
             if let Some(kind) = kind {
                 chip = chip.tooltip(kind.tooltip());
             }
+            // A click previews what will be sent.
+            let (app, open) = (self.app.clone(), attachment.clone());
+            let title: SharedString = match kind {
+                Some(kind) => format!("{} · {}", kind.label(), attach::context_title(&attachment.name, kind)).into(),
+                None => attachment.name.clone().into(),
+            };
+            chip = chip.on_click(move |_, window, cx| crate::files::preview::dialog::open(&app, open.clone(), title.clone(), window, cx));
             if self.pasted.contains_key(&hash) {
                 let hash = hash.clone();
                 chip = chip.actions(

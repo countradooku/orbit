@@ -47,6 +47,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     FolderGit2, SquareCode,
     // The preview: picking an element, a screenshot for the composer.
     SquareDashedMousePointer, Crop,
+    // File previews: locked documents, audio, archives, saving, the viewer.
+    Lock, Music, Rewind, FastForward, Pause, FileArchive, Save, FileType, FileMusic, BookOpenText,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.
