@@ -38,6 +38,7 @@ mod providers;
 pub mod search;
 pub mod themes;
 mod view;
+mod telemetry;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;

@@ -42,6 +42,10 @@ bytes = "1"
 jiff = "1"
 # `orbit.toml` and Codex environments (already in the lock for GPUI Kit).
 toml = "1"
+# The engine's process tree with CPU and memory for Settings › Diagnostics
+# (`engine/processes.rs`); already in the lock through the screen capture
+# crate.
+sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 
 # SHA-256 names the macOS keychain item of a second Claude account
 # (`usage::claude`); already linked through rustls.

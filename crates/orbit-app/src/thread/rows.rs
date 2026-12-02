@@ -1236,14 +1236,14 @@ fn render_turn_end(
                 })
                 .child(div().h_px().flex_1().bg(theme.border)),
         )
-        .when(files > 0, |el| {
-            el.child(
-                h_flex()
-                    .justify_center()
-                    .gap_1()
-                    .opacity(0.)
-                    .group_hover("turn-end", |s| s.opacity(1.))
-                    .child(
+        .child(
+            h_flex()
+                .justify_center()
+                .gap_1()
+                .opacity(0.)
+                .group_hover("turn-end", |s| s.opacity(1.))
+                .when(files > 0, |el| {
+                    el.child(
                         Button::new(("turn-review", id.0))
                             .ghost()
                             .xsmall()
@@ -1254,19 +1254,34 @@ fn render_turn_end(
                                 crate::review::open_at(review_app.clone(), thread_id, Some(DiffScope::Turn(turn)), window, cx)
                             }),
                     )
-                    .when(restorable, |el| {
-                        el.child(
-                            Button::new(("turn-undo", id.0))
-                                .ghost()
-                                .xsmall()
-                                .icon(Lucide::RotateCcw)
-                                .label("Undo turn…")
-                                .tooltip("Put the files back the way they were before this turn. You can undo this too.")
-                                .on_click(move |_, window, cx| crate::review::confirm_restore(app.clone(), thread_id, turn, window, cx)),
-                        )
-                    }),
-            )
-        })
+                })
+                .when(restorable, |el| {
+                    el.child(
+                        Button::new(("turn-undo", id.0))
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::RotateCcw)
+                            .label("Undo turn…")
+                            .tooltip("Put the files back the way they were before this turn. You can undo this too.")
+                            .on_click(move |_, window, cx| crate::review::confirm_restore(app.clone(), thread_id, turn, window, cx)),
+                    )
+                })
+                .child(
+                    // The turn's span in the user's own telemetry receiver
+                    // (Settings › Data & Privacy › Telemetry export).
+                    Button::new(("turn-trace", id.0))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Copy)
+                        .tooltip("Copy trace ID")
+                        .on_click(move |_, window, cx| {
+                            use gpui_kit::component::WindowExt as _;
+                            let trace = orbit_core::telemetry::turn_trace_id(thread_id, turn);
+                            cx.write_to_clipboard(ClipboardItem::new_string(trace));
+                            window.push_notification("Trace ID copied", cx);
+                        }),
+                ),
+        )
 }
 
 #[cfg(test)]

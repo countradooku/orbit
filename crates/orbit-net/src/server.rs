@@ -296,6 +296,10 @@ async fn connection(
                     let answered = match host {
                         // Sharing is managed at the computer itself.
                         HostCommand::Share(_) if from_device => Some(Err("Sharing is managed on that computer itself.".into())),
+                        // So are the host's processes.
+                        HostCommand::Signal { .. } if from_device => {
+                            Some(Err("Processes are stopped on that computer itself.".into()))
+                        }
                         HostCommand::Share(share) => Some(match control.share() {
                             Some(sharing) => sharing.command(share.clone()).map(|s| Reply::Host(HostReply::Share(s))),
                             None => Err("This host doesn’t share.".into()),

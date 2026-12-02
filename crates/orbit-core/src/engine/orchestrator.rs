@@ -172,6 +172,10 @@ pub struct Orchestrator {
     /// Stands in for the clock when [`Self::recover`] dates cut-off turns,
     /// in tests.
     pub(crate) restart_clock: Option<u64>,
+    /// The process tree for diagnostics (`engine/processes.rs`).
+    pub(crate) processes: super::processes::ProcessState,
+    /// Export to the user's own OTLP receiver (`engine/telemetry.rs`).
+    pub(crate) telemetry: super::telemetry::TelemetryState,
 }
 
 pub type CommandResult = Result<Reply, String>;
@@ -254,6 +258,8 @@ impl Orchestrator {
             providers_extra,
             probes,
             restart_clock: None,
+            processes: Default::default(),
+            telemetry: Default::default(),
         };
         orchestrator.plugins_start();
         orchestrator
@@ -652,6 +658,8 @@ impl Orchestrator {
         self.maintenance_tick(Instant::now());
         self.awake_tick(Instant::now());
         self.providers_tick();
+        self.processes_tick();
+        self.telemetry_tick();
         if self.last_persist.elapsed() >= STREAM_PERSIST && !self.dirty.is_empty() {
             for (thread, id) in std::mem::take(&mut self.dirty) {
                 if let Some(item) = self.item(thread, id) {
@@ -758,6 +766,7 @@ impl Orchestrator {
             Command::Maintenance(command) => self.maintenance_command(command),
             Command::Git(command) => self.git_action(command),
             Command::Providers(command) => self.providers_command(command),
+            Command::Telemetry(command) => self.telemetry_command(command),
             Command::Host(HostCommand::ListDir { path }) => Outcome::Deferred(Box::pin(async move {
                 tokio::task::spawn_blocking(move || super::host::list_host_dir(&path))
                     .await
@@ -920,6 +929,10 @@ impl Orchestrator {
                 Outcome::Deferred(future) => futures_block_on(future),
             },
             Command::Host(command) => self.host_command(command),
+            Command::Telemetry(command) => match self.telemetry_command(command) {
+                Outcome::Ready(result) => result,
+                Outcome::Deferred(future) => futures_block_on(future),
+            },
             Command::Plugin(command) => match self.plugin_command(*command) {
                 Outcome::Ready(result) => result,
                 Outcome::Deferred(future) => futures_block_on(future),
@@ -1642,6 +1655,7 @@ impl Orchestrator {
             return;
         }
         let turn = self.store.thread(thread).map(|t| t.turns).unwrap_or(0);
+        self.telemetry_notice(thread, turn, level, &text);
         self.put_item(
             thread,
             Item { id: ItemId::new(), turn, status: ItemStatus::Done, body: ItemBody::Notice { level, text } },
@@ -1679,6 +1693,27 @@ impl Orchestrator {
             files: turn.files.clone(),
             interrupted,
         };
+        if let Some(t) = self.store.thread(thread_id).cloned() {
+            let error = match &outcome {
+                _ if interrupted => Some("interrupted".to_owned()),
+                TurnOutcome::Completed | TurnOutcome::Interrupted => None,
+                TurnOutcome::Failed { message } => Some(message.clone()),
+                TurnOutcome::RateLimited { .. } => Some("usage limit reached".to_owned()),
+            };
+            let ended_ms = now_ms();
+            let record = crate::telemetry::TurnRecord {
+                thread: thread_id,
+                turn: turn.number,
+                provider: t.config.provider,
+                instance: self.instance_of(&t.config).id,
+                model: t.config.model.clone(),
+                started_ms: ended_ms.saturating_sub(duration),
+                ended_ms,
+                usage: total,
+                error,
+            };
+            self.telemetry_turn(record);
+        }
         let end_item = ItemId::new();
         self.put_item(
             thread_id,

@@ -320,3 +320,30 @@ fn deleting_a_thread_closes_its_terminals_awake_or_asleep() {
     assert_eq!(sessions(&h).iter().map(|s| s.term).collect::<Vec<_>>(), vec![kept]);
     h.call(Command::CloseTerminal { term: kept });
 }
+
+#[test]
+fn the_process_tree_lists_descendants_and_signals_only_them() {
+    let h = Harness::new();
+    let program = if cfg!(windows) { "ping" } else { "sleep" };
+    let args: &[&str] = if cfg!(windows) { &["-n", "60", "127.0.0.1"] } else { &["60"] };
+    let mut child = std::process::Command::new(program).args(args).spawn().unwrap();
+    let pid = child.id();
+    let report = match host(&h, HostCommand::Processes) {
+        Reply::Host(HostReply::Processes(report)) => report,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(report.processes[0].pid, std::process::id(), "the engine comes first");
+    assert_eq!(report.processes[0].parent, None);
+    let listed = report.processes.iter().find(|p| p.pid == pid).expect("the child is listed");
+    assert_eq!(listed.parent, Some(std::process::id()));
+    assert!(listed.name.contains(program), "{listed:?}");
+    assert_eq!(report.history.len(), 1);
+    // Never the engine, nor a process outside its tree.
+    let engine = h.engine.call(Command::Host(HostCommand::Signal { pid: std::process::id(), signal: ProcessSignal::Kill })).recv().unwrap();
+    assert!(engine.unwrap_err().contains("engine"));
+    let outside = h.engine.call(Command::Host(HostCommand::Signal { pid: 1, signal: ProcessSignal::Kill })).recv().unwrap();
+    assert!(outside.is_err());
+    assert_eq!(host(&h, HostCommand::Signal { pid, signal: ProcessSignal::Kill }), Reply::Done);
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "the child was killed");
+}

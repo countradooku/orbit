@@ -478,6 +478,9 @@ pub enum Command {
     /// read from its whole log, also turns not paged in yet (the review
     /// sheet's turn picker). Returns [`Reply::TurnPrompts`].
     TurnPrompts { thread: ThreadId },
+    /// Telemetry export to the user's own OTLP receiver; see
+    /// [`crate::TelemetryCommand`]. Replies [`Reply::Telemetry`].
+    Telemetry(crate::telemetry::TelemetryCommand),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -698,6 +701,7 @@ pub enum Reply {
     TimelinePage(TimelinePage),
     /// Each turn's opening message, oldest first ([`Command::TurnPrompts`]).
     TurnPrompts(Vec<TurnPrompt>),
+    Telemetry(crate::telemetry::TelemetryReply),
 }
 
 /// A local merge of a thread's branch, previewed or done.

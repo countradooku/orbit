@@ -12,6 +12,7 @@ pub mod provider;
 pub mod status;
 pub mod store;
 pub mod teams;
+pub mod telemetry;
 pub mod terminal;
 pub mod usage;
 

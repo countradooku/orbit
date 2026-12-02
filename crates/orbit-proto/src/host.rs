@@ -67,6 +67,79 @@ pub enum HostCommand {
     /// `AttachTerminal`. Fails when the terminal is closed. Replies
     /// [`HostReply::Terminal`].
     ReattachTerminal { term: TermId, cols: u16, rows: u16, wake: bool },
+    /// The engine's process tree (the engine, its agents, their tools and
+    /// the terminals' shells) with CPU and memory, and the recent history
+    /// of the tree's totals. Sampling runs while someone asks, for a few
+    /// minutes after. Replies [`HostReply::Processes`].
+    Processes,
+    /// Sends `signal` to one of the engine's descendants (never the engine
+    /// itself, nor a process outside its tree). Replies `Done`.
+    Signal { pid: u32, signal: ProcessSignal },
+}
+
+/// What [`HostCommand::Signal`] sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum ProcessSignal {
+    /// Ask it to stop (SIGINT; Ctrl-C).
+    Interrupt,
+    /// Ask it to end (SIGTERM; on Windows, the same as `Kill`).
+    Terminate,
+    /// End it now (SIGKILL; `TerminateProcess`).
+    Kill,
+}
+
+impl ProcessSignal {
+    pub const ALL: [ProcessSignal; 3] = [ProcessSignal::Interrupt, ProcessSignal::Terminate, ProcessSignal::Kill];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ProcessSignal::Interrupt => "Interrupt (SIGINT)",
+            ProcessSignal::Terminate => "Terminate (SIGTERM)",
+            ProcessSignal::Kill => "Kill (SIGKILL)",
+        }
+    }
+}
+
+/// One process of the engine's tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    /// `None` for the engine itself (the tree's root).
+    pub parent: Option<u32>,
+    /// The executable's name (`claude`, `node`, `zsh`).
+    pub name: String,
+    /// The command line, shortened to 400 characters. Arguments that look
+    /// like secrets (`--token x`, `KEY=…`) are masked.
+    pub command: String,
+    /// CPU since the previous sample, in tenths of a percent of one core
+    /// (`1234` is 123.4 %); 0 on the first sample.
+    pub cpu_permille: u32,
+    /// Resident memory in bytes.
+    pub memory: u64,
+    /// When it started (Unix ms; 0 when unknown).
+    pub started_ms: u64,
+}
+
+/// One sample of the tree's totals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ResourceSample {
+    pub at_ms: u64,
+    pub cpu_permille: u32,
+    pub memory: u64,
+    pub processes: u32,
+}
+
+/// The engine's process tree now, and its history.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ProcessReport {
+    /// The engine first, then its descendants depth-first, children by pid.
+    pub processes: Vec<ProcessInfo>,
+    /// Oldest first, one every few seconds, up to an hour.
+    pub history: Vec<ResourceSample>,
 }
 
 /// What [`HostCommand::Share`] asks (see `docs/REMOTE.md`, "Share this
@@ -156,6 +229,7 @@ pub enum HostReply {
     Terminals(Vec<TermSession>),
     Dir(DirListing),
     Share(ShareStatus),
+    Processes(ProcessReport),
 }
 
 /// A folder on the host, as [`HostCommand::ListDir`] lists it.

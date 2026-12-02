@@ -453,3 +453,89 @@ fn limits_are_read_only_while_a_client_is_in_front() {
         assert_eq!(o.usage_board().account("claude").map(|a| a.windows.len()), Some(2), "both windows are remembered");
     });
 }
+
+/// A stand-in OTLP receiver on loopback: answers 200 to every request and
+/// keeps each request's path and body.
+async fn receiver() -> (String, Arc<parking_lot::Mutex<Vec<(String, String)>>>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let got: Arc<parking_lot::Mutex<Vec<(String, String)>>> = Arc::default();
+    let seen = got.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                loop {
+                    let mut chunk = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut chunk).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let Some(end) = text.find("\r\n\r\n") else { continue };
+                    let length: usize = text[..end]
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                        .unwrap_or(0);
+                    if buf.len() < end + 4 + length {
+                        continue;
+                    }
+                    let path = text.split_whitespace().nth(1).unwrap_or_default().to_owned();
+                    let body = String::from_utf8_lossy(&buf[end + 4..end + 4 + length]).into_owned();
+                    seen.lock().push((path, body));
+                    buf.drain(..end + 4 + length);
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").await;
+                }
+            });
+        }
+    });
+    (base, got)
+}
+
+#[test]
+fn turns_are_exported_to_the_users_otlp_receiver() {
+    run(async || {
+        let mut r = Rig::new();
+        let (base, got) = receiver().await;
+        // Nothing is set up: nothing is sent.
+        r.warm_up().await;
+        r.o.telemetry_flush();
+        r.pump().await;
+        assert!(got.lock().is_empty());
+
+        let refused = r.o.handle_command(Command::Telemetry(TelemetryCommand::Set(TelemetrySettings {
+            traces_url: "http://otel.example.com/v1/traces".into(),
+            ..Default::default()
+        })));
+        assert!(refused.unwrap_err().contains("https"), "plain http only to this computer");
+        let settings = TelemetrySettings {
+            traces_url: format!("{base}/v1/traces"),
+            metrics_url: format!("{base}/v1/metrics"),
+            logs_url: format!("{base}/v1/logs"),
+        };
+        r.call(Command::Telemetry(TelemetryCommand::Set(settings.clone())));
+        let crate::engine::orchestrator::Outcome::Deferred(test) =
+            r.o.handle(Command::Telemetry(TelemetryCommand::Test { url: settings.traces_url.clone() }))
+        else {
+            panic!("a test goes out over the network")
+        };
+        let Ok(Reply::Telemetry(TelemetryReply::Check(check))) = test.await else { panic!() };
+        assert!(check.ok(), "{check:?}");
+
+        let id = r.thread_in(None, WORK);
+        r.finish(id, "export me").await;
+        r.o.telemetry_flush();
+        r.until("the export", |_| got.lock().len() >= 3).await;
+        let got = got.lock().clone();
+        let traces = got.iter().filter(|(p, _)| p == "/v1/traces").map(|(_, b)| b.as_str()).collect::<Vec<_>>();
+        let turn = r.thread(id).turns;
+        let trace_id = crate::telemetry::turn_trace_id(id, turn);
+        assert!(traces.iter().any(|b| b.contains(&trace_id)), "the turn's span: {traces:?}");
+        assert!(got.iter().any(|(p, b)| p == "/v1/metrics" && b.contains("gen_ai.client.token.usage")));
+        // The settings survive a restart.
+        assert_eq!(super::super::telemetry::tests_load(r.dir.path()), settings);
+    });
+}

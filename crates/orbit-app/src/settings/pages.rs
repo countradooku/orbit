@@ -359,10 +359,12 @@ pub(super) fn data(cx: &App) -> SettingPage {
             SettingItem::new("Telemetry", static_value("None".to_owned()))
                 .description(
                     "Orbit collects nothing about you or how you use it, and has no account. It talks only to the agent \
-                     CLIs you installed, which use your own sign-in, and to git hosts through your own git and gh.",
+                     CLIs you installed, which use your own sign-in, and to git hosts through your own git and gh. \
+                     Telemetry export, below, sends only to a receiver you set up.",
                 )
                 .keywords(["analytics", "tracking", "privacy"]),
         ),
+        super::telemetry::group(),
     ])
 }
 

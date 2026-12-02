@@ -7119,6 +7119,7 @@ dependencies = [
  "serde",
  "similar",
  "sonic-rs",
+ "sysinfo",
  "tempfile",
  "tokio",
  "toml 1.2.2+spec-1.1.0",

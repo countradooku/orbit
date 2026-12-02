@@ -162,6 +162,8 @@ impl Orchestrator {
                 self.attach_existing(term, TermSize::new(cols.max(2), rows.max(1)), wake)?;
                 Ok(self.attach_reply(term))
             }
+            HostCommand::Processes => Ok(Reply::Host(HostReply::Processes(self.processes_report()))),
+            HostCommand::Signal { pid, signal } => self.processes_signal(pid, signal),
         }
     }
 
