@@ -202,6 +202,9 @@ pub struct BrowserView {
     compact: bool,
     /// The viewport the page had before it was shown compact.
     compact_viewport: Option<Viewport>,
+    /// Where an agent last clicked (CSS pixels) and when, for the pointer
+    /// drawn there.
+    agent_pointer: Option<((f32, f32), std::time::Instant)>,
     /// When the screen recording being made started.
     recording_since: Option<std::time::Instant>,
     /// Repaints the recording's elapsed time each second.
@@ -276,6 +279,7 @@ impl BrowserView {
             annotation_pending: None,
             compact: false,
             compact_viewport: None,
+            agent_pointer: None,
             recording_since: None,
             _recording_clock: Task::ready(()),
             _engine_events: Task::ready(()),
@@ -517,6 +521,62 @@ impl BrowserView {
         if let Some(url) = &self.url {
             cx.open_url(url.as_str());
         }
+    }
+
+    /// The page's DevTools Protocol session, while a Chrome page is shown.
+    pub fn devtools_session(&self) -> Option<crate::DevToolsSession> {
+        self.engine.as_ref().filter(|_| self.engine_ready).and_then(Engine::session)
+    }
+
+    /// Whether a page is loading (or about to: an address is being probed).
+    pub fn is_page_loading(&self) -> bool {
+        self.loading
+    }
+
+    /// Draws a pointer where an agent clicked (CSS pixels of the page), for
+    /// a moment.
+    pub fn show_agent_pointer(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        self.agent_pointer = Some(((x, y), std::time::Instant::now()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AGENT_POINTER_FOR).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn render_agent_pointer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ((x, y), at) = self.agent_pointer?;
+        if at.elapsed() >= AGENT_POINTER_FOR {
+            return None;
+        }
+        let bounds = self.content_bounds.get();
+        let layout = PageLayout::new((f32::from(bounds.size.width), f32::from(bounds.size.height)), self.viewport, self.zoom);
+        let (left, top) = (layout.offset.0 + x * layout.factor, layout.offset.1 + y * layout.factor);
+        let theme = cx.theme();
+        Some(
+            div()
+                .absolute()
+                .left(px(left - 2.))
+                .top(px(top - 2.))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_start()
+                        .child(Icon::new(IconName::MousePointer2).small().text_color(theme.primary))
+                        .child(
+                            div()
+                                .mt_3()
+                                .px_1()
+                                .rounded(theme.radius)
+                                .bg(theme.primary)
+                                .text_xs()
+                                .text_color(theme.primary_foreground)
+                                .child("Agent"),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Shows the view small, as a mini player: no toolbar, and a page that
@@ -1791,6 +1851,7 @@ impl BrowserView {
                         page.child(handles)
                     })
                     .when(self.annotating, |page| page.child(self.render_annotation(cx)))
+                    .when_some(self.render_agent_pointer(cx), |page, pointer| page.child(pointer))
                     .when(self.capture_mode != CaptureMode::None, |page| {
                         page.child(self.render_capture_hint(cx))
                     })
@@ -2136,6 +2197,9 @@ impl Render for BrowserView {
             .child(div().relative().flex_1().min_h_0().w_full().child(self.render_content(cx)))
     }
 }
+
+/// How long the pointer stays where an agent clicked.
+const AGENT_POINTER_FOR: Duration = Duration::from_millis(1500);
 
 /// A recording's elapsed time, as `0:07`.
 fn elapsed_label(elapsed: Duration) -> String {

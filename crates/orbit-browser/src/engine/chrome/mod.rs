@@ -238,6 +238,11 @@ impl Engine {
         }
     }
 
+    /// A handle that sends DevTools Protocol commands to the page from any task.
+    pub(crate) fn session(&self) -> Option<target::Handle> {
+        self.shared.session_handle()
+    }
+
     /// Mutes or unmutes the page's sound (its media elements and Web Audio).
     pub(crate) fn set_muted(&self, muted: bool, _: &mut App) {
         self.shared.send("Runtime.evaluate", json!({ "expression": super::mute_script(muted) }));

@@ -103,6 +103,26 @@ pub use options::{
 pub use tabs::{BrowserTabs, MAX_TABS, RELEASE_HIDDEN_TAB};
 pub use url::Url;
 pub use annotate::{AnnotateTool, Annotation};
+
+/// A Chrome page's DevTools Protocol session, for driving it from a task
+/// (agent automation): `call` sends a command and resolves with its reply.
+#[derive(Clone)]
+pub struct DevToolsSession(#[cfg(unix)] engine::chrome::target::Handle);
+
+impl DevToolsSession {
+    /// Sends `method` with `params` to the page and waits for the reply.
+    pub fn call(&self, method: &str, params: serde_json::Value) -> impl std::future::Future<Output = anyhow::Result<serde_json::Value>> + Send + 'static + use<> {
+        #[cfg(unix)]
+        {
+            self.0.call(method, params)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (method, params);
+            async { Err(anyhow::anyhow!("no DevTools session")) }
+        }
+    }
+}
 pub use recording::Recording;
 pub use view::{BrowserEvent, BrowserView, ServerOffer};
 

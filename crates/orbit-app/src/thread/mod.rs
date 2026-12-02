@@ -21,6 +21,7 @@ mod attachments;
 mod banners;
 pub(crate) mod browser;
 pub(crate) mod preview_window;
+pub(crate) mod automation;
 pub(crate) mod edits;
 mod file_links;
 mod find;
@@ -451,6 +452,7 @@ impl ThreadView {
         };
         view.rebuild(true, cx);
         view.sync_thread_record(window, cx);
+        automation::register(id, cx.entity().downgrade(), window.window_handle(), cx);
         if browser::remembered(id, cx).open {
             view.set_browser_open(true, window, cx);
         }
@@ -719,6 +721,21 @@ impl ThreadView {
             self.set_browser_open(false, window, cx);
             tabs.update(cx, |b, cx| b.suspend(cx));
         }
+    }
+
+    /// The preview's tabs, once the preview has been opened.
+    pub fn browser_tabs(&self) -> Option<&Entity<BrowserTabs>> {
+        self.browser.as_ref()
+    }
+
+    /// The tab an agent drives (`orbit browser …`): the preview opens, and
+    /// the agent's tab is made and shown if needed.
+    pub fn agent_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<orbit_browser::BrowserView>> {
+        if !self.browser_open {
+            self.set_browser_open(true, window, cx);
+        }
+        let browser = self.browser.clone()?;
+        browser.update(cx, |b, cx| b.agent_tab(window, cx))
     }
 
     /// Whether the preview would play on as a mini player once this thread

@@ -8,6 +8,7 @@
 pub mod args;
 pub mod automation;
 pub mod bot;
+pub mod browser;
 pub mod conn;
 pub mod error;
 pub mod exec;

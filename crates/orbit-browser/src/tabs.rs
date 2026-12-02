@@ -53,6 +53,8 @@ struct Tab {
     release: Task<()>,
     /// For a developer tools tab (Chrome), the tab it inspects.
     inspects: Option<EntityId>,
+    /// The tab an agent drives (`orbit browser …`).
+    agent: bool,
 }
 
 impl EventEmitter<BrowserEvent> for BrowserTabs {}
@@ -118,7 +120,7 @@ impl BrowserTabs {
                 _ => {}
             }
         });
-        Tab { view, _events: events, release: Task::ready(()), inspects: None }
+        Tab { view, _events: events, release: Task::ready(()), inspects: None, agent: false }
     }
 
     /// Shows the developer tools Chrome opened for `inspected` in a tab
@@ -384,6 +386,41 @@ impl BrowserTabs {
         cx.notify();
     }
 
+    /// The tab an agent drives: the one marked as the agent's, else a new
+    /// one after the shown tab (a blank shown tab is taken instead), shown.
+    /// `None` when every tab is taken.
+    pub fn agent_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<BrowserView>> {
+        if let Some(ix) = self.tabs.iter().position(|t| t.agent) {
+            self.activate(ix, window, cx);
+            return Some(self.tabs[ix].view.clone());
+        }
+        let blank = self.active().read(cx).url().is_none() && self.tabs[self.active].inspects.is_none();
+        if !blank {
+            if self.tabs.len() >= MAX_TABS {
+                return None;
+            }
+            let tab = self.make_tab(window, cx);
+            self.tabs.insert(self.active + 1, tab);
+            self.activate(self.active + 1, window, cx);
+        }
+        let active = self.active;
+        self.tabs[active].agent = true;
+        cx.emit(BrowserEvent::TabsChanged);
+        cx.notify();
+        Some(self.tabs[active].view.clone())
+    }
+
+    /// Every tab: its address, title and whether an agent drives it.
+    pub fn tab_list(&self, cx: &App) -> Vec<(Option<Url>, Option<SharedString>, bool)> {
+        self.tabs
+            .iter()
+            .map(|t| {
+                let view = t.view.read(cx);
+                (view.url().cloned(), view.title().cloned(), t.agent)
+            })
+            .collect()
+    }
+
     /// Offers (or not) Open in a window and Picture in picture.
     pub fn set_pops_out(&mut self, pops_out: bool, cx: &mut Context<Self>) {
         self.pops_out = pops_out;
@@ -465,6 +502,16 @@ impl BrowserTabs {
                     .into_any_element(),
                 })
                 .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                .when(tab.agent, |this| {
+                    this.child(
+                        div()
+                            .id(ElementId::Name(format!("browser-tab-agent-{id}").into()))
+                            .child(gpui_kit::component::Icon::new(IconName::Bot).xsmall().text_color(theme.primary))
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new("The agent’s tab: it opens pages and clicks here").build(window, cx)
+                            }),
+                    )
+                })
                 .when(view.is_audible() || view.is_muted(), |tab| {
                     let muted = view.is_muted();
                     let target = self.tabs[ix].view.clone();

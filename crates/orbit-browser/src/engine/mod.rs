@@ -236,6 +236,15 @@ impl Engine {
         each!(self, engine => engine.clear_data(what, cx))
     }
 
+    /// The page's DevTools Protocol session (Chrome only).
+    pub(crate) fn session(&self) -> Option<crate::DevToolsSession> {
+        #[cfg(unix)]
+        if let Engine::Chrome(engine) = self {
+            return engine.session().map(crate::DevToolsSession);
+        }
+        None
+    }
+
     /// Mutes or unmutes the page's sound (not in WebView2).
     pub(crate) fn set_muted(&self, muted: bool, cx: &mut App) {
         each!(self, engine => engine.set_muted(muted, cx))

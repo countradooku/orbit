@@ -176,6 +176,11 @@ pub fn set_target(thread: Option<ThreadId>, cx: &mut App) {
     deliver(cx);
 }
 
+/// The thread on screen (the first, with tiles).
+pub fn shown_thread(cx: &App) -> Option<ThreadId> {
+    cx.try_global::<Snapshot>().and_then(|s| s.target)
+}
+
 /// Captures the window in front (the shortcut, or `orbit://snapshot`).
 pub fn take(cx: &mut App) {
     let Some(state) = cx.try_global::<Snapshot>() else { return };

@@ -196,6 +196,8 @@ fn main() {
         thread::browser::configure_engine(&data_dir, cx);
         // SnapShot's global shortcut and captures a crash left waiting.
         snapshot::init(&data_dir, cx);
+        // `orbit browser …` (agents' MCP tools) drive threads' previews here.
+        thread::automation::start(&data_dir, cx);
         // This computer's own themes (Settings › Appearance › Theme).
         theme::load_custom(&data_dir, cx);
         host::init(&data_dir, cx);

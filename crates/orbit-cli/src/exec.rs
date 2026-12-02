@@ -143,6 +143,7 @@ pub async fn execute(ctx: &Ctx, spec: &Spec, args: &Map<String, Value>, out: &mu
         ["plugin", "new" | "validate" | "pack"] => crate::plugin::local(ctx, spec.path, args),
         ["service", _] => crate::service::run(ctx, spec.path, args),
         ["policy", "check" | "settings"] => crate::policy::local(ctx, spec.path, args),
+        ["browser", _] => crate::browser::run(ctx, spec.path, args).await,
         _ => {
             let conn = ctx.conn().await?;
             run(ctx, &conn, spec, args, out).await
