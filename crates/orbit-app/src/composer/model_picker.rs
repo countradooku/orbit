@@ -87,6 +87,7 @@ impl ModelPicker {
         config: &ThreadConfig,
         app: &Entity<AppState>,
         listed: Vec<ProviderInfo>,
+        ultrathink_typed: bool,
         _: &mut Window,
         cx: &mut Context<Composer>,
     ) -> AnyElement {
@@ -105,6 +106,7 @@ impl ModelPicker {
             rail: self.rail.clone(),
             show_older: self.show_older,
             scroll: self.scroll.clone(),
+            ultrathink_typed,
         };
         // A floating surface: the kit keeps its surface and shadow, Orbit
         // its floating corner radius.
@@ -150,7 +152,12 @@ struct MenuView {
     rail: Rail,
     show_older: bool,
     scroll: ScrollHandle,
+    /// The message typed asks for Ultrathink by its keyword (Claude Code).
+    ultrathink_typed: bool,
 }
+
+/// What the effort control says while the message holds the keyword.
+pub(super) const ULTRATHINK_IN_BODY_NOTE: &str = "Your message says “ultrathink”, so Claude Code thinks as long as it needs whatever the effort. Remove the word to change this.";
 
 impl Composer {
     /// The agents and models the picker lists: agents switched off for the
@@ -701,6 +708,11 @@ fn render_menu(
         pane = pane.child(div().my_1().h_px().bg(theme.border));
         for option in &model.options {
             pane = pane.child(render_option(option, config, this, cx));
+            if view.ultrathink_typed && is_effort(option) {
+                pane = pane.child(
+                    div().px_2().pb_1().text_xs().text_color(theme.muted_foreground).whitespace_normal().child(ULTRATHINK_IN_BODY_NOTE),
+                );
+            }
         }
     }
     h_flex()

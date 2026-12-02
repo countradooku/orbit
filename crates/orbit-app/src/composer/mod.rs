@@ -1829,7 +1829,9 @@ impl Render for Composer {
         let token_warning = theme.warning;
         let this = cx.weak_entity();
         let listed = self.picker_providers(cx);
-        let pill = self.model_picker.render_pill(&self.config, &self.app, listed, window, cx);
+        let ultrathink_typed =
+            self.config.provider == ProviderKind::Claude && orbit_core::provider::claude::catalog::has_ultrathink_keyword(&self.input.read(cx).value());
+        let pill = self.model_picker.render_pill(&self.config, &self.app, listed, ultrathink_typed, window, cx);
         let composer_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         // The completion list floats over what is above the box (banners,
         // the end of the timeline) instead of pushing it up.
