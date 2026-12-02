@@ -26,6 +26,8 @@ pub mod review;
 pub mod terminal;
 pub mod usage;
 pub mod workflows;
+pub mod outbox;
+pub mod diagnostics;
 
 pub use crate::core::{
     InboxUpdate, Notice, OrbitCore, PairLink, ThreadAction, new_cache_key, normalize_address, parse_pair_link,
@@ -42,3 +44,5 @@ pub use crate::review::*;
 pub use crate::terminal::*;
 pub use crate::usage::*;
 pub use crate::workflows::*;
+pub use crate::outbox::{OutboxUpdate, QueuedChange};
+pub use crate::diagnostics::{AppFacts, CrashReport, crash_reports, delete_crash_reports, install_crash_reporter};

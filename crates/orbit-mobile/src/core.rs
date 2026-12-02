@@ -78,6 +78,8 @@ pub(crate) struct Events {
     notices: Hub<Notice>,
     /// The code surfaces' changes (`crate::code`).
     pub(crate) code: Hub<crate::code::CodeUpdate>,
+    /// The offline queue (`crate::outbox`).
+    pub(crate) outbox: Hub<crate::outbox::OutboxUpdate>,
 }
 
 impl Events {
@@ -89,6 +91,7 @@ impl Events {
             inbox: Hub::new(SMALL_BUFFER),
             notices: Hub::new(SMALL_BUFFER),
             code: Hub::new(TIMELINE_BUFFER),
+            outbox: Hub::new(SMALL_BUFFER),
         }
     }
 
@@ -103,6 +106,7 @@ impl Events {
         self.inbox.close();
         self.notices.close();
         self.code.close();
+        self.outbox.close();
     }
 }
 
@@ -160,6 +164,57 @@ impl ThreadAction {
                 if thread.unread { ThreadAction::MarkUnread } else { ThreadAction::MarkRead }
             }
         }
+    }
+
+    /// [`Self::undo`] from the thread's row, when only that is known (the
+    /// list came from the cache).
+    fn undo_row(self, row: &ThreadRow, now: u64) -> ThreadAction {
+        match self {
+            ThreadAction::Pin | ThreadAction::Unpin => if row.pinned { ThreadAction::Pin } else { ThreadAction::Unpin },
+            ThreadAction::Settle | ThreadAction::Unsettle => {
+                if row.section == ThreadSection::Settled { ThreadAction::Settle } else { ThreadAction::Unsettle }
+            }
+            ThreadAction::Snooze { .. } | ThreadAction::Unsnooze => match row.snoozed_until {
+                Some(until_ms) if until_ms > now => ThreadAction::Snooze { until_ms },
+                _ => ThreadAction::Unsnooze,
+            },
+            // Rows are never archived ones.
+            ThreadAction::Archive | ThreadAction::Unarchive => ThreadAction::Unarchive,
+            ThreadAction::MarkRead | ThreadAction::MarkUnread => {
+                if row.unread { ThreadAction::MarkUnread } else { ThreadAction::MarkRead }
+            }
+        }
+    }
+
+    /// `row` as it shows once the action is done (the order of
+    /// [`ThreadRow::of`]); `None` when it leaves the list (archived).
+    fn applied_to(self, mut row: ThreadRow, now: u64) -> Option<ThreadRow> {
+        let mut settled = row.section == ThreadSection::Settled;
+        match self {
+            ThreadAction::Pin => row.pinned = true,
+            ThreadAction::Unpin => row.pinned = false,
+            ThreadAction::Settle => settled = true,
+            ThreadAction::Unsettle => settled = false,
+            ThreadAction::Snooze { until_ms } => row.snoozed_until = Some(until_ms),
+            ThreadAction::Unsnooze => row.snoozed_until = None,
+            ThreadAction::Archive => return None,
+            ThreadAction::Unarchive => {}
+            ThreadAction::MarkRead => row.unread = false,
+            ThreadAction::MarkUnread => row.unread = true,
+        }
+        // Needs you and Working come from the agent, not from these.
+        if !matches!(row.section, ThreadSection::NeedsYou | ThreadSection::Working) {
+            row.section = if row.snoozed_until.is_some_and(|until| until > now) {
+                ThreadSection::Snoozed
+            } else if settled {
+                ThreadSection::Settled
+            } else if row.pinned {
+                ThreadSection::Pinned
+            } else {
+                ThreadSection::Active
+            };
+        }
+        Some(row)
     }
 
     fn failed(self) -> &'static str {
@@ -251,6 +306,8 @@ pub(crate) struct Shared {
     /// Stopped retrying: the host doesn't know this device any more. The
     /// reason it gave.
     halted: Option<String>,
+    /// The selected host's offline queue (`crate::outbox`).
+    pub(crate) outbox: crate::outbox::Outbox,
 }
 
 /// The cached thread list.
@@ -297,6 +354,8 @@ struct Out {
     timelines: Vec<TimelineDiff>,
     inbox: Option<Vec<InboxItem>>,
     code: Vec<crate::code::CodeUpdate>,
+    /// Connected again with changes waiting: send them.
+    drain: bool,
 }
 
 impl Out {
@@ -562,6 +621,7 @@ impl OrbitCore {
             shared.host = Some(record.clone());
             shared.view = View::default();
             shared.halted = None;
+            shared.outbox = self.inner.cache().get(&host_id, crate::outbox::CACHE_KIND, "").ok().flatten().unwrap_or_default();
             let mut out = Out::default();
             if let Ok(Some(list)) = self.inner.cache().get::<CachedList>(&host_id, "threads", "") {
                 shared.view.from_cache = true;
@@ -579,6 +639,7 @@ impl OrbitCore {
             out
         };
         out.emit(&self.inner);
+        self.inner.outbox_changed();
         Ok(())
     }
 
@@ -594,9 +655,11 @@ impl OrbitCore {
             shared.host = None;
             shared.view = View::default();
             shared.halted = None;
+            shared.outbox = Default::default();
             connection_state(&shared)
         };
         self.inner.events.connection.push(state);
+        self.inner.outbox_changed();
     }
 
     /// The app went to the background: write the cache and close the
@@ -691,11 +754,45 @@ impl OrbitCore {
         let id = ThreadId(thread);
         let (undo, client) = {
             let shared = self.inner.lock();
-            let current = shared.view.state.threads.get(&id)?;
-            (action.undo(current, now_ms()), shared.client.clone())
+            // Started from the cache with no connection yet, only the row
+            // is known: it says enough to undo.
+            let undo = match shared.view.state.threads.get(&id) {
+                Some(current) => action.undo(current, now_ms()),
+                None => action.undo_row(shared.view.rows.get(&thread)?, now_ms()),
+            };
+            (undo, shared.client.clone())
         };
-        self.inner.send(client, Command::UpdateThread { id, patch: action.patch() }, action.failed());
+        if self.inner.send(client, Command::UpdateThread { id, patch: action.patch() }, action.failed()) {
+            // Queued for later: the list shows it done now.
+            self.inner.apply_offline(thread, action);
+        }
         Some(undo)
+    }
+
+    // ── The offline queue ────────────────────────────────────────────────
+
+    /// The selected host's changes waiting to be sent: now, then each
+    /// change (see [`crate::outbox`]).
+    pub fn outbox_updates(&self) -> Arc<Subscription<crate::outbox::OutboxUpdate>> {
+        let now = self.inner.outbox_update();
+        self.inner.events.outbox.subscribe(vec![now])
+    }
+
+    /// The changes waiting to be sent now.
+    pub fn outbox(&self) -> crate::outbox::OutboxUpdate {
+        self.inner.outbox_update()
+    }
+
+    /// Drops a waiting change: it is not sent.
+    pub fn discard_queued(&self, id: u64) {
+        let removed = {
+            let mut shared = self.inner.lock();
+            shared.outbox.remove(id)
+        };
+        if removed {
+            self.inner.save_outbox();
+            self.inner.outbox_changed();
+        }
     }
 
     /// Answers a request (an approval, a question, a plan) inline or from
@@ -730,13 +827,14 @@ impl OrbitCore {
                 self.inner.fetch(&mut shared, id);
             }
             out.code.extend(crate::code::refresh(&mut shared.view, id));
-            // Opening it is reading it.
-            if shared.view.state.threads.get(&id).is_some_and(|t| t.unread) {
-                let client = shared.client.clone();
-                self.inner.send(client, Command::UpdateThread { id, patch: ThreadAction::MarkRead.patch() }, "");
-            }
-            out
+            // Opening it is reading it (sent once the lock is released).
+            let unread = shared.view.state.threads.get(&id).is_some_and(|t| t.unread);
+            (out, unread.then(|| shared.client.clone()))
         };
+        let (out, mark_read) = out;
+        if let Some(client) = mark_read {
+            self.inner.send(client, Command::UpdateThread { id: ThreadId(thread), patch: ThreadAction::MarkRead.patch() }, "");
+        }
         out.emit(&self.inner);
     }
 
@@ -1034,7 +1132,11 @@ impl Inner {
                         }
                         self.apply(&mut shared, batch)
                     };
+                    let drain = out.drain;
                     out.emit(&self);
+                    if drain {
+                        self.drain_outbox(serial);
+                    }
                 }
                 _ = tick.tick() => self.flush(false),
             }
@@ -1053,6 +1155,7 @@ impl Inner {
                 host.info.last_connected_ms = now_ms();
                 let _ = self.cache().put_host(&host.info.id, host);
             }
+            out.drain = matches!(shared.view.state.connection, Some(ConnectionStatus::Connected)) && !shared.outbox.items.is_empty();
         }
         if changes.reset || changes.projects || !changes.threads.is_empty() || !changes.removed_threads.is_empty() {
             out.threads = self.thread_diff(&mut shared.view, changes.reset);
@@ -1193,25 +1296,165 @@ impl Inner {
 
     /// Sends `command` without waiting; when it fails, the notices hear
     /// `failed` (nothing when it is empty) with the reason.
-    fn send(self: &Arc<Self>, client: Option<RemoteClient>, command: Command, failed: &str) {
+    ///
+    /// A command that keeps its meaning later waits in the offline queue
+    /// instead while the host isn't connected: then it returns `true`.
+    /// Call with the shared lock released.
+    fn send(self: &Arc<Self>, client: Option<RemoteClient>, command: Command, failed: &str) -> bool {
+        if crate::outbox::queueable(&command) && self.queue_if_offline(&command, failed) {
+            return true;
+        }
         let failed = failed.to_owned();
         let Some(client) = client else {
             if !failed.is_empty() {
                 self.events.notice(format!("{failed}: not connected to the host."));
             }
-            return;
+            return false;
         };
+        let retry = crate::outbox::queueable(&command).then(|| command.clone());
         let reply = client.call(command);
         let inner = self.clone();
         self.handle.spawn(async move {
             let error = match reply.await {
                 Ok(Ok(_)) => return,
+                // It never left the phone (the connection dropped just
+                // before): it waits for the next one.
+                Ok(Err(message)) if message == crate::outbox::NOT_CONNECTED && retry.is_some() => {
+                    if let Some(command) = retry {
+                        inner.queue(&command, &failed);
+                    }
+                    return;
+                }
                 Ok(Err(message)) => message,
                 Err(_) => "the connection closed before the host answered.".to_owned(),
             };
             if !failed.is_empty() {
                 inner.events.notice(format!("{failed}: {error}"));
             }
+        });
+        false
+    }
+
+    // ── The offline queue (`crate::outbox`) ──────────────────────────────
+
+    /// Queues `command` when a host is selected but not connected.
+    fn queue_if_offline(self: &Arc<Self>, command: &Command, failed: &str) -> bool {
+        {
+            let shared = self.lock();
+            if shared.host.is_none() || connection_state(&shared).phase == ConnectionPhase::Connected {
+                return false;
+            }
+        }
+        self.queue(command, failed);
+        true
+    }
+
+    /// Adds `command` to the selected host's queue.
+    fn queue(self: &Arc<Self>, command: &Command, failed: &str) {
+        {
+            let mut shared = self.lock();
+            if shared.host.is_none() {
+                return;
+            }
+            shared.outbox.push(command, failed, now_ms());
+        }
+        self.save_outbox();
+        self.outbox_changed();
+    }
+
+    pub(crate) fn outbox_update(&self) -> crate::outbox::OutboxUpdate {
+        let shared = self.lock();
+        crate::outbox::OutboxUpdate {
+            host_id: shared.host.as_ref().map(|h| h.info.id.clone()),
+            items: shared.outbox.changes(),
+            sending: shared.outbox.sending,
+            threads: shared.outbox.threads(),
+        }
+    }
+
+    pub(crate) fn outbox_changed(&self) {
+        self.events.outbox.push(self.outbox_update());
+    }
+
+    /// Writes the selected host's queue to the cache.
+    pub(crate) fn save_outbox(&self) {
+        let (host, outbox) = {
+            let shared = self.lock();
+            let Some(host) = shared.host.as_ref().map(|h| h.info.id.clone()) else { return };
+            (host, shared.outbox.clone())
+        };
+        if let Err(err) = self.cache().put(&host, crate::outbox::CACHE_KIND, "", &outbox) {
+            log::warn!("saving the offline queue: {err}");
+        }
+    }
+
+    /// Shows a queued thread action in the list at once.
+    fn apply_offline(&self, thread: u64, action: ThreadAction) {
+        let diff = {
+            let mut shared = self.lock();
+            let view = &mut shared.view;
+            let Some(row) = view.rows.get(&thread).cloned() else { return };
+            let from_cache = view.from_cache;
+            view.dirty_list = true;
+            match action.applied_to(row, now_ms()) {
+                Some(row) => {
+                    view.rows.insert(thread, row.clone());
+                    ThreadListDiff { reset: false, upserted: vec![row], removed: vec![], projects: None, from_cache }
+                }
+                None => {
+                    view.rows.remove(&thread);
+                    ThreadListDiff { reset: false, upserted: vec![], removed: vec![thread], projects: None, from_cache }
+                }
+            }
+        };
+        self.events.threads.push_or(diff, || self.list_resync());
+    }
+
+    /// The connection is back: sends the queue in order, one at a time,
+    /// each leaving it when the host has it. Stops when the connection goes
+    /// again; the rest wait for the next one.
+    fn drain_outbox(self: &Arc<Self>, serial: u64) {
+        {
+            let mut shared = self.lock();
+            if shared.outbox.items.is_empty() || shared.outbox.sending {
+                return;
+            }
+            shared.outbox.sending = true;
+        }
+        self.outbox_changed();
+        let inner = self.clone();
+        self.handle.spawn(async move {
+            loop {
+                let next = {
+                    let shared = inner.lock();
+                    if shared.serial != serial {
+                        None
+                    } else {
+                        shared.outbox.items.first().cloned().zip(shared.client.clone())
+                    }
+                };
+                let Some((queued, client)) = next else { break };
+                let Some(command) = queued.command() else {
+                    // Written by another version and no longer readable.
+                    inner.lock().outbox.remove(queued.change.id);
+                    continue;
+                };
+                let error = match client.call(command).await {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(message)) if message == crate::outbox::NOT_CONNECTED => break,
+                    Ok(Err(message)) => Some(message),
+                    Err(_) => break,
+                };
+                inner.lock().outbox.remove(queued.change.id);
+                inner.save_outbox();
+                if let Some(error) = error {
+                    inner.events.notice(format!("{}: {error}", queued.failed));
+                }
+                inner.outbox_changed();
+            }
+            inner.lock().outbox.sending = false;
+            inner.save_outbox();
+            inner.outbox_changed();
         });
     }
 

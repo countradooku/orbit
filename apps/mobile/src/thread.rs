@@ -55,6 +55,7 @@ pub fn thread_view(thread: u64) -> impl IntoElement {
             }))
             .empty(view().p_6().items_center().child(caption("Loading the thread…")))
             .initial_scroll_at_end()
+            .test_id("timeline")
             .flex_1(),
         )
 }
@@ -161,12 +162,21 @@ fn tool(row: TimelineRow) -> impl IntoElement {
     let failed = row.exit_code.is_some_and(|c| c != 0) || row.status == RowStatus::Failed;
     let output = row.text;
     let has_output = !output.is_empty();
+    // One element for screen readers: the command, how it ended, and
+    // whether its output is shown.
+    let spoken = if status.is_empty() { row.title.clone() } else { format!("{}, {status}", row.title) };
     card()
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap_2()
+                .role(AccessibilityRole::Button)
+                .label(spoken)
+                .accessibility_state(move || AccessibilityState {
+                    expanded: has_output.then(|| open.get()),
+                    ..Default::default()
+                })
                 .on_press(move || open.update(|o| *o = !*o))
                 .child(mono(row.title, 2).flex_1())
                 .child(text(status).text_size(px(12.0)).text_color(move || if failed { theme().destructive } else { theme().muted_foreground })),

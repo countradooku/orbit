@@ -570,3 +570,195 @@ fn a_terminal_opens_in_the_threads_folder_and_runs_what_is_typed() {
     app.wait_until("the terminal listed", WAIT, |s| s.texts().iter().any(|t| t.contains(" · /") || t.contains("Shell ·") || t.contains("sh ·")))
         .unwrap_or_else(|e| panic!("{e}"));
 }
+
+/// Whether `thread` is pinned on the host.
+fn pinned_on_host(host: &Host, thread: ThreadId) -> bool {
+    let subscribed = block_on(host.engine.subscribe(0, 0)).unwrap();
+    subscribed.snapshot.is_some_and(|s| s.threads.iter().any(|t| t.id == thread && t.pinned))
+}
+
+#[test]
+fn in_the_background_the_connection_closes_and_changes_wait_to_be_sent() {
+    use nsh_core::platform::Lifecycle;
+    let host = Host::start();
+    let quiet = thread(&host.engine, "Quiet one");
+    host.finish(quiet);
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    app.press("Threads").unwrap();
+    wait(&mut app, "Active · 1");
+
+    // The app goes to the background: no connection while away.
+    app.set_environment("background", |e| e.lifecycle = Lifecycle::Background).unwrap();
+    wait(&mut app, "Offline");
+
+    // Pinning while away shows at once and waits, marked on its row.
+    app.press("label:More for Quiet one").unwrap();
+    app.press("Pin").unwrap();
+    wait(&mut app, "Pinned · 1");
+    wait(&mut app, "1 change waiting to send");
+    assert!(app.screen().texts().iter().any(|t| t.ends_with("· waiting to send")), "{:?}", app.screen().texts());
+    assert!(!pinned_on_host(&host, quiet));
+    app.press("id:outbox-strip").unwrap();
+    wait(&mut app, "Pin the thread");
+    app.press("Back").unwrap();
+
+    // In front again: it reconnects at once, sends, and the strip goes.
+    app.set_environment("foreground", |e| e.lifecycle = Lifecycle::Active).unwrap();
+    app.wait_until("the queue sent", WAIT, |s| !s.shows("1 change waiting to send")).unwrap();
+    wait_on_host("the pin", || pinned_on_host(&host, quiet));
+}
+
+#[test]
+fn diagnostics_copy_what_the_phone_knows_and_nothing_secret() {
+    let host = Host::start();
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    app.press("More").unwrap();
+    app.press("Diagnostics").unwrap();
+    wait(&mut app, "No crashes. Good.");
+    app.press("Copy diagnostics").unwrap();
+    wait(&mut app, "Copied");
+    let copied = app.screen().clipboard().unwrap_or_default().to_owned();
+    assert!(copied.starts_with("Orbit mobile diagnostics"), "{copied}");
+    assert!(copied.contains("Computers (1)") && copied.contains("This device"), "{copied}");
+    assert!(copied.contains("Changes waiting to be sent: 0"), "{copied}");
+    let port = host.address.trim_end_matches('/').rsplit(':').next().unwrap().to_owned();
+    assert!(!copied.contains(&format!("127.0.0.1:{port}")), "no address: {copied}");
+}
+
+#[test]
+fn a_tablet_splits_the_thread_beside_the_list_and_keeps_it_open_through_resizes() {
+    use nsh_core::prelude::{Size, px};
+    let host = Host::start();
+    let quiet = thread(&host.engine, "Quiet one");
+    host.finish(quiet);
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+
+    // A tablet in landscape: the list is a sidebar, the thread opens beside it.
+    app.set_viewport(Size::new(px(1024.0), px(768.0))).unwrap();
+    wait(&mut app, "id:sidebar");
+    wait(&mut app, "Choose a thread, or answer what needs you in the Inbox.");
+    app.press("Threads").unwrap();
+    wait(&mut app, "Active · 1");
+    app.press("label:Quiet one").unwrap();
+    wait(&mut app, "Hello from Quiet one");
+    assert!(app.shows("Active · 1"), "the list stays beside the thread");
+    assert!(!app.shows("Back"), "nothing was pushed");
+
+    // Wider: the thread's Changes sit beside its timeline.
+    app.set_viewport(Size::new(px(1366.0), px(1024.0))).unwrap();
+    wait(&mut app, "id:detail");
+    app.press("Changes").unwrap();
+    wait(&mut app, "id:side-panel");
+    assert!(app.shows("Hello from Quiet one"));
+
+    // A phone's width again (Slide Over, a folded phone): the thread is
+    // the page on top, with Back.
+    app.set_viewport(Size::new(px(390.0), px(844.0))).unwrap();
+    wait(&mut app, "Back");
+    wait(&mut app, "Hello from Quiet one");
+    assert!(!app.shows("id:sidebar"));
+    app.press("Back").unwrap();
+    wait(&mut app, "Active · 1");
+
+    // And back to the split: the stack's top thread moves beside the list.
+    app.press("label:Quiet one").unwrap();
+    wait(&mut app, "Back");
+    app.set_viewport(Size::new(px(1024.0), px(768.0))).unwrap();
+    wait(&mut app, "id:detail");
+    wait(&mut app, "Hello from Quiet one");
+    assert!(!app.shows("Back"));
+}
+
+#[test]
+fn a_hardware_keyboard_drives_the_app_with_the_desktop_keys_and_lists_them() {
+    let host = Host::start();
+    let quiet = thread(&host.engine, "Quiet one");
+    host.finish(quiet);
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+
+    // ⌘2 (Ctrl+2 here): the Threads tab.
+    app.press_key("mod+2").unwrap();
+    wait(&mut app, "Active · 1");
+    // ⇧⌘]: the next thread opens.
+    app.press_key("shift+mod+]").unwrap();
+    wait(&mut app, "Hello from Quiet one");
+    // ⌥⌘P pins the open thread, with its Undo.
+    app.press_key("alt+mod+p").unwrap();
+    wait(&mut app, "Pinned “Quiet one”");
+    // ⌘[ goes back.
+    app.press_key("mod+[").unwrap();
+    wait(&mut app, "Pinned · 1");
+    // ⌘1 / ⌘I: the Inbox.
+    app.press_key("mod+i").unwrap();
+    wait(&mut app, "Nothing needs you");
+
+    // ⌘/ lists them, as this keyboard prints them; Escape closes the list.
+    app.press_key("mod+/").unwrap();
+    wait(&mut app, "id:shortcuts");
+    wait(&mut app, "Ctrl+Shift+]");
+    assert!(app.shows("Next thread that needs you"));
+    app.press_key("escape").unwrap();
+    app.wait_until("the list closed", WAIT, |s| !s.shows("id:shortcuts")).unwrap();
+
+    // Also from More, for those who don't know ⌘/.
+    app.press("More").unwrap();
+    app.press("Keyboard shortcuts").unwrap();
+    wait(&mut app, "id:shortcuts");
+    app.press("Done").unwrap();
+    app.wait_until("the list closed", WAIT, |s| !s.shows("id:shortcuts")).unwrap();
+}
+
+/// Every node of the accessibility tree (its type is the driver's own).
+macro_rules! accessibility_nodes {
+    ($app:expr) => {{
+        let mut nodes = Vec::new();
+        let mut stack: Vec<_> = $app.screen().accessibility(None).unwrap().into_iter().collect();
+        while let Some(node) = stack.pop() {
+            stack.extend(node.children.iter().cloned());
+            nodes.push(node);
+        }
+        nodes
+    }};
+}
+
+#[test]
+fn screen_readers_hear_named_buttons_and_large_text_and_dark_mode_keep_working() {
+    use nsh_core::AccessibilityRole;
+    let host = Host::start();
+    let quiet = thread(&host.engine, "Quiet one");
+    host.finish(quiet);
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app(&host, data.path());
+    for tab in ["Threads", "Computers", "More", "Inbox"] {
+        app.press(tab).unwrap();
+        if tab == "Threads" {
+            wait(&mut app, "Active · 1");
+        }
+        let unnamed: Vec<_> = accessibility_nodes!(app)
+            .into_iter()
+            .filter(|n| n.role == Some(AccessibilityRole::Button) && n.name.trim().is_empty())
+            .collect();
+        assert!(unnamed.is_empty(), "{tab}: buttons without a name: {unnamed:#?}");
+    }
+
+    // The thread's row reads its title, then its state.
+    app.press("Threads").unwrap();
+    wait(&mut app, "Active · 1");
+    let row = accessibility_nodes!(app).into_iter().find(|n| n.label.as_deref() == Some("Quiet one")).expect("the row");
+    assert_eq!(row.role, Some(AccessibilityRole::Button));
+    assert!(row.description.as_deref().is_some_and(|d| !d.is_empty()), "{row:#?}");
+
+    // The largest accessibility text size and dark mode: the same screens.
+    app.set_environment("largest text, dark", |e| {
+        e.font_scale = 3.1;
+        e.color_scheme = nsh_core::platform::ColorScheme::Dark;
+    })
+    .unwrap();
+    wait(&mut app, "Active · 1");
+    app.press("label:Quiet one").unwrap();
+    wait(&mut app, "Hello from Quiet one");
+}

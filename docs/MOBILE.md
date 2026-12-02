@@ -82,7 +82,8 @@ Computers and More.
 | **More** (`more.rs`, `forge.rs`) | Workflows (the run feed, what needs you first, answer, pause, resume, cancel; workflows to start; schedules with Run now and Pause), Pull requests (filters, checks, conversation, changed files, comment, approve, request changes, merge, close), Issues (GitHub, GitLab, Linear, Jira; triage: comment, label, assign, close, start a thread) and Usage (limit windows, tokens and cost by day, model and project). |
 | Computers (`hosts.rs`) | Each paired computer: what waits there, how it is reached (local network, Tailscale, this device, internet), its key's fingerprint, and for the current one the connection's problem with the fix. Switch, reconnect, forget on this phone, or remove from both (the host forgets the phone too); "Pair another computer". |
 
-A strip under the title says when the host isn't connected and what to do.
+A strip under the title says when the host isn't connected and what to do. Another
+says when changes wait to be sent (see "Offline, battery and crash reports").
 Notices (a failed action) and Undo show as a bar above the tab bar.
 
 ### What the core does (`crates/orbit-mobile/src/core.rs`)
@@ -254,6 +255,120 @@ signing:
   kept outside the repository, `nsh package --target android` signed with
   it, and an upload to Play Console (or `nsh publish android`) with Play App
   Signing on.
+
+## Tablets, keyboards and looks (M6)
+
+### Split view (`apps/mobile/src/layout.rs`)
+
+With a regular width of at least 700 points (an iPad, an Android tablet, a
+foldable open, a Mac window) the current tab becomes a 360-point sidebar
+and a thread opens beside it instead of over it. From 1,180 points the
+thread's **Changes** sit in a side panel next to its timeline (the Changes
+button and ⌘R toggle it). iOS's size class decides first, so an iPad in
+Slide Over or a narrow Split View gets the phone layout. Rotating, resizing
+or unfolding keeps the open thread: the stack's top thread moves beside the
+list, and the selected thread becomes the top page when the room goes.
+Rows, links and buttons show a hover state for an iPad's or Chromebook's
+pointer.
+
+Not yet: drag and drop and several windows on iPad. NSH 0.8 has no drag
+source / drop target API and no scene API for a second window; both wait
+on NSH.
+
+### Hardware keyboard (`apps/mobile/src/shortcuts.rs`)
+
+The desktop keymap's keys where the phone has the same action
+(`crates/orbit-app/src/actions.rs`), `mod` being ⌘ on Apple keyboards and
+Ctrl elsewhere:
+
+| Keys | Does |
+| --- | --- |
+| ⌘1–⌘4, ⌘I | Inbox, Threads, Computers, More (⌘I is the desktop's Inbox) |
+| ⌘K | Threads, to search (the desktop's palette) |
+| ⌘[ | Back |
+| ⇧⌘] / ⇧⌘[ | Next / previous thread |
+| ⇧⌘A | Next thread that needs you |
+| ⇧⌘S, ⌥⌘P | Settle, pin the open thread |
+| ⌘Z | Undo the last thread action |
+| ⌘. | Stop the agent |
+| ⌘R, ⌘J, ⇧⌘E | Changes, Terminal, Files |
+| ⌘/ | The list of shortcuts |
+
+NSH matches the keys on the platform's own thread (UIKit presses on iOS,
+`dispatchKeyEvent` on Android); a key a focused text field uses (typing, ⌘Z
+in the composer) stays the field's. The shortcuts are listed by ⌘/ and in
+More › Keyboard shortcuts, printed as that keyboard prints them. Not yet:
+the iPad's hold-⌘ overlay and Android's Keyboard Shortcuts helper, which
+need NSH to register its bindings as `UIKeyCommand`s and through
+`onProvideKeyboardShortcuts`.
+
+### Looks (`apps/mobile/src/look.rs`)
+
+One app, two native looks, with Orbit's violet as the accent on both:
+
+* **iOS and iPadOS:** the Human Interface Guidelines' system backgrounds,
+  separators and label colours, and floating chrome (the composer bar, the
+  snackbar) in Liquid Glass on iOS 26 and later (`glass_effect`), with a
+  blurred material below it. Pages, sheets and the tab bar are the system's.
+* **Android:** Material 3 colour roles from tonal palettes of a seed colour
+  (Orbit's violet: primary, its container, surface and its containers,
+  outline variant), M3's larger corners, floating chrome on a surface
+  container. Material You's dynamic colour (the wallpaper's palette) isn't
+  read yet: NSH 0.8 doesn't expose the system palette, so the seed is
+  always Orbit's.
+* **Desktops** (development runs, headless tests): Orbit's desktop palette.
+
+Every token has a light and a dark value, so the app follows the system's
+appearance. Text follows Dynamic Type and Android's font scale by itself;
+headers grow and the thread tools wrap at the largest sizes. The app has no
+motion of its own: pages and sheets move as the system moves them, which
+honours Reduce Motion.
+
+### Screen readers
+
+Every button has a name (a headless test walks the accessibility tree of
+each tab). A thread row reads its title, then its state ("Working · 2
+waiting, unread"), and offers its actions (Pin, Settle, Snooze, Archive,
+Mark read) as VoiceOver's and TalkBack's custom actions. A tool row reads
+its command and how it ended, and says whether its output is shown. Undo
+and notices are announced (a polite live region), and so is "Diagnostics
+copied".
+
+## Offline, battery and crash reports (M7)
+
+* **Offline queue** (`crates/orbit-mobile/src/outbox.rs`). A change the
+  user makes while the computer can't be reached waits on the phone
+  instead of failing: thread actions (shown in the list at once), answers
+  to requests, messages, queue edits, workflow answers and pauses. A strip
+  under the title says "2 changes waiting to send" and opens the list,
+  where each can be dropped; the thread's row says "waiting to send". The
+  queue is written to the encrypted cache, so it lives through the app
+  being closed, and goes out in order as soon as the connection is back;
+  one the host refuses is dropped with a notice that says why. What would
+  mean something else later (Stop, Force stop, Send now, terminal input)
+  still fails at once.
+* **Battery** (`apps/mobile/src/lifecycle.rs`). In the background the app
+  holds no connection and runs no timer: the core writes its cache and
+  closes the socket. Back in front it reconnects at once; when the network
+  returns while the app is open it tries at once instead of waiting out
+  the back-off. Notifications (M5) cover what happens meanwhile.
+* **Crash reports** (`crates/orbit-mobile/src/diagnostics.rs`). A panic in
+  the app or the core writes a report (message, place, thread, backtrace,
+  app version) into the app's private folder; the newest 20 are kept.
+  Nothing is sent anywhere. More › Diagnostics lists them and has **Copy
+  diagnostics**: the app and system, each computer's name and how it is
+  reached (never its address, token or key), the connection, the changes
+  waiting, and the crash reports with the newest in full.
+* **Benchmarks:** see "Mobile" in [BENCHMARKS.md](BENCHMARKS.md).
+
+## Native shims
+
+The app is Rust throughout. Swift and Kotlin appear only for targets the
+operating system runs apart from the app, which NSH can't host: the iOS
+Notification Service Extension, the widgets and the Live Activity
+(`apps/mobile/native/ios`), and Android's push receivers and glance widget
+(`apps/mobile/native/android`). Each calls Rust for what it shows and holds
+no logic of its own (see "Push and the relay").
 
 ## Not yet on the phone
 

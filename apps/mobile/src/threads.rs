@@ -238,19 +238,41 @@ fn thread_row(row: ThreadRow) -> impl IntoElement {
         row.status_label.clone()
     };
     let unread = row.unread;
+    let status = move || {
+        if store.outbox.with(|o| crate::offline::thread_waits(o, id)) { format!("{status} · waiting to send") } else { status.clone() }
+    };
     let glyph = glyph_color(row.glyph);
     let row_actions = actions(&row);
+    // VoiceOver's and TalkBack's actions on the row: the same as its More.
+    let spoken_actions: Vec<nsh_core::AccessibilityActionDef> = row_actions
+        .iter()
+        .map(|(label, _, _)| nsh_core::AccessibilityActionDef { name: (*label).into(), label: Some((*label).into()) })
+        .collect();
+    let by_name = row_actions.clone();
+    let description = {
+        let status = status.clone();
+        move || if unread { format!("{}, unread", status()) } else { status() }
+    };
     view()
         .test_id("thread-row")
         .child(
             view()
                 .role(AccessibilityRole::Button)
                 .label(title.clone())
+                .accessibility_description(description)
+                .accessibility_actions(spoken_actions)
+                .on_accessibility_action(move |name: &str| {
+                    if let Some((_, action, undo_label)) = by_name.iter().find(|(label, _, _)| *label == name) {
+                        store.act(id, *action, undo_label.clone());
+                    }
+                })
                 .flex_row()
                 .items_center()
                 .gap_3()
                 .px_4()
                 .py_3()
+                .bg(move || if store.selected.get() == Some(id) { theme().accent } else { theme().background })
+                .hover(|s| s.bg(move || theme().accent))
                 .active(|s| s.bg(move || theme().accent))
                 .on_press(move || store.push(Route::Thread(id)))
                 .on_long_press(move |_: &PressEvent| open.update(|o| *o = !*o))
@@ -266,7 +288,7 @@ fn thread_row(row: ThreadRow) -> impl IntoElement {
                                 .font_weight(if unread { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                                 .text_color(move || theme().foreground),
                         )
-                        .child(caption(SharedString::from(status)).number_of_lines(1)),
+                        .child(caption(status).number_of_lines(1)),
                 )
                 .child(unread.then(|| view().w(px(8.0)).h(px(8.0)).rounded_full().bg(move || theme().primary).label("Unread")))
                 // Named for its thread: the More tab is "More" too.

@@ -511,11 +511,12 @@ fn the_inbox_answers_requests_and_swipes_change_threads() {
     recorder.wait("back", |_, list| row(list, quiet).is_some());
     assert_eq!(core.act(999_999, ThreadAction::Pin), None, "an unknown thread");
 
-    // Offline, an action says why it didn't happen.
+    // Offline, an action waits to be sent (tests/offline.rs) and shows at once.
     core.suspend();
-    recorder.clear();
     core.act(quiet.0, ThreadAction::Pin);
-    recorder.wait("the notice", |heard, _| heard.iter().any(|h| matches!(h, Heard::Notice(n) if n.contains("Couldn’t pin"))));
+    recorder.wait("pinned while offline", |_, list| row(list, quiet).is_some_and(|r| r.pinned));
+    assert_eq!(core.outbox().items.len(), 1);
+    recorder.wait("no failure said", |heard, _| !heard.iter().any(|h| matches!(h, Heard::Notice(n) if n.contains("Couldn’t pin"))));
     engine.shutdown();
 }
 

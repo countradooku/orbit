@@ -22,6 +22,11 @@ pub mod terminal;
 pub mod thread;
 pub mod threads;
 pub mod ui;
+pub mod lifecycle;
+pub mod offline;
+pub mod layout;
+pub mod shortcuts;
+pub mod look;
 
 use nsh_base::{nav_page, nav_stack, theme};
 use nsh_core::element::desktop::window as app_window;
@@ -57,9 +62,13 @@ fn tab_title(tab: Tab) -> &'static str {
 /// The root: pairing until a host is paired, then the host's screens.
 #[component]
 pub fn App() -> impl IntoElement {
+    crate::look::apply();
+    // Before anything else can panic: reports stay on the phone.
+    orbit_mobile::install_crash_reporter(&crate::store::data_folder(), crate::lifecycle::app_facts());
     let store = Store::open();
     provide_context(store);
     listen_for_links(store);
+    crate::lifecycle::follow(store);
     app_window().id("main").content(move || {
         let store = Store::get();
         view()
@@ -106,6 +115,8 @@ fn listen_for_links(store: Store) {
 /// The tabs with pages pushed over them, and the tab bar.
 fn main_view() -> impl IntoElement {
     let store = Store::get();
+    crate::layout::follow(store);
+    crate::shortcuts::bind(store);
     view()
         .flex_1()
         .child(
@@ -140,6 +151,8 @@ fn main_view() -> impl IntoElement {
                             let title = path.rsplit('/').next().unwrap_or(&path).to_owned();
                             simple_page(title, crate::files::file_view(id, path).into_element())
                         }
+                        Route::Outbox => simple_page("Waiting to send", crate::offline::outbox_view().into_element()),
+                        Route::Diagnostics => simple_page("Diagnostics", crate::offline::diagnostics_view().into_element()),
                     };
                     // The user went back natively: drop this page and those above.
                     page.on_dismiss(move || store.truncate(index.get_untracked()))
@@ -147,6 +160,7 @@ fn main_view() -> impl IntoElement {
             )),
         )
         .child(tab_bar())
+        .child(crate::shortcuts::shortcuts_sheet())
 }
 
 fn back_header(title: impl IntoReactive<SharedString>) -> impl IntoElement {
@@ -164,13 +178,26 @@ fn home_page() -> NavPage {
             view()
                 .flex_1()
                 .child(when(is_mobile, connection_strip))
-                .child(dynamic(move || match store.tab.get() {
-                    Tab::Inbox => inbox_view().into_element(),
-                    Tab::Threads => threads_view().into_element(),
-                    Tab::Computers => hosts_view().into_element(),
-                    Tab::More => crate::more::more_view().into_element(),
+                .child(crate::offline::outbox_strip())
+                .child(dynamic(move || {
+                    if store.layout.get().is_split() {
+                        crate::layout::split_home(tab_content).into_element()
+                    } else {
+                        tab_content()
+                    }
                 })),
         )
+}
+
+/// The current tab's screen.
+fn tab_content() -> AnyElement {
+    let store = Store::get();
+    match store.tab.get() {
+        Tab::Inbox => inbox_view().into_element(),
+        Tab::Threads => threads_view().into_element(),
+        Tab::Computers => hosts_view().into_element(),
+        Tab::More => crate::more::more_view().into_element(),
+    }
 }
 
 fn thread_page(id: u64) -> NavPage {
@@ -190,6 +217,7 @@ fn thread_tools(id: u64) -> impl IntoElement {
     let store = Store::get();
     view()
         .flex_row()
+        .flex_wrap()
         .gap_1()
         .px_2()
         .border_b_1()
@@ -340,15 +368,17 @@ fn banner() -> impl IntoElement {
 }
 
 fn snackbar(message: impl Fn() -> String + 'static, undo: Option<Box<dyn Fn()>>) -> impl IntoElement {
-    view()
-        .test_id("snackbar")
-        .flex_row()
+    // iOS: Liquid Glass over the content; elsewhere the inverse surface
+    // Material's snackbar uses.
+    let glass = crate::look::look_for(os()) == crate::look::Look::Hig;
+    let bar = view().test_id("snackbar").accessibility_live_region(|| nsh_core::LiveRegion::Polite);
+    let bar = if glass { crate::look::floating(bar) } else { bar.bg(move || theme().foreground) };
+    bar.flex_row()
         .items_center()
         .gap_2()
         .px_4()
         .py_3()
         .rounded(move || theme().radius)
-        .bg(move || theme().foreground)
-        .child(text(message).flex_1().text_size(px(14.0)).text_color(move || theme().background))
+        .child(text(message).flex_1().text_size(px(14.0)).text_color(move || if glass { theme().foreground } else { theme().background }))
         .child(undo.map(|undo| text_button("Undo", undo)))
 }
