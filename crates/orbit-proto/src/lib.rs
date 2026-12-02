@@ -41,6 +41,7 @@ pub mod telemetry;
 pub mod usage;
 pub mod wire;
 pub mod workflow;
+pub mod outside;
 #[cfg(feature = "json")]
 pub mod workflow_info;
 pub mod workspace;
@@ -75,6 +76,7 @@ pub use telemetry::*;
 pub use usage::*;
 pub use wire::*;
 pub use workflow::*;
+pub use outside::*;
 pub use workspace::*;
 
 /// Bumped on any incompatible wire change. Clients and servers refuse to talk

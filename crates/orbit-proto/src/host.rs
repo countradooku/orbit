@@ -93,6 +93,9 @@ pub enum HostCommand {
     /// Sends `signal` to one of the engine's descendants (never the engine
     /// itself, nor a process outside its tree). Replies `Done`.
     Signal { pid: u32, signal: ProcessSignal },
+    /// Outside agents: their sign-ins and the milestone feed (see
+    /// [`crate::outside`]). Replies [`HostReply::Outside`].
+    Outside(crate::outside::OutsideCommand),
 }
 
 /// What [`HostCommand::Signal`] sends.
@@ -258,6 +261,7 @@ pub enum HostReply {
     /// Sorted: servers of a thread first, then others Orbit started, then
     /// the rest, each by port.
     Servers(Vec<LocalServer>),
+    Outside(crate::outside::OutsideReply),
 }
 
 /// A computer's load, as [`HostCommand::Resources`] reports it.

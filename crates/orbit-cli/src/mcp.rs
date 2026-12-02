@@ -79,7 +79,10 @@ async fn call_tool(ctx: &Ctx, params: &Value) -> Result<Value, (i64, String)> {
     let name = params.get("name").and_then(Value::as_str).ok_or((INVALID_PARAMS, "Missing tool name.".to_owned()))?;
     let spec = spec::tool(name).ok_or_else(|| (INVALID_PARAMS, format!("Unknown tool “{name}”.")))?;
     let outcome = match args::from_tool(spec, params.get("arguments")) {
-        Ok(args) => exec::execute(ctx, spec, &args, &mut std::io::sink()).await,
+        Ok(args) => match signed_in(ctx, spec, &args).await {
+            Ok(()) => exec::execute(ctx, spec, &args, &mut std::io::sink()).await,
+            Err(err) => Err(err),
+        },
         Err(err) => Err(err),
     };
     Ok(match outcome {
@@ -106,6 +109,15 @@ async fn call_tool(ctx: &Ctx, params: &Value) -> Result<Value, (i64, String)> {
             })
         }
     })
+}
+
+/// With a sign-in (`orbit mcp --grant`), checks it with the host before
+/// every call, so a revoked or expired one stops at once, and holds the
+/// call to its level.
+async fn signed_in(ctx: &Ctx, spec: &spec::Spec, args: &Map<String, Value>) -> Result<(), CliError> {
+    let Some(token) = ctx.grant.as_deref() else { return Ok(()) };
+    let grant = crate::outside::check(ctx, token).await?;
+    crate::outside::allowed(grant.level, spec, args).map_err(|why| CliError::new(exit::FAILED, why).hint(format!("Signed in as “{}” at {}.", grant.name, grant.level.label())))
 }
 
 /// Serves MCP on `input`/`output` until `input` closes. Runs tool calls on
@@ -218,7 +230,7 @@ async fn serve_lines(
 }
 
 /// Runs the server on standard input and output.
-pub fn run_stdio(env: crate::conn::Env, global: Map<String, Value>) -> i32 {
+pub fn run_stdio(env: crate::conn::Env, global: Map<String, Value>, grant: Option<String>) -> i32 {
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(e) => {
@@ -226,7 +238,8 @@ pub fn run_stdio(env: crate::conn::Env, global: Map<String, Value>) -> i32 {
             return exit::ERROR;
         }
     };
-    let ctx = Ctx::new(env, global, Origin::Tool);
+    let mut ctx = Ctx::new(env, global, Origin::Tool);
+    ctx.grant = grant.or_else(|| std::env::var("ORBIT_MCP_GRANT").ok()).filter(|g| !g.trim().is_empty());
     // Plain threads for stdio: a blocked console read must never hold up
     // the runtime, and every response is flushed as one line.
     let (line_tx, line_rx) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<String>>();
@@ -286,7 +299,17 @@ fn exe() -> Result<PathBuf, CliError> {
 
 /// The `claude mcp add` arguments.
 pub fn claude_args(exe: &Path) -> Vec<String> {
-    vec!["mcp".into(), "add".into(), "--scope".into(), "user".into(), "orbit".into(), "--".into(), exe.display().to_string(), "mcp".into()]
+    claude_args_with(exe, None)
+}
+
+/// The `claude mcp add` arguments, signed in with `grant` when given.
+pub fn claude_args_with(exe: &Path, grant: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> =
+        vec!["mcp".into(), "add".into(), "--scope".into(), "user".into(), "orbit".into(), "--".into(), exe.display().to_string(), "mcp".into()];
+    if let Some(grant) = grant {
+        args.extend(["--grant".into(), grant.to_owned()]);
+    }
+    args
 }
 
 fn shell_quote(word: &str) -> String {
@@ -315,7 +338,16 @@ fn toml_string(text: &str) -> String {
 
 /// The `[mcp_servers.orbit]` table for Codex.
 pub fn codex_table(exe: &Path) -> String {
-    format!("[mcp_servers.orbit]\ncommand = {}\nargs = [\"mcp\"]\n", toml_string(&exe.display().to_string()))
+    codex_table_with(exe, None)
+}
+
+/// The `[mcp_servers.orbit]` table, signed in with `grant` when given.
+pub fn codex_table_with(exe: &Path, grant: Option<&str>) -> String {
+    let args = match grant {
+        Some(grant) => format!("[\"mcp\", \"--grant\", {}]", toml_string(grant)),
+        None => "[\"mcp\"]".to_owned(),
+    };
+    format!("[mcp_servers.orbit]\ncommand = {}\nargs = {args}\n", toml_string(&exe.display().to_string()))
 }
 
 /// `config` with its `[mcp_servers.orbit]` table replaced by (or appended
@@ -383,12 +415,24 @@ fn apply_claude(args: &[String]) -> Result<String, CliError> {
     Err(CliError::engine(format!("Couldn’t run Claude Code’s `claude` ({last}).")))
 }
 
-pub fn install(client: &str, apply: bool, _json: bool) -> Result<Outcome, CliError> {
+/// `orbit mcp install`. With a level, each agent gets its own sign-in at
+/// that level (revocable in Settings › Outside agents).
+pub async fn install(ctx: &Ctx, client: &str, apply: bool, level: Option<orbit_proto::AgentLevel>) -> Result<Outcome, CliError> {
     let exe = exe()?;
     let mut value = json!({"applied": apply});
     let mut human = String::new();
+    let sign_in = async |name: &str| -> Result<Option<String>, CliError> {
+        match level {
+            Some(level) => Ok(Some(crate::outside::grant(ctx, name, level).await?.1)),
+            None => Ok(None),
+        }
+    };
+    if let Some(level) = level {
+        value["level"] = json!(level.id());
+    }
     if client == "claude" || client == "all" {
-        let args = claude_args(&exe);
+        let grant = sign_in("Claude Code").await?;
+        let args = claude_args_with(&exe, grant.as_deref());
         let line = format!("claude {}", args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "));
         value["claude"] = json!({"command": line});
         if apply {
@@ -400,7 +444,8 @@ pub fn install(client: &str, apply: bool, _json: bool) -> Result<Outcome, CliErr
     }
     if client == "codex" || client == "all" {
         let path = codex_config_path().ok_or_else(|| CliError::engine("Couldn’t find your home folder."))?;
-        let table = codex_table(&exe);
+        let grant = sign_in("Codex").await?;
+        let table = codex_table_with(&exe, grant.as_deref());
         value["codex"] = json!({"config": path.display().to_string(), "table": table});
         if apply {
             apply_codex(&path, &table)?;
@@ -408,6 +453,9 @@ pub fn install(client: &str, apply: bool, _json: bool) -> Result<Outcome, CliErr
         } else {
             human.push_str(&format!("Codex — add to {}:\n\n{table}\n", path.display()));
         }
+    }
+    if let Some(level) = level {
+        human.push_str(&format!("Signed in at {} for 30 days; see and revoke sign-ins with `orbit mcp sign-ins`.\n", level.label()));
     }
     if !apply {
         human.push_str("Or run `orbit mcp install --apply` to do it for you.");
@@ -446,11 +494,20 @@ mod tests {
 
     #[test]
     fn install_prints_by_default() {
-        let out = install("all", false, false).unwrap();
+        let ctx = Ctx::new(crate::conn::Env::default(), Map::new(), Origin::Cli);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let out = runtime.block_on(install(&ctx, "all", false, None)).unwrap();
         let text = out.human.unwrap();
         assert!(text.contains("claude mcp add --scope user orbit --"));
         assert!(text.contains("[mcp_servers.orbit]"));
         assert_eq!(out.value["applied"], false);
+    }
+
+    #[test]
+    fn a_sign_in_rides_in_the_agents_configuration() {
+        let exe = Path::new("/usr/bin/orbit");
+        assert_eq!(claude_args_with(exe, Some("orbit_agt_1")).last().unwrap(), "orbit_agt_1");
+        assert!(codex_table_with(exe, Some("orbit_agt_1")).contains("args = [\"mcp\", \"--grant\", 'orbit_agt_1']"));
     }
 
     #[test]

@@ -49,6 +49,7 @@ mod timeline;
 mod workspaces;
 mod usage;
 mod workflows;
+mod outside;
 mod storage;
 mod processes;
 mod telemetry;

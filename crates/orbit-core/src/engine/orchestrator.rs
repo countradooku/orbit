@@ -207,6 +207,9 @@ pub struct Orchestrator {
     /// Reaches linked machines, when whoever runs the engine installed it
     /// ([`crate::delegate`]).
     pub(crate) delegate: Option<std::sync::Arc<dyn crate::delegate::Delegate>>,
+    /// Outside agents' sign-ins and the milestone feed
+    /// (`engine/outside.rs`).
+    pub(crate) outside: super::outside::OutsideState,
 }
 
 pub type CommandResult = Result<Reply, String>;
@@ -299,6 +302,7 @@ impl Orchestrator {
             telemetry: Default::default(),
             agent_tools: Default::default(),
             delegate: None,
+            outside: Default::default(),
         };
         orchestrator.plugins_start();
         orchestrator
@@ -599,6 +603,7 @@ impl Orchestrator {
     // ── Emission helpers ─────────────────────────────────────────────────
 
     pub(crate) fn emit(&mut self, event: Event) {
+        self.observe_milestones(&event);
         if event.is_durable() {
             match self.store.commit(event.clone()) {
                 Ok(env) => self.bus.publish(env),

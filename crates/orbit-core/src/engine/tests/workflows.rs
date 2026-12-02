@@ -658,3 +658,84 @@ fn forge_steps_comment_and_open_issues_through_the_users_gh() {
         assert!(info.subjects.iter().all(|s| !s.primary), "touched, not the run's subject");
     });
 }
+
+fn outside(r: &mut Rig, command: OutsideCommand) -> Result<OutsideReply, String> {
+    match r.o.handle_command(Command::Host(HostCommand::Outside(command))) {
+        Ok(Reply::Host(HostReply::Outside(reply))) => Ok(reply),
+        Ok(Reply::Done) => Ok(OutsideReply::Grants(Vec::new())),
+        Ok(other) => panic!("{other:?}"),
+        Err(e) => Err(e),
+    }
+}
+
+/// Outside agents: the milestone feed with webhook subscriptions, and
+/// sign-ins with levels that can be revoked.
+#[test]
+fn outside_agents_poll_milestones_get_them_posted_and_sign_in_with_a_level() {
+    run(async || {
+        let flow = "[[step]]\nid = \"ok\"\nask = \"Go?\"\n";
+        let mut r = Rig::new(&[("gate", flow)]);
+        r.o.outside.clock = Some(T0);
+        r.o.outside.sent = Some(Vec::new());
+        // A subscription for workflow milestones only, signed.
+        let Ok(OutsideReply::Subscription(sub)) = outside(
+            &mut r,
+            OutsideCommand::Subscribe { url: "http://localhost:9/hook".into(), secret: "s".into(), kinds: vec!["workflow.".into()], lease_minutes: 600 },
+        ) else {
+            panic!()
+        };
+        assert_eq!(sub.expires_ms, T0 + 60 * MIN, "leases last an hour at most");
+        assert!(outside(&mut r, OutsideCommand::Subscribe { url: "http://example.com".into(), secret: String::new(), kinds: vec![], lease_minutes: 5 }).is_err());
+        // A thread's turn and a workflow question.
+        let started = r.o.handle_command(Command::StartThread(ThreadStart {
+            project: None,
+            config: ThreadConfig::default(),
+            worktree: false,
+            parent: None,
+            title: "Fix it".into(),
+            prompt: Some("hello".into()),
+        }));
+        let Ok(Reply::Thread(thread)) = started else { panic!("{started:?}") };
+        r.until("the turn", |r| r.o.store.thread(thread).is_some_and(|t| t.turns == 1 && !t.status.is_busy())).await;
+        let id = r.start("gate", "");
+        assert!(matches!(status(&r, id), WorkflowStatus::Waiting(_)));
+        let Ok(OutsideReply::Milestones { items, latest }) = outside(&mut r, OutsideCommand::Milestones { after: 0, limit: 0 }) else { panic!() };
+        let kinds: Vec<&str> = items.iter().map(|m| m.kind.as_str()).collect();
+        assert!(kinds.contains(&"thread.created") && kinds.contains(&"turn.finished") && kinds.contains(&"workflow.waiting"), "{kinds:?}");
+        assert_eq!(latest, items.last().unwrap().seq);
+        let finished = items.iter().find(|m| m.kind == "turn.finished").unwrap();
+        assert_eq!((finished.thread, finished.title.as_str()), (Some(thread), "Fix it"));
+        // Polling after the last one seen returns nothing new.
+        let Ok(OutsideReply::Milestones { items: none, .. }) = outside(&mut r, OutsideCommand::Milestones { after: latest, limit: 0 }) else { panic!() };
+        assert!(none.is_empty());
+        // Only the workflow milestone was posted, signed.
+        let sent = r.o.outside.sent.clone().unwrap();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].2.contains("\"workflow.waiting\""));
+        let signature = sent[0].1.iter().find(|(k, _)| k == "x-orbit-signature").unwrap().1.clone();
+        assert_eq!(signature, format!("sha256={}", crate::automations::webhook::sign("s", sent[0].2.as_bytes())));
+        // An ended lease posts nothing more.
+        r.o.outside.clock = Some(T0 + 61 * MIN);
+        r.call(WorkflowCommand::Answer { run: id, answer: "yes".into() }).unwrap();
+        assert_eq!(r.o.outside.sent.as_ref().unwrap().len(), 1);
+
+        // Sign-ins: the token is shown once, checks report the level, a
+        // revoked one stops working.
+        let Ok(OutsideReply::Granted { grant, token }) = outside(&mut r, OutsideCommand::Grant { name: "Codex".into(), level: AgentLevel::Supervised }) else {
+            panic!()
+        };
+        assert!(token.starts_with("orbit_agt_"));
+        let Ok(OutsideReply::Grant(checked)) = outside(&mut r, OutsideCommand::Check { token: token.clone() }) else { panic!() };
+        assert_eq!((checked.level, checked.last_used_ms), (AgentLevel::Supervised, T0 + 61 * MIN));
+        let file = std::fs::read_to_string(r.o.store.dir().join("agent-sign-ins.json")).unwrap();
+        assert!(!file.contains(&token), "only a hash of the token is kept");
+        let Ok(OutsideReply::Grants(list)) = outside(&mut r, OutsideCommand::Grants) else { panic!() };
+        assert_eq!(list.len(), 1);
+        outside(&mut r, OutsideCommand::Revoke { id: grant.id.clone() }).unwrap();
+        assert!(outside(&mut r, OutsideCommand::Check { token: token.clone() }).unwrap_err().contains("revoked"));
+        // Sign-ins expire after 30 days.
+        let Ok(OutsideReply::Granted { token, .. }) = outside(&mut r, OutsideCommand::Grant { name: String::new(), level: AgentLevel::ReadOnly }) else { panic!() };
+        r.o.outside.clock = Some(T0 + 61 * MIN + 31 * 24 * 60 * MIN);
+        assert!(outside(&mut r, OutsideCommand::Check { token }).unwrap_err().contains("expired"));
+    });
+}

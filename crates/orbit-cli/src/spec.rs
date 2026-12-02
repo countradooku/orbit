@@ -147,6 +147,7 @@ pub const MODES: &[&str] = &["build", "plan"];
 pub const ACCESS: &[&str] = &["readonly", "ask", "auto-edit", "auto", "full"];
 pub const SHELLS: &[&str] = &["bash", "zsh", "fish", "powershell", "elvish"];
 pub const CLIENTS: &[&str] = &["claude", "codex", "all"];
+pub const AGENT_LEVELS: &[&str] = &["read-only", "supervised", "full"];
 pub const TASKS: &[&str] = &["title", "commit", "pr", "custom", "branch"];
 pub const PR_FILTERS: &[&str] = &["open", "mine", "merged", "closed"];
 pub const MERGE_METHODS: &[&str] = &["squash", "merge", "rebase"];
@@ -1304,7 +1305,66 @@ pub static SPECS: &[Spec] = &[
                   worktrees, send messages, wait and read results. Inside an Orbit thread (ORBIT_THREAD, or \
                   ORBIT_PARENT_THREAD) the threads it starts are linked to that thread.",
         connects: false,
-        ..spec(&["mcp"], "Run the MCP server on standard input and output", &[])
+        ..spec(
+            &["mcp"],
+            "Run the MCP server on standard input and output",
+            &[arg("grant", Kind::Str, "An outside agent's sign-in (from `orbit mcp install --level`): its calls are held to its level. Also ORBIT_MCP_GRANT.")],
+        )
+    },
+    Spec {
+        details: "Outside agents signed in with `orbit mcp install --level`: their app, level (read only, supervised, \
+                  full access), when they were last used and when the sign-in expires (after 30 days).",
+        ..spec(&["mcp", "sign-ins"], "List outside agents' sign-ins", &[])
+    },
+    Spec {
+        details: "Ends an outside agent's sign-in at once: its next call is refused.",
+        ..spec(&["mcp", "revoke"], "Revoke an outside agent's sign-in", &[pos("id", Kind::Str, "The sign-in's id (agt_…).")])
+    },
+    // ── The milestone feed for outside agents ───────────────────────────
+    Spec {
+        details: "The host's latest milestones (it keeps 1,000): turns that finished or failed, approvals and questions \
+                  waiting, threads created, workflow runs that need you or ended. Poll with --after set to the last \
+                  `seq` seen; --follow keeps printing new ones.",
+        tool: read("milestones", "Recent milestones"),
+        examples: &["orbit events list --after 120 --kind turn.,workflow.waiting", "orbit events list --follow"],
+        ..spec(
+            &["events", "list"],
+            "List the host's latest milestones",
+            &[
+                arg("after", Kind::Int, "Only milestones after this seq."),
+                arg("kind", Kind::Str, "Only these kinds, separated by commas; `turn.` matches every turn milestone."),
+                arg("limit", Kind::Int, "At most this many (0 for all)."),
+                arg("follow", Kind::Flag, "Keep printing new milestones (not for tools).").cli(),
+            ],
+        )
+    },
+    Spec {
+        details: "Posts each milestone as JSON to the address until the lease ends (at most an hour; renew it with \
+                  --renew). https:// only, or http:// to this computer. With --secret each POST carries \
+                  X-Orbit-Signature: sha256=<HMAC of the body>.",
+        tool: write("subscribe_milestones", "Subscribe a webhook to milestones"),
+        examples: &["orbit events subscribe https://bot.example.com/orbit --kind workflow. --secret s3cret --lease 1h"],
+        ..spec(
+            &["events", "subscribe"],
+            "Post milestones to a webhook",
+            &[
+                opt_pos("url", Kind::Str, "Where to post."),
+                arg("kind", Kind::Str, "Only these kinds, separated by commas."),
+                arg("secret", Kind::Str, "Signs each post."),
+                arg("lease", Kind::Str, "How long, up to 1h.").default("1h"),
+                arg("renew", Kind::Str, "Extend this subscription's lease instead (sub_…)."),
+            ],
+        )
+    },
+    Spec {
+        details: "Stops posting milestones to a subscription's address.",
+        tool: write("unsubscribe_milestones", "End a milestone subscription"),
+        ..spec(&["events", "unsubscribe"], "End a milestone subscription", &[pos("id", Kind::Str, "The subscription (sub_…).")])
+    },
+    Spec {
+        details: "The webhooks milestones are posted to, with their leases and failed posts.",
+        tool: read("milestone_subscriptions", "Milestone subscriptions"),
+        ..spec(&["events", "subscriptions"], "List milestone subscriptions", &[])
     },
     Spec {
         details: "Prints the commands that register `orbit mcp` with Claude Code and Codex. --apply runs `claude mcp add` and \
@@ -1317,6 +1377,7 @@ pub static SPECS: &[Spec] = &[
             &[
                 arg("client", Kind::Choice(CLIENTS), "Which agent.").default("all"),
                 arg("apply", Kind::Flag, "Change the agents' configuration instead of printing it."),
+                arg("level", Kind::Choice(AGENT_LEVELS), "Sign the agent in at this level (needs Orbit running); without it the agent runs unrestricted, as any program of yours."),
             ],
         )
     },
@@ -1539,10 +1600,10 @@ mod tests {
     fn every_automation_command_is_an_mcp_tool() {
         let commands: Vec<&Spec> = SPECS.iter().filter(|s| s.path.first() == Some(&"automation")).collect();
         let names: Vec<&str> = commands.iter().map(|s| s.path[1]).collect();
-        assert_eq!(names, ["list", "show", "create", "run", "pause", "resume", "delete", "history", "deliveries", "rotate-hook"]);
+        assert_eq!(names, ["list", "show", "create", "run", "pause", "resume", "delete", "history", "deliveries", "delivery", "rotate-hook"]);
         for spec in commands {
             let tool = spec.tool.as_ref().unwrap_or_else(|| panic!("{} has no tool", spec.name()));
-            assert_eq!(tool.read_only, matches!(spec.path[1], "list" | "show" | "history" | "deliveries"), "{}", spec.name());
+            assert_eq!(tool.read_only, matches!(spec.path[1], "list" | "show" | "history" | "deliveries" | "delivery"), "{}", spec.name());
             assert_eq!(tool.destructive, spec.path[1] == "delete");
         }
         let create = find(&["automation", "create"]).unwrap();

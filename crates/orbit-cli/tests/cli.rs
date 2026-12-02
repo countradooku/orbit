@@ -852,3 +852,53 @@ fn plugins_are_started_checked_installed_approved_and_removed() {
     assert_eq!(e["code"], "not_found");
     assert!(h.json("plugin install https://example.invalid/x", 2)["message"].as_str().unwrap().contains("--commit"));
 }
+
+#[test]
+fn a_signed_in_agent_is_held_to_its_level_until_revoked_and_reads_the_feed() {
+    let h = Harness::new();
+    h.json("new hello", 0);
+    let granted = h.engine.call(Command::Host(HostCommand::Outside(OutsideCommand::Grant { name: "Codex".into(), level: AgentLevel::ReadOnly })));
+    let Ok(Reply::Host(HostReply::Outside(OutsideReply::Granted { grant, token }))) = granted.recv().unwrap() else { panic!() };
+    let listed = h.json("mcp sign-ins", 0);
+    assert_eq!(listed[0]["level"], "read-only");
+    assert_eq!(listed[0]["name"], "Codex");
+    let env = h.env();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let local = tokio::task::LocalSet::new();
+    let id = grant.id.clone();
+    let engine = h.engine.clone();
+    let revoke = move || {
+        let done = engine.call(Command::Host(HostCommand::Outside(OutsideCommand::Revoke { id: id.clone() }))).recv().unwrap();
+        assert!(done.is_ok());
+    };
+    local.block_on(&rt, async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let mut ctx = orbit_cli::exec::Ctx::new(env, Default::default(), orbit_cli::exec::Origin::Tool);
+        ctx.grant = Some(token);
+        tokio::task::spawn_local(orbit_cli::mcp::serve(ctx, server_read, server_write));
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut lines = tokio::io::BufReader::new(client_read).lines();
+        let mut call = async |id: u32, name: &str, arguments: Value| -> Value {
+            let message = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+            client_write.write_all(format!("{message}\n").as_bytes()).await.unwrap();
+            let reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            reply["result"].clone()
+        };
+        let read = call(1, "list_threads", json!({})).await;
+        assert_eq!(read["isError"], false, "{read}");
+        let refused = call(2, "start_thread", json!({"prompt": "go"})).await;
+        assert_eq!(refused["isError"], true);
+        assert!(refused["content"][0]["text"].as_str().unwrap().contains("read only"), "{refused}");
+        // The feed: the thread made above and its turn.
+        let feed = call(3, "milestones", json!({"kind": "thread."})).await;
+        assert_eq!(feed["structuredContent"]["milestones"][0]["kind"], "thread.created", "{feed}");
+        // Revoked: the next call is refused.
+        revoke();
+        let gone = call(4, "list_threads", json!({})).await;
+        assert_eq!(gone["isError"], true);
+        assert!(gone["content"][0]["text"].as_str().unwrap().contains("revoked"), "{gone}");
+    });
+    assert_eq!(h.json("mcp sign-ins", 0), json!([]));
+}

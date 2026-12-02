@@ -377,6 +377,10 @@ async fn connection(
                         HostCommand::Signal { .. } if from_device => {
                             Some(Err("Processes are stopped on that computer itself.".into()))
                         }
+                        // Outside agents are signed in at the computer itself.
+                        HostCommand::Outside(OutsideCommand::Grant { .. }) if from_device => {
+                            Some(Err("Outside agents are signed in on that computer itself.".into()))
+                        }
                         HostCommand::Share(share) => Some(match control.share() {
                             Some(sharing) => sharing.command(share.clone()).map(|s| Reply::Host(HostReply::Share(s))),
                             None => Err("This host doesn’t share.".into()),

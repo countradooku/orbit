@@ -209,6 +209,7 @@ impl Orchestrator {
                 Ok(Reply::Done)
             }
             HostCommand::Ping => Ok(Reply::Done),
+            HostCommand::Outside(command) => self.outside_command(command),
             HostCommand::Resources => {
                 let working = self.store.threads().filter(|t| t.status.is_busy()).count() as u32;
                 Ok(Reply::Host(HostReply::Resources(HostResources { working, ..crate::resources::sample() })))
