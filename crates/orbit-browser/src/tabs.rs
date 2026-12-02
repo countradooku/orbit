@@ -40,6 +40,10 @@ pub struct BrowserTabs {
     servers: Vec<ServerOffer>,
     recent: Vec<Url>,
     offer_x11: bool,
+    /// Shown as a mini player: the shown tab only, compact, no strip.
+    compact: bool,
+    /// Whether the strip offers a window of its own (not in that window).
+    pops_out: bool,
 }
 
 struct Tab {
@@ -70,6 +74,8 @@ impl BrowserTabs {
             servers: Vec::new(),
             recent: Vec::new(),
             offer_x11: false,
+            compact: false,
+            pops_out: true,
         };
         let tab = this.make_tab(window, cx);
         this.tabs.push(tab);
@@ -368,6 +374,32 @@ impl BrowserTabs {
         }
     }
 
+    /// Shows the tabs as a mini player: the shown tab compact, without the
+    /// strip (see [`BrowserView::set_compact`]).
+    pub fn set_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
+        self.compact = compact;
+        for tab in &self.tabs {
+            tab.view.update(cx, |view, cx| view.set_compact(compact, cx));
+        }
+        cx.notify();
+    }
+
+    /// Offers (or not) Open in a window and Picture in picture.
+    pub fn set_pops_out(&mut self, pops_out: bool, cx: &mut Context<Self>) {
+        self.pops_out = pops_out;
+        cx.notify();
+    }
+
+    /// The shown tab's title, or its address.
+    pub fn label(&self, cx: &App) -> SharedString {
+        let view = self.active().read(cx);
+        match (view.title(), view.url()) {
+            (Some(title), _) => title.clone(),
+            (None, Some(url)) => host_label(url).into(),
+            (None, None) => "Preview".into(),
+        }
+    }
+
     /// Every tab's annotation note field, for an owner that adds dictation to them.
     pub fn annotation_notes(&self, cx: &App) -> Vec<Entity<gpui_kit::component::input::InputState>> {
         self.tabs.iter().map(|t| t.view.read(cx).annotation_note().clone()).collect()
@@ -486,6 +518,23 @@ impl BrowserTabs {
                         this.new_tab(None, window, cx);
                     })),
             )
+            .child(div().flex_1())
+            .when(self.pops_out, |strip| strip.child(
+                Button::new("browser-pop-out")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ExternalLink)
+                    .tooltip("Open the preview in its own window")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::PopOut { floating: false }))),
+            ))
+            .when(self.pops_out, |strip| strip.child(
+                Button::new("browser-picture-in-picture")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::PictureInPicture2)
+                    .tooltip("Picture in picture: a small window above the others")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::PopOut { floating: true }))),
+            ))
     }
 }
 
@@ -495,7 +544,7 @@ impl Render for BrowserTabs {
             .id("browser-tabs")
             .size_full()
             .bg(cx.theme().background)
-            .child(self.render_strip(cx))
+            .when(!self.compact, |tabs| tabs.child(self.render_strip(cx)))
             .child(div().flex_1().min_h_0().w_full().child(self.active().clone()))
     }
 }
@@ -505,6 +554,28 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
 
     use super::{BrowserTabs, MAX_TABS};
+
+    #[gpui_kit::test]
+    fn a_mini_player_shows_the_tab_compact_and_a_freeform_size_comes_back(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| cx.new(|cx| BrowserTabs::new(window, cx))).unwrap()
+        });
+        window
+            .update(cx, |tabs, _, cx| {
+                assert_eq!(tabs.label(cx).as_ref(), "Preview");
+                let view = tabs.active().clone();
+                view.update(cx, |view, cx| view.set_viewport(crate::Viewport::custom(800, 600), cx));
+                tabs.set_compact(true, cx);
+                assert!(view.read(cx).is_compact());
+                // A page laid out at a set size keeps it, scaled down.
+                assert_eq!(view.read(cx).viewport(), crate::Viewport::custom(800, 600));
+                tabs.set_compact(false, cx);
+                assert!(!view.read(cx).is_compact());
+                assert_eq!(view.read(cx).viewport(), crate::Viewport::custom(800, 600));
+            })
+            .unwrap();
+    }
 
     #[gpui_kit::test]
     fn tabs_open_close_and_cycle(cx: &mut TestAppContext) {

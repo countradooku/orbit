@@ -107,6 +107,9 @@ pub struct Workspace {
     tiles: Vec<ThreadId>,
     /// The threads last told they are on screen ([`Self::sync_shown_threads`]).
     shown_threads: Vec<ThreadId>,
+    /// The thread whose preview plays on in the corner (the mini player)
+    /// since it left the screen with its preview open.
+    mini_player: Option<ThreadId>,
     /// Tiles from least to most recently focused, to pick one to replace.
     tile_recency: Vec<ThreadId>,
     /// Tiles closed, for Reopen closed view.
@@ -287,6 +290,7 @@ impl Workspace {
             threads: Vec::new(),
             tiles: Vec::new(),
             shown_threads: Vec::new(),
+            mini_player: None,
             tile_recency: Vec::new(),
             closed_views: Default::default(),
             maximized: false,
@@ -835,13 +839,115 @@ impl Workspace {
         if visible == self.shown_threads {
             return;
         }
+        let left: Vec<ThreadId> = self.shown_threads.iter().filter(|t| !visible.contains(t)).copied().collect();
         self.shown_threads = visible.clone();
+        // A thread that leaves the screen with its preview open plays on in
+        // the corner (one at a time); coming back ends that.
+        let before = self.mini_player;
+        if self.mini_player.is_some_and(|t| visible.contains(&t)) {
+            self.mini_player = None;
+        }
+        if prefs::get(cx).preview.mini_player
+            && let Some(id) = left.into_iter().find(|t| self.view(*t).is_some_and(|v| v.read(cx).wants_mini_player(cx)))
+        {
+            self.mini_player = Some(id);
+        }
+        let mini = self.mini_player;
+        let changed = before != mini;
         let views: Vec<(ThreadId, Entity<ThreadView>)> = self.threads.clone();
         window.defer(cx, move |_, cx| {
             for (id, view) in views {
-                view.update(cx, |view, cx| view.set_shown(visible.contains(&id), cx));
+                view.update(cx, |view, cx| {
+                    if changed {
+                        view.set_mini_player(mini == Some(id), cx);
+                    }
+                    view.set_shown(visible.contains(&id), cx);
+                });
             }
         });
+    }
+
+    /// Closes the mini player; the thread's preview is hidden as usual.
+    fn close_mini_player(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.mini_player.take()
+            && let Some(view) = self.view(id).cloned()
+        {
+            view.update(cx, |view, cx| view.set_mini_player(false, cx));
+        }
+        cx.notify();
+    }
+
+    /// The mini player: the preview of a thread that left the screen, small
+    /// in the corner, with its title, Back to the thread, Pop out and Close.
+    fn render_mini_player(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = self.mini_player?;
+        let view = self.view(id)?.clone();
+        let tabs = view.read(cx).mini_player()?.clone();
+        let theme = cx.theme();
+        let title = tabs.read(cx).label(cx);
+        let header = h_flex()
+            .flex_none()
+            .w_full()
+            .gap_1()
+            .pl_2()
+            .pr_1()
+            .py_0p5()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(Icon::new(IconName::Globe).xsmall().text_color(theme.muted_foreground))
+            .child(div().flex_1().min_w_0().text_xs().truncate().child(title))
+            .child(
+                Button::new("mini-player-back")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::assets::IconName::Maximize2)
+                    .tooltip("Back to the thread")
+                    .on_click(cx.listener(move |this, _, window, cx| this.navigate(Route::Thread(id), window, cx))),
+            )
+            .child(
+                Button::new("mini-player-pop-out")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::assets::IconName::PictureInPicture2)
+                    .tooltip("Picture in picture")
+                    .on_click(cx.listener({
+                        let view = view.clone();
+                        move |this, _, window, cx| {
+                            this.close_mini_player(cx);
+                            view.update(cx, |view, cx| view.pop_out_browser(true, window, cx));
+                        }
+                    })),
+            )
+            .child(
+                Button::new("mini-player-close")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .tooltip("Close the mini player")
+                    .on_click(cx.listener(|this, _, _, cx| this.close_mini_player(cx))),
+            );
+        Some(
+            div()
+                .absolute()
+                .right_4()
+                .bottom_4()
+                .w(px(MINI_PLAYER.0))
+                .h(px(MINI_PLAYER.1))
+                .child(
+                    v_flex()
+                        .id("mini-player")
+                        .size_full()
+                        .overflow_hidden()
+                        .rounded(theme.radius_lg)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .shadow_lg()
+                        .child(header)
+                        .child(div().flex_1().min_h_0().child(tabs)),
+                )
+                .into_any_element(),
+        )
     }
 
     fn view(&self, id: ThreadId) -> Option<&Entity<ThreadView>> {
@@ -2031,9 +2137,13 @@ impl Render for Workspace {
             .relative()
             .child(self.render_title_bar(cx))
             .child(body)
+            .children(self.render_mini_player(cx))
             .children(crate::voice::floating_pill(cx))
     }
 }
+
+/// The mini player's size.
+const MINI_PLAYER: (f32, f32) = (360., 240.);
 
 // ── Quitting ─────────────────────────────────────────────────────────────
 

@@ -164,6 +164,9 @@ pub struct PreviewPrefs {
     /// Addresses opened in the preview lately, newest first (at most
     /// [`MAX_HISTORY`]), offered on its empty page.
     pub history: Vec<String>,
+    /// Whether a thread's open preview plays on in a corner of the window
+    /// (the mini player) while another view is on screen.
+    pub mini_player: bool,
 }
 
 impl Default for PreviewPrefs {
@@ -177,6 +180,7 @@ impl Default for PreviewPrefs {
             landscape: false,
             freeform: DEFAULT_FREEFORM.to_owned(),
             history: Vec::new(),
+            mini_player: true,
         }
     }
 }
@@ -354,6 +358,15 @@ fn page_items() -> Vec<SettingItem> {
         SettingItem::new("Viewport", viewport)
             .description("The screen new preview pages are laid out for: the panel, a phone, tablet or laptop, or a freeform size you drag by the page’s edges.")
             .keywords(["browser", "preview", "device", "mobile", "phone", "tablet", "responsive", "freeform"]),
+        SettingItem::new(
+            "Mini player",
+            SettingField::switch(
+                |cx| crate::prefs::get(cx).preview.mini_player,
+                |on: bool, cx| crate::prefs::update(cx, |p| p.preview.mini_player = on),
+            ),
+        )
+        .description("When you leave a thread with its preview open, the page plays on in a corner of the window, with Back to the thread.")
+        .keywords(["browser", "preview", "mini player", "picture in picture", "floating"]),
         SettingItem::new("Freeform size", freeform)
             .description("The size a freeform viewport starts at, in CSS pixels, such as 1024x768 (200 to 4096 on each side).")
             .keywords(["browser", "preview", "freeform", "viewport", "size", "custom"]),

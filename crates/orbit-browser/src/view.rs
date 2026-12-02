@@ -68,6 +68,10 @@ pub enum BrowserEvent {
     /// The user removed this address from the recently opened ones
     /// ([`BrowserView::set_recent_urls`]).
     ForgetRecent(Url),
+    /// [`BrowserTabs`](crate::BrowserTabs): the user asked to move the
+    /// preview to a window of its own (`floating`: a small one that stays
+    /// above other windows, picture-in-picture).
+    PopOut { floating: bool },
 }
 
 /// A local server the empty page offers: its address, who runs it, and
@@ -193,6 +197,11 @@ pub struct BrowserView {
     drawing: Option<crate::annotate::Mark>,
     note: Entity<InputState>,
     annotation_pending: Option<(Vec<crate::annotate::Mark>, (f32, f32), String)>,
+    /// Shown small (a mini player): no toolbar, and a page that fills the
+    /// panel keeps the size it had, scaled down to fit.
+    compact: bool,
+    /// The viewport the page had before it was shown compact.
+    compact_viewport: Option<Viewport>,
     /// When the screen recording being made started.
     recording_since: Option<std::time::Instant>,
     /// Repaints the recording's elapsed time each second.
@@ -265,6 +274,8 @@ impl BrowserView {
             drawing: None,
             note,
             annotation_pending: None,
+            compact: false,
+            compact_viewport: None,
             recording_since: None,
             _recording_clock: Task::ready(()),
             _engine_events: Task::ready(()),
@@ -506,6 +517,31 @@ impl BrowserView {
         if let Some(url) = &self.url {
             cx.open_url(url.as_str());
         }
+    }
+
+    /// Shows the view small, as a mini player: no toolbar, and a page that
+    /// fills the panel keeps its size, scaled down (Chrome; a system web view
+    /// lays the page out at the small size).
+    pub fn set_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
+        if self.compact == compact {
+            return;
+        }
+        self.compact = compact;
+        if compact {
+            let size = self.content_bounds.get().size;
+            let (width, height) = (f32::from(size.width) as u32, f32::from(size.height) as u32);
+            if self.viewport == Viewport::Fill && width > 0 && height > 0 {
+                self.compact_viewport = Some(self.viewport);
+                self.set_viewport(Viewport::custom(width, height), cx);
+            }
+        } else if let Some(viewport) = self.compact_viewport.take() {
+            self.set_viewport(viewport, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn is_compact(&self) -> bool {
+        self.compact
     }
 
     /// The annotation note's field, for an owner that adds dictation to it.
@@ -1751,7 +1787,9 @@ impl BrowserView {
                         canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| {}).absolute().size_full()
                     })
                     .child(if engine.emulates() { engine.page() } else { self.device_box(engine.page(), cx) })
-                    .when_some(self.render_freeform_handles(cx), |page, handles| page.child(handles))
+                    .when_some(self.render_freeform_handles(cx).filter(|_| !self.compact), |page, handles| {
+                        page.child(handles)
+                    })
                     .when(self.annotating, |page| page.child(self.render_annotation(cx)))
                     .when(self.capture_mode != CaptureMode::None, |page| {
                         page.child(self.render_capture_hint(cx))
@@ -2093,8 +2131,8 @@ impl Render for BrowserView {
             .on_action(cx.listener(|this, _: &ZoomInPage, _, cx| this.set_zoom(step_zoom(this.zoom, true), cx)))
             .on_action(cx.listener(|this, _: &ZoomOutPage, _, cx| this.set_zoom(step_zoom(this.zoom, false), cx)))
             .on_action(cx.listener(|this, _: &ResetPageZoom, _, cx| this.set_zoom(1., cx)))
-            .child(self.render_toolbar(cx))
-            .when(self.find_open, |view| view.child(self.render_find_bar(cx)))
+            .when(!self.compact, |view| view.child(self.render_toolbar(cx)))
+            .when(self.find_open && !self.compact, |view| view.child(self.render_find_bar(cx)))
             .child(div().relative().flex_1().min_h_0().w_full().child(self.render_content(cx)))
     }
 }

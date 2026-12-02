@@ -20,6 +20,7 @@ mod approvals;
 mod attachments;
 mod banners;
 pub(crate) mod browser;
+pub(crate) mod preview_window;
 pub(crate) mod edits;
 mod file_links;
 mod find;
@@ -247,6 +248,11 @@ pub struct ThreadView {
     side: Entity<side::SidePanel>,
     /// Releases a hidden page after a while.
     browser_suspend: Task<()>,
+    /// The preview shows as the shell's mini player while this thread is
+    /// off screen.
+    browser_mini: bool,
+    /// Preview windows popped out of this thread.
+    preview_windows: Vec<WeakEntity<preview_window::PreviewWindow>>,
     /// The local servers the preview last found, and the task looking.
     servers: Vec<LocalServer>,
     servers_poll: Task<()>,
@@ -416,6 +422,8 @@ impl ThreadView {
             panels,
             side,
             browser_suspend: Task::ready(()),
+            browser_mini: false,
+            preview_windows: Vec::new(),
             servers: Vec::new(),
             servers_poll: Task::ready(()),
             ship: None,
@@ -623,6 +631,7 @@ impl ThreadView {
                     let recent = browser::forget_visit(url, cx);
                     tabs.update(cx, |b, cx| b.set_recent_urls(recent, cx));
                 }
+                BrowserEvent::PopOut { floating } => this.pop_out_browser(*floating, window, cx),
                 BrowserEvent::SwitchToX11 => crate::display::switch_to_x11(window, cx),
                 // A picked element or a screenshot: context for the next message.
                 BrowserEvent::Captured(capture) => {
@@ -676,11 +685,59 @@ impl ThreadView {
         }
     }
 
+    /// Moves the preview's tabs to a window of their own (`floating`: a
+    /// small picture-in-picture window above the others) and closes the panel.
+    pub fn pop_out_browser(&mut self, floating: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tabs) = self.browser.clone() else { return };
+        let (urls, active) = {
+            let tabs = tabs.read(cx);
+            let all = tabs.urls(cx);
+            let active = all.iter().take(tabs.active_index()).filter(|u| u.is_some()).count();
+            (all.into_iter().flatten().collect::<Vec<_>>(), active)
+        };
+        if urls.is_empty() {
+            return;
+        }
+        let title = self.app.read(cx).state().threads.get(&self.id).map(|t| t.title.clone()).unwrap_or_default();
+        let opened = preview_window::open(self.id, &title, urls, active, floating, window.window_handle(), cx);
+        if let Some(view) = opened {
+            self.preview_windows.retain(|w| w.upgrade().is_some());
+            self.preview_windows.push(view.downgrade());
+            self.set_browser_open(false, window, cx);
+            tabs.update(cx, |b, cx| b.suspend(cx));
+        }
+    }
+
+    /// Whether the preview would play on as a mini player once this thread
+    /// leaves the screen: its panel is open on a page.
+    pub fn wants_mini_player(&self, cx: &App) -> bool {
+        self.browser_open && self.browser.as_ref().is_some_and(|b| b.read(cx).url(cx).is_some())
+    }
+
+    /// Shows the preview as the shell's mini player (small, no toolbar)
+    /// while this thread is off screen, or stops.
+    pub fn set_mini_player(&mut self, mini: bool, cx: &mut Context<Self>) {
+        if self.browser_mini == mini {
+            return;
+        }
+        self.browser_mini = mini;
+        if let Some(browser) = &self.browser {
+            browser.update(cx, |b, cx| b.set_compact(mini, cx));
+        }
+        self.sync_browser_visibility(cx);
+        cx.notify();
+    }
+
+    /// The preview's tabs while they are the mini player.
+    pub fn mini_player(&self) -> Option<&Entity<BrowserTabs>> {
+        self.browser.as_ref().filter(|_| self.browser_mini)
+    }
+
     /// Shows the page while the panel is open on screen; a hidden page is
     /// released after [`browser::SUSPEND_AFTER`].
     fn sync_browser_visibility(&mut self, cx: &mut Context<Self>) {
         let Some(browser) = self.browser.clone() else { return };
-        let visible = self.shown && self.browser_open;
+        let visible = (self.shown && self.browser_open) || self.browser_mini;
         browser.update(cx, |b, cx| b.set_visible(visible, cx));
         self.browser_suspend = if visible || browser.read(cx).is_suspended(cx) {
             Task::ready(())
@@ -688,7 +745,7 @@ impl ThreadView {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(browser::SUSPEND_AFTER).await;
                 let _ = this.update(cx, |this, cx| {
-                    if !(this.shown && this.browser_open)
+                    if !(this.shown && this.browser_open || this.browser_mini)
                         && let Some(browser) = &this.browser
                     {
                         browser.update(cx, |b, cx| b.suspend(cx));
