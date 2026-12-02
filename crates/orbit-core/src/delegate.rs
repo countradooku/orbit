@@ -12,7 +12,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use orbit_proto::{Item, Thread, ThreadConfig};
+use orbit_proto::{Continuation, Item, Thread, ThreadConfig};
 
 /// A task for a linked machine: a new thread there, sent `prompt`.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,4 +54,12 @@ pub trait Delegate: Send + Sync {
     fn start_task(&self, task: DelegateTask) -> DelegateFuture<DelegateReply>;
     /// Reads one of the machine's threads with its timeline.
     fn read_thread(&self, machine: &str, thread: &str) -> DelegateFuture<LinkedThread>;
+    /// Hands a thread over to the machine
+    /// ([`orbit_proto::HostCommand::ReceiveContinuation`]); `thread` in the
+    /// reply is the new thread there.
+    fn continue_thread(&self, machine: &str, continuation: Continuation) -> DelegateFuture<DelegateReply> {
+        let _ = continuation;
+        let machine = machine.to_owned();
+        Box::pin(async move { Err(format!("Threads can't continue on {machine} from here.")) })
+    }
 }

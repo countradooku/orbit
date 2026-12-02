@@ -250,7 +250,9 @@ impl Orchestrator {
                 super::agent_tools::save_linked(&dir, &machines)?;
                 Ok(self.linked_reply())
             }
-            HostCommand::LinkedThread { .. } => Err("Reading another machine's thread is handled elsewhere.".into()),
+            HostCommand::LinkedThread { .. } | HostCommand::ContinueElsewhere { .. } | HostCommand::ReceiveContinuation(_) => {
+                Err("That is handled elsewhere.".into())
+            }
             HostCommand::Resources => {
                 let working = self.store.threads().filter(|t| t.status.is_busy()).count() as u32;
                 Ok(Reply::Host(HostReply::Resources(HostResources { working, ..crate::resources::sample() })))

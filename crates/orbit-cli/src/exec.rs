@@ -389,7 +389,33 @@ async fn run(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Value>, out
         ["usage"] | ["usage", _] => crate::usage::run(ctx, conn, spec.path, args).await,
         ["plugin", _] => crate::plugin::run(ctx, conn, spec.path, args).await,
         ["policy", "show"] => crate::policy::show(conn).await,
-        ["tell" | "attach" | "render" | "secret" | "link-machine"] => agent_tool(ctx, conn, spec, args, thread_arg("thread")?).await,
+        ["tell" | "attach" | "render" | "secret" | "link-machine" | "continue-elsewhere"] => {
+            agent_tool(ctx, conn, spec, args, thread_arg("thread")?).await
+        }
+        ["move"] => {
+            let thread = thread_arg("thread")?;
+            let machine = s(args, "to").unwrap_or_default().to_owned();
+            let reply = conn.call(Command::Host(HostCommand::ContinueElsewhere { thread, machine: machine.clone() })).await?;
+            let there = match reply {
+                Reply::Text(id) => id,
+                _ => String::new(),
+            };
+            Ok(Outcome::ok(
+                json!({"thread": thread.to_string(), "machine": machine, "continued_as": there}),
+                format!("{thread} continues on {machine} as {there}. This one is settled."),
+            ))
+        }
+        ["linked"] => {
+            let Reply::Host(HostReply::Linked(list)) = conn.call(Command::Host(HostCommand::Linked)).await? else {
+                return Err(CliError::engine("Unexpected reply."));
+            };
+            let human = if list.is_empty() {
+                "No machine is linked. Link one in Settings › Hosts, or let an agent ask (`orbit link-machine`).".to_owned()
+            } else {
+                list.iter().map(|m| format!("{:<16} {}", m.name, m.address)).collect::<Vec<_>>().join("\n")
+            };
+            Ok(Outcome::ok(json!(list.iter().map(|m| json!({"name": m.name, "address": m.address, "linked_ms": m.linked_ms})).collect::<Vec<_>>()), human))
+        }
         ["theme", _] => crate::policy::theme(conn, spec.path, args).await,
         ["terminal", "read"] => {
             let raw = s(args, "terminal").unwrap_or_default();
@@ -1334,9 +1360,17 @@ async fn agent_tool(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Valu
             machine: s(args, "machine").unwrap_or_default().to_owned(),
             reason: s(args, "why").unwrap_or_default().to_owned(),
         },
+        ["continue-elsewhere"] => AgentToolCommand::ProposeContinue {
+            thread,
+            machine: s(args, "machine").unwrap_or_default().to_owned(),
+            reason: s(args, "why").unwrap_or_default().to_owned(),
+        },
         _ => return Err(CliError::usage("Not an agent tool.")),
     };
-    let waits = matches!(command, AgentToolCommand::RequestSecret { .. } | AgentToolCommand::RequestLink { .. });
+    let waits = matches!(
+        command,
+        AgentToolCommand::RequestSecret { .. } | AgentToolCommand::RequestLink { .. } | AgentToolCommand::ProposeContinue { .. }
+    );
     let call = conn.call(Command::AgentTool(command));
     let reply = if waits {
         match duration(s(args, "timeout").unwrap_or("10m"))? {
@@ -1351,6 +1385,7 @@ async fn agent_tool(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Valu
     Ok(match (spec.path, reply) {
         (["secret"], Reply::Text(value)) => Outcome::ok(json!({"thread": thread.to_string(), "value": value}), value),
         (["link-machine"], Reply::Text(text)) => Outcome::ok(json!({"thread": thread.to_string(), "linked": text}), text),
+        (["continue-elsewhere"], Reply::Text(text)) => Outcome::ok(json!({"thread": thread.to_string(), "agreed": true, "next": text}), text),
         _ => Outcome::ok(json!({"thread": thread.to_string(), "sent": true}), format!("Shown in {thread}")),
     })
 }

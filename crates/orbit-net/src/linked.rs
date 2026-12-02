@@ -212,6 +212,18 @@ impl Delegate for LinkedMachines {
         })
     }
 
+    fn continue_thread(&self, machine: &str, continuation: Continuation) -> DelegateFuture<DelegateReply> {
+        let machine = self.machine(machine);
+        Box::pin(async move {
+            let machine = machine?;
+            let mut session = Session::open(&machine).await?;
+            match session.call(Command::Host(HostCommand::ReceiveContinuation(Box::new(continuation)))).await? {
+                Reply::Thread(id) => Ok(DelegateReply { machine: machine.name.clone(), thread: id.to_string(), text: String::new() }),
+                other => Err(format!("{} answered {other:?}", machine.name)),
+            }
+        })
+    }
+
     fn read_thread(&self, machine: &str, thread: &str) -> DelegateFuture<LinkedThread> {
         let machine = self.machine(machine);
         let thread = thread.trim().parse::<ThreadId>().map_err(|_| format!("“{thread}” isn't a thread id."));

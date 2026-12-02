@@ -765,3 +765,26 @@ fn machines_are_linked_listed_and_unlinked_and_their_threads_read_through_the_de
         assert!(host(&mut r, HostCommand::Unlink { name: "studio".into() }).is_err());
     });
 }
+
+#[test]
+fn an_agent_proposes_continuing_elsewhere_with_a_confirm_card() {
+    run(async || {
+        let mut r = Rig::new(&[]);
+        let Ok(Reply::Thread(thread)) = r.o.handle_command(Command::CreateThread { project: None, config: ThreadConfig::default(), worktree: false }) else {
+            panic!()
+        };
+        let propose = |machine: &str| Command::AgentTool(AgentToolCommand::ProposeContinue { thread, machine: machine.into(), reason: "Its GPU".into() });
+        assert!(matches!(r.o.handle(propose("studio")), crate::engine::Outcome::Ready(Err(ref e)) if e.contains("No machine is linked")));
+        r.o.handle_command(Command::Host(HostCommand::Link { name: "studio".into(), address: "10.0.0.2:7878".into(), token: String::new() })).unwrap();
+        let crate::engine::Outcome::Deferred(_waiting) = r.o.handle(propose("studio")) else { panic!("the call waits for the user") };
+        let pending = r.o.store.thread(thread).unwrap().pending.clone();
+        assert_eq!(pending.len(), 1);
+        assert!(
+            matches!(&pending[0].request.kind, RequestKind::Tool { name, input } if name == "Continue this thread on studio" && input == "Its GPU"),
+            "{pending:?}"
+        );
+        // Without a project the move itself is refused.
+        let moved = r.o.handle(Command::Host(HostCommand::ContinueElsewhere { thread, machine: "studio".into() }));
+        assert!(matches!(moved, crate::engine::Outcome::Ready(Err(_))));
+    });
+}

@@ -210,6 +210,8 @@ pub struct Orchestrator {
     /// Outside agents' sign-ins and the milestone feed
     /// (`engine/outside.rs`).
     pub(crate) outside: super::outside::OutsideState,
+    /// Threads arriving from another machine (`engine/continuation.rs`).
+    pub(crate) continuation: super::continuation::ContinuationState,
 }
 
 pub type CommandResult = Result<Reply, String>;
@@ -303,6 +305,7 @@ impl Orchestrator {
             agent_tools: Default::default(),
             delegate: None,
             outside: Default::default(),
+            continuation: Default::default(),
         };
         orchestrator.plugins_start();
         orchestrator
@@ -663,6 +666,7 @@ impl Orchestrator {
         self.status_tick();
         self.automations_tick();
         self.workflows_tick();
+        self.run_agreed_moves();
         self.teams_tick();
         self.usage_tick();
         self.host_tick();
@@ -789,6 +793,8 @@ impl Orchestrator {
                     .map_err(|e| format!("Couldn’t read the folder: {e}"))?
                     .map(|listing| Reply::Host(HostReply::Dir(listing)))
             })),
+            Command::Host(HostCommand::ContinueElsewhere { thread, machine }) => self.continue_elsewhere(thread, machine),
+            Command::Host(HostCommand::ReceiveContinuation(c)) => self.receive_continuation(*c),
             Command::Host(HostCommand::LinkedThread { machine, thread }) => {
                 let Some(delegate) = self.delegate.clone() else {
                     return Outcome::Ready(Err("This host can't reach other machines.".into()));

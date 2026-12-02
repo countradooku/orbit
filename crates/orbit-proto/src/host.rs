@@ -109,6 +109,40 @@ pub enum HostCommand {
     Link { name: String, address: String, token: String },
     /// Forgets a linked machine. Replies [`HostReply::Linked`].
     Unlink { name: String },
+    /// Moves a thread to a linked machine: its conversation (as a handoff)
+    /// with its unpushed commits, uncommitted edits and new files. The
+    /// thread there starts on its own worktree of the same repository; this
+    /// one settles with a note saying where it went. Refused while the
+    /// thread works. Replies `Reply::Text` with the new thread's id.
+    ContinueElsewhere { thread: ThreadId, machine: String },
+    /// A thread continued from another machine (what `ContinueElsewhere`
+    /// sends). Replies `Reply::Thread`.
+    ReceiveContinuation(Box<Continuation>),
+}
+
+/// A thread on its way to another machine ([`HostCommand::ContinueElsewhere`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct Continuation {
+    /// The machine it comes from.
+    pub from: String,
+    pub title: String,
+    /// The repository's `origin`, to find the same project there.
+    pub remote_url: String,
+    /// The project's name, when no project there has that remote.
+    pub project: String,
+    pub branch: String,
+    /// The commit the work is on.
+    pub head: String,
+    /// `git bundle` of the commits not on any remote (empty: none).
+    pub bundle: Vec<u8>,
+    /// `git diff --binary HEAD`: uncommitted edits (empty: none).
+    pub patch: Vec<u8>,
+    /// Files git doesn't track yet, by path in the repository.
+    pub files: Vec<(String, Vec<u8>)>,
+    /// The conversation, as a handoff for the agent there.
+    pub handoff: String,
+    pub handoff_turns: u32,
 }
 
 /// A machine linked to this host.

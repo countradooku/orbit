@@ -50,6 +50,7 @@ mod workspaces;
 mod usage;
 mod workflows;
 mod outside;
+mod continuation;
 mod storage;
 mod processes;
 mod telemetry;

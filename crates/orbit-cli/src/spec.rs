@@ -1511,6 +1511,44 @@ pub static SPECS: &[Spec] = &[
             ],
         )
     },
+    Spec {
+        details: "Proposes moving this thread to a linked machine: the user sees a confirm card. When they agree, end \
+                  your turn: the conversation, unpushed commits, uncommitted edits and new files then go there, and \
+                  the thread continues on that machine. Fails when the user declines.",
+        tool: write("continue_elsewhere", "Propose continuing on another machine"),
+        examples: &["orbit continue-elsewhere --machine studio --why \"The GPU tests need its card\""],
+        ..spec(
+            &["continue-elsewhere"],
+            "Propose continuing this thread on a linked machine",
+            &[
+                Arg { required: true, ..arg("machine", Kind::Str, "The linked machine's name.") },
+                arg("why", Kind::Str, "Why, shown to the user."),
+                arg("thread", Kind::Thread, "The thread; default: the one this runs in.").default("self"),
+                TIMEOUT,
+            ],
+        )
+    },
+    Spec {
+        details: "Moves a thread to a linked machine now: its conversation (as a handoff), unpushed commits, \
+                  uncommitted edits and new files. It continues there on a worktree of the same repository; this \
+                  thread settles with a note saying where it went. Not while it works.",
+        tool: Some(Tool { name: "move_thread", title: "Continue a thread on another machine", read_only: false, destructive: true, idempotent: false }),
+        examples: &["orbit move thr_1a2b --to studio"],
+        ..spec(
+            &["move"],
+            "Continue a thread on a linked machine",
+            &[
+                pos("thread", Kind::Thread, "The thread."),
+                Arg { required: true, ..arg("to", Kind::Str, "The linked machine's name (see `orbit linked`).") },
+            ],
+        )
+    },
+    Spec {
+        details: "The machines linked to this host: other Orbit hosts it can hand work to (`--host <name>`, workflow \
+                  steps with host = \"<name>\", `orbit move`).",
+        tool: read("linked_machines", "Linked machines"),
+        ..spec(&["linked"], "List linked machines", &[])
+    },
 ];
 
 /// The spec for a command path, e.g. `["terminal", "run"]`.

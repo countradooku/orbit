@@ -281,3 +281,90 @@ fn a_linked_machine_starts_a_thread_and_reads_it_back() {
     std::fs::write(here.path().join("linked-machines.json"), format!(r#"[{{"name":"studio","address":"{address}","token":"wrong"}}]"#)).unwrap();
     assert!(block_on(linked.read_thread("studio", &started.thread)).is_err());
 }
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn snapshot(engine: &EngineHandle) -> Snapshot {
+    engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap()
+}
+
+/// A thread moves to a linked machine with its unpushed commit, its
+/// uncommitted edit and its new file, and continues there on a worktree of
+/// the same repository.
+#[test]
+fn a_thread_continues_on_a_linked_machine_with_its_work() {
+    let root = tempfile::tempdir().unwrap();
+    let origin = root.path().join("origin.git");
+    let seed = root.path().join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    git(&seed, &["init", "-q", "-b", "main"]);
+    git(&seed, &["config", "user.email", "t@example.invalid"]);
+    git(&seed, &["config", "user.name", "T"]);
+    std::fs::write(seed.join("README.md"), "hello\n").unwrap();
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-q", "-m", "init"]);
+    git(root.path(), &["clone", "-q", "--bare", seed.to_str().unwrap(), origin.to_str().unwrap()]);
+    let here_repo = root.path().join("laptop");
+    let there_repo = root.path().join("studio");
+    for dir in [&here_repo, &there_repo] {
+        git(root.path(), &["clone", "-q", origin.to_str().unwrap(), dir.to_str().unwrap()]);
+        git(dir, &["config", "user.email", "t@example.invalid"]);
+        git(dir, &["config", "user.name", "T"]);
+    }
+    // Work on the laptop: a commit nobody has, an edit, a new file.
+    std::fs::write(here_repo.join("lib.rs"), "fn a() {}\n").unwrap();
+    git(&here_repo, &["add", "lib.rs"]);
+    git(&here_repo, &["commit", "-q", "-m", "add lib"]);
+    std::fs::write(here_repo.join("README.md"), "hello, edited\n").unwrap();
+    std::fs::write(here_repo.join("notes.txt"), "todo\n").unwrap();
+
+    let there_data = tempfile::tempdir().unwrap();
+    let there = engine(there_data.path());
+    let url = server(there.clone(), "studio-token");
+    let here_data = tempfile::tempdir().unwrap();
+    let here = engine(here_data.path());
+    let address = url.trim_start_matches("ws://").trim_end_matches('/');
+    std::fs::write(
+        here_data.path().join("linked-machines.json"),
+        format!(r#"[{{"name":"studio","address":"{address}","token":"studio-token","linked_ms":1}}]"#),
+    )
+    .unwrap();
+    here.set_delegate(std::sync::Arc::new(crate::linked::LinkedMachines::new(here_data.path())));
+    let add = |engine: &EngineHandle, path: &std::path::Path| match block_on(engine.call(Command::AddProject { path: path.display().to_string() })).unwrap() {
+        Ok(Reply::Project(id)) => id,
+        other => panic!("{other:?}"),
+    };
+    let here_project = add(&here, &here_repo);
+    add(&there, &there_repo);
+    let Ok(Reply::Thread(thread)) =
+        block_on(here.call(Command::CreateThread { project: Some(here_project), config: ThreadConfig::default(), worktree: false })).unwrap()
+    else {
+        panic!()
+    };
+    let moved = block_on(here.call(Command::Host(HostCommand::ContinueElsewhere { thread, machine: "studio".into() }))).unwrap();
+    let Ok(Reply::Text(far_id)) = moved else { panic!("{moved:?}") };
+    let far_id: ThreadId = far_id.parse().unwrap();
+    // The laptop's thread settles; the studio's has the work in its worktree.
+    assert!(snapshot(&here).threads.iter().find(|t| t.id == thread).unwrap().settled_ms.is_some());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let worktree = loop {
+        let snap = snapshot(&there);
+        let t = snap.threads.iter().find(|t| t.id == far_id).cloned().unwrap();
+        if let Some(path) = t.workspace.worktree.clone()
+            && std::path::Path::new(&path).join("notes.txt").exists()
+        {
+            break std::path::PathBuf::from(path);
+        }
+        assert!(Instant::now() < deadline, "the work never came over: {t:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(std::fs::read_to_string(worktree.join("lib.rs")).unwrap(), "fn a() {}\n");
+    assert_eq!(std::fs::read_to_string(worktree.join("README.md")).unwrap(), "hello, edited\n");
+    let log = std::process::Command::new("git").args(["log", "-1", "--format=%s"]).current_dir(&worktree).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "add lib");
+    here.shutdown();
+    there.shutdown();
+}
