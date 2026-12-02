@@ -298,7 +298,7 @@ pub async fn read_limits(
             }
         }
         let response = snapshot.expect("loop ends with a snapshot");
-        Ok(Reading { windows: map::limit_windows(&response), plan: plan.or_else(|| map::limit_plan(&response)) })
+        Ok(Reading { windows: map::limit_windows(&response), plan: plan.or_else(|| map::limit_plan(&response)), resets: None })
     };
     tokio::time::timeout(PROBE_TIMEOUT, exchange).await.unwrap_or_else(|_| {
         Err(ReadError::transient(format!("Codex didn't answer within {} seconds.", PROBE_TIMEOUT.as_secs())))

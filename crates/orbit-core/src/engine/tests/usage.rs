@@ -406,6 +406,11 @@ fn limits_are_read_only_while_a_client_is_in_front() {
                         QuotaWindow { window: "seven_day".into(), utilization: Some(0.1), resets_ms: now_ms() + 86_400_000, rejected: false },
                     ],
                     plan: Some("Max 20x".into()),
+                    resets: Some(ResetCredits {
+                        available: 2,
+                        next_expires_ms: 0,
+                        options: vec![ResetOption { credit: "g_week".into(), label: "Weekly reset".into(), available: 2, ..Default::default() }],
+                    }),
                 })
             })
         }));
@@ -436,6 +441,27 @@ fn limits_are_read_only_while_a_client_is_in_front() {
         // An explicit refresh reads now.
         r.usage(UsageCommand::Refresh { instance: Some("claude".into()) }).unwrap();
         r.until("the refresh", |_| reads.load(Ordering::SeqCst) == 3).await;
+
+        // Banked resets are on the board; using one redeems it and reads
+        // the account again.
+        assert_eq!(r.o.usage_board().account("claude").and_then(|a| a.resets.clone()).map(|x| x.available), Some(2));
+        let redeemed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = redeemed.clone();
+        r.o.usage_state().use_reset = Some(Arc::new(move |_env, credit, request| {
+            seen.lock().push((credit, request));
+            Box::pin(async { Ok("Reset used: the limit is refilled.".to_owned()) })
+        }));
+        let unknown = r.o.handle(Command::Usage(UsageCommand::UseReset { instance: "claude".into(), credit: "nope".into() }));
+        assert!(matches!(unknown, crate::engine::orchestrator::Outcome::Ready(Err(_))), "only a listed reset");
+        let crate::engine::orchestrator::Outcome::Deferred(work) =
+            r.o.handle(Command::Usage(UsageCommand::UseReset { instance: "claude".into(), credit: "g_week".into() }))
+        else {
+            panic!("redeeming goes out to Claude")
+        };
+        assert_eq!(work.await, Ok(Reply::Text("Reset used: the limit is refilled.".into())));
+        assert_eq!(redeemed.lock()[0].0, "g_week");
+        assert_eq!(redeemed.lock()[0].1.len(), 32, "a fresh idempotency key");
+        r.until("the read after the reset", |_| reads.load(Ordering::SeqCst) == 4).await;
 
         // Readings and settings survive a restart.
         r.settings(|s| s.alert_80 = false);

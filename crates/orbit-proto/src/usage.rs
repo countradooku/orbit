@@ -61,6 +61,33 @@ pub struct AccountQuota {
     pub source: QuotaSource,
     /// The threads that used this account most in its shortest window.
     pub top: Vec<Consumer>,
+    /// Banked resets the plan offers (Claude's "Use reset"), when known.
+    pub resets: Option<ResetCredits>,
+}
+
+/// Resets an account has banked: each refills a limit window at once.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ResetCredits {
+    /// Resets usable now, of every kind.
+    pub available: u32,
+    /// When the next one to be used expires (Unix ms; 0: never or unknown).
+    pub next_expires_ms: u64,
+    /// One per kind of reset, in the order the provider lists them.
+    pub options: Vec<ResetOption>,
+}
+
+/// One kind of banked reset (`5-hour reset`, `Weekly reset`, …).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ResetOption {
+    /// What [`UsageCommand::UseReset`] redeems.
+    pub credit: String,
+    pub label: String,
+    pub description: String,
+    pub available: u32,
+    /// Unix ms; 0 when it doesn't expire or that is unknown.
+    pub expires_ms: u64,
 }
 
 impl AccountQuota {
@@ -465,6 +492,10 @@ pub enum UsageCommand {
     /// the conversation is handed off and the limited turn sent again
     /// there. Replies `Done`.
     Failover { thread: ThreadId, instance: String },
+    /// Redeem one of an account's banked resets (`credit` names it, from
+    /// [`ResetOption::credit`]). Replies `Text` with what happened; the
+    /// account is read again.
+    UseReset { instance: String, credit: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]

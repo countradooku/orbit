@@ -767,6 +767,7 @@ impl Orchestrator {
             Command::Git(command) => self.git_action(command),
             Command::Providers(command) => self.providers_command(command),
             Command::Telemetry(command) => self.telemetry_command(command),
+            Command::Usage(command @ UsageCommand::UseReset { .. }) => self.usage_command(command),
             Command::Host(HostCommand::ListDir { path }) => Outcome::Deferred(Box::pin(async move {
                 tokio::task::spawn_blocking(move || super::host::list_host_dir(&path))
                     .await

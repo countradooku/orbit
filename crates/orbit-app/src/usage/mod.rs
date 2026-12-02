@@ -105,6 +105,58 @@ pub fn refresh(app: &Entity<AppState>, instance: Option<String>, window: &mut Wi
     app.update(cx, |app, cx| app.run(Command::Usage(UsageCommand::Refresh { instance }), window, cx));
 }
 
+/// `2 resets banked · next expires in 3 days`.
+pub fn resets_line(resets: &ResetCredits, now_ms: u64) -> String {
+    let count = if resets.available == 1 { "1 reset banked".to_owned() } else { format!("{} resets banked", resets.available) };
+    match resets.next_expires_ms {
+        at if at > now_ms => format!("{count} · next expires {}", time_until(at, now_ms)),
+        _ => count,
+    }
+}
+
+/// Asks before using one of an account's banked resets: it can't be
+/// given back.
+pub fn confirm_reset(instance: String, account: String, option: ResetOption, window: &mut Window, cx: &mut App) {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
+    use gpui_kit::component::dialog::{DialogAction, DialogClose};
+    use gpui_kit::component::h_flex;
+    let app = cx.global::<UsageModel>().app.clone();
+    crate::ui::open_dialog(window, cx, move |dialog, _, _| {
+        let (app, instance, credit) = (app.clone(), instance.clone(), option.credit.clone());
+        dialog
+            .title(format!("Use a {} on {account}?", option.label.to_lowercase()))
+            .w(px(440.))
+            .child(div().text_sm().child(format!(
+                "{} A used reset can’t be given back; {} of this kind stay banked after it.",
+                option.description,
+                option.available.saturating_sub(1)
+            )))
+            .footer(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(DialogClose::new().child(Button::new("cancel").outline().label("Cancel")))
+                    .child(DialogAction::new().child(Button::new("use-reset").primary().label("Use reset"))),
+            )
+            .on_ok(move |_, window, cx| {
+                let command = Command::Usage(UsageCommand::UseReset { instance: instance.clone(), credit: credit.clone() });
+                let task = app.update(cx, |app, cx| app.call(command, cx));
+                let handle = window.window_handle();
+                cx.spawn(async move |cx| {
+                    let note = match task.await {
+                        Ok(Reply::Text(text)) => gpui_kit::component::notification::Notification::success(text).title("Reset"),
+                        Ok(_) => crate::notify::error("The engine answered something unexpected."),
+                        Err(message) => crate::notify::error(message).title("Couldn’t use the reset"),
+                    };
+                    let _ = handle.update(cx, |_, window, cx| window.push_notification(note, cx));
+                })
+                .detach();
+                true
+            })
+    });
+}
+
 /// `Resets 15:40` today, `Resets Mon 10:00` later, from the reader's clock.
 pub fn reset_time(resets_ms: u64, now_ms: u64) -> String {
     if resets_ms == 0 {
@@ -168,6 +220,15 @@ mod tests {
         assert!(out.ends_with("(in 2h 05m)"), "{out}");
         assert_eq!(pace_line(&window(0.4, false, Some(0.0), None), now).as_deref(), Some("Unused in the last hour"));
         assert_eq!(pace_line(&window(1.0, true, Some(0.3), Some(now)), now), None, "a refused window says so elsewhere");
+    }
+
+    #[test]
+    fn banked_resets_read_as_one_line() {
+        let now = 1_000_000_000_000;
+        let resets = ResetCredits { available: 2, next_expires_ms: now + 3 * 86_400_000, options: vec![] };
+        assert_eq!(super::resets_line(&resets, now), "2 resets banked · next expires in 3 days");
+        let one = ResetCredits { available: 1, next_expires_ms: 0, options: vec![] };
+        assert_eq!(super::resets_line(&one, now), "1 reset banked");
     }
 
     #[test]

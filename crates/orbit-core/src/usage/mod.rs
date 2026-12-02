@@ -28,6 +28,8 @@ use orbit_proto::*;
 pub struct Reading {
     pub windows: Vec<QuotaWindow>,
     pub plan: Option<String>,
+    /// Banked resets, when the provider reports them.
+    pub resets: Option<ResetCredits>,
 }
 
 /// Why limits could not be read.

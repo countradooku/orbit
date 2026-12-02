@@ -115,6 +115,8 @@ struct Account {
     failures: u32,
     last_read: Option<Instant>,
     last_used: Option<Instant>,
+    /// Banked resets from the last provider reading.
+    resets: Option<ResetCredits>,
 }
 
 impl Account {
@@ -157,7 +159,13 @@ pub(crate) struct UsageState {
     /// An automation's pinned account, for the thread its run creates.
     pin_override: Option<String>,
     pub(crate) reader: Option<Reader>,
+    /// Redeems a banked reset; tests replace it.
+    pub(crate) use_reset: Option<ResetUser>,
 }
+
+/// Redeems a banked reset: (environment, credit, request id).
+pub(crate) type ResetUser =
+    Arc<dyn Fn(Vec<(String, String)>, String, String) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> + Send + Sync>;
 
 fn display_title(thread: &Thread) -> String {
     if thread.title.trim().is_empty() { "New thread".into() } else { thread.title.clone() }
@@ -295,6 +303,7 @@ impl Orchestrator {
                     updated_ms: a.updated_ms,
                     source: a.source,
                     top: ledger::consumers(rows, &instance.id, now.saturating_sub(span), &labels, TOP),
+                    resets: a.resets.clone(),
                 }
             })
             .collect();
@@ -347,8 +356,42 @@ impl Orchestrator {
                 Ok(Reply::Text(ledger::csv(rows, &query, &labels, now_ms())))
             }
             UsageCommand::Failover { thread, instance } => self.usage_failover(thread, &instance, false),
+            UsageCommand::UseReset { instance, credit } => return self.usage_use_reset(instance, credit),
         };
         Outcome::Ready(result)
+    }
+
+    /// Redeems a banked reset, then reads the account again.
+    fn usage_use_reset(&mut self, instance: String, credit: String) -> Outcome {
+        let Some(found) = self.usage_instances().into_iter().find(|i| i.id == instance) else {
+            return Outcome::Ready(Err("That account isn’t set up any more.".into()));
+        };
+        let listed = self.usage.accounts.get(&instance).and_then(|a| a.resets.as_ref()).is_some_and(|r| r.options.iter().any(|o| o.credit == credit));
+        if !listed {
+            return Outcome::Ready(Err("That reset isn’t banked on this account any more.".into()));
+        }
+        if found.kind != ProviderKind::Claude {
+            return Outcome::Ready(Err("Only Claude accounts bank resets.".into()));
+        }
+        let env = self.launch_of(&found).env;
+        // The claim's idempotency key: Claude answers a repeat of it with
+        // the first answer instead of using a second reset.
+        let request = uuid::Uuid::new_v4().simple().to_string();
+        let use_reset = self.usage.use_reset.clone().unwrap_or_else(|| {
+            Arc::new(|env, credit, request| Box::pin(crate::usage::claude::use_reset(env, credit, request)))
+        });
+        let tx = self.internal_tx.clone();
+        Outcome::Deferred(Box::pin(async move {
+            let result = use_reset(env, credit, request).await;
+            let _ = tx.send(Internal::Run(Box::new(move |o| {
+                o.usage_front();
+                if let Some(account) = o.usage.accounts.get_mut(&instance) {
+                    account.next_read = Some(Instant::now());
+                }
+                o.usage_schedule();
+            })));
+            result.map(Reply::Text)
+        }))
     }
 
     fn usage_labels(&self) -> Labels {
@@ -432,6 +475,7 @@ impl Orchestrator {
                 if reading.plan.is_some() {
                     account.plan = reading.plan;
                 }
+                account.resets = reading.resets;
                 account.status = QuotaStatus::Ok;
                 account.updated_ms = at_ms;
                 account.source = QuotaSource::Provider;
