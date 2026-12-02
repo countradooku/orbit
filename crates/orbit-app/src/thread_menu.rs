@@ -5,7 +5,7 @@
 //! Commands that take a thread out of the list (settle, snooze, archive,
 //! unpin, discard the draft) leave an undo notice ([`crate::undo`]).
 
-use chrono::{Datelike, Duration as Days, Local, NaiveTime, TimeZone, Weekday};
+use chrono::{Datelike, Duration as Days, Local, NaiveTime, TimeZone};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
 use gpui_kit::component::dialog::{DialogAction, DialogClose};
@@ -24,36 +24,104 @@ fn patch(app: &Entity<AppState>, id: ThreadId, patch: ThreadPatch, window: &mut 
     app.update(cx, |app, cx| app.run(Command::UpdateThread { id, patch }, window, cx));
 }
 
-/// Snooze presets in local time: (label, Unix ms). Presets already in the
-/// past (an evening that has begun) are left out.
-pub fn snooze_presets() -> Vec<(&'static str, u64)> {
+/// The host's snooze presets (Settings › Threads) in local time: (label,
+/// Unix ms). Presets already in the past (an evening that has begun) are
+/// left out.
+pub fn snooze_presets(presets: &[SnoozePreset]) -> Vec<(String, u64)> {
     let now = Local::now();
-    let at = |date: chrono::NaiveDate, hour: u32| {
-        Local
-            .from_local_datetime(&date.and_time(NaiveTime::from_hms_opt(hour, 0, 0).unwrap()))
-            .single()
-            .map(|t| t.timestamp_millis() as u64)
+    presets.iter().filter_map(|p| Some((preset_label(p), resolve_preset(p, now)?))).collect()
+}
+
+/// When a preset ends, from `now`; `None` when its time today has passed
+/// (or is less than half an hour away).
+pub fn resolve_preset<Tz: TimeZone>(preset: &SnoozePreset, now: chrono::DateTime<Tz>) -> Option<u64> {
+    let zone = now.timezone();
+    let at = |date: chrono::NaiveDate, hour: u8, minute: u8| {
+        let time = NaiveTime::from_hms_opt(u32::from(hour), u32::from(minute), 0)?;
+        zone.from_local_datetime(&date.and_time(time)).earliest().map(|t| t.timestamp_millis() as u64)
     };
-    let mut out = vec![
-        ("For 1 hour", (now + Days::hours(1)).timestamp_millis() as u64),
-        ("For 3 hours", (now + Days::hours(3)).timestamp_millis() as u64),
-    ];
-    if let Some(evening) = at(now.date_naive(), 18)
-        && evening > now.timestamp_millis() as u64 + 30 * 60_000
+    let now_ms = now.timestamp_millis() as u64;
+    let today = now.date_naive();
+    match *preset {
+        SnoozePreset::For { minutes } => Some(now_ms + u64::from(minutes) * 60_000),
+        SnoozePreset::At { days, hour, minute } => {
+            let until = at(today + Days::days(i64::from(days)), hour, minute)?;
+            (until > now_ms + 30 * 60_000).then_some(until)
+        }
+        SnoozePreset::Weekday { weekday, hour, minute } => {
+            let ahead = (i64::from(weekday) - i64::from(today.weekday().num_days_from_monday())).rem_euclid(7);
+            at(today + Days::days(if ahead == 0 { 7 } else { ahead }), hour, minute)
+        }
+    }
+}
+
+const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+/// A preset as the snooze menu names it.
+pub fn preset_label(preset: &SnoozePreset) -> String {
+    let clock = |hour: u8, minute: u8| format!("{hour:02}:{minute:02}");
+    match *preset {
+        SnoozePreset::For { minutes } => match minutes {
+            m if m % (24 * 60) == 0 => plural(m / (24 * 60), "day"),
+            m if m % 60 == 0 => plural(m / 60, "hour"),
+            m => plural(m, "minute"),
+        },
+        SnoozePreset::At { days: 0, hour: 18, minute: 0 } => "Until this evening".into(),
+        SnoozePreset::At { days: 0, hour, minute } => format!("Until {} today", clock(hour, minute)),
+        SnoozePreset::At { days: 1, hour: 9, minute: 0 } => "Until tomorrow morning".into(),
+        SnoozePreset::At { days: 1, hour, minute } => format!("Until tomorrow at {}", clock(hour, minute)),
+        SnoozePreset::At { days, hour, minute } => format!("For {days} days, until {}", clock(hour, minute)),
+        SnoozePreset::Weekday { weekday, hour: 9, minute: 0 } => format!("Until {} morning", WEEKDAYS[usize::from(weekday % 7)]),
+        SnoozePreset::Weekday { weekday, hour, minute } => {
+            format!("Until {} at {}", WEEKDAYS[usize::from(weekday % 7)], clock(hour, minute))
+        }
+    }
+}
+
+fn plural(n: u32, unit: &str) -> String {
+    if n == 1 { format!("For 1 {unit}") } else { format!("For {n} {unit}s") }
+}
+
+/// A preset as people type it in Settings › Threads: a length (`2h`,
+/// `90m`, `3d`), a time today (`18:00`), `tomorrow 9:00`, or a weekday and
+/// time (`mon 9:00`, `friday 16:30`).
+pub fn parse_preset(text: &str) -> Option<SnoozePreset> {
+    let text = text.trim().to_lowercase();
+    let mut words = text.split_whitespace();
+    let first = words.next()?;
+    let rest: Vec<&str> = words.collect();
+    let time = |t: &str| -> Option<(u8, u8)> {
+        let (h, m) = t.split_once(':').unwrap_or((t, "0"));
+        let (h, m): (u8, u8) = (h.parse().ok()?, m.parse().ok()?);
+        (h < 24 && m < 60).then_some((h, m))
+    };
+    let one = |rest: &[&str]| match rest {
+        [t] => time(t),
+        [] => Some((9, 0)),
+        _ => None,
+    };
+    if first == "tomorrow" {
+        let (hour, minute) = one(&rest)?;
+        return Some(SnoozePreset::At { days: 1, hour, minute });
+    }
+    if first == "today" {
+        let [t] = rest.as_slice() else { return None };
+        let (hour, minute) = time(t)?;
+        return Some(SnoozePreset::At { days: 0, hour, minute });
+    }
+    if first.len() >= 3
+        && let Some(weekday) = WEEKDAYS.iter().position(|d| d.to_lowercase().starts_with(first))
     {
-        out.push(("Until this evening", evening));
+        let (hour, minute) = one(&rest)?;
+        return Some(SnoozePreset::Weekday { weekday: weekday as u8, hour, minute });
     }
-    if let Some(tomorrow) = at(now.date_naive() + Days::days(1), 9) {
-        out.push(("Until tomorrow morning", tomorrow));
+    if rest.is_empty() && first.contains(':') {
+        let (hour, minute) = time(first)?;
+        return Some(SnoozePreset::At { days: 0, hour, minute });
     }
-    let days_to_monday = (7 - now.weekday().num_days_from_monday()) % 7;
-    let monday = now.date_naive() + Days::days(if days_to_monday == 0 { 7 } else { days_to_monday as i64 });
-    if monday.weekday() == Weekday::Mon
-        && let Some(monday) = at(monday, 9)
-    {
-        out.push(("Until Monday morning", monday));
-    }
-    out
+    let minutes = parse_duration(&text)?.num_minutes();
+    let preset = SnoozePreset::For { minutes: u32::try_from(minutes).ok()? };
+    preset.is_valid().then_some(preset)
 }
 
 /// "until 18:00" today, "until Tue 09:00" within the week, the date after.
@@ -318,9 +386,139 @@ pub fn discard_draft(app: &Entity<AppState>, thread: &Thread, window: &mut Windo
     undo::offer(app, text, vec![Command::SaveDraft { target, draft }], window, cx);
 }
 
+/// Throws the new-thread composer's unsent message away, with an undo
+/// that puts it back.
+pub fn discard_home_draft(app: &Entity<AppState>, window: &mut Window, cx: &mut App) {
+    let target = DraftTarget::Home;
+    let Some(draft) = app.read(cx).state().drafts.get(&target).cloned() else { return };
+    let empty = Draft { text: String::new(), attachments: Vec::new(), updated_ms: 0 };
+    app.update(cx, |app, cx| app.run(Command::SaveDraft { target, draft: empty }, window, cx));
+    undo::offer(app, "Discarded the unsent draft".to_owned(), vec![Command::SaveDraft { target, draft }], window, cx);
+}
+
 /// Writes the thread a new title from its conversation.
 pub fn regenerate_title(app: &Entity<AppState>, id: ThreadId, window: &mut Window, cx: &mut App) {
     app.update(cx, |app, cx| app.run(Command::RegenerateTitle { thread: id }, window, cx));
+}
+
+/// Archives `threads`: asks first when Settings › Threads says so,
+/// otherwise at once with an undo notice.
+pub fn archive(app: &Entity<AppState>, threads: Vec<Thread>, window: &mut Window, cx: &mut App) {
+    if threads.is_empty() {
+        return;
+    }
+    let patch = ThreadPatch { archived: Some(true), ..Default::default() };
+    if !app.read(cx).state().threads_state.prefs.confirm_archive {
+        undo::patch_with_undo(app, &threads, patch, "Archived", None, window, cx);
+        return;
+    }
+    let title = match threads.as_slice() {
+        [one] => format!("Archive “{}”?", crate::thread::display_title(one)),
+        many => format!("Archive {} threads?", many.len()),
+    };
+    let app = app.clone();
+    crate::ui::open_dialog(window, cx, move |dialog, _, cx| {
+        let (app, threads, patch) = (app.clone(), threads.clone(), patch.clone());
+        dialog
+            .title(title.clone())
+            .w(px(420.))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Archived threads leave the sidebar. Settings › Threads lists them, to bring back or delete."),
+            )
+            .footer(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(DialogClose::new().child(Button::new("cancel").outline().label("Cancel")))
+                    .child(DialogAction::new().child(Button::new("archive").primary().label("Archive"))),
+            )
+            .on_ok(move |_, window, cx| {
+                for thread in &threads {
+                    patch_one(&app, thread.id, patch.clone(), window, cx);
+                }
+                true
+            })
+    });
+}
+
+fn patch_one(app: &Entity<AppState>, id: ThreadId, change: ThreadPatch, window: &mut Window, cx: &mut App) {
+    patch(app, id, change, window, cx);
+}
+
+/// What to share for a thread: its pull request's address when it has
+/// one, otherwise its `orbit://` link.
+pub fn reference(thread: &Thread) -> String {
+    match thread.links.iter().find(|l| l.kind == LinkKind::PullRequest) {
+        Some(link) => link.url.clone(),
+        None => format!("orbit://thread/{}", thread.id),
+    }
+}
+
+/// The pinned threads in the order the sidebar lists them: as arranged,
+/// then the ones never arranged, newest first.
+pub fn pinned_order(state: &orbit_net::state::ClientState) -> Vec<ThreadId> {
+    let mut pinned: Vec<&Thread> =
+        state.threads.values().filter(|t| t.pinned && !t.archived && !t.side && t.settled_ms.is_none()).collect();
+    let rank = |t: &Thread| state.threads_state.rank(ThreadList::Pinned, t.id).unwrap_or(usize::MAX);
+    pinned.sort_by_key(|t| (rank(t), std::cmp::Reverse(t.created_ms), t.id));
+    pinned.into_iter().map(|t| t.id).collect()
+}
+
+/// Moves a pinned thread `by` places (-1 up, 1 down) in the pinned list.
+pub fn move_pinned(app: &Entity<AppState>, id: ThreadId, by: isize, window: &mut Window, cx: &mut App) {
+    let mut order = pinned_order(app.read(cx).state());
+    let Some(at) = order.iter().position(|t| *t == id) else { return };
+    let to = at as isize + by;
+    if to < 0 || to as usize >= order.len() {
+        return;
+    }
+    order.swap(at, to as usize);
+    let command = Command::Threads(ThreadsCommand::Reorder { list: ThreadList::Pinned, order });
+    app.update(cx, |app, cx| app.run(command, window, cx));
+}
+
+/// Edits a thread's tags: a comma-separated list.
+pub fn edit_tags(app: Entity<AppState>, thread: &Thread, window: &mut Window, cx: &mut App) {
+    let id = thread.id;
+    let current = app.read(cx).state().threads_state.tags(id).join(", ");
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder("later, waiting-on-review").default_value(current));
+    let focus = input.clone();
+    window.defer(cx, move |window, cx| focus.update(cx, |input, cx| input.focus(window, cx)));
+    let title = format!("Tags for “{}”", crate::thread::display_title(thread));
+    crate::ui::open_dialog(window, cx, move |dialog, _, cx| {
+        let (input, app) = (input.clone(), app.clone());
+        let hidden = app.read(cx).state().threads_state.prefs.hidden_tags.join(", ");
+        let hint = if hidden.is_empty() {
+            "Separate tags with commas. Settings › Threads can hide tagged threads.".to_owned()
+        } else {
+            format!("Separate tags with commas. Threads tagged {hidden} are hidden from the sidebar and don’t notify.")
+        };
+        dialog
+            .title(title.clone())
+            .w(px(420.))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(Input::new(&input))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(hint)),
+            )
+            .footer(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(DialogClose::new().child(Button::new("cancel").outline().label("Cancel")))
+                    .child(DialogAction::new().child(Button::new("save-tags").primary().label("Save"))),
+            )
+            .on_ok(move |_, window, cx| {
+                let tags: Vec<String> = input.read(cx).value().split(',').map(|t| t.to_owned()).collect();
+                let command = Command::Threads(ThreadsCommand::SetTags { thread: id, tags });
+                app.update(cx, |app, cx| app.run(command, window, cx));
+                true
+            })
+    });
 }
 
 /// A menu item's command.
@@ -387,6 +585,26 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
             Box::new(move |window, cx| patch(&a, id, ThreadPatch { pinned: Some(true), ..Default::default() }, window, cx)),
         ))
     };
+    if thread.pinned {
+        let order = pinned_order(state);
+        let at = order.iter().position(|t| *t == id);
+        if let Some(at) = at
+            && order.len() > 1
+        {
+            let (a, b) = (app.clone(), app.clone());
+            menu = menu
+                .item(
+                    PopupMenuItem::new("Move up")
+                        .disabled(at == 0)
+                        .on_click(move |_, window, cx| move_pinned(&a, id, -1, window, cx)),
+                )
+                .item(
+                    PopupMenuItem::new("Move down")
+                        .disabled(at + 1 == order.len())
+                        .on_click(move |_, window, cx| move_pinned(&b, id, 1, window, cx)),
+                );
+        }
+    }
     menu = if thread.settled_ms.is_some() {
         let a = app.clone();
         menu.item(item(
@@ -397,6 +615,15 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
     } else {
         menu.item(item("Settle", Lucide::ListChecks, undoable("Settled", ThreadPatch { settled: Some(true), ..Default::default() })))
     };
+    if thread.settled_ms.is_none() && !thread.side {
+        let never = state.threads_state.meta(id).is_some_and(|m| m.auto_settle == AutoSettle::Never);
+        let a = app.clone();
+        menu = menu.item(PopupMenuItem::new("Never settle by itself").checked(never).on_click(move |_, window, cx| {
+            let auto_settle = if never { AutoSettle::FollowSettings } else { AutoSettle::Never };
+            let command = Command::Threads(ThreadsCommand::SetAutoSettle { thread: id, auto_settle });
+            a.update(cx, |app, cx| app.run(command, window, cx));
+        }));
+    }
     if thread.snoozed_until.is_some() {
         let a = app.clone();
         menu = menu.item(item(
@@ -406,7 +633,7 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
         ));
     }
     menu = menu.label("Snooze");
-    for (label, until) in snooze_presets() {
+    for (label, until) in snooze_presets(&state.threads_state.prefs.snooze_presets) {
         let (a, t) = (app.clone(), t.clone());
         menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| snooze(&a, std::slice::from_ref(&t), until, window, cx)));
     }
@@ -437,6 +664,17 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
             crate::prefs::update(cx, |p| p.sidebar_projects = if only { Vec::new() } else { vec![project.0] })
         }));
     }
+    {
+        let (a, t) = (app.clone(), t.clone());
+        let tags = state.threads_state.tags(id);
+        let label = if tags.is_empty() { "Tags…".to_owned() } else { format!("Tags: {}…", tags.join(", ")) };
+        menu = menu.item(PopupMenuItem::new(label).icon(Lucide::ListTodo).on_click(move |_, window, cx| edit_tags(a.clone(), &t, window, cx)));
+    }
+    let reference_text = reference(thread);
+    let reference_label = if reference_text.starts_with("orbit://") { "Copy thread link" } else { "Copy pull request link" };
+    menu = menu.item(PopupMenuItem::new(reference_label).icon(Lucide::Link).action(Box::new(crate::actions::CopyThreadReference)).on_click(
+        move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(reference_text.clone())),
+    ));
     let id_text = id.to_string();
     menu = menu.item(PopupMenuItem::new("Copy thread ID").icon(gpui_kit::component::IconName::Copy).on_click(
         move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(id_text.clone())),
@@ -465,7 +703,9 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
             Box::new(move |window, cx| patch(&a, id, ThreadPatch { archived: Some(false), ..Default::default() }, window, cx)),
         ))
     } else {
-        menu.item(item("Archive", Lucide::Archive, undoable("Archived", ThreadPatch { archived: Some(true), ..Default::default() })))
+        let (a, t) = (app.clone(), t.clone());
+        let label = if state.threads_state.prefs.confirm_archive { "Archive…" } else { "Archive" };
+        menu.item(item(label, Lucide::Archive, Box::new(move |window, cx| archive(&a, vec![t.clone()], window, cx))))
     };
     let a = app.clone();
     // The ellipsis promises a confirmation; without one, Delete acts at once.
@@ -475,8 +715,42 @@ pub fn build(menu: PopupMenu, app: &Entity<AppState>, thread: &Thread, project_p
 
 #[cfg(test)]
 mod tests {
-    use super::{duration_label, parse_duration};
-    use chrono::Duration;
+    use super::{duration_label, parse_duration, parse_preset, preset_label, resolve_preset};
+    use chrono::{Duration, TimeZone as _, Utc};
+    use orbit_proto::SnoozePreset;
+
+    #[test]
+    fn presets_resolve_in_local_time_and_past_ones_are_hidden() {
+        // Wednesday 2026-12-02, 17:45.
+        let now = Utc.with_ymd_and_hms(2026, 12, 2, 17, 45, 0).unwrap();
+        let ms = |d, h, m| Utc.with_ymd_and_hms(2026, 12, d, h, m, 0).unwrap().timestamp_millis() as u64;
+        assert_eq!(resolve_preset(&SnoozePreset::For { minutes: 60 }, now), Some(ms(2, 18, 45)));
+        assert_eq!(resolve_preset(&SnoozePreset::At { days: 0, hour: 18, minute: 0 }, now), None, "too close to now");
+        assert_eq!(resolve_preset(&SnoozePreset::At { days: 0, hour: 9, minute: 0 }, now), None, "already past");
+        assert_eq!(resolve_preset(&SnoozePreset::At { days: 1, hour: 9, minute: 0 }, now), Some(ms(3, 9, 0)));
+        assert_eq!(resolve_preset(&SnoozePreset::Weekday { weekday: 0, hour: 9, minute: 0 }, now), Some(ms(7, 9, 0)));
+        // The same weekday as today means next week.
+        assert_eq!(resolve_preset(&SnoozePreset::Weekday { weekday: 2, hour: 20, minute: 0 }, now), Some(ms(9, 20, 0)));
+    }
+
+    #[test]
+    fn presets_are_typed_and_named_plainly() {
+        assert_eq!(parse_preset("2h"), Some(SnoozePreset::For { minutes: 120 }));
+        assert_eq!(parse_preset("18:30"), Some(SnoozePreset::At { days: 0, hour: 18, minute: 30 }));
+        assert_eq!(parse_preset("Tomorrow 8:15"), Some(SnoozePreset::At { days: 1, hour: 8, minute: 15 }));
+        assert_eq!(parse_preset("tomorrow"), Some(SnoozePreset::At { days: 1, hour: 9, minute: 0 }));
+        assert_eq!(parse_preset("fri 16:00"), Some(SnoozePreset::Weekday { weekday: 4, hour: 16, minute: 0 }));
+        for bad in ["", "soon", "25:00", "mo 9", "tomorrow at noon"] {
+            assert_eq!(parse_preset(bad), None, "{bad}");
+        }
+        let labels: Vec<String> = SnoozePreset::defaults().iter().map(preset_label).collect();
+        assert_eq!(
+            labels,
+            ["For 1 hour", "For 3 hours", "Until this evening", "Until tomorrow morning", "Until Monday morning"]
+        );
+        assert_eq!(preset_label(&SnoozePreset::For { minutes: 2 * 24 * 60 }), "For 2 days");
+        assert_eq!(preset_label(&SnoozePreset::Weekday { weekday: 4, hour: 16, minute: 30 }), "Until Friday at 16:30");
+    }
 
     #[test]
     fn durations_read_as_people_type_them() {

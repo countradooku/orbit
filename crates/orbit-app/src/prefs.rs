@@ -66,9 +66,27 @@ pub struct ShellPrefs {
     /// What renders the preview browser's pages (`crate::thread::browser`):
     /// it depends on what is installed here.
     pub preview_engine: crate::thread::browser::PreviewEngine,
+    /// The sidebar's width as last dragged, in pixels; `None` is the
+    /// default. Read through [`ShellPrefs::sidebar_width`], which keeps it
+    /// in range.
+    pub sidebar_width: Option<f32>,
 }
 
+/// The sidebar's default width and the range it can be dragged in.
+pub const SIDEBAR_WIDTH: f32 = 272.;
+pub const SIDEBAR_MIN: f32 = 208.;
+pub const SIDEBAR_MAX: f32 = 440.;
+
 impl ShellPrefs {
+    /// The sidebar's width, within its range (a file edited by hand, or a
+    /// width saved by a build with another range, can't break the layout).
+    pub fn sidebar_width(&self) -> f32 {
+        match self.sidebar_width {
+            Some(w) if w.is_finite() => w.clamp(SIDEBAR_MIN, SIDEBAR_MAX),
+            _ => SIDEBAR_WIDTH,
+        }
+    }
+
     pub fn is_pinned(&self, project: u64) -> bool {
         self.pinned_projects.contains(&project)
     }
@@ -153,6 +171,7 @@ impl Default for ShellPrefs {
             wrap_code: true,
             url_scheme_offered: false,
             preview_engine: Default::default(),
+            sidebar_width: None,
         }
     }
 }
@@ -263,6 +282,16 @@ mod tests {
         assert_eq!(read(&path), ShellPrefs { sounds: false, ..ShellPrefs::default() });
         std::fs::write(&path, "garbage").unwrap();
         assert_eq!(read(&path), ShellPrefs::default());
+    }
+
+    #[test]
+    fn the_sidebar_width_is_kept_in_range() {
+        let width = |w| ShellPrefs { sidebar_width: w, ..ShellPrefs::default() }.sidebar_width();
+        assert_eq!(width(None), super::SIDEBAR_WIDTH);
+        assert_eq!(width(Some(300.)), 300.);
+        assert_eq!(width(Some(5000.)), super::SIDEBAR_MAX);
+        assert_eq!(width(Some(10.)), super::SIDEBAR_MIN);
+        assert_eq!(width(Some(f32::NAN)), super::SIDEBAR_WIDTH);
     }
 
     #[test]

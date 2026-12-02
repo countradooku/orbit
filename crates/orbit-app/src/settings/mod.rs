@@ -35,6 +35,7 @@ mod maintenance;
 mod nav;
 mod pages;
 mod providers;
+mod threads;
 pub mod search;
 pub mod themes;
 mod view;
@@ -252,6 +253,7 @@ fn build_page(title: &str, app: &Entity<AppState>, cx: &mut App) -> kit::Setting
         nav::COMPOSER => pages::composer(cx),
         crate::voice::settings::PAGE_TITLE => crate::voice::settings::page(cx),
         nav::NOTIFICATIONS => pages::notifications(),
+        nav::THREADS => threads::page(app, cx),
         nav::KEYBOARD => keyboard::page(cx),
         nav::AGENTS => agents::page(app, cx),
         crate::usage::settings::PAGE_TITLE => crate::usage::settings::page(app, cx),

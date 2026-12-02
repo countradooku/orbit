@@ -178,9 +178,9 @@ impl SnoozePreset {
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
 pub enum ThreadSort {
     /// The most recently active first.
-    #[default]
     Updated,
-    /// The newest first.
+    /// The newest first, so activity never moves a row.
+    #[default]
     Created,
     /// As arranged by hand ([`ThreadsCommand::Reorder`]); threads not yet
     /// arranged come first, most recently active first.

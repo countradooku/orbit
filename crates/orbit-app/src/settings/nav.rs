@@ -31,6 +31,7 @@ pub(super) const COMPOSER: &str = "Composer";
 pub(super) const NOTIFICATIONS: &str = "Notifications";
 pub(super) const KEYBOARD: &str = "Keyboard";
 pub(super) const AGENTS: &str = "Agents";
+pub(super) const THREADS: &str = "Threads";
 pub(super) const WORKSPACE: &str = "Workspace & Git";
 pub(super) const DIFFS: &str = "Diffs";
 pub(super) const INTEGRATIONS: &str = "Integrations";
@@ -46,6 +47,7 @@ pub(super) const PAGES: &[NavPage] = &[
     page(COMPOSER, "Preferences", Lucide::SquarePen),
     page(crate::voice::settings::PAGE_TITLE, "Preferences", Lucide::Mic),
     page(NOTIFICATIONS, "Preferences", Lucide::Bell),
+    page(THREADS, "Preferences", Lucide::ListTodo),
     page(KEYBOARD, "Preferences", Lucide::Keyboard),
     page(AGENTS, "Agents", Lucide::Bot),
     page(crate::usage::settings::PAGE_TITLE, "Agents", Lucide::Gauge),

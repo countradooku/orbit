@@ -109,6 +109,11 @@ gpui_kit::actions!(
         CycleAppearance,
         /// Opens or closes the theme editor on the theme showing.
         ToggleThemeEditor,
+        /// Copies the current thread's pull request address, or its
+        /// `orbit://` link when it has none.
+        CopyThreadReference,
+        /// Puts the sidebar back to its default width.
+        ResetSidebarWidth,
     ]
 );
 
@@ -201,6 +206,8 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("f2", RenameThread, OUTSIDE_TEXT),
         bind("mod-shift-s", SettleThread, IN_WORKSPACE),
         bind("mod-alt-p", PinThread, IN_WORKSPACE),
+        // Not in a terminal, where Ctrl+Shift+C copies its selection.
+        bind("mod-shift-c", CopyThreadReference, OUTSIDE_TERMINAL),
         bind("mod-shift-\\", OpenBeside, IN_WORKSPACE),
         bind("escape", ClearSelection, OUTSIDE_TEXT),
         bind("mod-z", UndoLast, OUTSIDE_TEXT),

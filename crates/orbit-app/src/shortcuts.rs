@@ -63,6 +63,7 @@ fn groups() -> Vec<(&'static str, Vec<Row>)> {
                 row("Rename", RenameThread),
                 row("Settle", SettleThread),
                 row("Pin or unpin", PinThread),
+                row("Copy thread or pull request link", CopyThreadReference),
                 row("Open beside, as a tile", OpenBeside),
             ],
         ),
