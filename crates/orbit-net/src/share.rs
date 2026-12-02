@@ -402,6 +402,8 @@ mod serve {
         engine: EngineHandle,
         control: Arc<HostControl>,
         inner: Mutex<Inner>,
+        /// Push notifications for the paired devices.
+        push: Arc<crate::push::Push>,
     }
 
     struct Inner {
@@ -434,6 +436,13 @@ mod serve {
         pub read_only: tokio::sync::watch::Receiver<bool>,
     }
 
+    impl DeviceGuard {
+        /// The paired device's id.
+        pub fn device(&self) -> &str {
+            &self.device
+        }
+    }
+
     impl Drop for DeviceGuard {
         fn drop(&mut self) {
             let mut inner = self.share.lock();
@@ -455,9 +464,11 @@ mod serve {
                 log::warn!("couldn’t keep the sharing key in {}: {err}", data_dir.display());
                 crate::noise::HostKey::generate().expect("a key")
             });
+            let push = crate::push::Push::start(engine.clone(), data_dir);
             let share = Arc::new(Self {
                 data_dir: data_dir.to_owned(),
                 key,
+                push,
                 engine,
                 control,
                 inner: Mutex::new(Inner {
@@ -483,6 +494,16 @@ mod serve {
 
         fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
             self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Push notifications for the paired devices.
+        pub fn push(&self) -> &Arc<crate::push::Push> {
+            &self.push
+        }
+
+        /// A paired device's name.
+        pub fn paired_name(&self, id: &str) -> String {
+            self.lock().file.devices.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_else(|| id.to_owned())
         }
 
         fn save(&self, inner: &Inner) {
@@ -575,6 +596,8 @@ mod serve {
                         connected.read_only.send_replace(read_only);
                     }
                     self.save(&inner);
+                    drop(inner);
+                    self.push.forget(&device);
                 }
             }
             Ok(self.status())

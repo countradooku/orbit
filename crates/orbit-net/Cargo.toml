@@ -29,6 +29,9 @@ sha2 = "0.10"
 # The shared listener encrypts with Noise XX (see `noise`).
 snow = "0.10"
 bytes = "1"
+# Push notifications for paired devices: sealing, the notices and the
+# relay's API (the library half of orbit-relay; no server).
+orbit-relay = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -38,3 +41,5 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [dev-dependencies]
 tempfile = "3"
+# The push tests run a real relay in-process.
+orbit-relay = { workspace = true, features = ["server"] }

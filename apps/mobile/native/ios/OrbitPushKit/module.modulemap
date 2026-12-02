@@ -1,0 +1,5 @@
+module OrbitPushC {
+    header "../../../../../crates/orbit-push-shim/include/orbit_push.h"
+    link "orbit_push_shim"
+    export *
+}

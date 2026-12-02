@@ -48,6 +48,7 @@ pub fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
             .keywords(["load balancing", "balance", "least busy", "cpu", "memory"]),
         ),
         super::share::group(app, cx),
+        super::push::group(app, cx),
     ])
 }
 

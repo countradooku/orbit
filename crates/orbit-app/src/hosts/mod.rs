@@ -13,6 +13,7 @@ pub mod browse;
 pub mod install;
 pub mod page;
 pub mod panel;
+pub mod push;
 pub mod share;
 pub mod switcher;
 

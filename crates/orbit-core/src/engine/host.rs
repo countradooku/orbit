@@ -214,6 +214,7 @@ impl Orchestrator {
                 Ok(Reply::Host(HostReply::Resources(HostResources { working, ..crate::resources::sample() })))
             }
             HostCommand::Share(_) => Err("Sharing this computer needs the background host; Orbit runs its engine in the window.".into()),
+            HostCommand::Push(_) => Err("Push notifications need the background host; Orbit runs its engine in the window.".into()),
             HostCommand::ListDir { path } => list_host_dir(&path).map(|listing| Reply::Host(HostReply::Dir(listing))),
             HostCommand::Terminals => {
                 let mut ids: Vec<TermId> = self.host.sessions.keys().copied().collect();
