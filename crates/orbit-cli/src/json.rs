@@ -169,6 +169,8 @@ fn request_kind(kind: &RequestKind) -> Value {
             json!({"kind": "question", "question": question, "options": options.iter().map(|o| json!({"label": o.label, "description": o.description})).collect::<Vec<_>>(), "multi_select": multi_select})
         }
         RequestKind::Plan { plan } => json!({"kind": "plan", "plan": plan}),
+        RequestKind::Secret { name, prompt } => json!({"kind": "secret", "name": name, "prompt": prompt}),
+        RequestKind::Link { machine, reason } => json!({"kind": "link", "machine": machine, "reason": reason}),
     }
 }
 
@@ -180,6 +182,9 @@ pub fn request_summary(kind: &RequestKind) -> String {
         RequestKind::Tool { name, .. } => format!("Use {name}"),
         RequestKind::Question { question, .. } => one_line(question, 120),
         RequestKind::Plan { .. } => "Carry out the plan".into(),
+        RequestKind::Secret { name, .. } => format!("Share the secret {name}"),
+        RequestKind::Link { machine, .. } if machine.is_empty() => "Link a machine".into(),
+        RequestKind::Link { machine, .. } => format!("Link {machine}"),
     }
 }
 
@@ -192,6 +197,12 @@ pub fn decision(d: &Decision) -> Value {
         Decision::AllowAlways => json!({"decision": "allow_always"}),
         Decision::Cancel => json!({"decision": "cancel"}),
         Decision::Choose { id } => json!({"decision": "choose", "id": id}),
+        // Never the value or the code.
+        Decision::Secret { save, .. } => json!({"decision": "secret", "saved": save}),
+        Decision::Link { machine, address, .. } => json!({"decision": "link", "machine": machine, "address": address}),
+        Decision::AnswerWith { text, attachments } => {
+            json!({"decision": "answer", "text": text, "attachments": attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>()})
+        }
     }
 }
 
@@ -320,6 +331,17 @@ pub fn item(i: &Item, full: bool) -> Value {
         ItemBody::Lifecycle(l) => {
             v["kind"] = json!("lifecycle");
             v["text"] = json!(l.label());
+        }
+        ItemBody::Delivery(d) => {
+            v["kind"] = json!("delivery");
+            v["delivery"] = json!(match d.kind {
+                DeliveryKind::Message => "message",
+                DeliveryKind::Files => "files",
+                DeliveryKind::Html => "html",
+            });
+            v["title"] = json!(d.title);
+            v["text"] = json!(d.text);
+            v["files"] = json!(d.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>());
         }
     }
     v

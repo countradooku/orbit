@@ -1315,6 +1315,87 @@ pub static SPECS: &[Spec] = &[
         examples: &["orbit policy show", "orbit policy show --json"],
         ..spec(&["policy", "show"], "Show the managed policy in effect", &[])
     },
+    // The agent's own tools (orbit-proto `AgentToolCommand`): handing the
+    // user something, and asking for what only the user can give.
+    Spec {
+        details: "Shows the message in the thread as yours, and notifies the user like a finished reply. For progress \
+                  the user should see while you keep working, or a result from a long background job.",
+        tool: write("send_to_user", "Send the user a message"),
+        examples: &["orbit tell \"The nightly build is green again.\""],
+        ..spec(
+            &["tell"],
+            "Send the user a message in this thread",
+            &[
+                pos("message", Kind::Text, "The message, in Markdown (`-` reads standard input)."),
+                arg("thread", Kind::Thread, "The thread; default: the one this runs in.").default("self"),
+            ],
+        )
+    },
+    Spec {
+        details: "Stores the files with the thread and shows them as a row the user opens or saves them from \
+                  (screenshots, reports, exports). Up to 20 files of at most 50 MB each.",
+        tool: write("send_attachments", "Send the user files"),
+        examples: &["orbit attach shot.png report.pdf --title \"Before and after\""],
+        ..spec(
+            &["attach"],
+            "Send the user files in this thread",
+            &[
+                Arg { positional: true, required: true, ..arg("files", Kind::Text, "The files, separated by spaces or new lines.") },
+                arg("title", Kind::Str, "What the files are."),
+                arg("thread", Kind::Thread, "The thread; default: the one this runs in.").default("self"),
+            ],
+        )
+    },
+    Spec {
+        details: "Shows a page you wrote (a chart, a diagram, a mock-up, a table) as a visual reply the user opens \
+                  beside the thread. It runs sandboxed: no network access and nothing from the host. At most 5 MB.",
+        tool: write("render_html", "Show the user a page"),
+        examples: &["orbit render chart.html --title \"Load by hour\"", "cat page.html | orbit render - --title Preview"],
+        ..spec(
+            &["render"],
+            "Show the user an HTML page as a visual reply",
+            &[
+                pos("html", Kind::Text, "The page's HTML, or a file holding it (`-` reads standard input)."),
+                arg("title", Kind::Str, "The page's title."),
+                arg("thread", Kind::Thread, "The thread; default: the one this runs in.").default("self"),
+            ],
+        )
+    },
+    Spec {
+        details: "Asks the user, in the thread, for a value you must not see written in the conversation (an API \
+                  key, a password). Waits for the answer and returns the value, or fails when the user declines. The \
+                  value is never kept in the thread; the user may save it to the keychain for the next request of \
+                  the same name. Use it in a command at once rather than writing it to a file.",
+        tool: write("request_secret", "Ask the user for a secret"),
+        examples: &["orbit secret STRIPE_TEST_KEY --why \"To run the payment tests\""],
+        ..spec(
+            &["secret"],
+            "Ask the user for a secret value",
+            &[
+                pos("name", Kind::Str, "What the value is called, like an environment variable (`STRIPE_TEST_KEY`)."),
+                arg("why", Kind::Str, "What you need it for, shown to the user."),
+                arg("thread", Kind::Thread, "The thread; default: the one this runs in.").default("self"),
+                TIMEOUT,
+            ],
+        )
+    },
+    Spec {
+        details: "Asks the user to link another machine running Orbit, so this thread's agents can start, message and \
+                  wait on threads there with `--host <name>`. Waits for the user, and returns the machine's name, or \
+                  fails when the user declines.",
+        tool: write("request_link", "Ask the user to link a machine"),
+        examples: &["orbit link-machine --machine studio --why \"Run the GPU tests there\""],
+        ..spec(
+            &["link-machine"],
+            "Ask the user to link another machine",
+            &[
+                arg("machine", Kind::Str, "The machine you want, by name; default: the user chooses."),
+                arg("why", Kind::Str, "What you need it for, shown to the user."),
+                arg("thread", Kind::Thread, "The thread; default: the one this runs in.").default("self"),
+                TIMEOUT,
+            ],
+        )
+    },
 ];
 
 /// The spec for a command path, e.g. `["terminal", "run"]`.
