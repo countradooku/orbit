@@ -204,6 +204,26 @@ impl Workspace {
         // file are shown once the window is up.
         let report = keymap::reload(cx);
         cx.defer_in(window, move |this, window, cx| this.show_keymap_report(&report, false, window, cx));
+        // Saved in another editor: applied at once, with the same report.
+        if let Some(mut changes) = keymap::watch(cx) {
+            cx.spawn_in(window, async move |this, cx| {
+                use futures::StreamExt as _;
+                while changes.next().await.is_some() {
+                    // An editor's save is a burst of events: read once it settles.
+                    cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                    while changes.try_recv().is_ok() {}
+                    let shown = this.update_in(cx, |this, window, cx| {
+                        if let Some(report) = keymap::reload_if_changed(cx) {
+                            this.show_keymap_report(&report, true, window, cx);
+                        }
+                    });
+                    if shown.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         // A window that opens with nothing focused (the home page) still
         // takes the workspace's keys, F6 among them.
         let focus = cx.focus_handle();

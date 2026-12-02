@@ -101,6 +101,19 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+/// The thread's key context: `Thread`, plus `turnRunning`, `terminalOpen`,
+/// `previewOpen` and `filesOpen` while they hold.
+pub(crate) fn thread_context(running: bool, terminal: bool, preview: bool, files: bool) -> KeyContext {
+    let mut context = KeyContext::default();
+    context.add("Thread");
+    for (on, key) in [(running, "turnRunning"), (terminal, "terminalOpen"), (preview, "previewOpen"), (files, "filesOpen")] {
+        if on {
+            context.add(key);
+        }
+    }
+    context
+}
+
 /// The open find bar.
 struct Find {
     input: Entity<InputState>,
@@ -610,6 +623,13 @@ impl ThreadView {
         let status = self.thread(cx).map(|t| t.status.clone()).unwrap_or_default();
         self.dismissed = banners::banner(&status, None).map(|b| b.key());
         cx.notify();
+    }
+
+    /// `Thread`, with the context keys a `when` clause can test: the turn
+    /// runs, and which panels are open ([`crate::keymap::STATE_KEYS`]).
+    fn key_context(&self, cx: &App) -> KeyContext {
+        let running = self.thread(cx).is_some_and(|t| t.status.is_busy());
+        thread_context(running, self.panels.dock.read(cx).visible(), self.browser_open, self.panels.files.read(cx).is_open())
     }
 
     fn thread<'a>(&self, cx: &'a App) -> Option<&'a Thread> {
@@ -1626,7 +1646,7 @@ impl Render for ThreadView {
             );
         v_flex()
             .size_full()
-            .key_context("Thread")
+            .key_context(self.key_context(cx))
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &FindInThread, window, cx| this.open_find(window, cx)))
             // Ctrl+F inside a text field without its own search (the

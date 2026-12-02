@@ -15,9 +15,12 @@
 //!
 //! Every rule is checked on its own: an unknown command, a key that does not
 //! parse or a `when` naming a context that does not exist is reported, and
-//! the other rules still apply. The defaults always stay. The file is read
-//! at start and again whenever the window comes back to the front after the
-//! file changed, so editing it in another app takes effect on return.
+//! the other rules still apply. The defaults always stay: they live in the
+//! app, under the file's rules, so a default added by an update applies
+//! without the file being rewritten, and only what the user changed is in
+//! it. The file is read at start, again as soon as it changes on disk
+//! ([`watch`]), and whenever the window comes back to the front after it
+//! changed (in case the folder can't be watched).
 //!
 //! Settings › Keyboard edits the same file ([`rebind`], [`add_binding`],
 //! [`reset_binding`], [`reset_command`]): rules are added, rewritten in
@@ -40,13 +43,23 @@ pub const FILE_NAME: &str = "keybindings.json";
 /// exactly those out again.
 const USER_META: KeyBindingMetaIndex = KeyBindingMetaIndex(0x0B17_0001);
 
-/// Contexts a `when` clause may name: Orbit's own and GPUI Kit's.
+/// Contexts a `when` clause may name: Orbit's own and GPUI Kit's. Any
+/// context a built-in binding names is known too ([`registered_contexts`]),
+/// so a view that adds keys of its own needs no entry here.
 const KNOWN_CONTEXTS: &[&str] = &[
     "Workspace", "Thread", "Composer", "SettingsPage", "Terminal", "Deck", "Sidebar", "Tiles", "Palette",
     "Input", "List", "Diff", "Dialog", "Popover", "PopupMenu", "Command", "Root", "TextView", "Select",
     "Combobox", "Tree", "Sheet", "NumberInput", "TimeField", "ColorPicker", "Questionnaire", "SettingsHost",
-    "GridLayout", "Carousel", "AppMenuBar", "FocusRow",
+    "GridLayout", "Carousel", "AppMenuBar", "FocusRow", "BrowserPage", "BrowserView", "Review", "FileViewer",
+    "Automations", "Constellation", "FilesPanel", "Forge", "MessageEdit", "ModelPicker", "Onboarding",
+    "SearchFiles", "Usage",
 ];
+
+/// Context keys Orbit's views add while a state holds, for `when`:
+/// `Thread` carries `turnRunning`, `terminalOpen`, `previewOpen` and
+/// `filesOpen`; `Composer` carries `composerEmpty`, and Home's `draft`.
+/// `os == macos` (or `linux`, `windows`) tests the platform.
+pub const STATE_KEYS: &[&str] = &["turnRunning", "terminalOpen", "previewOpen", "filesOpen", "composerEmpty", "draft"];
 
 /// Marks the bindings plugins add (`crate::plugins`): after Orbit's
 /// defaults, before the user's file, so the user's rules still win.
@@ -99,6 +112,8 @@ struct KeymapState {
     commands: Vec<String>,
     /// Defaults the file gave new keys, as of the last read.
     replaced: Vec<Replaced>,
+    /// Watches the file's folder while a window listens ([`watch`]).
+    watcher: Option<notify::RecommendedWatcher>,
 }
 
 /// A default the file gave new keys: a `-command` rule right before a rule
@@ -134,6 +149,7 @@ pub fn install(data_dir: &Path, cx: &mut App) {
         report: Report::default(),
         commands: Vec::new(),
         replaced: Vec::new(),
+        watcher: None,
     });
 }
 
@@ -148,6 +164,43 @@ pub fn reload_if_changed(cx: &mut App) -> Option<Report> {
     let state = cx.try_global::<KeymapState>()?;
     let modified = std::fs::metadata(&state.path).and_then(|m| m.modified()).ok();
     (modified != state.modified).then(|| reload(cx))
+}
+
+/// Starts watching the file: a message arrives on the returned channel each
+/// time something in its folder touches it (an editor saving in place, or
+/// writing a copy and renaming it over). The receiver calls
+/// [`reload_if_changed`], which reads the file only when it really changed,
+/// so the keymap's own writes and a burst of events cost one read. `None`
+/// when the folder can't be watched; the file is still read again whenever
+/// the window comes back to the front.
+pub fn watch(cx: &mut App) -> Option<futures::channel::mpsc::UnboundedReceiver<()>> {
+    let state = cx.try_global::<KeymapState>()?;
+    let (watcher, changes) = watch_file(&state.path)
+        .inspect_err(|err| log::warn!("can't watch {}: {err}", state.path.display()))
+        .ok()?;
+    cx.global_mut::<KeymapState>().watcher = Some(watcher);
+    Some(changes)
+}
+
+/// Watches `path`'s folder (not the file: editors replace it) and sends one
+/// message per event that names the file.
+fn watch_file(path: &Path) -> notify::Result<(notify::RecommendedWatcher, futures::channel::mpsc::UnboundedReceiver<()>)> {
+    use notify::Watcher as _;
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+    std::fs::create_dir_all(&folder).map_err(notify::Error::io)?;
+    let name = path.file_name().map(|n| n.to_owned());
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let Ok(event) = event else { return };
+        if event.kind.is_access() {
+            return;
+        }
+        if event.paths.iter().any(|p| p.file_name() == name.as_deref()) {
+            let _ = tx.unbounded_send(());
+        }
+    })?;
+    watcher.watch(&folder, notify::RecursiveMode::NonRecursive)?;
+    Ok((watcher, rx))
 }
 
 /// Reads the file and replaces the user bindings with what it holds now.
@@ -218,7 +271,9 @@ const TEMPLATE: &str = r#"// Orbit key bindings. Rules here win over the default
 // `mod` is Cmd on macOS and Ctrl elsewhere. A leading "-" on a command
 // removes that default from the key; "command": null silences the key.
 // Contexts for "when": Workspace, Thread, Composer, Deck, Sidebar, Tiles,
-// Terminal, Input. Combine them with &&, || and !.
+// Terminal, Input, Usage. Keys: turnRunning, terminalOpen, previewOpen,
+// filesOpen (in Thread), composerEmpty (in Composer), os == macos. Combine
+// them with &&, ||, ! and >. An unknown name is reported, not ignored.
 // The keyboard shortcuts sheet (? or mod-/) lists every command.
 [
   // { "key": "mod-shift-n", "command": "orbit::NewThread" },
@@ -734,15 +789,40 @@ fn qualify(name: &str) -> String {
     if name.contains("::") { name.to_owned() } else { format!("orbit::{name}") }
 }
 
-/// Checks a `when` clause: it must parse and name only known contexts.
+/// Checks a `when` clause: it must parse and name only known contexts and
+/// context keys. An unknown name is an error, never quietly false, so a
+/// typo can't leave a rule that never runs.
 pub(crate) fn check_when(when: &str) -> Result<KeyBindingContextPredicate, String> {
+    check_when_in(when, &[])
+}
+
+/// [`check_when`], also accepting the contexts in `registered`.
+pub(crate) fn check_when_in(when: &str, registered: &[SharedString]) -> Result<KeyBindingContextPredicate, String> {
     let predicate = KeyBindingContextPredicate::parse(when).map_err(|err| format!("\"when\" does not parse: {err}"))?;
     let mut names = Vec::new();
     identifiers(&predicate, &mut names);
-    match names.into_iter().find(|name| !KNOWN_CONTEXTS.contains(&name.as_ref())) {
+    let known = |name: &SharedString| {
+        KNOWN_CONTEXTS.contains(&name.as_ref()) || STATE_KEYS.contains(&name.as_ref()) || registered.contains(name)
+    };
+    match names.into_iter().find(|name| !known(name)) {
         Some(unknown) => Err(format!("\"when\" names an unknown context “{unknown}”")),
         None => Ok(predicate),
     }
+}
+
+/// Every context the built-in bindings (not the user's) name.
+pub(crate) fn registered_contexts(cx: &App) -> Vec<SharedString> {
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let mut out = Vec::new();
+    for binding in keymap.bindings().filter(|b| b.meta() != Some(USER_META)) {
+        if let Some(predicate) = binding.predicate() {
+            identifiers(&predicate, &mut out);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn identifiers(predicate: &KeyBindingContextPredicate, out: &mut Vec<SharedString>) {
@@ -762,12 +842,13 @@ fn identifiers(predicate: &KeyBindingContextPredicate, out: &mut Vec<SharedStrin
 /// Resolves rules into bindings against the registered commands.
 fn load(text: &str, cx: &App) -> (Vec<KeyBinding>, Report) {
     let (rules, mut problems) = parse(text);
+    let registered = registered_contexts(cx);
     let mut bindings = Vec::new();
     let mut seen: Vec<(String, Option<String>, String)> = Vec::new();
     for (ix, rule) in rules.iter().enumerate() {
         let n = ix + 1;
         let keys = expand_mod(&rule.keys);
-        let context = match rule.when.as_deref().map(check_when).transpose() {
+        let context = match rule.when.as_deref().map(|when| check_when_in(when, &registered)).transpose() {
             Ok(predicate) => predicate.map(Rc::new),
             Err(message) => {
                 problems.push(format!("Rule {n} ({}): {message}.", rule.keys));
@@ -1047,6 +1128,51 @@ mod tests {
     }
 
     #[test]
+    fn every_default_names_known_contexts() {
+        for binding in crate::actions::defaults() {
+            if let Some(when) = binding.context {
+                assert!(check_when(when).is_ok(), "{when}: {:?}", check_when(when).err());
+            }
+        }
+    }
+
+    #[test]
+    fn context_keys_test_what_holds_and_typos_are_errors() {
+        use gpui_kit::KeyBindingContextPredicate as P;
+        let running = crate::thread::thread_context(true, false, false, true);
+        let idle = crate::thread::thread_context(false, true, false, false);
+        let when = check_when("Thread && turnRunning && !terminalOpen").unwrap();
+        assert!(when.eval(std::slice::from_ref(&running)));
+        assert!(!when.eval(std::slice::from_ref(&idle)));
+        assert!(P::parse("filesOpen").unwrap().eval(&[running]));
+        assert!(check_when("Composer && composerEmpty").is_ok());
+        assert!(check_when("Thread && os == macos").is_ok());
+        let err = check_when("Thread && terminalFocus").unwrap_err();
+        assert!(err.contains("terminalFocus"), "T3's key is not quietly false: {err}");
+        // A context a built-in binding names is known without a list entry.
+        assert!(super::check_when_in("Pane && Thread", &["Pane".into()]).is_ok());
+    }
+
+    #[test]
+    fn the_file_is_watched_where_editors_replace_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::FILE_NAME);
+        let (_watcher, mut changes) = super::watch_file(&path).unwrap();
+        // An editor writes a copy and renames it over the file.
+        let copy = dir.path().join("keybindings.json.swp");
+        std::fs::write(&copy, "[]").unwrap();
+        std::fs::rename(&copy, &path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if changes.try_recv().is_ok() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "no change seen");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
     fn when_clauses_must_name_real_contexts() {
         assert!(check_when("Deck && !Input").is_ok());
         assert!(check_when("Input && mode == editor").is_ok(), "keys on a context are not contexts");
@@ -1215,6 +1341,30 @@ mod ui_tests {
         })
         .unwrap();
         assert_eq!(*log.borrow(), vec!["next", "next"], "j is back, z is gone, y still runs it");
+    }
+
+    #[gpui_kit::test]
+    fn a_changed_file_is_read_once_and_the_defaults_stay(cx: &mut TestAppContext) {
+        let (handle, log, deck, _, _) = open(cx, "[]");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::FILE_NAME);
+        cx.update(|cx| cx.global_mut::<super::KeymapState>().path = path.clone());
+        // Saved elsewhere, with a rule that can't apply: the others do.
+        std::fs::write(&path, r#"[{ "key": "x", "command": "DeckNext", "when": "Deck" }, { "key": "q", "command": "Nope" }]"#).unwrap();
+        cx.update(|cx| {
+            let report = super::reload_if_changed(cx).expect("the change is seen");
+            assert_eq!((report.applied, report.problems.len()), (1, 1));
+            assert_eq!(super::reload_if_changed(cx), None, "read once per change");
+        });
+        cx.update_window(handle, |_, window, cx| {
+            deck.focus(window, cx);
+            window.render_frame(cx);
+            window.press("x", cx);
+            // Defaults are never in the file and always apply under it.
+            window.press("j", cx);
+        })
+        .unwrap();
+        assert_eq!(*log.borrow(), vec!["next", "next"]);
     }
 
     #[gpui_kit::test]

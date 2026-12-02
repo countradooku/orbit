@@ -76,6 +76,9 @@ qrcode = { version = "0.14", default-features = false }
 # Scaling large photos down before they are attached (`composer::images`);
 # the version and codecs GPUI already builds.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# Watching keybindings.json so edits in another editor apply at once
+# (`keymap::watch`); the version the engine already links.
+notify = "9"
 
 [dev-dependencies]
 tempfile = "3"
