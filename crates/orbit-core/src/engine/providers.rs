@@ -126,6 +126,8 @@ pub(crate) struct ProvidersExtra {
     pub(crate) latest: HashMap<String, Latest>,
     /// Update terminals running, by instance.
     pub(crate) running: HashMap<TermId, String>,
+    /// Instances whose updater waits for the one running ("Update all").
+    pub(crate) update_queue: Vec<String>,
     pub(crate) next_check: Option<Instant>,
     /// Packages (and the registry) being read now, so checks don't overlap.
     in_flight: HashSet<String>,
@@ -161,6 +163,7 @@ impl ProvidersExtra {
                 .and_then(|t| sonic_rs::from_str(&t).ok())
                 .unwrap_or_default(),
             running: HashMap::new(),
+            update_queue: Vec::new(),
             next_check: None,
             in_flight: HashSet::new(),
             started: false,
@@ -354,6 +357,7 @@ impl Orchestrator {
             ProvidersCommand::CheckUpdates { force } => self.check_updates(force),
             ProvidersCommand::Update { instance } => self.update_agent(&instance),
             ProvidersCommand::SetUpdateChecks { on } => Outcome::Ready(self.set_update_checks(on)),
+            ProvidersCommand::UpdateAll => Outcome::Ready(self.update_all()),
         }
     }
 
@@ -379,7 +383,18 @@ impl Orchestrator {
                     UpdateSource::Unknown => (None, 0, None),
                 };
                 let running = self.providers_extra.running.iter().find(|(_, i)| **i == t.instance).map(|(term, _)| *term);
-                AgentUpdate { instance: t.instance, installed: t.installed, latest, source: t.source, checked_ms, problem, command: t.command, running }
+                let queued = self.providers_extra.update_queue.contains(&t.instance);
+                AgentUpdate {
+                    instance: t.instance,
+                    installed: t.installed,
+                    latest,
+                    source: t.source,
+                    checked_ms,
+                    problem,
+                    command: t.command,
+                    running,
+                    queued,
+                }
             })
             .collect();
         ProvidersState {
@@ -923,13 +938,65 @@ impl Orchestrator {
         reply(ProvidersReply::Repinned { version })
     }
 
-    /// A terminal ended: when it ran an update, check the agent again.
+    /// A terminal ended: when it ran an update, check the agent again and
+    /// start the next updater "Update all" queued.
     pub(crate) fn providers_terminal_exited(&mut self, term: TermId) {
         let Some(id) = self.providers_extra.running.remove(&term) else { return };
         if let Some(instance) = presets::find(&self.store.settings().agents.instances, &id) {
             self.probe_instance(&instance);
         }
+        self.start_queued_update();
         self.providers_state_changed();
+    }
+
+    /// "Update all": registry agents move to the registry's newest
+    /// version now; the others' updaters run one at a time.
+    fn update_all(&mut self) -> CommandResult {
+        let due: Vec<AgentUpdate> =
+            self.providers_state().updates.into_iter().filter(|u| u.available() && u.running.is_none() && !u.queued).collect();
+        if due.is_empty() {
+            return Err("Every agent is up to date.".into());
+        }
+        let entries = self.providers_extra.registry_copy().map(|c| c.entries.clone()).unwrap_or_default();
+        let mut out = Vec::new();
+        for update in due {
+            let outcome = match update.source {
+                UpdateSource::Registry { .. } => match self.repin_to(&update.instance, &entries) {
+                    Ok(Reply::Providers(ProvidersReply::Repinned { version })) => UpdateOutcome::Repinned { version },
+                    Ok(_) => UpdateOutcome::Failed { message: "The agent didn’t move to the new version.".into() },
+                    Err(message) => UpdateOutcome::Failed { message },
+                },
+                _ => {
+                    self.providers_extra.update_queue.push(update.instance.clone());
+                    UpdateOutcome::Queued
+                }
+            };
+            out.push(UpdateStarted { instance: update.instance, outcome });
+        }
+        // The first queued updater starts now unless one already runs.
+        if let Some((term, instance)) = self.start_queued_update()
+            && let Some(entry) = out.iter_mut().find(|e| e.instance == instance)
+        {
+            let command = self.providers_state().update(&instance).and_then(|u| u.command.clone()).unwrap_or_default();
+            entry.outcome = UpdateOutcome::Running { term, command };
+        }
+        self.providers_state_changed();
+        reply(ProvidersReply::UpdatingAll(out))
+    }
+
+    /// Starts the next queued updater when none runs: its terminal and
+    /// instance. One that can't start is skipped (with a warning).
+    fn start_queued_update(&mut self) -> Option<(TermId, String)> {
+        while self.providers_extra.running.is_empty() && !self.providers_extra.update_queue.is_empty() {
+            let instance = self.providers_extra.update_queue.remove(0);
+            let Some(target) = self.update_targets().into_iter().find(|t| t.instance == instance) else { continue };
+            match self.run_updater(&target) {
+                Ok(Reply::Providers(ProvidersReply::Updating { term, .. })) => return Some((term, instance)),
+                Ok(_) => {}
+                Err(e) => log::warn!("agents: the update of {instance} didn’t start: {e}"),
+            }
+        }
+        None
     }
 
     /// Background work: the secrets are read once, and every hour the

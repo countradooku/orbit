@@ -60,6 +60,18 @@ pub(super) fn update_button(app: &Entity<AppState>, instance: &str, name: &str, 
                 .into_any_element(),
         );
     }
+    if update.queued {
+        return Some(
+            Button::new(id)
+                .outline()
+                .small()
+                .icon(Icon::new(Lucide::Clock))
+                .label("Waiting to update")
+                .tooltip("Its updater starts when the one running now ends")
+                .disabled(true)
+                .into_any_element(),
+        );
+    }
     let latest = update.latest.clone().filter(|_| update.available())?;
     let tooltip = match &update.command {
         Some(command) => format!("Runs {command} in a terminal"),
@@ -75,6 +87,60 @@ pub(super) fn update_button(app: &Entity<AppState>, instance: &str, name: &str, 
             .on_click(move |_, window, cx| start_update(app.clone(), instance.clone(), name.clone(), window, cx))
             .into_any_element(),
     )
+}
+
+/// "Update all": updates every agent with a newer version, opens the first
+/// updater's terminal and says what happened to the rest.
+pub(super) fn update_all(app: Entity<AppState>, window: &mut Window, cx: &mut App) {
+    let task = app.update(cx, |app, cx| app.call(Command::Providers(ProvidersCommand::UpdateAll), cx));
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let result = task.await;
+        let _ = handle.update(cx, |_, window, cx| match result {
+            Ok(Reply::Providers(ProvidersReply::UpdatingAll(started))) => {
+                let name_of = |id: &str, cx: &App| {
+                    app.read(cx).state().providers.iter().find(|p| p.instance_id() == id).map_or(id.to_owned(), |p| p.display_name().to_owned())
+                };
+                let summary = update_all_summary(&started, |id| name_of(id, cx));
+                let first = started.iter().find_map(|s| match &s.outcome {
+                    UpdateOutcome::Running { term, command } => Some((*term, command.clone(), name_of(&s.instance, cx))),
+                    _ => None,
+                });
+                if let Some((term, command, name)) = first {
+                    open_update(app.clone(), term, command, &name, window, cx);
+                }
+                window.push_notification(gpui_kit::component::notification::Notification::info(summary), cx);
+            }
+            Ok(_) => {}
+            Err(message) => window.push_notification(crate::notify::error(message), cx),
+        });
+    })
+    .detach();
+}
+
+/// What "Update all" did, in a sentence or two: who updates now, who
+/// waits, who moved to a new version, who couldn't.
+pub(super) fn update_all_summary(started: &[UpdateStarted], name: impl Fn(&str) -> String) -> String {
+    let mut running = Vec::new();
+    let mut queued = Vec::new();
+    let mut lines = Vec::new();
+    for s in started {
+        match &s.outcome {
+            UpdateOutcome::Running { .. } => running.push(name(&s.instance)),
+            UpdateOutcome::Queued => queued.push(name(&s.instance)),
+            UpdateOutcome::Repinned { version } => lines.push(format!("{} now runs {version}.", name(&s.instance))),
+            UpdateOutcome::Failed { message } => lines.push(format!("{}: {message}", name(&s.instance))),
+        }
+    }
+    let mut out = Vec::new();
+    if !running.is_empty() {
+        out.push(format!("Updating {}.", running.join(", ")));
+    }
+    if !queued.is_empty() {
+        out.push(format!("Then {}, one at a time.", queued.join(", ")));
+    }
+    out.extend(lines);
+    out.join(" ")
 }
 
 fn start_update(app: Entity<AppState>, instance: String, name: String, window: &mut Window, cx: &mut App) {
@@ -685,5 +751,28 @@ mod tests {
         assert_eq!(registry_meta(&agent), "Install uv first.");
         agent.added = Some("gemini".into());
         assert_eq!(registry_meta(&agent), "Apache-2.0");
+    }
+}
+
+#[cfg(test)]
+mod update_all_tests {
+    use orbit_proto::{TermId, UpdateOutcome, UpdateStarted};
+
+    use super::update_all_summary;
+
+    #[test]
+    fn update_all_says_who_updates_who_waits_and_who_moved() {
+        let started = vec![
+            UpdateStarted { instance: "claude".into(), outcome: UpdateOutcome::Running { term: TermId(1), command: "claude update".into() } },
+            UpdateStarted { instance: "codex".into(), outcome: UpdateOutcome::Queued },
+            UpdateStarted { instance: "opencode".into(), outcome: UpdateOutcome::Queued },
+            UpdateStarted { instance: "gemini".into(), outcome: UpdateOutcome::Repinned { version: "0.5.0".into() } },
+            UpdateStarted { instance: "kiro".into(), outcome: UpdateOutcome::Failed { message: "The ACP registry no longer lists that agent.".into() } },
+        ];
+        let name = |id: &str| id[..1].to_uppercase() + &id[1..];
+        assert_eq!(
+            update_all_summary(&started, name),
+            "Updating Claude. Then Codex, Opencode, one at a time. Gemini now runs 0.5.0. Kiro: The ACP registry no longer lists that agent."
+        );
     }
 }

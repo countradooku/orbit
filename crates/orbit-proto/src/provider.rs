@@ -62,6 +62,11 @@ pub enum ProvidersCommand {
     /// (`CheckUpdates { force: true }`, the registry dialog, Update now).
     /// Kept by the engine. Replies `State`.
     SetUpdateChecks { on: bool },
+    /// Updates every agent with a newer version: registry agents move to
+    /// the registry's version at once; the others' updaters run one after
+    /// another in terminals (two package installs at the same time can
+    /// break each other). Replies [`ProvidersReply::UpdatingAll`].
+    UpdateAll,
 }
 
 impl std::fmt::Debug for ProvidersCommand {
@@ -82,6 +87,7 @@ impl std::fmt::Debug for ProvidersCommand {
             ProvidersCommand::CheckUpdates { force } => f.debug_struct("CheckUpdates").field("force", force).finish(),
             ProvidersCommand::Update { instance } => f.debug_struct("Update").field("instance", instance).finish(),
             ProvidersCommand::SetUpdateChecks { on } => f.debug_struct("SetUpdateChecks").field("on", on).finish(),
+            ProvidersCommand::UpdateAll => f.write_str("UpdateAll"),
         }
     }
 }
@@ -99,6 +105,30 @@ pub enum ProvidersReply {
     Updating { term: TermId, command: String },
     /// A registry agent now runs `version`.
     Repinned { version: String },
+    /// What "Update all" did, per instance.
+    UpdatingAll(Vec<UpdateStarted>),
+}
+
+/// One agent's part of "Update all".
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct UpdateStarted {
+    pub instance: String,
+    pub outcome: UpdateOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum UpdateOutcome {
+    /// Its updater runs in this terminal.
+    Running { term: TermId, command: String },
+    /// It waits for the updater before it to end
+    /// ([`AgentUpdate::queued`]).
+    Queued,
+    /// A registry agent now runs this version.
+    Repinned { version: String },
+    /// It couldn't be updated: why.
+    Failed { message: String },
 }
 
 /// Everything about provider instances that is not in the settings.
@@ -262,6 +292,8 @@ pub struct AgentUpdate {
     pub command: Option<String>,
     /// The terminal an update runs in now.
     pub running: Option<TermId>,
+    /// Waiting for another agent's updater to end ("Update all").
+    pub queued: bool,
 }
 
 impl AgentUpdate {
@@ -497,6 +529,7 @@ mod tests {
                 problem: None,
                 command: Some("claude update".into()),
                 running: Some(TermId(3)),
+                queued: false,
             }],
             secret_storage: SecretStorage::Keychain,
             auto_update_checks: true,

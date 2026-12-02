@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::component::button::Button;
-use gpui_kit::component::{Icon, IconName, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::*;
 use orbit_proto::*;
 
@@ -31,6 +31,7 @@ pub(super) fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
 fn more_group(app: &Entity<AppState>, missing: Vec<String>) -> SettingGroup {
     let registry_app = app.clone();
     let check_app = app.clone();
+    let update_all_app = app.clone();
     let (checks_app, set_checks_app) = (app.clone(), app.clone());
     let mut group = SettingGroup::new().title("More agents").items([
         SettingItem::new(
@@ -104,6 +105,32 @@ fn more_group(app: &Entity<AppState>, missing: Vec<String>) -> SettingGroup {
         .description("Orbit checks each agent and its account when it starts. Check again does it now, and looks for new versions too.")
         .keywords(["refresh", "probe", "status", "update", "version"]),
     )
+    .item(
+        SettingItem::new(
+            "Update every agent",
+            SettingField::render(move |_, _, cx| {
+                let app = update_all_app.clone();
+                let due = updates_due(super::providers::state(&app, cx).as_ref());
+                Button::new("update-all-agents")
+                    .outline()
+                    .small()
+                    .icon(Icon::new(Lucide::Download))
+                    .label(if due == 0 { "Update all".to_owned() } else { format!("Update all ({due})") })
+                    .disabled(due == 0)
+                    .on_click(move |_, window, cx| super::providers::update_all(app.clone(), window, cx))
+            }),
+        )
+        .description(
+            "Updates every agent with a newer version. Registry agents move to the new version at once; \
+             the others' updaters run one after another, each in a terminal you can watch from its card.",
+        )
+        .keywords(["update", "upgrade", "all", "version", "npm", "registry"]),
+    )
+}
+
+/// Agents with a newer version that isn't being installed already.
+fn updates_due(state: Option<&ProvidersState>) -> usize {
+    state.map_or(0, |s| s.updates.iter().filter(|u| u.available() && u.running.is_none() && !u.queued).count())
 }
 
 /// Whether the engine checks for new versions by itself: on until the

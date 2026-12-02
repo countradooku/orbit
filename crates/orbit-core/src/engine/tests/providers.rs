@@ -815,3 +815,58 @@ fn a_saved_model_alias_reaches_the_agent_as_the_slug_it_lists() {
         assert_eq!(r.o.store.thread(id).unwrap().config.model, "haiku");
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn update_all_runs_each_updater_after_the_one_before() {
+    use std::os::unix::fs::PermissionsExt as _;
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        // Stand-ins for `claude update` and `opencode upgrade`.
+        let script = |name: &str| {
+            let bin = dir.path().join(name);
+            std::fs::write(&bin, format!("#!/bin/sh\nsleep 0.2\necho \"{name} ran $1\"\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin.display().to_string()
+        };
+        let (claude, opencode) = (script("claude"), script("opencode"));
+        let mut r = Rig::new(dir.path());
+        // Nothing to update yet.
+        let err = r.run(ProvidersCommand::UpdateAll).await.unwrap_err();
+        assert!(err.contains("up to date"), "{err}");
+
+        r.probed(ProviderKind::Claude, "claude", &claude, "2.1.3");
+        r.probed(ProviderKind::OpenCode, "opencode", &opencode, "1.0.0");
+        r.net.answer(&crate::provider::updates::npm_latest_url("@anthropic-ai/claude-code"), 200, NPM_CLAUDE);
+        r.net.answer(&crate::provider::updates::npm_latest_url("opencode-ai"), 200, r#"{"name":"opencode-ai","version":"1.2.0"}"#);
+        r.ok(ProvidersCommand::CheckUpdates { force: true }).await;
+        let state = r.state().await;
+        assert!(state.update("claude").unwrap().available() && state.update("opencode").unwrap().available());
+
+        // The first updater runs, the second waits for it.
+        let ProvidersReply::UpdatingAll(started) = r.ok(ProvidersCommand::UpdateAll).await else { panic!() };
+        assert_eq!(started.len(), 2, "{started:?}");
+        let first = match &started[0].outcome {
+            UpdateOutcome::Running { term, command } => {
+                assert_eq!(command, &format!("{claude} update"));
+                *term
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(started[1], UpdateStarted { instance: "opencode".into(), outcome: UpdateOutcome::Queued });
+        let state = r.state().await;
+        assert!(state.update("opencode").unwrap().queued);
+        // Asking again while they run starts nothing more.
+        assert!(r.run(ProvidersCommand::UpdateAll).await.unwrap_err().contains("up to date"));
+
+        // When the first ends, the second starts, and then ends too.
+        r.until("the second updater", Duration::from_secs(20), |r| {
+            r.o.providers_extra.running.values().any(|i| i == "opencode")
+        })
+        .await;
+        assert!(!r.state().await.update("opencode").unwrap().queued);
+        r.until("both updaters", Duration::from_secs(20), |r| r.o.providers_extra.running.is_empty()).await;
+        let Ok(Reply::TerminalTail { data, .. }) = r.o.handle_command(Command::ReadTerminal { term: first, max_bytes: 0 }) else { panic!() };
+        assert!(String::from_utf8_lossy(&data).contains("claude ran update"));
+    });
+}
