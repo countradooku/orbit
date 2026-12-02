@@ -16,6 +16,13 @@
 //! * **A fresh session is next** (`/clear`, until something is sent): the
 //!   agent won't see the conversation above; Keep the current session
 //!   takes it back (`Command::KeepSession`).
+//! * **This host runs another orbitd** than this app: Update orbitd… or
+//!   Later.
+//! * **Auto-balanced machines need an update** (Home, when load balancing
+//!   can start the thread on another computer): how many, which, and the
+//!   way to Settings › Updates.
+//! * **A repository is being cloned** (Home): its progress and Cancel;
+//!   when it fails, Retry; when done, Open.
 
 use std::time::Duration;
 
@@ -166,6 +173,49 @@ pub(super) fn trouble_for(providers: &[ProviderInfo], config: &ThreadConfig) -> 
     }
 }
 
+/// What the host update banner says under its title.
+fn host_update_detail() -> String {
+    let this = crate::update::VERSION;
+    format!("This app is {this}. Update orbitd so the two match; features either side added may not work until then.")
+}
+
+/// The names of the machines load balancing may pick (not `active`, not
+/// Manual only) whose `orbitd` is behind; `None` when there are none.
+/// `pool` is every host's (id, balance weight key); `behind` (id, name).
+fn balanced_behind(pool: &[(String, String)], active: &str, behind: &[(String, String)]) -> Option<Vec<String>> {
+    if pool.len() < 2 {
+        return None;
+    }
+    let manual = orbit_net::balance::Weight::ManualOnly.key();
+    let names: Vec<String> = behind
+        .iter()
+        .filter(|(id, _)| id != active)
+        .filter(|(id, _)| pool.iter().any(|(p, weight)| p == id && weight != manual))
+        .map(|(_, name)| name.clone())
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
+/// A clone phase, for the key a dismissal remembers.
+fn clone_phase_key(phase: &ClonePhase) -> &'static str {
+    match phase {
+        ClonePhase::Running => "running",
+        ClonePhase::Done(_) => "done",
+        ClonePhase::Failed(_) => "failed",
+        ClonePhase::Cancelled => "cancelled",
+    }
+}
+
+/// Retry's request for a clone: the same address into the same folder.
+fn retry_request(clone: &CloneState) -> crate::project::clone::CloneRequest {
+    let folder = std::path::Path::new(&clone.folder);
+    crate::project::clone::CloneRequest {
+        source: clone.url.clone(),
+        parent: folder.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+        name: folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+    }
+}
+
 /// The share of the tightest window at which the composer says usage is
 /// running out.
 const RUNNING_OUT: f32 = 0.9;
@@ -192,6 +242,146 @@ impl Composer {
         out.extend(self.agent_banner(cx));
         out.extend(self.usage_banner(cx));
         out.extend(self.fresh_session_banner(cx));
+        out.extend(self.host_update_banner(cx));
+        out.extend(self.balance_update_banner(cx));
+        out.extend(self.clone_banners(cx));
+        out
+    }
+
+    /// Whether the banner `key` was put away (Dismiss).
+    fn put_away(&self, key: &str) -> bool {
+        self.dismissed_banner.as_deref() == Some(key)
+    }
+
+    fn dismiss_button(&self, id: &str, key: String, cx: &mut Context<Self>) -> AnyElement {
+        Button::new(SharedString::from(format!("{id}-dismiss")))
+            .small()
+            .ghost()
+            .label("Dismiss")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.dismissed_banner = Some(key.clone());
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// The host this composer's thread runs on has another `orbitd` than
+    /// this app.
+    fn host_update_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let behind = crate::update::everything::hosts_behind(&self.app, cx);
+        let item = behind.into_iter().find(|p| matches!(p, crate::update::everything::Pending::Host { active: true, .. }))?;
+        let crate::update::everything::Pending::Host { label, version, .. } = item.clone() else { return None };
+        let theme = cx.theme().clone();
+        let app = self.app.clone();
+        let update = Button::new("host-update")
+            .small()
+            .outline()
+            .icon(Lucide::Download)
+            .label("Update orbitd…")
+            .on_click(move |_, window, cx| crate::hosts::install::open(&app, window, cx));
+        let later = Button::new("host-update-later")
+            .small()
+            .ghost()
+            .label("Later")
+            .tooltip("Hide this until a newer version is out")
+            .on_click(move |_, _, cx| crate::update::everything::put_off(&item, cx));
+        Some(
+            Banner::new(SharedString::from(format!("host-update-{label}-{version}")), Icon::new(Lucide::CircleArrowUp), theme.info)
+                .title(format!("{label} runs orbitd from Orbit {version}"))
+                .detail(host_update_detail())
+                .action(later)
+                .action(update)
+                .into_any_element(),
+        )
+    }
+
+    /// Home, with load balancing able to start the thread elsewhere: the
+    /// machines it can pick whose `orbitd` needs an update.
+    fn balance_update_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.thread_id().is_some() {
+            return None;
+        }
+        let app = self.app.read(cx);
+        let active = app.active_entry().id.clone();
+        let pool: Vec<(String, String)> =
+            app.hosts().hosts.iter().map(|h| (h.id.clone(), h.balance.clone())).collect();
+        let behind: Vec<(String, String)> = crate::update::everything::hosts_behind(&self.app, cx)
+            .into_iter()
+            .filter_map(|p| match p {
+                crate::update::everything::Pending::Host { id, label, .. } => Some((id, label)),
+                _ => None,
+            })
+            .collect();
+        let names = balanced_behind(&pool, &active, &behind)?;
+        let key = format!("balance-update-{}", names.join(","));
+        if self.put_away(&key) {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let count = names.len();
+        let title = if count == 1 { "Update available for 1 machine".to_owned() } else { format!("Update available for {count} machines") };
+        let show = Button::new("balance-update-show")
+            .small()
+            .outline()
+            .label("Show updates")
+            .on_click(|_, window, cx| crate::settings::open_at(crate::update::SETTINGS_PAGE_TITLE, window, cx));
+        Some(
+            Banner::new(SharedString::from(key.clone()), Icon::new(Lucide::CircleArrowUp), theme.info)
+                .title(title)
+                .detail(format!(
+                    "Load balancing can start threads on {}, whose orbitd is another version than this app.",
+                    names.join(", ")
+                ))
+                .action(self.dismiss_button("balance-update", key, cx))
+                .action(show)
+                .into_any_element(),
+        )
+    }
+
+    /// Home: each repository being cloned, or that just failed to.
+    fn clone_banners(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.thread_id().is_some() {
+            return Vec::new();
+        }
+        let theme = cx.theme().clone();
+        let mut clones: Vec<CloneState> = self.app.read(cx).state().clones.values().cloned().collect();
+        clones.sort_by_key(|c| c.id);
+        let mut out = Vec::new();
+        for clone in clones {
+            let key = format!("clone-{}-{}", clone.id, clone_phase_key(&clone.phase));
+            if self.put_away(&key) || matches!(clone.phase, ClonePhase::Done(_) | ClonePhase::Cancelled) {
+                continue;
+            }
+            let name = std::path::Path::new(&clone.folder)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| clone.url.clone());
+            let (title, line) = crate::project::clone::describe(&name, Some(&clone));
+            let id = clone.id;
+            let banner = match &clone.phase {
+                ClonePhase::Running => {
+                    let app = self.app.clone();
+                    Banner::new(SharedString::from(key.clone()), Icon::new(Lucide::Download), if clone.stalled { theme.warning } else { theme.info })
+                        .title(title)
+                        .detail(line)
+                        .action(Button::new(("clone-banner-cancel", id)).small().ghost().label("Cancel").on_click(move |_, window, cx| {
+                            app.update(cx, |app, cx| app.run(Command::Workspace(WorkspaceCommand::CancelClone { clone: id }), window, cx));
+                        }))
+                }
+                _ => {
+                    let app = self.app.clone();
+                    let request = retry_request(&clone);
+                    Banner::new(SharedString::from(key.clone()), Icon::new(Lucide::Download), theme.danger)
+                        .title(title)
+                        .detail(line)
+                        .action(self.dismiss_button(&format!("clone-banner-{id}"), key.clone(), cx))
+                        .action(Button::new(("clone-banner-retry", id)).small().outline().label("Retry").on_click(move |_, window, cx| {
+                            crate::project::clone::start(&app, request.clone(), window, cx);
+                        }))
+                }
+            };
+            out.push(banner.into_any_element());
+        }
         out
     }
 
@@ -364,7 +554,24 @@ impl Composer {
 mod tests {
     use orbit_proto::*;
 
-    use super::{AgentTrouble, agent_trouble, trouble_for, usage_warning};
+    use super::{AgentTrouble, agent_trouble, balanced_behind, retry_request, trouble_for, usage_warning};
+
+    #[test]
+    fn the_balance_banner_names_machines_balancing_can_pick_that_are_behind() {
+        let s = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        let pool = [s("local", ""), s("ssh:box", ""), s("ssh:old", "manual"), s("url:x", "prefer")];
+        let behind = [s("ssh:box", "Build box"), s("ssh:old", "Old box"), s("local", "This Mac")];
+        assert_eq!(balanced_behind(&pool, "local", &behind), Some(vec!["Build box".to_owned()]), "not Manual only, not the shown one");
+        assert_eq!(balanced_behind(&pool, "local", &[]), None);
+        assert_eq!(balanced_behind(&pool[..1], "x", &behind), None, "one machine: nothing to balance");
+    }
+
+    #[test]
+    fn a_failed_clone_retries_into_the_same_folder() {
+        let clone = CloneState { id: 1, url: "https://github.com/o/r.git".into(), folder: "/code/r".into(), phase: ClonePhase::Failed("x".into()), stage: String::new(), percent: None, stalled: false };
+        let request = retry_request(&clone);
+        assert_eq!((request.source.as_str(), request.parent.as_str(), request.name.as_str()), ("https://github.com/o/r.git", "/code", "r"));
+    }
 
     #[test]
     fn the_agent_banner_says_what_keeps_the_agent_from_running() {
