@@ -585,6 +585,11 @@ impl Hub {
                         hit.label
                     ));
                     vec![vec![Button::new("No", format!("{base}:n"), Style::Danger)]]
+                } else if matches!(kind, RequestKind::Secret { .. } | RequestKind::Link { .. }) {
+                    // A value or a machine is given in the app only; it can
+                    // be declined here.
+                    text.push_str("\n\nAnswer it in the Orbit app; you can decline it here.");
+                    vec![vec![Button::new("Decline", format!("{base}:n"), Style::Danger)]]
                 } else if matches!(kind, RequestKind::Plan { .. }) {
                     vec![vec![
                         Button::new("Carry it out", format!("{base}:y"), Style::Primary),
@@ -621,7 +626,9 @@ impl Hub {
             Decision::Answer { text } => format!("Answered: {}", text.lines().collect::<Vec<_>>().join(", ")),
             Decision::AllowAlways => "Always allowed".to_owned(),
             Decision::Cancel => "Denied and stopped".to_owned(),
-            Decision::Choose { .. } => "Answered".to_owned(),
+            Decision::Choose { .. } | Decision::AnswerWith { .. } => "Answered".to_owned(),
+            Decision::Secret { .. } => "Shared".to_owned(),
+            Decision::Link { machine, .. } => format!("Linked {machine}"),
         };
         let mut msg = asked.msg.clone();
         msg.buttons.clear();
@@ -1209,6 +1216,11 @@ fn describe_request(kind: &RequestKind, title: &str) -> String {
         RequestKind::Tool { name, input } => format!("**Use {name}?** · {title}\n```\n{}\n```", cut(input, 600)),
         RequestKind::Plan { plan } => format!("**Plan ready** · {title}\n{}", cut(plan, 3000)),
         RequestKind::Question { question, .. } => format!("**Question** · {title}\n{question}"),
+        RequestKind::Secret { name, prompt } => format!("**The agent asks for the secret `{name}`** · {title}\n{}", cut(prompt, 600)),
+        RequestKind::Link { machine, reason } => {
+            let what = if machine.is_empty() { "a machine".to_owned() } else { format!("`{machine}`") };
+            format!("**The agent asks to link {what}** · {title}\n{}", cut(reason, 600))
+        }
     }
 }
 
