@@ -543,9 +543,10 @@ impl ForgeView {
             cx.notify();
             return;
         }
-        let query = self.query.read(cx).value().to_string();
+        let mut query = self.issue_query.clone();
+        query.text = self.query.read(cx).value().to_string();
         let generation = self.issues.begin();
-        let task = self.call(ForgeCommand::Issues { project: self.project, tracker, query, refresh }, cx);
+        let task = self.call(ForgeCommand::ListIssues { project: self.project, tracker, query, refresh }, cx);
         cx.spawn(async move |this, cx| {
             let result = task.await.and_then(|reply| match reply {
                 Reply::Forge(ForgeReply::Issues(list)) => Ok(list),
@@ -571,6 +572,8 @@ impl ForgeView {
 
     fn load_issue(&mut self, refresh: bool, cx: &mut Context<Self>) {
         let Some(key) = self.selected_issue.clone() else { return };
+        self.older_comments.clear();
+        self.comment_page = 0;
         let generation = self.issue.begin();
         let task = self.call(ForgeCommand::Issue { project: self.project, tracker: self.tracker, key, refresh }, cx);
         cx.spawn(async move |this, cx| {
