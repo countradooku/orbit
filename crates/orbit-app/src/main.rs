@@ -62,6 +62,7 @@ mod undo;
 mod nav_history;
 mod search_files;
 mod quit_key;
+mod recovery;
 mod regions;
 mod ui;
 mod usage;
@@ -305,13 +306,19 @@ fn main() {
                 MenuItem::action("Collect Diagnostics…", diagnostics::CollectDiagnostics),
             ]),
         ]);
+        // An engine that can't start opens the recovery window instead
+        // (`recovery`): why, and the ways out.
         let (connection, hosts, startup) = match starting.join() {
             Ok(Ok(started)) => started,
             Ok(Err(err)) => {
                 eprintln!("Orbit couldn’t start its engine: {err}");
-                std::process::exit(1);
+                recovery::open(err.to_string(), quit_data_dir.clone(), cx);
+                return;
             }
-            Err(_) => std::process::exit(1),
+            Err(_) => {
+                recovery::open("The startup thread stopped unexpectedly.".to_owned(), quit_data_dir.clone(), cx);
+                return;
+            }
         };
         let fallback = connection.fallback.clone();
         let endpoint = control_endpoint(&connection.backend, &startup.data_dir);
