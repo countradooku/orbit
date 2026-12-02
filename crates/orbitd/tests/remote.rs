@@ -536,7 +536,7 @@ fn a_device_pairs_connects_and_is_revoked() {
     host.start().unwrap();
     let mut desk = App::open(host.connect().unwrap());
     let share = |app: &mut App, command: ShareCommand| match app.call(Command::Host(HostCommand::Share(command))) {
-        Ok(Reply::Host(HostReply::Share(status))) => status,
+        Ok(Reply::Host(HostReply::Share(status))) => *status,
         other => panic!("{other:?}"),
     };
     // Off by default.

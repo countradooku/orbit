@@ -156,6 +156,12 @@ here).
   same protocol as its loopback endpoint, to **paired devices only**: the host's
   own token does not work there. Everything on it is encrypted (see
   "Encrypted transport" below).
+* **A Tailscale HTTPS name.** On a tailnet, "Give it a Tailscale HTTPS name"
+  runs `tailscale serve --bg --https=8443` for the listener. Devices then reach
+  it at `wss://<machine>.<tailnet>.ts.net:8443/` with Tailscale's certificate,
+  a name that stays when the address changes, and pairing links carry it.
+  Orbit's client speaks `wss://` (rustls with the system's certificates); the
+  Noise transport still runs inside.
 * **Pairing.** "Show a pairing code" makes a code (`ABCD-EFGH`, 40 bits from
   an unambiguous alphabet) that works for ten minutes, for one device, and
   stops after five wrong tries. On the other device, Add host › Direct with

@@ -22,7 +22,7 @@ use crate::render::ago_or_in;
 
 async fn share(conn: &Conn, command: ShareCommand) -> Result<ShareStatus, CliError> {
     match conn.call(Command::Host(HostCommand::Share(command))).await? {
-        Reply::Host(HostReply::Share(status)) => Ok(status),
+        Reply::Host(HostReply::Share(status)) => Ok(*status),
         _ => Err(CliError::engine("Unexpected reply from the engine.")),
     }
 }
