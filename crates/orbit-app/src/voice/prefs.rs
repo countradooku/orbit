@@ -55,13 +55,17 @@ pub enum Engine {
     /// The system's own recognizer, on the device only: Apple Speech on
     /// macOS. No model to download.
     System,
+    /// Whisper on the host the thread runs on: the recording is sent there
+    /// when the user stops speaking (`VoiceCommand::Transcribe`), and the
+    /// host keeps the model.
+    Host,
 }
 
 impl Engine {
     /// Whether this computer has it.
     pub fn available(self) -> bool {
         match self {
-            Engine::Whisper => true,
+            Engine::Whisper | Engine::Host => true,
             Engine::System => cfg!(target_os = "macos"),
         }
     }
@@ -144,6 +148,9 @@ mod tests {
         assert_eq!(prefs.engine, Engine::Whisper, "Whisper unless chosen");
         let apple: VoicePrefs = sonic_rs::from_str(r#"{"engine":"system"}"#).unwrap();
         assert_eq!(apple.engine, Engine::System);
+        let host: VoicePrefs = sonic_rs::from_str(r#"{"engine":"host"}"#).unwrap();
+        assert_eq!(host.engine, Engine::Host);
+        assert!(Engine::Host.available());
         assert!(Engine::Whisper.available());
     }
 }

@@ -41,6 +41,7 @@ pub mod teams;
 pub mod threads;
 pub mod telemetry;
 pub mod usage;
+pub mod voice;
 pub mod wire;
 pub mod workflow;
 pub mod outside;
@@ -79,6 +80,7 @@ pub use teams::*;
 pub use threads::*;
 pub use telemetry::*;
 pub use usage::*;
+pub use voice::*;
 pub use wire::*;
 pub use workflow::*;
 pub use outside::*;
@@ -165,6 +167,9 @@ pub use workspace::*;
 /// the thread package adds `Comment::anchor` (the fragment a comment's
 /// address names, so a link to it opens on it); it leaves the number to
 /// the merge.
+/// The chat and composer package adds dictation on the thread's host
+/// (`Command::Voice` with `VoiceCommand`, `Reply::Voice` with
+/// `VoiceReply`); it leaves the number to the merge.
 pub const PROTOCOL_VERSION: u16 = 48;
 
 /// WebSocket subprotocol name negotiated during the upgrade.

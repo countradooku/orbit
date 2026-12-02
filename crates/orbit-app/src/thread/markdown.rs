@@ -147,8 +147,10 @@ fn parse_inline(math: bool, node: &mdast::Node, cx: &MarkdownParseContext) -> Op
             };
             let text = plain(&link.children);
             let chip = Chip { url: link.url.clone(), text: text.clone(), title: link.title.clone() };
+            // The text find searches: what the chip shows.
             let shown = match name {
                 FOOTNOTE_BACK => "↩".to_owned(),
+                FILE => file_chip_label(url, link.title.as_deref()).unwrap_or(text),
                 _ => text,
             };
             Some(MarkdownNode::new(name, chip).text(shown))
@@ -156,6 +158,13 @@ fn parse_inline(math: bool, node: &mdast::Node, cx: &MarkdownParseContext) -> Op
         mdast::Node::Image(image) => Some(MarkdownNode::new(IMAGE, Picture { url: image.url.clone(), alt: image.alt.clone() }).text(image.alt.clone())),
         _ => None,
     }
+}
+
+/// A file chip's label (`index.ts · L42`), from its link and title.
+fn file_chip_label(url: &str, title: Option<&str>) -> Option<String> {
+    let link = om::paths::file_link(url)?;
+    let suffix = title.and_then(om::prepare::parent_from_title);
+    Some(om::paths::label(&link, suffix))
 }
 
 fn parse_block(math: bool, nested: bool, node: &mdast::Node, cx: &MarkdownParseContext) -> Option<MarkdownNode> {
@@ -718,8 +727,7 @@ fn render_inline(reply: &Reply, node: &MarkdownNode, context: &InlineRenderConte
         FILE => {
             let chip_data = node.data::<Chip>()?;
             let link = om::paths::file_link(&chip_data.url)?;
-            let suffix = chip_data.title.as_deref().and_then(om::prepare::parent_from_title);
-            let label = om::paths::label(&link, suffix);
+            let label = file_chip_label(&chip_data.url, chip_data.title.as_deref())?;
             let icon = file_icon(om::paths::file_kind(&link.path));
             let tooltip = match link.line {
                 Some(line) => format!("{}:{line}", link.path),
@@ -1080,10 +1088,34 @@ mod tests {
             assert!(drawn.formulas.values().all(Result::is_ok), "every formula laid out");
         });
         let rendered = cx.update(|cx| view.read(cx).state.read(cx).rendered_text().as_str().to_owned());
-        for shown in ["Useful information.", "Explanatory output styles", "Hidden", "Quarterly review", "From the docs.", "the parser", "Ctrl"] {
+        for shown in ["Useful information.", "Explanatory output styles", "Hidden", "Quarterly review", "From the docs.", "parser.rs · L12–20", "Ctrl"] {
             assert!(rendered.contains(shown), "{shown} is drawn: {rendered}");
         }
         assert!(!rendered.contains("[!NOTE]"), "callout markers are not text");
+    }
+
+    #[gpui_kit::test]
+    fn find_reads_a_file_chip_by_its_label(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let reply = "See <code>./src/index.ts:42</code>. Also `/tmp/inline-example.ts:42`.\n\n[See <code>./src/main.rs:3</code>](https://example.com)";
+        let text = om::prepare(reply, &om::Options::reply(true));
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                let state = cx.new(|cx| TextViewState::markdown(&text, cx));
+                cx.new(|_| Harness { state })
+            })
+            .expect("open a test window")
+        });
+        for _ in 0..2 {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+            cx.run_until_parked();
+        }
+        let rendered = cx.update(|cx| view.read(cx).state.read(cx).rendered_text().as_str().to_owned());
+        let needle = crate::thread::find::Needle::new("index.ts · L42").unwrap();
+        assert_eq!(needle.find_all(&rendered).len(), 1, "the raw <code> path is a chip find sees: {rendered}");
+        assert!(rendered.contains("inline-example.ts · L42"), "inline code too: {rendered}");
+        assert!(!rendered.contains("./src/index.ts"), "the hidden path isn't searched: {rendered}");
+        assert!(!rendered.contains("main.rs · L3"), "code in a link's label stays text: {rendered}");
     }
 
     #[test]

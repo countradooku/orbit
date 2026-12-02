@@ -572,6 +572,10 @@ pub enum Command {
     /// sign-in, for another machine that can't reach the host (pull
     /// request routing). Commands that need a checkout are refused.
     ForgeOnRepo { repo: Box<crate::forge::ForgeRepo>, command: Box<ForgeCommand> },
+    /// Dictation transcribed on this host: its speech models and a
+    /// recording to turn into text; see [`crate::VoiceCommand`]. Replies
+    /// [`Reply::Voice`].
+    Voice(crate::voice::VoiceCommand),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -878,6 +882,7 @@ pub enum Reply {
     Policy(Box<crate::policy::PolicyState>),
     Telemetry(crate::telemetry::TelemetryReply),
     AgentPrefs(Box<crate::agent_prefs::AgentPrefsState>),
+    Voice(crate::voice::VoiceReply),
 }
 
 /// A local merge of a thread's branch, previewed or done.

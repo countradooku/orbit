@@ -218,6 +218,8 @@ pub struct Orchestrator {
     pub(crate) continuation: super::continuation::ContinuationState,
     /// Guest links and Tailscale serve (`engine/guests.rs`).
     pub(crate) guests: super::guests::GuestState,
+    /// Dictation transcribed here for clients (`engine/voice.rs`).
+    pub(crate) voice: super::voice::VoiceState,
 }
 
 pub type CommandResult = Result<Reply, String>;
@@ -314,6 +316,7 @@ impl Orchestrator {
             outside: Default::default(),
             continuation: Default::default(),
             guests: Default::default(),
+            voice: Default::default(),
         };
         orchestrator.plugins_start();
         // Read now, so the snapshot carries them.
@@ -855,6 +858,7 @@ impl Orchestrator {
             | Command::UndoRestore { .. }
             | Command::MergeLocal { .. }) => self.git_command(command),
             Command::Review(command) => self.review_request(*command),
+            Command::Voice(command) => self.voice_command(command),
             command => Outcome::Ready(self.handle_command(command)),
         }
     }
@@ -950,6 +954,10 @@ impl Orchestrator {
             // Needs the engine's runtime free; only `handle` runs it.
             Command::GenerateText { .. } => Err("Text generation runs asynchronously.".into()),
             Command::Team(command) => match self.team_command(*command) {
+                Outcome::Ready(result) => result,
+                Outcome::Deferred(future) => futures_block_on(future),
+            },
+            Command::Voice(command) => match self.voice_command(command) {
                 Outcome::Ready(result) => result,
                 Outcome::Deferred(future) => futures_block_on(future),
             },

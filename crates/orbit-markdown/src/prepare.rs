@@ -575,6 +575,25 @@ impl Inline<'_> {
                     continue;
                 }
                 b'<' if o.html => {
+                    // `<pre>` and `<a>` are kept whole: code in a block or
+                    // in a link's label is never a file chip.
+                    if let Some(used) = verbatim_element(&s[i..]) {
+                        out.push_str(&s[i..i + used]);
+                        i += used;
+                        continue;
+                    }
+                    if let Some((code, used)) = html_code(&s[i..]) {
+                        let span = code_span(&code);
+                        match o.file_paths.then(|| crate::paths::inline_code_path(&code)).flatten() {
+                            Some(path) => {
+                                let link = self.file_link(&span, &path);
+                                out.push_str(&link);
+                            }
+                            None => out.push_str(&span),
+                        }
+                        i += used;
+                        continue;
+                    }
                     if let Some((text, used)) = html_inline(&s[i..]) {
                         out.push_str(&text);
                         i += used;
@@ -708,6 +727,58 @@ impl Inline<'_> {
     }
 }
 
+/// The opening tag of `name` at the start of `s` (`<name>` or `<name …>`,
+/// any case): its length.
+fn open_tag(s: &str, name: &str) -> Option<usize> {
+    let rest = s.strip_prefix('<')?;
+    let head = rest.get(..name.len())?;
+    if !head.eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let after = &rest[name.len()..];
+    if !after.starts_with(|c: char| c == '>' || c.is_ascii_whitespace()) {
+        return None;
+    }
+    Some(1 + name.len() + after.find('>')? + 1)
+}
+
+/// A `<pre>` or `<a>` element at the start of `s`, through its closing
+/// tag: how long it is.
+fn verbatim_element(s: &str) -> Option<usize> {
+    let name = ["pre", "a"].into_iter().find(|n| open_tag(s, n).is_some())?;
+    let close = format!("</{name}>");
+    let end = s.to_ascii_lowercase().find(&close)?;
+    Some(end + close.len())
+}
+
+/// `<code>…</code>` at the start of `s`, on one line and with no tags
+/// inside: its text (entities decoded) and how much it replaces.
+fn html_code(s: &str) -> Option<(String, usize)> {
+    let open = open_tag(s, "code")?;
+    let rest = &s[open..];
+    let end = rest.to_ascii_lowercase().find("</code>")?;
+    let inner = &rest[..end];
+    if inner.trim().is_empty() || inner.contains(['<', '\n']) {
+        return None;
+    }
+    let text = inner.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
+    Some((text, open + end + "</code>".len()))
+}
+
+/// `text` as a Markdown code span: a backtick run longer than any inside
+/// it, with a space of padding where the text starts or ends with one.
+fn code_span(text: &str) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(longest + 1);
+    let pad = if text.starts_with('`') || text.ends_with('`') { " " } else { "" };
+    format!("{fence}{pad}{text}{pad}{fence}")
+}
+
 /// `<kbd>`, `<sup>`, `<sub>`, `<img>` at the start of `s`: what to write
 /// instead, and how much it replaces.
 fn html_inline(s: &str) -> Option<(String, usize)> {
@@ -813,6 +884,26 @@ mod tests {
         assert_eq!(reply("Windows C:\\repo\\a_b.ts here"), "Windows [C:\\\\repo\\\\a\\_b.ts](<C:\\repo\\a_b.ts>) here");
         assert_eq!(reply("see https://x.com/Users/a.ts"), "see https://x.com/Users/a.ts");
         assert_eq!(reply("[label](/Users/me/a.ts) stays"), "[label](/Users/me/a.ts) stays");
+    }
+
+    #[test]
+    fn raw_html_code_is_a_code_span_and_a_file_chip_when_it_names_a_file() {
+        assert_eq!(reply("See <code>./src/index.ts:42</code>."), "See [`./src/index.ts:42`](<./src/index.ts:42>).");
+        assert_eq!(reply("Run <CODE>cargo &amp;&amp; x</CODE> now"), "Run `cargo && x` now", "not a path: plain code");
+        assert_eq!(reply("tick <code>a`b</code>"), "tick ``a`b``");
+        assert_eq!(code_span("`x`"), "`` `x` ``");
+        // Inside a link or a `<pre>` block it stays as written.
+        let linked = "[See <code>./src/index.ts:42</code>](https://example.com)";
+        assert_eq!(reply(linked), linked);
+        let anchored = "<a href=\"https://x.dev\"><code>./src/index.ts:42</code></a>";
+        assert_eq!(reply(anchored), anchored);
+        let pre = "<pre><code>./src/index.ts:42</code></pre>";
+        assert_eq!(reply(pre), pre);
+        // A sent message shows HTML as text.
+        let sent = "<code>./src/index.ts:42</code>";
+        assert_eq!(prepare(sent, &Options::sent_message()), sent);
+        // Not one line, or tags inside: left alone.
+        assert_eq!(reply("<code><b>x</b></code>"), "<code><b>x</b></code>");
     }
 
     #[test]

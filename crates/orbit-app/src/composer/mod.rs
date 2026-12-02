@@ -27,6 +27,7 @@ mod annotate;
 mod attach;
 mod banner;
 mod chips;
+mod cite_edit;
 mod debug;
 mod drafts;
 mod history;
@@ -337,6 +338,10 @@ pub struct Composer {
     spell: spell::Spelling,
     /// What the field's styling was last made from (`rich`).
     looks_key: Option<rich::LooksKey>,
+    /// Citations' quotes and comments, by attachment hash (`cite_edit`).
+    citations: HashMap<String, (String, String)>,
+    /// The citation comment open on its chip (`cite_edit`).
+    citation_edit: Option<cite_edit::CitationEdit>,
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -477,8 +482,13 @@ impl Composer {
             chip_after_paste: false,
             spell: Default::default(),
             looks_key: None,
+            citations: HashMap::new(),
+            citation_edit: None,
         };
-        composer._subscriptions.push(cx.on_release(|this, cx| this.flush_draft(cx)));
+        composer._subscriptions.push(cx.on_release(|this, cx| {
+            this.commit_citation_on_release(cx);
+            this.flush_draft(cx);
+        }));
         crate::voice::register_composer(&composer.input, cx.weak_entity(), composer.voice_scope(), cx);
         composer.restore_draft(window, cx);
         debug::schedule(window, cx);
@@ -1489,6 +1499,8 @@ impl Composer {
         if crate::voice::send_after_transcript(self.input.entity_id(), cx) {
             return None;
         }
+        // A comment still open on a citation chip goes with the message.
+        self.commit_citation_edit(cx);
         let text = self.input.read(cx).value().trim().to_owned();
         if text.is_empty() && self.attachments.is_empty() {
             return None;
@@ -1854,6 +1866,9 @@ impl Composer {
     /// Takes an attachment off the draft.
     fn remove_attachment(&mut self, hash: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.attachments.retain(|a| a.hash != hash);
+        if self.editing_citation(hash) {
+            self.citation_edit = None;
+        }
         self.schedule_draft_save(cx);
         self.refocus_after_removal(window, cx);
         cx.notify();
@@ -1926,7 +1941,20 @@ impl Composer {
                 };
                 chip = chip.on_click(move |_, window, cx| crate::files::preview::dialog::open(&app, open.clone(), title.clone(), window, cx));
             }
-            if self.pasted.contains_key(&hash) {
+            if kind == Some(attach::ContextKind::Citation) {
+                let hash = hash.clone();
+                let label = if self.editing_citation(&hash) { "Editing comment" } else { "Comment" };
+                chip = chip.actions(
+                    AttachmentActions::new().child(
+                        Button::new(SharedString::from(format!("comment-{hash}")))
+                            .ghost()
+                            .xsmall()
+                            .label(label)
+                            .tooltip("Write or change what you say about the quote")
+                            .on_click(cx.listener(move |this, _, window, cx| this.edit_citation(hash.clone(), window, cx))),
+                    ),
+                );
+            } else if self.pasted.contains_key(&hash) {
                 let hash = hash.clone();
                 chip = chip.actions(
                     AttachmentActions::new().child(
@@ -2205,6 +2233,7 @@ impl Render for Composer {
             .px_4()
             .pb_2()
             .children(self.render_attachments(cx))
+            .children(self.render_citation_edit(cx))
             .children(crate::voice::pill_for(self.input.entity_id(), cx))
             .child(
                 Textarea::new(&self.input)

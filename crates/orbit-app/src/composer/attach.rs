@@ -275,7 +275,7 @@ fn element_digest(url: Option<&str>, selector: &str, text: &str, html: &str, cro
 }
 
 /// A citation as the agent reads it: the quoted lines, then the comment.
-fn citation_digest(quote: &str, comment: &str) -> String {
+pub(super) fn citation_digest(quote: &str, comment: &str) -> String {
     let mut out = String::from("Quoted from your earlier reply in this conversation:\n\n");
     for line in quote.trim().lines() {
         out.push_str(if line.trim().is_empty() { ">" } else { "> " });
@@ -289,6 +289,27 @@ fn citation_digest(quote: &str, comment: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// A citation's quote and comment, read back from its digest
+/// ([`citation_digest`]), so the comment can be edited on its chip.
+pub(super) fn parse_citation_digest(digest: &str) -> (String, String) {
+    let body = digest.strip_prefix("Quoted from your earlier reply in this conversation:\n\n").unwrap_or(digest);
+    let mut quote = Vec::new();
+    let mut rest = "";
+    let mut at = 0;
+    for line in body.split_inclusive('\n') {
+        let text = line.trim_end_matches('\n');
+        match text.strip_prefix('>') {
+            Some(q) => quote.push(q.strip_prefix(' ').unwrap_or(q)),
+            None => {
+                rest = &body[at..];
+                break;
+            }
+        }
+        at += line.len();
+    }
+    (quote.join("\n"), rest.trim().to_owned())
 }
 
 /// The mime of a citation of `item` in `thread`: the chip finds its reply
@@ -404,6 +425,7 @@ impl Composer {
                 self.store_png(name, &png, cx);
             }
             ContextChip::Citation { thread, item, quote, comment } => {
+                self.remember_citation(&quote, &comment);
                 let body = citation_digest(&quote, &comment);
                 self.store_bytes(citation_name(&quote), citation_mime(thread, item), body.into_bytes(), None, cx);
             }
@@ -896,7 +918,7 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        ContextKind, annotation_digest, citation_digest, citation_mime, citation_name, citation_target, comment_digest, machine_digest, context_kind, context_title, element_digest, element_name, file_stem, link_digest, mime_for,
+        ContextKind, annotation_digest, citation_digest, citation_mime, parse_citation_digest, citation_name, citation_target, comment_digest, machine_digest, context_kind, context_title, element_digest, element_name, file_stem, link_digest, mime_for,
         page_stem, relative_to, size_label, terminal_digest,
     };
 
@@ -944,6 +966,10 @@ mod tests {
         let digest = citation_digest("First line\n\nSecond line\n", " Why this? ");
         assert_eq!(digest, "Quoted from your earlier reply in this conversation:\n\n> First line\n>\n> Second line\n\nWhy this?\n");
         assert!(!citation_digest("x", "  ").ends_with("\n\n"), "no comment, no empty paragraph");
+        assert_eq!(parse_citation_digest(&digest), ("First line\n\nSecond line".to_owned(), "Why this?".to_owned()));
+        let multi = citation_digest("> nested\nplain", "Line one\n> not a quote");
+        assert_eq!(parse_citation_digest(&multi), ("> nested\nplain".to_owned(), "Line one\n> not a quote".to_owned()));
+        assert_eq!(parse_citation_digest(&citation_digest("only", "")), ("only".to_owned(), String::new()));
         let mime = citation_mime(ThreadId(4), ItemId(77));
         assert_eq!(context_kind(&mime), Some(ContextKind::Citation));
         assert_eq!(citation_target(&mime), Some((ThreadId(4), ItemId(77))));

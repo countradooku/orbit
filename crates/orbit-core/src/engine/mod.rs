@@ -50,6 +50,7 @@ mod title_links;
 mod timeline;
 mod workspaces;
 mod usage;
+mod voice;
 mod workflows;
 mod outside;
 mod continuation;

@@ -45,7 +45,8 @@ symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav
 # version GPUI already builds.
 # (Declared once below, with its default features, which include these.)
 orbit-proto = { workspace = true, features = ["json"] }
-orbit-core = { workspace = true }
+# `voice`: the local engine transcribes for clients that dictate on this host.
+orbit-core = { workspace = true, features = ["voice"] }
 orbit-net = { workspace = true }
 orbit-bots = { workspace = true }
 # Panels' component trees, themes and packing plugin folders to send to a host.

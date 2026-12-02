@@ -7792,6 +7792,7 @@ dependencies = [
  "notify 9.0.0",
  "orbit-plugin",
  "orbit-proto",
+ "orbit-voice",
  "parking_lot",
  "portable-pty",
  "ring",

@@ -25,6 +25,7 @@
 #[cfg(debug_assertions)]
 mod demo;
 mod dictation;
+mod host;
 mod mic;
 pub mod models;
 mod pill;
@@ -339,10 +340,12 @@ pub fn click(target: Target, window: &mut Window, cx: &mut App) {
 
 fn start(target: Target, purpose: Purpose, by_key: bool, window: &mut Window, cx: &mut App) {
     let engine = crate::prefs::get(cx).voice.engine;
-    // The system's recognizer needs no model; a test of the model is Whisper's.
+    // The system's recognizer needs no model, and the host keeps its own; a
+    // test of the model is Whisper's here.
     let system = engine == Engine::System && engine.available() && !target.raw;
-    let loader = if system { None } else { loader(cx) };
-    if !system && loader.is_none() {
+    let on_host = engine == Engine::Host && !target.raw;
+    let loader = if system || on_host { None } else { loader(cx) };
+    if !system && !on_host && loader.is_none() {
         setup::open(window, cx);
         return;
     }
@@ -358,6 +361,7 @@ fn start(target: Target, purpose: Purpose, by_key: bool, window: &mut Window, cx
         .unwrap_or_else(|| ("m".to_owned(), Modifiers::control()));
     let dictation = match loader {
         Some(loader) => cx.new(|cx| Dictation::whisper(target, purpose, loader, config, release, by_key, window, cx)),
+        None if on_host => cx.new(|cx| Dictation::host(target, purpose, config, release, by_key, window, cx)),
         None => cx.new(|cx| Dictation::system(target, purpose, config, release, by_key, window, cx)),
     };
     activate(dictation, cx);

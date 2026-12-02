@@ -141,6 +141,29 @@ impl Dictation {
         this
     }
 
+    /// A dictation transcribed on the thread's host by Whisper there, with
+    /// the picked microphone here. `config` gives the language, the
+    /// vocabulary prompt and the clean-up (done here, as for the system
+    /// recognizer).
+    pub(super) fn host(
+        target: Target,
+        purpose: Purpose,
+        config: SessionConfig,
+        release: (String, Modifiers),
+        by_key: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let live = Rc::new(RefCell::new(Live::default()));
+        let app = cx.global::<Voice>().app.clone();
+        let model = super::selected_model(cx).id.to_owned();
+        let recognizer = Rc::new(super::recognizer::HostRecognizer { app, model, config: config.clone() });
+        let mic = Rc::new(Mic::from_prefs(&crate::prefs::get(cx).voice));
+        let mut this = Self::new(target, purpose, Sources { recognizer, input: mic, live }, release, by_key, window, cx);
+        this.cleanup = Some(config.cleanup);
+        this
+    }
+
     pub(super) fn new(
         target: Target,
         purpose: Purpose,
