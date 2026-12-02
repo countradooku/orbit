@@ -859,7 +859,8 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 
 | Feature | T3 reference | Orbit status | Orbit location | Better than T3 | Pri |
 |---|---|---|---|---|---|
-| Mobile app (pairing, threads, composer, voice, diffs, terminal, PRs, usage) | apps/mobile | N/A | | Mobile app. A later web client served by orbitd would cover approvals on the go. | P2 |
+| Mobile app (pairing, threads, composer, voice, diffs, terminal, PRs, usage) | apps/mobile | Partial | apps/ios (SwiftUI: AppModel, PairView, ConnectedView), apps/android (Compose: AppViewModel, MainActivity), crates/orbit-mobile | Native SwiftUI and Compose apps over one Rust core, no React Native. M0 done: they pair (code, nonces, six digits), connect, switch hosts, start offline from an encrypted cache and list threads by section. Left: the M1–M7 screens (pairing UI polish and hosts, timeline, composer and voice, diffs, terminal, PRs, usage). | P2 |
+| Mobile core and transport (M0) | apps/mobile/src/connection, apps/mobile/src/persistence | Done | crates/orbit-mobile/src/core.rs (OrbitCore, CoreObserver), cache.rs (Cache), scripts/mobile/build-core.sh, crates/orbit-mobile/tests/host.rs, .github/workflows/ci.yml (mobile-ios, mobile-android), docs/MOBILE.md | One Rust core through UniFFI, so the apps never reimplement the protocol (T3's app has its own TypeScript client). Pairing, reconnect with back-off, suspend on background, ping, host switching, the thread list and windowed timelines as diffs, and a ChaCha20-Poly1305-sealed SQLite cache keyed from the Keychain or Keystore. Tested against an in-process host; the apps build and pass XCTest, JVM and emulator tests. Over plain WebSocket until WP10's Noise layer lands. | P2 |
 | Push notifications, Live Activities, widgets | apps/mobile/modules/* | N/A | | Mobile app via T3 Connect. | P2 |
 | Hardware-keyboard shortcuts on iPad and Android | apps/mobile | N/A | | Mobile app. | P2 |
 
