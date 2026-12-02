@@ -260,7 +260,7 @@ fn is_false(b: &bool) -> bool {
 
 /// Built-in agent and runtime ids a plugin agent may not take.
 pub const RESERVED_AGENT_IDS: &[&str] = &[
-    "claude", "codex", "acp", "opencode", "pi", "gemini", "qwen", "grok", "kiro", "cursor", "goose", "antigravity",
+    "claude", "codex", "acp", "opencode", "pi", "gemini", "qwen", "grok", "kiro", "cursor", "goose", "antigravity", "fx",
 ];
 
 /// Plugin ids that are refused, so nothing can pose as part of Orbit.

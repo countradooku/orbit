@@ -65,6 +65,7 @@ pub fn all() -> Vec<Preset> {
         acp("cursor", "Cursor", "cursor-agent", &["acp"]),
         acp("goose", "Goose", "goose", &["acp"]),
         acp("antigravity", "Antigravity", "agy", &["acp"]),
+        acp("fx", "fx", "fx", &["acp"]),
     ]
     .into_iter()
     // Plugin agents are listed even before they are installed: their

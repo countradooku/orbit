@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use orbit_proto::*;
-use sonic_rs::{JsonValueTrait, Value, json};
+use sonic_rs::{JsonValueMutTrait, JsonValueTrait, Value, json};
 use tokio::time::Instant;
 
 use super::super::jsonrpc::Pipe;
 use super::super::{AgentEvent, BlockKind, EventSender, PromptAttachment, SessionInput, SessionSpec, TurnOutcome};
+use super::flavour::{self, Flavour, SteeringNoteFilter};
 use super::map::{self, SessionConfig, Source, Tool, str_of};
 
 pub type Inputs = crossfire::AsyncRx<crossfire::mpsc::Array<SessionInput>>;
@@ -116,6 +117,8 @@ enum Call {
     Authenticate(Open),
     Open(Open),
     Prompt,
+    /// Kiro's `_session/steer`, with the prompt to run next if it fails.
+    Steer(Prompt),
     /// `session/set_config_option`; the label names it in error notices.
     SetOption(String),
     Setter(&'static str),
@@ -146,6 +149,16 @@ struct Caps {
 
 struct Session {
     spec: SessionSpec,
+    flavour: Flavour,
+    /// Models and modes from the handshake's `_meta` (Grok), for sessions
+    /// that report none.
+    init_config: SessionConfig,
+    /// A sign-in was tried; a second "sign in first" is final.
+    signed_in: bool,
+    /// fx enforces its saved mode until a client writes one: the first
+    /// mode after opening is always sent.
+    write_mode: bool,
+    note_filter: SteeringNoteFilter,
     events: EventSender,
     pipe: Pipe,
     name: String,
@@ -176,6 +189,11 @@ struct Session {
 impl Session {
     fn new(spec: SessionSpec, events: EventSender, pipe: Pipe, name: String) -> Self {
         Self {
+            flavour: Flavour::of(spec.binary.as_deref()),
+            init_config: SessionConfig::default(),
+            signed_in: false,
+            write_mode: false,
+            note_filter: SteeringNoteFilter::default(),
             spec,
             events,
             pipe,
@@ -229,11 +247,16 @@ impl Session {
         let cwd = self.cwd();
         // The session's own MCP servers (a team member's Orbit tools).
         let mcp: Value = sonic_rs::from_str(&super::super::McpServer::acp_params(&self.spec.mcp)).unwrap_or_else(|_| json!([]));
-        let (method, params) = match (open, self.spec.resume.as_deref()) {
+        let (method, mut params) = match (open, self.spec.resume.as_deref()) {
             (Open::Load, Some(id)) => ("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": mcp})),
             (Open::Resume, Some(id)) => ("session/resume", json!({"sessionId": id, "cwd": cwd, "mcpServers": mcp})),
             _ => ("session/new", json!({"cwd": cwd, "mcpServers": mcp})),
         };
+        if let Some(meta) = self.flavour.session_meta()
+            && let Some(object) = params.as_object_mut()
+        {
+            object.insert("_meta", meta);
+        }
         self.replaying = open == Open::Load;
         self.request(method, params, Call::Open(open));
     }
@@ -275,24 +298,35 @@ impl Session {
                 .collect(),
         };
         self.version = result.get("agentInfo").and_then(|i| str_of(i, "version"));
+        self.init_config = flavour::initialize_config(result);
         let open = self.first_open();
+        if self.flavour.signs_in_first() && !self.caps.auth.is_empty() {
+            // Antigravity can't open a session before it is signed in, and
+            // doesn't always say so the spec's way.
+            return self.authenticate(open);
+        }
         self.open(open);
         Ok(())
     }
 
     /// The agent said it needs a sign-in before `open`.
     fn authenticate(&mut self, open: Open) -> Result<(), String> {
+        if self.signed_in {
+            return Err(self.sign_in_message());
+        }
+        self.signed_in = true;
         let method = self.caps.auth.iter().find(|(_, kind)| kind == "agent").map(|(id, _)| id.clone());
         match method {
             Some(id) => {
                 self.request("authenticate", json!({"methodId": id}), Call::Authenticate(open));
                 Ok(())
             }
-            None => Err(format!(
-                "{} needs you to sign in first. Run it once in a terminal to sign in, then send your message again.",
-                self.name
-            )),
+            None => Err(self.sign_in_message()),
         }
+    }
+
+    fn sign_in_message(&self) -> String {
+        format!("{} needs you to sign in first. Run it once in a terminal to sign in, then send your message again.", self.name)
     }
 
     fn on_opened(&mut self, open: Open, result: &Value) {
@@ -300,6 +334,13 @@ impl Session {
         self.session_id = Some(id.clone());
         self.replaying = false;
         self.config = SessionConfig::from_result(result);
+        if self.config.models.is_none() {
+            self.config.models = self.init_config.models.clone();
+        }
+        if self.config.modes.is_none() {
+            self.config.modes = self.init_config.modes.clone();
+        }
+        self.write_mode = self.flavour == Flavour::Fx;
         self.build_mode = self.config.modes.as_ref().map(|m| m.current.clone()).filter(|m| !m.is_empty());
         if self.config.plan_mode() == self.build_mode.as_deref() {
             self.build_mode = None;
@@ -352,9 +393,11 @@ impl Session {
                 models.current = config.model.clone();
             }
         }
-        if let Some(wanted) = self.config.wanted_mode(config, self.build_mode.as_deref())
+        let wanted = self.flavour_mode(config).or_else(|| self.config.wanted_mode(config, self.build_mode.as_deref()));
+        let force = std::mem::take(&mut self.write_mode);
+        if let Some(wanted) = wanted
             && let Some(modes) = self.config.modes.clone()
-            && modes.current != wanted
+            && (modes.current != wanted || force)
         {
             match &modes.source {
                 Source::Option(option) => self.request(
@@ -390,6 +433,37 @@ impl Session {
             let id = self.pipe.request("session/set_config_option", &params);
             self.calls.insert(id, Call::SetOption(label));
         }
+        // Options the access level decides (Kiro's autopilot).
+        for (id, value) in self.flavour.access_options(config.access) {
+            let Some(extra) = self.config.extras.iter_mut().find(|e| e.id == id) else { continue };
+            let setting = match extra.current {
+                OptionSetting::Toggle(_) => OptionSetting::Toggle(value == "on"),
+                OptionSetting::Choice(_) => OptionSetting::Choice(value.to_owned()),
+            };
+            if extra.current == setting {
+                continue;
+            }
+            extra.current = setting.clone();
+            let label = extra.name.to_lowercase();
+            let params = match setting {
+                OptionSetting::Toggle(on) => json!({"sessionId": session, "configId": id, "type": "boolean", "value": on}),
+                OptionSetting::Choice(choice) => json!({"sessionId": session, "configId": id, "value": choice}),
+            };
+            self.request("session/set_config_option", params, Call::SetOption(label));
+        }
+    }
+
+    /// The mode this agent uses for the thread's access level, when it has
+    /// names of its own for it (fx). Plan mode keeps the common rule.
+    fn flavour_mode(&self, config: &ThreadConfig) -> Option<String> {
+        if config.mode == Mode::Plan && self.config.plan_mode().is_some() {
+            return None;
+        }
+        let modes = self.config.modes.as_ref()?;
+        self.flavour
+            .access_modes(config.access)
+            .iter()
+            .find_map(|name| modes.choices.iter().find(|c| c.id == *name).map(|c| c.id.clone()))
     }
 
     // ── Inputs from the engine ───────────────────────────────────────────
@@ -397,9 +471,22 @@ impl Session {
     /// Returns `false` to end the session.
     fn on_input(&mut self, input: SessionInput) -> bool {
         match input {
-            SessionInput::Prompt { uuid, text, attachments, .. } => {
-                // ACP cannot steer: a steer runs as the next prompt.
-                self.queue.push_back(Prompt { uuid: Some(uuid), text, attachments });
+            SessionInput::Prompt { uuid, text, attachments, steer } => {
+                let prompt = Prompt { uuid: Some(uuid), text, attachments };
+                if steer
+                    && self.flavour.steers()
+                    && prompt.attachments.is_empty()
+                    && self.turn.as_ref().is_some_and(|t| t.cancel_deadline.is_none())
+                    && let Some(session) = self.session_id.clone()
+                {
+                    // Kiro reads it at its next step. The rest of ACP can't
+                    // steer, and Kiro's steer takes text only: those run as
+                    // the next prompt.
+                    let params = json!({"sessionId": session, "message": prompt.text});
+                    self.request(flavour::KIRO_STEER, params, Call::Steer(prompt));
+                    return true;
+                }
+                self.queue.push_back(prompt);
                 self.start_next();
             }
             SessionInput::Interrupt => self.cancel(),
@@ -491,7 +578,14 @@ impl Session {
             Decision::Choose { id } if id == "\u{1f}cancel" => Decision::Cancel,
             d => d,
         };
-        let option = map::pick_option(&permission.options, &decision);
+        let once = permission.options.iter().any(|(_, k)| k == "allow_once");
+        let option = if decision == Decision::AllowForSession && self.flavour.allow_always_persists() && once {
+            // Kiro's "always" outlives the thread: allow once, remember here.
+            self.grants.insert(permission.grant_key.clone());
+            map::pick_option(&permission.options, &Decision::Allow)
+        } else {
+            map::pick_option(&permission.options, &decision)
+        };
         if decision == Decision::AllowForSession && !permission.options.iter().any(|(_, k)| k == "allow_always") {
             // No session-scoped option: keep the grant here instead of
             // silently treating it as "once".
@@ -523,7 +617,13 @@ impl Session {
     /// Handles one line. `Err` ends the session with that message.
     fn on_line(&mut self, line: &[u8]) -> Result<(), String> {
         let Ok(message) = sonic_rs::from_slice::<Value>(line) else {
-            log::debug!("acp: skipping a line that is not JSON");
+            match flavour::sign_in_link(&String::from_utf8_lossy(line)) {
+                Some(link) => self.emit(AgentEvent::Notice {
+                    level: NoticeLevel::Info,
+                    text: format!("{} is waiting for you to sign in: {link}", self.name),
+                }),
+                None => log::debug!("acp: skipping a line that is not JSON"),
+            }
             return Ok(());
         };
         match (message.get("method").and_then(|m| m.as_str()), message.get("id")) {
@@ -571,6 +671,16 @@ impl Session {
                 }
                 self.finish_turn(outcome, usage);
             }
+            Call::Steer(prompt) => {
+                if flavour::steer_queued(result) {
+                    if let Some(uuid) = prompt.uuid {
+                        self.emit(AgentEvent::PromptAccepted { uuid });
+                    }
+                } else {
+                    self.queue.push_back(prompt);
+                    self.start_next();
+                }
+            }
             Call::SetOption(_) => {
                 if let Some(options) = result.get("configOptions") {
                     self.config.apply_options(options);
@@ -587,8 +697,9 @@ impl Session {
         let text = str_of(error, "message").unwrap_or_else(|| "unknown error".into());
         match call {
             Call::Initialize => Err(format!("{} rejected the handshake: {text}", self.name)),
+            Call::Authenticate(_) if self.flavour.needs_sign_in(code, &text) => Err(self.sign_in_message()),
             Call::Authenticate(_) => Err(format!("{} couldn't sign in: {text}", self.name)),
-            Call::Open(open) if code == AUTH_REQUIRED => self.authenticate(open),
+            Call::Open(open) if code == AUTH_REQUIRED || self.flavour.needs_sign_in(code, &text) => self.authenticate(open),
             Call::Open(Open::New) => Err(format!("{} couldn't start a session: {text}", self.name)),
             Call::Open(_) => {
                 self.emit(AgentEvent::Notice {
@@ -602,6 +713,13 @@ impl Session {
                 let cancelled = self.turn.as_ref().is_some_and(|t| t.cancel_deadline.is_some());
                 let outcome = if cancelled { TurnOutcome::Interrupted } else { TurnOutcome::Failed { message: text } };
                 self.finish_turn(outcome, None);
+                Ok(())
+            }
+            Call::Steer(prompt) => {
+                // No steering here after all: it runs as the next prompt.
+                log::debug!("acp: steer refused ({text}); queued instead");
+                self.queue.push_back(prompt);
+                self.start_next();
                 Ok(())
             }
             Call::SetOption(label) => {
@@ -660,6 +778,9 @@ impl Session {
             None
         } else if self.grants.contains(&grant_key) {
             Some(Decision::Allow)
+        } else if self.flavour.always_asks(self.spec.config.access) {
+            // The agent already approved what its own review allows.
+            None
         } else {
             auto_decision(self.spec.config.access, &tool.kind)
         };
@@ -676,7 +797,7 @@ impl Session {
     }
 
     fn on_update(&mut self, params: &Value) {
-        if self.replaying {
+        if self.replaying || self.flavour.ignores_update(params) {
             return;
         }
         if let (Some(ours), Some(theirs)) = (&self.session_id, params.get("sessionId").and_then(|s| s.as_str()))
@@ -695,11 +816,15 @@ impl Session {
                     self.message_id = message_id;
                 }
                 let reasoning = kind == "agent_thought_chunk";
-                self.stream(reasoning, text);
+                let text = if reasoning { text } else { self.note_filter.filter(&text) };
+                if !text.is_empty() {
+                    self.stream(reasoning, text);
+                }
             }
             "tool_call" | "tool_call_update" => {
                 self.close_blocks();
                 let Some(id) = str_of(update, "toolCallId") else { return };
+                let cancelled = self.flavour.tool_cancelled(update);
                 let tool = self.tools.entry(id.clone()).or_default();
                 tool.merge(update);
                 let tool = tool.clone();
@@ -710,7 +835,7 @@ impl Session {
                         self.emit(AgentEvent::ToolFinished {
                             call_id: id,
                             output: tool.output(),
-                            is_error: tool.status == "failed",
+                            is_error: tool.status == "failed" && !cancelled,
                             exit_code: None,
                             files: tool.files(),
                         });
@@ -751,6 +876,9 @@ impl Session {
                 self.emit(AgentEvent::Usage(usage));
             }
             "session_info_update" => {
+                if flavour::steering_injected(update) {
+                    self.note_filter.arm();
+                }
                 if let Some(title) = str_of(update, "title").filter(|t| !t.trim().is_empty()) {
                     self.emit(AgentEvent::TitleChanged(title));
                 }
@@ -779,6 +907,10 @@ impl Session {
     }
 
     fn close_blocks(&mut self) {
+        let held = self.note_filter.flush();
+        if !held.is_empty() {
+            self.stream(false, held);
+        }
         if let Some((block, text)) = self.thought.take() {
             self.emit(AgentEvent::BlockDone { block, kind: BlockKind::Reasoning, text });
         }
