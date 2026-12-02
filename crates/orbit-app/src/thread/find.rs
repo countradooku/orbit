@@ -91,6 +91,7 @@ pub fn searchable<'a>(item: &'a Item, rendered: Option<&'a str>) -> Vec<(Part, &
             RequestKind::Question { question, .. } => vec![(Part::Body, question.as_str())],
             _ => Vec::new(),
         },
+        ItemBody::Delivery(d) => vec![(Part::Body, d.text.as_str())],
         ItemBody::Reasoning { .. } | ItemBody::TurnEnd(_) | ItemBody::Handoff(_) | ItemBody::Lifecycle(_) => Vec::new(),
     }
 }

@@ -73,7 +73,11 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
             ("UndoLast", "Undo the last settle, snooze or archive"),
             ("CopyReference", "Copy the pull request’s or thread’s link"),
             ("CopyPullRequestNumber", "Copy the pull request’s number"),
-            ("ToggleRightPanel", "Hide or show the right-hand panels"),
+            ("ToggleRightPanel", "Hide or show the right panel"),
+            ("NewRightTab", "New tab in the right panel"),
+            ("CloseRightTab", "Close the right panel’s tab"),
+            ("ToggleThreadDetails", "Thread details"),
+            ("ToggleBrowser", "Preview"),
         ],
     ),
     (

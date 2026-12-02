@@ -507,6 +507,38 @@ pub enum ItemBody {
     /// session, a fork, a compaction). Appended after schema 6's last
     /// variant, so older logs decode unchanged.
     Lifecycle(Lifecycle),
+    /// Something the agent handed the user through Orbit's own tools
+    /// (`send_to_user`, `send_attachments`, `render_html`): a message,
+    /// files, or a visual reply. Appended after `Lifecycle`.
+    Delivery(Delivery),
+}
+
+/// What an agent sent the user with Orbit's agent tools
+/// ([`crate::AgentToolCommand`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct Delivery {
+    pub kind: DeliveryKind,
+    /// A short label (a visual reply's title, what the files are); may be
+    /// empty.
+    pub title: String,
+    /// The message, in Markdown; may be empty for files.
+    pub text: String,
+    /// The files sent, stored in the blob store. A visual reply's page is
+    /// its first attachment (`text/html`).
+    pub attachments: Vec<Attachment>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum DeliveryKind {
+    /// `send_to_user`: a message shown as the agent's own.
+    #[default]
+    Message,
+    /// `send_attachments`: files for the user to open or save.
+    Files,
+    /// `render_html`: a page drawn for the user, opened sandboxed.
+    Html,
 }
 
 /// What a [`ItemBody::Lifecycle`] row marks.
@@ -761,6 +793,15 @@ pub enum RequestKind {
     Question { header: String, question: String, options: Vec<QuestionOption>, multi_select: bool },
     /// Leave plan mode and carry out this plan.
     Plan { plan: String },
+    /// A secret value the agent needs (an API key, a password), asked for
+    /// with Orbit's `request_secret` tool. `name` is the variable-like name
+    /// it goes by; answer with [`Decision::Secret`]. Appended after `Plan`.
+    Secret { name: String, prompt: String },
+    /// Link another machine to this host so agents here can start, message
+    /// and wait on threads there (`request_link`). `machine` is the name
+    /// the agent asked for, empty to let the user choose. Answer with
+    /// [`Decision::Link`].
+    Link { machine: String, reason: String },
 }
 
 /// A suggested answer to a question: its label (what is sent back when it
@@ -793,7 +834,8 @@ impl From<&str> for QuestionOption {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+/// `Debug` hides a secret's value and a pairing code.
+#[derive(Clone, PartialEq, Eq, Encode, Decode)]
 #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
 pub enum Decision {
     Allow,
@@ -808,6 +850,66 @@ pub enum Decision {
     Cancel,
     /// One of the request's own [`AgentRequest::choices`], by its id.
     Choose { id: String },
+    /// The value for a [`RequestKind::Secret`]; with `save` it is kept in
+    /// the host's keychain for the next request of the same name. Never
+    /// logged: the timeline records it as [`Decision::Allow`].
+    Secret { value: String, save: bool },
+    /// The machine for a [`RequestKind::Link`]. Logged as
+    /// [`Decision::Allow`]. Boxed, like [`Decision::AnswerWith`], so every
+    /// item stays small.
+    Link(Box<LinkAnswer>),
+    /// An answer to a question with files attached to it (stored blobs);
+    /// the agent receives the text followed by where each file is.
+    AnswerWith(Box<FilesAnswer>),
+}
+
+/// The machine a [`Decision::Link`] links: its name, address and the
+/// pairing code (or token) it gave.
+#[derive(Clone, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct LinkAnswer {
+    pub machine: String,
+    pub address: String,
+    pub code: String,
+}
+
+/// An answer with files ([`Decision::AnswerWith`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct FilesAnswer {
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+}
+
+impl Decision {
+    pub fn link(machine: impl Into<String>, address: impl Into<String>, code: impl Into<String>) -> Decision {
+        Decision::Link(Box::new(LinkAnswer { machine: machine.into(), address: address.into(), code: code.into() }))
+    }
+
+    pub fn answer_with(text: impl Into<String>, attachments: Vec<Attachment>) -> Decision {
+        Decision::AnswerWith(Box::new(FilesAnswer { text: text.into(), attachments }))
+    }
+}
+
+impl std::fmt::Debug for Decision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Decision::Allow => write!(f, "Allow"),
+            Decision::AllowForSession => write!(f, "AllowForSession"),
+            Decision::Deny { feedback } => f.debug_struct("Deny").field("feedback", feedback).finish(),
+            Decision::Answer { text } => f.debug_struct("Answer").field("text", text).finish(),
+            Decision::AllowAlways => write!(f, "AllowAlways"),
+            Decision::Cancel => write!(f, "Cancel"),
+            Decision::Choose { id } => f.debug_struct("Choose").field("id", id).finish(),
+            Decision::Secret { save, .. } => f.debug_struct("Secret").field("value", &"<hidden>").field("save", save).finish(),
+            Decision::Link(link) => {
+                f.debug_struct("Link").field("machine", &link.machine).field("address", &link.address).field("code", &"<hidden>").finish()
+            }
+            Decision::AnswerWith(answer) => {
+                f.debug_struct("AnswerWith").field("text", &answer.text).field("attachments", &answer.attachments).finish()
+            }
+        }
+    }
 }
 
 impl Decision {
@@ -820,8 +922,24 @@ impl Decision {
             Decision::AllowAlways => ChoiceKind::AllowAlways,
             Decision::Deny { .. } => ChoiceKind::Deny,
             Decision::Cancel => ChoiceKind::Cancel,
-            Decision::Answer { .. } => ChoiceKind::Other,
+            Decision::Answer { .. } | Decision::AnswerWith { .. } => ChoiceKind::Other,
             Decision::Choose { id } => request.choice(id).map(|c| c.kind).unwrap_or(ChoiceKind::Other),
+            Decision::Secret { .. } | Decision::Link { .. } => ChoiceKind::Allow,
+        }
+    }
+
+    /// The decision as the timeline keeps it: a secret's value, a pairing
+    /// code and attached files' blobs never reach a log.
+    pub fn for_log(&self) -> Decision {
+        match self {
+            Decision::Secret { .. } | Decision::Link { .. } => Decision::Allow,
+            Decision::AnswerWith(answer) => {
+                let (text, attachments) = (&answer.text, &answer.attachments);
+                let names: Vec<&str> = attachments.iter().map(|a| a.name.as_str()).collect();
+                let text = if names.is_empty() { text.clone() } else { format!("{text}\n\nAttached: {}", names.join(", ")) };
+                Decision::Answer { text: text.trim().to_owned() }
+            }
+            d => d.clone(),
         }
     }
 }
@@ -1141,5 +1259,41 @@ mod tests {
             kind: OptionKind::Select { choices: vec![choice("low", false), choice("high", true)] },
         };
         assert_eq!(effort.default_setting(), OptionSetting::Choice("high".into()));
+    }
+}
+
+#[cfg(test)]
+mod agent_tool_tests {
+    use super::*;
+
+    #[test]
+    fn secrets_codes_and_attachments_never_reach_the_log() {
+        let secret = Decision::Secret { value: "sk-123".into(), save: true };
+        assert_eq!(secret.for_log(), Decision::Allow);
+        assert!(!format!("{secret:?}").contains("sk-123"));
+        let link = Decision::link("studio", "ws://studio:7420", "ABCD");
+        assert_eq!(link.for_log(), Decision::Allow);
+        assert!(!format!("{link:?}").contains("ABCD"));
+        let attachment = Attachment { name: "shot.png".into(), mime: "image/png".into(), hash: "ab".into(), size: 3 };
+        let answer = Decision::answer_with("Like this", vec![attachment]);
+        assert_eq!(answer.for_log(), Decision::Answer { text: "Like this\n\nAttached: shot.png".into() });
+    }
+
+    #[test]
+    fn deliveries_and_new_requests_round_trip() {
+        let item = Item {
+            id: ItemId(1),
+            turn: 1,
+            status: ItemStatus::Done,
+            body: ItemBody::Delivery(Delivery { kind: DeliveryKind::Html, title: "Chart".into(), text: String::new(), attachments: Vec::new() }),
+        };
+        assert_eq!(crate::decode::<Item>(&crate::encode(&item)).unwrap(), item);
+        for kind in [
+            RequestKind::Secret { name: "API_KEY".into(), prompt: "For the deploy".into() },
+            RequestKind::Link { machine: String::new(), reason: "Run there".into() },
+        ] {
+            let request = AgentRequest { id: RequestId(2), provider_ref: "orbit:1".into(), kind, resolution: Some(Decision::Allow), choices: Vec::new() };
+            assert_eq!(crate::decode::<AgentRequest>(&crate::encode(&request)).unwrap(), request);
+        }
     }
 }

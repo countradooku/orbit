@@ -2,7 +2,7 @@
 //! side, and the dock at the bottom that holds the shell and the project's
 //! run targets. The thread view only mounts them; they live here.
 
-use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::resizable::{ResizableState, resizable_panel, v_resizable};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 use orbit_proto::*;
@@ -27,16 +27,13 @@ pub(super) struct Panels {
     /// The dock as an F6 region (`focus.rs`).
     pub dock_focus: FocusHandle,
     pub files: Entity<FilesDock>,
-    files_split: Entity<ResizableState>,
-    /// The split while a file is open beside the tree (wider).
-    viewer_split: Entity<ResizableState>,
 }
 
 impl Panels {
     pub fn new(app: &Entity<crate::app_state::AppState>, thread: ThreadId, window: &mut Window, cx: &mut Context<ThreadView>) -> Self {
         let dock = cx.new(|cx| RunDock::new(app.clone(), thread, window, cx));
         let files = cx.new(|cx| FilesDock::new(app.clone(), thread, cx));
-        Self { dock, dock_focus: cx.focus_handle(), files, files_split: cx.new(|_| ResizableState::default()), viewer_split: cx.new(|_| ResizableState::default()) }
+        Self { dock, dock_focus: cx.focus_handle(), files }
     }
 
     /// Subscriptions that connect the panels to the thread view.
@@ -58,9 +55,10 @@ impl Panels {
         ]
     }
 
-    /// The conversation (with the bottom dock) and, beside it, the files.
-    pub fn wrap(&self, conversation: AnyElement, terminal_split: &Entity<ResizableState>, cx: &mut Context<ThreadView>) -> AnyElement {
-        let main = if self.dock.read(cx).visible() {
+    /// The conversation with the bottom dock (unless the right panel shows
+    /// it). The files show in the right panel.
+    pub fn wrap(&self, conversation: AnyElement, terminal_split: &Entity<ResizableState>, dock_here: bool, cx: &mut Context<ThreadView>) -> AnyElement {
+        if dock_here && self.dock.read(cx).visible() {
             v_resizable("thread-split")
                 .with_state(terminal_split)
                 .child(resizable_panel().child(conversation))
@@ -71,21 +69,7 @@ impl Panels {
                 .into_any_element()
         } else {
             conversation
-        };
-        if !self.files.read(cx).is_open() {
-            return main;
         }
-        // A tree alone is narrow; with a file open beside it, wider.
-        let (id, state, width) = if self.files.read(cx).has_viewer() {
-            ("thread-files-viewer-split", &self.viewer_split, px(760.))
-        } else {
-            ("thread-files-split", &self.files_split, px(260.))
-        };
-        h_resizable(id)
-            .with_state(state)
-            .child(resizable_panel().size_range(px(320.)..Pixels::MAX).child(main))
-            .child(resizable_panel().size(width).size_range(px(200.)..px(1400.)).child(self.files.clone()))
-            .into_any_element()
     }
 }
 

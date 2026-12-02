@@ -8,6 +8,7 @@ use orbit_proto::*;
 use super::*;
 use crate::provider::{AgentEvent, BlockKind, SessionHandle, SessionInput, SessionSpec, TurnOutcome};
 
+mod agent_tools;
 mod automations;
 mod diffs;
 mod git_actions;
@@ -116,6 +117,7 @@ fn fake_launcher() -> Launcher {
                                     kind: RequestKind::Command { command: "cargo test".into(), cwd: ".".into(), reason: "From the subagent".into() },
                                     choices: Vec::new(),
                                 });
+                                emit(AgentEvent::RequestFrom { provider_ref: format!("sub-{turn}"), task: format!("task-{turn}") });
                                 while let Ok(msg) = rx.recv().await {
                                     if let SessionInput::Resolve { decision, .. } = msg {
                                         emit(AgentEvent::ToolFinished {
@@ -595,6 +597,10 @@ fn a_subagents_approval_reaches_the_parent_thread() {
         let thread = h.thread(id);
         assert_eq!(thread.status, ThreadStatus::Waiting, "{prompt}: the parent waits on its subagent's approval");
         assert!(matches!(&thread.pending[0].request.kind, RequestKind::Command { reason, .. } if reason == "From the subagent"));
+        // The parent's card names the subagent asking ("from Run the tests").
+        let request = thread.pending[0].request.id;
+        h.wait("who asks", |h| h.live.get(&id).is_some_and(|l| l.request_origins.iter().any(|o| o.request == request)));
+        assert_eq!(h.live[&id].request_origins[0].from, "Run the tests", "{prompt}");
         let task_running = h.items.values().any(|i| matches!(&i.body, ItemBody::Tool(c) if c.kind == ToolKind::Task) && i.status == ItemStatus::Streaming);
         assert!(task_running, "{prompt}: the subagent card still runs");
         h.call(Command::Resolve { thread: id, request: thread.pending[0].request.id, decision: Decision::Allow });
@@ -602,6 +608,7 @@ fn a_subagents_approval_reaches_the_parent_thread() {
             h.items.values().any(|i| matches!(&i.body, ItemBody::Tool(c) if c.kind == ToolKind::Task && c.output == "subagent got Allow"))
         });
         h.wait("the parent to settle", |h| h.thread(id).pending.is_empty() && h.thread(id).status == ThreadStatus::Idle);
+        h.wait("the origin to go", |h| h.live.get(&id).is_none_or(|l| l.request_origins.is_empty()));
     }
 }
 
@@ -1108,6 +1115,24 @@ fn scripted_launcher(
 
 fn titles(prompt: &str) -> String {
     if prompt.starts_with("Write a title") { "Title: \"Fix the login bug.\"".into() } else { format!("echo: {prompt}") }
+}
+
+fn linked_titles(prompt: &str) -> String {
+    match prompt.starts_with("Write a title") {
+        true if prompt.contains("<linked>\nhttps://github.com/acme/api/issues/12: unavailable") => "Title: From the linked issue".into(),
+        true => "Title: Without the link".into(),
+        false => format!("echo: {prompt}"),
+    }
+}
+
+#[test]
+fn issue_addresses_in_the_first_message_reach_the_title_prompt() {
+    let specs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_with(dir.path().to_owned(), scripted_launcher(linked_titles, specs));
+    let id = h.new_thread();
+    h.send(id, "please fix https://github.com/acme/api/issues/12.");
+    h.wait_for("a generated title", Duration::from_secs(5), |h| h.thread(id).title == "From the linked issue");
 }
 
 #[test]

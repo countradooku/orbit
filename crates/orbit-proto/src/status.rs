@@ -85,6 +85,9 @@ pub struct ThreadLive {
     /// next message starts without the conversation above, unless
     /// [`crate::Command::KeepSession`] takes the old session back.
     pub fresh_session: bool,
+    /// Requests waiting in the thread that a subagent raised, with whom
+    /// they come from ("from Run the tests").
+    pub request_origins: Vec<crate::agent_tools::RequestOrigin>,
 }
 
 impl ThreadLive {

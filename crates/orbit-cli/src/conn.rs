@@ -79,6 +79,11 @@ pub fn resolve(global: &Map<String, Value>, env: &Env) -> Result<Target, CliErro
     let data_dir = data_dir(global, env);
     let flag = |name: &str| global.get(name).and_then(Value::as_str).map(str::to_owned);
     if let Some(host) = flag("host").or_else(|| env.host.clone()) {
+        // A machine the user linked for this host's agents (`request_link`).
+        if let Some(linked) = linked_machine(&data_dir, &host) {
+            let token = flag("token").unwrap_or(linked.1);
+            return Ok(Target { url: normalize_url(&linked.0), token, endpoint: None, data_dir });
+        }
         let token = flag("token").or_else(|| env.token.clone()).unwrap_or_default();
         return Ok(Target { url: normalize_url(&host), token, endpoint: None, data_dir });
     }
@@ -99,6 +104,23 @@ pub fn resolve(global: &Map<String, Value>, env: &Env) -> Result<Target, CliErro
         ))),
         Err(err) => Err(CliError::unavailable(format!("Couldn’t read the engine’s endpoint: {err}"))),
     }
+}
+
+/// The address and token of the machine linked as `name`, from
+/// `<data>/linked-machines.json` (written by the engine when the user
+/// answers a link request). Names never contain `:` or `/`, so an address
+/// is never mistaken for one.
+pub fn linked_machine(data_dir: &std::path::Path, name: &str) -> Option<(String, String)> {
+    let name = name.trim();
+    if name.is_empty() || name.contains([':', '/']) {
+        return None;
+    }
+    let text = std::fs::read_to_string(data_dir.join("linked-machines.json")).ok()?;
+    let machines: Vec<Value> = serde_json::from_str(&text).ok()?;
+    machines.iter().find(|m| m.get("name").and_then(Value::as_str) == Some(name)).map(|m| {
+        let field = |key: &str| m.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+        (field("address"), field("token"))
+    })
 }
 
 /// `host:port` → `ws://host:port/`.
@@ -267,5 +289,20 @@ mod tests {
         global.insert("token".into(), "t2".into());
         let target = resolve(&global, &env).unwrap();
         assert_eq!((target.url.as_str(), target.token.as_str()), ("ws://b:2/", "t2"));
+    }
+
+    #[test]
+    fn a_linked_machine_resolves_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = r#"[{"name":"studio","address":"studio.local:7420","token":"tok","linked_ms":1}]"#;
+        std::fs::write(dir.path().join("linked-machines.json"), record).unwrap();
+        let env = Env { data: Some(dir.path().to_owned()), ..Env::default() };
+        let mut global = Map::new();
+        global.insert("host".into(), "studio".into());
+        let target = resolve(&global, &env).unwrap();
+        assert_eq!((target.url.as_str(), target.token.as_str()), ("ws://studio.local:7420/", "tok"));
+        // An address is used as given.
+        global.insert("host".into(), "other:1".into());
+        assert_eq!(resolve(&global, &env).unwrap().url, "ws://other:1/");
     }
 }

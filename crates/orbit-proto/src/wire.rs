@@ -547,6 +547,9 @@ pub enum Command {
     /// Telemetry export to the user's own OTLP receiver; see
     /// [`crate::TelemetryCommand`]. Replies [`Reply::Telemetry`].
     Telemetry(crate::telemetry::TelemetryCommand),
+    /// Orbit's own tools for the agent (`orbit mcp` inside a thread); see
+    /// [`crate::AgentToolCommand`]. Replies `Done` or `Text`.
+    AgentTool(crate::agent_tools::AgentToolCommand),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -947,6 +950,7 @@ mod tests {
                 background: 2,
                 turn_started_ms: 7,
                 fresh_session: true,
+                request_origins: vec![crate::RequestOrigin { request: RequestId(5), from: "Run the tests".into() }],
             }),
         };
         assert!(!live.is_durable());

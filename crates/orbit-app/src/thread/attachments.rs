@@ -251,7 +251,7 @@ pub(super) fn zoom_label(zoom: f32) -> String {
 }
 
 /// The picture, fitted or zoomed, in a frame that scrolls both ways.
-fn viewer(image: Arc<Image>, zoom: Rc<Cell<f32>>, theme: &gpui_kit::component::Theme) -> AnyElement {
+pub(super) fn viewer(image: Arc<Image>, zoom: Rc<Cell<f32>>, theme: &gpui_kit::component::Theme) -> AnyElement {
     viewer_from(ImageSource::from(image), zoom, theme)
 }
 

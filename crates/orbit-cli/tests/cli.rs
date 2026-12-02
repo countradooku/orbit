@@ -279,6 +279,33 @@ fn requests_are_answered_and_wait_reports_needs_you() {
 }
 
 #[test]
+fn the_agents_own_tools_reach_its_thread() {
+    let h = Harness::new();
+    let id = h.json("new hello --wait", 0)["thread"].as_str().unwrap().to_owned();
+    let env = Env { thread: Some(id.clone()), ..h.env() };
+    let run = |args: &str| {
+        let (code, out, err) = h.run_with(env.clone(), &format!("{args} --json"));
+        assert_eq!(code, 0, "orbit {args}\n{out}\n{err}");
+    };
+    run("tell \"The build is green.\"");
+    std::fs::write(h.repo.path().join("shot.png"), [137, 80, 78, 71]).unwrap();
+    run("attach shot.png --title Screens");
+    std::fs::write(h.repo.path().join("chart.html"), "<h1>Load</h1>").unwrap();
+    run("render chart.html --title Load");
+    let log = h.json(&format!("log {id}"), 0);
+    let kinds: Vec<&str> = log["items"].as_array().unwrap().iter().filter_map(|i| i["delivery"].as_str()).collect();
+    assert_eq!(kinds, ["message", "files", "html"]);
+    let files: Vec<&Value> = log["items"].as_array().unwrap().iter().filter(|i| i["delivery"] == "files").collect();
+    assert_eq!(files[0]["files"][0], "shot.png");
+
+    // A secret waits for the user; giving up leaves the request in the thread.
+    let (code, _, _) = h.run_with(env.clone(), "secret API_KEY --why tests --timeout 1s --json");
+    assert_eq!(code, 5, "timed out");
+    let status = h.json(&format!("status {id}"), 0);
+    assert_eq!(status["pending"][0]["kind"], "secret", "{status}");
+}
+
+#[test]
 fn stop_timeout_and_selectors() {
     let h = Harness::new();
     let id = h.json("new slow", 0)["thread"].as_str().unwrap().to_owned();

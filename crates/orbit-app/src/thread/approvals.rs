@@ -120,7 +120,9 @@ pub(crate) fn resolution_label(request: &AgentRequest, decision: &Decision) -> S
         Decision::Deny { feedback } if feedback.trim().is_empty() => "Denied".into(),
         Decision::Deny { feedback } => format!("Denied: “{}”", feedback.trim()),
         Decision::Cancel => "Denied and stopped".into(),
-        Decision::Answer { .. } | Decision::Choose { .. } => "Answered".into(),
+        Decision::Answer { .. } | Decision::AnswerWith { .. } | Decision::Choose { .. } => "Answered".into(),
+        Decision::Secret { .. } => "Shared".into(),
+        Decision::Link { .. } => "Linked".into(),
     }
 }
 
@@ -199,9 +201,13 @@ pub(crate) fn render(
     diff: Option<AnyElement>,
     hits: &[(Range<usize>, bool)],
     full_access: Option<String>,
+    from: Option<String>,
     theme: &gpui_kit::component::Theme,
 ) -> AnyElement {
     let resolution = request.resolution.as_ref().filter(|_| !this.debug_pending);
+    if let Some(card) = super::agent_requests::render(this, weak, request, from.as_deref(), theme) {
+        return card;
+    }
     if let RequestKind::Question { header, question, .. } = &request.kind {
         return render_question(header, question, resolution, hits, theme);
     }
@@ -219,7 +225,9 @@ pub(crate) fn render(
             (diff.is_none() && !patch.is_empty()).then(|| patch.lines().take(24).collect::<Vec<_>>().join("\n")),
         ),
         RequestKind::Tool { name, input } => (format!("Use {name}?"), Some(format::pretty_json(input))),
-        RequestKind::Question { .. } | RequestKind::Plan { .. } => unreachable!("handled above"),
+        RequestKind::Question { .. } | RequestKind::Plan { .. } | RequestKind::Secret { .. } | RequestKind::Link { .. } => {
+            unreachable!("handled above")
+        }
     };
     if let Some(decision) = resolution {
         let denied = matches!(decision.kind(request), ChoiceKind::Deny | ChoiceKind::Cancel);
@@ -248,7 +256,11 @@ pub(crate) fn render(
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .child(Icon::new(Lucide::Hand).small().text_color(theme.warning))
-                .child(div().min_w_0().child(super::rows::marked(title.into(), hits, theme))),
+                .child(div().min_w_0().child(super::rows::marked(title.into(), hits, theme)))
+                // Who really asks, when a subagent does.
+                .when_some(from, |el, from| {
+                    el.child(div().flex_none().text_xs().font_weight(FontWeight::NORMAL).text_color(theme.muted_foreground).child(format!("from {from}")))
+                }),
         )
         .when_some(body, |el, body| {
             el.child(

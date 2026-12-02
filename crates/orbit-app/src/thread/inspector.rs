@@ -9,6 +9,8 @@
 //! * A file-changing step shows its diff in place: the turn's on-disk diff
 //!   for exactly the files this step touched, with a way to the full review.
 //! * A subagent shows its prompt and its result as Markdown.
+//! * A search lists its results (files and lines, or web pages) to open,
+//!   and images a tool returned are drawn (`inspector_results.rs`).
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
@@ -93,6 +95,8 @@ pub struct InspectorView {
     fields_of: String,
     result: Option<Entity<TextViewState>>,
     diff: DiffLoad,
+    /// Images in the output, decoded once per output length.
+    images: (usize, Vec<std::sync::Arc<Image>>),
     _subscriptions: Vec<Subscription>,
 }
 
@@ -122,6 +126,7 @@ impl InspectorView {
             fields_of: String::new(),
             result: None,
             diff: DiffLoad::Idle,
+            images: (usize::MAX, Vec::new()),
             _subscriptions: vec![sub],
         };
         this.sync(window, cx);
@@ -401,6 +406,7 @@ impl InspectorView {
                 })
         };
 
+        let results = self.render_results(&call, cx);
         v_flex()
             .id("inspector")
             .size_full()
@@ -410,8 +416,97 @@ impl InspectorView {
             .child(header)
             .child(input)
             .children(changes)
+            .children(results)
             .child(output)
             .into_any_element()
+    }
+}
+
+impl InspectorView {
+    /// The search results and the images of the output, when it has any.
+    fn render_results(&mut self, call: &ToolCall, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use super::inspector_results::{file_hits, output_images, web_hits};
+        let theme = cx.theme().clone();
+        if self.images.0 != call.output.len() {
+            let images = output_images(&call.output)
+                .into_iter()
+                .map(|(mime, bytes)| {
+                    let format = match mime.as_str() {
+                        "image/jpeg" => ImageFormat::Jpeg,
+                        "image/gif" => ImageFormat::Gif,
+                        "image/webp" => ImageFormat::Webp,
+                        _ => ImageFormat::Png,
+                    };
+                    std::sync::Arc::new(Image::from_bytes(format, bytes))
+                })
+                .collect();
+            self.images = (call.output.len(), images);
+        }
+        let files = file_hits(call);
+        let pages = web_hits(call);
+        if files.is_empty() && pages.is_empty() && self.images.1.is_empty() {
+            return None;
+        }
+        let root: Option<std::path::PathBuf> = {
+            let state = self.app.read(cx).state();
+            state.threads.get(&self.thread).and_then(|t| {
+                t.workspace.worktree.clone().or_else(|| t.project.and_then(|p| state.projects.iter().find(|x| x.id == p)).map(|p| p.path.clone()))
+            })
+        }
+        .map(Into::into);
+        let count = files.len() + pages.len();
+        Some(
+            v_flex()
+                .gap_1()
+                .when(count > 0, |el| el.child(Self::section(format!("Results · {count}"), cx)))
+                .children(files.into_iter().enumerate().map(|(ix, hit)| {
+                    let path = std::path::PathBuf::from(&hit.path);
+                    let path = match (&root, path.is_absolute()) {
+                        (Some(root), false) => root.join(path),
+                        _ => path,
+                    };
+                    let line = hit.line;
+                    h_flex()
+                        .id(("result-file", ix))
+                        .gap_2()
+                        .px_1()
+                        .rounded(theme.radius)
+                        .text_xs()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.muted))
+                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Open in your editor").build(window, cx))
+                        .on_click(move |_, _, cx| crate::files::editor::open_file(&path, line, cx))
+                        .child(div().flex_none().font_family(theme.mono_font_family.clone()).text_color(theme.primary).child(match hit.line {
+                            Some(n) => format!("{}:{n}", hit.path),
+                            None => hit.path.clone(),
+                        }))
+                        .child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(hit.text))
+                }))
+                .children(pages.into_iter().enumerate().map(|(ix, page)| {
+                    let url = page.url.clone();
+                    v_flex()
+                        .id(("result-web", ix))
+                        .px_1()
+                        .rounded(theme.radius)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.muted))
+                        .on_click(move |_, _, cx| cx.open_url(&url))
+                        .child(div().text_sm().truncate().child(page.title))
+                        .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(page.url))
+                }))
+                .when(!self.images.1.is_empty(), |el| {
+                    el.child(Self::section(format!("Images · {}", self.images.1.len()), cx)).children(self.images.1.iter().map(|image| {
+                        div()
+                            .max_h(rems(24.))
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(theme.border)
+                            .overflow_hidden()
+                            .child(img(image.clone()).max_w_full().max_h(rems(24.)).object_fit(ObjectFit::Contain))
+                    }))
+                })
+                .into_any_element(),
+        )
     }
 }
 

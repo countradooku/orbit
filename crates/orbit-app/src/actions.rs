@@ -261,6 +261,11 @@ pub fn defaults() -> Vec<DefaultBinding> {
         bind("mod-shift-g", PickBaseBranch, IN_DRAFT),
         bind("mod-shift-h", CycleHost, IN_DRAFT),
         bind("mod-alt-b", ToggleRightPanel, Some("Thread")),
+        // The right panel: its tabs, the details card and the preview.
+        bind("mod-t", crate::thread::right_panel::NewRightTab, Some("RightPanel")),
+        bind("mod-w", crate::thread::right_panel::CloseRightTab, Some("RightPanel")),
+        bind("mod-alt-d", crate::thread::right_panel::ToggleThreadDetails, Some("Thread")),
+        bind("mod-shift-b", ToggleBrowser, Some("Thread")),
         // The sidebar's rows.
         bind("shift-f10", ShowRowMenu, ON_SIDEBAR_ROW),
         bind("menu", ShowRowMenu, ON_SIDEBAR_ROW),

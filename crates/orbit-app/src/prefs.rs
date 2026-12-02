@@ -93,6 +93,13 @@ pub struct ShellPrefs {
     pub sound_kinds: crate::sounds::SoundPrefs,
     /// Where web links in replies open (Settings › Chat › Open links).
     pub link_target: LinkTarget,
+    /// Where subagents, side chats and linked threads open (Settings ›
+    /// Chat).
+    pub side_thread_target: crate::thread::view_prefs::SideThreadTarget,
+    /// What the screen reader hears about the open thread (Settings › Chat).
+    pub announcements: crate::thread::view_prefs::Announcements,
+    /// The thread details card's items and order (Settings › Chat).
+    pub thread_details: crate::thread::view_prefs::DetailsPrefs,
 }
 
 /// Where a web link clicked in a reply opens.
@@ -260,6 +267,9 @@ impl Default for ShellPrefs {
             preview: Default::default(),
             sound_kinds: Default::default(),
             link_target: LinkTarget::System,
+            side_thread_target: Default::default(),
+            announcements: Default::default(),
+            thread_details: Default::default(),
         }
     }
 }

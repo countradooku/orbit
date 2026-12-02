@@ -379,6 +379,7 @@ async fn run(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Value>, out
         ["usage"] | ["usage", _] => crate::usage::run(ctx, conn, spec.path, args).await,
         ["plugin", _] => crate::plugin::run(ctx, conn, spec.path, args).await,
         ["policy", "show"] => crate::policy::show(conn).await,
+        ["tell" | "attach" | "render" | "secret" | "link-machine"] => agent_tool(ctx, conn, spec, args, thread_arg("thread")?).await,
         ["theme", _] => crate::policy::theme(conn, spec.path, args).await,
         ["terminal", "read"] => {
             let raw = s(args, "terminal").unwrap_or_default();
@@ -783,7 +784,9 @@ async fn resolve(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Value>,
         Decision::AllowAlways => "Always allowed",
         Decision::Deny { .. } => "Denied",
         Decision::Cancel => "Denied and stopped",
-        Decision::Answer { .. } | Decision::Choose { .. } => "Answered",
+        Decision::Answer { .. } | Decision::AnswerWith { .. } | Decision::Choose { .. } => "Answered",
+        Decision::Secret { .. } => "Shared",
+        Decision::Link { .. } => "Linked",
     };
     let value = json!({
         "thread": id.to_string(),
@@ -1280,6 +1283,75 @@ async fn launch_desktop(ctx: &Ctx, thread: Option<ThreadId>) -> Result<(), CliEr
         }
     }
 }
+
+/// The agent's own tools: `tell`, `attach`, `render`, `secret` and
+/// `link-machine` (MCP `send_to_user`, `send_attachments`, `render_html`,
+/// `request_secret`, `request_link`).
+async fn agent_tool(ctx: &Ctx, conn: &Conn, spec: &Spec, args: &Map<String, Value>, thread: ThreadId) -> Result<Outcome, CliError> {
+    let command = match spec.path {
+        ["tell"] => AgentToolCommand::SendToUser { thread, text: text(args, "message", ctx.origin)? },
+        ["attach"] => {
+            let names = files_arg(s(args, "files").unwrap_or_default());
+            if names.is_empty() {
+                return Err(CliError::usage("Name at least one file."));
+            }
+            let mut files = Vec::new();
+            for name in names {
+                let path = ctx.env.cwd.join(&name);
+                let data = std::fs::read(&path).map_err(|e| CliError::not_found(format!("Couldn’t read {}: {e}", path.display())))?;
+                let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
+                files.push(AgentFile { name: file_name, mime: String::new(), data });
+            }
+            AgentToolCommand::SendFiles { thread, title: s(args, "title").unwrap_or_default().to_owned(), files }
+        }
+        ["render"] => {
+            let html = text(args, "html", ctx.origin)?;
+            // A file name instead of markup reads the file.
+            let html = if !html.contains('<') && !html.trim().is_empty() && ctx.env.cwd.join(html.trim()).is_file() {
+                std::fs::read_to_string(ctx.env.cwd.join(html.trim())).map_err(|e| CliError::not_found(format!("Couldn’t read {}: {e}", html.trim())))?
+            } else {
+                html
+            };
+            AgentToolCommand::RenderHtml { thread, title: s(args, "title").unwrap_or_default().to_owned(), html }
+        }
+        ["secret"] => AgentToolCommand::RequestSecret {
+            thread,
+            name: s(args, "name").unwrap_or_default().to_owned(),
+            prompt: s(args, "why").unwrap_or_default().to_owned(),
+        },
+        ["link-machine"] => AgentToolCommand::RequestLink {
+            thread,
+            machine: s(args, "machine").unwrap_or_default().to_owned(),
+            reason: s(args, "why").unwrap_or_default().to_owned(),
+        },
+        _ => return Err(CliError::usage("Not an agent tool.")),
+    };
+    let waits = matches!(command, AgentToolCommand::RequestSecret { .. } | AgentToolCommand::RequestLink { .. });
+    let call = conn.call(Command::AgentTool(command));
+    let reply = if waits {
+        match duration(s(args, "timeout").unwrap_or("10m"))? {
+            Some(limit) => tokio::time::timeout(limit, call)
+                .await
+                .map_err(|_| CliError::new(exit::TIMEOUT, "The user didn’t answer in time; the request stays in the thread."))?,
+            None => call.await,
+        }
+    } else {
+        call.await
+    }?;
+    Ok(match (spec.path, reply) {
+        (["secret"], Reply::Text(value)) => Outcome::ok(json!({"thread": thread.to_string(), "value": value}), value),
+        (["link-machine"], Reply::Text(text)) => Outcome::ok(json!({"thread": thread.to_string(), "linked": text}), text),
+        _ => Outcome::ok(json!({"thread": thread.to_string(), "sent": true}), format!("Shown in {thread}")),
+    })
+}
+
+/// File names separated by new lines, or by spaces when on one line.
+fn files_arg(text: &str) -> Vec<String> {
+    let text = text.trim();
+    let parts: Vec<&str> = if text.contains('\n') { text.lines().collect() } else { text.split_whitespace().collect() };
+    parts.into_iter().map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned).collect()
+}
+
 
 #[cfg(test)]
 mod tests {

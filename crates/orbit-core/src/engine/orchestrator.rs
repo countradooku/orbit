@@ -193,6 +193,9 @@ pub struct Orchestrator {
     pub(crate) processes: super::processes::ProcessState,
     /// Export to the user's own OTLP receiver (`engine/telemetry.rs`).
     pub(crate) telemetry: super::telemetry::TelemetryState,
+    /// Orbit's own agent tools: requests waiting on the user, and who
+    /// subagents' requests come from (`engine/agent_tools.rs`).
+    pub(crate) agent_tools: super::agent_tools::AgentToolsState,
 }
 
 pub type CommandResult = Result<Reply, String>;
@@ -281,6 +284,7 @@ impl Orchestrator {
             lifecycle,
             processes: Default::default(),
             telemetry: Default::default(),
+            agent_tools: Default::default(),
         };
         orchestrator.plugins_start();
         orchestrator
@@ -750,6 +754,7 @@ impl Orchestrator {
             Command::Git(command) => self.git_action(command),
             Command::Providers(command) => self.providers_command(command),
             Command::Telemetry(command) => self.telemetry_command(command),
+            Command::AgentTool(command) => self.agent_tool(command),
             Command::Usage(command @ (UsageCommand::UseReset { .. } | UsageCommand::SetSourceKey { .. })) => self.usage_command(command),
             Command::Host(HostCommand::ListDir { path }) => Outcome::Deferred(Box::pin(async move {
                 tokio::task::spawn_blocking(move || super::host::list_host_dir(&path))
@@ -939,6 +944,10 @@ impl Orchestrator {
             Command::Telemetry(command) => match self.telemetry_command(command) {
                 Outcome::Ready(result) => result,
                 Outcome::Deferred(future) => futures_block_on(future),
+            },
+            Command::AgentTool(command) => match self.agent_tool(command) {
+                Outcome::Ready(result) => result,
+                Outcome::Deferred(_) => Err("This tool waits for the user; call it through the engine's channel.".into()),
             },
             Command::Plugin(command) => match self.plugin_command(*command) {
                 Outcome::Ready(result) => result,
@@ -1682,6 +1691,13 @@ impl Orchestrator {
             .thread(thread)
             .and_then(|t| t.pending.iter().find(|p| p.request.id == request).cloned())
             .ok_or("That request was already answered.")?;
+        if Self::is_tool_request(&pending.request) {
+            return self.resolve_tool_request(thread, pending, decision);
+        }
+        // The timeline keeps the answer as given; the session gets the
+        // files' paths spelled out.
+        let logged = decision.clone();
+        let decision = self.session_decision(decision);
         // A provider reads a choice it doesn't know as its own default (Claude
         // Code allows), so only the request's own choices are passed on.
         if let Decision::Choose { id } = &decision
@@ -1710,7 +1726,7 @@ impl Orchestrator {
         if !delivered {
             return Err("The agent is no longer running, so it can’t receive your answer.".into());
         }
-        self.settle_request(thread, request, decision);
+        self.settle_request(thread, request, if matches!(logged, Decision::AnswerWith { .. }) { logged } else { decision });
         Ok(Reply::Done)
     }
 
@@ -1723,10 +1739,12 @@ impl Orchestrator {
         if let Some(mut item) = self.item(thread, pending.item)
             && let ItemBody::Request(req) = &mut item.body
         {
-            req.resolution = Some(decision);
+            // Never a secret's value or a pairing code.
+            req.resolution = Some(decision.for_log());
             item.status = ItemStatus::Done;
             self.put_item(thread, item);
         }
+        self.forget_request_origin(thread, request);
         let busy = self.runtimes.get(&thread).is_some_and(|r| r.turn.is_some());
         self.update_thread(thread, |t| {
             t.pending.retain(|p| p.request.id != request);
@@ -2131,6 +2149,7 @@ impl Orchestrator {
             AgentEvent::Compacted { before, after, auto } => {
                 self.lifecycle(thread_id, Lifecycle::Compacted { before, after, auto })
             }
+            AgentEvent::RequestFrom { provider_ref, task } => self.note_request_from(thread_id, &provider_ref, &task),
             // Live state only (`status_on_agent`).
             AgentEvent::Compacting(_) => {}
             AgentEvent::Checkpoint { provider_message } => {

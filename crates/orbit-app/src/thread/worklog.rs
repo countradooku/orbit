@@ -184,7 +184,9 @@ pub(crate) fn render_work(
             list = list.child(render_tool(this, weak, call, theme, window, cx));
         }
     }
-    v_flex().pt_2().when(!nested, |el| el.child(header)).when(open, |el| el.child(list)).into_any_element()
+    // Images the agent viewed stay in sight, the group open or closed.
+    let images = super::viewed::render(this, weak, calls, theme);
+    v_flex().pt_2().when(!nested, |el| el.child(header)).children(images).when(open, |el| el.child(list)).into_any_element()
 }
 
 /// Whether a step has anything to open below its line.
@@ -307,6 +309,42 @@ fn render_tool(
             )))
         })
         .when(open, |el| el.child(render_tool_details(this, weak, item, call, theme)))
+        .children(tool_extras(this, weak, item, call, theme, cx))
+}
+
+/// What a finished call links to: the thread it started, or the MCP App it
+/// returned (drawn sandboxed beside the thread).
+fn tool_extras(this: &ThreadView, weak: &WeakEntity<ThreadView>, item: &Item, call: &ToolCall, theme: &gpui_kit::component::Theme, cx: &App) -> Option<AnyElement> {
+    if item.status == ItemStatus::Streaming {
+        return None;
+    }
+    if let Some(app) = super::delivery::mcp_app(&call.output) {
+        let (weak, key) = (weak.clone(), item.id);
+        let title = app.uri.trim_start_matches("ui://").to_owned();
+        return Some(div().ml_6().child(super::delivery::page_card(("mcp-app", key.0), "App", &title, theme, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| this.show_page(&format!("mcp-app-{}", key.0), &app.html, window, cx));
+        })).into_any_element());
+    }
+    let created = super::linked::created_thread_id(call).filter(|id| *id != this.id)?;
+    let state = this.app.read(cx).state();
+    let thread = state.threads.get(&created)?;
+    let label = if thread.side { "Open chat" } else { "Open created thread" };
+    let title = super::display_title(thread).to_owned();
+    let weak = weak.clone();
+    Some(
+        h_flex()
+            .ml_6()
+            .mt_0p5()
+            .gap_1p5()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(Icon::new(Lucide::MessagesSquare).xsmall())
+            .child(div().min_w_0().truncate().child(title))
+            .child(Button::new(("open-created", item.id.0)).ghost().xsmall().label(label).on_click(move |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| this.open_linked(created, window, cx));
+            }))
+            .into_any_element(),
+    )
 }
 
 /// The output under an opened step, capped and starting at its end, and

@@ -500,7 +500,9 @@ impl Session {
                     return;
                 }
                 let reply = match &decision {
-                    Decision::Allow | Decision::Answer { .. } => "once",
+                    // Secrets, links and attachments are the engine's; it
+                    // never passes them to an agent's session.
+                    Decision::Allow | Decision::Answer { .. } | Decision::AnswerWith { .. } | Decision::Secret { .. } | Decision::Link { .. } => "once",
                     Decision::AllowForSession | Decision::AllowAlways => "always",
                     Decision::Deny { .. } | Decision::Cancel => "reject",
                     Decision::Choose { id } => match id.as_str() {

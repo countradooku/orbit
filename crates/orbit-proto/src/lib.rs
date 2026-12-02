@@ -14,6 +14,7 @@
 //! with a length + CRC32 header so torn writes on disk are detected and
 //! truncated on recovery.
 
+pub mod agent_tools;
 pub mod automation;
 pub mod bots;
 pub mod codec;
@@ -41,6 +42,7 @@ pub mod wire;
 pub mod workflow;
 pub mod workspace;
 
+pub use agent_tools::*;
 pub use automation::*;
 pub use codec::{
     Codec, FRAME_HEADER, FrameError, FrameReader, MAX_FRAME, Wire, WireConfig, bitcode_decode, decode, encode, encode_into,
@@ -126,7 +128,11 @@ pub use workspace::*;
 /// switch (`ProvidersCommand::SetUpdateChecks`,
 /// `ProvidersState::auto_update_checks`), side chats opened empty and closed
 /// (`Command::OpenSideChat`, `CloseSideChat`) and turn prompts for the review
-/// picker (`Command::TurnPrompts`, `Reply::TurnPrompts`).
+/// picker (`Command::TurnPrompts`, `Reply::TurnPrompts`). The thread views
+/// package adds Orbit's agent tools (`Command::AgentTool`,
+/// `ItemBody::Delivery`, `RequestKind::Secret` and `Link`,
+/// `Decision::Secret`, `Link` and `AnswerWith`) and
+/// `ThreadLive::request_origins`; it leaves the number to the merge.
 pub const PROTOCOL_VERSION: u16 = 21;
 
 /// WebSocket subprotocol name negotiated during the upgrade.

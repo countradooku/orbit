@@ -85,6 +85,8 @@ pub enum Row {
     NewSince(u64),
     /// At the head of the whole thread: when it was created.
     Created(u64),
+    /// A message, files or a page the agent sent with Orbit's tools.
+    Delivery(ItemId),
 }
 
 /// A run of rows shown as one line until the reader opens it.
@@ -120,7 +122,8 @@ impl Row {
             | Row::Request(id)
             | Row::Notice(id)
             | Row::TurnEnd(id)
-            | Row::Lifecycle(id) => vec![*id],
+            | Row::Lifecycle(id)
+            | Row::Delivery(id) => vec![*id],
         }
     }
 }
@@ -392,6 +395,7 @@ fn flat_rows(items: &[&Item], nested: bool) -> Vec<Row> {
             ItemBody::Notice { .. } | ItemBody::Handoff(_) => Row::Notice(item.id),
             ItemBody::TurnEnd(_) => Row::TurnEnd(item.id),
             ItemBody::Lifecycle(_) => Row::Lifecycle(item.id),
+            ItemBody::Delivery(_) => Row::Delivery(item.id),
         };
         rows.push(row);
     }
@@ -590,7 +594,8 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
                 let agent = state.provider_for(&t.config).map(|p| p.display_name().to_owned()).unwrap_or_else(|| t.config.provider.label().to_owned());
                 super::approvals::full_access_note(&t.config, &agent)
             });
-            super::approvals::render(this, &weak, item.id, request, always, diff, &hits, full_access, &theme)
+            let from = state.live.get(&this.id).and_then(|l| l.request_origins.iter().find(|o| o.request == request.id)).map(|o| o.from.clone());
+            super::approvals::render(this, &weak, item.id, request, always, diff, &hits, full_access, from, &theme)
         }
         Row::Notice(id) => {
             let Some(item) = item(*id) else { return empty() };
@@ -695,6 +700,11 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
                 .child(div().h_px().flex_1().bg(theme.primary.opacity(0.5)))
                 .tooltip(move |window, cx| Tooltip::new(since.clone()).build(window, cx))
                 .into_any_element()
+        }
+        Row::Delivery(id) => {
+            let Some(item) = item(*id) else { return empty() };
+            let ItemBody::Delivery(delivery) = &item.body else { return empty() };
+            super::delivery::render(this, &weak, item, delivery, &theme)
         }
         Row::Created(ms) => h_flex()
             .pt_4()
@@ -1545,6 +1555,20 @@ fn render_task(
                 .when(running, |el| el.child(super::worklog::spinner(("task-spin", key.0), theme)))
                 .child(div().flex_none().text_xs().text_color(color).child(status)),
         )
+        // A workflow the subagent runs: its name and phases.
+        .when_some(super::subagent::workflow_opening(&call.input), |el, opening| {
+            let name = opening.name.clone().or(opening.description.clone()).unwrap_or_else(|| "Workflow".into());
+            let phases = if opening.phases.is_empty() { String::new() } else { format!(" · {}", opening.phases.join(" → ")) };
+            el.child(
+                h_flex()
+                    .pl_6()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(Icon::new(Lucide::Workflow).xsmall())
+                    .child(div().min_w_0().truncate().child(format!("Workflow started: {name}{phases}"))),
+            )
+        })
         .when(running && !steps.is_empty(), |el| {
             el.child(div().pl_6().text_xs().text_color(theme.muted_foreground).child(format!(
                 "{} step{} so far",
@@ -1983,6 +2007,7 @@ Team mail, delivered by Orbit.";
                 Row::Working => "working",
                 Row::Earlier => "earlier",
                 Row::Lifecycle(_) => "lifecycle",
+                Row::Delivery(_) => "delivery",
                 Row::EmptyReply(_) => "empty",
                 Row::NewSince(_) => "new",
                 Row::Created(_) => "created",

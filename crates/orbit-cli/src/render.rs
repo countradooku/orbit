@@ -450,6 +450,11 @@ impl Printer {
                         Decision::AllowAlways => "always allowed".to_owned(),
                         Decision::Cancel => "denied and stopped".to_owned(),
                         Decision::Choose { id } => format!("chose {id}"),
+                        Decision::Secret { .. } => "shared".to_owned(),
+                        Decision::Link(link) => format!("linked {}", link.machine),
+                        Decision::AnswerWith(answer) => {
+                            format!("answered: {} (+{} files)", json::one_line(&answer.text, 100), answer.attachments.len())
+                        }
                     };
                     format!("  ? {} → {what}\n", json::request_summary(&r.kind))
                 }
@@ -480,6 +485,14 @@ impl Printer {
             ItemBody::Handoff(h) => format!("── handed over from {} to {} ──
 ", h.from, h.to),
             ItemBody::Lifecycle(l) => format!("── {} ──\n", l.label()),
+            ItemBody::Delivery(d) => {
+                let names: Vec<&str> = d.attachments.iter().map(|a| a.name.as_str()).collect();
+                match d.kind {
+                    DeliveryKind::Message => format!("\n{}\n", d.text.trim()),
+                    DeliveryKind::Files => format!("  ⇣ {}{}\n", if d.title.is_empty() { String::new() } else { format!("{}: ", d.title) }, names.join(", ")),
+                    DeliveryKind::Html => format!("  ◧ Visual reply: {}\n", d.title),
+                }
+            }
             ItemBody::Assistant { .. } | ItemBody::Reasoning { .. } => String::new(),
         }
     }

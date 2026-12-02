@@ -157,6 +157,7 @@ fn sig(e: &AgentEvent) -> String {
         ),
         AgentEvent::TitleChanged(t) => format!("Title {t}"),
         AgentEvent::Exited { error } => format!("Exited {error:?}"),
+        AgentEvent::RequestFrom { provider_ref, task } => format!("RequestFrom {provider_ref} {task}"),
     }
 }
 
@@ -173,6 +174,8 @@ fn request_sig(kind: &RequestKind) -> String {
             format!("Question {question:?} {options:?} multi={multi_select}")
         }
         RequestKind::Plan { plan } => format!("Plan {plan:?}"),
+        RequestKind::Secret { name, .. } => format!("Secret {name}"),
+        RequestKind::Link { machine, .. } => format!("Link {machine}"),
     }
 }
 

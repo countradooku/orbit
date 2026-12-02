@@ -15,7 +15,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::questionnaire::*;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use orbit_proto::*;
 
@@ -95,7 +95,47 @@ pub fn answer_text(choices: &[SharedString], freeform: Option<&str>) -> String {
 pub struct Questions {
     pub questions: Vec<Question>,
     state: Entity<QuestionnaireState>,
+    /// Files attached to each question's answer, stored on the host.
+    pub files: std::collections::HashMap<RequestId, Vec<Attachment>>,
     _subscription: Subscription,
+}
+
+/// The decision for an answer: with its files when it has any.
+pub fn decision(text: String, files: Option<&Vec<Attachment>>) -> Decision {
+    match files.filter(|f| !f.is_empty()) {
+        Some(files) => Decision::answer_with(text, files.clone()),
+        None => Decision::Answer { text },
+    }
+}
+
+/// Files read for an answer: at most this many bytes each.
+const FILE_MAX: u64 = 25 * 1024 * 1024;
+
+impl ThreadView {
+    /// Picks files and attaches them to `request`'s answer.
+    fn attach_to_answer(&mut self, request: RequestId, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
+        let app = self.app.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            for path in paths {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+                let too_big = std::fs::metadata(&path).map(|m| m.len() > FILE_MAX).unwrap_or(true);
+                let Ok(data) = (if too_big { Err(std::io::Error::other("too big")) } else { std::fs::read(&path) }) else { continue };
+                let mime = crate::composer::mime_for(&name).to_owned();
+                let Ok(task) = cx.update(|_, cx| app.update(cx, |app, cx| app.call(Command::PutBlob { name, mime, data }, cx))) else { return };
+                if let Ok(Reply::Blob(attachment)) = task.await {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(q) = this.questions.as_mut() {
+                            q.files.entry(request).or_default().push(attachment);
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
+    }
 }
 
 impl Questions {
@@ -130,7 +170,7 @@ impl Questions {
                 this.answer_questions(submission, window, cx);
             }
         });
-        Some(Self { questions, state, _subscription: subscription })
+        Some(Self { questions, state, files: Default::default(), _subscription: subscription })
     }
 
     /// Each question's answer, ready to send.
@@ -218,6 +258,51 @@ impl Questions {
                     ))
                     .children(preview)
                     .child(QuestionnaireInput::new(state, name.clone()))
+                    .child({
+                        // Files for this answer (a screenshot, a log).
+                        let request = q.request;
+                        let files = self.files.get(&request).cloned().unwrap_or_default();
+                        h_flex()
+                            .gap_1()
+                            .flex_wrap()
+                            .children(files.into_iter().map(|a| {
+                                let hash = a.hash.clone();
+                                h_flex()
+                                    .gap_1()
+                                    .h_6()
+                                    .pl_2()
+                                    .rounded(theme.radius)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .child(Icon::new(Lucide::Paperclip).xsmall())
+                                    .child(div().max_w(rems(12.)).truncate().child(a.name.clone()))
+                                    .child(
+                                        Button::new(SharedString::from(format!("answer-file-{}-{}", request.0, a.hash)))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Close)
+                                            .tooltip("Remove")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(q) = this.questions.as_mut()
+                                                    && let Some(files) = q.files.get_mut(&request)
+                                                {
+                                                    files.retain(|f| f.hash != hash);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                            }))
+                            .child(
+                                Button::new(("answer-attach", request.0))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Lucide::Paperclip)
+                                    .label("Attach files")
+                                    .tooltip("Send files with this answer; the agent reads them")
+                                    .on_click(cx.listener(move |this, _, window, cx| this.attach_to_answer(request, window, cx))),
+                            )
+                    })
                     .child(QuestionnaireError::new(state, name)),
             );
         }

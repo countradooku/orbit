@@ -376,7 +376,10 @@ pub fn approx_size(item: &Item) -> usize {
                 header.len() + question.len() + options.iter().map(|o| o.label.len() + o.description.len() + 64).sum::<usize>()
             }
             RequestKind::Plan { plan } => plan.len(),
+            RequestKind::Secret { name, prompt } => name.len() + prompt.len(),
+            RequestKind::Link { machine, reason } => machine.len() + reason.len(),
         },
+        ItemBody::Delivery(d) => d.title.len() + d.text.len() + d.attachments.len() * 160,
         ItemBody::TurnEnd(s) => 128 + s.files.len() * FILE,
         ItemBody::Handoff(h) => h.from.len() + h.to.len() + h.context.len(),
         ItemBody::Lifecycle(l) => 64 + match l {
@@ -922,6 +925,7 @@ impl Store {
                 match &item.body {
                     ItemBody::User(m) => referenced.extend(m.attachments.iter().map(|a| a.hash.clone())),
                     ItemBody::Tool(t) => referenced.extend(t.output_blob.clone()),
+                    ItemBody::Delivery(d) => referenced.extend(d.attachments.iter().map(|a| a.hash.clone())),
                     _ => {}
                 }
             }

@@ -63,6 +63,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     Workflow, Sigma, Eye, FileText, ChevronDown, ChevronRight, ChevronLeft, LayoutTemplate, FileCog,
     FileArchive, Folder, File, Lightbulb, MessageSquareWarning, Info, Video, Pause, Copy,
     ExternalLink, Table,
+    // Thread views: the right panel, viewed images, details.
+    PanelRight, Images, GripVertical, Accessibility,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

@@ -159,7 +159,8 @@ impl GuardSettings {
             RequestKind::Command { command, .. } => self.check_text(command),
             RequestKind::FileChange { path, .. } => self.check_text(path),
             RequestKind::Tool { name, input } => self.check_text(name).or_else(|| self.check_text(input)),
-            RequestKind::Question { .. } | RequestKind::Plan { .. } => None,
+            // The person answers these themselves, in the app.
+            RequestKind::Question { .. } | RequestKind::Plan { .. } | RequestKind::Secret { .. } | RequestKind::Link { .. } => None,
         }
     }
 }
