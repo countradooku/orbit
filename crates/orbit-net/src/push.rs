@@ -558,6 +558,13 @@ pub fn request_alert(host: &str, thread: &Thread, request: &AgentRequest, now: u
             options.iter().enumerate().map(|(i, o)| action(&format!("option:{i}"), &o.label, false)).collect(),
         ),
         RequestKind::Question { question, .. } => (AlertKind::Input, question.clone(), Vec::new()),
+        // Never answered from a notification: a secret is typed in the app,
+        // and linking a machine is chosen there.
+        RequestKind::Secret { name, .. } => (AlertKind::Input, format!("Needs the secret {name}"), Vec::new()),
+        RequestKind::Link { machine, .. } if !machine.is_empty() => {
+            (AlertKind::Input, format!("Wants to link {machine}"), Vec::new())
+        }
+        RequestKind::Link { .. } => (AlertKind::Input, "Wants to link another machine".to_owned(), Vec::new()),
     };
     Alert { kind, host: host.to_owned(), thread: thread.id.0, title: title_of(thread), body, request: Some(request.id.0), actions, at_ms: now }
         .clipped()
