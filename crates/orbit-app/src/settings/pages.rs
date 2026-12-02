@@ -267,12 +267,36 @@ pub(super) fn workspace(cx: &App) -> SettingPage {
             .keywords(["gh", "pull request", "binary", "path"])
             .advanced(),
         ]),
+        SettingGroup::new().title("Terminal").items([
+            SettingItem::new(
+                "Shell",
+                path_field(default_shell(), crate::terminal_shell::current, crate::terminal_shell::set),
+            )
+            .description("The program new terminals start, with its arguments (fish, /bin/zsh -l, pwsh -NoLogo). It runs on the host. Leave empty for your login shell.")
+            .keywords(["shell", "bash", "zsh", "fish", "powershell", "pwsh", "terminal", "program"]),
+            SettingItem::new(
+                "",
+                SettingField::render(|_, _, cx| match crate::terminal_shell::note(cx) {
+                    Some((text, error)) => div()
+                        .text_sm()
+                        .text_color(if error { cx.theme().danger } else { cx.theme().muted_foreground })
+                        .child(text)
+                        .into_any_element(),
+                    None => div().into_any_element(),
+                }),
+            ),
+        ]),
         crate::files::editor::settings_group(),
     ])
 }
 
+/// What an empty shell field means, as its placeholder.
+fn default_shell() -> &'static str {
+    if cfg!(windows) { "pwsh, or Windows PowerShell" } else { "Your login shell" }
+}
+
 pub(super) fn diffs() -> SettingPage {
-    SettingPage::new(nav::DIFFS).group(
+    SettingPage::new(nav::DIFFS).groups([
         SettingGroup::new().title("Review").items([
             SettingItem::new("Side-by-side diffs", switch(|s| s.review.split, |s, v| s.review.split = v, false))
                 .description("Show old and new text in two columns instead of one.")
@@ -292,8 +316,31 @@ pub(super) fn diffs() -> SettingPage {
             SettingItem::new("Hide test files", switch(|s| s.review.hide_tests, |s, v| s.review.hide_tests = v, false))
                 .description("Leave tests, specs and fixtures out of the file list.")
                 .keywords(["tests", "filter"]),
+            SettingItem::new(
+                "Hide whitespace changes",
+                SettingField::switch(
+                    |cx| crate::prefs::get(cx).review.ignore_whitespace,
+                    |v, cx| crate::prefs::update(cx, |p| p.review.ignore_whitespace = v),
+                ),
+            )
+            .description("Start reviews without changes that only add, remove or re-indent spaces. The review’s View menu turns it off for one sheet.")
+            .keywords(["whitespace", "indentation", "ignore", "-w"]),
+            SettingItem::new(
+                "Open the review after big turns",
+                SettingField::switch(|cx| crate::prefs::get(cx).review.proactive, |v, cx| crate::prefs::update(cx, |p| p.review.proactive = v)),
+            )
+            .description("When a turn in the thread on screen edits 3 or more files or 50 or more lines, the review opens on that turn.")
+            .keywords(["proactive", "automatic", "panel", "open"]),
         ]),
-    )
+        SettingGroup::new().title("Pull requests").item(
+            SettingItem::new(
+                "Open pull requests in Orbit",
+                SettingField::switch(|cx| crate::prefs::get(cx).review.prs_in_app, |v, cx| crate::prefs::update(cx, |p| p.review.prs_in_app = v)),
+            )
+            .description("A pull request link in a reply opens its page here instead of in the browser. Commit links always open in the review when the repository has the commit.")
+            .keywords(["pull request", "merge request", "link", "browser"]),
+        ),
+    ])
 }
 
 /// Hosts and issue trackers. Stored by the engine in their own file, not

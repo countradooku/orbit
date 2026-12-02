@@ -47,6 +47,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     FolderGit2, SquareCode,
     // The preview: picking an element, a screenshot for the composer.
     SquareDashedMousePointer, Crop,
+    // Review: files a pull brought in, a diff cut at the size limit.
+    GitPullRequestArrow, TriangleAlert,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

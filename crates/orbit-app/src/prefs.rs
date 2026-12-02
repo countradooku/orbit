@@ -66,6 +66,9 @@ pub struct ShellPrefs {
     /// What renders the preview browser's pages (`crate::thread::browser`):
     /// it depends on what is installed here.
     pub preview_engine: crate::thread::browser::PreviewEngine,
+    /// The review's choices on this computer, and each thread's last scope
+    /// (`crate::review::scopes`).
+    pub review: crate::review::ReviewShellPrefs,
 }
 
 impl ShellPrefs {
@@ -153,6 +156,7 @@ impl Default for ShellPrefs {
             wrap_code: true,
             url_scheme_offered: false,
             preview_engine: Default::default(),
+            review: Default::default(),
         }
     }
 }

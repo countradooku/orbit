@@ -1,6 +1,8 @@
 //! Links in replies: web addresses open in the browser; paths into the
 //! thread's folder open in the in-app file viewer, at their line. A file
-//! outside the folder opens with the system.
+//! outside the folder opens with the system. A commit link opens the review
+//! on that commit when the thread's repository has it, and a pull request
+//! link opens its page here when Settings › Diffs says so.
 
 use std::path::Path;
 
@@ -82,6 +84,20 @@ fn percent_decode(s: &str) -> String {
 impl ThreadView {
     /// Follows a link clicked in a reply.
     pub(crate) fn open_link(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match crate::review::scopes::forge_link(link) {
+            Some(crate::review::scopes::ForgeLink::Commit(sha)) => {
+                crate::review::open_commit_link(self.app.clone(), self.id, sha, link.to_owned(), window, cx);
+                return;
+            }
+            Some(crate::review::scopes::ForgeLink::PullRequest(number)) if crate::prefs::get(cx).review.prs_in_app => {
+                let project = self.app.read(cx).state().threads.get(&self.id).and_then(|t| t.project);
+                if let Some(workspace) = self.workspace.upgrade() {
+                    workspace.update(cx, |w, cx| w.open_pull_request(project, number, window, cx));
+                    return;
+                }
+            }
+            _ => {}
+        }
         match target(link, self.root.as_deref()) {
             Target::Web(url) => cx.open_url(&url),
             Target::Workspace { path, line } => {

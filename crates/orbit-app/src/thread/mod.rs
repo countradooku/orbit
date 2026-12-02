@@ -153,6 +153,14 @@ pub struct ThreadView {
     /// Turns that ended: a subagent still running in one works in the
     /// background.
     ended_turns: HashSet<u32>,
+    /// Turns large enough to open the review by itself
+    /// (`crate::review::scopes::proactive_turn`) that were seen with their
+    /// final files, and whether the first load has been seen.
+    big_turns: HashSet<u32>,
+    big_turns_seen: bool,
+    /// A turn whose review opens at the next frame (Settings › Diffs ›
+    /// "Open the review after big turns").
+    pending_review: Option<u32>,
     /// When rows were last opened or closed, for their chevrons.
     toggled: HashMap<ItemId, Instant>,
     /// Opened tool output and thinking, kept at their end while there.
@@ -314,6 +322,9 @@ impl ThreadView {
             blobs: HashMap::new(),
             replies: HashMap::new(),
             ended_turns: HashSet::new(),
+            big_turns: HashSet::new(),
+            big_turns_seen: false,
+            pending_review: None,
             toggled: HashMap::new(),
             output_scroll: Default::default(),
             tail: Rc::default(),
@@ -784,7 +795,7 @@ impl ThreadView {
     fn rebuild(&mut self, full: bool, cx: &mut Context<Self>) {
         // Read the timeline in place (no copy of every item per new step);
         // collect only what needs a mutable context afterwards.
-        let (layout, item_row, marks, texts, live, urls, sent, replies, ended_turns) = {
+        let (layout, item_row, marks, texts, live, urls, sent, replies, ended_turns, big_turns) = {
             let state = self.app.read(cx).state();
             let Some(timeline) = state.timeline(self.id) else { return };
             let items = timeline.items();
@@ -832,10 +843,26 @@ impl ThreadView {
             let urls: Vec<Url> = if full { items.iter().flat_map(browser::item_urls).collect() } else { Vec::new() };
             let replies = rows::reply_meta(items);
             let ended_turns: HashSet<u32> = items.iter().filter(|i| matches!(i.body, ItemBody::TurnEnd(_))).map(|i| i.turn).collect();
-            (layout, item_row, marks, texts, live, urls, sent, replies, ended_turns)
+            let big_turns: Vec<u32> = items
+                .iter()
+                .filter_map(|i| match &i.body {
+                    ItemBody::TurnEnd(s) if s.checkpoint.is_some() && crate::review::scopes::proactive_turn(&s.files) => Some(i.turn),
+                    _ => None,
+                })
+                .collect();
+            (layout, item_row, marks, texts, live, urls, sent, replies, ended_turns, big_turns)
         };
         self.replies = replies;
         self.ended_turns = ended_turns;
+        // A big turn that just got its final files opens the review, when
+        // the setting is on; turns already there when the thread opened don't.
+        let proactive = crate::prefs::get(cx).review.proactive;
+        for turn in big_turns {
+            if self.big_turns.insert(turn) && self.big_turns_seen && proactive {
+                self.pending_review = Some(turn);
+            }
+        }
+        self.big_turns_seen = true;
         self.read_thumbnails(&sent, cx);
         if !urls.is_empty() {
             self.offer_urls(urls, cx);
@@ -1533,6 +1560,12 @@ impl Render for ThreadView {
             window.defer(cx, move |window, cx| view.update(cx, |this, cx| this.run_debug_steps(&steps, window, cx)));
         }
         self.run_pending_jump(window, cx);
+        if let Some(turn) = self.pending_review.take()
+            && !window.has_active_sheet(cx)
+        {
+            let (app, id) = (self.app.clone(), self.id);
+            window.defer(cx, move |window, cx| crate::review::open_at(app, id, Some(DiffScope::Turn(turn)), window, cx));
+        }
         let theme = cx.theme().clone();
         let view = cx.weak_entity();
         let rows = self.rows.clone();
