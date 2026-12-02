@@ -33,6 +33,16 @@ pub struct Settings {
     pub sessions: SessionSettings,
     /// Schema 6.
     pub maintenance: MaintenanceSettings,
+    /// How replies, math and the effort are shown. Schema 7.
+    pub chat: ChatSettings,
+    /// How often the engine looks for news in the background. Schema 7.
+    pub activity: ActivityProfile,
+    /// Logs and preview artifacts the engine removes by age. Schema 7.
+    pub storage: StorageCleanup,
+    /// What a new project or clone starts with. Schema 7.
+    pub new_projects: NewProjectDefaults,
+    /// Experimental features, off until switched on. Schema 7.
+    pub labs: LabsSettings,
 }
 
 impl Settings {
@@ -91,6 +101,7 @@ impl Settings {
         });
 
         trim(&mut self.workspace.worktree_root);
+        trim(&mut self.new_projects.base_dir);
         trim(&mut self.advanced.git_binary);
         trim(&mut self.advanced.gh_binary);
         self
@@ -138,11 +149,18 @@ pub fn is_env_name(name: &str) -> bool {
 pub struct GeneralSettings {
     /// Ask before deleting a thread (its timeline, checkpoints and worktree).
     pub confirm_delete: bool,
+    /// Ask before archiving a thread. Schema 7.
+    pub confirm_archive: bool,
+    /// Ask before unpinning a thread. Schema 7.
+    pub confirm_unpin: bool,
+    /// Ask before closing a terminal whose shell is running a program.
+    /// Schema 7.
+    pub confirm_terminal_close: bool,
 }
 
 impl Default for GeneralSettings {
     fn default() -> Self {
-        Self { confirm_delete: true }
+        Self { confirm_delete: true, confirm_archive: false, confirm_unpin: false, confirm_terminal_close: true }
     }
 }
 
@@ -205,6 +223,9 @@ pub enum ClockFormat {
     #[default]
     H24,
     H12,
+    /// What the interface language writes: 12-hour for English as written
+    /// in the United States, Canada, Australia and India, 24-hour elsewhere.
+    Locale,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
@@ -599,6 +620,274 @@ impl Default for WorktreeCleanup {
     }
 }
 
+// ── Chat ─────────────────────────────────────────────────────────────────
+
+/// How replies, math and the reasoning effort are shown. Schema 7.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct ChatSettings {
+    pub streaming: StreamingMode,
+    /// Render `$…$` and `$$…$$` in replies as math.
+    pub math: bool,
+    pub effort: EffortDisplay,
+    /// The width of the preview browser beside a thread.
+    pub preview_width: PreviewWidth,
+    /// How the window marks which host it shows.
+    pub host_mark: HostMark,
+}
+
+/// When a reply's text appears while the agent writes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum StreamingMode {
+    /// Word by word, as it arrives.
+    #[default]
+    Live,
+    /// A paragraph or code block once it is complete.
+    Paragraph,
+    /// The whole reply once the turn ends.
+    Turn,
+}
+
+impl StreamingMode {
+    pub const ALL: [StreamingMode; 3] = [StreamingMode::Live, StreamingMode::Paragraph, StreamingMode::Turn];
+
+    /// The part of `text`, a reply still being written, to show: all of it
+    /// live, up to the last finished paragraph or code block, or nothing
+    /// until the turn ends.
+    pub fn visible(self, text: &str) -> &str {
+        match self {
+            StreamingMode::Live => text,
+            StreamingMode::Turn => "",
+            StreamingMode::Paragraph => &text[..finished_blocks(text)],
+        }
+    }
+}
+
+/// The length of the prefix of `text` made of finished blocks: paragraphs
+/// followed by a blank line, and closed code fences.
+fn finished_blocks(text: &str) -> usize {
+    let (mut end, mut offset) = (0, 0);
+    let (mut in_fence, mut open_paragraph) = (false, false);
+    for line in text.split_inclusive('\n') {
+        offset += line.len();
+        if !line.ends_with('\n') {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if in_fence {
+                end = offset;
+            }
+            in_fence = !in_fence;
+            open_paragraph = false;
+        } else if in_fence {
+            continue;
+        } else if trimmed.is_empty() {
+            if open_paragraph {
+                end = offset;
+            }
+            open_paragraph = false;
+        } else {
+            open_paragraph = true;
+        }
+    }
+    end
+}
+
+/// How the composer writes the reasoning effort.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum EffortDisplay {
+    /// Its name ("High").
+    #[default]
+    Word,
+    /// Bars that fill with the level.
+    Bars,
+}
+
+/// The width of the preview browser beside a thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum PreviewWidth {
+    /// As wide as the chat column.
+    #[default]
+    Chat,
+    /// The wide chat column's width, or the chat's if that is wider.
+    Wide,
+    /// Most of the window.
+    Full,
+}
+
+impl PreviewWidth {
+    pub const ALL: [PreviewWidth; 3] = [PreviewWidth::Chat, PreviewWidth::Wide, PreviewWidth::Full];
+
+    /// The preview's width in rem with the chat column at `chat`; `None`
+    /// takes as much of the window as the thread can spare.
+    pub fn rems(self, chat: ChatWidth) -> Option<f32> {
+        match self {
+            PreviewWidth::Chat => chat.rems(),
+            PreviewWidth::Wide => chat.rems().map(|c| c.max(ChatWidth::Wide.rems().unwrap_or(c))),
+            PreviewWidth::Full => None,
+        }
+    }
+}
+
+/// How the window tells hosts apart when it shows a remote one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum HostMark {
+    /// A thin band in the host's own color and pattern along the top of
+    /// the window, beside its name.
+    #[default]
+    Artwork,
+    /// Only the host's name.
+    Name,
+}
+
+// ── Background activity ──────────────────────────────────────────────────
+
+/// How eagerly the engine looks for news nobody asked for: pull request
+/// checks and agent update checks. Nothing else polls. Schema 7.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum ActivityProfile {
+    #[default]
+    Balanced,
+    /// Twice as often.
+    Performance,
+    /// A quarter as often, and no background update checks.
+    BatterySaver,
+}
+
+impl ActivityProfile {
+    pub const ALL: [ActivityProfile; 3] =
+        [ActivityProfile::Balanced, ActivityProfile::Performance, ActivityProfile::BatterySaver];
+
+    /// The interval of a background check whose balanced interval is
+    /// `base`.
+    pub fn interval(self, base: std::time::Duration) -> std::time::Duration {
+        match self {
+            ActivityProfile::Balanced => base,
+            ActivityProfile::Performance => base / 2,
+            ActivityProfile::BatterySaver => base * 4,
+        }
+    }
+
+    /// Whether agents' new versions are looked for in the background.
+    pub fn checks_updates(self) -> bool {
+        self != ActivityProfile::BatterySaver
+    }
+}
+
+// ── Storage cleanup ──────────────────────────────────────────────────────
+
+/// Files the engine deletes once they are old enough; 0 keeps them.
+/// Schema 7.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct StorageCleanup {
+    /// Rotated logs and crash reports older than this many days.
+    pub logs_days: u16,
+    /// The preview browser's screenshots, recordings and downloads older
+    /// than this many days.
+    pub browser_artifacts_days: u16,
+}
+
+impl Default for StorageCleanup {
+    fn default() -> Self {
+        Self { logs_days: 30, browser_artifacts_days: 14 }
+    }
+}
+
+// ── New projects ─────────────────────────────────────────────────────────
+
+/// What new projects and clones start with. Schema 7.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct NewProjectDefaults {
+    /// The folder new projects and clones go in; empty is the home folder.
+    pub base_dir: String,
+    /// Clones go in `<base>/<host>/<owner>/<repo>`, as ghq lays them out,
+    /// instead of `<base>/<repo>`.
+    pub ghq_layout: bool,
+    /// New worktrees branch from the remote's copy of the base branch,
+    /// fetched first, rather than the local one.
+    pub start_from_origin: bool,
+}
+
+impl Default for NewProjectDefaults {
+    fn default() -> Self {
+        Self { base_dir: String::new(), ghq_layout: false, start_from_origin: true }
+    }
+}
+
+impl NewProjectDefaults {
+    /// The folder new projects go in, with `home` standing in for an empty
+    /// setting and `~`.
+    pub fn base(&self, home: &std::path::Path) -> std::path::PathBuf {
+        match self.base_dir.as_str() {
+            "" | "~" => home.to_path_buf(),
+            dir => match dir.strip_prefix("~/").or_else(|| dir.strip_prefix("~\\")) {
+                Some(rest) => home.join(rest),
+                None => std::path::PathBuf::from(dir),
+            },
+        }
+    }
+
+    /// Where a clone of `url` goes; `None` when the URL names no
+    /// repository.
+    pub fn clone_dir(&self, url: &str, home: &std::path::Path) -> Option<std::path::PathBuf> {
+        let (host, path) = clone_parts(url)?;
+        let mut segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty() && *s != "." && *s != "..").collect();
+        let repo = segments.pop()?.trim_end_matches(".git");
+        if repo.is_empty() {
+            return None;
+        }
+        let mut dir = self.base(home);
+        if self.ghq_layout {
+            dir.push(host);
+            segments.iter().for_each(|s| dir.push(s));
+        }
+        Some(dir.join(repo))
+    }
+}
+
+/// The host and path of a clone URL: `https://host/owner/repo(.git)`,
+/// `ssh://git@host:22/owner/repo`, `git@host:owner/repo`, or `owner/repo`
+/// on GitHub.
+fn clone_parts(url: &str) -> Option<(String, String)> {
+    let url = url.trim().trim_end_matches('/');
+    if let Some((_, rest)) = url.split_once("://") {
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let host = host.split(':').next().unwrap_or(host);
+        return (!host.is_empty()).then(|| (host.to_lowercase(), path.to_owned()));
+    }
+    if let Some((user_host, path)) = url.split_once(':') {
+        let host = user_host.rsplit_once('@').map_or(user_host, |(_, h)| h);
+        return (!host.is_empty() && !path.is_empty()).then(|| (host.to_lowercase(), path.to_owned()));
+    }
+    let parts: Vec<&str> = url.split('/').collect();
+    (parts.len() == 2 && parts.iter().all(|p| !p.is_empty())).then(|| ("github.com".to_owned(), url.to_owned()))
+}
+
+// ── Labs ─────────────────────────────────────────────────────────────────
+
+/// Experimental features, each off until switched on. Schema 7.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct LabsSettings {
+    /// Workflows: automations of several steps.
+    pub workflows: bool,
+    /// Linked environments: handing a thread to another host.
+    pub linked_environments: bool,
+    /// Sharing one thread with a guest.
+    pub guest_sharing: bool,
+    /// Suggested next prompts under a finished turn.
+    pub prompt_suggestions: bool,
+}
+
 // ── Remote ───────────────────────────────────────────────────────────────
 
 /// Which engine the client drives. Kept by the client, never by an engine.
@@ -708,6 +997,44 @@ mod tests {
         let s = s.sanitized();
         assert_eq!(s.agents.instances, [ProviderInstance { id: "codex".into(), kind: ProviderKind::Codex, ..Default::default() }]);
         assert_eq!(s.clone().sanitized(), s);
+    }
+
+    #[test]
+    fn paragraph_streaming_shows_finished_blocks_only() {
+        let p = StreamingMode::Paragraph;
+        assert_eq!(p.visible("Half a sent"), "");
+        assert_eq!(p.visible("One.\n\nTwo is still"), "One.\n\n");
+        assert_eq!(p.visible("One.\n\n```rust\nfn a() {}\n"), "One.\n\n", "an open fence waits");
+        let closed = "One.\n\n```rust\nfn a() {}\n\nfn b() {}\n```\nAfter";
+        assert_eq!(p.visible(closed), "One.\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n", "a blank line in a fence ends nothing");
+        assert_eq!(StreamingMode::Live.visible("abc"), "abc");
+        assert_eq!(StreamingMode::Turn.visible("abc"), "");
+    }
+
+    #[test]
+    fn clones_go_under_the_base_folder_in_either_layout() {
+        let home = std::path::Path::new("/home/u");
+        let mut d = NewProjectDefaults::default();
+        assert_eq!(d.clone_dir("https://github.com/acme/rocket.git", home), Some(home.join("rocket")));
+        d.base_dir = "~/src".into();
+        d.ghq_layout = true;
+        let src = home.join("src");
+        assert_eq!(d.clone_dir("git@GitLab.com:group/sub/app.git", home), Some(src.join("gitlab.com/group/sub/app")));
+        assert_eq!(d.clone_dir("ssh://git@host:2222/o/r", home), Some(src.join("host/o/r")));
+        assert_eq!(d.clone_dir("acme/rocket", home), Some(src.join("github.com/acme/rocket")));
+        assert_eq!(d.clone_dir("https://x.org/../", home), None);
+        assert_eq!(d.clone_dir("nonsense", home), None);
+    }
+
+    #[test]
+    fn activity_profiles_scale_background_checks() {
+        let base = std::time::Duration::from_secs(60);
+        assert_eq!(ActivityProfile::Balanced.interval(base), base);
+        assert_eq!(ActivityProfile::Performance.interval(base).as_secs(), 30);
+        assert_eq!(ActivityProfile::BatterySaver.interval(base).as_secs(), 240);
+        assert!(!ActivityProfile::BatterySaver.checks_updates());
+        assert_eq!(PreviewWidth::Wide.rems(ChatWidth::Narrow), Some(66.));
+        assert_eq!(PreviewWidth::Chat.rems(ChatWidth::Full), None);
     }
 
     #[test]

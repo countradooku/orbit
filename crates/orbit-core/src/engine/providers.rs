@@ -761,8 +761,14 @@ impl Orchestrator {
         reply(ProvidersReply::State(Box::new(self.providers_state())))
     }
 
+    /// Whether update checks nobody asked for run: the switch is on and
+    /// the background activity profile allows them (not on battery saver).
+    fn background_update_checks(&self) -> bool {
+        self.providers_extra.auto_checks && self.store.settings().activity.checks_updates()
+    }
+
     fn check_updates(&mut self, force: bool) -> Outcome {
-        if !force && !self.providers_extra.auto_checks {
+        if !force && !self.background_update_checks() {
             return Outcome::Ready(reply(ProvidersReply::State(Box::new(self.providers_state()))));
         }
         let now = now_ms();
@@ -934,10 +940,10 @@ impl Orchestrator {
         if !self.providers_extra.started {
             self.providers_extra.started = true;
             self.preload_secrets();
-            self.providers_extra.next_check = Some(Instant::now() + CHECK_TICK);
+            self.providers_extra.next_check = Some(Instant::now() + self.store.settings().activity.interval(CHECK_TICK));
         }
         if self.providers_extra.next_check.is_some_and(|at| Instant::now() >= at) {
-            self.providers_extra.next_check = Some(Instant::now() + CHECK_TICK);
+            self.providers_extra.next_check = Some(Instant::now() + self.store.settings().activity.interval(CHECK_TICK));
             self.check_due_updates();
         }
     }
@@ -948,7 +954,7 @@ impl Orchestrator {
     /// Only when probes run (tests and tools never reach the network on
     /// their own) and the user left automatic checks on.
     pub(crate) fn check_due_updates(&mut self) {
-        if !self.probes || !self.providers_extra.auto_checks {
+        if !self.probes || !self.background_update_checks() {
             return;
         }
         if let Outcome::Deferred(work) = self.check_updates(false) {

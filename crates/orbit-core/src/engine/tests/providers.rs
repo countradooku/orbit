@@ -640,6 +640,34 @@ fn switched_off_update_checks_reach_the_network_only_when_asked() {
 }
 
 #[test]
+fn battery_saver_checks_for_updates_only_when_asked() {
+    run(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Rig::new(dir.path());
+        let npm = crate::provider::updates::npm_latest_url("@anthropic-ai/claude-code");
+        r.net.answer(&npm, 200, NPM_CLAUDE);
+        let mut settings = r.o.store.settings().clone();
+        settings.activity = ActivityProfile::BatterySaver;
+        r.o.update_settings(settings).unwrap();
+        assert!(r.state().await.auto_update_checks, "the switch itself stays on");
+
+        r.o.probes = true;
+        r.probed(ProviderKind::Claude, "claude", "/usr/bin/claude", "2.1.3");
+        r.ok(ProvidersCommand::CheckUpdates { force: false }).await;
+        r.o.providers_extra.next_check = Some(std::time::Instant::now());
+        r.o.providers_tick();
+        r.pump().await;
+        assert_eq!(r.net.calls(&npm), 0, "nothing in the background");
+        r.ok(ProvidersCommand::CheckUpdates { force: true }).await;
+        assert_eq!(r.net.calls(&npm), 1, "Check again still checks");
+        // The hourly tick waits four times as long.
+        let next = r.o.providers_extra.next_check.unwrap();
+        assert!(next > std::time::Instant::now() + Duration::from_secs(3 * 60 * 60));
+        r.o.probes = false;
+    });
+}
+
+#[test]
 fn a_registry_that_cant_be_read_backs_off_too() {
     run(async || {
         let dir = tempfile::tempdir().unwrap();
