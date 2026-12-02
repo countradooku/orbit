@@ -82,6 +82,11 @@ pub struct Snapshot {
     /// [`crate::WorkspaceCommand::SetAccess`]); a project not listed
     /// follows Settings › Agents.
     pub project_access: Vec<(ProjectId, Access)>,
+    /// Projects' host-kept settings and what was read from their folders
+    /// (see [`crate::ProjectSetup`]).
+    pub project_setup: Vec<(ProjectId, ProjectSetup)>,
+    /// The environment's defaults for its projects.
+    pub project_defaults: Box<ProjectDefaults>,
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -178,6 +183,12 @@ pub enum Event {
     /// follows Settings › Agents). Ephemeral; the levels are in the
     /// snapshot.
     ProjectAccess { project: ProjectId, access: Option<Access> },
+    /// A project's host-kept settings changed, or its folder was read
+    /// again. Ephemeral; the latest value is in the snapshot.
+    ProjectSetup { project: ProjectId, setup: Box<ProjectSetup> },
+    /// The environment's project defaults changed. Ephemeral; the latest
+    /// value is in the snapshot.
+    ProjectDefaults(Box<ProjectDefaults>),
 }
 
 impl Event {
@@ -206,6 +217,8 @@ impl Event {
                 | Event::PluginNotice { .. }
                 | Event::ProvidersState(_)
                 | Event::ProjectAccess { .. }
+                | Event::ProjectSetup { .. }
+                | Event::ProjectDefaults(_)
         )
     }
 }

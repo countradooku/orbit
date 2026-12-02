@@ -82,7 +82,7 @@ pub(crate) fn find_repos(dirs: &HistoryDirs, known: &[PathBuf], now: SystemTime)
 
 /// `.jsonl` files up to `depth` folders below `dir` written in the last
 /// month, newest first.
-fn transcripts(dir: &Path, depth: usize, now: SystemTime) -> Vec<(PathBuf, SystemTime)> {
+pub(super) fn transcripts(dir: &Path, depth: usize, now: SystemTime) -> Vec<(PathBuf, SystemTime)> {
     let mut files = Vec::new();
     let mut stack = vec![(dir.to_owned(), 0usize)];
     while let Some((folder, level)) = stack.pop() {
@@ -127,7 +127,7 @@ fn cwd_of_line(line: &str) -> Option<PathBuf> {
 }
 
 /// The main checkout of the repository holding `folder`, if any.
-fn repo_root(folder: &Path) -> Option<PathBuf> {
+pub(super) fn repo_root(folder: &Path) -> Option<PathBuf> {
     let mut dir = Some(folder);
     while let Some(current) = dir {
         let dotgit = current.join(".git");
@@ -146,7 +146,7 @@ fn repo_root(folder: &Path) -> Option<PathBuf> {
     None
 }
 
-fn same_folder(a: &Path, b: &Path) -> bool {
+pub(super) fn same_folder(a: &Path, b: &Path) -> bool {
     let canon = |p: &Path| super::super::orchestrator::dunce_canonical(p).unwrap_or_else(|_| p.to_owned());
     a == b || canon(a) == canon(b)
 }

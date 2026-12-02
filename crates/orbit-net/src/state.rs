@@ -293,6 +293,10 @@ pub struct ClientState {
     /// Projects' own access levels for new threads; a project not here
     /// follows Settings › Agents.
     pub project_access: HashMap<ProjectId, Access>,
+    /// Projects' host-kept settings and what was read from their folders.
+    pub project_setup: HashMap<ProjectId, ProjectSetup>,
+    /// The environment's defaults for its projects.
+    pub project_defaults: ProjectDefaults,
     /// The latest git status of each watched checkout.
     pub git: HashMap<WorkspaceRoot, GitSummary>,
     /// Run targets by thread and name, running or ended.
@@ -474,13 +478,71 @@ impl ClientState {
         )
     }
 
-    /// Whether a new thread in `project` starts on its own worktree.
+    /// Whether a new thread in `project` starts on its own worktree: the
+    /// project's choice, the environment's, the checked-in file's, else
+    /// Settings › Workspace.
     pub fn new_thread_on_worktree(&self, project: Option<ProjectId>) -> bool {
-        orbit_proto::new_thread_on_worktree(
-            project.and_then(|p| self.project_configs.get(&p)),
-            project.is_some(),
+        let Some(project) = project else { return false };
+        self.workspace_mode(project).value == WorkspaceMode::Worktree
+    }
+
+    /// Where new threads in `project` work, and which layer says so.
+    pub fn workspace_mode(&self, project: ProjectId) -> Resolved<WorkspaceMode> {
+        self.project_setup(project).workspace_mode(
+            self.project_configs.get(&project),
+            &self.project_defaults,
             self.settings.workspace.worktree_by_default,
         )
+    }
+
+    /// A project's setup, or the defaults.
+    pub fn project_setup(&self, project: ProjectId) -> std::borrow::Cow<'_, ProjectSetup> {
+        match self.project_setup.get(&project) {
+            Some(setup) => std::borrow::Cow::Borrowed(setup),
+            None => std::borrow::Cow::Owned(ProjectSetup::default()),
+        }
+    }
+
+    /// The key a project folds under in the sidebar (see
+    /// [`orbit_proto::grouping_key`]); `None` keeps it apart.
+    pub fn grouping_key(&self, project: &Project) -> Option<String> {
+        let setup = self.project_setup(project.id);
+        let grouping = setup.grouping(&self.project_defaults).value;
+        orbit_proto::grouping_key(&project.path, setup.scan.identity.as_ref(), grouping)
+    }
+
+    /// Active projects folded by repository: each group's representative
+    /// (the checkout at the repository's root, else the first in order)
+    /// with every member, representative first, in sidebar order.
+    pub fn project_groups(&self) -> Vec<(ProjectId, Vec<ProjectId>)> {
+        let mut groups: Vec<(Option<String>, Vec<&Project>)> = Vec::new();
+        for project in self.active_projects() {
+            let key = self.grouping_key(project);
+            match groups.iter_mut().find(|(k, _)| key.is_some() && *k == key) {
+                Some((_, members)) => members.push(project),
+                None => groups.push((key, vec![project])),
+            }
+        }
+        groups
+            .into_iter()
+            .map(|(_, mut members)| {
+                // The main checkout's top, else any checkout's top.
+                let at_root = |p: &Project, main: bool| {
+                    self.project_setup(p.id).scan.identity.as_ref().is_some_and(|i| i.root == p.path && (!main || !i.worktree))
+                };
+                let root = members.iter().position(|p| at_root(p, true)).or_else(|| members.iter().position(|p| at_root(p, false)));
+                if let Some(ix) = root {
+                    let root = members.remove(ix);
+                    members.insert(0, root);
+                }
+                (members[0].id, members.iter().map(|p| p.id).collect())
+            })
+            .collect()
+    }
+
+    /// The group `project` belongs to: its representative.
+    pub fn group_of(&self, project: ProjectId) -> ProjectId {
+        self.project_groups().into_iter().find(|(_, members)| members.contains(&project)).map_or(project, |(rep, _)| rep)
     }
 
     /// Projects not archived, in sidebar order.
@@ -558,6 +620,8 @@ impl ClientState {
                     self.races = snapshot.teams.races.into_iter().map(|r| (r.id, r)).collect();
                     self.project_configs = snapshot.project_configs.into_iter().collect();
                     self.project_access = snapshot.project_access.into_iter().collect();
+                    self.project_setup = snapshot.project_setup.into_iter().collect();
+                    self.project_defaults = *snapshot.project_defaults;
                     self.git = snapshot.git.into_iter().collect();
                     self.runs = snapshot.runs.into_iter().map(|r| ((r.thread, r.target.clone()), r)).collect();
                     self.quota = *snapshot.quota;
@@ -623,11 +687,20 @@ impl ClientState {
                 self.projects.retain(|p| p.id != id);
                 self.project_configs.remove(&id);
                 self.project_access.remove(&id);
+                self.project_setup.remove(&id);
                 self.git.remove(&WorkspaceRoot::Project(id));
                 changes.projects = true;
             }
             Event::ProjectConfigChanged { project, config } => {
                 self.project_configs.insert(project, *config);
+                changes.project_configs = true;
+            }
+            Event::ProjectSetup { project, setup } => {
+                self.project_setup.insert(project, *setup);
+                changes.project_configs = true;
+            }
+            Event::ProjectDefaults(defaults) => {
+                self.project_defaults = *defaults;
                 changes.project_configs = true;
             }
             Event::ProjectAccess { project, access } => {
@@ -967,6 +1040,41 @@ mod tests {
         let changes = state.apply(events(vec![Event::ProjectAccess { project, access: None }]));
         assert!(changes.project_configs && changes.affects_shell());
         assert_eq!(state.new_thread_config(Some(project)).access, Access::Readonly, "back to the setting");
+    }
+
+    #[test]
+    fn checkouts_of_one_repository_fold_into_one_group_unless_kept_apart() {
+        let mut state = ClientState::default();
+        let project = |id: u64, path: &str, order| Project {
+            id: ProjectId(id),
+            name: path.rsplit('/').next().unwrap().into(),
+            path: path.into(),
+            order,
+            scripts: ProjectScripts::default(),
+            base_branch: None,
+        };
+        let identity = |root: &str| RepoIdentity { key: "github.com/o/app".into(), root: root.into(), worktree: root.starts_with("/wt"), ..Default::default() };
+        let setup = |root: &str| ProjectSetup { scan: ProjectScan { identity: Some(identity(root)), ..Default::default() }, ..Default::default() };
+        let snapshot = Snapshot {
+            projects: vec![project(1, "/wt/app-topic", 1), project(2, "/code/app", 2), project(3, "/code/other", 3), project(4, "/code/app/web", 4)],
+            project_setup: vec![(ProjectId(1), setup("/wt/app-topic")), (ProjectId(2), setup("/code/app")), (ProjectId(4), setup("/code/app"))],
+            ..Default::default()
+        };
+        state.apply(vec![Update::Reset(Box::new(snapshot))]);
+        // The repository's root checkout represents the group.
+        assert_eq!(state.project_groups(), vec![(ProjectId(2), vec![ProjectId(2), ProjectId(1), ProjectId(4)]), (ProjectId(3), vec![ProjectId(3)])]);
+        assert_eq!(state.group_of(ProjectId(1)), ProjectId(2));
+        // A subfolder stays apart by folder; one checkout opts out.
+        let mut apart = setup("/wt/app-topic");
+        apart.settings.grouping = Some(ProjectGrouping::Separate);
+        state.apply(events(vec![
+            Event::ProjectDefaults(Box::new(ProjectDefaults { grouping: Some(ProjectGrouping::RepositoryPath), ..Default::default() })),
+            Event::ProjectSetup { project: ProjectId(1), setup: Box::new(apart) },
+        ]));
+        assert_eq!(
+            state.project_groups(),
+            vec![(ProjectId(1), vec![ProjectId(1)]), (ProjectId(2), vec![ProjectId(2)]), (ProjectId(3), vec![ProjectId(3)]), (ProjectId(4), vec![ProjectId(4)])]
+        );
     }
 
     #[test]

@@ -9,11 +9,15 @@
 //! Sources are applied from the weakest to the strongest, so `orbit.toml`
 //! wins: suggestions only fill what is empty, the other files override.
 
+pub(crate) mod project_file;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use orbit_proto::*;
 use serde::Deserialize;
+
+use project_file::{apply_t3, t3_json};
 
 /// Files larger than this are not read.
 const MAX_FILE: u64 = 256 * 1024;
@@ -26,6 +30,15 @@ pub(crate) fn import(root: &Path, project: &Project, config: &ProjectConfig) -> 
     devcontainer(root, &mut merged);
     codex(root, &mut merged);
     conductor(root, &mut merged);
+    if let Some(text) = read(&root.join("t3.json")) {
+        match t3_json(&text) {
+            Ok(file) => {
+                apply_t3(file, &mut merged);
+                merged.sources.push("t3.json".into());
+            }
+            Err(err) => log::warn!("{}: {err}", root.join("t3.json").display()),
+        }
+    }
     if let Some(text) = read(&root.join("orbit.toml")) {
         match orbit_toml(&text) {
             Ok(file) => {
@@ -88,7 +101,7 @@ impl Merge {
     }
 }
 
-fn read(path: &Path) -> Option<String> {
+pub(crate) fn read(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_FILE {
         return None;
@@ -111,6 +124,38 @@ pub(crate) struct OrbitToml {
     scripts: Option<ScriptsToml>,
     targets: Option<Vec<TargetToml>>,
     agent: Option<AgentToml>,
+    /// A picture in the repository drawn as the project's icon.
+    pub(super) icon_path: Option<String>,
+    /// `local` or `worktree`: where new threads work.
+    pub(super) workspace_mode: Option<String>,
+    /// `recursive`, `top-level` or `none`.
+    pub(super) submodules: Option<String>,
+    /// A sparse-checkout pattern file for new worktrees.
+    pub(super) sparse_patterns: Option<String>,
+    /// Repositories inside the project to leave out.
+    pub(super) ignore_repositories: Option<Vec<String>>,
+    pub(super) worktree_layout: Option<project_file::LayoutToml>,
+}
+
+impl OrbitToml {
+    /// New threads start on a worktree (`worktree = true`).
+    pub(super) fn worktree(&self) -> Option<bool> {
+        self.worktree
+    }
+
+    /// The run targets it declares.
+    pub(super) fn targets(&self) -> Vec<ProjectTarget> {
+        self.targets
+            .iter()
+            .flatten()
+            .map(|t| ProjectTarget {
+                name: t.name.clone(),
+                command: t.command.clone(),
+                kind: t.kind.as_deref().map(parse_kind).unwrap_or_else(|| TargetKind::guess(&t.name)),
+                url: t.url.clone().unwrap_or_default(),
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -312,7 +357,7 @@ fn devcontainer(root: &Path, merged: &mut Merge) {
 
 /// `//` and `/* */` comments removed outside strings (JSON with comments,
 /// as dev containers allow), and trailing commas before `}` or `]`.
-fn strip_json_comments(text: &str) -> String {
+pub(crate) fn strip_json_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut in_string = false;

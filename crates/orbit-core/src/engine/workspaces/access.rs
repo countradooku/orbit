@@ -101,7 +101,7 @@ impl Orchestrator {
 
 /// The folder a new project goes in: a full path on this computer, `~`
 /// being its home folder (as the dialog shows paths).
-fn parent_folder(parent: &str) -> Result<PathBuf, String> {
+pub(super) fn parent_folder(parent: &str) -> Result<PathBuf, String> {
     let parent = parent.trim();
     let expanded = match (parent, parent.strip_prefix("~/"), std::env::home_dir()) {
         ("~", _, Some(home)) => home,

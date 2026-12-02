@@ -628,6 +628,8 @@ impl Store {
             plugins: Default::default(),
             // Kept by the engine beside the log (`engine/workspaces/access.rs`).
             project_access: Vec::new(),
+            // So is each project's setup (`engine/workspaces/setup.rs`).
+            ..Default::default()
         }
     }
 

@@ -571,6 +571,8 @@ impl Orchestrator {
             quota: Box::new(self.usage_board()),
             plugins: Box::new(self.plugins.host.state()),
             project_access: self.project_access_snapshot(),
+            project_setup: self.project_setup_snapshot(),
+            project_defaults: Box::new(self.project_defaults().clone()),
             ..self.store.snapshot(self.providers.clone())
         }
     }
@@ -1357,7 +1359,11 @@ impl Orchestrator {
         let thread = self.store.thread(thread_id).cloned().ok_or("That thread no longer exists.")?;
         let cwd = self.workspace_dir(&thread);
         let launch = self.launch_of(&self.instance_of(&thread.config));
-        let (binary, args, mut env) = (launch.binary, launch.args, launch.env);
+        let (binary, mut args, mut env) = (launch.binary, launch.args, launch.env);
+        // An imported Claude Code session is forked, never written to.
+        if self.forks_imported_session(&thread) {
+            args.push("--fork-session".into());
+        }
         if let Some(port) = thread.workspace.port_base {
             env.push(("PORT".to_owned(), port.to_string()));
             env.push(("ORBIT_PORT_BASE".to_owned(), port.to_string()));
@@ -1406,6 +1412,7 @@ impl Orchestrator {
             self.put_item(thread_id, item);
         }
         self.ensure_session(thread_id)?;
+        self.imported_handoff(thread_id);
         let mut prompt = self.prompt_input(thread_id, user_item, text, &attachments, false);
         self.attach_handoff(thread_id, &mut prompt);
         let base = self.last_checkpoint(thread_id);
@@ -1784,6 +1791,7 @@ impl Orchestrator {
         self.plugins_on_agent(thread_id, &event);
         match event {
             AgentEvent::Ready { session_id, .. } => {
+                self.imported_session_ready(thread_id, &session_id);
                 self.update_thread(thread_id, |t| t.session = Some(session_id));
             }
             AgentEvent::Catalog(info) => {

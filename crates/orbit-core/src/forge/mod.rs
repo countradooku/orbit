@@ -221,7 +221,7 @@ impl ForgeConfig {
         }
     }
 
-    fn program(&self, kind: ForgeKind) -> Result<PathBuf, ForgeError> {
+    pub(crate) fn program(&self, kind: ForgeKind) -> Result<PathBuf, ForgeError> {
         let (name, explicit) = match kind {
             ForgeKind::GitHub => ("gh", self.gh.as_deref()),
             ForgeKind::GitLab => ("glab", self.glab.as_deref()),
