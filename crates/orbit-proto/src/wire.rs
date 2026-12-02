@@ -478,6 +478,9 @@ pub enum Command {
     /// read from its whole log, also turns not paged in yet (the review
     /// sheet's turn picker). Returns [`Reply::TurnPrompts`].
     TurnPrompts { thread: ThreadId },
+    /// MCP Apps: open the app an MCP tool call drew, or relay what it asks
+    /// of its server. Returns [`Reply::McpApp`]; see [`crate::mcp_app`].
+    McpApp(crate::mcp_app::McpAppCommand),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -698,6 +701,7 @@ pub enum Reply {
     TimelinePage(TimelinePage),
     /// Each turn's opening message, oldest first ([`Command::TurnPrompts`]).
     TurnPrompts(Vec<TurnPrompt>),
+    McpApp(crate::mcp_app::McpAppReply),
 }
 
 /// A local merge of a thread's branch, previewed or done.

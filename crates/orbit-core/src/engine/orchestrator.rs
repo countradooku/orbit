@@ -162,6 +162,8 @@ pub struct Orchestrator {
     /// Custom models, secrets, the ACP registry and update checks
     /// (`engine/providers.rs`).
     pub(crate) providers_extra: super::providers::ProvidersExtra,
+    /// Clients of the MCP servers whose apps are open (`engine/mcp_apps.rs`).
+    pub(crate) mcp_apps: super::mcp_apps::McpAppsState,
     /// Whether provider instances are probed when settings or plugins change
     /// them or a client asks. Always, except in this crate's unit tests
     /// unless they ask: a probe runs the machine's real agent CLI, and its
@@ -252,6 +254,7 @@ impl Orchestrator {
             maintenance: Default::default(),
             awake: Default::default(),
             providers_extra,
+            mcp_apps: Default::default(),
             probes,
             restart_clock: None,
         };
@@ -758,6 +761,7 @@ impl Orchestrator {
             Command::Maintenance(command) => self.maintenance_command(command),
             Command::Git(command) => self.git_action(command),
             Command::Providers(command) => self.providers_command(command),
+            Command::McpApp(command) => self.mcp_app_command(command),
             Command::Host(HostCommand::ListDir { path }) => Outcome::Deferred(Box::pin(async move {
                 tokio::task::spawn_blocking(move || super::host::list_host_dir(&path))
                     .await
@@ -820,6 +824,7 @@ impl Orchestrator {
             Command::ReadEarlier { id, before, reach } => self.read_earlier(id, before, reach),
             Command::CloseThread { id } => {
                 self.open.remove(&id);
+                self.mcp_apps_close(id);
                 self.unwatch_workspace(id);
                 let busy = self.runtimes.get(&id).is_some_and(|r| r.turn.is_some());
                 if !busy {
@@ -938,6 +943,10 @@ impl Orchestrator {
             Command::OpenSideChat { parent } => self.open_side_chat(parent),
             Command::CloseSideChat { thread } => self.close_side_chat(thread),
             Command::TurnPrompts { thread } => self.turn_prompts(thread),
+            Command::McpApp(command) => match self.mcp_app_command(command) {
+                Outcome::Ready(result) => result,
+                Outcome::Deferred(future) => futures_block_on(future),
+            },
             // Its slow work finishes on the engine thread, which blocking
             // here would hold: it runs in a task as `handle` would run it,
             // and what it finds arrives as `Event::ProvidersState`. With no

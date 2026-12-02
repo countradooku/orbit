@@ -22,6 +22,7 @@ mod host;
 mod integrations;
 mod links;
 mod maintenance;
+mod mcp_apps;
 mod orchestrator;
 mod plugins;
 mod providers;

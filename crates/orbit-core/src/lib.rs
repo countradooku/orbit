@@ -7,6 +7,7 @@ pub mod forge;
 pub mod fuzzy;
 pub mod git;
 pub mod keep_awake;
+pub mod mcp_apps;
 pub mod private_fs;
 pub mod provider;
 pub mod status;

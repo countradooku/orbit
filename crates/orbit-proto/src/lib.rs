@@ -25,6 +25,7 @@ pub mod host;
 pub mod ids;
 pub mod legacy;
 pub mod link;
+pub mod mcp_app;
 pub mod model;
 pub mod plugin;
 pub mod provider;
@@ -49,6 +50,7 @@ pub use git::*;
 pub use guard::*;
 pub use host::*;
 pub use ids::*;
+pub use mcp_app::*;
 pub use model::*;
 pub use plugin::*;
 pub use provider::*;
@@ -115,6 +117,8 @@ pub use workspace::*;
 /// `ProvidersState::auto_update_checks`), side chats opened empty and closed
 /// (`Command::OpenSideChat`, `CloseSideChat`) and turn prompts for the review
 /// picker (`Command::TurnPrompts`, `Reply::TurnPrompts`).
+/// The Providers and MCP Apps package adds MCP Apps (`Command::McpApp`,
+/// `Reply::McpApp`; see [`mcp_app`]); it leaves the number to the merge.
 pub const PROTOCOL_VERSION: u16 = 21;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
