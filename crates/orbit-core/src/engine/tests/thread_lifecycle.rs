@@ -255,3 +255,30 @@ fn scratch_folders_are_listed_and_a_deleted_threads_is_cleaned() {
     assert_eq!(cleaned.removed, 1);
     assert_eq!(cleaned.folders.iter().map(|f| f.thread).collect::<Vec<_>>(), vec![kept]);
 }
+
+#[test]
+fn a_thread_comes_back_when_its_turn_ends_or_it_is_brought_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open(dir.path().to_owned());
+    let (a, b) = (h.new_thread(), h.new_thread());
+    assert_eq!(threads(&h, ThreadsCommand::State).returned_ms(a), None, "a new thread has not come back yet");
+    h.send(a, "hello");
+    h.wait("the turn", |h| h.thread(a).turns == 1 && h.thread(a).status == ThreadStatus::Idle);
+    let state = threads(&h, ThreadsCommand::State);
+    let back = state.returned_ms(a).expect("the turn's end is a return");
+    assert!(back >= h.thread(a).created_ms);
+    // Settling is not a return; bringing it back is.
+    h.call(Command::UpdateThread { id: b, patch: ThreadPatch { settled: Some(true), ..Default::default() } });
+    assert_eq!(threads(&h, ThreadsCommand::State).returned_ms(b), None);
+    h.call(Command::UpdateThread { id: b, patch: ThreadPatch { settled: Some(false), ..Default::default() } });
+    let state = threads(&h, ThreadsCommand::State);
+    assert!(state.returned_ms(b).is_some());
+    assert_eq!(state.returned[0].0, b, "the latest return first");
+    // Arranging the active list keeps the order host-side, like the pinned one.
+    let state = threads(&h, ThreadsCommand::Reorder { list: ThreadList::Active, order: vec![b, a] });
+    assert_eq!(state.active_order, vec![b, a]);
+    h.call(Command::DeleteThread { id: b });
+    let state = threads(&h, ThreadsCommand::State);
+    assert_eq!(state.active_order, vec![a]);
+    assert_eq!(state.returned_ms(b), None, "a deleted thread's return goes with it");
+}

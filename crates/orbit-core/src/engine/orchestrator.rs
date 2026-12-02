@@ -590,6 +590,7 @@ impl Orchestrator {
         f(&mut thread);
         if thread != before {
             thread.updated_ms = now_ms();
+            self.lifecycle_thread_changed(&before, &thread);
             self.emit(Event::ThreadUpserted(Box::new(thread)));
         }
     }
