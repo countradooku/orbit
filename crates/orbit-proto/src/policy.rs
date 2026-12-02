@@ -222,6 +222,7 @@ mod file {
         "labs.linked_environments" => labs.linked_environments: bool,
         "labs.guest_sharing" => labs.guest_sharing: bool,
         "labs.prompt_suggestions" => labs.prompt_suggestions: bool,
+        "usage_history.retention_days" => usage_history.retention_days: u16,
     }
 
     /// The schema version this Orbit reads.

@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use crate::settings::kit::{SettingField, SettingGroup, SettingItem, SettingPage};
+use crate::settings::kit::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use orbit_core::provider::presets;
@@ -57,6 +57,35 @@ pub fn page(app: &Entity<AppState>, _: &mut App) -> SettingPage {
                 )
                 .keywords(["alert", "notification", "quota"]),
             ]),
+        SettingGroup::new().title("History").items([
+            SettingItem::new(
+                "Keep usage history",
+                SettingField::number_input(
+                    NumberFieldOptions { min: 0., max: 3650., step: 1. },
+                    |cx| f64::from(crate::settings::get(cx).usage_history.retention_days),
+                    |v, cx| crate::settings::update(cx, |s| s.usage_history.retention_days = v.clamp(0., 3650.).round() as u16),
+                )
+                .default_value(0.),
+            )
+            .description("Days of finished turns the Usage page and its export keep; older ones are forgotten. Threads keep their own totals. 0 keeps everything.")
+            .managed("usage_history.retention_days")
+            .keywords(["retention", "history", "days", "ledger", "forget"]),
+            SettingItem::new(
+                "Leave out models",
+                SettingField::text(
+                    "gpt-5-mini, haiku",
+                    false,
+                    |cx| SharedString::from(crate::settings::get(cx).usage_history.hidden_models.join(", ")),
+                    |v: SharedString, cx| {
+                        let models: Vec<String> = v.split(',').map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()).collect();
+                        crate::settings::update(cx, |s| s.usage_history.hidden_models = models);
+                    },
+                )
+                .default_value(SharedString::default()),
+            )
+            .description("Model ids, separated by commas, whose turns the Usage page’s totals, charts and export leave out (a cheap helper model, say). Case doesn’t matter.")
+            .keywords(["model filter", "exclude", "hide", "models"]),
+        ]),
         SettingGroup::new()
             .title("Pinned accounts")
             .description("New threads of a pinned project, and runs of a pinned automation, start on its account and never move automatically.")

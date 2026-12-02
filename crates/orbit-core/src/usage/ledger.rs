@@ -110,6 +110,23 @@ impl Ledger {
         rows.sort_by_key(|r| r.ended_ms);
         rows.append(&mut self.rows);
         self.rows = rows;
+        self.rewrite()
+    }
+
+    /// Forgets the turns that ended before `cutoff_ms` (Settings › Usage ›
+    /// Keep usage history), on disk too. Returns how many went.
+    pub fn forget_before(&mut self, cutoff_ms: u64) -> io::Result<usize> {
+        let before = self.rows.len();
+        if self.backfilling() || !self.rows.iter().any(|r| r.ended_ms < cutoff_ms) {
+            return Ok(0);
+        }
+        self.rows.retain(|r| r.ended_ms >= cutoff_ms);
+        self.rewrite()?;
+        Ok(before - self.rows.len())
+    }
+
+    /// Writes the whole ledger anew, atomically, and appends to it after.
+    fn rewrite(&mut self) -> io::Result<()> {
         let mut out = Vec::with_capacity(64 + self.rows.len() * 80);
         write_raw_frame(&header(), &mut out);
         for row in &self.rows {

@@ -43,6 +43,9 @@ pub struct Settings {
     pub new_projects: NewProjectDefaults,
     /// Experimental features, off until switched on. Schema 7.
     pub labs: LabsSettings,
+    /// How long the usage ledger keeps turns, and models it leaves out of
+    /// the Usage page. Schema 7.
+    pub usage_history: UsageHistory,
 }
 
 impl Settings {
@@ -102,6 +105,16 @@ impl Settings {
 
         trim(&mut self.workspace.worktree_root);
         trim(&mut self.new_projects.base_dir);
+        let hidden = &mut self.usage_history.hidden_models;
+        hidden.iter_mut().for_each(trim);
+        hidden.retain(|m| !m.is_empty());
+        let mut seen: Vec<String> = Vec::new();
+        hidden.retain(|m| {
+            let key = m.to_lowercase();
+            let fresh = !seen.contains(&key);
+            seen.push(key);
+            fresh
+        });
         trim(&mut self.advanced.git_binary);
         trim(&mut self.advanced.gh_binary);
         self
@@ -864,6 +877,32 @@ fn clone_parts(url: &str) -> Option<(String, String)> {
     }
     let parts: Vec<&str> = url.split('/').collect();
     (parts.len() == 2 && parts.iter().all(|p| !p.is_empty())).then(|| ("github.com".to_owned(), url.to_owned()))
+}
+
+// ── Usage history ────────────────────────────────────────────────────────
+
+/// The usage ledger's retention and the models the Usage page leaves out.
+/// Schema 7.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct UsageHistory {
+    /// Turns older than this many days leave the ledger; 0 keeps them all.
+    pub retention_days: u16,
+    /// Models (their ids or names, case ignored) the Usage page's totals
+    /// and export leave out.
+    pub hidden_models: Vec<String>,
+}
+
+impl UsageHistory {
+    /// Whether turns of `model` count on the Usage page.
+    pub fn shows(&self, model: &str) -> bool {
+        !self.hidden_models.iter().any(|m| m.trim().eq_ignore_ascii_case(model.trim()))
+    }
+
+    /// The oldest end time kept at `now_ms`, when there is a limit.
+    pub fn cutoff_ms(&self, now_ms: u64) -> Option<u64> {
+        (self.retention_days > 0).then(|| now_ms.saturating_sub(u64::from(self.retention_days) * 24 * 60 * 60 * 1000))
+    }
 }
 
 // ── Labs ─────────────────────────────────────────────────────────────────

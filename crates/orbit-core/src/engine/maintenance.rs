@@ -88,6 +88,7 @@ impl Orchestrator {
                     }
                 });
             }
+            self.usage_retention();
             let storage = &self.store.settings().storage;
             if storage.logs_days > 0 || storage.browser_artifacts_days > 0 {
                 let future = self.clean_storage(false, true);
