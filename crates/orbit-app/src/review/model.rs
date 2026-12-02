@@ -605,7 +605,7 @@ new file mode 100644
         let one = comments_message(std::slice::from_ref(&c1));
         assert_eq!(
             one,
-            "I reviewed your changes and left a comment. Please address it.\n\n`src/b.rs:2` (line 2 (before) to line 2)\n```diff\n-two\n+deux\n```\nKeep it in English.\n"
+            "I reviewed your changes and left a comment. Please address it.\n\n`src/b.rs:2` (line 2 (before) to line 2)\n```diff\n@@ -2,1 +2,1 @@\n-two\n+deux\n```\nKeep it in English.\n"
         );
         let both = comments_message(&[c1, c2]);
         assert!(both.contains("1. `src/b.rs:2`"));

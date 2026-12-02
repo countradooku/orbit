@@ -289,12 +289,12 @@ fn a_diff_reads_by_window_reverts_a_hunk_and_a_file_and_sends_comments() {
     let removed = rows.iter().position(|r| r.kind == DiffRowKind::Removed && r.text == "one").unwrap() as u32;
     let comment = phone.core.comment_at(thread.0, removed, removed + 1, "Why uppercase?".into()).unwrap();
     assert_eq!((comment.path.as_str(), comment.line, comment.before), ("a.txt", Some(1), true));
-    assert_eq!(comment.excerpt, "-one\n+ONE\n");
+    assert_eq!(comment.excerpt, "@@ -1,1 +1,1 @@\n-one\n+ONE\n");
     phone.core.send_comments(thread.0, &[comment]);
     let deadline = Instant::now() + WAIT;
     while !host_items(&phone, thread)
         .iter()
-        .any(|i| matches!(&i.body, ItemBody::User(m) if m.text.contains("Why uppercase?") && m.text.contains("```diff\n-one\n+ONE\n```")))
+        .any(|i| matches!(&i.body, ItemBody::User(m) if m.text.contains("Why uppercase?") && m.text.contains("```diff\n@@ -1,1 +1,1 @@\n-one\n+ONE\n```")))
     {
         assert!(Instant::now() < deadline, "the comments never reached the agent");
         std::thread::sleep(Duration::from_millis(20));
