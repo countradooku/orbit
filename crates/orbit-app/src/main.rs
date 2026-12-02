@@ -27,6 +27,7 @@ mod debug_input;
 mod files;
 #[cfg(debug_assertions)]
 mod demo;
+mod devices;
 mod diagnostics;
 mod display;
 mod emoji;
@@ -51,6 +52,7 @@ mod settings;
 mod shortcuts;
 mod shell;
 mod sidebar;
+mod snapshot;
 mod sounds;
 mod teams;
 mod terminal_shell;
@@ -194,6 +196,10 @@ fn main() {
         forge::viewed::init(&data_dir, cx);
         // The preview's engine is this computer's choice (Settings › General › Preview).
         thread::browser::configure_engine(&data_dir, cx);
+        // SnapShot's global shortcut and captures a crash left waiting.
+        snapshot::init(&data_dir, cx);
+        // `orbit browser …` (agents' MCP tools) drive threads' previews here.
+        thread::automation::start(&data_dir, cx);
         // This computer's own themes (Settings › Appearance › Theme).
         theme::load_custom(&data_dir, cx);
         host::init(&data_dir, cx);

@@ -117,6 +117,8 @@ pub struct ShellPrefs {
     /// What a sidebar thread card shows on which line
     /// (`crate::row_layout`); empty is the default card.
     pub row_layout: crate::row_layout::StoredRowLayout,
+    /// SnapShot: the global capture shortcut and its feedback (`crate::snapshot`).
+    pub snapshot: crate::snapshot::SnapshotPrefs,
 }
 
 /// Where a web link clicked in a reply opens.
@@ -292,6 +294,7 @@ impl Default for ShellPrefs {
             working_section: true,
             sidebar_hidden: false,
             row_layout: Default::default(),
+            snapshot: Default::default(),
         }
     }
 }

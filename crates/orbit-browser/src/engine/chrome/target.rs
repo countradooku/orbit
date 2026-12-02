@@ -83,6 +83,22 @@ impl Target {
             }
         };
         browser.adopt(&id);
+        Self::attach(browser, id, css_size, scale, events, wake).await
+    }
+
+    /// Takes over the page `id` that Chrome made (one this browser has
+    /// [adopted](Browser::adopt), such as the developer tools it opened for
+    /// a preview), set up as [`Self::open`] sets up a new one. It is closed
+    /// when the target is dropped.
+    pub(crate) async fn attach(
+        browser: Arc<Browser>,
+        id: String,
+        css_size: (u32, u32),
+        scale: f32,
+        events: UnboundedSender<Event>,
+        wake: UnboundedSender<()>,
+    ) -> Result<Self> {
+        let connection = browser.connection().clone();
         // Until the page is a `Target` (which closes it when dropped), a
         // preview that goes away meanwhile must not leave it open.
         let unclaimed = Unclaimed { browser: browser.clone(), id: Some(id.clone()) };
@@ -95,7 +111,12 @@ impl Target {
             let frames = frames.clone();
             let acks = connection.clone();
             let ack_session = session.clone();
+            let passkeys = super::passkeys::file(browser.profile());
             connection.subscribe(&session, move |event| {
+                if event.method == "WebAuthn.credentialAdded" || event.method == "WebAuthn.credentialAsserted" {
+                    super::passkeys::keep(&passkeys, &event.params["credential"]);
+                    return;
+                }
                 if event.method == "Page.screencastFrame" {
                     // Acknowledged at once so Chrome renders the next frame
                     // while this one decodes.
@@ -122,11 +143,18 @@ impl Target {
             ("Runtime.enable", json!({})),
             ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": CURSOR_SCRIPT, "worldName": WORLD, "runImmediately": true })),
             ("Runtime.addBinding", json!({ "name": CURSOR_BINDING, "executionContextName": WORLD })),
+            ("Runtime.addBinding", json!({ "name": super::super::PAGE_BINDING })),
+            (
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": super::super::page_script(super::super::CHROME_SEND), "runImmediately": true }),
+            ),
             ("Page.setInterceptFileChooserDialog", json!({ "enabled": true })),
         ];
         for (method, params) in setup {
             target.call(method, params).await?;
         }
+        // Passkeys: a platform authenticator that keeps them in the profile.
+        super::passkeys::attach(&target).await;
         target.place(css_size, scale);
         target.resize(css_size, scale).await?;
         target

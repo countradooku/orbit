@@ -1,5 +1,7 @@
 //! [`BrowserView`]: the toolbar, the embedded page and its states.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use futures::{StreamExt as _, channel::mpsc};
@@ -22,9 +24,9 @@ use crate::address::{NewWindowTarget, host_label, is_loopback, new_window_target
 use crate::engine::{Engine, EngineEvent, NavigationError};
 use crate::engines::{ActiveEngine, engine_choice};
 use crate::{
-    Appearance, Back, Capture, CaptureMode, CaptureRegion, CloseFind, DEVICES, FIND_CONTEXT, FindInPage, FocusAddress,
-    Forward, KEY_CONTEXT, OpenInSystemBrowser, PickElement, Reload, ResetPageZoom, Stop, ToggleDevTools,
-    Viewport, ZoomInPage, ZoomOutPage, probe, step_zoom, zoom_label,
+    Appearance, Back, Capture, CaptureMode, CaptureRegion, ClearData, CloseFind, DEVICES, FIND_CONTEXT, FindInPage,
+    FocusAddress, Forward, HardReload, KEY_CONTEXT, OpenInSystemBrowser, PageLayout, PickElement, Reload, ResetPageZoom,
+    Stop, ToggleDevTools, ToggleRecording, Viewport, ZoomInPage, ZoomOutPage, probe, step_zoom, zoom_label,
 };
 
 /// How often an unreachable local server is asked again.
@@ -56,6 +58,23 @@ pub enum BrowserEvent {
     /// [`BrowserTabs`](crate::BrowserTabs): a tab opened or closed, or a
     /// tab's address changed.
     TabsChanged,
+    /// Chrome opened the page's developer tools as a page of their own;
+    /// [`BrowserTabs`](crate::BrowserTabs) shows them in a tab.
+    DevToolsOpened,
+    /// The page's developer tools should close (their tab, with Chrome).
+    DevToolsClosed,
+    /// The page's icon, or whether it plays sound or is muted, changed.
+    AudioChanged,
+    /// The user removed this address from the recently opened ones
+    /// ([`BrowserView::set_recent_urls`]).
+    ForgetRecent(Url),
+    /// [`BrowserTabs`](crate::BrowserTabs): the user asked to move the
+    /// preview to a window of its own (`floating`: a small one that stays
+    /// above other windows, picture-in-picture).
+    PopOut { floating: bool },
+    /// [`BrowserTabs`](crate::BrowserTabs): the user asked for the running
+    /// simulators and emulators.
+    OpenDevices,
 }
 
 /// A local server the empty page offers: its address, who runs it, and
@@ -144,6 +163,8 @@ pub struct BrowserView {
     suggestions: Vec<Url>,
     /// Servers listening on this computer, offered under the suggestions.
     servers: Vec<ServerOffer>,
+    /// Addresses opened lately, newest first, offered on the empty page.
+    recent: Vec<Url>,
     /// Whether the Wayland explanation offers "Switch to X11 and restart".
     offer_x11: bool,
     /// The page's zoom, colour scheme and screen; new pages start from
@@ -156,6 +177,41 @@ pub struct BrowserView {
     find_open: bool,
     /// What the last find found: matches and the selected one.
     found: Option<(u32, u32)>,
+    /// A Chrome page this view takes over instead of opening one (the
+    /// developer tools of another tab).
+    attach: Option<String>,
+    /// Developer tools Chrome opened for this page, until the owner takes them.
+    devtools_page: Option<String>,
+    /// Where the page area was last laid out, in window pixels.
+    content_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// A freeform page's edge being dragged.
+    freeform_drag: Option<FreeformDrag>,
+    /// The page's icon, once it reported one.
+    favicon: Option<std::sync::Arc<Image>>,
+    /// Whether the page plays sound, and whether Orbit mutes it.
+    audible: bool,
+    muted: bool,
+    /// Annotating: the tool, the marks so far, the one being drawn and the
+    /// note. While the screenshot for "Add to message" is taken, the marks
+    /// wait in `annotation_pending` with the page's drawn size.
+    annotating: bool,
+    annotate_tool: crate::AnnotateTool,
+    marks: Vec<crate::annotate::Mark>,
+    drawing: Option<crate::annotate::Mark>,
+    note: Entity<InputState>,
+    annotation_pending: Option<(Vec<crate::annotate::Mark>, (f32, f32), String)>,
+    /// Shown small (a mini player): no toolbar, and a page that fills the
+    /// panel keeps the size it had, scaled down to fit.
+    compact: bool,
+    /// The viewport the page had before it was shown compact.
+    compact_viewport: Option<Viewport>,
+    /// Where an agent last clicked (CSS pixels) and when, for the pointer
+    /// drawn there.
+    agent_pointer: Option<((f32, f32), std::time::Instant)>,
+    /// When the screen recording being made started.
+    recording_since: Option<std::time::Instant>,
+    /// Repaints the recording's elapsed time each second.
+    _recording_clock: Task<()>,
     _engine_events: Task<()>,
     probe: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -175,6 +231,7 @@ impl BrowserView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("Search, address or port"));
         let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find on page"));
+        let note = cx.new(|cx| InputState::new(window, cx).placeholder("Add a note about the marks"));
         let defaults = crate::page_defaults(cx);
         let subscriptions = vec![
             cx.subscribe_in(&address, window, Self::on_address_event),
@@ -202,6 +259,7 @@ impl BrowserView {
             visible: true,
             suggestions: Vec::new(),
             servers: Vec::new(),
+            recent: Vec::new(),
             offer_x11: false,
             zoom: defaults.zoom,
             appearance: defaults.appearance,
@@ -209,6 +267,24 @@ impl BrowserView {
             find,
             find_open: false,
             found: None,
+            attach: None,
+            devtools_page: None,
+            content_bounds: Rc::default(),
+            freeform_drag: None,
+            favicon: None,
+            audible: false,
+            muted: false,
+            annotating: false,
+            annotate_tool: crate::AnnotateTool::Pen,
+            marks: Vec::new(),
+            drawing: None,
+            note,
+            annotation_pending: None,
+            compact: false,
+            compact_viewport: None,
+            agent_pointer: None,
+            recording_since: None,
+            _recording_clock: Task::ready(()),
             _engine_events: Task::ready(()),
             probe: Task::ready(()),
             _subscriptions: subscriptions,
@@ -299,6 +375,15 @@ impl BrowserView {
         }
     }
 
+    /// Offers these addresses, opened lately (newest first), on the empty
+    /// page, each with Open and Remove ([`BrowserEvent::ForgetRecent`]).
+    pub fn set_recent_urls(&mut self, urls: Vec<Url>, cx: &mut Context<Self>) {
+        if self.recent != urls {
+            self.recent = urls;
+            cx.notify();
+        }
+    }
+
     /// Whether the view shows the local servers now: no page is open, or
     /// nothing listens at its address. An owner looks for servers only then.
     pub fn shows_servers(&self) -> bool {
@@ -367,6 +452,53 @@ impl BrowserView {
         }
     }
 
+    /// Reloads the page fetching everything again, not from the cache
+    /// (WKWebView and WebKitGTK reload as usual).
+    pub fn hard_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match (&self.page, &self.engine) {
+            (Page::Live, Some(engine)) if self.engine_ready => engine.hard_reload(cx),
+            _ => self.reload(window, cx),
+        }
+    }
+
+    /// Clears the preview profile's cache or cookies (every tab's, as a
+    /// browser does) and says so.
+    pub fn clear_data(&mut self, what: ClearData, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(engine) = &self.engine else { return };
+        engine.clear_data(what, cx);
+        let message = match (what, engine.is_chrome() || cfg!(windows)) {
+            (ClearData::Cache, true) => "Cleared the preview’s cache",
+            // Wry clears the cache with every other kind of site data.
+            (ClearData::Cache, false) => "Cleared the preview’s cache and site data",
+            (ClearData::Cookies, _) => "Cleared the preview’s cookies",
+        };
+        window.push_notification(Notification::success(message), cx);
+    }
+
+    /// Takes over the Chrome page `target` (developer tools Chrome opened)
+    /// instead of opening a page, showing it as `url`.
+    pub(crate) fn attach_page(&mut self, target: String, url: Url, cx: &mut Context<Self>) {
+        self.release_engine(cx);
+        self.attach = Some(target);
+        self.url = Some(url);
+        self.set_page(Page::Live, cx);
+        cx.notify();
+    }
+
+
+    /// The developer tools page Chrome opened for this page, once.
+    pub(crate) fn take_devtools_page(&mut self) -> Option<String> {
+        self.devtools_page.take()
+    }
+
+    /// Tells the view whether its developer tools are open (their tab, with Chrome).
+    pub(crate) fn set_devtools_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.devtools_open != open {
+            self.devtools_open = open;
+            cx.notify();
+        }
+    }
+
     /// Stops loading.
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         if self.page == Page::Probing {
@@ -391,6 +523,344 @@ impl BrowserView {
     pub fn open_in_system_browser(&mut self, cx: &mut Context<Self>) {
         if let Some(url) = &self.url {
             cx.open_url(url.as_str());
+        }
+    }
+
+    /// The page's DevTools Protocol session, while a Chrome page is shown.
+    pub fn devtools_session(&self) -> Option<crate::DevToolsSession> {
+        self.engine.as_ref().filter(|_| self.engine_ready).and_then(Engine::session)
+    }
+
+    /// Whether a page is loading (or about to: an address is being probed).
+    pub fn is_page_loading(&self) -> bool {
+        self.loading
+    }
+
+    /// Draws a pointer where an agent clicked (CSS pixels of the page), for
+    /// a moment.
+    pub fn show_agent_pointer(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        self.agent_pointer = Some(((x, y), std::time::Instant::now()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AGENT_POINTER_FOR).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn render_agent_pointer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ((x, y), at) = self.agent_pointer?;
+        if at.elapsed() >= AGENT_POINTER_FOR {
+            return None;
+        }
+        let bounds = self.content_bounds.get();
+        let layout = PageLayout::new((f32::from(bounds.size.width), f32::from(bounds.size.height)), self.viewport, self.zoom);
+        let (left, top) = (layout.offset.0 + x * layout.factor, layout.offset.1 + y * layout.factor);
+        let theme = cx.theme();
+        Some(
+            div()
+                .absolute()
+                .left(px(left - 2.))
+                .top(px(top - 2.))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_start()
+                        .child(Icon::new(IconName::MousePointer2).small().text_color(theme.primary))
+                        .child(
+                            div()
+                                .mt_3()
+                                .px_1()
+                                .rounded(theme.radius)
+                                .bg(theme.primary)
+                                .text_xs()
+                                .text_color(theme.primary_foreground)
+                                .child("Agent"),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Shows the view small, as a mini player: no toolbar, and a page that
+    /// fills the panel keeps its size, scaled down (Chrome; a system web view
+    /// lays the page out at the small size).
+    pub fn set_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
+        if self.compact == compact {
+            return;
+        }
+        self.compact = compact;
+        if compact {
+            let size = self.content_bounds.get().size;
+            let (width, height) = (f32::from(size.width) as u32, f32::from(size.height) as u32);
+            if self.viewport == Viewport::Fill && width > 0 && height > 0 {
+                self.compact_viewport = Some(self.viewport);
+                self.set_viewport(Viewport::custom(width, height), cx);
+            }
+        } else if let Some(viewport) = self.compact_viewport.take() {
+            self.set_viewport(viewport, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn is_compact(&self) -> bool {
+        self.compact
+    }
+
+    /// The annotation note's field, for an owner that adds dictation to it.
+    pub fn annotation_note(&self) -> &Entity<InputState> {
+        &self.note
+    }
+
+    /// Whether the page is being annotated.
+    pub fn is_annotating(&self) -> bool {
+        self.annotating
+    }
+
+    /// Starts annotating the page (Chrome): drags draw strokes or boxes over
+    /// it, and "Add to message" sends a screenshot with them and the note
+    /// as [`BrowserEvent::Captured`].
+    pub fn start_annotating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(engine) = &self.engine else { return };
+        if !engine.captures() || !self.engine_ready || self.page != Page::Live {
+            return;
+        }
+        if self.capture_mode != CaptureMode::None {
+            engine.set_capture_mode(CaptureMode::None, window, cx);
+        }
+        self.annotating = true;
+        self.marks.clear();
+        self.drawing = None;
+        self.note.update(cx, |note, cx| note.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// Leaves annotating, dropping the marks.
+    pub fn cancel_annotating(&mut self, cx: &mut Context<Self>) {
+        self.annotating = false;
+        self.marks.clear();
+        self.drawing = None;
+        cx.notify();
+    }
+
+    /// Picks what a drag draws.
+    pub fn set_annotate_tool(&mut self, tool: crate::AnnotateTool, cx: &mut Context<Self>) {
+        self.annotate_tool = tool;
+        cx.notify();
+    }
+
+    /// Removes the last mark.
+    pub fn undo_mark(&mut self, cx: &mut Context<Self>) {
+        self.marks.pop();
+        cx.notify();
+    }
+
+    /// Takes a screenshot, draws the marks onto it and reports it with the
+    /// note; annotating ends.
+    pub fn finish_annotating(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = &self.engine else { return };
+        if self.marks.is_empty() && self.note.read(cx).value().trim().is_empty() {
+            return;
+        }
+        let bounds = self.content_bounds.get();
+        let layout = PageLayout::new((f32::from(bounds.size.width), f32::from(bounds.size.height)), self.viewport, self.zoom);
+        let note = self.note.read(cx).value().to_string();
+        self.annotation_pending = Some((std::mem::take(&mut self.marks), layout.drawn, note));
+        self.annotating = false;
+        self.drawing = None;
+        engine.capture_view(cx);
+        cx.notify();
+    }
+
+    /// A window position as a point on the drawn page.
+    fn page_point(&self, position: Point<Pixels>) -> (f32, f32) {
+        let bounds = self.content_bounds.get();
+        let layout = PageLayout::new((f32::from(bounds.size.width), f32::from(bounds.size.height)), self.viewport, self.zoom);
+        (
+            f32::from(position.x - bounds.origin.x) - layout.offset.0,
+            f32::from(position.y - bounds.origin.y) - layout.offset.1,
+        )
+    }
+
+    fn annotate_down(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let at = self.page_point(position);
+        self.drawing = Some(match self.annotate_tool {
+            crate::AnnotateTool::Pen => crate::annotate::Mark::Stroke(vec![at]),
+            crate::AnnotateTool::Box => crate::annotate::Mark::Box { from: at, to: at },
+        });
+        cx.notify();
+    }
+
+    fn annotate_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let at = self.page_point(position);
+        match &mut self.drawing {
+            Some(crate::annotate::Mark::Stroke(points)) => points.push(at),
+            Some(crate::annotate::Mark::Box { to, .. }) => *to = at,
+            None => return,
+        }
+        cx.notify();
+    }
+
+    fn annotate_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(mark) = self.drawing.take()
+            && !mark.is_empty()
+        {
+            self.marks.push(mark);
+        }
+        cx.notify();
+    }
+
+    /// The marks over the page while annotating, and the bar with the tools,
+    /// the note, Cancel and Add to message.
+    fn render_annotation(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let ink = theme.danger;
+        let bounds = self.content_bounds.get();
+        let layout = PageLayout::new((f32::from(bounds.size.width), f32::from(bounds.size.height)), self.viewport, self.zoom);
+        let marks: Vec<crate::annotate::Mark> = self.marks.iter().chain(self.drawing.iter()).cloned().collect();
+        let offset = layout.offset;
+        let tool = self.annotate_tool;
+        let has_marks = !self.marks.is_empty();
+        let ready = has_marks || !self.note.read(cx).value().trim().is_empty();
+        let painter = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let at = |(x, y): (f32, f32)| point(bounds.origin.x + px(x + offset.0), bounds.origin.y + px(y + offset.1));
+                for mark in &marks {
+                    let mut path = PathBuilder::stroke(px(3.));
+                    match mark {
+                        crate::annotate::Mark::Stroke(points) => {
+                            let Some(first) = points.first() else { continue };
+                            path.move_to(at(*first));
+                            for p in &points[1..] {
+                                path.line_to(at(*p));
+                            }
+                        }
+                        crate::annotate::Mark::Box { from, to } => {
+                            path.move_to(at(*from));
+                            path.line_to(at((to.0, from.1)));
+                            path.line_to(at(*to));
+                            path.line_to(at((from.0, to.1)));
+                            path.line_to(at(*from));
+                        }
+                    }
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, ink);
+                    }
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        let tool_button = |id: &'static str, icon: IconName, label: &'static str, this_tool: crate::AnnotateTool| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .icon(icon)
+                .selected(tool == this_tool)
+                .tooltip(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_annotate_tool(this_tool, cx)))
+        };
+        let bar = h_flex()
+            .id("browser-annotate-bar")
+            .absolute()
+            .top_2()
+            .left_2()
+            .right_2()
+            .gap_1()
+            .p_1()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(tool_button("browser-annotate-pen", IconName::PenLine, "Draw", crate::AnnotateTool::Pen))
+            .child(tool_button("browser-annotate-box", IconName::SquareDashed, "Box a region", crate::AnnotateTool::Box))
+            .child(
+                Button::new("browser-annotate-undo")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Undo2)
+                    .disabled(!has_marks)
+                    .tooltip("Undo the last mark")
+                    .on_click(cx.listener(|this, _, _, cx| this.undo_mark(cx))),
+            )
+            .child(div().flex_1().min_w_0().child(Input::new(&self.note).small()))
+            .child(
+                Button::new("browser-annotate-cancel")
+                    .ghost()
+                    .small()
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_annotating(cx))),
+            )
+            .child(
+                Button::new("browser-annotate-add")
+                    .primary()
+                    .small()
+                    .label("Add to message")
+                    .disabled(!ready)
+                    .on_click(cx.listener(|this, _, _, cx| this.finish_annotating(cx))),
+            );
+        div()
+            .id("browser-annotate")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .cursor(CursorStyle::Crosshair)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| this.annotate_down(event.position, cx)))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    this.annotate_move(event.position, cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.annotate_up(cx)))
+            .child(painter)
+            .child(bar)
+            .into_any_element()
+    }
+
+    /// Whether a screen recording is being made.
+    pub fn is_recording(&self) -> bool {
+        self.recording_since.is_some()
+    }
+
+    /// Starts recording the page with the pointer drawn (Chrome), or stops:
+    /// the recording arrives as [`BrowserEvent::Captured`], an animated GIF
+    /// of at most [`crate::recording::MAX_LENGTH`].
+    pub fn toggle_recording(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = &self.engine else { return };
+        if !engine.captures() || !self.engine_ready {
+            return;
+        }
+        engine.set_recording(self.recording_since.is_none(), cx);
+    }
+
+    /// The page's icon, for a tab.
+    pub fn favicon(&self) -> Option<&std::sync::Arc<Image>> {
+        self.favicon.as_ref()
+    }
+
+    /// Whether the page plays sound (also while muted).
+    pub fn is_audible(&self) -> bool {
+        self.audible
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    /// Mutes or unmutes the page's sound: its audio and video elements and
+    /// Web Audio. Kept across the page's navigations (not in WebView2).
+    pub fn set_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
+        if self.muted != muted {
+            self.muted = muted;
+            if let Some(engine) = &self.engine {
+                engine.set_muted(muted, cx);
+            }
+            cx.emit(BrowserEvent::AudioChanged);
+            cx.notify();
         }
     }
 
@@ -439,11 +909,18 @@ impl BrowserView {
     /// Opens the page's developer tools, or closes them where the platform
     /// can (macOS and Linux). On Windows they open in their own window.
     pub fn toggle_devtools(&mut self, cx: &mut Context<Self>) {
-        if let Some(engine) = &self.engine
-            && let Some(open) = engine.toggle_devtools(cx)
-        {
-            self.devtools_open = open;
-            cx.notify();
+        if self.attach.is_some() {
+            return;
+        }
+        if let Some(engine) = &self.engine {
+            if engine.is_chrome() && self.devtools_open {
+                cx.emit(BrowserEvent::DevToolsClosed);
+                return;
+            }
+            if let Some(open) = engine.toggle_devtools(cx) {
+                self.devtools_open = open;
+                cx.notify();
+            }
         }
     }
 
@@ -657,7 +1134,9 @@ impl BrowserView {
                 return;
             }
         };
-        self.engine = Some(Engine::new(choice, self.url.as_ref(), events, window, cx));
+        // An attached page is already where it is.
+        let initial = if self.attach.is_some() { None } else { self.url.as_ref() };
+        self.engine = Some(Engine::new(choice, initial, self.attach.clone(), events, window, cx));
         self.set_loading(true, cx);
     }
 
@@ -670,6 +1149,10 @@ impl BrowserView {
         self.can_go_back = false;
         self.can_go_forward = false;
         self.devtools_open = false;
+        self.annotating = false;
+        self.annotation_pending = None;
+        self.recording_since = None;
+        self._recording_clock = Task::ready(());
         self.find_open = false;
         self.found = None;
         if self.capture_mode != CaptureMode::None {
@@ -699,6 +1182,12 @@ impl BrowserView {
             EngineEvent::NavigationStarted => self.set_loading(true, cx),
             EngineEvent::NavigationFinished(error) => {
                 self.set_loading(false, cx);
+                // The new document starts with its sound on.
+                if self.muted
+                    && let Some(engine) = &self.engine
+                {
+                    engine.set_muted(true, cx);
+                }
                 match error {
                     Some(NavigationError::CannotConnect) if self.url.as_ref().is_some_and(is_loopback) => {
                         // The server went away between the probe and the load.
@@ -711,6 +1200,11 @@ impl BrowserView {
                 }
             }
             EngineEvent::UrlChanged(text) => {
+                if self.muted
+                    && let Some(engine) = &self.engine
+                {
+                    engine.set_muted(true, cx);
+                }
                 if let Ok(url) = Url::parse(&text)
                     && self.url.as_ref() != Some(&url)
                     && url.as_str() != "about:blank"
@@ -757,9 +1251,58 @@ impl BrowserView {
                     cx.notify();
                 }
             }
+            EngineEvent::Captured(Capture::Screenshot(shot)) if self.annotation_pending.is_some() => {
+                let Some((marks, drawn, note)) = self.annotation_pending.take() else { return };
+                let png = shot.png_bytes();
+                let url = self.url.clone();
+                let composing =
+                    cx.background_spawn(async move { crate::annotate::compose(&png, drawn, &marks, note) });
+                cx.spawn(async move |this, cx| {
+                    if let Some(annotation) = composing.await {
+                        let _ = this.update(cx, |_, cx| {
+                            cx.emit(BrowserEvent::Captured(Capture::Annotation(annotation.with_url(url))))
+                        });
+                    }
+                })
+                .detach();
+            }
             EngineEvent::Captured(capture) => cx.emit(BrowserEvent::Captured(capture.with_url(self.url.clone()))),
             EngineEvent::Found { matches, active } => {
                 self.found = (self.find_open && !self.find.read(cx).value().is_empty()).then_some((matches, active));
+                cx.notify();
+            }
+            EngineEvent::FaviconChanged(bytes) => {
+                self.favicon = bytes.and_then(crate::favicon::image);
+                cx.emit(BrowserEvent::AudioChanged);
+                cx.notify();
+            }
+            EngineEvent::RecordingChanged(recording) => {
+                self.recording_since = recording.then(std::time::Instant::now);
+                self._recording_clock = if recording {
+                    cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor().timer(Duration::from_secs(1)).await;
+                            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                } else {
+                    Task::ready(())
+                };
+                cx.notify();
+            }
+            EngineEvent::AudibleChanged(audible) => {
+                if self.audible != audible {
+                    self.audible = audible;
+                    cx.emit(BrowserEvent::AudioChanged);
+                    cx.notify();
+                }
+            }
+            EngineEvent::DevToolsOpened(target) => {
+                self.devtools_page = Some(target);
+                self.devtools_open = true;
+                cx.emit(BrowserEvent::DevToolsOpened);
                 cx.notify();
             }
         }
@@ -783,6 +1326,10 @@ impl BrowserView {
     fn set_url(&mut self, url: Option<Url>, window: &mut Window, cx: &mut Context<Self>) {
         if self.url == url {
             return;
+        }
+        // Another site: its icon comes with its load.
+        if self.url.as_ref().map(Url::origin) != url.as_ref().map(Url::origin) {
+            self.favicon = None;
         }
         self.url = url;
         let text = self.url.as_ref().map(Url::to_string).unwrap_or_default();
@@ -922,6 +1469,39 @@ impl BrowserView {
                         this.toggle_capture_mode(CaptureMode::Region, window, cx)
                     })),
             )
+            .child(
+                Button::new("browser-annotate")
+                    .ghost()
+                    .small()
+                    .icon(IconName::PenLine)
+                    .selected(self.annotating)
+                    .disabled(!(page_shown && captures))
+                    .tooltip(chrome_only("Annotate the page"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.annotating {
+                            this.cancel_annotating(cx);
+                        } else {
+                            this.start_annotating(window, cx);
+                        }
+                    })),
+            )
+            .child(match self.recording_since {
+                Some(since) => Button::new("browser-record")
+                    .ghost()
+                    .small()
+                    .icon(IconName::CircleStop)
+                    .label(elapsed_label(since.elapsed()))
+                    .text_color(theme.danger)
+                    .tooltip_with_action("Stop recording and attach it", &ToggleRecording, Some(KEY_CONTEXT))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx))),
+                None => Button::new("browser-record")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Video)
+                    .disabled(!(page_shown && captures))
+                    .tooltip_with_action(chrome_only("Record the page"), &ToggleRecording, Some(KEY_CONTEXT))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_recording(cx))),
+            })
             .when(self.zoom != 1., |toolbar| {
                 toolbar.child(
                     Button::new("browser-zoom")
@@ -963,6 +1543,10 @@ impl BrowserView {
         let this = cx.entity().downgrade();
         let has_page = self.engine.is_some() && self.engine_ready && self.page == Page::Live;
         let finds = has_page && self.engine.as_ref().is_some_and(Engine::finds);
+        let has_engine = self.engine.is_some() && self.engine_ready;
+        let muted = self.muted;
+        // WebView2 pages aren't muted here.
+        let mutes = !cfg!(windows) || self.engine.as_ref().is_some_and(Engine::is_chrome);
         // Before a page exists, what new pages will run on decides.
         let (zooms, emulates) = match &self.engine {
             Some(engine) => (engine.zooms(), engine.emulates()),
@@ -994,6 +1578,29 @@ impl BrowserView {
                             .action(Box::new(FindInPage))
                             .disabled(!finds)
                             .on_click(on(|view, window, cx| view.open_find(window, cx))),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Hard reload")
+                            .action(Box::new(HardReload))
+                            .disabled(!has_page)
+                            .on_click(on(|view, window, cx| view.hard_reload(window, cx))),
+                    )
+                    .item(
+                        PopupMenuItem::new("Clear cache")
+                            .disabled(!has_engine)
+                            .on_click(on(|view, window, cx| view.clear_data(ClearData::Cache, window, cx))),
+                    )
+                    .item(
+                        PopupMenuItem::new("Clear cookies")
+                            .disabled(!has_engine)
+                            .on_click(on(|view, window, cx| view.clear_data(ClearData::Cookies, window, cx))),
+                    )
+                    .item(
+                        PopupMenuItem::new(if muted { "Unmute tab" } else { "Mute tab" })
+                            .icon(if muted { IconName::VolumeX } else { IconName::Volume2 })
+                            .disabled(!mutes)
+                            .on_click(set(&this, Box::new(move |view, cx| view.set_muted(!muted, cx)))),
                     )
                     .separator()
                     .item(
@@ -1039,6 +1646,11 @@ impl BrowserView {
                             .checked(viewport == Viewport::Fill)
                             .on_click(set(&weak, Box::new(|view, cx| view.set_viewport(Viewport::Fill, cx)))),
                     );
+                    menu = menu.item(
+                        PopupMenuItem::new("Freeform")
+                            .checked(viewport.is_custom())
+                            .on_click(set(&weak, Box::new(|view, cx| view.start_freeform(cx)))),
+                    );
                     menu = menu.separator();
                     for device in DEVICES {
                         let chosen = Viewport::Device { device, landscape: viewport.is_landscape() };
@@ -1055,6 +1667,107 @@ impl BrowserView {
                     )
                 })
             })
+    }
+
+    /// Switches to a freeform viewport, at the size the page has now.
+    pub fn start_freeform(&mut self, cx: &mut Context<Self>) {
+        if self.viewport.is_custom() {
+            return;
+        }
+        let size = self.content_bounds.get().size;
+        let (width, height) = self.viewport.size().unwrap_or((
+            (f32::from(size.width) * 0.8).round() as u32,
+            (f32::from(size.height) * 0.8).round() as u32,
+        ));
+        self.set_viewport(Viewport::custom(width, height), cx);
+    }
+
+    /// Drags a freeform page's right edge, bottom edge or corner.
+    fn render_freeform_handles(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Viewport::Custom { width, height } = self.viewport else { return None };
+        let bounds = self.content_bounds.get();
+        let panel = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        if panel.0 < 1. || panel.1 < 1. {
+            return None;
+        }
+        let layout = PageLayout::new(panel, self.viewport, self.zoom);
+        let (x, y) = layout.offset;
+        let (w, h) = layout.drawn;
+        let theme = cx.theme();
+        let grip = px(HANDLE);
+        let handle = |id: &'static str, edge: FreeformEdge| {
+            div()
+                .id(id)
+                .absolute()
+                .bg(theme.border)
+                .hover(|h| h.bg(theme.primary))
+                .when(self.freeform_drag.is_some_and(|d| d.edge == edge), |h| h.bg(theme.primary))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.freeform_drag = Some(FreeformDrag { edge, from: event.position, size: (width, height) });
+                        cx.notify();
+                    }),
+                )
+        };
+        let label = format!("{width} × {height}");
+        Some(
+            div()
+                .absolute()
+                .size_full()
+                .top_0()
+                .left_0()
+                .child(
+                    handle("browser-freeform-right", FreeformEdge::Right)
+                        .left(px(x + w))
+                        .top(px(y))
+                        .w(grip)
+                        .h(px(h))
+                        .cursor(CursorStyle::ResizeLeftRight),
+                )
+                .child(
+                    handle("browser-freeform-bottom", FreeformEdge::Bottom)
+                        .left(px(x))
+                        .top(px(y + h))
+                        .w(px(w))
+                        .h(grip)
+                        .cursor(CursorStyle::ResizeUpDown),
+                )
+                .child(
+                    handle("browser-freeform-corner", FreeformEdge::Corner)
+                        .left(px(x + w))
+                        .top(px(y + h))
+                        .size(grip)
+                        .cursor(CursorStyle::ResizeUpLeftDownRight),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px((y + h + HANDLE + 2.).min(panel.1 - 20.)))
+                        .px_1()
+                        .rounded(theme.radius)
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Follows a freeform drag: the page grows or shrinks with the pointer,
+    /// never past the panel.
+    fn drag_freeform(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.freeform_drag else { return };
+        let panel = self.content_bounds.get().size;
+        let max = (
+            (f32::from(panel.width) - HANDLE - 2.).max(Viewport::MIN_CUSTOM as f32) as u32,
+            (f32::from(panel.height) - HANDLE - 22.).max(Viewport::MIN_CUSTOM as f32) as u32,
+        );
+        let (width, height) = freeform_size(drag, position, max);
+        self.set_viewport(Viewport::custom(width, height), cx);
     }
 
     /// The find bar, under the toolbar.
@@ -1132,7 +1845,16 @@ impl BrowserView {
                 Some(engine) => div()
                     .relative()
                     .size_full()
+                    .child({
+                        let cell = self.content_bounds.clone();
+                        canvas(move |bounds, _, _| cell.set(bounds), |_, _, _, _| {}).absolute().size_full()
+                    })
                     .child(if engine.emulates() { engine.page() } else { self.device_box(engine.page(), cx) })
+                    .when_some(self.render_freeform_handles(cx).filter(|_| !self.compact), |page, handles| {
+                        page.child(handles)
+                    })
+                    .when(self.annotating, |page| page.child(self.render_annotation(cx)))
+                    .when_some(self.render_agent_pointer(cx), |page, pointer| page.child(pointer))
                     .when(self.capture_mode != CaptureMode::None, |page| {
                         page.child(self.render_capture_hint(cx))
                     })
@@ -1265,9 +1987,11 @@ impl BrowserView {
             "Enter an address or a dev server’s port, such as 3000. It opens in your browser: no engine here can show it."
         };
         let state = EmptyState::new(IconName::Globe, "No page open").description(description);
-        let state = match self.render_servers(cx) {
-            Some(list) => state.child(list),
-            None => state,
+        let lists: Vec<AnyElement> = [self.render_servers(cx), self.render_recent(cx)].into_iter().flatten().collect();
+        let state = if lists.is_empty() {
+            state
+        } else {
+            state.child(v_flex().w_full().items_center().gap_4().children(lists).into_any_element())
         };
         // Addresses already listed as servers aren't offered twice.
         let listed = |url: &Url| self.servers.iter().any(|s| s.url.port_or_known_default() == url.port_or_known_default() && is_loopback(url));
@@ -1347,6 +2071,61 @@ impl BrowserView {
         )
     }
 
+    /// Addresses opened lately, at most [`MAX_RECENT_SHOWN`]: Open, and
+    /// Remove from the list. Those offered as servers aren't repeated.
+    fn render_recent(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let shown: Vec<&Url> = self
+            .recent
+            .iter()
+            .filter(|url| !self.servers.iter().any(|s| &s.url == *url))
+            .take(MAX_RECENT_SHOWN)
+            .collect();
+        if shown.is_empty() {
+            return None;
+        }
+        let rows = shown.into_iter().map(|url| {
+            let id = SharedString::from(format!("browser-recent-{url}"));
+            let (open, forget) = (url.clone(), url.clone());
+            h_flex()
+                .id(id.clone())
+                .w_full()
+                .gap_2()
+                .pl_2()
+                .pr_1()
+                .py_0p5()
+                .rounded(theme.radius)
+                .cursor_pointer()
+                .hover(|row| row.bg(theme.list_hover))
+                .child(Icon::new(IconName::Clock).small().text_color(theme.muted_foreground))
+                .child(div().flex_1().min_w_0().text_sm().truncate().child(recent_label(url)))
+                .child(
+                    Button::new(SharedString::from(format!("{id}-forget")))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip("Remove from recent")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(BrowserEvent::ForgetRecent(forget.clone()));
+                        })),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.navigate(open.clone(), window, cx);
+                    this.open_outside_if_needed(cx);
+                }))
+        });
+        Some(
+            v_flex()
+                .w_full()
+                .max_w_96()
+                .gap_0p5()
+                .child(div().px_2().pb_1().text_xs().text_color(theme.muted_foreground).child("Recently opened"))
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
     fn reload_button(&self, cx: &mut Context<Self>) -> Button {
         Button::new("browser-retry")
             .small()
@@ -1382,6 +2161,25 @@ impl Render for BrowserView {
             .on_action(cx.listener(|this, _: &Back, _, cx| this.back(cx)))
             .on_action(cx.listener(|this, _: &Forward, _, cx| this.forward(cx)))
             .on_action(cx.listener(|this, _: &Reload, window, cx| this.reload(window, cx)))
+            .on_action(cx.listener(|this, _: &HardReload, window, cx| this.hard_reload(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleRecording, _, cx| this.toggle_recording(cx)))
+            .when(self.freeform_drag.is_some(), |view| {
+                view.on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        this.drag_freeform(event.position, cx);
+                    } else {
+                        this.freeform_drag = None;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.freeform_drag = None;
+                        cx.notify();
+                    }),
+                )
+            })
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
             .on_action(cx.listener(|this, _: &FocusAddress, window, cx| this.focus_address(window, cx)))
             .on_action(cx.listener(|this, _: &OpenInSystemBrowser, _, cx| this.open_in_system_browser(cx)))
@@ -1397,9 +2195,64 @@ impl Render for BrowserView {
             .on_action(cx.listener(|this, _: &ZoomInPage, _, cx| this.set_zoom(step_zoom(this.zoom, true), cx)))
             .on_action(cx.listener(|this, _: &ZoomOutPage, _, cx| this.set_zoom(step_zoom(this.zoom, false), cx)))
             .on_action(cx.listener(|this, _: &ResetPageZoom, _, cx| this.set_zoom(1., cx)))
-            .child(self.render_toolbar(cx))
-            .when(self.find_open, |view| view.child(self.render_find_bar(cx)))
+            .when(!self.compact, |view| view.child(self.render_toolbar(cx)))
+            .when(self.find_open && !self.compact, |view| view.child(self.render_find_bar(cx)))
             .child(div().relative().flex_1().min_h_0().w_full().child(self.render_content(cx)))
+    }
+}
+
+/// How long the pointer stays where an agent clicked.
+const AGENT_POINTER_FOR: Duration = Duration::from_millis(1500);
+
+/// A recording's elapsed time, as `0:07`.
+fn elapsed_label(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// Recently opened addresses the empty page lists at most.
+const MAX_RECENT_SHOWN: usize = 6;
+
+/// An address as the recent list shows it: host, port and path, without
+/// the scheme of a web page.
+fn recent_label(url: &Url) -> String {
+    let path = url.path().trim_end_matches('/');
+    let query = url.query().map(|q| format!("?{q}")).unwrap_or_default();
+    format!("{}{path}{query}", host_label(url))
+}
+
+/// How wide a freeform page's drag handles are, in window pixels.
+const HANDLE: f32 = 6.;
+
+/// Which part of a freeform page is dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreeformEdge {
+    Right,
+    Bottom,
+    Corner,
+}
+
+/// A freeform drag: the edge, where the pointer pressed, and the page's
+/// CSS size then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FreeformDrag {
+    edge: FreeformEdge,
+    from: Point<Pixels>,
+    size: (u32, u32),
+}
+
+/// The size a freeform drag gives with the pointer at `to`, no bigger than
+/// `max`. The page is drawn at its CSS size while it fits, so a window
+/// pixel is a CSS pixel.
+fn freeform_size(drag: FreeformDrag, to: Point<Pixels>, max: (u32, u32)) -> (u32, u32) {
+    let dx = f32::from(to.x - drag.from.x);
+    let dy = f32::from(to.y - drag.from.y);
+    let grow = |size: u32, by: f32, limit: u32| (size as f32 + by).round().clamp(0., limit as f32) as u32;
+    let (width, height) = drag.size;
+    match drag.edge {
+        FreeformEdge::Right => (grow(width, dx, max.0), height.min(max.1)),
+        FreeformEdge::Bottom => (width.min(max.0), grow(height, dy, max.1)),
+        FreeformEdge::Corner => (grow(width, dx, max.0), grow(height, dy, max.1)),
     }
 }
 
@@ -1473,3 +2326,83 @@ fn no_engine_page(active: &ActiveEngine) -> Option<Page> {
 
 /// A change a page-options menu item makes to the view.
 type ViewEdit = Box<dyn Fn(&mut BrowserView, &mut Context<BrowserView>)>;
+
+#[cfg(test)]
+mod tests {
+    use super::{BrowserView, FreeformDrag, FreeformEdge, Viewport, freeform_size};
+    use gpui_kit::{AppContext as _, TestAppContext, WindowOptions, point, px};
+
+    #[gpui_kit::test]
+    fn drags_draw_strokes_and_boxes_and_clicks_draw_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| cx.new(|cx| BrowserView::new(window, cx))).unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                // Without a Chrome page there is nothing to annotate.
+                assert!(!view.is_annotating());
+                view.annotating = true;
+                view.annotate_down(point(px(10.), px(10.)), cx);
+                view.annotate_move(point(px(40.), px(30.)), cx);
+                view.annotate_up(cx);
+                view.set_annotate_tool(crate::AnnotateTool::Box, cx);
+                view.annotate_down(point(px(50.), px(50.)), cx);
+                view.annotate_up(cx);
+                assert_eq!(view.marks.len(), 1, "a click is not a box");
+                view.annotate_down(point(px(50.), px(50.)), cx);
+                view.annotate_move(point(px(90.), px(80.)), cx);
+                view.annotate_up(cx);
+                assert!(matches!(view.marks[1], crate::annotate::Mark::Box { from: (50., 50.), to: (90., 80.) }));
+                view.undo_mark(cx);
+                assert_eq!(view.marks.len(), 1);
+                view.cancel_annotating(cx);
+                assert!(view.marks.is_empty() && !view.is_annotating());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn recording_time_reads_as_minutes_and_seconds() {
+        assert_eq!(super::elapsed_label(std::time::Duration::from_secs(7)), "0:07");
+        assert_eq!(super::elapsed_label(std::time::Duration::from_secs(61)), "1:01");
+    }
+
+    #[test]
+    fn recent_addresses_read_as_host_and_path() {
+        let url = |s: &str| super::Url::parse(s).unwrap();
+        assert_eq!(super::recent_label(&url("http://localhost:3000/")), "localhost:3000");
+        assert_eq!(super::recent_label(&url("https://example.com/docs/?q=1")), "example.com/docs?q=1");
+    }
+
+    #[test]
+    fn freeform_drags_follow_the_pointer_within_the_panel() {
+        let drag = |edge| FreeformDrag { edge, from: point(px(100.), px(100.)), size: (400, 300) };
+        let to = point(px(150.), px(80.));
+        assert_eq!(freeform_size(drag(FreeformEdge::Right), to, (2000, 2000)), (450, 300));
+        assert_eq!(freeform_size(drag(FreeformEdge::Bottom), to, (2000, 2000)), (400, 280));
+        assert_eq!(freeform_size(drag(FreeformEdge::Corner), to, (2000, 2000)), (450, 280));
+        // Never past the panel.
+        assert_eq!(freeform_size(drag(FreeformEdge::Corner), point(px(900.), px(900.)), (500, 420)), (500, 420));
+    }
+
+    #[gpui_kit::test]
+    fn freeform_starts_at_the_device_size_and_hard_reload_without_a_page_reloads(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| cx.new(|cx| BrowserView::new(window, cx))).unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.set_viewport(Viewport::from_key("iphone-se", false), cx);
+                view.start_freeform(cx);
+                assert_eq!(view.viewport(), Viewport::custom(375, 667));
+                // Already freeform: the size stays.
+                view.start_freeform(cx);
+                assert_eq!(view.viewport().size(), Some((375, 667)));
+            })
+            .unwrap();
+        // Without a page, a hard reload is a reload: nothing to do, no panic.
+        window.update(cx, |view, window, cx| view.hard_reload(window, cx)).unwrap();
+    }
+}

@@ -22,6 +22,10 @@ pub enum CaptureMode {
 pub enum Capture {
     Element(PickedElement),
     Screenshot(Screenshot),
+    /// A screen recording of the page, with the pointer drawn (Chrome).
+    Recording(crate::Recording),
+    /// Marks drawn over the page with a note (Chrome).
+    Annotation(crate::Annotation),
 }
 
 /// An element of the page: how to find it, its markup and a picture of it.
@@ -121,6 +125,8 @@ impl Capture {
         match self {
             Capture::Element(element) => Capture::Element(element.with_url(url)),
             Capture::Screenshot(shot) => Capture::Screenshot(shot.with_url(url)),
+            Capture::Recording(recording) => Capture::Recording(recording.with_url(url)),
+            Capture::Annotation(annotation) => Capture::Annotation(annotation.with_url(url)),
         }
     }
 }

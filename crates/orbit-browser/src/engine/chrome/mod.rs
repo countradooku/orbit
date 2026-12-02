@@ -23,6 +23,8 @@
 //! which any local process could then use.
 
 pub(crate) mod capture;
+pub(crate) mod cookies;
+pub(crate) mod passkeys;
 pub(crate) mod cdp;
 pub(crate) mod discover;
 mod downloads;
@@ -127,6 +129,12 @@ pub(crate) struct Shared {
     viewport: Cell<crate::Viewport>,
     /// The colour scheme the page is told the system uses.
     appearance: Cell<crate::Appearance>,
+    /// A screen recording being made.
+    recorder: RefCell<Option<crate::recording::Recorder>>,
+    /// Where the pointer is over the page (CSS pixels), while it is.
+    pointer: Cell<Option<(f32, f32)>>,
+    /// Frame pixels per CSS pixel, as of the last frame shown.
+    frame_scale: Cell<f32>,
 }
 
 impl Engine {
@@ -134,6 +142,7 @@ impl Engine {
     /// it, then [`EngineEvent::Ready`] or [`EngineEvent::Unavailable`].
     pub(crate) fn new(
         initial: Option<&Url>,
+        attach: Option<String>,
         events: EngineEvents,
         config: LaunchConfig,
         window: &mut Window,
@@ -170,12 +179,15 @@ impl Engine {
             zoom: Cell::new(1.),
             viewport: Cell::new(crate::Viewport::Fill),
             appearance: Cell::new(crate::Appearance::System),
+            recorder: RefCell::default(),
+            pointer: Cell::new(None),
+            frame_scale: Cell::new(scale),
         });
         let input = cx.new(|_| page::PageInput::new(Rc::downgrade(&shared)));
         *shared.input.borrow_mut() = Some(input);
         let weak = Rc::downgrade(&shared);
         let run = window.spawn(cx, async move |cx| {
-            if let Err(err) = run(weak.clone(), config, cx).await
+            if let Err(err) = run(weak.clone(), config, attach, cx).await
                 && let Some(shared) = weak.upgrade()
             {
                 report(&shared.events, EngineEvent::Unavailable(format!("{err:#}")));
@@ -204,9 +216,53 @@ impl Engine {
         self.shared.send("Page.stopLoading", json!({}));
     }
 
-    /// Chrome's inspector needs a debugging port to reach a headless page.
-    pub(crate) fn toggle_devtools(&self, _: &mut App) -> Option<bool> {
+    /// Asks Chrome for the page's developer tools, which open as a page of
+    /// their own: [`EngineEvent::DevToolsOpened`] names it, for the owner
+    /// to show beside this one. Whether they are open is the owner's to know.
+    pub(crate) fn toggle_devtools(&self, cx: &mut App) -> Option<bool> {
+        self.shared.open_devtools(cx);
         None
+    }
+
+    /// Starts recording what the page shows, with the pointer, or stops and
+    /// encodes the recording off the UI thread.
+    pub(crate) fn set_recording(&self, recording: bool, cx: &mut App) {
+        if recording {
+            if self.shared.recorder.borrow().is_none() {
+                *self.shared.recorder.borrow_mut() = Some(crate::recording::Recorder::new(Instant::now()));
+                report(&self.shared.events, EngineEvent::RecordingChanged(true));
+                // The page as it is now is the first frame.
+                self.shared.send("Page.stopScreencast", json!({}));
+                self.shared.send("Page.startScreencast", screencast_params());
+            }
+        } else {
+            self.shared.stop_recording(cx);
+        }
+    }
+
+    /// A handle that sends DevTools Protocol commands to the page from any task.
+    pub(crate) fn session(&self) -> Option<target::Handle> {
+        self.shared.session_handle()
+    }
+
+    /// Mutes or unmutes the page's sound (its media elements and Web Audio).
+    pub(crate) fn set_muted(&self, muted: bool, _: &mut App) {
+        self.shared.send("Runtime.evaluate", json!({ "expression": super::mute_script(muted) }));
+    }
+
+    /// Reloads the page, fetching everything again instead of from the cache.
+    pub(crate) fn hard_reload(&self, _: &mut App) {
+        self.shared.send("Page.reload", json!({ "ignoreCache": true }));
+    }
+
+    /// Clears the preview profile's cache or cookies: every page's, as a
+    /// browser does.
+    pub(crate) fn clear_data(&self, what: crate::ClearData, _: &mut App) {
+        let method = match what {
+            crate::ClearData::Cache => "Network.clearBrowserCache",
+            crate::ClearData::Cookies => "Network.clearBrowserCookies",
+        };
+        self.shared.send(method, json!({}));
     }
 
     pub(crate) fn tracks_history(&self) -> bool {
@@ -286,12 +342,21 @@ impl Drop for Engine {
 }
 
 /// Launches or reuses the browser, opens the page and runs its event loop.
-async fn run(weak: std::rc::Weak<Shared>, config: LaunchConfig, cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
+async fn run(
+    weak: std::rc::Weak<Shared>,
+    config: LaunchConfig,
+    attach: Option<String>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
     let browser = process::shared(&config)?;
     let (events_tx, mut events) = mpsc::unbounded::<Event>();
     let (wake_tx, mut wake) = mpsc::unbounded::<()>();
     let (css_size, scale) = weak.upgrade().map(|s| (s.layout().css, s.render_scale())).unwrap_or(((800, 600), 1.));
-    let target = Target::open(browser.clone(), css_size, scale, events_tx.clone(), wake_tx).await.map_err(|err| {
+    let target = match attach {
+        Some(id) => Target::attach(browser.clone(), id, css_size, scale, events_tx.clone(), wake_tx).await,
+        None => Target::open(browser.clone(), css_size, scale, events_tx.clone(), wake_tx).await,
+    };
+    let target = target.map_err(|err| {
         anyhow::anyhow!("{} didn’t start: {err:#}", discover::display_name(&config.program))
     })?;
     // Titles, popups and downloads arrive as browser-level events.
@@ -588,6 +653,57 @@ impl Shared {
         .detach();
     }
 
+    /// The pointer moved over the page or pressed, in CSS pixels: a
+    /// recording draws it. (One that reached its length stops with the
+    /// next frame.)
+    pub(crate) fn note_pointer(&self, position: Option<(f32, f32)>, pressed: bool) {
+        self.pointer.set(position);
+        let scale = self.frame_scale.get();
+        if let Some(recorder) = self.recorder.borrow_mut().as_mut() {
+            let pointer = position.map(|(x, y)| crate::recording::Pointer { x: x * scale, y: y * scale, pressed });
+            recorder.set_pointer(pointer, Instant::now());
+        }
+    }
+
+    /// Ends the recording, if one is being made, and reports it once encoded.
+    fn stop_recording(&self, cx: &mut App) {
+        let Some(recorder) = self.recorder.borrow_mut().take() else { return };
+        report(&self.events, EngineEvent::RecordingChanged(false));
+        let events = self.events.clone();
+        let stopped = Instant::now();
+        let encoding = cx.background_spawn(async move { recorder.finish(stopped) });
+        cx.spawn(async move |_| {
+            if let Some(recording) = encoding.await {
+                report(&events, EngineEvent::Captured(crate::Capture::Recording(recording)));
+            }
+        })
+        .detach();
+    }
+
+    /// Opens Chrome's developer tools for this page, as a page of their own
+    /// that this browser owns, and reports it.
+    fn open_devtools(&self, cx: &mut App) {
+        let Some((browser, id)) = self.target.borrow().as_ref().map(|t| (t.browser().clone(), t.id().to_owned())) else {
+            return;
+        };
+        let events = self.events.clone();
+        browser.creating();
+        cx.spawn(async move |_| {
+            match browser.connection().call(None, "Target.openDevTools", json!({ "targetId": id })).await {
+                Ok(reply) if reply["targetId"].is_string() => {
+                    let devtools = reply["targetId"].as_str().unwrap_or_default().to_owned();
+                    browser.adopt(&devtools);
+                    report(&events, EngineEvent::DevToolsOpened(devtools));
+                }
+                other => {
+                    browser.creation_failed();
+                    log::warn!("opening the preview's developer tools: {other:?}");
+                }
+            }
+        })
+        .detach();
+    }
+
     /// A handle that talks to this page from a task.
     fn session_handle(&self) -> Option<target::Handle> {
         self.target.borrow().as_ref().map(Target::handle)
@@ -618,6 +734,19 @@ impl Shared {
         }
         self.shown.set(self.shown.get() + 1);
         let shown = Instant::now();
+        if frame.metadata.css_width > 0. {
+            self.frame_scale.set(frame.width as f32 / frame.metadata.css_width);
+        }
+        let full = match self.recorder.borrow_mut().as_mut() {
+            Some(recorder) => {
+                recorder.push_frame(&frame.bgra, frame.width, frame.height, shown);
+                recorder.is_full(shown)
+            }
+            None => false,
+        };
+        if full {
+            self.stop_recording(cx);
+        }
         self.stats.borrow_mut().record(&frame, shown);
         self.texture.borrow_mut().upload(frame, window);
     }
@@ -681,6 +810,11 @@ impl Shared {
                     report(&self.events, EngineEvent::CursorChanged(Some(cursor)));
                 }
             }
+            "Runtime.bindingCalled" if event.str("name") == super::PAGE_BINDING => {
+                if let Some(event) = super::page_message(event.str("payload")) {
+                    report(&self.events, event);
+                }
+            }
             "Page.javascriptDialogOpening" => self.open_dialog(&event.params, window, cx),
             "Page.fileChooserOpened" => self.choose_files(&event.params, cx),
             "Browser.downloadWillBegin" if is_main_frame(event.str("frameId")) => {
@@ -737,6 +871,11 @@ impl Shared {
                     return;
                 };
                 let url = info["targetInfo"]["url"].as_str().unwrap_or_default();
+                // Developer tools a preview opened: that preview shows them.
+                if url.starts_with("devtools://") {
+                    browser.release_stray(&id);
+                    return;
+                }
                 if !url.is_empty() && url != "about:blank" {
                     break Some(url.to_owned());
                 }

@@ -139,9 +139,79 @@ pub const CHROME_PROFILE: &str = "chrome-preview";
 /// call once the preferences are read.
 pub fn configure_engine(data_dir: &Path, cx: &mut App) {
     let engine = crate::prefs::get(cx).preview_engine;
-    orbit_browser::configure(engine.preference(), data_dir.join(CHROME_PROFILE), cx);
+    cx.set_global(DataDir(data_dir.to_owned()));
+    let profile = profile_folder(&crate::prefs::get(cx).preview.profile);
+    orbit_browser::configure(engine.preference(), data_dir.join(profile), cx);
     let defaults = crate::prefs::get(cx).preview.defaults();
     orbit_browser::set_page_defaults(defaults, cx);
+}
+
+/// Orbit's data folder, for the profile setting.
+struct DataDir(std::path::PathBuf);
+
+impl Global for DataDir {}
+
+/// The folder (in the data folder) of the profile named `name`: the
+/// default one for an empty name.
+pub fn profile_folder(name: &str) -> String {
+    let slug: String = name
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if slug.is_empty() { CHROME_PROFILE.to_owned() } else { format!("{CHROME_PROFILE}-{slug}") }
+}
+
+/// Profile, cookies from your browser, and passkeys (Chrome).
+fn profile_items() -> Vec<SettingItem> {
+    let profile = SettingField::input(
+        |cx| SharedString::from(crate::prefs::get(cx).preview.profile.clone()),
+        |text: SharedString, cx| {
+            let name = text.trim().to_owned();
+            crate::prefs::update(cx, |p| p.preview.profile = name.clone());
+            if let Some(dir) = cx.try_global::<DataDir>().map(|d| d.0.clone()) {
+                orbit_browser::set_profile(dir.join(profile_folder(&name)), cx);
+            }
+        },
+    );
+    let import = SettingItem::render(|_, _, _| {
+        let sources = orbit_browser::cookie_sources();
+        gpui_kit::component::h_flex().gap_2().flex_wrap().children(sources.into_iter().map(|(name, dir)| {
+            gpui_kit::component::button::Button::new(SharedString::from(format!("preview-import-{name}")))
+                .label(format!("From {name}"))
+                .on_click(move |_, window, cx| {
+                    use gpui_kit::component::WindowExt as _;
+                    use gpui_kit::component::notification::Notification;
+                    window.push_notification(Notification::info(format!("Importing {name}’s cookies…")), cx);
+                    let task = orbit_browser::import_cookies(dir.clone(), cx);
+                    let handle = window.window_handle();
+                    cx.spawn(async move |cx| {
+                        let note = match task.await {
+                            Ok(0) => Notification::warning(format!("{name} had no cookies Orbit could read.")),
+                            Ok(n) => Notification::success(format!("Imported {n} cookies from {name} into the preview.")),
+                            Err(err) => Notification::error(format!("Couldn’t import {name}’s cookies: {err:#}")),
+                        };
+                        let _ = handle.update(cx, |_, window, cx| window.push_notification(note, cx));
+                    })
+                    .detach();
+                })
+        }))
+    })
+    .titled("Import cookies")
+    .description(
+        "Signs the preview in where your browser is: its cookies are copied into the preview’s profile. Your browser decrypts them itself (macOS asks once for its keychain item); nothing leaves this computer. Needs the Chrome engine.",
+    )
+    .keywords(["browser", "preview", "cookies", "import", "sign in", "login"]);
+    vec![
+        SettingItem::new("Profile", profile)
+            .description("Empty for the default profile, or a name: each profile keeps its own cookies, storage and passkeys. Pages opened after a change use it. Passkeys a site makes in the preview are kept in its profile (Chrome).")
+            .keywords(["browser", "preview", "profile", "passkey", "webauthn"]),
+        import,
+    ]
 }
 
 /// Settings › General › Preview beyond the engine: the search engine and
@@ -159,6 +229,17 @@ pub struct PreviewPrefs {
     /// [`Viewport::key`] and whether it is turned.
     pub viewport: String,
     pub landscape: bool,
+    /// The freeform viewport's size, as `1024x768`.
+    pub freeform: String,
+    /// Addresses opened in the preview lately, newest first (at most
+    /// [`MAX_HISTORY`]), offered on its empty page.
+    pub history: Vec<String>,
+    /// Whether a thread's open preview plays on in a corner of the window
+    /// (the mini player) while another view is on screen.
+    pub mini_player: bool,
+    /// The preview's browser profile (Chrome): empty for the default one,
+    /// else a name with a profile folder of its own.
+    pub profile: String,
 }
 
 impl Default for PreviewPrefs {
@@ -170,6 +251,10 @@ impl Default for PreviewPrefs {
             appearance: Appearance::System.key().to_owned(),
             viewport: Viewport::Fill.key().to_owned(),
             landscape: false,
+            freeform: DEFAULT_FREEFORM.to_owned(),
+            history: Vec::new(),
+            mini_player: true,
+            profile: String::new(),
         }
     }
 }
@@ -186,9 +271,71 @@ impl PreviewPrefs {
             search,
             zoom,
             appearance: Appearance::from_key(&self.appearance).unwrap_or_default(),
-            viewport: Viewport::from_key(&self.viewport, self.landscape),
+            viewport: match self.viewport.as_str() {
+                "custom" => {
+                    let (width, height) = parse_size(&self.freeform).unwrap_or((1024, 768));
+                    Viewport::custom(width, height)
+                }
+                key => Viewport::from_key(key, self.landscape),
+            },
         }
     }
+}
+
+/// Addresses the preview remembers having opened.
+pub const MAX_HISTORY: usize = 20;
+
+impl PreviewPrefs {
+    /// The remembered addresses, newest first.
+    pub fn recent(&self) -> Vec<Url> {
+        self.history.iter().filter_map(|u| Url::parse(u).ok()).collect()
+    }
+
+    /// Puts `url` first in the history (once), keeping [`MAX_HISTORY`].
+    /// Only web pages are kept: not `about:`, data or developer tools pages.
+    /// Returns whether the history changed.
+    pub fn record(&mut self, url: &Url) -> bool {
+        if !matches!(url.scheme(), "http" | "https") {
+            return false;
+        }
+        let text = url.to_string();
+        if self.history.first() == Some(&text) {
+            return false;
+        }
+        self.history.retain(|u| u != &text);
+        self.history.insert(0, text);
+        self.history.truncate(MAX_HISTORY);
+        true
+    }
+
+    /// Removes `url` from the history.
+    pub fn forget(&mut self, url: &Url) {
+        let text = url.to_string();
+        self.history.retain(|u| u != &text);
+    }
+}
+
+/// Remembers that the preview opened `url`; returns the new history when it changed.
+pub fn record_visit(url: &Url, cx: &mut App) -> Option<Vec<Url>> {
+    let mut changed = false;
+    crate::prefs::update(cx, |p| changed = p.preview.record(url));
+    changed.then(|| crate::prefs::get(cx).preview.recent())
+}
+
+/// Removes `url` from the preview's history; returns the new history.
+pub fn forget_visit(url: &Url, cx: &mut App) -> Vec<Url> {
+    crate::prefs::update(cx, |p| p.preview.forget(url));
+    crate::prefs::get(cx).preview.recent()
+}
+
+/// The freeform viewport new pages get until one is typed.
+const DEFAULT_FREEFORM: &str = "1024x768";
+
+/// `1024x768` (or `1024×768`, `1024 x 768`) as a width and a height.
+pub fn parse_size(text: &str) -> Option<(u32, u32)> {
+    let text = text.trim().to_lowercase().replace('×', "x");
+    let (width, height) = text.split_once('x')?;
+    Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
 }
 
 /// Saves a change to the preview's preferences and applies it to new pages.
@@ -207,6 +354,8 @@ pub fn settings_groups() -> Vec<SettingGroup> {
         Some(item) => group.item(item),
         None => group,
     };
+    let group = if cfg!(target_os = "macos") { group.item(default_browser_item()) } else { group };
+    let group = if cfg!(unix) { group.items(profile_items()) } else { group };
     vec![group.items(page_items())]
 }
 
@@ -253,6 +402,16 @@ fn page_items() -> Vec<SettingItem> {
     viewports.extend(
         DEVICES.iter().map(|d| (SharedString::from(d.key), SharedString::from(format!("{} · {}×{}", d.label, d.width, d.height)))),
     );
+    viewports.push(("custom".into(), "Freeform".into()));
+    let freeform = SettingField::input(
+        |cx| SharedString::from(crate::prefs::get(cx).preview.freeform.clone()),
+        |text: SharedString, cx| {
+            if let Some((width, height)) = parse_size(&text) {
+                let Some((width, height)) = Viewport::custom(width, height).size() else { return };
+                update_preview(cx, |p| p.freeform = format!("{width}x{height}"));
+            }
+        },
+    );
     let viewport = SettingField::dropdown(
         viewports,
         |cx| SharedString::from(crate::prefs::get(cx).preview.viewport.clone()),
@@ -273,9 +432,96 @@ fn page_items() -> Vec<SettingItem> {
             .description("The colour scheme pages are told the system uses (prefers-color-scheme). Needs the Chrome engine.")
             .keywords(["browser", "preview", "dark", "light", "color scheme", "colour scheme"]),
         SettingItem::new("Viewport", viewport)
-            .description("The screen new preview pages are laid out for: the panel, or a phone, tablet or laptop.")
-            .keywords(["browser", "preview", "device", "mobile", "phone", "tablet", "responsive"]),
+            .description("The screen new preview pages are laid out for: the panel, a phone, tablet or laptop, or a freeform size you drag by the page’s edges.")
+            .keywords(["browser", "preview", "device", "mobile", "phone", "tablet", "responsive", "freeform"]),
+        SettingItem::new(
+            "Mini player",
+            SettingField::switch(
+                |cx| crate::prefs::get(cx).preview.mini_player,
+                |on: bool, cx| crate::prefs::update(cx, |p| p.preview.mini_player = on),
+            ),
+        )
+        .description("When you leave a thread with its preview open, the page plays on in a corner of the window, with Back to the thread.")
+        .keywords(["browser", "preview", "mini player", "picture in picture", "floating"]),
+        SettingItem::new("Freeform size", freeform)
+            .description("The size a freeform viewport starts at, in CSS pixels, such as 1024x768 (200 to 4096 on each side).")
+            .keywords(["browser", "preview", "freeform", "viewport", "size", "custom"]),
     ]
+}
+
+/// The bundle id the default-browser setting names.
+const BUNDLE_ID: &str = "dev.orbit.Orbit";
+
+/// macOS: make Orbit the default web browser (the system asks to confirm),
+/// so links from other apps and local HTML files open in the preview.
+fn default_browser_item() -> SettingItem {
+    SettingItem::render(|_, _, _| {
+        let current = default_browser();
+        let is_orbit = current.as_deref() == Some(BUNDLE_ID);
+        use gpui_kit::component::Disableable as _;
+        gpui_kit::component::button::Button::new("preview-default-browser")
+            .label(if is_orbit { "Orbit is the default browser" } else { "Make Orbit the default browser" })
+            .disabled(is_orbit)
+            .on_click(|_, window, cx| {
+                use gpui_kit::component::WindowExt as _;
+                let note = match set_default_browser() {
+                    Ok(()) => gpui_kit::component::notification::Notification::info(
+                        "macOS asks you to confirm. Change it back in System Settings › Desktop & Dock › Default web browser.",
+                    ),
+                    Err(err) => gpui_kit::component::notification::Notification::error(err),
+                };
+                window.push_notification(note, cx);
+            })
+    })
+    .titled("Default web browser")
+    .description(
+        "Links from other apps and local HTML files open in the open thread’s preview, as a new tab (or in a preview window when no thread is open).",
+    )
+    .keywords(["default browser", "links", "http", "html", "preview"])
+}
+
+/// JavaScript for Automation reading or setting the handler of `http` and `https`.
+const DEFAULT_BROWSER_GET: &str =
+    "ObjC.import('CoreServices'); const r = $.LSCopyDefaultHandlerForURLScheme($('http')); r ? ObjC.castRefToObject(r).js : ''";
+const DEFAULT_BROWSER_SET: &str = "ObjC.import('CoreServices'); \
+     [$.LSSetDefaultHandlerForURLScheme($('http'), $('BUNDLE')), $.LSSetDefaultHandlerForURLScheme($('https'), $('BUNDLE'))].join(',')";
+
+/// The bundle id of the default web browser (macOS), asked at most every
+/// few seconds (settings render often).
+fn default_browser() -> Option<String> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static ASKED: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, id)) = asked.as_ref()
+        && at.elapsed() < Duration::from_secs(5)
+    {
+        return id.clone();
+    }
+    let id = ask_default_browser();
+    *asked = Some((Instant::now(), id.clone()));
+    id
+}
+
+fn ask_default_browser() -> Option<String> {
+    let out = std::process::Command::new("osascript").args(["-l", "JavaScript", "-e", DEFAULT_BROWSER_GET]).output().ok()?;
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!id.is_empty()).then(|| if id.eq_ignore_ascii_case(BUNDLE_ID) { BUNDLE_ID.to_owned() } else { id })
+}
+
+/// Asks macOS to make Orbit the handler of web links.
+fn set_default_browser() -> Result<(), String> {
+    let script = DEFAULT_BROWSER_SET.replace("BUNDLE", BUNDLE_ID);
+    let out = std::process::Command::new("osascript")
+        .args(["-l", "JavaScript", "-e", &script])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let codes = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if out.status.success() && codes.split(',').all(|c| c.trim() == "0") {
+        Ok(())
+    } else {
+        Err(format!("macOS didn’t make Orbit the default browser ({codes}). Run Orbit from its app bundle and try again."))
+    }
 }
 
 /// A zoom as a settings key (`1.25`).
@@ -340,6 +586,14 @@ pub fn capture_chip(capture: &Capture) -> ContextChip {
         },
         Capture::Screenshot(shot) => {
             ContextChip::PageScreenshot { url: shot.url().map(Url::to_string), png: shot.png().into() }
+        }
+        Capture::Annotation(annotation) => ContextChip::PageAnnotation {
+            url: annotation.url().map(Url::to_string),
+            png: annotation.png().into(),
+            note: annotation.note().to_owned(),
+        },
+        Capture::Recording(recording) => {
+            ContextChip::PageRecording { url: recording.url().map(Url::to_string), gif: recording.gif().into() }
         }
     }
 }
@@ -614,6 +868,38 @@ mod tests {
         assert_eq!((read.search, read.zoom, read.appearance, read.viewport), (SearchEngine::DuckDuckGo, 1., Appearance::System, Viewport::Fill));
         let custom = PreviewPrefs { search: "custom".into(), custom_search: "https://s.example/?q=%s".into(), ..PreviewPrefs::default() };
         assert_eq!(custom.defaults().search, SearchEngine::Custom("https://s.example/?q=%s".into()));
+        // Freeform at its typed size, kept in range; an unreadable size falls back.
+        let free = PreviewPrefs { viewport: "custom".into(), freeform: "1280 × 9000".into(), ..PreviewPrefs::default() };
+        assert_eq!(free.defaults().viewport, Viewport::custom(1280, 4096));
+        let odd = PreviewPrefs { viewport: "custom".into(), freeform: "big".into(), ..PreviewPrefs::default() };
+        assert_eq!(odd.defaults().viewport, Viewport::custom(1024, 768));
+        assert_eq!(super::parse_size("800x600"), Some((800, 600)));
+    }
+
+    #[test]
+    fn profiles_have_folders_of_their_own() {
+        assert_eq!(super::profile_folder(""), "chrome-preview");
+        assert_eq!(super::profile_folder("  Work Account! "), "chrome-preview-work-account");
+        assert_eq!(super::profile_folder("../.."), "chrome-preview");
+    }
+
+    #[test]
+    fn the_history_keeps_web_pages_newest_first_without_repeats() {
+        let mut prefs = PreviewPrefs::default();
+        let url = |s: &str| orbit_browser::Url::parse(s).unwrap();
+        assert!(prefs.record(&url("http://localhost:3000/")));
+        assert!(prefs.record(&url("https://example.com/")));
+        assert!(!prefs.record(&url("https://example.com/")), "already first");
+        assert!(prefs.record(&url("http://localhost:3000/")));
+        assert!(!prefs.record(&url("about:blank")));
+        assert!(!prefs.record(&url("devtools://devtools/bundled/devtools_app.html")));
+        assert_eq!(prefs.recent(), vec![url("http://localhost:3000/"), url("https://example.com/")]);
+        for port in 0..30 {
+            prefs.record(&url(&format!("http://localhost:{}/", 4000 + port)));
+        }
+        assert_eq!(prefs.history.len(), super::MAX_HISTORY);
+        prefs.forget(&url("http://localhost:4029/"));
+        assert_eq!(prefs.recent()[0], url("http://localhost:4028/"));
     }
     use orbit_proto::*;
 

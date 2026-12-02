@@ -18,6 +18,10 @@ use crate::{BrowserEvent, BrowserView, ServerOffer};
 /// Tabs open at most.
 pub const MAX_TABS: usize = 8;
 
+/// What a developer tools tab's address field shows.
+const DEVTOOLS_URL: &str = "devtools://devtools/bundled/devtools_app.html";
+
+
 /// A tab in the background is released (its browser process with it, its
 /// address kept) after this.
 pub const RELEASE_HIDDEN_TAB: Duration = Duration::from_secs(5 * 60);
@@ -34,7 +38,12 @@ pub struct BrowserTabs {
     visible: bool,
     suggestions: Vec<Url>,
     servers: Vec<ServerOffer>,
+    recent: Vec<Url>,
     offer_x11: bool,
+    /// Shown as a mini player: the shown tab only, compact, no strip.
+    compact: bool,
+    /// Whether the strip offers a window of its own (not in that window).
+    pops_out: bool,
 }
 
 struct Tab {
@@ -42,6 +51,10 @@ struct Tab {
     _events: Subscription,
     /// Releases the page while the tab is in the background.
     release: Task<()>,
+    /// For a developer tools tab (Chrome), the tab it inspects.
+    inspects: Option<EntityId>,
+    /// The tab an agent drives (`orbit browser …`).
+    agent: bool,
 }
 
 impl EventEmitter<BrowserEvent> for BrowserTabs {}
@@ -61,7 +74,10 @@ impl BrowserTabs {
             visible: true,
             suggestions: Vec::new(),
             servers: Vec::new(),
+            recent: Vec::new(),
             offer_x11: false,
+            compact: false,
+            pops_out: true,
         };
         let tab = this.make_tab(window, cx);
         this.tabs.push(tab);
@@ -74,13 +90,25 @@ impl BrowserTabs {
             view.offer_x11_switch(self.offer_x11, cx);
             view.set_suggested_urls(self.suggestions.clone(), cx);
             view.set_local_servers(self.servers.clone(), cx);
+            view.set_recent_urls(self.recent.clone(), cx);
             view.set_visible(false, cx);
         });
-        let events = cx.subscribe(&view, |this, view, event: &BrowserEvent, cx| {
-            let shown = this.active() == &view;
+        let events = cx.subscribe_in(&view, window, |this, view, event: &BrowserEvent, window, cx| {
+            let shown = this.active() == view;
             match event {
+                BrowserEvent::DevToolsOpened => this.open_devtools_tab(view, window, cx),
+                BrowserEvent::DevToolsClosed => {
+                    let id = view.entity_id();
+                    if let Some(ix) = this.tabs.iter().position(|t| t.inspects == Some(id)) {
+                        this.close_tab(ix, window, cx);
+                    }
+                }
                 // What the tab strip shows changed.
-                BrowserEvent::TitleChanged(_) | BrowserEvent::LoadingChanged(_) if !shown => cx.notify(),
+                BrowserEvent::TitleChanged(_) | BrowserEvent::LoadingChanged(_) | BrowserEvent::AudioChanged
+                    if !shown =>
+                {
+                    cx.notify()
+                }
                 BrowserEvent::UrlChanged(_) if !shown => {
                     cx.notify();
                     cx.emit(BrowserEvent::TabsChanged);
@@ -92,7 +120,35 @@ impl BrowserTabs {
                 _ => {}
             }
         });
-        Tab { view, _events: events, release: Task::ready(()) }
+        Tab { view, _events: events, release: Task::ready(()), inspects: None, agent: false }
+    }
+
+    /// Shows the developer tools Chrome opened for `inspected` in a tab
+    /// after it (closing tools it had open), or says why not when every tab
+    /// is taken.
+    fn open_devtools_tab(&mut self, inspected: &Entity<BrowserView>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = inspected.update(cx, |view, _| view.take_devtools_page()) else { return };
+        let id = inspected.entity_id();
+        if let Some(ix) = self.tabs.iter().position(|t| t.inspects == Some(id)) {
+            self.close_tab(ix, window, cx);
+        }
+        let Some(at) = self.tabs.iter().position(|t| t.view.entity_id() == id) else { return };
+        if self.tabs.len() >= MAX_TABS {
+            inspected.update(cx, |view, cx| view.set_devtools_open(false, cx));
+            use gpui_kit::component::{WindowExt as _, notification::Notification};
+            window.push_notification(
+                Notification::warning(format!("Close a tab to open the developer tools: {MAX_TABS} tabs are open.")),
+                cx,
+            );
+            return;
+        }
+        let mut tab = self.make_tab(window, cx);
+        tab.inspects = Some(id);
+        let url = Url::parse(DEVTOOLS_URL).expect("a valid address");
+        tab.view.update(cx, |view, cx| view.attach_page(page, url, cx));
+        self.tabs.insert(at + 1, tab);
+        self.activate(at + 1, window, cx);
+        cx.emit(BrowserEvent::TabsChanged);
     }
 
     /// The tab shown.
@@ -113,9 +169,10 @@ impl BrowserTabs {
         self.tabs.is_empty()
     }
 
-    /// Each tab's address, in order.
+    /// Each tab's address, in order; developer tools tabs have none to
+    /// reopen.
     pub fn urls(&self, cx: &App) -> Vec<Option<Url>> {
-        self.tabs.iter().map(|t| t.view.read(cx).url().cloned()).collect()
+        self.tabs.iter().map(|t| if t.inspects.is_some() { None } else { t.view.read(cx).url().cloned() }).collect()
     }
 
     /// Opens a tab after the shown one and shows it: on `url`, or blank
@@ -143,6 +200,15 @@ impl BrowserTabs {
         if index >= self.tabs.len() {
             return;
         }
+        // A page's developer tools close with it.
+        let id = self.tabs[index].view.entity_id();
+        if let Some(tools) = self.tabs.iter().position(|t| t.inspects == Some(id)) {
+            self.close_tab(tools, window, cx);
+            if let Some(index) = self.tabs.iter().position(|t| t.view.entity_id() == id) {
+                self.close_tab(index, window, cx);
+            }
+            return;
+        }
         if self.tabs.len() == 1 {
             let tab = self.make_tab(window, cx);
             let old = std::mem::replace(&mut self.tabs[0], tab);
@@ -157,6 +223,11 @@ impl BrowserTabs {
         }
         let closed = self.tabs.remove(index);
         closed.view.update(cx, |view, cx| view.suspend(cx));
+        if let Some(inspected) = closed.inspects
+            && let Some(tab) = self.tabs.iter().find(|t| t.view.entity_id() == inspected)
+        {
+            tab.view.update(cx, |view, cx| view.set_devtools_open(false, cx));
+        }
         let was_active = index == self.active;
         if index < self.active || (was_active && self.active == self.tabs.len()) {
             self.active -= 1;
@@ -223,7 +294,8 @@ impl BrowserTabs {
             let view = tab.view.clone();
             let was = view.read(cx).is_visible();
             view.update(cx, |view, cx| view.set_visible(shown, cx));
-            if shown {
+            if shown || tab.inspects.is_some() {
+                // Developer tools can't be reopened once released: they stay.
                 tab.release = Task::ready(());
             } else if ix != active && (was || !view.read(cx).is_suspended()) {
                 let weak = view.downgrade();
@@ -262,7 +334,17 @@ impl BrowserTabs {
     /// Releases every tab's page (see [`BrowserView::suspend`]).
     pub fn suspend(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
+        // Developer tools can't be reopened once released: their tabs close.
+        let tools: Vec<usize> = (0..self.tabs.len()).rev().filter(|&ix| self.tabs[ix].inspects.is_some()).collect();
+        for ix in tools {
+            let tab = self.tabs.remove(ix);
+            tab.view.update(cx, |view, cx| view.suspend(cx));
+            if ix < self.active || self.active >= self.tabs.len() {
+                self.active = self.active.saturating_sub(1);
+            }
+        }
         for tab in &mut self.tabs {
+            tab.view.update(cx, |view, cx| view.set_devtools_open(false, cx));
             tab.release = Task::ready(());
             tab.view.update(cx, |view, cx| view.suspend(cx));
         }
@@ -291,6 +373,80 @@ impl BrowserTabs {
         self.servers = servers.clone();
         for tab in &self.tabs {
             tab.view.update(cx, |view, cx| view.set_local_servers(servers.clone(), cx));
+        }
+    }
+
+    /// Shows the tabs as a mini player: the shown tab compact, without the
+    /// strip (see [`BrowserView::set_compact`]).
+    pub fn set_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
+        self.compact = compact;
+        for tab in &self.tabs {
+            tab.view.update(cx, |view, cx| view.set_compact(compact, cx));
+        }
+        cx.notify();
+    }
+
+    /// The tab an agent drives: the one marked as the agent's, else a new
+    /// one after the shown tab (a blank shown tab is taken instead), shown.
+    /// `None` when every tab is taken.
+    pub fn agent_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<BrowserView>> {
+        if let Some(ix) = self.tabs.iter().position(|t| t.agent) {
+            self.activate(ix, window, cx);
+            return Some(self.tabs[ix].view.clone());
+        }
+        let blank = self.active().read(cx).url().is_none() && self.tabs[self.active].inspects.is_none();
+        if !blank {
+            if self.tabs.len() >= MAX_TABS {
+                return None;
+            }
+            let tab = self.make_tab(window, cx);
+            self.tabs.insert(self.active + 1, tab);
+            self.activate(self.active + 1, window, cx);
+        }
+        let active = self.active;
+        self.tabs[active].agent = true;
+        cx.emit(BrowserEvent::TabsChanged);
+        cx.notify();
+        Some(self.tabs[active].view.clone())
+    }
+
+    /// Every tab: its address, title and whether an agent drives it.
+    pub fn tab_list(&self, cx: &App) -> Vec<(Option<Url>, Option<SharedString>, bool)> {
+        self.tabs
+            .iter()
+            .map(|t| {
+                let view = t.view.read(cx);
+                (view.url().cloned(), view.title().cloned(), t.agent)
+            })
+            .collect()
+    }
+
+    /// Offers (or not) Open in a window and Picture in picture.
+    pub fn set_pops_out(&mut self, pops_out: bool, cx: &mut Context<Self>) {
+        self.pops_out = pops_out;
+        cx.notify();
+    }
+
+    /// The shown tab's title, or its address.
+    pub fn label(&self, cx: &App) -> SharedString {
+        let view = self.active().read(cx);
+        match (view.title(), view.url()) {
+            (Some(title), _) => title.clone(),
+            (None, Some(url)) => host_label(url).into(),
+            (None, None) => "Preview".into(),
+        }
+    }
+
+    /// Every tab's annotation note field, for an owner that adds dictation to them.
+    pub fn annotation_notes(&self, cx: &App) -> Vec<Entity<gpui_kit::component::input::InputState>> {
+        self.tabs.iter().map(|t| t.view.read(cx).annotation_note().clone()).collect()
+    }
+
+    /// Offers addresses opened lately on every tab's empty page.
+    pub fn set_recent_urls(&mut self, urls: Vec<Url>, cx: &mut Context<Self>) {
+        self.recent = urls.clone();
+        for tab in &self.tabs {
+            tab.view.update(cx, |view, cx| view.set_recent_urls(urls.clone(), cx));
         }
     }
 
@@ -331,10 +487,46 @@ impl BrowserTabs {
                 .cursor_pointer()
                 .when(selected, |tab| tab.bg(theme.secondary).text_color(theme.secondary_foreground))
                 .when(!selected, |tab| tab.text_color(theme.muted_foreground).hover(|tab| tab.bg(theme.list_hover)))
-                .when(view.is_loading(), |tab| {
-                    tab.child(gpui_kit::component::Icon::new(IconName::LoaderCircle).xsmall())
+                .child(match (view.is_loading(), view.favicon()) {
+                    (true, _) => gpui_kit::component::Icon::new(IconName::LoaderCircle).xsmall().into_any_element(),
+                    (false, Some(icon)) => {
+                        img(ImageSource::Image(icon.clone())).size_3p5().flex_none().into_any_element()
+                    }
+                    (false, None) => gpui_kit::component::Icon::new(if tab.inspects.is_some() {
+                        IconName::Inspector
+                    } else {
+                        IconName::Globe
+                    })
+                    .xsmall()
+                    .text_color(theme.muted_foreground)
+                    .into_any_element(),
                 })
                 .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                .when(tab.agent, |this| {
+                    this.child(
+                        div()
+                            .id(ElementId::Name(format!("browser-tab-agent-{id}").into()))
+                            .child(gpui_kit::component::Icon::new(IconName::Bot).xsmall().text_color(theme.primary))
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new("The agent’s tab: it opens pages and clicks here").build(window, cx)
+                            }),
+                    )
+                })
+                .when(view.is_audible() || view.is_muted(), |tab| {
+                    let muted = view.is_muted();
+                    let target = self.tabs[ix].view.clone();
+                    tab.child(
+                        Button::new(ElementId::Name(format!("browser-tab-mute-{id}").into()))
+                            .ghost()
+                            .xsmall()
+                            .icon(if muted { IconName::VolumeX } else { IconName::Volume2 })
+                            .tooltip(if muted { "Unmute tab" } else { "Mute tab" })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                target.update(cx, |view, cx| view.set_muted(!muted, cx));
+                            })),
+                    )
+                })
                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx))
                 .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
                 .on_mouse_down(
@@ -373,6 +565,33 @@ impl BrowserTabs {
                         this.new_tab(None, window, cx);
                     })),
             )
+            .child(div().flex_1())
+            .when(self.pops_out, |strip| {
+                strip.child(
+                    Button::new("browser-devices")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Smartphone)
+                        .tooltip("Devices: the running iOS Simulators and Android Emulators")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::OpenDevices))),
+                )
+            })
+            .when(self.pops_out, |strip| strip.child(
+                Button::new("browser-pop-out")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ExternalLink)
+                    .tooltip("Open the preview in its own window")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::PopOut { floating: false }))),
+            ))
+            .when(self.pops_out, |strip| strip.child(
+                Button::new("browser-picture-in-picture")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::PictureInPicture2)
+                    .tooltip("Picture in picture: a small window above the others")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::PopOut { floating: true }))),
+            ))
     }
 }
 
@@ -382,7 +601,7 @@ impl Render for BrowserTabs {
             .id("browser-tabs")
             .size_full()
             .bg(cx.theme().background)
-            .child(self.render_strip(cx))
+            .when(!self.compact, |tabs| tabs.child(self.render_strip(cx)))
             .child(div().flex_1().min_h_0().w_full().child(self.active().clone()))
     }
 }
@@ -392,6 +611,28 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
 
     use super::{BrowserTabs, MAX_TABS};
+
+    #[gpui_kit::test]
+    fn a_mini_player_shows_the_tab_compact_and_a_freeform_size_comes_back(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| cx.new(|cx| BrowserTabs::new(window, cx))).unwrap()
+        });
+        window
+            .update(cx, |tabs, _, cx| {
+                assert_eq!(tabs.label(cx).as_ref(), "Preview");
+                let view = tabs.active().clone();
+                view.update(cx, |view, cx| view.set_viewport(crate::Viewport::custom(800, 600), cx));
+                tabs.set_compact(true, cx);
+                assert!(view.read(cx).is_compact());
+                // A page laid out at a set size keeps it, scaled down.
+                assert_eq!(view.read(cx).viewport(), crate::Viewport::custom(800, 600));
+                tabs.set_compact(false, cx);
+                assert!(!view.read(cx).is_compact());
+                assert_eq!(view.read(cx).viewport(), crate::Viewport::custom(800, 600));
+            })
+            .unwrap();
+    }
 
     #[gpui_kit::test]
     fn tabs_open_close_and_cycle(cx: &mut TestAppContext) {

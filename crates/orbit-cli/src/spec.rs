@@ -1396,7 +1396,69 @@ pub static SPECS: &[Spec] = &[
             ],
         )
     },
+    Spec {
+        details: "In the thread's preview in the Orbit window, in a tab that is the agent's (marked in the tab strip; \
+                  made if there is none). Addresses as the address field takes them: `localhost:3000`, `3000`, a URL. \
+                  Waits for the page to load and returns its title and address.",
+        tool: write("browser_open", "Open a page in the preview"),
+        examples: &["orbit browser open localhost:5173", "orbit browser open https://example.com --thread latest"],
+        ..spec(&["browser", "open"], "Open a page in the thread's preview", &[pos("url", Kind::Str, "The address."), BROWSER_THREAD])
+    },
+    Spec {
+        details: "A screenshot of the agent's tab (an image for MCP clients), its title and address, its visible text \
+                  (cut at 8,000 characters) and the elements you can act on, each with a selector. Needs the Chrome engine.",
+        tool: read("browser_snapshot", "Look at the preview"),
+        examples: &["orbit browser snapshot --json"],
+        ..spec(&["browser", "snapshot"], "Look at the page in the agent's tab", &[BROWSER_THREAD])
+    },
+    Spec {
+        details: "On an element (a CSS selector from browser_snapshot) or at a point in CSS pixels. The preview draws \
+                  the pointer where it clicks. Needs the Chrome engine.",
+        tool: write("browser_click", "Click in the preview"),
+        examples: &["orbit browser click --selector '#submit'", "orbit browser click --x 120 --y 48"],
+        ..spec(
+            &["browser", "click"],
+            "Click in the agent's tab",
+            &[
+                arg("selector", Kind::Str, "A CSS selector of the element to click."),
+                arg("x", Kind::Int, "Where to click, from the page's left, in CSS pixels."),
+                arg("y", Kind::Int, "Where to click, from the page's top, in CSS pixels."),
+                BROWSER_THREAD,
+            ],
+        )
+    },
+    Spec {
+        details: "Into the element a selector names (focused first), or the focused one. Needs the Chrome engine.",
+        tool: write("browser_type", "Type in the preview"),
+        examples: &["orbit browser type 'hello' --selector 'input[name=q]'"],
+        ..spec(
+            &["browser", "type"],
+            "Type text in the agent's tab",
+            &[pos("text", Kind::Str, "The text."), arg("selector", Kind::Str, "A CSS selector of the field."), BROWSER_THREAD],
+        )
+    },
+    Spec {
+        details: "Enter, Tab, Escape, Backspace, Delete, the arrows, Home, End, PageUp or PageDown. Needs the Chrome engine.",
+        tool: write("browser_press", "Press a key in the preview"),
+        examples: &["orbit browser press Enter"],
+        ..spec(&["browser", "press"], "Press a key in the agent's tab", &[pos("key", Kind::Str, "The key."), BROWSER_THREAD])
+    },
+    Spec {
+        details: "A JavaScript expression in the page (promises are awaited); returns its value as JSON. Needs the Chrome engine.",
+        tool: write("browser_eval", "Run script in the preview"),
+        examples: &["orbit browser eval 'document.title'"],
+        ..spec(&["browser", "eval"], "Run JavaScript in the agent's tab", &[pos("expression", Kind::Str, "The expression."), BROWSER_THREAD])
+    },
+    Spec {
+        details: "Every tab of the thread's preview: its address, title and whether it is the agent's.",
+        tool: read("browser_tabs", "List the preview's tabs"),
+        examples: &["orbit browser tabs"],
+        ..spec(&["browser", "tabs"], "List the thread's preview tabs", &[BROWSER_THREAD])
+    },
 ];
+
+const BROWSER_THREAD: Arg =
+    arg("thread", Kind::Str, "The thread's id; default: the one this runs in, else the one on screen.").short('t');
 
 /// The spec for a command path, e.g. `["terminal", "run"]`.
 pub fn find(path: &[&str]) -> Option<&'static Spec> {

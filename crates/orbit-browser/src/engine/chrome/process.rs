@@ -109,6 +109,8 @@ pub(crate) struct Browser {
     screens: Vec<Screen>,
     /// Where downloads are written while they run ([`super::downloads`]).
     staging: PathBuf,
+    /// The profile folder it runs on.
+    profile: PathBuf,
 }
 
 /// The pages Orbit made, and what the others are owed.
@@ -130,6 +132,11 @@ struct Pages {
 impl Browser {
     pub(crate) fn connection(&self) -> &Connection {
         &self.connection
+    }
+
+    /// The profile folder it runs on.
+    pub(crate) fn profile(&self) -> &Path {
+        &self.profile
     }
 
     /// The virtual screen a page rendered at `scale` goes on.
@@ -244,6 +251,18 @@ impl Browser {
     /// browser answers its first command once it is up.
     #[cfg(unix)]
     pub(crate) fn launch(program: &Path, profile: &Path, scale: f32) -> Result<Arc<Self>> {
+        Self::start(program, profile, scale, false)
+    }
+
+    /// Starts `program` on `profile` with the system's keychain or keyring,
+    /// to read a copy of a user's profile ([`super::cookies`]).
+    #[cfg(unix)]
+    pub(crate) fn launch_with_keychain(program: &Path, profile: &Path, scale: f32) -> Result<Arc<Self>> {
+        Self::start(program, profile, scale, true)
+    }
+
+    #[cfg(unix)]
+    fn start(program: &Path, profile: &Path, scale: f32, keychain: bool) -> Result<Arc<Self>> {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::process::CommandExt as _;
 
@@ -260,7 +279,11 @@ impl Browser {
 
         let mut command = Command::new(program);
         let screens = screens(scale);
-        command.args(arguments(profile, &screens)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut args = arguments(profile, &screens);
+        if keychain {
+            args.retain(|a| a != "--use-mock-keychain" && a != "--password-store=basic");
+        }
+        command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(target_os = "linux")]
         let parent = unsafe { libc::getpid() };
         // SAFETY: only async-signal-safe calls between fork and exec.
@@ -305,7 +328,14 @@ impl Browser {
             .name("orbit-chrome-pipe".into())
             .spawn(move || reading.read_from(reader))
             .context("starting the browser's reader")?;
-        Ok(Arc::new(Self { connection, child: Mutex::new(Some(child)), pages: Mutex::default(), screens, staging }))
+        Ok(Arc::new(Self {
+            connection,
+            child: Mutex::new(Some(child)),
+            pages: Mutex::default(),
+            screens,
+            staging,
+            profile: profile.to_owned(),
+        }))
     }
 
     #[cfg(not(unix))]
@@ -407,30 +437,34 @@ pub(crate) struct LaunchConfig {
     pub scale: f32,
 }
 
-/// The browser this process shares between its previews, while any holds it.
-fn shared_slot() -> &'static Mutex<Weak<Browser>> {
-    static SHARED: OnceLock<Mutex<Weak<Browser>>> = OnceLock::new();
+/// A shared browser and the profile it runs on.
+type SharedBrowser = (PathBuf, Weak<Browser>);
+
+/// The browsers this process shares between its previews, one per profile
+/// (a profile switched in Settings gets its own), while any page holds one.
+fn shared_slot() -> &'static Mutex<Vec<SharedBrowser>> {
+    static SHARED: OnceLock<Mutex<Vec<SharedBrowser>>> = OnceLock::new();
     SHARED.get_or_init(Mutex::default)
 }
 
-/// The running browser, or a new one started with `config`. A browser that
-/// exited is replaced.
+/// The running browser of `config`'s profile, or a new one started with
+/// `config`. A browser that exited is replaced.
 pub(crate) fn shared(config: &LaunchConfig) -> Result<Arc<Browser>> {
     let mut slot = shared_slot().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(browser) = slot.upgrade()
-        && !browser.connection.is_closed()
-    {
+    slot.retain(|(_, browser)| browser.upgrade().is_some_and(|b| !b.connection.is_closed()));
+    if let Some(browser) = slot.iter().find(|(profile, _)| *profile == config.profile).and_then(|(_, b)| b.upgrade()) {
         return Ok(browser);
     }
     let browser = Browser::launch(&config.program, &config.profile, config.scale)?;
-    *slot = Arc::downgrade(&browser);
+    slot.push((config.profile.clone(), Arc::downgrade(&browser)));
     Ok(browser)
 }
 
-/// Stops the shared browser now, if one runs (Orbit is quitting).
+/// Stops the shared browsers now, if any runs (Orbit is quitting).
 pub(crate) fn shutdown() {
-    let browser = shared_slot().lock().unwrap_or_else(|e| e.into_inner()).upgrade();
-    if let Some(browser) = browser {
+    let browsers: Vec<Arc<Browser>> =
+        shared_slot().lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, b)| b.upgrade()).collect();
+    for browser in browsers {
         browser.kill();
     }
 }
@@ -485,7 +519,7 @@ mod tests {
             ..Default::default()
         };
         let browser =
-            |p: Pages| Browser { connection: Connection::new(std::io::sink()), child: Mutex::new(None), pages: Mutex::new(p), screens: Vec::new(), staging: PathBuf::new() };
+            |p: Pages| Browser { connection: Connection::new(std::io::sink()), child: Mutex::new(None), pages: Mutex::new(p), profile: PathBuf::new(), screens: Vec::new(), staging: PathBuf::new() };
         let b = browser(pages(&["a", "b"], Some("b")));
         assert!(!b.claim_stray("x", "a"), "b was pressed in last");
         assert!(b.claim_stray("x", "b"));
@@ -499,7 +533,7 @@ mod tests {
 
     #[test]
     fn a_reported_window_open_is_not_reported_again() {
-        let b = Browser { connection: Connection::new(std::io::sink()), child: Mutex::new(None), pages: Mutex::default(), screens: Vec::new(), staging: PathBuf::new() };
+        let b = Browser { connection: Connection::new(std::io::sink()), child: Mutex::new(None), pages: Mutex::default(), profile: PathBuf::new(), screens: Vec::new(), staging: PathBuf::new() };
         b.note_window_open("https://example.com/");
         b.note_window_open("https://example.com/b");
         assert!(b.take_window_open(Some("https://example.com/b")));

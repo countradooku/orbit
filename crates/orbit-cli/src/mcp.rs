@@ -88,8 +88,14 @@ async fn call_tool(ctx: &Ctx, params: &Value) -> Result<Value, (i64, String)> {
             if exit != exit::OK {
                 value["exit"] = json!(exit);
             }
+            // A screenshot (the preview's) goes as an image the model sees.
+            let image = value.as_object_mut().and_then(|v| v.remove("image"));
+            let mut content = vec![json!({"type": "text", "text": value.to_string()})];
+            if let Some(Value::String(png)) = image {
+                content.push(json!({"type": "image", "data": png, "mimeType": "image/png"}));
+            }
             json!({
-                "content": [{"type": "text", "text": value.to_string()}],
+                "content": content,
                 "structuredContent": value,
                 "isError": false,
             })

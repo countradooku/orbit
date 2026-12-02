@@ -53,6 +53,14 @@ pub enum ContextChip {
     /// Another of the user's machines (`@` by name): its name and how it is
     /// reached, so the agent can hand work to it.
     Machine { name: String, detail: String },
+    /// A screen recording of the preview, with the pointer: an animated GIF.
+    PageRecording { url: Option<String>, gif: Arc<[u8]> },
+    /// Marks drawn over the preview (strokes, boxes) with a note: the
+    /// screenshot with the marks, and the note as text beside it.
+    PageAnnotation { url: Option<String>, png: Arc<[u8]>, note: String },
+    /// A SnapShot of another app's window: the image, and its app, title and
+    /// (optionally) accessibility text beside it.
+    WindowCapture { app: String, title: String, png: Arc<[u8]>, text: Option<String> },
 }
 
 /// What a context attachment is, from its mime's `orbit-context` parameter.
@@ -173,6 +181,18 @@ fn terminal_digest(text: &str, cwd: Option<&str>) -> String {
 }
 
 /// A review comment as the agent reads it.
+/// The text beside an annotated screenshot: where it is from and the note.
+fn annotation_digest(url: Option<&str>, image: &str, note: &str) -> String {
+    let page = url.map(|u| format!(" of {u}")).unwrap_or_default();
+    let mut out = format!("Annotated screenshot{page}: `{image}`, with the marks drawn in red.\n");
+    if !note.trim().is_empty() {
+        out.push('\n');
+        out.push_str(note.trim());
+        out.push('\n');
+    }
+    out
+}
+
 fn comment_digest(path: &str, line: Option<u32>, quote: &str, comment: &str) -> String {
     let at = line.map(|l| format!(", line {l}")).unwrap_or_default();
     let mut out = format!("Review comment on `{path}`{at}:\n\n");
@@ -390,6 +410,26 @@ impl Composer {
             ContextChip::Machine { name, detail } => {
                 let body = machine_digest(&name, &detail);
                 self.store_bytes(name, ContextKind::Machine.mime().into(), body.into_bytes(), None, cx);
+            }
+            ContextChip::WindowCapture { app, title, png, text } => {
+                let name = if app.trim().is_empty() { "window".to_owned() } else { file_stem(&app) };
+                let stem = format!("snapshot-{name}");
+                let image = format!("{stem}.png");
+                let body = crate::snapshot::digest(&app, &title, &image, text.as_deref());
+                self.store_png(image, &png, cx);
+                self.store_bytes(format!("{stem}.md"), ContextKind::Comment.mime().into(), body.into_bytes(), None, cx);
+            }
+            ContextChip::PageAnnotation { url, png, note } => {
+                let stem = format!("annotation-{}", page_stem(url.as_deref()));
+                let image = format!("{stem}.png");
+                let body = annotation_digest(url.as_deref(), &image, &note);
+                self.store_png(image, &png, cx);
+                self.store_bytes(format!("{stem}.md"), ContextKind::Comment.mime().into(), body.into_bytes(), None, cx);
+            }
+            ContextChip::PageRecording { url, gif } => {
+                let name = format!("recording-{}.gif", page_stem(url.as_deref()));
+                let thumbnail = Arc::new(Image::from_bytes(ImageFormat::Gif, gif.to_vec()));
+                self.store_bytes(name, "image/gif".into(), gif.to_vec(), Some(thumbnail), cx);
             }
         }
     }
@@ -856,9 +896,18 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        ContextKind, citation_digest, citation_mime, citation_name, citation_target, comment_digest, machine_digest, context_kind, context_title, element_digest, element_name, file_stem, link_digest, mime_for,
+        ContextKind, annotation_digest, citation_digest, citation_mime, citation_name, citation_target, comment_digest, machine_digest, context_kind, context_title, element_digest, element_name, file_stem, link_digest, mime_for,
         page_stem, relative_to, size_label, terminal_digest,
     };
+
+    #[test]
+    fn annotations_name_their_image_and_carry_the_note() {
+        assert_eq!(
+            annotation_digest(Some("http://localhost:3000/"), "annotation-localhost.png", " The header overlaps \n"),
+            "Annotated screenshot of http://localhost:3000/: `annotation-localhost.png`, with the marks drawn in red.\n\nThe header overlaps\n"
+        );
+        assert_eq!(annotation_digest(None, "a.png", ""), "Annotated screenshot: `a.png`, with the marks drawn in red.\n");
+    }
 
     #[test]
     fn context_kinds_ride_in_the_mime() {

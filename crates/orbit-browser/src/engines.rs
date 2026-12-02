@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use gpui_kit::{App, Global};
+use gpui_kit::{App, AppContext as _, Global};
 
 use crate::engine::{EngineChoice, LaunchSettings};
 
@@ -69,6 +69,76 @@ impl Global for Config {}
 /// already open keep their engine until they are reloaded or reopened.
 pub fn configure(preference: EnginePreference, profile: PathBuf, cx: &mut App) {
     cx.set_global(Config { preference, profile: Some(profile) });
+}
+
+/// Switches the folder Chrome keeps the preview's profile in (a named
+/// profile: its own cookies, storage, passkeys). Pages opened from now on use
+/// it, in a browser of its own; open pages keep theirs until reopened.
+pub fn set_profile(profile: PathBuf, cx: &mut App) {
+    let preference = preference(cx);
+    cx.set_global(Config { preference, profile: Some(profile) });
+}
+
+/// The Chromium browsers installed for this user whose cookies can be
+/// imported: their name and user data folder (macOS and Linux).
+pub fn cookie_sources() -> Vec<(&'static str, PathBuf)> {
+    #[cfg(unix)]
+    {
+        crate::engine::chrome::cookies::sources()
+    }
+    #[cfg(not(unix))]
+    {
+        Vec::new()
+    }
+}
+
+/// Copies the cookies of the browser whose user data folder is `user_data`
+/// (its Default profile) into the preview's profile, so the preview is
+/// signed in where that browser is. The browser decrypts its own cookies
+/// (macOS asks once for its keychain item). Resolves with how many were
+/// copied. Needs Chrome as the preview's engine.
+pub fn import_cookies(user_data: PathBuf, cx: &App) -> gpui_kit::Task<anyhow::Result<usize>> {
+    #[cfg(unix)]
+    {
+        let profile = cx.try_global::<Config>().and_then(|c| c.profile.clone());
+        let program = installed_chrome().map(Path::to_path_buf);
+        let source_program = source_program(&user_data).or_else(|| program.clone());
+        cx.background_spawn(async move {
+            let (Some(program), Some(profile), Some(source_program)) = (program, profile, source_program) else {
+                anyhow::bail!("Importing cookies needs Chrome, Chromium, Brave or Edge installed.");
+            };
+            let config = crate::engine::chrome::process::LaunchConfig { program, profile, scale: 1. };
+            let into = crate::engine::chrome::process::shared(&config)?;
+            crate::engine::chrome::cookies::import(&source_program, &user_data, "Default", &into)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = user_data;
+        cx.background_spawn(async { anyhow::bail!("Importing cookies isn’t available on Windows yet.") })
+    }
+}
+
+/// The browser program that owns a user data folder, so its own build
+/// decrypts its cookies.
+#[cfg(unix)]
+fn source_program(user_data: &Path) -> Option<PathBuf> {
+    let text = user_data.to_string_lossy().to_lowercase();
+    let names: &[&str] = if text.contains("brave") {
+        &["Brave Browser", "brave-browser", "brave"]
+    } else if text.contains("edge") {
+        &["Microsoft Edge", "microsoft-edge", "microsoft-edge-stable"]
+    } else if text.contains("chromium") {
+        &["Chromium", "chromium", "chromium-browser"]
+    } else {
+        &["Google Chrome", "google-chrome", "google-chrome-stable"]
+    };
+    if cfg!(target_os = "macos") {
+        names.iter().take(1).map(|n| PathBuf::from(format!("/Applications/{n}.app/Contents/MacOS/{n}"))).find(|p| p.exists())
+    } else {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path).flat_map(|dir| names.iter().map(move |n| dir.join(n))).find(|p| p.is_file())
+    }
 }
 
 /// Changes the engine new pages use, keeping Chrome's profile folder.

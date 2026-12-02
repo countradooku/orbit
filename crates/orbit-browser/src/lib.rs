@@ -84,20 +84,47 @@ mod view;
 
 mod capture;
 mod engines;
+mod annotate;
+mod favicon;
+mod recording;
 mod options;
 mod tabs;
 
 pub use address::{AddressError, detect_urls, host_label, is_loopback, parse_address, port_url};
 pub use capture::{Capture, CaptureMode, PickedElement, Screenshot};
 pub use engines::{
-    ActiveEngine, EnginePreference, active_engine, chrome_browser, configure, embeds_pages, preference, set_preference,
+    ActiveEngine, EnginePreference, active_engine, chrome_browser, configure, cookie_sources, embeds_pages,
+    import_cookies, preference, set_preference, set_profile,
 };
 pub use options::{
-    Appearance, DEVICES, Device, PageDefaults, PageLayout, SearchEngine, Viewport, ZOOM_STEPS, page_defaults, resolve_address,
+    Appearance, ClearData, DEVICES, Device, PageDefaults, PageLayout, SearchEngine, Viewport, ZOOM_STEPS, page_defaults,
+    resolve_address,
     set_page_defaults, step_zoom, zoom_label,
 };
 pub use tabs::{BrowserTabs, MAX_TABS, RELEASE_HIDDEN_TAB};
 pub use url::Url;
+pub use annotate::{AnnotateTool, Annotation};
+
+/// A Chrome page's DevTools Protocol session, for driving it from a task
+/// (agent automation): `call` sends a command and resolves with its reply.
+#[derive(Clone)]
+pub struct DevToolsSession(#[cfg(unix)] engine::chrome::target::Handle);
+
+impl DevToolsSession {
+    /// Sends `method` with `params` to the page and waits for the reply.
+    pub fn call(&self, method: &str, params: serde_json::Value) -> impl std::future::Future<Output = anyhow::Result<serde_json::Value>> + Send + 'static + use<> {
+        #[cfg(unix)]
+        {
+            self.0.call(method, params)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (method, params);
+            async { Err(anyhow::anyhow!("no DevTools session")) }
+        }
+    }
+}
+pub use recording::Recording;
 pub use view::{BrowserEvent, BrowserView, ServerOffer};
 
 use gpui_kit::{App, KeyBinding, actions};
@@ -148,6 +175,10 @@ actions!(
         ZoomOutPage,
         /// Shows the page at 100%.
         ResetPageZoom,
+        /// Reloads the page without its cache.
+        HardReload,
+        /// Starts or stops recording the page (Chrome).
+        ToggleRecording,
     ]
 );
 
@@ -172,6 +203,7 @@ pub fn init(cx: &mut App) {
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-r", Reload, context),
+        KeyBinding::new("cmd-shift-r", HardReload, context),
         KeyBinding::new("cmd-l", FocusAddress, context),
         KeyBinding::new("cmd-shift-o", OpenInSystemBrowser, context),
         KeyBinding::new("cmd-[", Back, context),
@@ -186,6 +218,8 @@ pub fn init(cx: &mut App) {
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
         KeyBinding::new("ctrl-r", Reload, context),
+        KeyBinding::new("ctrl-shift-r", HardReload, context),
+        KeyBinding::new("shift-f5", HardReload, context),
         KeyBinding::new("ctrl-l", FocusAddress, context),
         KeyBinding::new("ctrl-shift-o", OpenInSystemBrowser, context),
         KeyBinding::new("ctrl-shift-i", ToggleDevTools, context),
