@@ -55,6 +55,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     GitPullRequestArrow, TriangleAlert,
     // Settings: rows a managed policy locks.
     Lock,
+    // The sidebar: its edge handle, the thread card's layout, read-only hosts.
+    PanelLeftOpen, GripVertical, Eye,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

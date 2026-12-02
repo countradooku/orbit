@@ -63,6 +63,7 @@ use crate::actions::*;
 use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::shell::{Route, Workspace};
+use crate::row_layout::{RowForm, RowItem};
 use crate::ui::{self, Attention, Glyph, StatusGlyph};
 use crate::{format, prefs, thread::display_title, thread_menu, undo};
 
@@ -88,7 +89,9 @@ impl Section {
         }
     }
 
-    fn of(thread: &Thread) -> Section {
+    /// The section a thread is listed in; with the Working section off
+    /// (`working` false), threads at work stay in Recent.
+    fn of(thread: &Thread, working: bool) -> Section {
         if thread.settled_ms.is_some() {
             return Section::Settled;
         }
@@ -102,8 +105,8 @@ impl Section {
             }
             Attention::Waiting | Attention::Failed | Attention::RateLimited => Section::NeedsYou,
             _ if thread.pinned => Section::Pinned,
-            Attention::Working => Section::Working,
-            Attention::Unread | Attention::Idle => Section::Recent,
+            Attention::Working if working => Section::Working,
+            Attention::Working | Attention::Unread | Attention::Idle => Section::Recent,
         }
     }
 
@@ -118,9 +121,10 @@ enum Entry {
     Section { section: Section, count: usize, open: bool },
     Project { id: Option<ProjectId>, name: String, count: usize, open: bool },
     /// A thread row; `compact` rows are one line (shelves). `project` rows
-    /// carry their project's line (not under a project header); `tall`
-    /// rows give the title two lines (Settings › Threads).
-    Thread { id: ThreadId, compact: bool, project: bool, tall: bool },
+    /// show their project (not under a project header); `lines` is how
+    /// many lines the card's layout draws (`crate::row_layout`); `tall`
+    /// rows give the title two lines.
+    Thread { id: ThreadId, compact: bool, project: bool, lines: u8, tall: bool },
     /// The new-thread composer's unsent message.
     Draft,
 }
@@ -131,22 +135,215 @@ impl Entry {
         match self {
             Entry::Section { .. } | Entry::Project { .. } | Entry::Draft => 2.0,
             Entry::Thread { compact: true, .. } => 2.0,
-            Entry::Thread { compact: false, project: true, tall, .. } => 4.75 + if *tall { 1.0 } else { 0.0 },
-            Entry::Thread { compact: false, project: false, tall, .. } => 3.5 + if *tall { 1.0 } else { 0.0 },
+            Entry::Thread { compact: false, lines, tall, .. } => card_height(*lines, *tall),
         }
     }
 }
 
+/// A thread card's height in rems: a line is 1.25, the padding 1.
+fn card_height(lines: u8, tall: bool) -> f32 {
+    1.0 + 1.25 * f32::from(lines.max(1)) + if tall { 1.0 } else { 0.0 }
+}
+
 /// Where a thread sorts in the sidebar: pinned threads as arranged, then
-/// every thread by the order Settings › Threads chose.
+/// every thread by the order Settings › Threads chose. Arranged by hand,
+/// threads not yet arranged come first, newest first, so a new thread
+/// lands on top.
 fn thread_sort_key(thread: &Thread, sort: ThreadSort, lifecycle: &ThreadsState) -> (usize, usize, std::cmp::Reverse<u64>, ThreadId) {
     let pinned = if thread.pinned { lifecycle.rank(ThreadList::Pinned, thread.id).unwrap_or(usize::MAX - 1) } else { usize::MAX };
     let (arranged, time) = match sort {
         ThreadSort::Updated => (0, thread.updated_ms),
         ThreadSort::Created => (0, thread.created_ms),
-        ThreadSort::Manual => (lifecycle.rank(ThreadList::Active, thread.id).unwrap_or(usize::MAX), thread.created_ms),
+        ThreadSort::Manual => (lifecycle.rank(ThreadList::Active, thread.id).map_or(0, |r| r + 1), thread.created_ms),
     };
     (pinned, arranged, std::cmp::Reverse(time), thread.id)
+}
+
+/// When a thread last came back to the list: its latest return, or when it
+/// was made. With the Working section on, Recent lists the latest first.
+fn returned_at(thread: &Thread, lifecycle: &ThreadsState) -> u64 {
+    lifecycle.returned_ms(thread.id).unwrap_or(0).max(thread.created_ms)
+}
+
+/// What dropping a dragged thread on another section does to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropVerb {
+    Pin,
+    Unpin,
+    Settle,
+    BringBack,
+    Wake,
+}
+
+impl DropVerb {
+    fn label(self) -> &'static str {
+        match self {
+            DropVerb::Pin => "Pin",
+            DropVerb::Unpin => "Unpin",
+            DropVerb::Settle => "Settle",
+            DropVerb::BringBack => "Bring back",
+            DropVerb::Wake => "Wake",
+        }
+    }
+
+    fn icon(self) -> Lucide {
+        match self {
+            DropVerb::Pin => Lucide::Pin,
+            DropVerb::Unpin => Lucide::PinOff,
+            DropVerb::Settle => Lucide::ListChecks,
+            DropVerb::BringBack => Lucide::Undo2,
+            DropVerb::Wake => Lucide::Clock,
+        }
+    }
+
+    /// Triage (settle, bring back, wake) is allowed on a read-only
+    /// connection; pinning is not.
+    fn is_triage(self) -> bool {
+        matches!(self, DropVerb::Settle | DropVerb::BringBack | DropVerb::Wake)
+    }
+
+    /// What dropping `thread` in `to` does, when it changes more than its
+    /// place.
+    fn of(thread: &Thread, to: Section) -> Option<DropVerb> {
+        match to {
+            Section::Pinned if !thread.pinned => Some(DropVerb::Pin),
+            Section::Recent if thread.pinned => Some(DropVerb::Unpin),
+            Section::Recent if thread.settled_ms.is_some() => Some(DropVerb::BringBack),
+            Section::Recent if thread.snoozed_until.is_some() => Some(DropVerb::Wake),
+            Section::Settled if thread.settled_ms.is_none() => Some(DropVerb::Settle),
+            _ => None,
+        }
+    }
+
+    /// The change that puts `thread` in `to`.
+    fn patch(thread: &Thread, to: Section) -> ThreadPatch {
+        let mut patch = ThreadPatch::default();
+        match to {
+            Section::Settled => patch.settled = Some(true),
+            Section::Pinned | Section::Recent => {
+                let pin = to == Section::Pinned;
+                if thread.pinned != pin {
+                    patch.pinned = Some(pin);
+                }
+                if thread.settled_ms.is_some() {
+                    patch.settled = Some(false);
+                }
+                if thread.snoozed_until.is_some() {
+                    patch.snooze_until = Some(None);
+                }
+            }
+            _ => {}
+        }
+        patch
+    }
+}
+
+/// Where a dragged thread would land: before the row at `slot`, in
+/// `section`, which then lists `order`.
+#[derive(Clone, Debug, PartialEq)]
+struct DropTarget {
+    slot: usize,
+    section: Section,
+    order: Vec<ThreadId>,
+    verb: Option<DropVerb>,
+}
+
+/// A thread dragged through the list.
+struct ThreadDrag {
+    id: ThreadId,
+    target: Option<DropTarget>,
+}
+
+/// Dropping `dragged` before the row at `slot`: the section it lands in
+/// (the nearest header above the slot) and that section's threads in their
+/// new order. `None` above the first header.
+fn drop_plan(entries: &[Entry], dragged: ThreadId, slot: usize) -> Option<(Section, Vec<ThreadId>)> {
+    let from = entries.iter().position(|e| matches!(e, Entry::Thread { id, .. } if *id == dragged));
+    let mut moved: Vec<&Entry> = entries.iter().collect();
+    let mut slot = slot.min(entries.len());
+    if let Some(from) = from {
+        moved.remove(from);
+        if slot > from {
+            slot -= 1;
+        }
+    }
+    let header = moved[..slot].iter().rposition(|e| matches!(e, Entry::Section { .. }))?;
+    let Entry::Section { section, .. } = moved[header] else { return None };
+    let end = moved[header + 1..].iter().position(|e| matches!(e, Entry::Section { .. })).map_or(moved.len(), |n| header + 1 + n);
+    let mut order: Vec<ThreadId> = Vec::new();
+    for (ix, entry) in moved.iter().enumerate().take(end).skip(header + 1) {
+        if ix == slot {
+            order.push(dragged);
+        }
+        if let Entry::Thread { id, .. } = entry {
+            order.push(*id);
+        }
+    }
+    if !order.contains(&dragged) {
+        order.push(dragged);
+    }
+    Some((*section, order))
+}
+
+/// A quick action (Settle, Bring back, Wake) swept over a range of rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepAction {
+    Settle,
+    BringBack,
+    Wake,
+}
+
+impl SweepAction {
+    fn verb(self) -> DropVerb {
+        match self {
+            SweepAction::Settle => DropVerb::Settle,
+            SweepAction::BringBack => DropVerb::BringBack,
+            SweepAction::Wake => DropVerb::Wake,
+        }
+    }
+
+    /// Whether the action does something to `thread`.
+    fn applies(self, thread: &Thread) -> bool {
+        match self {
+            SweepAction::Settle => thread.settled_ms.is_none() && thread.snoozed_until.is_none(),
+            SweepAction::BringBack => thread.settled_ms.is_some(),
+            SweepAction::Wake => thread.snoozed_until.is_some() && thread.settled_ms.is_none(),
+        }
+    }
+}
+
+/// The payload of a sweep: dragged from a row's quick action.
+#[derive(Clone)]
+pub(crate) struct SweepDrag {
+    origin: ThreadId,
+    action: SweepAction,
+}
+
+/// What follows the pointer during a sweep: nothing (the rows show it).
+struct SweepPreview;
+
+impl Render for SweepPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// A sweep under way: from the row it started on to the row under the
+/// pointer.
+#[derive(Clone, Copy, Debug)]
+struct Sweep {
+    origin: ThreadId,
+    to: ThreadId,
+    action: SweepAction,
+}
+
+/// The rows a sweep covers: those between `origin` and `to` in list order
+/// that the action applies to.
+fn sweep_rows(order: &[ThreadId], origin: ThreadId, to: ThreadId, applies: impl Fn(ThreadId) -> bool) -> Vec<ThreadId> {
+    let (Some(a), Some(b)) = (order.iter().position(|t| *t == origin), order.iter().position(|t| *t == to)) else {
+        return Vec::new();
+    };
+    order[a.min(b)..=a.max(b)].iter().copied().filter(|t| applies(*t)).collect()
 }
 
 /// What a thread needs, in a few words, and the color that carries it.
@@ -370,6 +567,16 @@ pub struct Sidebar {
     key_menu: Option<(ThreadId, Entity<PopupMenu>, Subscription)>,
     /// The project filter's search field.
     filter_search: Entity<InputState>,
+    /// A thread dragged through the list, with where it would land.
+    drag: Option<ThreadDrag>,
+    /// A quick action swept over rows.
+    sweep: Option<Sweep>,
+    /// After a drop the list follows changes at once, though the pointer is
+    /// still over it, so the dropped row shows where it went.
+    follow_until: Option<Instant>,
+    /// When the last drag or sweep ended: the click its release makes on a
+    /// row or a button is not a click.
+    drag_ended: Option<Instant>,
     /// Ticks every second while a listed thread works (its working time).
     _ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -379,7 +586,7 @@ pub struct Sidebar {
 impl Sidebar {
     pub fn new(app: Entity<AppState>, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sub = cx.observe(&app, |this, _, cx| {
-            if this.hovered {
+            if this.hovered && !this.follow_until.is_some_and(|t| Instant::now() < t) {
                 this.stale = true;
             } else {
                 this.rebuild(cx);
@@ -455,6 +662,10 @@ impl Sidebar {
             renaming: None,
             key_menu: None,
             filter_search,
+            drag: None,
+            sweep: None,
+            follow_until: None,
+            drag_ended: None,
             _ticker: None,
             _subscriptions: vec![sub, search_sub, reply_sub, filter_sub, prefs_sub],
             _clock: clock,
@@ -525,6 +736,9 @@ impl Sidebar {
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let state = self.app.read(cx).state();
         let shown = prefs::get(cx).sidebar_projects.clone();
+        let working_on = prefs::get(cx).working_section;
+        let layout = crate::row_layout::RowLayout::resolve(&prefs::get(cx).row_layout);
+        let (lines_flat, lines_grouped) = (layout.visible_lines(true).len() as u8, layout.visible_lines(false).len() as u8);
         // Side chats belong to their thread's panel; the filter keeps the
         // chosen projects (0: threads without one).
         let lifecycle = &state.threads_state;
@@ -539,14 +753,14 @@ impl Sidebar {
         // New threads on top unless Settings › Threads says otherwise;
         // pinned threads in the order arranged.
         threads.sort_by_key(|t| thread_sort_key(t, prefs.thread_sort, lifecycle));
-        let tall = prefs.multiline_rows;
+        let tall = prefs.multiline_rows || layout.title_wraps();
 
         // Section changes: those rows fade in as they arrive.
         let now = Instant::now();
         let first_build = self.sections.is_empty();
         let mut arrived: HashMap<ThreadId, bool> = HashMap::new();
         for thread in &threads {
-            let section = Section::of(thread);
+            let section = Section::of(thread, working_on);
             match self.sections.insert(thread.id, section) {
                 Some(previous) if previous != section && !first_build => {
                     arrived.insert(thread.id, previous < section);
@@ -567,7 +781,7 @@ impl Sidebar {
                 search_score(query, t, project).map(|score| (score, t.id))
             });
             let hits = orbit_core::fuzzy::top(scored, 500);
-            entries.extend(hits.into_iter().map(|id| Entry::Thread { id, compact: false, project: true, tall }));
+            entries.extend(hits.into_iter().map(|id| Entry::Thread { id, compact: false, project: true, lines: lines_flat, tall }));
         } else if self.by_project {
             // Archived projects stay out of the sidebar (Settings › Projects).
             let mut groups: Vec<(Option<ProjectId>, String)> = state
@@ -599,20 +813,36 @@ impl Sidebar {
                     // Pinned first; the rest keep the order sorted above.
                     let mut in_group = in_group;
                     in_group.sort_by_key(|t| !t.pinned);
-                    entries.extend(in_group.iter().map(|t| Entry::Thread { id: t.id, compact: false, project: false, tall }));
+                    entries.extend(
+                        in_group.iter().map(|t| Entry::Thread { id: t.id, compact: false, project: false, lines: lines_grouped, tall }),
+                    );
                 }
             }
         } else {
             for section in [Section::Pinned, Section::NeedsYou, Section::Working, Section::Recent, Section::Snoozed, Section::Settled] {
-                let in_section: Vec<&&Thread> = threads.iter().filter(|t| Section::of(t) == section).collect();
-                if in_section.is_empty() {
+                let mut in_section: Vec<&&Thread> = threads.iter().filter(|t| Section::of(t, working_on) == section).collect();
+                // While a thread is dragged, the sections it can go to show
+                // even when empty, so it can be pinned, unpinned or settled.
+                let drop_zone = self.drag.is_some() && matches!(section, Section::Pinned | Section::Recent | Section::Settled);
+                if in_section.is_empty() && !drop_zone {
                     continue;
+                }
+                // With the Working section on, a thread that comes back from
+                // work (or from Settled, or wakes) goes to the top of Recent.
+                if section == Section::Recent && working_on {
+                    in_section.sort_by_key(|t| (std::cmp::Reverse(returned_at(t, lifecycle)), t.id));
                 }
                 let open = self.is_open(section);
                 entries.push(Entry::Section { section, count: in_section.len(), open });
                 if open {
                     let compact = matches!(section, Section::Snoozed | Section::Settled);
-                    entries.extend(in_section.iter().map(|t| Entry::Thread { id: t.id, compact, project: true, tall: tall && !compact }));
+                    entries.extend(in_section.iter().map(|t| Entry::Thread {
+                        id: t.id,
+                        compact,
+                        project: true,
+                        lines: if compact { 1 } else { lines_flat },
+                        tall: tall && !compact,
+                    }));
                 }
             }
         }
@@ -845,6 +1075,9 @@ impl Sidebar {
 
     /// A click on a thread row, by its modifiers.
     fn click_thread(&mut self, id: ThreadId, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.just_dragged() {
+            return;
+        }
         let m = event.modifiers();
         let command = if cfg!(target_os = "macos") { m.platform } else { m.control };
         let order = self.thread_order(cx);
@@ -870,6 +1103,240 @@ impl Sidebar {
                 self.navigate(Route::Thread(id), window, cx);
             }
         }
+    }
+
+    // ── Drag and drop ────────────────────────────────────────────────────
+
+    /// Rows can be arranged by dragging: grouped by status, not searching.
+    fn can_arrange(&self) -> bool {
+        !self.by_project && self.query.is_empty()
+    }
+
+    /// A thread row started moving with the pointer: the sections it can
+    /// go to show (even empty), and Escape cancels.
+    fn start_drag(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_arrange() {
+            return;
+        }
+        self.drag = Some(ThreadDrag { id, target: None });
+        self.rebuild(cx);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The dragged thread is over the row at `ix`; `below` when over its
+    /// lower half. A header takes it into its section, at the top.
+    fn drag_over_row(&mut self, ix: usize, below: bool, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.as_ref() else { return };
+        let slot = match self.entries.get(ix) {
+            Some(Entry::Section { .. }) => ix + 1,
+            Some(Entry::Thread { .. }) => ix + usize::from(below),
+            _ => return,
+        };
+        let target = self.drop_target(drag.id, slot, cx);
+        if let Some(drag) = self.drag.as_mut()
+            && drag.target != target
+        {
+            drag.target = target;
+            cx.notify();
+        }
+    }
+
+    /// Where dropping `id` before the row at `slot` lands, if anywhere: a
+    /// section it can go to, where it changes something (its section or,
+    /// where the order is kept by hand, its place).
+    fn drop_target(&self, id: ThreadId, slot: usize, cx: &App) -> Option<DropTarget> {
+        let state = self.app.read(cx).state();
+        let thread = state.threads.get(&id)?;
+        let (section, order) = drop_plan(&self.entries, id, slot)?;
+        if !matches!(section, Section::Pinned | Section::Recent | Section::Settled) {
+            return None;
+        }
+        let verb = DropVerb::of(thread, section);
+        let read_only = self.app.read(cx).read_only();
+        if read_only && !verb.is_some_and(DropVerb::is_triage) {
+            return None;
+        }
+        // Pinned threads keep the order they are given; Recent does while
+        // the Working section is off (with it on, Recent lists returns).
+        let arranges = match section {
+            Section::Pinned => !read_only,
+            Section::Recent => !read_only && !prefs::get(cx).working_section,
+            _ => false,
+        };
+        let here = self.entries.iter().position(|e| e.key() == RowKey::Thread(id));
+        let current: Vec<ThreadId> = here
+            .and_then(|ix| drop_plan(&self.entries, id, ix))
+            .filter(|(s, _)| *s == section)
+            .map(|(_, o)| o)
+            .unwrap_or_default();
+        let moves = arranges && order != current;
+        (verb.is_some() || moves).then_some(DropTarget { slot, section, order, verb })
+    }
+
+    /// The thread was let go over the list: it takes its new section and
+    /// place.
+    fn drop_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ThreadDrag { id, target: Some(target) }) = self.drag.take() else {
+            self.end_drag(cx);
+            return;
+        };
+        let Some(thread) = self.app.read(cx).state().threads.get(&id).cloned() else {
+            self.end_drag(cx);
+            return;
+        };
+        let patch = DropVerb::patch(&thread, target.section);
+        match target.verb {
+            // Unpinning and settling leave an undo notice, as from the menu.
+            Some(verb @ (DropVerb::Unpin | DropVerb::Settle)) => {
+                let past = if verb == DropVerb::Unpin { "Unpinned" } else { "Settled" };
+                undo::patch_with_undo(&self.app, std::slice::from_ref(&thread), patch, past, None, window, cx);
+            }
+            Some(_) => self.app.update(cx, |app, cx| app.run(Command::UpdateThread { id, patch }, window, cx)),
+            None => {}
+        }
+        let read_only = self.app.read(cx).read_only();
+        let list = match target.section {
+            Section::Pinned if !read_only => Some(ThreadList::Pinned),
+            Section::Recent if !read_only && !prefs::get(cx).working_section => Some(ThreadList::Active),
+            _ => None,
+        };
+        if let Some(list) = list {
+            let command = Command::Threads(ThreadsCommand::Reorder { list, order: target.order });
+            self.app.update(cx, |app, cx| app.run(command, window, cx));
+            // Recent keeps the order it is given from now on.
+            let prefs = self.app.read(cx).state().threads_state.prefs.clone();
+            if list == ThreadList::Active && prefs.thread_sort != ThreadSort::Manual {
+                let next = ThreadPrefs { thread_sort: ThreadSort::Manual, ..prefs };
+                let command = Command::Threads(ThreadsCommand::SetPrefs(Box::new(next)));
+                self.app.update(cx, |app, cx| app.run(command, window, cx));
+            }
+        }
+        self.follow_until = Some(Instant::now() + Duration::from_secs(2));
+        self.end_drag(cx);
+    }
+
+    /// The drag ended or was cancelled: the empty sections go again.
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        self.drag_ended = Some(Instant::now());
+        self.drag = None;
+        self.sweep = None;
+        self.rebuild(cx);
+        cx.notify();
+    }
+
+    /// A drag or sweep just ended: its release is not a click.
+    fn just_dragged(&self) -> bool {
+        self.drag_ended.is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+    }
+
+    /// Escape during a drag or a sweep: nothing happens.
+    fn cancel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.drag.is_none() && self.sweep.is_none() {
+            return false;
+        }
+        cx.stop_active_drag(window);
+        self.end_drag(cx);
+        true
+    }
+
+    /// A row's quick action was dragged: the sweep starts on its row.
+    fn start_sweep(&mut self, origin: ThreadId, action: SweepAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.sweep = Some(Sweep { origin, to: origin, action });
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn sweep_over(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        if let Some(sweep) = self.sweep.as_mut()
+            && sweep.to != id
+        {
+            sweep.to = id;
+            cx.notify();
+        }
+    }
+
+    /// The rows the sweep under way covers.
+    fn swept(&self, cx: &App) -> Vec<ThreadId> {
+        let Some(sweep) = self.sweep else { return Vec::new() };
+        let state = self.app.read(cx).state();
+        let order = self.thread_order(cx);
+        sweep_rows(&order, sweep.origin, sweep.to, |id| state.threads.get(&id).is_some_and(|t| sweep.action.applies(t)))
+    }
+
+    /// The sweep was let go over the list: its action applies to every row
+    /// it covers, with one undo notice for settling.
+    fn finish_sweep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.swept(cx);
+        let Some(sweep) = self.sweep.take() else { return };
+        let state = self.app.read(cx).state();
+        let threads: Vec<Thread> = rows.iter().filter_map(|id| state.threads.get(id).cloned()).collect();
+        match sweep.action {
+            SweepAction::Settle => {
+                let patch = ThreadPatch { settled: Some(true), ..Default::default() };
+                undo::patch_with_undo(&self.app, &threads, patch, "Settled", None, window, cx)
+            }
+            action => {
+                let patch = match action {
+                    SweepAction::BringBack => ThreadPatch { settled: Some(false), ..Default::default() },
+                    _ => ThreadPatch { snooze_until: Some(None), ..Default::default() },
+                };
+                for thread in &threads {
+                    let patch = patch.clone();
+                    self.app.update(cx, |app, cx| app.run(Command::UpdateThread { id: thread.id, patch }, window, cx));
+                }
+            }
+        }
+        self.follow_until = Some(Instant::now() + Duration::from_secs(2));
+        self.end_drag(cx);
+    }
+
+    /// Files from the computer dropped on a thread's row: the thread opens
+    /// and they attach to its composer.
+    fn drop_files(&mut self, id: ThreadId, paths: Vec<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection = Selection::default();
+        let _ = self.workspace.update(cx, |ws, cx| {
+            ws.navigate(Route::Thread(id), window, cx);
+            if let Some(view) = ws.current_thread_view().cloned() {
+                let composer = view.read(cx).composer().clone();
+                window.defer(cx, move |window, cx| composer.update(cx, |composer, cx| composer.drop_paths(paths, window, cx)));
+            }
+        });
+    }
+
+    /// Shows the thread `id` in the list: opens its closed section or
+    /// project and scrolls its row into view (opened from the palette, a
+    /// link, a notification). Search results are left as they are.
+    pub fn reveal(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        if !self.query.is_empty() {
+            return;
+        }
+        let Some(thread) = self.app.read(cx).state().threads.get(&id).cloned() else { return };
+        if thread.archived || thread.side {
+            return;
+        }
+        let mut changed = false;
+        if self.by_project {
+            changed |= self.closed_projects.remove(&thread.project);
+        } else {
+            let section = Section::of(&thread, prefs::get(cx).working_section);
+            if !self.is_open(section) {
+                if section.open_by_default() {
+                    self.closed_sections.remove(&section);
+                } else {
+                    self.opened_shelves.insert(section);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild(cx);
+            self.save_layout(cx);
+        }
+        if let Some(ix) = self.entries.iter().position(|e| e.key() == RowKey::Thread(id)) {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+        cx.notify();
     }
 
     // ── Bulk actions ─────────────────────────────────────────────────────
@@ -1320,6 +1787,9 @@ impl Sidebar {
         let tiles: Vec<ThreadId> = self.workspace.upgrade().map(|ws| ws.read(cx).tiles().to_vec()).unwrap_or_default();
         let now = now_ms();
         let order = if self.jump_held { self.thread_order(cx) } else { Vec::new() };
+        let swept = self.swept(cx);
+        let layout = crate::row_layout::RowLayout::resolve(&prefs::get(cx).row_layout);
+        let drop_section = self.drag.as_ref().and_then(|d| d.target.as_ref()).map(|t| (t.section, t.verb));
         let mut out = Vec::with_capacity(range.len());
         for ix in range {
             let Some(entry) = self.entries.get(ix).cloned() else { continue };
@@ -1343,6 +1813,14 @@ impl Sidebar {
                         .cursor_default()
                         .hover(|s| s.text_color(theme.sidebar_foreground))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_section(section, cx)))
+                        // A dragged thread over a header goes to the top of
+                        // its section (into a closed shelf too).
+                        .on_drag_move::<crate::composer::DraggedThread>(cx.listener(move |this, event: &DragMoveEvent<crate::composer::DraggedThread>, _, cx| {
+                            if event.bounds.contains(&event.event.position) {
+                                this.drag_over_row(ix, false, cx);
+                            }
+                        }))
+                        .when(drop_section.is_some_and(|(s, _)| s == section), |el| el.bg(theme.drop_target).text_color(theme.sidebar_foreground))
                         .child(div().flex_1().child(section.label()))
                         .child(count.to_string())
                         .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall())
@@ -1446,7 +1924,7 @@ impl Sidebar {
                     }
                 }
                 Entry::Draft => self.render_draft_row(&key, &theme, weak.clone(), cx),
-                Entry::Thread { id, compact, project: project_line, tall } => {
+                Entry::Thread { id, compact, project: project_line, tall, .. } => {
                     let Some(thread) = state.threads.get(&id) else {
                         out.push(div().h(rems(entry.height())).into_any_element());
                         continue;
@@ -1469,6 +1947,12 @@ impl Sidebar {
                     let menu_thread = thread.clone();
                     let age = format::relative_time(thread.updated_ms, now);
                     let group = SharedString::from(format!("thread-row-{}", id.0));
+                    // Seen and idle (or busy without needing you), the row
+                    // steps back; hover and focus bring it forward.
+                    let recedes = !open && !picked && !thread.woke && matches!(attention, Attention::Idle | Attention::Working);
+                    // Covered by a sweep: the row shows what will happen to it.
+                    let swept_verb = swept.contains(&id).then(|| self.sweep.map(|s| s.action.verb())).flatten();
+                    let dragged = self.drag.as_ref().is_some_and(|d| d.id == id);
                     // While the jump modifier is held, the first nine rows
                     // show the keys that open them.
                     let keycap = self
@@ -1480,38 +1964,83 @@ impl Sidebar {
                     // On hover the age gives way to the one-click way out of
                     // the list: Wake a snoozed thread, bring back a settled
                     // one, settle the rest (also in the menu and mod-shift-s).
-                    let (quick_label, quick_icon, quick_patch, quick_verb) = if thread.snoozed_until.is_some() {
-                        ("Wake now", Icon::new(Lucide::Clock), ThreadPatch { snooze_until: Some(None), ..Default::default() }, None)
+                    // Dragged up or down, it sweeps over a range of rows.
+                    let (quick_label, quick_icon, quick_patch, quick_verb, sweep_action) = if thread.snoozed_until.is_some() {
+                        ("Wake now", Icon::new(Lucide::Clock), ThreadPatch { snooze_until: Some(None), ..Default::default() }, None, SweepAction::Wake)
                     } else if settled {
-                        ("Bring back", Icon::new(Lucide::Undo2), ThreadPatch { settled: Some(false), ..Default::default() }, None)
+                        ("Bring back", Icon::new(Lucide::Undo2), ThreadPatch { settled: Some(false), ..Default::default() }, None, SweepAction::BringBack)
                     } else {
-                        ("Settle", Icon::new(Lucide::ListChecks), ThreadPatch { settled: Some(true), ..Default::default() }, Some("Settled"))
+                        (
+                            "Settle",
+                            Icon::new(Lucide::ListChecks),
+                            ThreadPatch { settled: Some(true), ..Default::default() },
+                            Some("Settled"),
+                            SweepAction::Settle,
+                        )
                     };
                     let quick = {
-                        let (app, thread) = (self.app.clone(), thread.clone());
-                        Button::new(("quick", id.0)).ghost().xsmall().icon(quick_icon).tooltip(quick_label).on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            match quick_verb {
-                                Some(verb) => undo::patch_with_undo(&app, std::slice::from_ref(&thread), quick_patch.clone(), verb, None, window, cx),
-                                None => {
-                                    let patch = quick_patch.clone();
-                                    app.update(cx, |app, cx| app.run(Command::UpdateThread { id, patch }, window, cx));
+                        let (app, thread, this) = (self.app.clone(), thread.clone(), cx.weak_entity());
+                        let button = Button::new(("quick", id.0))
+                            .ghost()
+                            .xsmall()
+                            .icon(quick_icon)
+                            .tooltip(format!("{quick_label} (drag over rows for several)"))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                if this.upgrade().is_some_and(|s| s.read(cx).just_dragged()) {
+                                    return;
                                 }
-                            }
-                        })
+                                match quick_verb {
+                                    Some(verb) => {
+                                        undo::patch_with_undo(&app, std::slice::from_ref(&thread), quick_patch.clone(), verb, None, window, cx)
+                                    }
+                                    None => {
+                                        let patch = quick_patch.clone();
+                                        app.update(cx, |app, cx| app.run(Command::UpdateThread { id, patch }, window, cx));
+                                    }
+                                }
+                            });
+                        let this = cx.weak_entity();
+                        div().id(("quick-sweep", id.0)).child(button).on_drag(
+                            SweepDrag { origin: id, action: sweep_action },
+                            move |drag: &SweepDrag, _, window, cx| {
+                                let (origin, action) = (drag.origin, drag.action);
+                                let _ = this.update(cx, |this, cx| this.start_sweep(origin, action, window, cx));
+                                cx.new(|_| SweepPreview)
+                            },
+                        )
+                    };
+                    let verb_badge = |verb: DropVerb| {
+                        h_flex()
+                            .flex_none()
+                            .h_5()
+                            .px_1p5()
+                            .gap_1()
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(theme.primary.opacity(0.4))
+                            .bg(theme.primary.opacity(0.1))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary)
+                            .child(Icon::new(verb.icon()).xsmall())
+                            .child(verb.label())
                     };
                     let trailing = {
                         let at_rest = match keycap {
                             Some(kbd) => kbd.into_any_element(),
                             None => div().text_xs().text_color(theme.muted_foreground).child(age.clone()).into_any_element(),
                         };
-                        h_flex()
-                            .flex_none()
-                            .relative()
-                            .h_5()
-                            .justify_end()
-                            .child(div().group_hover(group.clone(), |s| s.invisible()).child(at_rest))
-                            .child(div().absolute().right(rems(-0.25)).top_0().invisible().group_hover(group.clone(), |s| s.visible()).child(quick))
+                        match swept_verb {
+                            Some(verb) => h_flex().flex_none().h_5().justify_end().child(verb_badge(verb)),
+                            None => h_flex()
+                                .flex_none()
+                                .relative()
+                                .h_5()
+                                .justify_end()
+                                .child(div().group_hover(group.clone(), |s| s.invisible()).child(at_rest))
+                                .child(div().absolute().right(rems(-0.25)).top_0().invisible().group_hover(group.clone(), |s| s.visible()).child(quick)),
+                        }
                     };
                     let open_row = {
                         let this = cx.weak_entity();
@@ -1543,7 +2072,12 @@ impl Sidebar {
                             .when(!tall, |el| el.truncate())
                             .when(!compact, |el| {
                                 let strong = attention == Attention::Unread || attention == Attention::Waiting;
-                                el.text_sm().font_weight(if strong { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                let weight = match (strong, recedes) {
+                                    (true, _) => FontWeight::SEMIBOLD,
+                                    (false, true) => FontWeight::NORMAL,
+                                    (false, false) => FontWeight::MEDIUM,
+                                };
+                                el.text_sm().font_weight(weight)
                             })
                             .when(settled && !open, |el| el.text_color(theme.muted_foreground))
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -1571,13 +2105,38 @@ impl Sidebar {
                                 .text_color(theme.sidebar_accent_foreground)
                         })
                         .when(picked && !open, |el| el.bg(theme.primary.opacity(0.12)))
+                        .when(swept_verb.is_some() && !open, |el| el.bg(theme.primary.opacity(0.08)))
                         .when(!open && !picked, |el| el.hover(|s| s.bg(theme.sidebar_accent.opacity(0.55))))
+                        .when(recedes, |el| el.opacity(0.72).hover(|s| s.opacity(1.)))
+                        .when(dragged, |el| el.opacity(0.45))
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| this.click_thread(id, event, window, cx)))
-                        // Dropped on a composer, the thread comes along as context.
-                        .on_drag(
-                            crate::composer::DraggedThread { id, title: drag_title },
-                            |dragged: &crate::composer::DraggedThread, _, _, cx| dragged.preview(cx),
-                        )
+                        // Dragged within the list it moves (and pins, unpins,
+                        // settles or wakes across sections); dropped on a
+                        // composer, the thread comes along as context.
+                        .on_drag(crate::composer::DraggedThread { id, title: drag_title }, {
+                            let this = cx.weak_entity();
+                            move |dragged: &crate::composer::DraggedThread, _, window, cx| {
+                                let _ = this.update(cx, |this, cx| this.start_drag(id, window, cx));
+                                dragged.preview(cx)
+                            }
+                        })
+                        .on_drag_move::<crate::composer::DraggedThread>(cx.listener(move |this, event: &DragMoveEvent<crate::composer::DraggedThread>, _, cx| {
+                            if event.bounds.contains(&event.event.position) {
+                                let below = event.event.position.y > event.bounds.center().y;
+                                this.drag_over_row(ix, below, cx);
+                            }
+                        }))
+                        .on_drag_move::<SweepDrag>(cx.listener(move |this, event: &DragMoveEvent<SweepDrag>, _, cx| {
+                            if event.bounds.contains(&event.event.position) {
+                                this.sweep_over(id, cx);
+                            }
+                        }))
+                        // Files from the computer attach to this thread's
+                        // composer, which opens.
+                        .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target).border_color(cx.theme().drag_border))
+                        .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                            this.drop_files(id, paths.paths().to_vec(), window, cx)
+                        }))
                         .on_mouse_down(
                             MouseButton::Middle,
                             cx.listener(move |this, _, window, cx| {
@@ -1598,8 +2157,6 @@ impl Sidebar {
                     } else {
                         let (status, status_color) = status_line(thread, state, &theme, now);
                         let live = state.live.get(&id);
-                        // Trailing marks: its pull request and issues, agents
-                        // in its terminals and in the background.
                         let pr = thread.links.iter().find(|l| l.kind == LinkKind::PullRequest).map(|l| l.key.clone());
                         let issues: Vec<String> = thread.links.iter().filter(|l| l.kind == LinkKind::Issue).map(|l| l.key.clone()).collect();
                         let tags = state.threads_state.tags(id).to_vec();
@@ -1612,87 +2169,120 @@ impl Sidebar {
                                 .text_color(theme.muted_foreground)
                                 .child(Icon::new(icon).xsmall())
                                 .children(text)
+                                .into_any_element()
                         };
-                        let (top_trailing, title_trailing) = if project_line { (Some(trailing), None) } else { (None, Some(trailing)) };
-                        base.child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                // Where it lives, and when it last moved.
-                                .when(project_line, |el| {
-                                    el.child(
+                        // A mark with its name, or only its icon and the
+                        // name in a tooltip (the compact form).
+                        let named = |icon: Lucide, name: String, compact: bool, key: &'static str| {
+                            if compact {
+                                div()
+                                    .id((key, id.0))
+                                    .flex_none()
+                                    .text_color(theme.muted_foreground)
+                                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx))
+                                    .child(Icon::new(icon).xsmall())
+                                    .into_any_element()
+                            } else {
+                                h_flex()
+                                    .min_w_0()
+                                    .flex_shrink(1.)
+                                    .gap_0p5()
+                                    .text_color(theme.muted_foreground)
+                                    .child(Icon::new(icon).xsmall().flex_none())
+                                    .child(div().min_w_0().truncate().child(name))
+                                    .into_any_element()
+                            }
+                        };
+                        let host = self.app.read(cx).active_entry().label();
+                        let mut title_el = Some(title_el);
+                        let mut trailing = Some(trailing.into_any_element());
+                        let lines = layout.visible_lines(project_line);
+                        let has_time = lines.iter().flatten().any(|t| t.item == RowItem::Time);
+                        let mut drawn = Vec::with_capacity(lines.len());
+                        for line in lines {
+                            let has_title = line.iter().any(|t| t.item == RowItem::Title);
+                            let mut row_line = h_flex().gap_1p5().min_w_0();
+                            row_line = if has_title { row_line } else { row_line.text_xs().text_color(theme.muted_foreground) };
+                            for token in line {
+                                let compact_form = token.form == Some(RowForm::Compact);
+                                let el: Option<AnyElement> = match token.item {
+                                    RowItem::Title => {
+                                        let marks = h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1p5()
+                                            .children(title_el.take())
+                                            .when(tiled, |el| el.child(Icon::new(Lucide::LayoutGrid).xsmall().text_color(theme.muted_foreground)))
+                                            .when(has_draft, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(("draft", id.0))
+                                                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Unsent draft").build(window, cx))
+                                                        .child(Icon::new(Lucide::Pencil).xsmall().text_color(theme.muted_foreground)),
+                                                )
+                                            })
+                                            .when(thread.pinned, |el| el.child(Icon::new(Lucide::Pin).xsmall().text_color(theme.muted_foreground)));
+                                        Some(marks.into_any_element())
+                                    }
+                                    RowItem::ProjectIcon => Some(ui::Monogram::new(mark_name.clone(), mark_seed).small().into_any_element()),
+                                    RowItem::ProjectName => {
+                                        Some(div().min_w_0().flex_shrink(1.).truncate().text_xs().text_color(theme.muted_foreground).child(mark_name.clone()).into_any_element())
+                                    }
+                                    RowItem::Host => Some(named(Lucide::Monitor, host.clone(), compact_form, "row-host")),
+                                    RowItem::Branch => thread.workspace.branch.clone().map(|branch| {
+                                        let icon = if thread.workspace.worktree.is_some() { Lucide::FolderTree } else { Lucide::GitBranch };
+                                        named(icon, branch, compact_form, "row-branch")
+                                    }),
+                                    RowItem::Terminals => (terminal_agents > 0).then(|| mark(Lucide::SquareTerminal, None)),
+                                    RowItem::PullRequest => pr.clone().map(|key| mark(Lucide::GitPullRequest, Some(key))),
+                                    RowItem::Issues => (!issues.is_empty()).then(|| {
+                                        let text = if issues.len() == 1 { issues[0].clone() } else { issues.len().to_string() };
+                                        mark(Lucide::CircleDot, Some(text))
+                                    }),
+                                    RowItem::Provider => Some(
+                                        h_flex().flex_none().size_4().justify_center().child(ui::provider_icon(thread.config.provider, cx).xsmall()).into_any_element(),
+                                    ),
+                                    RowItem::Subagents => (background > 0).then(|| mark(Lucide::Bot, Some(background.to_string()))),
+                                    RowItem::Time => trailing.take(),
+                                    RowItem::Status => Some(
                                         h_flex()
+                                            .flex_1()
+                                            .min_w_0()
                                             .gap_1p5()
                                             .text_xs()
+                                            .child(div().flex_1().min_w_0().truncate().text_color(status_color).child(status.clone()))
+                                            .when(thread.woke, |el| {
+                                                el.child(
+                                                    div().px_1().rounded_sm().bg(theme.primary.opacity(0.15)).text_color(theme.primary).child("Woke"),
+                                                )
+                                            })
+                                            .into_any_element(),
+                                    ),
+                                    RowItem::Tags => (!tags.is_empty()).then(|| {
+                                        h_flex()
+                                            .flex_none()
+                                            .gap_1()
                                             .text_color(theme.muted_foreground)
-                                            .child(ui::Monogram::new(mark_name.clone(), mark_seed).small())
-                                            .child(div().flex_1().min_w_0().truncate().child(mark_name))
-                                            .children(top_trailing),
-                                    )
-                                })
-                                // What it is, and its state in a fixed trailing slot.
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .child(title_el)
-                                        .when(tiled, |el| {
-                                            el.child(Icon::new(Lucide::LayoutGrid).xsmall().text_color(theme.muted_foreground))
-                                        })
-                                        .when(has_draft, |el| {
-                                            el.child(
-                                                div()
-                                                    .id(("draft", id.0))
-                                                    .tooltip(|window, cx| {
-                                                        gpui_kit::component::tooltip::Tooltip::new("Unsent draft").build(window, cx)
-                                                    })
-                                                    .child(Icon::new(Lucide::Pencil).xsmall().text_color(theme.muted_foreground)),
-                                            )
-                                        })
-                                        .when(thread.pinned, |el| {
-                                            el.child(Icon::new(Lucide::Pin).xsmall().text_color(theme.muted_foreground))
-                                        })
-                                        .children(title_trailing)
-                                        .child(StatusGlyph::new(("glyph", id.0), thread, state)),
-                                )
-                                // Who is working on it, and what it needs.
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .text_xs()
-                                        .child(
-                                            h_flex()
-                                                .flex_none()
-                                                .size_4()
-                                                .justify_center()
-                                                .child(ui::provider_icon(thread.config.provider, cx).xsmall()),
-                                        )
-                                        .child(div().flex_1().min_w_0().truncate().text_color(status_color).child(status))
-                                        .when(thread.woke, |el| {
-                                            el.child(
-                                                div()
-                                                    .px_1()
-                                                    .rounded_sm()
-                                                    .bg(theme.primary.opacity(0.15))
-                                                    .text_color(theme.primary)
-                                                    .child("Woke"),
-                                            )
-                                        })
-                                        .when_some(pr, |el, key| el.child(mark(Lucide::GitPullRequest, Some(key))))
-                                        .when(!issues.is_empty(), |el| {
-                                            let text = if issues.len() == 1 { issues[0].clone() } else { issues.len().to_string() };
-                                            el.child(mark(Lucide::CircleDot, Some(text)))
-                                        })
-                                        .children(tags.into_iter().take(2).map(|tag| {
-                                            div().flex_none().text_color(theme.muted_foreground).child(format!("#{tag}"))
-                                        }))
-                                        .when(terminal_agents > 0, |el| el.child(mark(Lucide::SquareTerminal, None)))
-                                        .when(background > 0, |el| el.child(mark(Lucide::Bot, Some(background.to_string())))),
-                                ),
-                        )
+                                            .children(tags.iter().take(2).map(|tag| format!("#{tag}")))
+                                            .into_any_element()
+                                    }),
+                                    RowItem::Spacer => Some(div().flex_1().into_any_element()),
+                                };
+                                row_line = row_line.children(el);
+                            }
+                            if has_title {
+                                // Hidden time: the quick action still shows on hover.
+                                if !has_time && let Some(trailing) = trailing.take() {
+                                    row_line = row_line.child(trailing);
+                                }
+                                row_line = row_line.child(StatusGlyph::new(("glyph", id.0), thread, state));
+                            }
+                            drawn.push(row_line);
+                        }
+                        base.child(v_flex().flex_1().min_w_0().gap_1().children(drawn))
                     };
                     let row = row.into_any_element();
-                    if compact {
+                    if compact || self.drag.is_some() || self.sweep.is_some() {
                         row
                     } else {
                         let this = cx.weak_entity();
@@ -1717,7 +2307,44 @@ impl Sidebar {
                     }
                 }
             };
-            let slot = div().px_2().when(card, |el| el.py(rems(CARD_GAP / 2.))).child(el);
+            // Where a dragged thread would land: a line between rows, with
+            // what the drop does.
+            let target = self.drag.as_ref().and_then(|d| d.target.as_ref());
+            let line_here = target.filter(|t| t.slot == ix || (t.slot == ix + 1 && ix + 1 == self.entries.len()));
+            let slot = div()
+                .px_2()
+                .when(card, |el| el.py(rems(CARD_GAP / 2.)))
+                .child(el)
+                .when_some(line_here, |el, target| {
+                    let at_end = target.slot != ix;
+                    let line = div()
+                        .absolute()
+                        .left_2()
+                        .right_2()
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(theme.primary)
+                        .map(|l| if at_end { l.bottom(px(-1.)) } else { l.top(px(-1.)) });
+                    el.relative().child(line).when_some(target.verb, |el, verb| {
+                        let badge = h_flex()
+                            .absolute()
+                            .right_3()
+                            .map(|b| if at_end { b.bottom(px(-10.)) } else { b.top(px(-10.)) })
+                            .h_5()
+                            .px_1p5()
+                            .gap_1()
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(theme.primary.opacity(0.4))
+                            .bg(theme.popover)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary)
+                            .child(Icon::new(verb.icon()).xsmall())
+                            .child(verb.label());
+                        el.child(badge)
+                    })
+                });
             out.push(match self.moves.get(&key).copied().filter(|m| m.at.elapsed() < MOVE_DURATION) {
                 // With motion reduced, `animate` draws the row where it is.
                 Some(mv) => {
@@ -1882,6 +2509,10 @@ pub struct NewThreadIn {
 
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A drag let go outside the list (or cancelled) leaves nothing behind.
+        if (self.drag.is_some() || self.sweep.is_some()) && !cx.has_active_drag() {
+            self.end_drag(cx);
+        }
         let theme = cx.theme().clone();
         let state = self.app.read(cx).state();
         let waiting = crate::inbox::InboxView::waiting(state);
@@ -1956,6 +2587,12 @@ impl Render for Sidebar {
             .on_action(cx.listener(|this, _: &NextRow, window, cx| this.step_row(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousRow, window, cx| this.step_row(-1, window, cx)))
             .on_action(cx.listener(|this, _: &ShowRowMenu, window, cx| this.show_row_menu(window, cx)))
+            // Escape cancels a drag or a sweep.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.cancel_drag(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             // F2 on a row renames it in place; elsewhere the shell's dialog.
             .on_action(cx.listener(|this, _: &RenameThread, window, cx| match this.focused_thread(window) {
                 Some(id) => this.start_rename(id, window, cx),
@@ -2102,6 +2739,8 @@ impl Render for Sidebar {
                     .flex_1()
                     .min_h_0()
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_hovered(*hovered, cx)))
+                    .on_drop(cx.listener(|this, _: &crate::composer::DraggedThread, window, cx| this.drop_thread(window, cx)))
+                    .on_drop(cx.listener(|this, _: &SweepDrag, window, cx| this.finish_sweep(window, cx)))
                     .child(
                         v_virtual_list(cx.entity(), "sidebar-entries", sizes, |this, range, window, cx| {
                             this.render_entries(range, window, cx)
@@ -2194,6 +2833,91 @@ mod tests {
         assert_eq!(sel.anchor, Some(ids[1]), "T3's bug left the anchor on the unselected row");
         sel.select_range(&ids, None, ids[2]);
         assert_eq!(sel.ids, ids[1..=2].to_vec());
+    }
+
+    fn row(id: ThreadId) -> super::Entry {
+        super::Entry::Thread { id, compact: false, project: true, lines: 3, tall: false }
+    }
+
+    fn header(section: super::Section) -> super::Entry {
+        super::Entry::Section { section, count: 0, open: true }
+    }
+
+    #[test]
+    fn a_drop_lands_in_the_section_above_it_in_its_new_place() {
+        use super::{Section, drop_plan};
+        let ids: Vec<ThreadId> = (0..4).map(|_| ThreadId::new()).collect();
+        // Pinned: a, b · Recent: c, d
+        let entries = vec![header(Section::Pinned), row(ids[0]), row(ids[1]), header(Section::Recent), row(ids[2]), row(ids[3])];
+        // d to the top of Pinned (before a).
+        assert_eq!(drop_plan(&entries, ids[3], 1), Some((Section::Pinned, vec![ids[3], ids[0], ids[1]])));
+        // a below b: still Pinned, now second.
+        assert_eq!(drop_plan(&entries, ids[0], 3), Some((Section::Pinned, vec![ids[1], ids[0]])));
+        // a to the end of the list: last in Recent.
+        assert_eq!(drop_plan(&entries, ids[0], 6), Some((Section::Recent, vec![ids[2], ids[3], ids[0]])));
+        // Onto the Recent header's slot (right after it): first in Recent.
+        assert_eq!(drop_plan(&entries, ids[1], 4), Some((Section::Recent, vec![ids[1], ids[2], ids[3]])));
+        // Above every header: nowhere.
+        assert_eq!(drop_plan(&entries, ids[2], 0), None);
+        // An empty section shown while dragging takes it alone.
+        let entries = vec![header(Section::Recent), row(ids[2]), header(Section::Settled)];
+        assert_eq!(drop_plan(&entries, ids[2], 3), Some((Section::Settled, vec![ids[2]])));
+    }
+
+    #[test]
+    fn crossing_sections_names_its_verb_and_patch() {
+        use super::{DropVerb, Section};
+        let pinned_settled = Thread { pinned: true, settled_ms: Some(1), ..Default::default() };
+        assert_eq!(DropVerb::of(&pinned_settled, Section::Recent), Some(DropVerb::Unpin));
+        let patch = DropVerb::patch(&pinned_settled, Section::Recent);
+        assert_eq!((patch.pinned, patch.settled), (Some(false), Some(false)), "out of Settled and unpinned in one change");
+        let snoozed = Thread { snoozed_until: Some(9), ..Default::default() };
+        assert_eq!(DropVerb::of(&snoozed, Section::Recent), Some(DropVerb::Wake));
+        assert_eq!(DropVerb::of(&snoozed, Section::Pinned), Some(DropVerb::Pin));
+        assert_eq!(DropVerb::patch(&snoozed, Section::Pinned).snooze_until, Some(None), "pinning wakes it");
+        let settled = Thread { settled_ms: Some(1), ..Default::default() };
+        assert_eq!(DropVerb::of(&settled, Section::Recent), Some(DropVerb::BringBack));
+        assert_eq!(DropVerb::of(&Thread::default(), Section::Settled), Some(DropVerb::Settle));
+        assert_eq!(DropVerb::of(&Thread::default(), Section::Recent), None, "only its place changes");
+        assert!(DropVerb::Settle.is_triage() && !DropVerb::Pin.is_triage() && !DropVerb::Unpin.is_triage());
+    }
+
+    #[test]
+    fn a_sweep_covers_the_rows_its_action_applies_to_in_either_direction() {
+        use super::sweep_rows;
+        let ids: Vec<ThreadId> = (0..5).map(|_| ThreadId::new()).collect();
+        let skip = ids[2];
+        assert_eq!(sweep_rows(&ids, ids[1], ids[3], |t| t != skip), vec![ids[1], ids[3]]);
+        assert_eq!(sweep_rows(&ids, ids[4], ids[3], |_| true), vec![ids[3], ids[4]], "upwards too");
+        assert!(sweep_rows(&ids, ids[0], ThreadId::new(), |_| true).is_empty());
+        let action = super::SweepAction::Wake;
+        assert!(action.applies(&Thread { snoozed_until: Some(1), ..Default::default() }));
+        assert!(!action.applies(&Thread::default()));
+    }
+
+    #[test]
+    fn with_the_working_section_off_working_threads_stay_in_recent() {
+        use super::Section;
+        let working = Thread { status: orbit_proto::ThreadStatus::Running, ..Default::default() };
+        assert_eq!(Section::of(&working, true), Section::Working);
+        assert_eq!(Section::of(&working, false), Section::Recent);
+    }
+
+    #[test]
+    fn arranged_by_hand_new_threads_come_first_and_returns_order_recent() {
+        use orbit_proto::{ThreadSort, ThreadsState};
+        let (a, b, c) = (ThreadId(1), ThreadId(2), ThreadId(3));
+        let lifecycle = ThreadsState { active_order: vec![b, a], ..Default::default() };
+        let thread = |id, created_ms| Thread { id, created_ms, ..Default::default() };
+        let mut threads = [thread(a, 10), thread(b, 20), thread(c, 5)];
+        threads.sort_by_key(|t| super::thread_sort_key(t, ThreadSort::Manual, &lifecycle));
+        assert_eq!(threads.iter().map(|t| t.id).collect::<Vec<_>>(), vec![c, b, a], "unarranged first, then as arranged");
+        let mut lifecycle = ThreadsState::default();
+        lifecycle.note_return(a, 50);
+        assert_eq!(super::returned_at(&thread(a, 10), &lifecycle), 50);
+        assert_eq!(super::returned_at(&thread(b, 20), &lifecycle), 20, "never back: when it was made");
+        assert_eq!(super::card_height(3, false), 4.75);
+        assert_eq!(super::card_height(2, true), 4.5);
     }
 
     #[test]

@@ -90,6 +90,9 @@ pub struct Workspace {
     nav: crate::nav_history::NavHistory<Route>,
     sidebar: Entity<Sidebar>,
     sidebar_open: bool,
+    /// The sidebar's width when a drag on its edge began: dragged past its
+    /// minimum, it hides and keeps this width for when it comes back.
+    resize_from: Option<f32>,
     split: Entity<ResizableState>,
     home: Entity<HomeView>,
     inbox: Entity<InboxView>,
@@ -272,7 +275,8 @@ impl Workspace {
             history: Vec::new(),
             nav: Default::default(),
             sidebar,
-            sidebar_open: true,
+            sidebar_open: !prefs::get(cx).sidebar_hidden,
+            resize_from: None,
             split,
             home,
             inbox,
@@ -782,6 +786,10 @@ impl Workspace {
                 self.tile_recency.push(id);
             }
             window.remove_notification1::<ThreadNote>(("thread-note", id.0), cx);
+            // The sidebar shows where the thread is: its closed section or
+            // project opens and its row scrolls into view.
+            let sidebar = self.sidebar.clone();
+            window.defer(cx, move |_, cx| sidebar.update(cx, |sidebar, cx| sidebar.reveal(id, cx)));
             if let Some(view) = self.view(id).cloned() {
                 window.defer(cx, move |window, cx| ThreadView::focus_composer(&view, window, cx));
             }
@@ -1235,8 +1243,30 @@ impl Workspace {
     }
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_open = !self.sidebar_open;
+        self.set_sidebar_open(!self.sidebar_open, cx);
+    }
+
+    /// Shows or hides the sidebar, remembered for the next window.
+    fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.sidebar_open = open;
+        prefs::update(cx, |p| p.sidebar_hidden = !open);
         cx.notify();
+    }
+
+    /// The pointer moved while the sidebar's edge is dragged: past its
+    /// minimum width, the sidebar hides (keeping the width it had).
+    fn edge_dragged(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar_open || !self.split.read(cx).is_resizing() {
+            self.resize_from = None;
+            return;
+        }
+        let from = *self.resize_from.get_or_insert(prefs::get(cx).sidebar_width());
+        if f32::from(x) < prefs::SIDEBAR_MIN - HIDE_PAST {
+            cx.stop_active_drag(window);
+            self.resize_from = None;
+            prefs::update(cx, |p| p.sidebar_width = Some(from));
+            self.set_sidebar_open(false, cx);
+        }
     }
 
     fn toggle_review(&mut self, _: &ToggleReview, window: &mut Window, cx: &mut Context<Self>) {
@@ -1822,6 +1852,21 @@ impl Focusable for Workspace {
 /// The work area as one rounded panel floating on the shell's color, set off
 /// from the title bar and sidebar around it by a gutter and its own hairline.
 /// `leading` adds the gutter on the leading edge, for when nothing sits there.
+/// How far past its minimum width the sidebar's edge is dragged before the
+/// sidebar hides, in pixels.
+const HIDE_PAST: f32 = 64.;
+
+/// Dragged from the window's left edge while the sidebar is hidden: past
+/// this, it comes back.
+#[derive(Clone)]
+struct SidebarEdge;
+
+impl Render for SidebarEdge {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
 fn work_panel(content: impl IntoElement, leading: bool, cx: &App) -> Div {
     let theme = cx.theme();
     div()
@@ -1881,10 +1926,45 @@ impl Render for Workspace {
                 main
             };
             let panel = work_panel(main, !self.sidebar_open, cx);
+            // Hidden, the sidebar comes back from a handle on the window's
+            // left edge: click it, or drag it out.
+            let edge = (!self.sidebar_open).then(|| {
+                div()
+                    .id("sidebar-edge")
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(10.))
+                    .group("sidebar-edge")
+                    .flex()
+                    .items_center()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_drag(SidebarEdge, |_, _, _, cx| cx.new(|_| SidebarEdge))
+                    .child(
+                        div().invisible().group_hover("sidebar-edge", |s| s.visible()).child(
+                            Button::new("show-sidebar")
+                                .ghost()
+                                .xsmall()
+                                .icon(Lucide::PanelLeftOpen)
+                                .tooltip_with_action("Show sidebar", &ToggleSidebar, None)
+                                .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx)),
+                        ),
+                    )
+            });
             div()
                 .flex_1()
                 .min_h_0()
+                .relative()
                 .bg(theme.sidebar)
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| this.edge_dragged(event.position.x, window, cx)))
+                .on_drag_move::<SidebarEdge>(cx.listener(|this, event: &DragMoveEvent<SidebarEdge>, window, cx| {
+                    if !this.sidebar_open && f32::from(event.event.position.x) > prefs::SIDEBAR_MIN / 2. {
+                        cx.stop_active_drag(window);
+                        this.set_sidebar_open(true, cx);
+                    }
+                }))
+                .children(edge)
                 .child(
                     h_resizable("shell")
                         .with_state(&self.split)
