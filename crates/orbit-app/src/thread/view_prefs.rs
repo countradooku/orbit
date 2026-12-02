@@ -69,16 +69,23 @@ pub enum DetailItem {
     Usage,
     Context,
     MachineLoad,
+    Connectors,
+    Outputs,
+    BackgroundTasks,
 }
 
 impl DetailItem {
     /// Every item, in the default order.
-    pub const ALL: [DetailItem; 14] = [
+    pub const ALL: [DetailItem; 17] = [
         DetailItem::Environment,
-        DetailItem::OpenIn,
+        DetailItem::Context,
+        DetailItem::Connectors,
+        DetailItem::Outputs,
+        DetailItem::Changes,
+        DetailItem::BackgroundTasks,
         DetailItem::Branch,
         DetailItem::GitActions,
-        DetailItem::Changes,
+        DetailItem::OpenIn,
         DetailItem::Scripts,
         DetailItem::Servers,
         DetailItem::Automations,
@@ -86,7 +93,6 @@ impl DetailItem {
         DetailItem::SideChats,
         DetailItem::Tasks,
         DetailItem::Usage,
-        DetailItem::Context,
         DetailItem::MachineLoad,
     ];
 
@@ -106,6 +112,9 @@ impl DetailItem {
             DetailItem::Usage => "Usage",
             DetailItem::Context => "Context",
             DetailItem::MachineLoad => "Machine load",
+            DetailItem::Connectors => "Connectors",
+            DetailItem::Outputs => "Outputs",
+            DetailItem::BackgroundTasks => "Background tasks",
         }
     }
 
@@ -125,6 +134,9 @@ impl DetailItem {
             DetailItem::Usage => "Tokens and cost so far",
             DetailItem::Context => "How full the context window is",
             DetailItem::MachineLoad => "The host's processor and memory use",
+            DetailItem::Connectors => "The MCP servers the thread's agent gets",
+            DetailItem::Outputs => "Files, pages and messages the agent sent you",
+            DetailItem::BackgroundTasks => "Subagents and commands still running after their turn",
         }
     }
 

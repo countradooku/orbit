@@ -305,6 +305,8 @@ pub struct ThreadView {
     /// The host's load for the details card, and the task reading it.
     machine_load: Option<HostResources>,
     load_polling: bool,
+    /// Details card sections folded to their header.
+    details_folded: HashSet<view_prefs::DetailItem>,
     _load_poll: Task<()>,
     /// What the screen reader was last told (`announcer.rs`).
     announcer: announcer::Announcer,
@@ -473,6 +475,7 @@ impl ThreadView {
             seen_open: Vec::new(),
             machine_load: None,
             load_polling: false,
+            details_folded: HashSet::new(),
             _load_poll: Task::ready(()),
             announcer: Default::default(),
             _ticker: None,

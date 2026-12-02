@@ -44,6 +44,24 @@ pub fn previous_agents(items: &[Item]) -> Vec<String> {
         .collect()
 }
 
+/// What the agent handed the user, newest first: each file it sent and
+/// each page it drew, labelled by the delivery's title when there is one.
+pub fn outputs(items: &[Item]) -> Vec<(String, Attachment)> {
+    let mut out = Vec::new();
+    for i in items.iter().rev() {
+        if let ItemBody::Delivery(d) = &i.body {
+            for a in &d.attachments {
+                let label = match d.kind {
+                    DeliveryKind::Html if !d.title.is_empty() => d.title.clone(),
+                    _ => a.name.clone(),
+                };
+                out.push((label, a.clone()));
+            }
+        }
+    }
+    out
+}
+
 impl ThreadView {
     /// Reads the host's load every few seconds while the card shows it.
     fn poll_load(&mut self, cx: &mut Context<Self>) {
@@ -77,8 +95,9 @@ impl ThreadView {
     }
 }
 
-fn row(item: DetailItem, view: WeakEntity<ThreadView>, theme: &gpui_kit::component::Theme, body: AnyElement) -> AnyElement {
+fn row(item: DetailItem, view: WeakEntity<ThreadView>, folded: bool, count: Option<usize>, theme: &gpui_kit::component::Theme, body: AnyElement) -> AnyElement {
     let menu_view = view.clone();
+    let fold_view = view.clone();
     v_flex()
         .id(SharedString::from(format!("detail-{item:?}")))
         .gap_1()
@@ -97,8 +116,28 @@ fn row(item: DetailItem, view: WeakEntity<ThreadView>, theme: &gpui_kit::compone
                 .item(PopupMenuItem::new("Move down").icon(Lucide::ArrowDown).on_click(edit(|d, i| d.step(i, 1))))
                 .item(PopupMenuItem::new(format!("Hide {}", item.label())).on_click(edit(|d, i| d.set_shown(i, false))))
         })
-        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(theme.muted_foreground).child(item.label()))
-        .child(body)
+        .child(
+            h_flex()
+                .id(SharedString::from(format!("detail-head-{item:?}")))
+                .gap_1()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .hover(|s| s.text_color(theme.foreground))
+                .on_click(move |_, _, cx| {
+                    let _ = fold_view.update(cx, |this, cx| {
+                        if !this.details_folded.remove(&item) {
+                            this.details_folded.insert(item);
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).xsmall())
+                .child(div().flex_1().child(item.label()))
+                .when_some(count, |el, n| el.child(div().text_color(theme.muted_foreground).child(n.to_string()))),
+        )
+        .when(!folded, |el| el.child(body))
         .into_any_element()
 }
 
@@ -138,6 +177,10 @@ pub(crate) fn render(this: &mut ThreadView, _: &mut Window, cx: &mut Context<Thr
             _ => None,
         })
         .collect();
+    let connectors = state.agent_prefs.prefs.servers_for(thread.project);
+    let delivered = outputs(&items);
+    let background = super::background::jobs(&items, &this.ended_turns);
+    let now = now_ms();
     let mut rows: Vec<AnyElement> = Vec::new();
     let open_thread = |id: ThreadId| {
         let view = view.clone();
@@ -287,7 +330,111 @@ pub(crate) fn render(this: &mut ThreadView, _: &mut Window, cx: &mut Context<Thr
                 .into_any_element(),
             ),
             DetailItem::Context => context_percent(&usage).map(|pct| {
-                line(format!("{pct}% of {} tokens", format::tokens(usage.context_window))).into_any_element()
+                h_flex()
+                    .gap_2()
+                    .child(crate::ui::ContextMeter::new("details-context", usage))
+                    .child(line(format!(
+                        "{pct}% · {} of {} tokens",
+                        format::tokens(usage.context_tokens),
+                        format::tokens(usage.context_window)
+                    )))
+                    .into_any_element()
+            }),
+            DetailItem::Connectors => Some(if connectors.is_empty() {
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().text_sm().text_color(theme.muted_foreground).child("No MCP servers"))
+                    .child(Button::new("details-connectors-add").xsmall().ghost().label("Add").on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(crate::actions::OpenSettings), cx)
+                    }))
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .gap_0p5()
+                    .children(connectors.iter().map(|s| {
+                        let kind = match s.transport {
+                            McpTransport::Stdio { .. } => "Local",
+                            McpTransport::Http { .. } => "Remote",
+                        };
+                        h_flex()
+                            .id(SharedString::from(format!("details-mcp-{}", s.name)))
+                            .gap_2()
+                            .text_sm()
+                            .tooltip({
+                                let summary: SharedString = s.transport.summary().into();
+                                move |window, cx| gpui_kit::component::tooltip::Tooltip::new(summary.clone()).build(window, cx)
+                            })
+                            .child(Icon::new(Lucide::Plug).xsmall().text_color(theme.muted_foreground))
+                            .child(div().flex_1().min_w_0().truncate().child(s.name.clone()))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(kind))
+                    }))
+                    .into_any_element()
+            }),
+            DetailItem::Outputs => (!delivered.is_empty()).then(|| {
+                v_flex()
+                    .gap_0p5()
+                    .children(delivered.iter().enumerate().map(|(n, (label, attachment))| {
+                        let view = view.clone();
+                        let size = attachment.size;
+                        let attachment = attachment.clone();
+                        let icon = if attachment.mime == "text/html" {
+                            Lucide::Globe
+                        } else if attachment.mime.starts_with("image/") {
+                            Lucide::Images
+                        } else {
+                            Lucide::File
+                        };
+                        h_flex()
+                            .id(("details-output", n))
+                            .gap_2()
+                            .px_1()
+                            .mx_neg_1()
+                            .rounded(theme.radius)
+                            .text_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.muted))
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| this.open_attachment(attachment.clone(), window, cx));
+                            })
+                            .child(Icon::new(icon).xsmall().text_color(theme.muted_foreground))
+                            .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(format::bytes(size)))
+                    }))
+                    .into_any_element()
+            }),
+            DetailItem::BackgroundTasks => (!background.is_empty()).then(|| {
+                v_flex()
+                    .gap_0p5()
+                    .children(background.iter().map(|job| {
+                        let (view, item, kind) = (view.clone(), job.item, job.kind);
+                        let icon = match job.kind {
+                            ToolKind::Task => Icon::new(IconName::Bot),
+                            ToolKind::Command => Icon::new(Lucide::Terminal),
+                            _ => Icon::new(Lucide::Wrench),
+                        };
+                        h_flex()
+                            .id(("details-bg", item.0))
+                            .gap_2()
+                            .px_1()
+                            .mx_neg_1()
+                            .rounded(theme.radius)
+                            .text_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.muted))
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    if kind == ToolKind::Task {
+                                        this.open_subagent(item, window, cx);
+                                    } else {
+                                        super::inspector::open(this.app.clone(), this.id, item, false, window, cx);
+                                    }
+                                });
+                            })
+                            .child(icon.xsmall().text_color(theme.muted_foreground))
+                            .child(div().flex_1().min_w_0().truncate().child(job.title.clone()))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(format::duration(now.saturating_sub(job.started_ms) / 1000 * 1000)))
+                    }))
+                    .into_any_element()
             }),
             DetailItem::MachineLoad => Some(
                 line(match this.machine_load {
@@ -304,7 +451,13 @@ pub(crate) fn render(this: &mut ThreadView, _: &mut Window, cx: &mut Context<Thr
             ),
         };
         if let Some(body) = body {
-            rows.push(row(item, view.clone(), &theme, body));
+            let count = match item {
+                DetailItem::Connectors => Some(connectors.len()).filter(|n| *n > 0),
+                DetailItem::Outputs => Some(delivered.len()),
+                DetailItem::BackgroundTasks => Some(background.len()),
+                _ => None,
+            };
+            rows.push(row(item, view.clone(), this.details_folded.contains(&item), count, &theme, body));
         }
     }
     v_flex()
@@ -376,7 +529,7 @@ pub(crate) fn changes(this: &ThreadView, cx: &mut Context<ThreadView>) -> AnyEle
 
 #[cfg(test)]
 mod tests {
-    use super::{context_percent, plan_progress, previous_agents};
+    use super::{context_percent, outputs, plan_progress, previous_agents};
     use orbit_proto::*;
 
     fn item(id: u64, body: ItemBody) -> Item {
@@ -395,5 +548,17 @@ mod tests {
         assert_eq!(previous_agents(&items), ["Claude Code"]);
         assert_eq!(context_percent(&Usage { context_tokens: 50_000, context_window: 200_000, ..Default::default() }), Some(25));
         assert_eq!(context_percent(&Usage::default()), None);
+    }
+
+    #[test]
+    fn outputs_list_sent_files_and_pages_newest_first() {
+        let file = |name: &str, mime: &str| Attachment { name: name.into(), mime: mime.into(), hash: "h".into(), size: 3 };
+        let items = vec![
+            item(1, ItemBody::Delivery(Delivery { kind: DeliveryKind::Files, title: "Logs".into(), text: String::new(), attachments: vec![file("a.log", "text/plain"), file("b.log", "text/plain")] })),
+            item(2, ItemBody::Delivery(Delivery { kind: DeliveryKind::Message, title: String::new(), text: "hi".into(), attachments: Vec::new() })),
+            item(3, ItemBody::Delivery(Delivery { kind: DeliveryKind::Html, title: "Chart".into(), text: String::new(), attachments: vec![file("page.html", "text/html")] })),
+        ];
+        let names: Vec<String> = outputs(&items).into_iter().map(|(label, _)| label).collect();
+        assert_eq!(names, ["Chart", "a.log", "b.log"], "pages by title, files by name, newest delivery first");
     }
 }
