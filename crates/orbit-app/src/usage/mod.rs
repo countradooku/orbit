@@ -10,7 +10,8 @@
 //!   (or, with a warning, another agent).
 //! * [`alerts`]: optional notifications at 80 % and 95 % of a window.
 //! * [`settings`]: Settings › Usage: the failover policy, alerts, reading
-//!   limits, account pins, and model prices ([`prices`]).
+//!   limits, account pins, model prices ([`prices`]) and external limit
+//!   sources ([`sources`]), whose accounts join the rings and the page.
 //!
 //! The engine reads limits only while a window was in front recently, so the
 //! window tells it when it comes to the front ([`front`]).
@@ -22,6 +23,7 @@ pub mod prices;
 pub mod ring;
 pub mod rings;
 pub mod settings;
+pub mod sources;
 
 use std::time::Duration;
 
@@ -98,6 +100,25 @@ pub fn update_settings(cx: &mut App, edit: impl FnOnce(&mut UsageSettings)) {
     });
     cx.global_mut::<UsageModel>().save = Some(task);
     cx.refresh_windows();
+}
+
+/// Saves `next` now (an edit that must reach the engine before what
+/// follows it, like a new limit source before its key), replacing any
+/// edit still waiting.
+pub fn save_now(next: UsageSettings, cx: &mut App) -> Task<Result<Reply, String>> {
+    let model = cx.global_mut::<UsageModel>();
+    model.pending = Some(next.clone());
+    model.save = None;
+    let app = model.app.clone();
+    let task = app.update(cx, |app, cx| app.call(Command::Usage(UsageCommand::SetSettings(next)), cx));
+    cx.spawn(async move |cx| {
+        let result = task.await;
+        cx.update(|cx| {
+            cx.global_mut::<UsageModel>().pending = None;
+            cx.refresh_windows();
+        });
+        result
+    })
 }
 
 /// Asks for fresh limits (one account's, or every account's).

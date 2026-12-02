@@ -565,3 +565,61 @@ fn turns_are_exported_to_the_users_otlp_receiver() {
         assert_eq!(super::super::telemetry::tests_load(r.dir.path()), settings);
     });
 }
+
+#[test]
+fn external_limit_sources_add_accounts_and_keep_their_keys_out_of_settings() {
+    run(async || {
+        let mut r = Rig::new();
+        let keys = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = keys.clone();
+        r.o.usage_state().source_reader = Some(Arc::new(move |source, key: Option<String>| {
+            seen.lock().push(key.clone());
+            Box::pin(async move {
+                match key {
+                    None => Err("The source didn’t accept the key.".to_owned()),
+                    Some(_) => Ok(vec![AccountQuota {
+                        instance: format!("{}:a1", source.id),
+                        name: "Team Claude".into(),
+                        status: QuotaStatus::Ok,
+                        external: Some(source.display_name()),
+                        ..Default::default()
+                    }]),
+                }
+            })
+        }));
+        r.settings(|s| {
+            s.sources.push(LimitSource {
+                id: "hub".into(),
+                kind: LimitSourceKind::Http,
+                url: "https://hub.example.com/quota".into(),
+                enabled: true,
+                has_key: true, // a client can't claim one
+                ..Default::default()
+            })
+        });
+        assert!(!r.o.usage_board().settings.sources[0].has_key);
+        r.usage(UsageCommand::Seen).unwrap();
+        r.until("the source's error", |r| {
+            r.o.usage_board().account("hub").is_some_and(|a| matches!(a.status, QuotaStatus::Unavailable(_)))
+        })
+        .await;
+        assert_eq!(r.o.usage_board().account("hub").unwrap().external.as_deref(), Some("hub.example.com"));
+
+        let crate::engine::orchestrator::Outcome::Deferred(store) =
+            r.o.handle(Command::Usage(UsageCommand::SetSourceKey { source: "hub".into(), key: Some(" s3cret ".into()) }))
+        else {
+            panic!("the key goes to the keychain off the engine thread")
+        };
+        assert_eq!(store.await, Ok(Reply::Done));
+        r.until("the source's accounts", |r| r.o.usage_board().account("hub:a1").is_some()).await;
+        let board = r.o.usage_board();
+        assert!(board.settings.sources[0].has_key);
+        assert_eq!(keys.lock().last().cloned().flatten().as_deref(), Some("s3cret"));
+        r.o.shutdown();
+        let saved = std::fs::read(r.dir.path().join("usage.bin")).unwrap();
+        assert!(!saved.windows(6).any(|w| w == b"s3cret"), "the key is never in usage.bin");
+        // Removing the source removes its accounts.
+        r.settings(|s| s.sources.clear());
+        assert!(r.o.usage_board().account("hub:a1").is_none());
+    });
+}

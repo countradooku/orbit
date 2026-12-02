@@ -245,7 +245,7 @@ mod platform {
 /// Remove.
 pub fn settings_group() -> crate::settings::kit::SettingGroup {
     use crate::settings::kit::{SettingField, SettingGroup, SettingItem};
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
+    use gpui_kit::component::button::Button;
     use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
     use gpui_kit::*;
     let field = SettingField::render(|_, _, cx| {

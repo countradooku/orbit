@@ -63,6 +63,9 @@ pub struct AccountQuota {
     pub top: Vec<Consumer>,
     /// Banked resets the plan offers (Claude's "Use reset"), when known.
     pub resets: Option<ResetCredits>,
+    /// The external limit source this account was read from (its label),
+    /// for accounts that aren't one of this computer's agents.
+    pub external: Option<String>,
 }
 
 /// Resets an account has banked: each refills a limit window at once.
@@ -237,6 +240,59 @@ pub struct UsageSettings {
     pub prices: Vec<ModelPrice>,
     /// Models counted as another one in stats and pricing ("Map to").
     pub aliases: Vec<ModelAlias>,
+    /// Hubs that report other accounts' limits (CLIProxyAPI, or any HTTP
+    /// endpoint answering Orbit's quota format). Their keys are kept in the
+    /// system keychain, never here.
+    pub sources: Vec<LimitSource>,
+}
+
+/// What kind of hub a [`LimitSource`] is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum LimitSourceKind {
+    /// Any endpoint answering `{"version": 1, "accounts": [...]}` (the
+    /// format `orbit_core::usage::sources` documents).
+    #[default]
+    Http,
+    /// A CLIProxyAPI hub: its accounts are read through its management API.
+    Cliproxy,
+}
+
+impl LimitSourceKind {
+    pub const ALL: [LimitSourceKind; 2] = [LimitSourceKind::Http, LimitSourceKind::Cliproxy];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LimitSourceKind::Http => "HTTP quota endpoint",
+            LimitSourceKind::Cliproxy => "CLIProxyAPI hub",
+        }
+    }
+}
+
+/// An external limit source.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct LimitSource {
+    /// Stable id (the account ids on the board start with it).
+    pub id: String,
+    pub kind: LimitSourceKind,
+    /// Interface copy; the URL's host when empty.
+    pub label: String,
+    pub url: String,
+    pub enabled: bool,
+    /// A token or management key is stored for it.
+    pub has_key: bool,
+}
+
+impl LimitSource {
+    /// The label, else the URL's host.
+    pub fn display_name(&self) -> String {
+        if !self.label.trim().is_empty() {
+            return self.label.trim().to_owned();
+        }
+        let rest = self.url.split_once("://").map_or(self.url.as_str(), |(_, r)| r);
+        rest.split(['/', '?', '#']).next().filter(|h| !h.is_empty()).unwrap_or("Limit source").to_owned()
+    }
 }
 
 impl Default for UsageSettings {
@@ -249,6 +305,7 @@ impl Default for UsageSettings {
             pins: Vec::new(),
             prices: Vec::new(),
             aliases: Vec::new(),
+            sources: Vec::new(),
         }
     }
 }
@@ -327,6 +384,18 @@ impl UsageSettings {
         let targets: Vec<String> = aliases.iter().map(|a| a.maps_to.clone()).collect();
         aliases.retain(|a| !targets.contains(&a.model));
         self.aliases = aliases;
+        // One source per id, each with an id and an address.
+        let mut sources: Vec<LimitSource> = Vec::new();
+        for mut source in std::mem::take(&mut self.sources) {
+            source.id = source.id.trim().to_owned();
+            source.url = source.url.trim().to_owned();
+            source.label = source.label.trim().to_owned();
+            if source.id.is_empty() || source.url.is_empty() || sources.iter().any(|s| s.id == source.id) {
+                continue;
+            }
+            sources.push(source);
+        }
+        self.sources = sources;
         self
     }
 
@@ -496,6 +565,9 @@ pub enum UsageCommand {
     /// [`ResetOption::credit`]). Replies `Text` with what happened; the
     /// account is read again.
     UseReset { instance: String, credit: String },
+    /// Store (or, with `None`, forget) a limit source's token or
+    /// management key, in the system keychain. Replies [`UsageReply::Board`].
+    SetSourceKey { source: String, key: Option<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
