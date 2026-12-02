@@ -1665,6 +1665,7 @@ impl Render for ThreadView {
             .on_action(cx.listener(Self::quick_open))
             .on_action(cx.listener(Self::run_target))
             .on_action(cx.listener(Self::run_project_target))
+            .on_action(cx.listener(Self::run_script))
             .on_action(cx.listener(Self::stop_target))
             .on_action(cx.listener(Self::run_default_target))
             .on_action(cx.listener(Self::project_settings))

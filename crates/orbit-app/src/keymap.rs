@@ -281,7 +281,8 @@ const TEMPLATE: &str = r#"// Orbit key bindings. Rules here win over the default
 // `mod` is Cmd on macOS and Ctrl elsewhere. A leading "-" on a command
 // removes that default from the key; "command": null silences the key.
 // Contexts for "when": Workspace, Thread, Composer, Deck, Sidebar, Tiles,
-// Terminal, Input, Usage. Keys: turnRunning, terminalOpen, previewOpen,
+// Terminal, Input, Usage. "script.<id>.run" runs the project's run target
+// with that id (its name in lowercase with dashes). Keys: turnRunning, terminalOpen, previewOpen,
 // filesOpen (in Thread), composerEmpty (in Composer), os == macos. Combine
 // them with &&, ||, ! and >. An unknown name is reported, not ignored.
 // The keyboard shortcuts sheet (? or mod-/) lists every command.
@@ -344,8 +345,12 @@ pub fn live_bindings(cx: &App) -> Vec<LiveBinding> {
             .map(|k| Keystroke { modifiers: *k.modifiers(), key: k.key().into(), key_char: None })
             .collect();
         let keys = strokes.iter().map(keys_text).collect::<Vec<_>>().join(" ");
+        let name: SharedString = match action.as_any().downcast_ref::<crate::project::scripts::RunScript>() {
+            Some(script) => format!("script.{}.run", script.id).into(),
+            None => name.into(),
+        };
         out.push(LiveBinding {
-            action: name.into(),
+            action: name,
             keys,
             strokes,
             when: binding.predicate().map(|p| p.to_string()),
@@ -837,10 +842,22 @@ pub(crate) fn parse(text: &str) -> (Vec<Rule>, Vec<String>) {
     (rules, problems)
 }
 
-/// `NewThread` and `orbit::NewThread` both name Orbit's command.
+/// `NewThread` and `orbit::NewThread` both name Orbit's command;
+/// `script.<id>.run` names a project's run target and stays as it is.
 fn qualify(name: &str) -> String {
     let name = name.trim();
-    if name.contains("::") { name.to_owned() } else { format!("orbit::{name}") }
+    if name.contains("::") || name.starts_with("script.") { name.to_owned() } else { format!("orbit::{name}") }
+}
+
+/// The action a rule's command names: a registered command, or a run
+/// target's `script.<id>.run`.
+fn build_command(name: &str, cx: &App) -> Result<Box<dyn Action>, String> {
+    if name.starts_with("script.") {
+        return crate::project::scripts::command_script_id(name)
+            .map(|id| Box::new(crate::project::scripts::RunScript { id: id.to_owned() }) as Box<dyn Action>)
+            .ok_or_else(|| format!("“{name}” is not script.<id>.run with an id of lowercase letters, digits and dashes"));
+    }
+    cx.build_action(name, None).map_err(|_| format!("unknown command “{name}”"))
 }
 
 /// Checks a `when` clause: it must parse and name only known contexts and
@@ -925,14 +942,18 @@ fn load(text: &str, cx: &App) -> (Vec<KeyBinding>, Report, Vec<(String, String)>
             }
         };
         let action: Box<dyn Action> = match &rule.target {
-            Target::Bind(name) => match cx.build_action(name, None) {
+            Target::Bind(name) => match build_command(name, cx) {
                 Ok(action) => action,
-                Err(_) => {
-                    problems.push(format!("Rule {n} ({}): unknown command “{name}”.", rule.keys));
+                Err(message) => {
+                    problems.push(format!("Rule {n} ({}): {message}.", rule.keys));
                     continue;
                 }
             },
             Target::Unbind(name) => {
+                if name.starts_with("script.") {
+                    problems.push(format!("Rule {n} ({}): a run target has no default to remove; delete its rule instead.", rule.keys));
+                    continue;
+                }
                 if cx.build_action(name, None).is_err() {
                     problems.push(format!("Rule {n} ({}): unknown command “{name}”.", rule.keys));
                     continue;
@@ -1308,6 +1329,10 @@ mod ui_tests {
                 .on_action(move |a: &DeckNext, _, _| next(a))
                 .on_action(move |a: &ShowShortcuts, _, _| shortcuts(a))
                 .on_action(move |a: &DeckPick, _, _| pick.borrow_mut().push(format!("pick {}", a.index)))
+                .on_action({
+                    let log = self.log.clone();
+                    move |a: &crate::project::scripts::RunScript, _, _| log.borrow_mut().push(format!("script {}", a.id))
+                })
                 .child(
                     div()
                         .key_context("Deck")
@@ -1458,6 +1483,29 @@ mod ui_tests {
         })
         .unwrap();
         assert_eq!(*log.borrow(), vec!["next"], "j moved to the workspace; down is free");
+    }
+
+    #[gpui_kit::test]
+    fn script_rules_run_a_project_target_by_id(cx: &mut TestAppContext) {
+        let file = r#"[
+            { "key": "mod-shift-t", "command": "script.test.run" },
+            { "key": "y", "command": "script.Not An Id.run" },
+            { "key": "z", "command": "-script.test.run" },
+        ]"#;
+        let (handle, log, deck, _, report) = open(cx, file);
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
+        cx.update(|cx| {
+            let live = super::live_bindings(cx);
+            assert!(live.iter().any(|b| b.action == "script.test.run" && b.user), "listed by its command");
+        });
+        cx.update_window(handle, |_, window, cx| {
+            deck.focus(window, cx);
+            window.render_frame(cx);
+            window.press(&super::expand_mod("mod-shift-t"), cx);
+        })
+        .unwrap();
+        assert_eq!(*log.borrow(), vec!["script test"]);
     }
 
     #[gpui_kit::test]

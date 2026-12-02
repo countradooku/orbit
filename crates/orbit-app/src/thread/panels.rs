@@ -11,7 +11,7 @@ use super::ThreadView;
 use crate::composer::{Composer, ContextChip};
 use crate::files::{DraggedPath, FilesDock, FilesEvent, QuickOpen, ToggleFiles};
 use crate::project::runs::{RunDefaultTarget, RunTarget, StopTarget};
-use crate::project::scripts::RunProjectTarget;
+use crate::project::scripts::{RunProjectTarget, RunScript, script_id};
 use crate::project::{RunDock, RunDockEvent};
 
 gpui_kit::actions!(
@@ -111,6 +111,16 @@ impl ThreadView {
             return;
         }
         self.run_target(&RunTarget { name: action.name.clone() }, window, cx);
+    }
+
+    /// `script.<id>.run` from keybindings.json: runs this project's target
+    /// with that id, else the key goes on.
+    pub(super) fn run_script(&mut self, action: &RunScript, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.app.read(cx).state().targets_of(self.id);
+        match targets.into_iter().find(|(t, _)| script_id(&t.name) == action.id) {
+            Some((target, _)) => self.run_target(&RunTarget { name: target.name }, window, cx),
+            None => cx.propagate(),
+        }
     }
 
     pub(super) fn stop_target(&mut self, action: &StopTarget, window: &mut Window, cx: &mut Context<Self>) {

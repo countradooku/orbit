@@ -283,6 +283,9 @@ fn where_words(binding: &LiveBinding) -> String {
 
 /// A command's name in words: `orbit::NewThread` is "New thread".
 fn label(command: &str) -> String {
+    if let Some(id) = crate::project::scripts::command_script_id(command) {
+        return format!("Run the project’s {id} target");
+    }
     let short = command.rsplit("::").next().unwrap_or(command);
     if let Some(label) = COMMANDS.iter().flat_map(|(_, list)| list.iter()).find(|(name, _)| *name == short).map(|(_, l)| *l) {
         return label.to_owned();
@@ -318,6 +321,16 @@ fn listed(live: &[LiveBinding]) -> Vec<(&'static str, Vec<SharedString>)> {
         if !extra.is_empty() {
             groups.push((group, extra));
         }
+    }
+    // keybindings.json's `script.<id>.run` rules.
+    let mut scripts: Vec<SharedString> = Vec::new();
+    for binding in live {
+        if binding.action.starts_with("script.") && !scripts.contains(&binding.action) {
+            scripts.push(binding.action.clone());
+        }
+    }
+    if !scripts.is_empty() {
+        groups.push(("Project run targets", scripts));
     }
     groups
 }
@@ -799,6 +812,7 @@ mod tests {
         assert_eq!(label("orbit::ToggleSidebar"), "Show or hide the sidebar");
         assert_eq!(label("terminal::ScrollPageUp"), "Scroll page up");
         assert_eq!(label("voice::Dictate"), "Dictate");
+        assert_eq!(label("script.dev-server.run"), "Run the project’s dev-server target");
     }
 
     #[test]
