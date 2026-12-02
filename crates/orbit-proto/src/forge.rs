@@ -1803,11 +1803,11 @@ impl IntegrationSettings {
     }
 
     pub fn linear_configured(&self) -> bool {
-        !self.linear_api_key.is_empty()
+        !self.linear_api_key.is_empty() || self.linear_accounts.iter().any(|a| !a.token.is_empty())
     }
 
     pub fn jira_configured(&self) -> bool {
-        !self.jira_url.is_empty() && !self.jira_api_token.is_empty()
+        (!self.jira_url.is_empty() && !self.jira_api_token.is_empty()) || self.jira_sites.iter().any(|a| !a.url.is_empty() && !a.token.is_empty())
     }
 
     pub fn configured(&self, tracker: TrackerKind) -> bool {

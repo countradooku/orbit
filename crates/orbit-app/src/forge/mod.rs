@@ -25,6 +25,7 @@ mod issues;
 pub mod links;
 mod list;
 mod order;
+pub mod project_prefs;
 mod talk;
 pub mod preview;
 pub mod ship_pill;

@@ -270,7 +270,7 @@ fn build_page(title: &str, app: &Entity<AppState>, cx: &mut App) -> kit::Setting
         crate::forge::source_control::PAGE_TITLE => crate::forge::source_control::page(app, cx),
         nav::DIFFS => pages::diffs(),
         crate::hosts::page::PAGE_TITLE => crate::hosts::page::page(app, cx),
-        nav::INTEGRATIONS => pages::integrations(),
+        nav::INTEGRATIONS => pages::integrations(cx),
         crate::bots::page::PAGE_TITLE => crate::bots::page::page(app, cx),
         crate::plugins::page::PAGE_TITLE => crate::plugins::page::page(app, cx),
         nav::MAINTENANCE => maintenance::page(app, cx),
