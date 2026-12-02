@@ -250,7 +250,11 @@ impl Orchestrator {
                 super::agent_tools::save_linked(&dir, &machines)?;
                 Ok(self.linked_reply())
             }
-            HostCommand::LinkedThread { .. } | HostCommand::ContinueElsewhere { .. } | HostCommand::ReceiveContinuation(_) => {
+            HostCommand::Guest(command) => self.guest_command(command),
+            HostCommand::LinkedThread { .. }
+            | HostCommand::ContinueElsewhere { .. }
+            | HostCommand::ReceiveContinuation(_)
+            | HostCommand::Tailscale(_) => {
                 Err("That is handled elsewhere.".into())
             }
             HostCommand::Resources => {

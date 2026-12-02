@@ -212,6 +212,8 @@ pub struct Orchestrator {
     pub(crate) outside: super::outside::OutsideState,
     /// Threads arriving from another machine (`engine/continuation.rs`).
     pub(crate) continuation: super::continuation::ContinuationState,
+    /// Guest links and Tailscale serve (`engine/guests.rs`).
+    pub(crate) guests: super::guests::GuestState,
 }
 
 pub type CommandResult = Result<Reply, String>;
@@ -306,6 +308,7 @@ impl Orchestrator {
             delegate: None,
             outside: Default::default(),
             continuation: Default::default(),
+            guests: Default::default(),
         };
         orchestrator.plugins_start();
         orchestrator
@@ -794,6 +797,7 @@ impl Orchestrator {
                     .map(|listing| Reply::Host(HostReply::Dir(listing)))
             })),
             Command::Host(HostCommand::ContinueElsewhere { thread, machine }) => self.continue_elsewhere(thread, machine),
+            Command::Host(HostCommand::Tailscale(command)) => self.tailscale_command(command),
             Command::Host(HostCommand::ReceiveContinuation(c)) => self.receive_continuation(*c),
             Command::Host(HostCommand::LinkedThread { machine, thread }) => {
                 let Some(delegate) = self.delegate.clone() else {

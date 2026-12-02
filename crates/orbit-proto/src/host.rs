@@ -118,6 +118,12 @@ pub enum HostCommand {
     /// A thread continued from another machine (what `ContinueElsewhere`
     /// sends). Replies `Reply::Thread`.
     ReceiveContinuation(Box<Continuation>),
+    /// Guest links: one thread shared with a browser guest. Replies
+    /// [`HostReply::Guest`].
+    Guest(crate::guest::GuestCommand),
+    /// Tailscale HTTPS serve of the web listener. Replies
+    /// [`HostReply::Tailscale`].
+    Tailscale(crate::guest::TailscaleCommand),
 }
 
 /// A thread on its way to another machine ([`HostCommand::ContinueElsewhere`]).
@@ -329,6 +335,8 @@ pub enum HostReply {
     Outside(crate::outside::OutsideReply),
     Linked(Vec<LinkedMachine>),
     LinkedThread(Box<LinkedThreadView>),
+    Guest(crate::guest::GuestReply),
+    Tailscale(crate::guest::TailscaleStatus),
 }
 
 /// A computer's load, as [`HostCommand::Resources`] reports it.

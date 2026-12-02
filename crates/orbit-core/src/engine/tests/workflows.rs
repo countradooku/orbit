@@ -788,3 +788,69 @@ fn an_agent_proposes_continuing_elsewhere_with_a_confirm_card() {
         assert!(matches!(moved, crate::engine::Outcome::Ready(Err(_))));
     });
 }
+
+#[test]
+fn a_guest_reads_and_replies_to_one_thread_until_the_link_is_revoked() {
+    run(async || {
+        let mut r = Rig::new(&[]);
+        let Ok(Reply::Thread(thread)) = r.o.handle_command(Command::StartThread(ThreadStart {
+            project: None,
+            config: ThreadConfig::default(),
+            worktree: false,
+            parent: None,
+            title: "Landing page".into(),
+            prompt: Some("hello".into()),
+        })) else {
+            panic!()
+        };
+        r.until("the first turn", |r| r.o.store.thread(thread).is_some_and(|t| t.turns == 1 && !t.status.is_busy())).await;
+        let guest = |r: &mut Rig, c: GuestCommand| r.o.handle_command(Command::Host(HostCommand::Guest(c)));
+        let Ok(Reply::Host(HostReply::Guest(GuestReply::Created { link, url }))) =
+            guest(&mut r, GuestCommand::Create { thread, label: "Dana".into(), reply: true, hours: 2 })
+        else {
+            panic!()
+        };
+        assert_eq!(link.expires_ms - link.created_ms, 2 * 3_600_000);
+        let token = url.rsplit('/').next().unwrap().to_owned();
+        assert!(url.contains("/guest/"), "{url}");
+        let request = |method: &str, path: String, body: &str| WebhookRequest {
+            method: method.into(),
+            path,
+            body: body.as_bytes().to_vec(),
+            ..Default::default()
+        };
+        let page = r.o.webhook_answer(request("GET", format!("/guest/{token}"), ""));
+        assert_eq!((page.status, page.content_type), (200, "text/html; charset=utf-8"));
+        let view = r.o.webhook_answer(request("GET", format!("/guest/{token}/thread"), ""));
+        assert_eq!(view.status, 200);
+        let v: sonic_rs::Value = sonic_rs::from_str(&view.body).unwrap();
+        use sonic_rs::{JsonContainerTrait, JsonValueTrait};
+        assert_eq!(v.get("title").and_then(|t| t.as_str()), Some("Landing page"));
+        let items = v.get("items").and_then(|i| i.as_array()).unwrap();
+        assert!(items.iter().any(|i| i.get("who").and_then(|w| w.as_str()) == Some("agent")), "{}", view.body);
+        // A reply arrives in the thread, marked as the guest's.
+        let sent = r.o.webhook_answer(request("POST", format!("/guest/{token}/reply"), r#"{"name":"Dana","text":"Make the button blue"}"#));
+        assert_eq!(sent.status, 202, "{sent:?}");
+        r.until("the guest's turn", |r| r.o.store.thread(thread).is_some_and(|t| t.turns == 2 && !t.status.is_busy())).await;
+        let after = r.o.webhook_answer(request("GET", format!("/guest/{token}/thread"), ""));
+        assert!(after.body.contains("[From Dana, through a guest link]"), "{}", after.body);
+        // A view-only link can't send; a wrong token and a revoked link are 404.
+        let Ok(Reply::Host(HostReply::Guest(GuestReply::Created { url: view_url, .. }))) =
+            guest(&mut r, GuestCommand::Create { thread, label: String::new(), reply: false, hours: 1 })
+        else {
+            panic!()
+        };
+        let view_token = view_url.rsplit('/').next().unwrap().to_owned();
+        assert_eq!(r.o.webhook_answer(request("POST", format!("/guest/{view_token}/reply"), r#"{"text":"hi"}"#)).status, 403);
+        assert_eq!(r.o.webhook_answer(request("GET", "/guest/nope".into(), "")).status, 404);
+        let Ok(Reply::Host(HostReply::Guest(GuestReply::Links(list)))) = guest(&mut r, GuestCommand::List { thread: Some(thread) }) else { panic!() };
+        assert_eq!(list.len(), 2);
+        let file = std::fs::read_to_string(r.o.store.dir().join("guest-links.json")).unwrap();
+        assert!(!file.contains(&token), "only a hash of the token is kept");
+        guest(&mut r, GuestCommand::Revoke { id: link.id }).unwrap();
+        assert_eq!(r.o.webhook_answer(request("GET", format!("/guest/{token}/thread"), "")).status, 404);
+        // Links expire.
+        r.o.guests.clock = Some(now_ms() + 2 * 3_600_000);
+        assert_eq!(r.o.webhook_answer(request("GET", format!("/guest/{view_token}"), "")).status, 404);
+    });
+}

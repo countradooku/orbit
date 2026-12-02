@@ -1390,7 +1390,8 @@ impl Orchestrator {
             .automations()
             .iter()
             .any(|a| a.spec.triggers.iter().any(|t| matches!(t, Trigger::Webhook(_))))
-            || self.workflows_want_hooks();
+            || self.workflows_want_hooks()
+            || self.guests_active();
         if !wanted {
             return;
         }
@@ -1427,6 +1428,10 @@ impl Orchestrator {
     /// Answers one request the listener read: `/hooks/<token>` reaches an
     /// automation, `/hooks/w/<token>` a workflow.
     pub(crate) fn webhook_answer(&mut self, request: WebhookRequest) -> listener::Answer {
+        if let Some(rest) = request.path.strip_prefix("/guest/") {
+            let rest = rest.to_owned();
+            return self.guest_request(&rest, request);
+        }
         let rest = request.path.trim_start_matches("/hooks/").trim_end_matches('/').to_owned();
         if let Some(token) = rest.strip_prefix("w/") {
             return self.workflow_hook(token, request);

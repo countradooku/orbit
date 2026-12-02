@@ -377,6 +377,10 @@ async fn connection(
                         HostCommand::Signal { .. } if from_device => {
                             Some(Err("Processes are stopped on that computer itself.".into()))
                         }
+                        // Guests are let in, and Tailscale set up, at the computer itself.
+                        HostCommand::Guest(GuestCommand::Create { .. }) | HostCommand::Tailscale(TailscaleCommand::Serve { .. }) if from_device => {
+                            Some(Err("That is done on that computer itself.".into()))
+                        }
                         // Machines are linked at the computer itself.
                         HostCommand::Link { .. } if from_device => Some(Err("Machines are linked on that computer itself.".into())),
                         // Outside agents are signed in at the computer itself.
