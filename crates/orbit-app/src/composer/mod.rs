@@ -1620,7 +1620,14 @@ impl Render for Composer {
             // `draft`: Home's composer, the only one a background send
             // applies to, so its key stays free elsewhere (a tile's
             // maximize, in a thread).
-            .key_context(if self.thread_id().is_none() { DRAFT_CONTEXT } else { "Composer" })
+            // `composerEmpty` while nothing is typed or attached, for `when`.
+            .key_context({
+                let mut context = KeyContext::parse(if self.thread_id().is_none() { DRAFT_CONTEXT } else { "Composer" }).unwrap_or_default();
+                if self.attachments.is_empty() && self.input.read(cx).value().trim().is_empty() {
+                    context.add("composerEmpty");
+                }
+                context
+            })
             .capture_action(cx.listener(Self::on_move_up))
             .capture_action(cx.listener(Self::on_move_down))
             .capture_action(cx.listener(Self::on_enter_action))

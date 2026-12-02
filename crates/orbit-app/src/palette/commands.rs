@@ -219,6 +219,9 @@ fn thread_commands(ctx: &Ctx) -> Vec<Def> {
     // A pull request the thread is linked to is the reference to share;
     // otherwise the thread's own link.
     let pr = thread.links.iter().find(|l| l.kind == LinkKind::PullRequest).map(|l| (l.url.clone(), l.key.clone()));
+    if pr.is_some() {
+        out.push(action("Copy pull request number", Lucide::Hash, "copy pr number #", CopyPullRequestNumber));
+    }
     out.push(match pr {
         Some((url, key)) => run(format!("Copy pull request link ({key})"), Lucide::Link, "copy reference url share pr", move |_, window, cx| {
             copy(url.clone(), "Copied the pull request’s link.", window, cx)

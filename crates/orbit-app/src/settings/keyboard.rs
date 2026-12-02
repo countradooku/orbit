@@ -9,7 +9,9 @@
 //! replaced, or gone when they were added); a row whose command the file
 //! changes in other ways too (keys removed, several changed) also has a
 //! reset for the whole command. Keys that another command also has in the
-//! same context are flagged.
+//! same context are flagged. Each row's menu changes where a binding
+//! applies (its `when` clause, checked before it is saved) or unassigns it,
+//! leaving the keys free.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -17,6 +19,7 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -67,6 +70,18 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
             ("PinThread", "Pin or unpin"),
             ("OpenBeside", "Open beside, as a tile"),
             ("UndoLast", "Undo the last settle, snooze or archive"),
+            ("CopyReference", "Copy the pull request’s or thread’s link"),
+            ("CopyPullRequestNumber", "Copy the pull request’s number"),
+            ("ToggleRightPanel", "Hide or show the right-hand panels"),
+        ],
+    ),
+    (
+        "New thread (Home’s composer)",
+        &[
+            ("CycleWorkspacePlace", "Current checkout or new worktree"),
+            ("UsePreviousWorktree", "Use the previous worktree"),
+            ("PickBaseBranch", "Pick the new worktree’s branch"),
+            ("CycleHost", "Run on the next host"),
         ],
     ),
     (
@@ -126,7 +141,7 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
 
 /// Namespaces whose commands are listed: Orbit's own, the terminal's and
 /// dictation's (plugins and run targets have their own pages).
-const NAMESPACES: &[(&str, &str)] = &[("orbit", "Other commands"), ("terminal", "Terminal"), ("voice", "Dictation")];
+const NAMESPACES: &[(&str, &str)] = &[("orbit", "Other commands"), ("terminal", "Terminal"), ("voice", "Dictation"), ("orbit_usage", "Usage page")];
 
 /// What the page remembers between frames.
 struct Model {
@@ -136,7 +151,16 @@ struct Model {
     focus: FocusHandle,
     /// The last change that could not be saved, or what the file reported.
     problem: Option<String>,
+    /// The binding whose `when` clause is being edited, and its field.
+    editing_when: Option<EditingWhen>,
     _intercept: Subscription,
+}
+
+struct EditingWhen {
+    command: SharedString,
+    binding: LiveBinding,
+    input: Entity<InputState>,
+    _subscription: Subscription,
 }
 
 impl Global for Model {}
@@ -180,7 +204,7 @@ fn ensure_model(cx: &mut App) {
         let keys = keymap::keys_text(stroke);
         record(keys, cx);
     });
-    cx.set_global(Model { query: String::new(), recording: None, focus: cx.focus_handle(), problem: None, _intercept });
+    cx.set_global(Model { query: String::new(), recording: None, focus: cx.focus_handle(), problem: None, editing_when: None, _intercept });
 }
 
 /// Makes sure a row Settings is about to open on this page shows: the
@@ -216,8 +240,64 @@ fn start_recording(command: SharedString, old: Option<LiveBinding>, from_toolbar
     cx.refresh_windows();
 }
 
+/// Opens the `when` field under a binding's row, with its clause.
+fn edit_when(command: SharedString, binding: LiveBinding, window: &mut Window, cx: &mut App) {
+    let current = binding.when.clone().unwrap_or_default();
+    let input = cx.new(|cx| {
+        InputState::new(window, cx).placeholder("Everywhere, or e.g. Thread && !Terminal").default_value(current)
+    });
+    let _subscription = window.subscribe(&input, cx, |input, event: &InputEvent, window, cx| {
+        if let InputEvent::PressEnter { .. } = event {
+            let when = input.read(cx).value().to_string();
+            save_when(&when, window, cx);
+        }
+    });
+    input.update(cx, |input, cx| input.focus(window, cx));
+    let model = cx.global_mut::<Model>();
+    model.problem = None;
+    model.editing_when = Some(EditingWhen { command, binding, input, _subscription });
+    cx.refresh_windows();
+}
+
+/// Saves the edited `when` clause; a clause that is refused keeps the field
+/// open with the reason under it.
+fn save_when(when: &str, window: &mut Window, cx: &mut App) {
+    let Some(editing) = cx.global::<Model>().editing_when.as_ref() else { return };
+    let (command, binding) = (editing.command.clone(), editing.binding.clone());
+    let when = Some(when.trim()).filter(|w| !w.is_empty());
+    match keymap::set_when(&command, &binding, when, cx) {
+        Ok(report) => {
+            let model = cx.global_mut::<Model>();
+            model.editing_when = None;
+            model.problem = report.problems.first().cloned();
+            model.focus.clone().focus(window, cx);
+        }
+        Err(message) => cx.global_mut::<Model>().problem = Some(message),
+    }
+    cx.refresh_windows();
+}
+
+fn cancel_when(window: &mut Window, cx: &mut App) {
+    let model = cx.global_mut::<Model>();
+    model.editing_when = None;
+    model.problem = None;
+    model.focus.clone().focus(window, cx);
+    cx.refresh_windows();
+}
+
+/// A binding's `when` in words for its menu: "everywhere" or the clause.
+fn where_words(binding: &LiveBinding) -> String {
+    match &binding.when {
+        Some(when) => format!("only where {when}"),
+        None => "everywhere".to_owned(),
+    }
+}
+
 /// A command's name in words: `orbit::NewThread` is "New thread".
 fn label(command: &str) -> String {
+    if let Some(id) = crate::project::scripts::command_script_id(command) {
+        return format!("Run the project’s {id} target");
+    }
     let short = command.rsplit("::").next().unwrap_or(command);
     if let Some(label) = COMMANDS.iter().flat_map(|(_, list)| list.iter()).find(|(name, _)| *name == short).map(|(_, l)| *l) {
         return label.to_owned();
@@ -253,6 +333,16 @@ fn listed(live: &[LiveBinding]) -> Vec<(&'static str, Vec<SharedString>)> {
         if !extra.is_empty() {
             groups.push((group, extra));
         }
+    }
+    // keybindings.json's `script.<id>.run` rules.
+    let mut scripts: Vec<SharedString> = Vec::new();
+    for binding in live {
+        if binding.action.starts_with("script.") && !scripts.contains(&binding.action) {
+            scripts.push(binding.action.clone());
+        }
+    }
+    if !scripts.is_empty() {
+        groups.push(("Project run targets", scripts));
     }
     groups
 }
@@ -528,6 +618,43 @@ fn binding_field(command: SharedString, bindings: Vec<(LiveBinding, Vec<SharedSt
                     .on_click(move |_, window, cx| start_recording(command.clone(), None, false, window, cx)),
             );
         }
+        // The row's menu: where each binding applies, and Unassign.
+        if !bindings.is_empty() && recording.is_none() {
+            let (command, bindings) = (command.clone(), bindings.clone());
+            let several = bindings.len() > 1;
+            chips = chips.child(
+                Button::new("binding-menu")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Ellipsis)
+                    .accessibility_label(format!("More for {}", label(&command)))
+                    .tooltip("Where it applies, Unassign")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (binding, _) in &bindings {
+                            let keys = if several { format!(" ({})", keys_words(&binding.keys)) } else { String::new() };
+                            let (c1, b1) = (command.clone(), binding.clone());
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("Change where it applies{keys}… now {}", where_words(binding)))
+                                    .on_click(move |_, window, cx| edit_when(c1.clone(), b1.clone(), window, cx)),
+                            );
+                            let (c2, b2) = (command.clone(), binding.clone());
+                            menu = menu.item(PopupMenuItem::new(format!("Unassign{keys}")).on_click(move |_, window, cx| {
+                                if let Err(message) = keymap::unassign(&c2, &b2, cx) {
+                                    cx.global_mut::<Model>().problem = Some(message);
+                                }
+                                window.refresh();
+                            }));
+                        }
+                        menu
+                    }),
+            );
+        }
+        let when_field = cx
+            .global::<Model>()
+            .editing_when
+            .as_ref()
+            .filter(|e| e.command == command)
+            .map(|e| (e.input.clone(), keys_words(&e.binding.keys)));
         let clashes: Vec<String> = bindings
             .iter()
             .flat_map(|(_, with)| with.iter())
@@ -544,6 +671,25 @@ fn binding_field(command: SharedString, bindings: Vec<(LiveBinding, Vec<SharedSt
             .items_end()
             .gap_0p5()
             .child(chips)
+            .when_some(when_field, |el, (input, keys)| {
+                el.child(
+                    h_flex()
+                        .gap_1()
+                        .text_xs()
+                        .child(div().text_color(theme.muted_foreground).child(format!("{keys} applies where:")))
+                        .child(
+                            div()
+                                .w(rems(16.))
+                                .on_action(|_: &Escape, window, cx| cancel_when(window, cx))
+                                .child(Input::new(&input).xsmall().aria_label("Where the keys apply")),
+                        )
+                        .child(Button::new("when-save").xsmall().primary().label("Save").on_click(move |_, window, cx| {
+                            let when = input.read(cx).value().to_string();
+                            save_when(&when, window, cx);
+                        }))
+                        .child(Button::new("when-cancel").xsmall().ghost().label("Cancel").on_click(|_, window, cx| cancel_when(window, cx))),
+                )
+            })
             .when(!clashes.is_empty(), |el| {
                 el.child(
                     h_flex()
@@ -609,7 +755,7 @@ fn file_section(cx: &App) -> SettingGroup {
     SettingGroup::new()
         .title("Your bindings")
         .description(format!(
-            "Changes here are rules in {}, which win over the defaults. Edits made in another app take effect when Orbit comes back to the front.",
+            "Changes here are rules in {}, which win over the defaults. Edits saved in another app apply at once. In “where it applies”, name contexts (Workspace, Thread, Composer, Terminal, Input, Usage) and keys (turnRunning, terminalOpen, previewOpen, filesOpen, composerEmpty), joined with &&, || and !.",
             keymap::FILE_NAME
         ))
         .items([
@@ -678,6 +824,7 @@ mod tests {
         assert_eq!(label("orbit::ToggleSidebar"), "Show or hide the sidebar");
         assert_eq!(label("terminal::ScrollPageUp"), "Scroll page up");
         assert_eq!(label("voice::Dictate"), "Dictate");
+        assert_eq!(label("script.dev-server.run"), "Run the project’s dev-server target");
     }
 
     #[test]

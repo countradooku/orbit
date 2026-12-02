@@ -35,9 +35,39 @@ gpui_kit::actions!(
         /// The Usage page: limits, tokens and cost.
         GoUsage,
         /// Read every account's limits now.
-        RefreshUsage
+        RefreshUsage,
+        /// The Usage page's chart shows cost per day (`c`).
+        ShowUsageCost,
+        /// ...or tokens per day (`t`).
+        ShowUsageTokens,
+        /// Scrolls the Usage page to the limits (`l`).
+        ShowUsageLimits,
     ]
 );
+
+/// The Usage page's range: index into its ranges (Today, 7, 30, 90 days,
+/// All time), `mod+shift+1`…`mod+shift+5`.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = orbit_usage, no_json)]
+pub struct UsagePeriod {
+    pub index: usize,
+}
+
+/// The Usage page's own keys; not while typing in a field.
+pub(crate) fn page_bindings() -> Vec<KeyBinding> {
+    const PAGE: Option<&str> = Some("Usage && !Input");
+    use crate::actions::platform;
+    vec![
+        KeyBinding::new("c", ShowUsageCost, PAGE),
+        KeyBinding::new("t", ShowUsageTokens, PAGE),
+        KeyBinding::new("l", ShowUsageLimits, PAGE),
+        KeyBinding::new(platform("cmd-shift-1", "ctrl-shift-1"), UsagePeriod { index: 0 }, PAGE),
+        KeyBinding::new(platform("cmd-shift-2", "ctrl-shift-2"), UsagePeriod { index: 1 }, PAGE),
+        KeyBinding::new(platform("cmd-shift-3", "ctrl-shift-3"), UsagePeriod { index: 2 }, PAGE),
+        KeyBinding::new(platform("cmd-shift-4", "ctrl-shift-4"), UsagePeriod { index: 3 }, PAGE),
+        KeyBinding::new(platform("cmd-shift-5", "ctrl-shift-5"), UsagePeriod { index: 4 }, PAGE),
+    ]
+}
 
 /// Edits wait this long before they are saved, so a run of toggles is one
 /// write.
@@ -57,6 +87,7 @@ impl Global for UsageModel {}
 
 pub fn init(app: Entity<AppState>, cx: &mut App) {
     cx.bind_keys([KeyBinding::new(crate::actions::platform("cmd-u", "ctrl-u"), GoUsage, None)]);
+    cx.bind_keys(page_bindings());
     // The window opens in front: read stale limits now.
     app.read(cx).send(Command::Usage(UsageCommand::Seen));
     cx.set_global(UsageModel { app, pending: None, save: None, alerts: alerts::Tracker::default() });

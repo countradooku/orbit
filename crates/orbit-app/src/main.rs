@@ -22,6 +22,7 @@ mod automations;
 mod badge;
 mod bots;
 mod composer;
+mod copy_keys;
 mod debug_input;
 mod files;
 #[cfg(debug_assertions)]

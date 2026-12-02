@@ -67,7 +67,8 @@ gpui_kit::actions!(orbit_forge, [GoPullRequests, RefreshForge, SelectNextItem, S
 pub fn init(app: Entity<AppState>, cx: &mut App) {
     integrations::init(app, cx);
     cx.bind_keys([
-        KeyBinding::new(crate::actions::platform("cmd-shift-g", "ctrl-shift-g"), GoPullRequests, None),
+        // In the workspace: Home's draft composer takes mod+shift+g for its branch.
+        KeyBinding::new(crate::actions::platform("cmd-shift-g", "ctrl-shift-g"), GoPullRequests, crate::actions::IN_WORKSPACE),
         KeyBinding::new("f5", RefreshForge, Some("Forge")),
         KeyBinding::new("down", SelectNextItem, Some("Forge")),
         KeyBinding::new("up", SelectPreviousItem, Some("Forge")),

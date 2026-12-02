@@ -33,6 +33,38 @@ pub struct RunProjectTarget {
     pub name: String,
 }
 
+/// Runs the target whose id is `id` in the thread in front, when its
+/// project has one: `script.<id>.run` in keybindings.json, the id being the
+/// target's name in lowercase with dashes ([`script_id`]). Otherwise the key
+/// goes on to the next binding.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = project, no_json)]
+pub struct RunScript {
+    pub id: String,
+}
+
+/// A target's id in `script.<id>.run`: its name in lowercase, each run of
+/// other characters a dash ("Dev server" is `dev-server`).
+pub fn script_id(name: &str) -> String {
+    let mut id = String::with_capacity(name.len());
+    for c in name.trim().chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            id.push(c);
+        } else if !id.is_empty() && !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    id.trim_end_matches('-').to_owned()
+}
+
+/// The id in `script.<id>.run`, when `command` is one.
+pub fn command_script_id(command: &str) -> Option<&str> {
+    let id = command.strip_prefix("script.")?.strip_suffix(".run")?;
+    let valid = id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    valid.then_some(id)
+}
+
 pub fn init(cx: &mut App) {
     bind_keys(cx);
 }
@@ -464,7 +496,7 @@ impl Render for ScriptEditor {
             .child(field(
                 "Shortcut",
                 key_row.into_any_element(),
-                Some("Runs it in the thread in front. Click, then press the keys; Backspace clears."),
+                Some("Runs it in the thread in front. Click, then press the keys; Backspace clears. In keybindings.json, script.<name>.run (lowercase, dashes for spaces) runs a target of that name in any project."),
                 shown(problems.key, true),
             ))
     }
@@ -519,6 +551,17 @@ mod tests {
         assert!(name_problem("dev", &others).unwrap().contains("Another run target"));
         assert!(name_problem("worktree setup", &others).unwrap().contains("setup run"));
         assert_eq!(name_problem("Lint", &others), None);
+    }
+
+    #[test]
+    fn script_commands_name_targets_by_id() {
+        use super::{command_script_id, script_id};
+        assert_eq!(script_id("Dev server"), "dev-server");
+        assert_eq!(script_id("  Test:unit (fast) "), "test-unit-fast");
+        assert_eq!(command_script_id("script.dev-server.run"), Some("dev-server"));
+        assert_eq!(command_script_id("script.Dev.run"), None, "ids are lowercase");
+        assert_eq!(command_script_id("script..run"), None);
+        assert_eq!(command_script_id("orbit::NewThread"), None);
     }
 
     #[test]

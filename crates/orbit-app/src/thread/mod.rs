@@ -101,6 +101,29 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+/// The thread's key context: `Thread`, plus `turnRunning`, `terminalOpen`,
+/// `previewOpen` and `filesOpen` while they hold.
+pub(crate) fn thread_context(running: bool, terminal: bool, preview: bool, files: bool) -> KeyContext {
+    let mut context = KeyContext::default();
+    context.add("Thread");
+    for (on, key) in [(running, "turnRunning"), (terminal, "terminalOpen"), (preview, "previewOpen"), (files, "filesOpen")] {
+        if on {
+            context.add(key);
+        }
+    }
+    context
+}
+
+/// The right-panel key on (files, preview) open now and what it hid
+/// before: what opens next, and what it remembers.
+pub(crate) fn right_panel_toggle(open: (bool, bool), hidden: Option<(bool, bool)>) -> ((bool, bool), Option<(bool, bool)>) {
+    if open.0 || open.1 {
+        ((false, false), Some(open))
+    } else {
+        (hidden.unwrap_or((true, false)), None)
+    }
+}
+
 /// The open find bar.
 struct Find {
     input: Entity<InputState>,
@@ -183,6 +206,8 @@ pub struct ThreadView {
     /// The preview browser, created the first time it opens.
     browser: Option<Entity<BrowserView>>,
     browser_open: bool,
+    /// The right-hand panels the right-panel key hid: (files, preview).
+    right_hidden: Option<(bool, bool)>,
     browser_split: Entity<ResizableState>,
     /// Dev-server addresses seen in the thread and its terminal.
     urls: browser::Suggestions,
@@ -331,6 +356,7 @@ impl ThreadView {
             split: cx.new(|_| ResizableState::default()),
             browser: None,
             browser_open: false,
+            right_hidden: None,
             browser_split: cx.new(|_| ResizableState::default()),
             urls: browser::Suggestions::default(),
             shown: true,
@@ -458,6 +484,24 @@ impl ThreadView {
     }
 
     // ── Preview browser ──────────────────────────────────────────────────
+
+    /// `mod+alt+b`: hides the files and the preview together, or brings
+    /// back what it hid (the files when nothing was).
+    fn toggle_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = (self.panels.files.read(cx).is_open(), self.browser_open);
+        let (next, hidden) = right_panel_toggle(open, self.right_hidden);
+        self.right_hidden = hidden;
+        if next.0 != open.0 {
+            self.panels.files.update(cx, |files, cx| files.set_open(next.0, window, cx));
+        }
+        if next.1 != open.1 {
+            self.toggle_browser(window, cx);
+        }
+        if !next.0 && !next.1 {
+            Composer::focus(&self.composer.clone(), window, cx);
+        }
+        cx.notify();
+    }
 
     /// Opens the preview browser beside the conversation, or closes it.
     pub fn toggle_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -610,6 +654,13 @@ impl ThreadView {
         let status = self.thread(cx).map(|t| t.status.clone()).unwrap_or_default();
         self.dismissed = banners::banner(&status, None).map(|b| b.key());
         cx.notify();
+    }
+
+    /// `Thread`, with the context keys a `when` clause can test: the turn
+    /// runs, and which panels are open ([`crate::keymap::STATE_KEYS`]).
+    fn key_context(&self, cx: &App) -> KeyContext {
+        let running = self.thread(cx).is_some_and(|t| t.status.is_busy());
+        thread_context(running, self.panels.dock.read(cx).visible(), self.browser_open, self.panels.files.read(cx).is_open())
     }
 
     fn thread<'a>(&self, cx: &'a App) -> Option<&'a Thread> {
@@ -1626,7 +1677,7 @@ impl Render for ThreadView {
             );
         v_flex()
             .size_full()
-            .key_context("Thread")
+            .key_context(self.key_context(cx))
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &FindInThread, window, cx| this.open_find(window, cx)))
             // Ctrl+F inside a text field without its own search (the
@@ -1641,10 +1692,12 @@ impl Render for ThreadView {
                 this.minimap.update(cx, |m, cx| m.step(true, cx));
             }))
             .on_action(cx.listener(|this, _: &ToggleBrowser, window, cx| this.toggle_browser(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::ToggleRightPanel, window, cx| this.toggle_right_panel(window, cx)))
             .on_action(cx.listener(Self::toggle_files))
             .on_action(cx.listener(Self::quick_open))
             .on_action(cx.listener(Self::run_target))
             .on_action(cx.listener(Self::run_project_target))
+            .on_action(cx.listener(Self::run_script))
             .on_action(cx.listener(Self::stop_target))
             .on_action(cx.listener(Self::run_default_target))
             .on_action(cx.listener(Self::project_settings))

@@ -204,6 +204,26 @@ impl Workspace {
         // file are shown once the window is up.
         let report = keymap::reload(cx);
         cx.defer_in(window, move |this, window, cx| this.show_keymap_report(&report, false, window, cx));
+        // Saved in another editor: applied at once, with the same report.
+        if let Some(mut changes) = keymap::watch(cx) {
+            cx.spawn_in(window, async move |this, cx| {
+                use futures::StreamExt as _;
+                while changes.next().await.is_some() {
+                    // An editor's save is a burst of events: read once it settles.
+                    cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                    while changes.try_recv().is_ok() {}
+                    let shown = this.update_in(cx, |this, window, cx| {
+                        if let Some(report) = keymap::reload_if_changed(cx) {
+                            this.show_keymap_report(&report, true, window, cx);
+                        }
+                    });
+                    if shown.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         // A window that opens with nothing focused (the home page) still
         // takes the workspace's keys, F6 among them.
         let focus = cx.focus_handle();
@@ -1358,6 +1378,41 @@ impl Workspace {
         self.patch_current(|t| ThreadPatch { pinned: Some(!t.pinned), ..Default::default() }, window, cx);
     }
 
+    /// The pull request open on the Pull requests page, when it is in front.
+    fn open_pull_request(&self, cx: &App) -> Option<(u64, Option<PullRequest>)> {
+        if self.route != Route::Forge {
+            return None;
+        }
+        let forge = self.forge.read(cx);
+        let number = forge.selected_pr?;
+        let detail = forge.pr.value.as_ref().map(|d| d.pr.clone()).filter(|pr| pr.number == number);
+        Some((number, detail))
+    }
+
+    fn copy_reference(&mut self, _: &CopyReference, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.open_pull_request(cx).and_then(|(_, pr)| pr);
+        let thread = self.current_thread(cx);
+        self.copy(crate::copy_keys::reference(open.as_ref(), thread.as_ref()), window, cx);
+    }
+
+    fn copy_pr_number(&mut self, _: &CopyPullRequestNumber, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.open_pull_request(cx).map(|(number, _)| number);
+        let thread = self.current_thread(cx);
+        self.copy(crate::copy_keys::pr_number(open, thread.as_ref()), window, cx);
+    }
+
+    /// Puts `copied` on the clipboard with its notice; with nothing to
+    /// copy the key goes on (a text field's own binding, say).
+    fn copy(&mut self, copied: Option<crate::copy_keys::Copied>, window: &mut Window, cx: &mut Context<Self>) {
+        match copied {
+            Some(copied) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(copied.text));
+                window.push_notification(Notification::info(copied.notice), cx);
+            }
+            None => cx.propagate(),
+        }
+    }
+
     fn archive_thread(&mut self, _: &ArchiveThread, window: &mut Window, cx: &mut Context<Self>) {
         self.patch_current(|t| ThreadPatch { archived: Some(!t.archived), ..Default::default() }, window, cx);
     }
@@ -1812,6 +1867,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::rename_thread))
             .on_action(cx.listener(Self::settle_thread))
             .on_action(cx.listener(Self::pin_thread))
+            .on_action(cx.listener(Self::copy_reference))
+            .on_action(cx.listener(Self::copy_pr_number))
             .on_action(cx.listener(Self::archive_thread))
             .on_action(cx.listener(Self::open_beside_action))
             .on_action(cx.listener(Self::open_thread_beside))
