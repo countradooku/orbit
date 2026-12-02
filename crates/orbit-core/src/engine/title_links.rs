@@ -119,13 +119,13 @@ async fn read_one(service: &Forge, config: &ForgeConfig, git: &Git, repo: Option
             let repo = repo?;
             let detail = service.pull_request(config, git, repo, link.number, false).await.ok()?.value;
             // Another repository's pull request with the same number.
-            (detail.pr.url == link.url || detail.pr.url.is_empty()).then(|| (detail.pr.title, detail.body))
+            (detail.pr.url == link.url || detail.pr.url.is_empty()).then_some((detail.pr.title, detail.body))
         }
         LinkKind::Issue => {
             // Only the project's own host is asked (no repository, no read).
             let repo = Some(repo?);
             let detail = service.issue(config, git, repo, link.tracker, &link.number.to_string(), false).await.ok()?;
-            (detail.issue.url.is_empty() || detail.issue.url == link.url).then(|| (detail.issue.title, detail.body))
+            (detail.issue.url.is_empty() || detail.issue.url == link.url).then_some((detail.issue.title, detail.body))
         }
     }
 }

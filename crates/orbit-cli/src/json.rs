@@ -199,9 +199,9 @@ pub fn decision(d: &Decision) -> Value {
         Decision::Choose { id } => json!({"decision": "choose", "id": id}),
         // Never the value or the code.
         Decision::Secret { save, .. } => json!({"decision": "secret", "saved": save}),
-        Decision::Link { machine, address, .. } => json!({"decision": "link", "machine": machine, "address": address}),
-        Decision::AnswerWith { text, attachments } => {
-            json!({"decision": "answer", "text": text, "attachments": attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>()})
+        Decision::Link(link) => json!({"decision": "link", "machine": link.machine, "address": link.address}),
+        Decision::AnswerWith(answer) => {
+            json!({"decision": "answer", "text": answer.text, "attachments": answer.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>()})
         }
     }
 }

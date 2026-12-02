@@ -1394,7 +1394,12 @@ impl Parser {
                 }
                 // The engine turns attachments into text before a session
                 // sees the answer; read the text if one arrives as is.
-                Decision::Answer { text } | Decision::AnswerWith { text, .. } => {
+                Decision::Answer { .. } | Decision::AnswerWith(_) => {
+                    let text = match decision {
+                        Decision::AnswerWith(answer) => &answer.text,
+                        Decision::Answer { text } => text,
+                        _ => unreachable!("matched above"),
+                    };
                     q.answer = Some(if q.multi {
                         Answer::Many(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
                     } else {
@@ -1489,7 +1494,12 @@ impl Parser {
                 let msg = "The user declined this tool call and stopped the turn.";
                 out.replies.push(deny_reply(id, msg, tool_use_id.as_deref(), true));
             }
-            Decision::Deny { feedback } | Decision::Answer { text: feedback } | Decision::AnswerWith { text: feedback, .. } => {
+            Decision::Deny { .. } | Decision::Answer { .. } | Decision::AnswerWith(_) => {
+                let feedback = match decision {
+                    Decision::Deny { feedback } | Decision::Answer { text: feedback } => feedback,
+                    Decision::AnswerWith(answer) => &answer.text,
+                    _ => unreachable!("matched above"),
+                };
                 let msg = match (p.tool.as_str(), feedback.trim().is_empty()) {
                     ("ExitPlanMode", true) => "The user wants to keep planning. Ask what to change.".to_owned(),
                     ("ExitPlanMode", false) => format!("The user wants changes to the plan: {feedback}"),

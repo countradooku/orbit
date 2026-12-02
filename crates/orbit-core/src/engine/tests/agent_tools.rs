@@ -105,7 +105,7 @@ fn a_linked_machine_is_kept_for_the_cli() {
     h.call(Command::Resolve {
         thread: id,
         request: pending.request.id,
-        decision: Decision::Link { machine: "studio".into(), address: "ws://studio.local:7420".into(), code: "tok-1".into() },
+        decision: Decision::link("studio", "ws://studio.local:7420", "tok-1"),
     });
     let Ok(Reply::Text(text)) = link.recv().unwrap() else { panic!() };
     assert!(text.contains("orbit --host studio"), "{text}");
@@ -125,7 +125,7 @@ fn an_answer_with_files_tells_the_agent_where_they_are() {
     h.wait("the request", |h| !h.thread(id).pending.is_empty());
     let request = h.thread(id).pending[0].request.id;
     let Reply::Blob(file) = h.call(Command::PutBlob { name: "mock.png".into(), mime: "image/png".into(), data: vec![1, 2, 3] }) else { panic!() };
-    h.call(Command::Resolve { thread: id, request, decision: Decision::AnswerWith { text: "Like this".into(), attachments: vec![file] } });
+    h.call(Command::Resolve { thread: id, request, decision: Decision::answer_with("Like this", vec![file]) });
     h.wait("the answer", |h| h.thread(id).pending.is_empty());
     let resolution = h.items.values().find_map(|i| match &i.body {
         ItemBody::Request(r) if r.id == request => r.resolution.clone(),

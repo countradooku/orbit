@@ -279,9 +279,10 @@ impl Orchestrator {
             (Asked::Link, Decision::Deny { .. } | Decision::Cancel) => {
                 let _ = waiting.reply.send(Err(declined("to link a machine", &decision)));
             }
-            (Asked::Link, Decision::Link { machine, address, code }) => {
-                let name = machine.trim();
-                let address = address.trim();
+            (Asked::Link, Decision::Link(link)) => {
+                let name = link.machine.trim();
+                let address = link.address.trim();
+                let code = &link.code;
                 if name.is_empty() || address.is_empty() {
                     self.agent_tools.waits.insert(request, Waiting { kind: Asked::Link, reply: waiting.reply });
                     return Err("Choose a machine, or give its address.".into());
@@ -350,7 +351,8 @@ impl Orchestrator {
     /// An answer with files as the agent's session receives it.
     pub(crate) fn session_decision(&self, decision: Decision) -> Decision {
         match decision {
-            Decision::AnswerWith { text, attachments } => {
+            Decision::AnswerWith(answer) => {
+                let FilesAnswer { text, attachments } = *answer;
                 let files: Vec<(String, String)> = attachments
                     .iter()
                     .filter(|a| a.hash.len() > 2)

@@ -628,7 +628,7 @@ impl Hub {
             Decision::Cancel => "Denied and stopped".to_owned(),
             Decision::Choose { .. } | Decision::AnswerWith { .. } => "Answered".to_owned(),
             Decision::Secret { .. } => "Shared".to_owned(),
-            Decision::Link { machine, .. } => format!("Linked {machine}"),
+            Decision::Link(link) => format!("Linked {}", link.machine),
         };
         let mut msg = asked.msg.clone();
         msg.buttons.clear();

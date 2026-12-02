@@ -451,9 +451,9 @@ impl Printer {
                         Decision::Cancel => "denied and stopped".to_owned(),
                         Decision::Choose { id } => format!("chose {id}"),
                         Decision::Secret { .. } => "shared".to_owned(),
-                        Decision::Link { machine, .. } => format!("linked {machine}"),
-                        Decision::AnswerWith { text, attachments } => {
-                            format!("answered: {} (+{} files)", json::one_line(text, 100), attachments.len())
+                        Decision::Link(link) => format!("linked {}", link.machine),
+                        Decision::AnswerWith(answer) => {
+                            format!("answered: {} (+{} files)", json::one_line(&answer.text, 100), answer.attachments.len())
                         }
                     };
                     format!("  ? {} → {what}\n", json::request_summary(&r.kind))

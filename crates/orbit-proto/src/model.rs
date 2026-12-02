@@ -854,12 +854,41 @@ pub enum Decision {
     /// the host's keychain for the next request of the same name. Never
     /// logged: the timeline records it as [`Decision::Allow`].
     Secret { value: String, save: bool },
-    /// The machine for a [`RequestKind::Link`]: its name, address and the
-    /// pairing code (or token) it gave. Logged as [`Decision::Allow`].
-    Link { machine: String, address: String, code: String },
+    /// The machine for a [`RequestKind::Link`]. Logged as
+    /// [`Decision::Allow`]. Boxed, like [`Decision::AnswerWith`], so every
+    /// item stays small.
+    Link(Box<LinkAnswer>),
     /// An answer to a question with files attached to it (stored blobs);
     /// the agent receives the text followed by where each file is.
-    AnswerWith { text: String, attachments: Vec<Attachment> },
+    AnswerWith(Box<FilesAnswer>),
+}
+
+/// The machine a [`Decision::Link`] links: its name, address and the
+/// pairing code (or token) it gave.
+#[derive(Clone, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct LinkAnswer {
+    pub machine: String,
+    pub address: String,
+    pub code: String,
+}
+
+/// An answer with files ([`Decision::AnswerWith`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct FilesAnswer {
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+}
+
+impl Decision {
+    pub fn link(machine: impl Into<String>, address: impl Into<String>, code: impl Into<String>) -> Decision {
+        Decision::Link(Box::new(LinkAnswer { machine: machine.into(), address: address.into(), code: code.into() }))
+    }
+
+    pub fn answer_with(text: impl Into<String>, attachments: Vec<Attachment>) -> Decision {
+        Decision::AnswerWith(Box::new(FilesAnswer { text: text.into(), attachments }))
+    }
 }
 
 impl std::fmt::Debug for Decision {
@@ -873,11 +902,11 @@ impl std::fmt::Debug for Decision {
             Decision::Cancel => write!(f, "Cancel"),
             Decision::Choose { id } => f.debug_struct("Choose").field("id", id).finish(),
             Decision::Secret { save, .. } => f.debug_struct("Secret").field("value", &"<hidden>").field("save", save).finish(),
-            Decision::Link { machine, address, .. } => {
-                f.debug_struct("Link").field("machine", machine).field("address", address).field("code", &"<hidden>").finish()
+            Decision::Link(link) => {
+                f.debug_struct("Link").field("machine", &link.machine).field("address", &link.address).field("code", &"<hidden>").finish()
             }
-            Decision::AnswerWith { text, attachments } => {
-                f.debug_struct("AnswerWith").field("text", text).field("attachments", attachments).finish()
+            Decision::AnswerWith(answer) => {
+                f.debug_struct("AnswerWith").field("text", &answer.text).field("attachments", &answer.attachments).finish()
             }
         }
     }
@@ -904,7 +933,8 @@ impl Decision {
     pub fn for_log(&self) -> Decision {
         match self {
             Decision::Secret { .. } | Decision::Link { .. } => Decision::Allow,
-            Decision::AnswerWith { text, attachments } => {
+            Decision::AnswerWith(answer) => {
+                let (text, attachments) = (&answer.text, &answer.attachments);
                 let names: Vec<&str> = attachments.iter().map(|a| a.name.as_str()).collect();
                 let text = if names.is_empty() { text.clone() } else { format!("{text}\n\nAttached: {}", names.join(", ")) };
                 Decision::Answer { text: text.trim().to_owned() }
@@ -1241,11 +1271,11 @@ mod agent_tool_tests {
         let secret = Decision::Secret { value: "sk-123".into(), save: true };
         assert_eq!(secret.for_log(), Decision::Allow);
         assert!(!format!("{secret:?}").contains("sk-123"));
-        let link = Decision::Link { machine: "studio".into(), address: "ws://studio:7420".into(), code: "ABCD".into() };
+        let link = Decision::link("studio", "ws://studio:7420", "ABCD");
         assert_eq!(link.for_log(), Decision::Allow);
         assert!(!format!("{link:?}").contains("ABCD"));
         let attachment = Attachment { name: "shot.png".into(), mime: "image/png".into(), hash: "ab".into(), size: 3 };
-        let answer = Decision::AnswerWith { text: "Like this".into(), attachments: vec![attachment] };
+        let answer = Decision::answer_with("Like this", vec![attachment]);
         assert_eq!(answer.for_log(), Decision::Answer { text: "Like this\n\nAttached: shot.png".into() });
     }
 
