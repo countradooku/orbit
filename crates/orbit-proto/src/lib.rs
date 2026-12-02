@@ -41,6 +41,7 @@ pub mod status;
 pub mod teams;
 pub mod threads;
 pub mod telemetry;
+pub mod theme;
 pub mod usage;
 pub mod voice;
 pub mod wire;
@@ -74,6 +75,7 @@ pub use models::*;
 pub use plugin::*;
 pub use policy::*;
 pub use prefs::*;
+pub use theme::*;
 pub use provider::*;
 pub use review::*;
 pub use settings::*;
@@ -174,6 +176,13 @@ pub use workspace::*;
 /// `VoiceReply`); it leaves the number to the merge.
 /// The Providers and MCP Apps package adds MCP Apps (`Command::McpApp`,
 /// `Reply::McpApp`; see [`mcp_app`]); it leaves the number to the merge.
+/// The automations, settings, appearance and updates package adds a run's
+/// base branch (`AutomationSpec::base_branch`, meta log schema 8) and
+/// host-published themes with a background image (`Command::Theme`,
+/// `Reply::Theme`, `Event::ThemesPublished`), and Tailscale serve for the
+/// shared host (`ShareCommand::Serve`, `ShareStatus::serve_url`,
+/// `serve_busy` and `serve_error`, with `HostReply::Share` boxed); it
+/// leaves the number to the merge.
 pub const PROTOCOL_VERSION: u16 = 48;
 
 /// WebSocket subprotocol name negotiated during the upgrade.

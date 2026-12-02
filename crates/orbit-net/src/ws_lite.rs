@@ -5,11 +5,19 @@
 //! to 200 ms on some machines: invisible in a long-lived app, but most of a
 //! CLI call's run time. A client needs little of what that stream offers
 //! (binary messages, ping replies, close), so it is done directly.
+//!
+//! `wss://` goes through TLS (rustls with the system's certificates): a
+//! shared host that Tailscale serves has a `*.ts.net` name with a real
+//! certificate. Orbit's own encryption (Noise) still runs inside it.
+
+use std::sync::{Arc, OnceLock};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+
+type ReadHalf = Box<dyn AsyncRead + Send + Unpin>;
+type WriteHalf = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// Largest message accepted, as on the server.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
@@ -23,41 +31,131 @@ pub(crate) enum Incoming {
 }
 
 pub(crate) struct Reader {
-    stream: OwnedReadHalf,
+    stream: ReadHalf,
     buf: BytesMut,
     /// A fragmented message being assembled.
     partial: Option<BytesMut>,
 }
 
 pub(crate) struct Writer {
-    stream: OwnedWriteHalf,
+    stream: WriteHalf,
     out: Vec<u8>,
 }
 
-/// Connects to `ws://host:port/path` and completes the upgrade.
-pub(crate) async fn connect(url: &str, protocol: &str) -> Result<(Reader, Writer), String> {
-    let rest = url.strip_prefix("ws://").ok_or_else(|| format!("unsupported URL {url} (use ws://)"))?;
+/// Where a `ws://` or `wss://` URL points.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Target<'a> {
+    pub secure: bool,
+    /// `host:port` as the URL gives it (the `Host` header).
+    pub authority: &'a str,
+    /// The host name or IP, without brackets.
+    pub host: &'a str,
+    /// What to connect to: the authority, with the scheme's port when it
+    /// gives none.
+    pub dial: String,
+    pub path: &'a str,
+}
+
+/// Splits a `ws://` or `wss://` URL.
+pub(crate) fn target(url: &str) -> Result<Target<'_>, String> {
+    let (secure, rest) = match (url.strip_prefix("wss://"), url.strip_prefix("ws://")) {
+        (Some(rest), _) => (true, rest),
+        (None, Some(rest)) => (false, rest),
+        _ => return Err(format!("unsupported URL {url} (use ws:// or wss://)")),
+    };
     let (authority, path) = match rest.find('/') {
         Some(ix) => (&rest[..ix], &rest[ix..]),
         None => (rest, "/"),
     };
-    let stream = match authority.parse::<std::net::SocketAddr>() {
+    let (host, port) = match authority.rsplit_once(':') {
+        // `[::1]` alone has colons but no port.
+        Some((h, p)) if p.parse::<u16>().is_ok() && !authority.ends_with(']') => (h, Some(p)),
+        _ => (authority, None),
+    };
+    let host = host.trim_matches(['[', ']']);
+    if host.is_empty() {
+        return Err(format!("no host in {url}"));
+    }
+    let dial = match port {
+        Some(_) => authority.to_owned(),
+        None if host.contains(':') => format!("[{host}]:{}", if secure { 443 } else { 80 }),
+        None => format!("{host}:{}", if secure { 443 } else { 80 }),
+    };
+    Ok(Target { secure, authority, host, dial, path })
+}
+
+/// The TLS settings for `wss://`: the system's certificates.
+fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in rustls_native_certs::load_native_certs().certs {
+                let _ = roots.add(cert);
+            }
+            if roots.is_empty() {
+                return Err("Couldn’t load the system’s certificates for a wss:// address.".to_owned());
+            }
+            client_config(roots)
+        })
+        .clone()
+}
+
+/// TLS settings that trust `roots`.
+fn client_config(roots: rustls::RootCertStore) -> Result<Arc<rustls::ClientConfig>, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// Connects to `ws://host:port/path` or `wss://…` and completes the
+/// upgrade.
+pub(crate) async fn connect(url: &str, protocol: &str) -> Result<(Reader, Writer), String> {
+    let tls = if url.starts_with("wss://") { Some(tls_config()?) } else { None };
+    connect_with(url, protocol, tls).await
+}
+
+/// [`connect`], with the TLS settings for `wss://` given.
+async fn connect_with(url: &str, protocol: &str, tls: Option<Arc<rustls::ClientConfig>>) -> Result<(Reader, Writer), String> {
+    let target = target(url)?;
+    let stream = match target.dial.parse::<std::net::SocketAddr>() {
         // An IP needs no resolver round trip.
         Ok(addr) => TcpStream::connect(addr).await,
-        Err(_) => TcpStream::connect(authority).await,
+        Err(_) => TcpStream::connect(&target.dial).await,
     }
     .map_err(|e| e.to_string())?;
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
-    let mut stream = stream;
-    let handshake = sockudo_ws::handshake::client_handshake(&mut stream, authority, path, Some(protocol))
+    if !target.secure {
+        return upgrade(stream, &target, protocol).await;
+    }
+    let tls = tls.ok_or("a wss:// address needs TLS settings")?;
+    let name = rustls::pki_types::ServerName::try_from(target.host.to_owned())
+        .map_err(|_| format!("“{}” is not a valid host name.", target.host))?;
+    let stream = tokio_rustls::TlsConnector::from(tls)
+        .connect(name, stream)
+        .await
+        .map_err(|e| format!("The secure connection to {} failed: {e}", target.host))?;
+    upgrade(stream, &target, protocol).await
+}
+
+/// The WebSocket upgrade on a connected stream.
+async fn upgrade<S>(mut stream: S, target: &Target<'_>, protocol: &str) -> Result<(Reader, Writer), String>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let handshake = sockudo_ws::handshake::client_handshake(&mut stream, target.authority, target.path, Some(protocol))
         .await
         .map_err(|e| e.to_string())?;
-    let (read, write) = stream.into_split();
+    let (read, write) = tokio::io::split(stream);
     let mut buf = BytesMut::with_capacity(16 * 1024);
     if let Some(leftover) = handshake.leftover {
         buf.extend_from_slice(&leftover);
     }
-    Ok((Reader { stream: read, buf, partial: None }, Writer { stream: write, out: Vec::with_capacity(1024) }))
+    Ok((Reader { stream: Box::new(read), buf, partial: None }, Writer { stream: Box::new(write), out: Vec::with_capacity(1024) }))
 }
 
 impl Reader {
@@ -228,6 +326,69 @@ mod tests {
     }
 
     #[test]
+    fn urls_name_their_host_port_and_path() {
+        let t = target("wss://studio.tail1234.ts.net:8443/").unwrap();
+        assert_eq!((t.secure, t.host, t.dial.as_str(), t.path), (true, "studio.tail1234.ts.net", "studio.tail1234.ts.net:8443", "/"));
+        let t = target("wss://studio.tail1234.ts.net").unwrap();
+        assert_eq!((t.authority, t.dial.as_str(), t.path), ("studio.tail1234.ts.net", "studio.tail1234.ts.net:443", "/"));
+        let t = target("ws://100.64.0.7:7840/").unwrap();
+        assert_eq!((t.secure, t.dial.as_str()), (false, "100.64.0.7:7840"));
+        let t = target("ws://[fd7a:115c::1]:7840/x").unwrap();
+        assert_eq!((t.host, t.dial.as_str(), t.path), ("fd7a:115c::1", "[fd7a:115c::1]:7840", "/x"));
+        assert_eq!(target("wss://[::1]").unwrap().dial, "[::1]:443");
+        assert!(target("http://example.com/").is_err());
+        assert!(target("wss:///").is_err());
+    }
+
+    /// A `wss://` connection end to end: TLS with a certificate for
+    /// `localhost` (trusted here as a root), the upgrade, and frames both
+    /// ways inside it.
+    #[test]
+    fn wss_connects_through_tls_and_carries_frames() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cert = rustls::pki_types::CertificateDer::from(include_bytes!("../tests/fixtures/localhost-cert.der").to_vec());
+            let key = rustls::pki_types::PrivateKeyDer::Pkcs8(include_bytes!("../tests/fixtures/localhost-key.der").to_vec().into());
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let server = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], key)
+                .unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                sockudo_ws::handshake::server_handshake(&mut tls).await.unwrap();
+                tls.write_all(&server_frame(true, 2, b"hello over tls")).await.unwrap();
+                // The client's masked frame, echoed back unmasked.
+                let mut buf = BytesMut::new();
+                loop {
+                    if let Some((_, opcode, payload)) = take_frame(&mut buf).unwrap() {
+                        tls.write_all(&server_frame(true, opcode, &payload)).await.unwrap();
+                        break;
+                    }
+                    tls.read_buf(&mut buf).await.unwrap();
+                }
+                tls
+            });
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert).unwrap();
+            let url = format!("wss://localhost:{port}/");
+            let (mut reader, mut writer) = connect_with(&url, "orbit.v1", Some(client_config(roots).unwrap())).await.unwrap();
+            assert_eq!(reader.next().await.unwrap(), Incoming::Binary(Bytes::from_static(b"hello over tls")));
+            writer.binary(b"and back").await.unwrap();
+            assert_eq!(reader.next().await.unwrap(), Incoming::Binary(Bytes::from_static(b"and back")));
+            // A certificate no root vouches for is refused.
+            let untrusted = client_config(rustls::RootCertStore::empty()).unwrap();
+            assert!(connect_with(&url, "orbit.v1", Some(untrusted)).await.is_err());
+        });
+    }
+
+    #[test]
     fn partial_frames_wait_and_fragments_are_joined() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
@@ -236,7 +397,7 @@ mod tests {
             let client = TcpStream::connect(addr).await.unwrap();
             let (mut server, _) = listener.accept().await.unwrap();
             let (read, _write) = client.into_split();
-            let mut reader = Reader { stream: read, buf: BytesMut::new(), partial: None };
+            let mut reader = Reader { stream: Box::new(read), buf: BytesMut::new(), partial: None };
             let mut bytes = server_frame(false, 2, b"hel");
             bytes.extend(server_frame(true, 9, b"p"));
             bytes.extend(server_frame(true, 0, b"lo"));

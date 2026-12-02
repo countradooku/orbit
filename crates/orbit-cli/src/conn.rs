@@ -81,6 +81,10 @@ pub fn resolve(global: &Map<String, Value>, env: &Env) -> Result<Target, CliErro
     if let Some(host) = flag("host").or_else(|| env.host.clone()) {
         // A machine the user linked for this host's agents (`request_link`).
         if let Some(linked) = linked_machine(&data_dir, &host) {
+            if data_dir.join(LINKED_OFF_MARKER).exists() {
+                return Err(CliError::unavailable(format!("“{host}” is a linked machine, and linked environments are off on this host."))
+                    .hint("Turn them on in Settings › General › Labs."));
+            }
             let token = flag("token").unwrap_or(linked.1);
             return Ok(Target { url: normalize_url(&linked.0), token, endpoint: None, data_dir });
         }
@@ -105,6 +109,10 @@ pub fn resolve(global: &Map<String, Value>, env: &Env) -> Result<Target, CliErro
         Err(err) => Err(CliError::unavailable(format!("Couldn’t read the engine’s endpoint: {err}"))),
     }
 }
+
+/// The engine's marker for linked environments switched off
+/// (`orbit_core`'s `LINKED_OFF_MARKER`; the CLI may run without the engine).
+const LINKED_OFF_MARKER: &str = "linked-environments-off";
 
 /// The address and token of the machine linked as `name`, from
 /// `<data>/linked-machines.json` (written by the engine when the user
@@ -304,5 +312,9 @@ mod tests {
         // An address is used as given.
         global.insert("host".into(), "other:1".into());
         assert_eq!(resolve(&global, &env).unwrap().url, "ws://other:1/");
+        // With linked environments off (Labs), a linked machine is refused.
+        std::fs::write(dir.path().join(LINKED_OFF_MARKER), "").unwrap();
+        global.insert("host".into(), "studio".into());
+        assert!(resolve(&global, &env).is_err());
     }
 }

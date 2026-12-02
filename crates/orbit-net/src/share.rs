@@ -50,6 +50,8 @@ pub struct ShareFile {
     pub enabled: bool,
     /// `ip:port`.
     pub listen: String,
+    /// `tailscale serve` was turned on for the listener.
+    pub serve: bool,
     pub devices: Vec<DeviceRecord>,
 }
 
@@ -139,10 +141,31 @@ pub fn verify_digits(code: &str, client_nonce: &str, host_nonce: &str, channel: 
     format!("{:03} {:03}", n / 1000, n % 1000)
 }
 
+/// The HTTPS port Tailscale serves the shared host's listener on (443 is
+/// the guest links' web listener's).
+pub const SERVE_PORT: u16 = 8443;
+
+/// What `tailscale serve` forwards to for a listener on `listen`: the
+/// address itself, or loopback for every network.
+pub fn serve_target(listen: &str) -> Option<String> {
+    let addr: std::net::SocketAddr = listen.trim().parse().ok()?;
+    let ip = if addr.ip().is_unspecified() { std::net::IpAddr::from([127, 0, 0, 1]) } else { addr.ip() };
+    Some(std::net::SocketAddr::new(ip, addr.port()).to_string())
+}
+
+/// `wss://<machine>.<tailnet>.ts.net:8443/` for a machine's tailnet name.
+pub fn serve_url(dns_name: &str) -> String {
+    format!("wss://{dns_name}:{SERVE_PORT}/")
+}
+
 /// The address a paired device should use, from the host's sharing status:
-/// the one listened on or, listening on every network, the first address
+/// Tailscale serve's `wss://` name when it serves the listener, else the
+/// one listened on or, listening on every network, the first address
 /// (Tailscale's first). `ws://ip:port/`.
 pub fn pair_host(status: &orbit_proto::ShareStatus) -> Option<String> {
+    if !status.serve_url.is_empty() {
+        return Some(status.serve_url.clone());
+    }
     let listen: std::net::SocketAddr = status.listen.trim().parse().ok()?;
     let ip = if listen.ip().is_unspecified() {
         let mut addresses: Vec<_> = status.addresses.iter().collect();
@@ -416,6 +439,11 @@ mod serve {
         /// Live connections per device: how many, closed on revoke, and
         /// whether they may only read and triage.
         connected: HashMap<String, Connected>,
+        /// Tailscale serve: the `wss://` address while it serves the
+        /// listener, whether a change is under way, and why it can't.
+        serve_url: String,
+        serve_busy: bool,
+        serve_error: String,
     }
 
     /// A device's live connections.
@@ -479,14 +507,62 @@ mod serve {
                     listener: None,
                     error: None,
                     connected: HashMap::new(),
+                    serve_url: String::new(),
+                    serve_busy: false,
+                    serve_error: String::new(),
                 }),
             });
             if enabled {
                 share.listen();
             }
+            if enabled && share.lock().file.serve {
+                // Tailscale keeps serving across restarts (`--bg`): find
+                // out whether it still does, and the name.
+                share.serve(true, false);
+            }
             share
         }
 
+        /// Turns `tailscale serve` of the listener on or off (`run`: else
+        /// only reads whether it serves), in the background; the status
+        /// says how it went.
+        fn serve(self: &Arc<Self>, on: bool, run: bool) {
+            let Some(target) = serve_target(&self.lock().file.listen) else { return };
+            self.lock().serve_busy = true;
+            let share = self.clone();
+            // Its own thread: called from inside a runtime or not.
+            let spawned = std::thread::Builder::new().name("orbit-serve".into()).spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+                runtime.block_on(serve_now(share, on, run, target));
+            });
+            if let Err(err) = spawned {
+                let mut inner = self.lock();
+                inner.serve_busy = false;
+                inner.serve_error = err.to_string();
+            }
+        }
+    }
+
+    /// [`Share::serve`]'s work.
+    async fn serve_now(share: Arc<Share>, on: bool, run: bool, target: String) {
+        let port = format!("--https={SERVE_PORT}");
+        let proxy = format!("http://{target}");
+        let args: Vec<&str> = if on { vec!["serve", "--bg", &port, &proxy] } else { vec!["serve", &port, "off"] };
+        let ran = if run { orbit_core::tailscale::run(&args).await.map(|_| ()) } else { Ok(()) };
+        let status = orbit_core::tailscale::status(&target, SERVE_PORT).await;
+        let mut inner = share.lock();
+        inner.serve_busy = false;
+        inner.serve_url = if status.serving { serve_url(&status.dns_name) } else { String::new() };
+        inner.serve_error = match ran {
+            Err(e) => format!("tailscale serve didn't {}: {e}", if on { "start" } else { "stop" }),
+            Ok(()) if on && !status.serving => {
+                if status.error.is_empty() { "Tailscale doesn't serve the listener.".to_owned() } else { status.error.clone() }
+            }
+            Ok(()) => String::new(),
+        };
+    }
+
+    impl Share {
         /// The encrypted transport's key.
         pub fn key(&self) -> &crate::noise::HostKey {
             &self.key
@@ -539,6 +615,9 @@ mod serve {
                     })
                     .collect(),
                 key: self.key.public_hex(),
+                serve_url: if inner.file.enabled { inner.serve_url.clone() } else { String::new() },
+                serve_busy: inner.serve_busy,
+                serve_error: inner.serve_error.clone(),
             }
         }
 
@@ -587,6 +666,18 @@ mod serve {
                         let _ = connected.revoked.send(true);
                     }
                     self.save(&inner);
+                }
+                ShareCommand::Serve { on } => {
+                    {
+                        let mut inner = self.lock();
+                        if on && !inner.file.enabled {
+                            return Err("Share this computer first, then serve it through Tailscale.".into());
+                        }
+                        inner.file.serve = on;
+                        inner.serve_error.clear();
+                        self.save(&inner);
+                    }
+                    self.serve(on, true);
                 }
                 ShareCommand::SetReadOnly { device, read_only } => {
                     let mut inner = self.lock();
@@ -786,6 +877,26 @@ mod tests {
     }
 
     #[test]
+    fn tailscale_serve_gives_pairing_links_a_wss_name() {
+        // Served: what Tailscale forwards to, and the name links carry.
+        assert_eq!(serve_target("100.101.102.103:7840").as_deref(), Some("100.101.102.103:7840"));
+        assert_eq!(serve_target("0.0.0.0:7840").as_deref(), Some("127.0.0.1:7840"));
+        assert_eq!(serve_target("nonsense"), None);
+        assert_eq!(serve_url("studio.tail1234.ts.net"), "wss://studio.tail1234.ts.net:8443/");
+        let mut status = orbit_proto::ShareStatus {
+            listen: "100.101.102.103:7840".into(),
+            addresses: vec![orbit_proto::ShareAddress { ip: "100.101.102.103".into(), label: "Tailscale".into(), encrypted: true }],
+            ..Default::default()
+        };
+        assert_eq!(pair_host(&status).as_deref(), Some("ws://100.101.102.103:7840/"));
+        status.serve_url = serve_url("studio.tail1234.ts.net");
+        assert_eq!(pair_host(&status).as_deref(), Some("wss://studio.tail1234.ts.net:8443/"));
+        let key = crate::noise::to_hex(&[7; 32]);
+        let link = pair_link(&pair_host(&status).unwrap(), "ABCD-EFGH", &key);
+        assert_eq!(parse_pair_link(&link), Some((format!("wss://studio.tail1234.ts.net:8443/#key={key}"), "ABCD-EFGH".into())));
+    }
+
+    #[test]
     fn both_sides_derive_the_same_digits() {
         let a = verify_digits("ABCD-EFGH", "c1", "h1", b"hash");
         assert_eq!(a, verify_digits("abcdefgh", "c1", "h1", b"hash"));
@@ -815,7 +926,7 @@ mod tests {
     #[test]
     fn tokens_are_kept_as_digests() {
         let dir = tempfile::tempdir().unwrap();
-        let mut file = ShareFile { enabled: true, listen: "127.0.0.1:7840".into(), devices: vec![] };
+        let mut file = ShareFile { enabled: true, listen: "127.0.0.1:7840".into(), ..Default::default() };
         file.devices.push(DeviceRecord { id: "d1".into(), name: "Laptop".into(), token_sha256: sha256_hex(b"secret"), ..Default::default() });
         file.save(dir.path()).unwrap();
         let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();

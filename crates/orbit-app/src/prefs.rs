@@ -15,6 +15,9 @@ const FILE_NAME: &str = "shell.json";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellPrefs {
+    /// The interface language (`crate::i18n`): a code, or empty for the
+    /// computer's.
+    pub language: String,
     /// Sounds for notes while Orbit is in the background (all off when
     /// false); which kinds, in `sound_kinds`.
     pub sounds: bool,
@@ -264,6 +267,7 @@ pub struct TargetKey {
 impl Default for ShellPrefs {
     fn default() -> Self {
         Self {
+            language: String::new(),
             sounds: true,
             group_by_project: false,
             toggled_sections: Vec::new(),

@@ -81,7 +81,43 @@ fn random(chars: usize) -> String {
     out
 }
 
+/// Why guest sharing is refused while its Labs switch is off.
+pub(crate) const GUEST_SHARING_OFF: &str =
+    "Guest sharing is a Labs feature and it is off on this host: turn it on in Settings › General › Labs.";
+/// Why linked environments are refused while their Labs switch is off.
+pub(crate) const LINKED_OFF: &str =
+    "Linked environments are a Labs feature and they are off on this host: turn them on in Settings › General › Labs.";
+
+/// In the data folder while linked environments are off: `orbit --host
+/// <linked machine>` (an agent's delegation, read by the CLI straight from
+/// `linked-machines.json`) refuses then too.
+pub const LINKED_OFF_MARKER: &str = "linked-environments-off";
+
 impl Orchestrator {
+    /// Keeps [`LINKED_OFF_MARKER`] in step with the Labs switch.
+    pub(crate) fn mark_linked(&self) {
+        let path = self.store.dir().join(LINKED_OFF_MARKER);
+        let result = if self.linked_on() {
+            std::fs::remove_file(&path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+        } else {
+            crate::private_fs::write(&path, b"Linked environments are off in Settings \xE2\x80\xBA General \xE2\x80\xBA Labs.\n")
+        };
+        if let Err(err) = result {
+            log::warn!("couldn’t mark linked environments on or off: {err}");
+        }
+    }
+
+    /// Guest sharing's Labs switch (Settings › General › Labs).
+    pub(crate) fn guest_sharing_on(&self) -> bool {
+        self.store.settings().labs.guest_sharing
+    }
+
+    /// Linked environments' Labs switch: linking machines, delegating to
+    /// them, reading their threads and continuing a thread there.
+    pub(crate) fn linked_on(&self) -> bool {
+        self.store.settings().labs.linked_environments
+    }
+
     fn guest_now(&self) -> u64 {
         self.guests.clock.unwrap_or_else(now_ms)
     }
@@ -126,6 +162,9 @@ impl Orchestrator {
         let now = self.guest_now();
         match command {
             GuestCommand::Create { thread, label, reply, hours } => {
+                if !self.guest_sharing_on() {
+                    return Err(GUEST_SHARING_OFF.into());
+                }
                 let record = self.store.thread(thread).ok_or("That thread no longer exists.")?;
                 if record.archived {
                     return Err("That thread is archived.".into());
@@ -177,6 +216,10 @@ impl Orchestrator {
         let now = self.guest_now();
         let wanted = hash(token);
         let gone = || Answer::json(404, "not_found", "This link has expired or was taken back.");
+        if !self.guest_sharing_on() {
+            // Links made while it was on stop working, and come back with it.
+            return Answer::json(404, "not_found", "Guest sharing is off on this host.");
+        }
         let Some(index) = self.links().iter().position(|l| l.token_hash == wanted && l.expires_ms > now) else { return gone() };
         let link = self.links()[index].clone();
         let thread = ThreadId(link.thread);
@@ -280,7 +323,7 @@ impl Orchestrator {
                 TailscaleCommand::Serve { on } => {
                     let target = format!("http://127.0.0.1:{port}");
                     let args: Vec<&str> = if on { vec!["serve", "--bg", "--https=443", &target] } else { vec!["serve", "--https=443", "off"] };
-                    if let Err(e) = tailscale(&args).await {
+                    if let Err(e) = crate::tailscale::run(&args).await {
                         return Err(format!("tailscale serve didn't {}: {e}", if on { "start" } else { "stop" }));
                     }
                     tailscale_status(port).await
@@ -317,69 +360,9 @@ impl Orchestrator {
     }
 }
 
-async fn tailscale(args: &[&str]) -> Result<String, String> {
-    let program = if cfg!(target_os = "macos") && !which("tailscale") {
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-    } else {
-        "tailscale"
-    };
-    let out = tokio::process::Command::new(program)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .map_err(|e| format!("the tailscale CLI didn't run ({e})"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
-    }
-}
-
-fn which(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(program).is_file()))
-}
-
-/// Reads `tailscale status --json` and `tailscale serve status --json`.
+/// Tailscale's view of the web listener on `port` (served on 443).
 async fn tailscale_status(port: u16) -> TailscaleStatus {
-    let mut status = TailscaleStatus::default();
-    let text = match tailscale(&["status", "--json"]).await {
-        Ok(text) => text,
-        Err(e) if e.contains("didn't run") => {
-            status.error = "Tailscale isn't installed here: install it from tailscale.com and sign in.".into();
-            return status;
-        }
-        Err(e) => {
-            status.installed = true;
-            status.error = format!("Tailscale isn't connected: {e}");
-            return status;
-        }
-    };
-    status.installed = true;
-    parse_status(&text, &mut status);
-    if !status.running {
-        status.error = "Tailscale isn't connected: run `tailscale up`.".into();
-        return status;
-    }
-    if let Ok(serve) = tailscale(&["serve", "status", "--json"]).await {
-        status.serving = serve_targets_port(&serve, port);
-    }
-    if status.serving {
-        status.url = format!("https://{}", status.dns_name);
-    }
-    status
-}
-
-/// The backend state and this machine's DNS name from `tailscale status --json`.
-pub(crate) fn parse_status(text: &str, status: &mut TailscaleStatus) {
-    let Ok(v) = sonic_rs::from_str::<sonic_rs::Value>(text) else { return };
-    status.running = v.get("BackendState").and_then(|s| s.as_str()) == Some("Running");
-    status.dns_name = v.get("Self").and_then(|s| s.get("DNSName")).and_then(|d| d.as_str()).unwrap_or_default().trim_end_matches('.').to_owned();
-}
-
-/// Whether `tailscale serve status --json` forwards to the listener's port.
-pub(crate) fn serve_targets_port(text: &str, port: u16) -> bool {
-    text.contains(&format!("127.0.0.1:{port}")) || text.contains(&format!("localhost:{port}"))
+    crate::tailscale::status(&format!("127.0.0.1:{port}"), 443).await
 }
 
 /// The guest page: plain HTML, CSS and a little script, nothing fetched
@@ -408,15 +391,6 @@ load();setInterval(load,3000);
 mod tests {
     use super::*;
 
-    #[test]
-    fn tailscale_status_names_the_machine_and_what_it_serves() {
-        let mut s = TailscaleStatus::default();
-        parse_status(r#"{"BackendState":"Running","Self":{"DNSName":"studio.tail1234.ts.net."}}"#, &mut s);
-        assert!(s.running);
-        assert_eq!(s.dns_name, "studio.tail1234.ts.net");
-        assert!(serve_targets_port(r#"{"Web":{"studio:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:7845"}}}}}"#, 7845));
-        assert!(!serve_targets_port("{}", 7845));
-    }
 
     #[test]
     fn the_page_fetches_nothing_from_elsewhere() {

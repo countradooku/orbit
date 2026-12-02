@@ -29,6 +29,11 @@ sha2 = "0.10"
 # The shared listener encrypts with Noise XX (see `noise`).
 snow = "0.10"
 bytes = "1"
+# `wss://` hosts (a shared host behind Tailscale serve): the rustls (ring)
+# stack the engine's HTTP client already links, with the system's roots.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-native-certs = "0.8"
 # Push notifications for paired devices: sealing, the notices and the
 # relay's API (the library half of orbit-relay; no server).
 orbit-relay = { workspace = true }

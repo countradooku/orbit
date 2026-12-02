@@ -519,6 +519,7 @@ impl Orchestrator {
     /// reset); and snooze and quota timers are re-armed. Call once after
     /// startup.
     pub fn recover(&mut self) {
+        self.mark_linked();
         self.ensure_watch_loop();
         self.ensure_fetch_loop();
         self.restore_terminals();
@@ -815,6 +816,11 @@ impl Orchestrator {
                     .map_err(|e| format!("Couldn’t read the folder: {e}"))?
                     .map(|listing| Reply::Host(HostReply::Dir(listing)))
             })),
+            Command::Host(HostCommand::ContinueElsewhere { .. } | HostCommand::ReceiveContinuation(_) | HostCommand::LinkedThread { .. })
+                if !self.linked_on() =>
+            {
+                Outcome::Ready(Err(super::guests::LINKED_OFF.into()))
+            }
             Command::Host(HostCommand::ContinueElsewhere { thread, machine }) => self.continue_elsewhere(thread, machine),
             Command::Host(HostCommand::Tailscale(command)) => self.tailscale_command(command),
             Command::Host(HostCommand::ReceiveContinuation(c)) => self.receive_continuation(*c),
@@ -1047,6 +1053,7 @@ impl Orchestrator {
             Command::Threads(command) => self.threads_command(command),
             Command::KeepSession { thread } => self.keep_session(thread),
             Command::AgentPrefs(command) => self.agent_prefs_command(command),
+            Command::Theme(command) => self.theme_command(command),
             Command::Policy => Ok(Reply::Policy(Box::new(self.policy.state.clone()))),
             Command::McpApp(command) => match self.mcp_app_command(command) {
                 Outcome::Ready(result) => result,

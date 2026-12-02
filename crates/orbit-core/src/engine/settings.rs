@@ -26,6 +26,9 @@ impl Orchestrator {
     }
 
     pub(crate) fn apply_settings(&mut self, old: &Settings) {
+        if old.labs.linked_environments != self.store.settings().labs.linked_environments {
+            self.mark_linked();
+        }
         let new = self.store.settings();
         let git_changed = (&old.workspace.worktree_root, &old.advanced, old.new_projects.start_from_origin)
             != (&new.workspace.worktree_root, &new.advanced, new.new_projects.start_from_origin);

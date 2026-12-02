@@ -83,8 +83,57 @@ fn describe(state: &PolicyState) -> String {
     out
 }
 
-/// `orbit theme show|set|clear`.
+/// `orbit theme publish|unpublish|published`: theme files the host sends
+/// to clients that lack them, with their background images.
+async fn published(conn: &Conn, path: &[&str], args: &Map<String, Value>) -> Result<Outcome, CliError> {
+    let arg = |name: &str| args.get(name).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_owned();
+    let command = match path {
+        ["theme", "publish"] => {
+            let file = arg("file");
+            let text = std::fs::read_to_string(&file).map_err(|e| CliError::usage(format!("Couldn't read {file}: {e}")))?;
+            let image = arg("background");
+            let background = if image.is_empty() {
+                None
+            } else {
+                let ext = std::path::Path::new(&image).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+                let bytes = std::fs::read(&image).map_err(|e| CliError::usage(format!("Couldn't read {image}: {e}")))?;
+                Some(ThemeBackground { ext, bytes })
+            };
+            ThemeCommand::Publish { file: text, background }
+        }
+        ["theme", "unpublish"] => ThemeCommand::Remove { name: arg("name") },
+        _ => ThemeCommand::List,
+    };
+    let list = match conn.call(Command::Theme(command)).await? {
+        Reply::Theme(reply) => match *reply {
+            ThemeReply::List(list) => list,
+            ThemeReply::Theme { theme, .. } => vec![theme],
+        },
+        _ => Vec::new(),
+    };
+    let rows: Vec<Value> = list
+        .iter()
+        .map(|t| json!({"name": t.name, "themes": t.themes, "background": (!t.background.is_empty()).then_some(&t.background), "bytes": t.bytes}))
+        .collect();
+    let text = if list.is_empty() {
+        "This host publishes no themes.".to_owned()
+    } else {
+        list.iter()
+            .map(|t| {
+                let background = if t.background.is_empty() { String::new() } else { format!(" (with a {} background)", t.background.to_uppercase()) };
+                format!("{}: {}{background}", t.name, t.themes.join(", "))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Ok(Outcome::ok(json!({"published": rows}), text))
+}
+
+/// `orbit theme show|set|clear|publish|unpublish|published`.
 pub async fn theme(conn: &Conn, path: &[&str], args: &Map<String, Value>) -> Result<Outcome, CliError> {
+    if matches!(path, ["theme", "publish" | "unpublish" | "published"]) {
+        return published(conn, path, args).await;
+    }
     let mut settings = conn.state().settings.clone();
     let which = args.get("for").and_then(Value::as_str).unwrap_or("both");
     let (light, dark) = (which != "dark", which != "light");

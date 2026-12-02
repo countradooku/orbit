@@ -220,6 +220,9 @@ impl Orchestrator {
             HostCommand::Outside(command) => self.outside_command(command),
             HostCommand::Linked => Ok(self.linked_reply()),
             HostCommand::Link { name, address, token } => {
+                if !self.linked_on() {
+                    return Err(super::guests::LINKED_OFF.into());
+                }
                 let name = name.trim();
                 if name.is_empty() || name.contains([':', '/']) || name.len() > 64 {
                     return Err("Name the machine with letters and digits (no : or /).".into());

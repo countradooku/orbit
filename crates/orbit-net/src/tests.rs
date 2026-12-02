@@ -326,6 +326,12 @@ fn a_thread_continues_on_a_linked_machine_with_its_work() {
     let url = server(there.clone(), "studio-token");
     let here_data = tempfile::tempdir().unwrap();
     let here = engine(here_data.path());
+    // Linked environments are a Labs feature, on both machines.
+    for engine in [&here, &there] {
+        let mut settings = Settings::default();
+        settings.labs.linked_environments = true;
+        block_on(engine.call(Command::UpdateSettings { settings: Box::new(settings) })).unwrap().unwrap();
+    }
     let address = url.trim_start_matches("ws://").trim_end_matches('/');
     std::fs::write(
         here_data.path().join("linked-machines.json"),

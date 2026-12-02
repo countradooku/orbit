@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-pub use hosts::{HostEntry, HostKind, HostsFile};
+pub use hosts::{HostEntry, HostKind, HostsFile, LocalBackend};
 pub use link::{LinkPhase, RemoteLink};
 
 /// Where `orbitd` is installed on a remote host, relative to its home.

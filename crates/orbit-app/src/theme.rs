@@ -25,7 +25,13 @@
 //! `<data folder>/themes/` (one family per file), read at start and again
 //! when the window comes to the front after they changed ([`reload_custom_if_changed`]),
 //! like `keybindings.json`. A stored theme name that only exists on another
-//! computer falls back to Orbit's ([`resolve`]).
+//! computer falls back to Orbit's ([`resolve`]), unless the host publishes
+//! it (`crate::host_themes`), which fetches it.
+//!
+//! **Background images.** A theme file may have an image beside it with
+//! the same name (`harbor.json` and `harbor.png`; WebP, PNG or JPEG), as a
+//! host publishes them. The theme in use shows it faintly behind the
+//! window ([`background_layer`]).
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -145,7 +151,50 @@ pub fn all(cx: &App) -> Vec<Rc<ThemeConfig>> {
         ThemeRegistry::global(cx).themes().values().filter(|t| !t.name.starts_with("Default ")).cloned().collect();
     out.extend(crate::plugins::themes(cx));
     out.extend(custom(cx).iter().flat_map(|file| file.themes.iter().cloned()));
+    out.extend(crate::host_themes::files(cx).iter().flat_map(|file| file.themes.iter().cloned()));
     out
+}
+
+/// Whether a theme called `name` comes from this computer: bundled, a
+/// plugin's or its own file. The host's published themes don't take such
+/// a name.
+pub fn taken_locally(name: &str, cx: &App) -> bool {
+    ThemeRegistry::global(cx).themes().contains_key(name)
+        || crate::plugins::theme(name, cx).is_some()
+        || custom(cx).iter().flat_map(|f| f.themes.iter()).any(|t| t.name.as_ref() == name)
+}
+
+/// The background image of the theme called `name`: beside its file here,
+/// or published with it by the host.
+pub fn background_of(name: &str, cx: &App) -> Option<PathBuf> {
+    cx.try_global::<CustomThemes>()
+        .and_then(|c| c.backgrounds.get(name).cloned())
+        .or_else(|| crate::host_themes::background(name, cx))
+}
+
+/// How strongly a theme's background image shows through.
+const BACKGROUND_OPACITY: f32 = 0.12;
+
+/// The theme in use's background image, faint over the whole window and
+/// out of the way of the pointer; `None` when it has none.
+pub fn background_layer(cx: &App) -> Option<AnyElement> {
+    let theme = cx.theme();
+    let config = if theme.mode.is_dark() { &theme.dark_theme } else { &theme.light_theme };
+    let path = background_of(config.name.as_ref(), cx)?;
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .opacity(BACKGROUND_OPACITY)
+            .child(img(path).size_full().object_fit(ObjectFit::Cover))
+            .into_any_element(),
+    )
+}
+
+/// The background image beside a theme file (`harbor.json` →
+/// `harbor.png`), in the order a host looks for them.
+pub fn background_beside(file: &Path) -> Option<PathBuf> {
+    orbit_proto::BACKGROUND_EXTENSIONS.iter().map(|ext| file.with_extension(ext)).find(|p| p.is_file())
 }
 
 /// The theme whose name is `name`, from wherever it comes.
@@ -173,6 +222,7 @@ fn lookup(name: &str, cx: &App) -> Option<Rc<ThemeConfig>> {
         .cloned()
         .or_else(|| crate::plugins::theme(name, cx))
         .or_else(|| custom(cx).iter().flat_map(|f| f.themes.iter()).find(|t| t.name.as_ref() == name).cloned())
+        .or_else(|| crate::host_themes::find(name, cx))
 }
 
 // ── Live preview ─────────────────────────────────────────────────────────
@@ -353,6 +403,8 @@ pub struct CustomFile {
 struct CustomThemes {
     dir: PathBuf,
     files: Rc<Vec<CustomFile>>,
+    /// Theme name → the background image beside its file.
+    backgrounds: std::collections::HashMap<SharedString, PathBuf>,
     /// What the folder looked like when it was read.
     stamp: Vec<(PathBuf, Option<SystemTime>)>,
 }
@@ -393,8 +445,14 @@ pub fn reload_custom(cx: &mut App) {
     let stamp = folder_stamp(&dir);
     let taken = |name: &str| ThemeRegistry::global(cx).themes().contains_key(name) || crate::plugins::theme(name, cx).is_some();
     let files = read_custom_dir(&dir, &taken);
+    let backgrounds = files
+        .iter()
+        .filter_map(|f| background_beside(&f.path).map(|b| (f, b)))
+        .flat_map(|(f, b)| f.themes.iter().map(move |t| (t.name.clone(), b.clone())))
+        .collect();
     let state = cx.global_mut::<CustomThemes>();
     state.files = Rc::new(files);
+    state.backgrounds = backgrounds;
     state.stamp = stamp;
     // A theme in use may have changed or gone.
     crate::settings::reapply_theme(cx);
@@ -406,7 +464,7 @@ fn folder_stamp(dir: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
     let mut out: Vec<(PathBuf, Option<SystemTime>)> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|x| x == "json" || orbit_proto::BACKGROUND_EXTENSIONS.contains(&x)))
         .map(|p| {
             let modified = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
             (p, modified)

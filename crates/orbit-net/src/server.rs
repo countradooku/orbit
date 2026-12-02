@@ -399,7 +399,7 @@ async fn connection(
                             Some(Err("Outside agents are signed in on that computer itself.".into()))
                         }
                         HostCommand::Share(share) => Some(match control.share() {
-                            Some(sharing) => sharing.command(share.clone()).map(|s| Reply::Host(HostReply::Share(s))),
+                            Some(sharing) => sharing.command(share.clone()).map(|s| Reply::Host(HostReply::Share(Box::new(s)))),
                             None => Err("This host doesn’t share.".into()),
                         }),
                         HostCommand::Push(push) => Some(match control.share() {

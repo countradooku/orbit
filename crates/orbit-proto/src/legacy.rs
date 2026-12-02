@@ -630,7 +630,8 @@ pub mod v3 {
 /// hold [`v5::Item`]s.
 pub mod v5 {
     use super::*;
-    use crate::automation::{Automation, AutomationRun};
+    use crate::automation::AutomationRun;
+    use super::v7::Automation;
     use crate::bots::BotsState;
     use crate::guard::GuardSettings;
     use crate::settings::{
@@ -936,7 +937,7 @@ pub mod v5 {
                 Event::DraftSaved { target, draft } => E::DraftSaved { target, draft },
                 Event::ThreadLive { thread, live } => E::ThreadLive { thread, live },
                 Event::TerminalAgent { term, agent } => E::TerminalAgent { term, agent },
-                Event::AutomationUpserted(a) => E::AutomationUpserted(a),
+                Event::AutomationUpserted(a) => E::AutomationUpserted(Box::new((*a).into())),
                 Event::AutomationRemoved(id) => E::AutomationRemoved(id),
                 Event::AutomationRun(r) => E::AutomationRun(r),
                 Event::Bots(b) => E::Bots(b),
@@ -954,7 +955,8 @@ pub mod v5 {
 /// types. Its `Event` stops at the last variant ever logged.
 pub mod v6 {
     use super::*;
-    use crate::automation::{Automation, AutomationRun};
+    use crate::automation::AutomationRun;
+    use super::v7::Automation;
     use crate::bots::BotsState;
     use crate::guard::GuardSettings;
     use crate::settings::{
@@ -1071,7 +1073,7 @@ pub mod v6 {
                 Event::DraftSaved { target, draft } => E::DraftSaved { target, draft },
                 Event::ThreadLive { thread, live } => E::ThreadLive { thread, live },
                 Event::TerminalAgent { term, agent } => E::TerminalAgent { term, agent },
-                Event::AutomationUpserted(a) => E::AutomationUpserted(a),
+                Event::AutomationUpserted(a) => E::AutomationUpserted(Box::new((*a).into())),
                 Event::AutomationRemoved(id) => E::AutomationRemoved(id),
                 Event::AutomationRun(r) => E::AutomationRun(r),
                 Event::Bots(b) => E::Bots(b),
@@ -1083,9 +1085,194 @@ pub mod v6 {
     }
 }
 
-/// The current schema version of the meta log and timeline logs: 7, which
-/// added the chat, activity, storage, new project and labs settings.
-pub const META_VERSION: u32 = 7;
+/// Version 7: before an automation kept the base branch of its runs'
+/// worktrees (`AutomationSpec::base_branch`). Every other logged type is
+/// the current one.
+pub mod v7 {
+    use super::*;
+    use crate::automation::{AutomationState, Limits, OnFinish, PreChecks, RunTarget, Trigger};
+    use crate::bots::BotsState;
+    use crate::guard::GuardSettings;
+    use crate::settings::Settings;
+    use crate::status::{TerminalAgent, ThreadLive};
+    use crate::usage::QuotaBoard;
+    use crate::teams::TeamEvent;
+    use crate::workspace::{GitSummary, ProjectConfig, ProjectDefaults, ProjectSetup, TargetRun, WorkspaceRoot};
+
+    #[derive(Clone, Debug, Default, PartialEq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct AutomationSpec {
+        pub name: String,
+        pub project: Option<ProjectId>,
+        pub target: RunTarget,
+        pub config: ThreadConfig,
+        pub prompt: String,
+        pub triggers: Vec<Trigger>,
+        pub checks: PreChecks,
+        pub limits: Limits,
+        pub on_finish: OnFinish,
+        pub recipe: String,
+    }
+
+    impl From<AutomationSpec> for crate::automation::AutomationSpec {
+        fn from(s: AutomationSpec) -> Self {
+            crate::automation::AutomationSpec {
+                name: s.name,
+                project: s.project,
+                target: s.target,
+                config: s.config,
+                prompt: s.prompt,
+                triggers: s.triggers,
+                checks: s.checks,
+                limits: s.limits,
+                on_finish: s.on_finish,
+                recipe: s.recipe,
+                // Runs keep starting from the project's base branch.
+                base_branch: String::new(),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct Automation {
+        pub id: AutomationId,
+        pub spec: AutomationSpec,
+        pub paused: bool,
+        pub state: AutomationState,
+        pub created_ms: u64,
+        pub updated_ms: u64,
+    }
+
+    impl From<Automation> for crate::automation::Automation {
+        fn from(a: Automation) -> Self {
+            crate::automation::Automation {
+                id: a.id,
+                spec: a.spec.into(),
+                paused: a.paused,
+                state: a.state,
+                created_ms: a.created_ms,
+                updated_ms: a.updated_ms,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub enum Event {
+        ProjectUpserted(Box<Project>),
+        ProjectRemoved(ProjectId),
+        ThreadUpserted(Box<Thread>),
+        ThreadRemoved(ThreadId),
+        ItemUpserted { thread: ThreadId, item: Box<Item> },
+        ItemDelta { thread: ThreadId, item: ItemId, delta: Delta },
+        ItemRemoved { thread: ThreadId, item: ItemId },
+        Providers(Vec<ProviderInfo>),
+        DefaultsChanged(Box<ThreadConfig>),
+        SettingsChanged(Box<Settings>),
+        WorkspaceChanged { thread: ThreadId, files: Vec<FileChange> },
+        UsageChanged { thread: ThreadId, usage: Usage },
+        Conflicts(Vec<Conflict>),
+        TerminalOutput { term: TermId, data: Vec<u8> },
+        TimelineMark { thread: ThreadId, mark: u64 },
+        TerminalExited { term: TermId, code: Option<i32> },
+        DraftSaved { target: DraftTarget, draft: Box<Draft> },
+        ThreadLive { thread: ThreadId, live: Box<ThreadLive> },
+        TerminalAgent { term: TermId, agent: Option<Box<TerminalAgent>> },
+        AutomationUpserted(Box<Automation>),
+        AutomationRemoved(AutomationId),
+        AutomationRun(Box<crate::automation::AutomationRun>),
+        Bots(Box<BotsState>),
+        GuardChanged(GuardSettings),
+        Team(TeamEvent),
+        ProjectConfigChanged { project: ProjectId, config: Box<ProjectConfig> },
+        GitStatus { root: WorkspaceRoot, status: Box<GitSummary> },
+        RunChanged(Box<TargetRun>),
+        Quota(Box<QuotaBoard>),
+        TerminalSleep { term: TermId, sleeping: bool },
+        Plugins(Box<crate::plugin::PluginsState>),
+        PluginStorage { plugin: String, storage: String },
+        PluginNotice { plugin: String, title: String, body: String },
+        ProvidersState(Box<crate::provider::ProvidersState>),
+        ProjectAccess { project: ProjectId, access: Option<Access> },
+        CloneProgress(Box<crate::workspace::CloneState>),
+        TerminalProcess { term: TermId, name: String },
+        Threads(Box<crate::threads::ThreadsState>),
+        WebhookDelivery(Box<crate::automation::WebhookDelivery>),
+        WorkflowRun(Box<crate::workflow::WorkflowRun>),
+        WorkflowDefs(Vec<crate::workflow::WorkflowDef>),
+        ProjectSetup { project: ProjectId, setup: Box<ProjectSetup> },
+        ProjectDefaults(Box<ProjectDefaults>),
+        AgentPrefs(Box<crate::agent_prefs::AgentPrefsState>),
+        WatchedThreads(Vec<ThreadId>),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Encode, Decode)]
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub struct Envelope {
+        pub seq: u64,
+        pub event: Event,
+    }
+
+    impl From<Event> for crate::wire::Event {
+        fn from(event: Event) -> Self {
+            use crate::wire::Event as E;
+            match event {
+                Event::ProjectUpserted(p) => E::ProjectUpserted(p),
+                Event::ProjectRemoved(id) => E::ProjectRemoved(id),
+                Event::ThreadUpserted(t) => E::ThreadUpserted(t),
+                Event::ThreadRemoved(id) => E::ThreadRemoved(id),
+                Event::ItemUpserted { thread, item } => E::ItemUpserted { thread, item },
+                Event::ItemDelta { thread, item, delta } => E::ItemDelta { thread, item, delta },
+                Event::ItemRemoved { thread, item } => E::ItemRemoved { thread, item },
+                Event::Providers(list) => E::Providers(list),
+                Event::DefaultsChanged(c) => E::DefaultsChanged(c),
+                Event::SettingsChanged(s) => E::SettingsChanged(s),
+                Event::WorkspaceChanged { thread, files } => E::WorkspaceChanged { thread, files },
+                Event::UsageChanged { thread, usage } => E::UsageChanged { thread, usage },
+                Event::Conflicts(c) => E::Conflicts(c),
+                Event::TerminalOutput { term, data } => E::TerminalOutput { term, data },
+                Event::TimelineMark { thread, mark } => E::TimelineMark { thread, mark },
+                Event::TerminalExited { term, code } => E::TerminalExited { term, code },
+                Event::DraftSaved { target, draft } => E::DraftSaved { target, draft },
+                Event::ThreadLive { thread, live } => E::ThreadLive { thread, live },
+                Event::TerminalAgent { term, agent } => E::TerminalAgent { term, agent },
+                Event::AutomationUpserted(a) => E::AutomationUpserted(Box::new((*a).into())),
+                Event::AutomationRemoved(id) => E::AutomationRemoved(id),
+                Event::AutomationRun(r) => E::AutomationRun(r),
+                Event::Bots(b) => E::Bots(b),
+                Event::GuardChanged(g) => E::GuardChanged(g),
+                Event::Team(t) => E::Team(t),
+                Event::ProjectConfigChanged { project, config } => E::ProjectConfigChanged { project, config },
+                Event::GitStatus { root, status } => E::GitStatus { root, status },
+                Event::RunChanged(r) => E::RunChanged(r),
+                Event::Quota(q) => E::Quota(q),
+                Event::TerminalSleep { term, sleeping } => E::TerminalSleep { term, sleeping },
+                Event::Plugins(p) => E::Plugins(p),
+                Event::PluginStorage { plugin, storage } => E::PluginStorage { plugin, storage },
+                Event::PluginNotice { plugin, title, body } => E::PluginNotice { plugin, title, body },
+                Event::ProvidersState(p) => E::ProvidersState(p),
+                Event::ProjectAccess { project, access } => E::ProjectAccess { project, access },
+                Event::CloneProgress(c) => E::CloneProgress(c),
+                Event::TerminalProcess { term, name } => E::TerminalProcess { term, name },
+                Event::Threads(t) => E::Threads(t),
+                Event::WebhookDelivery(d) => E::WebhookDelivery(d),
+                Event::WorkflowRun(r) => E::WorkflowRun(r),
+                Event::WorkflowDefs(d) => E::WorkflowDefs(d),
+                Event::ProjectSetup { project, setup } => E::ProjectSetup { project, setup },
+                Event::ProjectDefaults(d) => E::ProjectDefaults(d),
+                Event::AgentPrefs(p) => E::AgentPrefs(p),
+                Event::WatchedThreads(t) => E::WatchedThreads(t),
+            }
+        }
+    }
+}
+
+/// The current schema version of the meta log and timeline logs: 8, which
+/// added the base branch of an automation's worktrees
+/// (`AutomationSpec::base_branch`). 7 added the chat, activity, storage,
+/// new project and labs settings.
+pub const META_VERSION: u32 = 8;
 
 /// The last schema written in `bitcode`.
 pub const LAST_BITCODE_VERSION: u32 = 4;
@@ -1109,6 +1296,7 @@ pub fn decode_envelope(version: u32, payload: &[u8]) -> Result<Envelope, FrameEr
         }
         5 => crate::codec::decode::<v5::Envelope>(payload).map(|old| Envelope { seq: old.seq, event: old.event.into() }),
         6 => crate::codec::decode::<v6::Envelope>(payload).map(|old| Envelope { seq: old.seq, event: old.event.into() }),
+        7 => crate::codec::decode::<v7::Envelope>(payload).map(|old| Envelope { seq: old.seq, event: old.event.into() }),
         _ => crate::codec::decode(payload),
     }
 }
@@ -1191,6 +1379,34 @@ mod tests {
         assert_eq!(settings.provider(ProviderKind::Claude).binary, "/opt/claude");
         assert_eq!(settings.provider(ProviderKind::Codex).env[0].value, "/w");
         assert_eq!(settings.agents.default_access, Access::AutoEdit);
+    }
+
+    #[test]
+    fn a_version_7_automation_starts_from_the_projects_base_branch() {
+        let old = v7::Envelope {
+            seq: 3,
+            event: v7::Event::AutomationUpserted(Box::new(v7::Automation {
+                id: AutomationId(5),
+                spec: v7::AutomationSpec { name: "Nightly".into(), prompt: "Tidy up".into(), ..Default::default() },
+                paused: true,
+                ..Default::default()
+            })),
+        };
+        let bytes = crate::codec::encode(&old);
+        assert!(crate::codec::decode::<Envelope>(&bytes).is_err(), "the current layout cannot read version 7");
+        let env = decode_envelope(7, &bytes).unwrap();
+        let Event::AutomationUpserted(a) = env.event else { panic!("{env:?}") };
+        assert_eq!((a.id, a.spec.name.as_str(), a.spec.prompt.as_str(), a.paused), (AutomationId(5), "Nightly", "Tidy up", true));
+        assert_eq!(a.spec.base_branch, "");
+        // Other version 7 records decode as they were.
+        let other = crate::codec::encode(&v7::Envelope { seq: 4, event: v7::Event::AutomationRemoved(AutomationId(5)) });
+        assert!(matches!(decode_envelope(7, &other).unwrap().event, Event::AutomationRemoved(AutomationId(5))));
+        // And the current version reads what it writes.
+        let mut spec = crate::automation::AutomationSpec::from(v7::AutomationSpec::default());
+        spec.base_branch = "release/2.0".into();
+        let now = Envelope { seq: 5, event: Event::AutomationUpserted(Box::new(crate::automation::Automation { spec, ..Default::default() })) };
+        let Event::AutomationUpserted(a) = decode_envelope(META_VERSION, &crate::codec::encode(&now)).unwrap().event else { panic!() };
+        assert_eq!(a.spec.base_branch, "release/2.0");
     }
 
     fn v3_appearance() -> v3::AppearanceSettings {

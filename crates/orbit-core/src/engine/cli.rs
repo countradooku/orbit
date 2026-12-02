@@ -101,6 +101,13 @@ impl Orchestrator {
     /// step. Unlike the composer it leaves the user's defaults alone: an
     /// agent's choice of model for a helper is not the user's new default.
     pub(crate) fn start_thread(&mut self, start: ThreadStart) -> CommandResult {
+        self.start_thread_from(start, None)
+    }
+
+    /// [`Self::start_thread`], with a new worktree made from `base` (a
+    /// branch) instead of the project's base branch: an automation's
+    /// "Start from".
+    pub(crate) fn start_thread_from(&mut self, start: ThreadStart, base: Option<String>) -> CommandResult {
         let ThreadStart { project, config, worktree, parent, title, prompt } = start;
         let project_record = match project {
             Some(id) => Some(self.store.project(id).cloned().ok_or("That project no longer exists.")?),
@@ -141,7 +148,10 @@ impl Orchestrator {
             self.refuse_scripts(id);
         }
         if let (true, Some(project)) = (worktree, project_record) {
-            self.create_worktree(id, project);
+            match base {
+                Some(base) => self.create_worktree_from(id, project, Some(base)),
+                None => self.create_worktree(id, project),
+            }
         }
         if let Some(prompt) = prompt {
             self.send(id, prompt, Vec::new(), false)?;

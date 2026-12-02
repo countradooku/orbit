@@ -44,6 +44,7 @@ impl Command {
             | Command::ReadTerminal { .. }
             | Command::Policy => true,
             Command::Threads(command) => matches!(command, ThreadsCommand::State),
+            Command::Theme(command) => matches!(command, crate::theme::ThemeCommand::List | crate::theme::ThemeCommand::Get { .. }),
             Command::Workspace(command) => matches!(
                 command,
                 WorkspaceCommand::ReadFile { .. }

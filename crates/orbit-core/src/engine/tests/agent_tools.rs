@@ -77,6 +77,9 @@ fn a_secret_goes_to_the_tool_call_and_never_into_the_log() {
 #[test]
 fn a_declined_secret_or_link_fails_the_tool_call() {
     let mut h = Harness::new();
+    let mut settings = Settings::default();
+    settings.labs.linked_environments = true;
+    h.call(Command::UpdateSettings { settings: Box::new(settings) });
     let id = h.new_thread();
     let secret = h.engine.call(Command::AgentTool(AgentToolCommand::RequestSecret { thread: id, name: "TOKEN".into(), prompt: String::new() }));
     h.wait("the request", |h| !h.thread(id).pending.is_empty());
@@ -96,6 +99,9 @@ fn a_declined_secret_or_link_fails_the_tool_call() {
 #[test]
 fn a_linked_machine_is_kept_for_the_cli() {
     let mut h = Harness::new();
+    let mut settings = Settings::default();
+    settings.labs.linked_environments = true;
+    h.call(Command::UpdateSettings { settings: Box::new(settings) });
     let id = h.new_thread();
     let dir = h._dir.as_ref().unwrap().path().to_owned();
     let link = h.engine.call(Command::AgentTool(AgentToolCommand::RequestLink { thread: id, machine: "studio".into(), reason: String::new() }));

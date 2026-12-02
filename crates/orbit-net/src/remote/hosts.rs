@@ -186,6 +186,38 @@ pub struct HostsFile {
     /// The host the window showed last (an id from `hosts`).
     #[serde(default)]
     pub active: String,
+    /// Where this computer's own engine runs: natively, or (Windows) in a
+    /// WSL distro. See [`LocalBackend`].
+    #[serde(default, skip_serializing_if = "LocalBackend::is_native")]
+    pub local_backend: LocalBackend,
+}
+
+/// Where "This computer"'s engine runs. On Windows it can run inside a WSL
+/// distro (T3's WSL backend): the window's own host is then that distro's
+/// `orbitd`, reached and installed like a WSL host, with Linux paths and
+/// the distro's tools. Elsewhere it is always native.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LocalBackend {
+    #[default]
+    Native,
+    Wsl { distro: String },
+}
+
+impl LocalBackend {
+    pub fn is_native(&self) -> bool {
+        matches!(self, LocalBackend::Native)
+    }
+
+    /// How this computer's host is reached with this choice on a computer
+    /// that is (`windows`) or isn't Windows: a WSL distro only on Windows
+    /// and with a distro named, else the native background host.
+    pub fn kind(&self, windows: bool) -> HostKind {
+        match self {
+            LocalBackend::Wsl { distro } if windows && !distro.trim().is_empty() => HostKind::Wsl { distro: distro.trim().to_owned() },
+            _ => HostKind::Local,
+        }
+    }
 }
 
 fn version() -> u32 {
@@ -194,7 +226,7 @@ fn version() -> u32 {
 
 impl Default for HostsFile {
     fn default() -> Self {
-        Self { version: 1, hosts: vec![HostEntry::local()], active: LOCAL_ID.into() }
+        Self { version: 1, hosts: vec![HostEntry::local()], active: LOCAL_ID.into(), local_backend: LocalBackend::Native }
     }
 }
 
@@ -341,5 +373,21 @@ mod tests {
         assert!(HostEntry::parse_ssh("-oProxyCommand=x", "").is_err());
         assert!(HostEntry::parse_ssh("box:http", "").is_err());
         assert!(HostEntry::parse_ssh("", "").is_err());
+    }
+
+    #[test]
+    fn this_computer_runs_in_a_wsl_distro_only_on_windows() {
+        let wsl = LocalBackend::Wsl { distro: " Ubuntu-24.04 ".into() };
+        assert_eq!(wsl.kind(true), HostKind::Wsl { distro: "Ubuntu-24.04".into() });
+        assert_eq!(wsl.kind(false), HostKind::Local);
+        assert_eq!(LocalBackend::Wsl { distro: String::new() }.kind(true), HostKind::Local);
+        assert_eq!(LocalBackend::Native.kind(true), HostKind::Local);
+        // Saved only when it isn't native, and read back.
+        let mut file = HostsFile::default();
+        assert!(!serde_json::to_string(&file).unwrap().contains("local_backend"));
+        file.local_backend = wsl.clone();
+        let text = serde_json::to_string(&file).unwrap();
+        assert!(text.contains(r#""local_backend":{"kind":"wsl","distro":" Ubuntu-24.04 "}"#), "{text}");
+        assert_eq!(serde_json::from_str::<HostsFile>(&text).unwrap().normalized().local_backend, wsl);
     }
 }

@@ -72,7 +72,7 @@ fn send(command: ShareCommand, cx: &mut App) {
             let model = cx.default_global::<Model>();
             model.reading = false;
             model.status = Some(match result {
-                Ok(Reply::Host(HostReply::Share(status))) => Ok(status),
+                Ok(Reply::Host(HostReply::Share(status))) => Ok(*status),
                 Ok(_) => Err("This host can’t share; update Orbit.".into()),
                 Err(message) => Err(message),
             });
@@ -83,9 +83,10 @@ fn send(command: ShareCommand, cx: &mut App) {
     .detach();
 }
 
-/// Reads the status every second while a code or a request is waiting.
+/// Reads the status every second while a code or a request is waiting, or
+/// Tailscale serve is starting or stopping.
 fn keep_polling(cx: &mut App) {
-    let waiting = matches!(status(cx), Some(Ok(s)) if s.code.is_some() || !s.pending.is_empty());
+    let waiting = matches!(status(cx), Some(Ok(s)) if s.code.is_some() || !s.pending.is_empty() || s.serve_busy);
     let model = cx.default_global::<Model>();
     if !waiting {
         model.poll = None;
@@ -190,6 +191,8 @@ fn address(disabled: bool, cx: &mut App) -> AnyElement {
         .map(|a| (format!("ws://{}:{port}/", a.ip), a.label.clone()))
         .collect();
     let encrypted = status.addresses.iter().any(|a| a.ip == listening_ip && a.encrypted);
+    let on_tailnet = status.addresses.iter().any(|a| a.encrypted);
+    let serving = !status.serve_url.is_empty();
     v_flex()
         .w_full()
         .gap_2()
@@ -215,6 +218,41 @@ fn address(disabled: bool, cx: &mut App) -> AnyElement {
                     .child(div().text_xs().text_color(theme.muted_foreground).child(label))
                     .child(Clipboard::new(SharedString::from(format!("share-url-{url}"))).value(url))
             }))
+            .when(on_tailnet || serving, |el| {
+                let (busy, error, url) = (status.serve_busy, status.serve_error.clone(), status.serve_url.clone());
+                el.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("share-tailscale-serve")
+                                        .small()
+                                        .outline()
+                                        .loading(busy)
+                                        .label(if serving { "Stop the Tailscale HTTPS name" } else { "Give it a Tailscale HTTPS name" })
+                                        .on_click(move |_, _, cx| send(ShareCommand::Serve { on: !serving }, cx)),
+                                )
+                                .when(!serving && !busy, |row| {
+                                    row.child(div().text_xs().text_color(theme.muted_foreground).child(
+                                        "Runs tailscale serve, so devices reach it at a stable wss:// name with Tailscale’s certificate.",
+                                    ))
+                                }),
+                        )
+                        .when(serving, |col| {
+                            col.child(
+                                h_flex()
+                                    .gap_2()
+                                    .text_sm()
+                                    .child(div().font_family(theme.mono_font_family.clone()).child(url.clone()))
+                                    .child(div().text_xs().text_color(theme.muted_foreground).child("Tailscale HTTPS · pairing links use it"))
+                                    .child(Clipboard::new("share-url-serve").value(url)),
+                            )
+                        })
+                        .when(!error.is_empty(), |col| col.child(div().text_xs().text_color(theme.danger).child(error))),
+                )
+            })
             .when_some(orbit_net::noise::parse_key(&status.key), |el, key| {
                 let note = if encrypted {
                     "Encrypted twice: by Tailscale, and by Orbit (Noise) to this computer’s key"

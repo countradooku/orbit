@@ -64,6 +64,18 @@ fn ensure_read(cx: &mut App) {
     }
 }
 
+/// Where a forge posts so the relay (Settings › Hosts › Notifications on
+/// your phone) holds the webhook with `token`'s deliveries while this
+/// computer is offline; `None` without a relay and its token.
+pub fn relay_hook_url(token: &str, cx: &mut App) -> Option<String> {
+    if token.is_empty() {
+        return None;
+    }
+    ensure_read(cx);
+    let status = current(cx);
+    (!status.relay_url.is_empty() && status.has_token).then(|| orbit_net::push::webhook_drop_url(&status.relay_url, token))
+}
+
 /// Saves the relay settings with one field changed.
 fn configure(change: impl FnOnce(&mut PushConfig), cx: &mut App) {
     let now = current(cx);

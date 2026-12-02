@@ -258,6 +258,11 @@ pub enum ShareCommand {
     /// wake, mark read), or everything again. Its connections reconnect
     /// with the new access.
     SetReadOnly { device: String, read_only: bool },
+    /// Runs `tailscale serve` for the listener, or stops it: the shared
+    /// host then has a stable name on the tailnet with Tailscale's
+    /// certificate (`wss://<machine>.<tailnet>.ts.net:8443/`), which
+    /// pairing links carry.
+    Serve { on: bool },
 }
 
 /// Whether this computer is shared, and with whom.
@@ -277,6 +282,13 @@ pub struct ShareStatus {
     /// The host's public key for the encrypted transport (64 hex digits):
     /// pairing links carry it and paired devices pin it.
     pub key: String,
+    /// Tailscale serves the listener ([`ShareCommand::Serve`]):
+    /// `wss://<machine>.<tailnet>.ts.net:8443/`; empty when it doesn't.
+    pub serve_url: String,
+    /// `tailscale serve` was asked for and is starting or stopping.
+    pub serve_busy: bool,
+    /// Why Tailscale can't serve it, with the fix.
+    pub serve_error: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
@@ -333,7 +345,7 @@ pub enum HostReply {
     Terminal { session: TermSession, scrollback: Vec<u8> },
     Terminals(Vec<TermSession>),
     Dir(DirListing),
-    Share(ShareStatus),
+    Share(Box<ShareStatus>),
     Processes(ProcessReport),
     /// The shell override in force (empty: the user's default), and the
     /// one the environment imposes over it, if any.

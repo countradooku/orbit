@@ -7,6 +7,7 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Placement, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_net::remote::HostKind;
 use orbit_proto::*;
@@ -76,8 +77,9 @@ fn list(app: &Entity<AppState>, cx: &mut App) -> AnyElement {
     let now = now_ms();
     let linked = model(cx).machines.clone().unwrap_or_default();
     let error = model(cx).error.clone();
+    let on = crate::settings::get(cx).labs.linked_environments;
     // Saved computers reached by address, not linked yet (by address).
-    let candidates: Vec<(String, String, String)> = app
+    let candidates: Vec<(String, String, String)> = if !on { Vec::new() } else { app
         .read(cx)
         .hosts()
         .hosts
@@ -86,7 +88,7 @@ fn list(app: &Entity<AppState>, cx: &mut App) -> AnyElement {
             HostKind::Url { url, token } if !linked.iter().any(|m| m.address == *url) => Some((machine_name(&e.label()), url.clone(), token.clone())),
             _ => None,
         })
-        .collect();
+        .collect() };
     let rows = linked.into_iter().map(|m| {
         let (app, name) = (app.clone(), m.name.clone());
         h_flex()
@@ -128,6 +130,12 @@ fn list(app: &Entity<AppState>, cx: &mut App) -> AnyElement {
     v_flex()
         .w_full()
         .gap_1()
+        .when(!on, |list| {
+            list.child(div().text_xs().text_color(theme.muted_foreground).child(
+                "Linked environments are off: turn them on in Settings › General › Labs to link machines, hand them work \
+                 and continue threads there.",
+            ))
+        })
         .children(rows)
         .child(h_flex().gap_1().flex_wrap().children(offers))
         .children(error.map(|e| div().text_xs().text_color(theme.danger).child(e)))

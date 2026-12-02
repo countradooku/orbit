@@ -102,6 +102,12 @@ pub fn in_process_requested() -> bool {
 pub fn connect(entry: &HostEntry, data_dir: &Path, tools: &Tools) -> std::io::Result<Connection> {
     let only = |backend| Connection { entry: entry.clone(), backend, host: None, link: None, fallback: None };
     Ok(match &entry.kind {
+        // Windows: this computer's engine in a WSL distro, reached and
+        // installed as a WSL host is (Settings › Hosts › This computer).
+        HostKind::Local if let wsl @ HostKind::Wsl { .. } = HostsFile::load(data_dir).local_backend.kind(cfg!(windows)) => {
+            let link = RemoteLink::new(HostEntry { kind: wsl, ..entry.clone() }, tools.clone());
+            Connection { link: Some(link.clone()), ..only(Backend::Remote(link.connect()?)) }
+        }
         HostKind::Local => {
             let data = data_dir.to_owned();
             let in_process = move || {
@@ -480,6 +486,14 @@ impl AppState {
         id
     }
 
+    /// Where this computer's engine runs (Windows: natively or in a WSL
+    /// distro). Saved now; the window connects there when Orbit restarts.
+    pub fn set_local_backend(&mut self, backend: orbit_net::remote::LocalBackend, cx: &mut Context<Self>) {
+        self.hosts.local_backend = backend;
+        self.save_hosts();
+        cx.notify();
+    }
+
     /// Renames a host ("" goes back to its default name).
     pub fn rename_host(&mut self, id: &str, name: &str, cx: &mut Context<Self>) {
         let name = name.trim().to_owned();
@@ -688,6 +702,9 @@ impl AppState {
         if changes.plugins || changes.reset {
             crate::plugins::receive(&state.plugins, cx);
         }
+        // A reset is a new snapshot: the published themes are asked for again.
+        let themes = (changes.themes || changes.reset)
+            .then(|| (changes.themes && !changes.reset).then(|| state.published_themes.clone()).flatten());
         for (plugin, title, body) in changes.plugin_notices {
             let name = state.plugins.plugin(&plugin).map(|p| p.name.clone()).unwrap_or(plugin);
             let title = if title.is_empty() { name } else { title };
@@ -736,6 +753,9 @@ impl AppState {
         }
         for clone in &changes.clones {
             cx.emit(AppEvent::Clone(clone.id));
+        }
+        if let Some(list) = themes {
+            crate::host_themes::sync(self, list, cx);
         }
         if shell {
             cx.notify();

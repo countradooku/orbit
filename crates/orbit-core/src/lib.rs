@@ -16,6 +16,7 @@ pub mod provider;
 pub mod resources;
 pub mod secrets;
 pub mod status;
+pub mod tailscale;
 pub mod store;
 pub mod teams;
 pub mod telemetry;

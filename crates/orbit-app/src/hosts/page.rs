@@ -49,10 +49,76 @@ pub fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
             .keywords(["load balancing", "balance", "least busy", "cpu", "memory"]),
         ),
         super::linked::group(app),
+        wsl_backend_group(app),
         super::guests::tailscale_group(app),
         super::share::group(app, cx),
         super::push::group(app, cx),
     ])
+}
+
+/// The WSL distros, read once for the "This computer runs on" choice.
+#[derive(Default)]
+struct Distros(Option<Vec<String>>, bool);
+
+impl Global for Distros {}
+
+/// Windows: where this computer's engine runs, natively or in a WSL
+/// distro (`orbit_net::remote::LocalBackend`). Shown on Windows only.
+fn wsl_backend_group(app: &Entity<AppState>) -> SettingGroup {
+    let app = app.clone();
+    SettingGroup::new().title("This computer").item(
+        SettingItem::new("Runs Orbit’s engine", SettingField::render(move |_, _, cx| wsl_backend(&app, cx)))
+            .layout(Axis::Vertical)
+            .description(
+                "On Windows, this computer’s threads can run in a WSL distro instead: Linux paths and tools, Orbit \
+                 installed in the distro as for a WSL host. Takes effect when Orbit restarts.",
+            )
+            .keywords(["wsl", "linux", "distro", "backend", "windows", "engine"]),
+    )
+}
+
+fn wsl_backend(app: &Entity<AppState>, cx: &mut App) -> AnyElement {
+    use orbit_net::remote::LocalBackend;
+    if !cfg!(windows) {
+        return div().text_sm().text_color(cx.theme().muted_foreground).child("Natively. A WSL distro is a choice on Windows only.").into_any_element();
+    }
+    let distros = cx.default_global::<Distros>();
+    if distros.0.is_none() && !distros.1 {
+        distros.1 = true;
+        let tools = app.read(cx).tools().clone();
+        let list = cx.background_spawn(async move { orbit_net::remote::wsl::list(&tools) });
+        cx.spawn(async move |cx| {
+            let found = list.await;
+            cx.update(|cx| {
+                *cx.default_global::<Distros>() = Distros(Some(found), false);
+                cx.refresh_windows();
+            });
+        })
+        .detach();
+    }
+    let distros = cx.default_global::<Distros>().0.clone().unwrap_or_default();
+    let current = app.read(cx).hosts().local_backend.clone();
+    let mut choices = vec![(LocalBackend::Native, "Windows".to_owned())];
+    choices.extend(distros.into_iter().map(|d| (LocalBackend::Wsl { distro: d.clone() }, format!("WSL · {d}"))));
+    if let LocalBackend::Wsl { distro } = &current
+        && !choices.iter().any(|(c, _)| c == &current)
+    {
+        choices.push((current.clone(), format!("WSL · {distro} (not installed)")));
+    }
+    h_flex()
+        .gap_1()
+        .flex_wrap()
+        .children(choices.into_iter().enumerate().map(|(ix, (choice, label))| {
+            let selected = choice == current;
+            let app = app.clone();
+            Button::new(("local-backend", ix))
+                .small()
+                .when(selected, |b| b.primary())
+                .when(!selected, |b| b.outline())
+                .label(label)
+                .on_click(move |_, _, cx| app.update(cx, |app, cx| app.set_local_backend(choice.clone(), cx)))
+        }))
+        .into_any_element()
 }
 
 fn hosts_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElement {
