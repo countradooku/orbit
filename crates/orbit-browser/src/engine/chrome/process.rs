@@ -437,10 +437,13 @@ pub(crate) struct LaunchConfig {
     pub scale: f32,
 }
 
+/// A shared browser and the profile it runs on.
+type SharedBrowser = (PathBuf, Weak<Browser>);
+
 /// The browsers this process shares between its previews, one per profile
 /// (a profile switched in Settings gets its own), while any page holds one.
-fn shared_slot() -> &'static Mutex<Vec<(PathBuf, Weak<Browser>)>> {
-    static SHARED: OnceLock<Mutex<Vec<(PathBuf, Weak<Browser>)>>> = OnceLock::new();
+fn shared_slot() -> &'static Mutex<Vec<SharedBrowser>> {
+    static SHARED: OnceLock<Mutex<Vec<SharedBrowser>>> = OnceLock::new();
     SHARED.get_or_init(Mutex::default)
 }
 
