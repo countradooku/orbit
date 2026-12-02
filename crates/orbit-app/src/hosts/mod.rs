@@ -11,6 +11,7 @@
 pub mod add;
 pub mod browse;
 pub mod install;
+pub mod linked;
 pub mod page;
 pub mod panel;
 pub mod share;

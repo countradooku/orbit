@@ -933,6 +933,13 @@ impl WorkflowsView {
         };
         let thread = step.thread;
         let child = step.child;
+        // An agent step that ran on a linked machine.
+        let remote = sonic_rs::from_str::<sonic_rs::Value>(&step.output).ok().and_then(|v| {
+            use sonic_rs::JsonValueTrait as _;
+            let machine = v.get("machine")?.as_str()?.to_owned();
+            let thread = v.get("remote_thread")?.as_str()?.to_owned();
+            Some((machine, thread))
+        });
         let output = summary_of(&step.output);
         let answered = Answered::of(step).filter(|a| !a.by.is_empty() && !a.withdrawn);
         let note = match step.status {
@@ -968,6 +975,21 @@ impl WorkflowsView {
                                 .icon(Lucide::MessageSquare)
                                 .label("Open thread")
                                 .on_click(cx.listener(move |this, _, window, cx| this.open_thread(thread, window, cx))),
+                        )
+                    })
+                    .when_some(remote, |el, (machine, remote_thread)| {
+                        let label = format!("Open on {machine}");
+                        el.child(
+                            Button::new(SharedString::from(format!("workflow-remote-{}", step.id)))
+                                .ghost()
+                                .xsmall()
+                                .icon(Lucide::Link)
+                                .label(label)
+                                .tooltip("Read-only: the thread runs on that machine")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let app = this.app.clone();
+                                    crate::hosts::linked::open_thread(&app, machine.clone(), remote_thread.clone(), window, cx);
+                                })),
                         )
                     })
                     .when_some(child, |el, child| {
