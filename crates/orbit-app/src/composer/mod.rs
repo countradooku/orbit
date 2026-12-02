@@ -539,6 +539,7 @@ impl Composer {
             field: crate::voice::Field::textarea(&self.input),
             composer: Some(cx.weak_entity()),
             scope: self.voice_scope(),
+            raw: false,
         }
     }
 

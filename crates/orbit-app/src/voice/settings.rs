@@ -41,6 +41,14 @@ pub fn page(cx: &App) -> SettingPage {
             .description("Whisper runs on this computer. A model downloads from Hugging Face only when you choose it.")
             .items([
                 SettingItem::render(|_, window, cx| models_list(window, cx)).keywords(["whisper", "download", "model", "speech"]),
+                SettingItem::new("Use a model file you have", SettingField::render(|_, _, cx| existing_file_button(cx)))
+                    .description(
+                        "A model file (and its tokenizer.json) from the Hugging Face cache or a folder of yours. Orbit \
+                         checks it against the published SHA-256 and copies it in; anything missing is downloaded. \
+                         whisper.cpp files (ggml-*.bin, as Handy keeps) are a different format.",
+                    )
+                    .keywords(["existing", "file", "cache", "hugging face", "handy", "offline", "import"]),
+                SettingItem::render(|_, window, cx| test_model(window, cx)).keywords(["test", "model", "transcription", "raw"]),
                 SettingItem::new("Language", language_field())
                     .description(if model.english_only {
                         "English-only models always transcribe English. Pick a multilingual model for other languages."
@@ -324,7 +332,23 @@ fn models_list(_: &mut Window, cx: &mut App) -> AnyElement {
                 }
                 Status::Partial(_) | Status::Missing => {
                     let label = if matches!(status, Status::Partial(_)) { "Resume" } else { "Download" };
-                    el.child(Button::new(item_id("voice-model-download", id)).small().label(label).on_click(move |_, _, cx| {
+                    // A copy another tool downloaded: checked, then used.
+                    let cached = models.read(cx).cached(model);
+                    let from_cache = models.clone();
+                    el.when(!cached.is_empty(), |el| {
+                        el.child(
+                            Button::new(item_id("voice-model-cached", id))
+                                .small()
+                                .label("Use cached copy")
+                                .tooltip("Found in the Hugging Face cache on this computer; checked before it is used")
+                                .on_click(move |_, _, cx| {
+                                    update_prefs(cx, |p| p.model = id.to_owned());
+                                    let files = cached.clone();
+                                    from_cache.update(cx, |m, cx| m.install_from(model, files, cx));
+                                }),
+                        )
+                    })
+                    .child(Button::new(item_id("voice-model-download", id)).small().ghost().label(label).on_click(move |_, _, cx| {
                         update_prefs(cx, |p| p.model = id.to_owned());
                         models.update(cx, |m, cx| m.install(model, cx));
                     }))
@@ -359,6 +383,126 @@ fn models_list(_: &mut Window, cx: &mut App) -> AnyElement {
             .child(actions)
     });
     v_flex().w_full().children(rows).into_any_element()
+}
+
+/// Use a model file you have: pick it (and its tokenizer), have it
+/// identified by size and checksum, install that model from it.
+fn existing_file_button(cx: &App) -> AnyElement {
+    let busy = cx.try_global::<Identifying>().is_some();
+    Button::new("voice-model-existing")
+        .small()
+        .label(if busy { "Checking…" } else { "Choose files…" })
+        .disabled(busy)
+        .on_click(|_, window, cx| choose_existing(window, cx))
+        .into_any_element()
+}
+
+/// Files being identified (hashing a large model takes a moment).
+struct Identifying;
+
+impl Global for Identifying {}
+
+fn choose_existing(window: &mut Window, cx: &mut App) {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::notification::Notification;
+    let picked = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: true,
+        prompt: Some("Use".into()),
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let _ = cx.update(|_, cx| cx.set_global(Identifying));
+            let found = cx
+                .background_spawn(async move {
+                    paths.into_iter().map(|p| (orbit_voice::local::identify(&p), p)).collect::<Vec<_>>()
+                })
+                .await;
+            let _ = cx.update(|window, cx| {
+                cx.remove_global::<Identifying>();
+                let Some(voice) = super::voice(cx) else { return };
+                let models = voice.models.clone();
+                match pick_existing(&found) {
+                    Some((model, files)) => {
+                        update_prefs(cx, |p| p.model = model.id.to_owned());
+                        models.update(cx, |m, cx| m.install_from(model, files, cx));
+                        let note = format!("Using your copy of {}. It is checked before it is installed.", super::setup::describe(model));
+                        window.push_notification(Notification::info(note), cx);
+                    }
+                    None => window.push_notification(
+                        Notification::warning(
+                            "Those files aren’t a model Orbit lists: their size and SHA-256 match none of them. \
+                             Download one instead, or choose the .gguf file the list names.",
+                        ),
+                        cx,
+                    ),
+                }
+                cx.refresh_windows();
+            });
+        })
+        .detach();
+}
+
+/// The model the identified files are, and its files by URL: the one whose
+/// weights are among them.
+fn pick_existing(
+    found: &[(Option<(Vec<&'static ModelInfo>, &'static str)>, std::path::PathBuf)],
+) -> Option<(&'static ModelInfo, std::collections::HashMap<&'static str, std::path::PathBuf>)> {
+    let known: Vec<(&Vec<&'static ModelInfo>, &'static str, &std::path::PathBuf)> =
+        found.iter().filter_map(|(id, path)| id.as_ref().map(|(models, url)| (models, *url, path))).collect();
+    let model = known.iter().flat_map(|(models, url, _)| models.iter().filter(move |m| m.weights.file().url == *url)).next()?;
+    let files = known
+        .iter()
+        .filter(|(_, url, _)| *url == model.weights.file().url || *url == model.tokenizer.url)
+        .map(|(_, url, path)| (*url, (*path).clone()))
+        .collect();
+    Some((model, files))
+}
+
+/// Test model: dictate a few words and see what Whisper hears, with no
+/// vocabulary, clean-up or replacements.
+struct TestModel {
+    output: Entity<TextareaState>,
+}
+
+fn test_model(window: &mut Window, cx: &mut App) -> AnyElement {
+    let state = window.use_keyed_state("voice-test-model", cx, |window, cx| TestModel {
+        output: cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 6).placeholder("What the model hears shows here.")),
+    });
+    let output = state.read(cx).output.clone();
+    let installed = super::voice(cx).is_some_and(|v| v.models.read(cx).is_installed(super::selected_model(cx)));
+    let running = super::pill_for(output.entity_id(), cx).is_some_and(|d| d.read(cx).is_running(cx));
+    let button = Button::new("voice-test-model")
+        .small()
+        .label(if running { "Stop" } else { "Test model" })
+        .tooltip("Speak, then stop: the transcript shows as Whisper hears it, before any clean-up")
+        .disabled(!installed)
+        .on_click({
+            let output = output.clone();
+            move |_, window, cx| {
+                if !running {
+                    output.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                        input.focus(window, cx);
+                    });
+                }
+                let target = super::Target { field: super::Field::textarea(&output), composer: None, scope: super::Scope::None, raw: true };
+                super::click(target, window, cx);
+            }
+        });
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(
+            h_flex()
+                .gap_3()
+                .child(button)
+                .child(muted(if installed { "Raw transcription, nothing changed." } else { "Download a model first." }, cx)),
+        )
+        .child(Textarea::new(&output).readonly(true))
+        .into_any_element()
 }
 
 // ── Vocabulary ───────────────────────────────────────────────────────────
@@ -548,4 +692,24 @@ fn toggle_test(cx: &mut App) {
     .detach();
     cx.default_global::<MicPage>().test = Some(state);
     cx.refresh_windows();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use orbit_voice::catalog::MODELS;
+
+    #[test]
+    fn chosen_files_install_the_model_whose_weights_they_hold() {
+        let model = &MODELS[0];
+        let weights = (Some((vec![model], model.weights.file().url)), PathBuf::from("/m/w.gguf"));
+        let sharing: Vec<_> = MODELS.iter().filter(|m| m.tokenizer.url == model.tokenizer.url).collect();
+        let tokenizer = (Some((sharing, model.tokenizer.url)), PathBuf::from("/m/tokenizer.json"));
+        let stray = (None, PathBuf::from("/m/notes.txt"));
+        let (picked, files) = super::pick_existing(&[stray.clone(), tokenizer.clone(), weights]).unwrap();
+        assert_eq!(picked.id, model.id);
+        assert_eq!(files.len(), 2, "weights and tokenizer");
+        assert!(super::pick_existing(&[tokenizer, stray]).is_none(), "a tokenizer alone names no model");
+    }
 }

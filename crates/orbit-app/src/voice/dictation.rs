@@ -349,7 +349,7 @@ impl Dictation {
         };
         // Cleanup asks a model first (Settings › Voice); the words go in when
         // it answers, or as heard when it can't.
-        if crate::prefs::get(cx).voice.llm_cleanup && worth_cleaning(text) {
+        if !self.target.raw && crate::prefs::get(cx).voice.llm_cleanup && worth_cleaning(text) {
             let app = cx.try_global::<Voice>().map(|v| v.app.clone());
             if let Some(app) = app {
                 let input = text.to_owned();
@@ -567,7 +567,7 @@ mod tests {
         };
         let sources = Sources { recognizer: Rc::new(recognizer), input: Rc::new(f.mic.clone()), live };
         let input = f.host.read_with(cx, |h, _| h.input.clone());
-        let target = Target { field: Field::textarea(&input), composer: None, scope: Scope::None };
+        let target = Target { field: Field::textarea(&input), composer: None, scope: Scope::None, raw: false };
         f.window
             .update(cx, |_, window, cx| {
                 cx.new(|cx| Dictation::new(target, Purpose::Dictate, sources, ("m".into(), Modifiers::control()), false, window, cx))

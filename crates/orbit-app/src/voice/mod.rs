@@ -182,6 +182,9 @@ pub struct Target {
     pub composer: Option<WeakEntity<crate::composer::Composer>>,
     /// The thread or project whose names seed the vocabulary.
     pub scope: Scope,
+    /// The transcript as Whisper hears it: no vocabulary, clean-up or
+    /// replacements (Settings › Voice › Test model).
+    pub raw: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -312,7 +315,7 @@ fn focused_target(window: &Window, cx: &App) -> Option<Target> {
     let alive = voice.fields.iter().filter(|f| f.0.is_alive());
     let focused = alive.clone().rev().find(|f| f.0.is_focused(window, cx));
     let entry = focused.or_else(|| alive.rev().find(|f| f.1.as_ref().is_some_and(|c| c.upgrade().is_some())))?;
-    Some(Target { field: entry.0.clone(), composer: entry.1.clone(), scope: entry.2 })
+    Some(Target { field: entry.0.clone(), composer: entry.1.clone(), scope: entry.2, raw: false })
 }
 
 /// The shortcut went down.
@@ -339,7 +342,7 @@ fn start(target: Target, purpose: Purpose, by_key: bool, window: &mut Window, cx
         setup::open(window, cx);
         return;
     };
-    let config = session_config(target.scope, cx);
+    let config = if target.raw { raw_config(cx) } else { session_config(target.scope, cx) };
     let keys = if purpose == Purpose::Steer { STEER_KEYS } else { DICTATE_KEYS };
     // Push-to-talk ends when the shortcut's key or its modifiers come up:
     // read them from the live keymap, so a rebound shortcut holds too.
@@ -413,6 +416,20 @@ pub fn send_after_transcript(input: EntityId, cx: &mut App) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+/// A test of the model: what Whisper hears, with nothing added or tidied.
+fn raw_config(cx: &App) -> orbit_voice::stream::SessionConfig {
+    let prefs = &crate::prefs::get(cx).voice;
+    let model = selected_model(cx);
+    let language = if model.english_only || prefs.language == "auto" { None } else { Some(prefs.language.clone()) };
+    orbit_voice::stream::SessionConfig {
+        language: if model.english_only { Some("en".into()) } else { language },
+        translate: prefs.translate && !model.english_only,
+        prompt: String::new(),
+        preview: true,
+        cleanup: orbit_voice::postprocess::Cleanup { remove_fillers: false, tidy: false, replacements: Vec::new() },
     }
 }
 
