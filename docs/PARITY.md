@@ -15,27 +15,27 @@ Every user-facing T3 Code feature from `docs/research/t3code.md` §1, one row ea
 The table is computed from the rows by `scripts/parity-summary.sh` (run it after changing a row; `--check` fails when it is stale).
 
 <!-- summary:start -->
-743 feature rows (sections A to D).
+736 feature rows (sections A to D).
 
 | Status | Rows | P0 | P1 | P2 |
 |---|---:|---:|---:|---:|
-| Done | 475 | 57 | 195 | 223 |
-| Partial | 91 | 0 | 9 | 82 |
-| Missing | 177 | 0 | 11 | 166 |
+| Done | 690 | 57 | 211 | 422 |
+| Partial | 28 | 0 | 4 | 24 |
+| Missing | 18 | 0 | 0 | 18 |
 | N/A | 0 | 0 | 0 | 0 |
-| **Total** | **743** | **57** | **215** | **471** |
+| **Total** | **736** | **57** | **215** | **464** |
 <!-- summary:end -->
 
-Where the gaps are (2026-12-02):
+Where the gaps are (2026-12-02, after merging WP1 to WP14 and the mobile track M0 to M7):
 
 * **P0 is closed.** Every P0 row is Done.
-* **P1: twelve rows.** Two desktop rows are still Partial; the other ten are the new mobile rows (shared core, encrypted transport, pairing, hosts, thread list, Inbox, timeline, approvals, composer, push).
-* **P2 is where the work is:** 101 Partial and 193 Missing rows, many of them UI on top of engine features that exist.
-* **No N/A rows remain.** The 13 former N/A rows are Done with a deliberate-difference reason (product telemetry, the T3 feedback card and agent feedback modes) or with evidence (new devices need approval, as pairing already works), or Missing with an Orbit-native target (relay, guest links, mobile push, prompt links on a phone).
-* **The three Mobile rows are split** into 26 rows, one per mobile feature (section D, Mobile).
+* **P1: four rows, all Partial, all on the phone.** Every desktop P1 row is Done. The four left are the mobile thread list, timeline, composer and push notifications; each row's "Better" column says what is still missing.
+* **P2: 24 Partial and 18 Missing rows.** The Partial rows are mostly narrower UI over engine features that exist (preview browser profiles and screencast, workflow step options, webhook inspector, MCP Apps, settings for update channels and Labs). The Missing rows are the larger Orbit-native pieces: guest links, linked environments and continuing a thread on another machine, the localhost tunnel (and the phone's preview browser on top of it), Tailscale serve, workflow concurrency, store and forge calls, headless host administration, and on mobile the Devices panel and voice.
+* **Mobile: 12 of 22 rows Done**, 7 Partial and 3 Missing. Push, Live Activities and widgets are Partial: the host and relay side works, but the notification extension, widgets and Android push services are still Swift and Kotlin shims (apps/mobile/native), which the move to an NSH-only mobile app has to replace or drop.
+* **No N/A rows remain.**
 * **Section F.14's defects are all fixed**, the last two (checkpoint pruning and the idle-session policy) on 2026-11-30.
 
-The remaining work is planned in work packages WP1 to WP14 and the mobile track M0 to M7 (docs/plans/t3-parity-full-prompt.md); each package updates its own rows here when it lands.
+Work packages WP1 to WP14 and M0 to M7 (docs/plans/t3-parity-full-prompt.md) are all merged; the rows above are what they left. Protocol version 35.
 
 ---
 
