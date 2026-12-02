@@ -12,7 +12,9 @@
 //! * Mod+Alt+B hides the panel and brings it back; Mod+T (in the panel)
 //!   opens a new tab from a menu, Mod+W closes the tab shown.
 //! * The files, the preview and the dock keep their own state: closing
-//!   their tab closes them, and opening them (their own keys) adds the tab.
+//!   their tab closes them, and opening the files or the preview (their own
+//!   keys) adds their tab. The terminal stays in its drawer under the
+//!   thread unless its tab is opened from the + menu.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -333,7 +335,11 @@ impl ThreadView {
         for (open, surface) in [(files, Surface::Files), (self.browser_open, Surface::Browser), (terminal, Surface::Terminal)] {
             let had = self.seen_open.contains(&surface);
             if open && !had {
-                self.right.open(surface.clone());
+                // The terminal opens in its drawer under the thread; it
+                // moves here only when its tab is chosen.
+                if surface != Surface::Terminal {
+                    self.right.open(surface.clone());
+                }
                 self.seen_open.push(surface);
             } else if !open && had {
                 self.seen_open.retain(|s| *s != surface);
