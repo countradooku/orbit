@@ -15,6 +15,7 @@ pub mod state;
 pub mod remote;
 pub mod share;
 pub mod noise;
+pub mod service;
 pub mod transport;
 mod ws_lite;
 

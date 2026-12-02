@@ -19,6 +19,7 @@ pub mod pair;
 pub mod plugin;
 pub mod render;
 pub mod select;
+pub mod service;
 pub mod spec;
 pub mod teams;
 pub mod usage;

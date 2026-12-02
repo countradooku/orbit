@@ -123,6 +123,19 @@ fn main() {
     if let Err(err) = orbit_core::private_fs::create_dir_all(&data_dir) {
         eprintln!("couldn't create Orbit's data folder {}: {err}", data_dir.display());
     }
+    // The login service's sign-in item (Windows): start the background host
+    // detached and leave, with no window.
+    if std::env::args().any(|a| a == orbit_net::service::START_HOST_FLAG) {
+        match orbit_net::host::locate_binary() {
+            Some(host) => {
+                if let Err(err) = orbit_net::host::spawn_service(&host, &data_dir) {
+                    eprintln!("couldn't start Orbit's background host: {err}");
+                }
+            }
+            None => eprintln!("Orbit's background host ({}) isn't next to Orbit.", orbit_net::host::BINARY),
+        }
+        return;
+    }
     // The log file and the crash reporter, before anything can fail.
     diagnostics::install(&data_dir);
     // The update installer runs as this program; a just-updated Orbit that

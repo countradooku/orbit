@@ -262,13 +262,24 @@ impl HostProcess {
 /// process's job on Windows, so closing the app or its terminal leaves it
 /// running.
 pub fn spawn(binary: &Path, data_dir: &Path) -> io::Result<HostProcess> {
-    spawn_command(binary, data_dir).map(HostProcess::watch)
+    spawn_command(binary, data_dir, false).map(HostProcess::watch)
 }
 
-fn spawn_command(binary: &Path, data_dir: &Path) -> io::Result<std::process::Child> {
+/// Starts the host as the login service does (`--service`: it keeps
+/// running, and waits for a host already on the folder to leave), detached,
+/// and lets it go: what Windows' sign-in item runs (see [`crate::service`]).
+pub fn spawn_service(binary: &Path, data_dir: &Path) -> io::Result<()> {
+    spawn_command(binary, data_dir, true).map(drop)
+}
+
+fn spawn_command(binary: &Path, data_dir: &Path, service: bool) -> io::Result<std::process::Child> {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(binary);
-    cmd.arg("--local").arg("--data").arg(data_dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.arg("--local");
+    if service {
+        cmd.arg("--service");
+    }
+    cmd.arg("--data").arg(data_dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // The host must not connect to a remote host itself.
     cmd.env_remove("ORBIT_HOST").env_remove("ORBIT_TOKEN");
     #[cfg(windows)]

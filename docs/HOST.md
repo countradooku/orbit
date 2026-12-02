@@ -66,6 +66,28 @@ directly (tests, benchmarks, debugging). Other computers (SSH hosts, WSL
 distros, shared computers) are hosts of their own; see
 [REMOTE.md](REMOTE.md).
 
+**Start at login.** Settings › General › Background › Start at login (or
+`orbit service install`, `status`, `uninstall`) makes the host a login
+service, so it runs before any window: automations fire on time and paired
+devices reach this computer after a reboot. It runs `orbitd --local
+--service`, which never exits for lack of a window (as `always`) and, when
+the window's own host holds the folder, waits for it to leave (it does once
+idle) instead of giving up. The service manager starts it again when it
+stops, so a restart for an update lands on the new binary.
+
+| System | What is installed | How |
+| --- | --- | --- |
+| Linux | `~/.config/systemd/user/orbit-host.service` (`Restart=always`) | `systemctl --user enable --now`; `loginctl enable-linger` keeps it after logout |
+| macOS | `~/Library/LaunchAgents/dev.orbit.host.plist` (`RunAtLoad`, `KeepAlive`) | `launchctl bootstrap gui/<uid>` |
+| Windows | `HKCU\…\CurrentVersion\Run\OrbitHost`: `orbit-desktop.exe --start-host` | started now too; the window's program starts the host detached and exits, so no console window shows |
+
+Not a Windows service, deliberately: a service runs in session 0 under
+another account, without the user's profile, where the agents' CLIs keep
+their sign-ins. The commands are run through `orbit_net::service::Runner`;
+tests check them with a fake (`crates/orbit-net/src/service.rs`) and the
+service's waiting and staying with the real `orbitd`
+(`crates/orbitd/tests/host.rs`).
+
 ## Transport
 
 The window talks to the host over a named pipe on Windows and a Unix domain

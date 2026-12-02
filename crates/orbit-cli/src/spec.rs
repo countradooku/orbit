@@ -135,6 +135,8 @@ const fn write(name: &'static str, title: &'static str) -> Option<Tool> {
     Some(Tool { name, title, read_only: false, destructive: false, idempotent: false })
 }
 
+const SERVICE_HOST: Arg = arg("orbitd", Kind::Path, "The orbitd to run; default: the one next to this program.");
+
 const fn spec(path: &'static [&'static str], about: &'static str, args: &'static [Arg]) -> Spec {
     Spec { path, about, details: "", args, tool: None, connects: true, aliases: &[], examples: &[] }
 }
@@ -734,6 +736,29 @@ pub static SPECS: &[Spec] = &[
                   the same six digits; elsewhere the request waits in Orbit. Refused inside an agent's thread.",
         examples: &["orbit pair", "orbit pair --no-wait", "orbit pair --json"],
         ..spec(&["pair"], "Pair another device with this computer", &[arg("no-wait", Kind::Flag, "Print the link and code, and don't wait for the device.")])
+    },
+    // ── The login service ────────────────────────────────────────────────
+    // Not MCP tools: what starts at login is for the owner.
+    Spec {
+        details: "Whether Orbit's background host is installed to start at login (a systemd user unit, a launch \
+                  agent, or a sign-in item on Windows), and whether it runs.",
+        connects: false,
+        examples: &["orbit service status", "orbit service status --json"],
+        ..spec(&["service", "status"], "Show the background host's login service", &[SERVICE_HOST])
+    },
+    Spec {
+        details: "Starts the background host when you log in and keeps it running, before any window: automations \
+                  fire and shared devices reach this computer. The service manager restarts it if it stops. Refused \
+                  inside an agent's thread.",
+        connects: false,
+        examples: &["orbit service install"],
+        ..spec(&["service", "install"], "Start the background host at login", &[SERVICE_HOST])
+    },
+    Spec {
+        details: "Stops the login service and removes it; the window starts its own host again when it needs one.",
+        connects: false,
+        examples: &["orbit service uninstall"],
+        ..spec(&["service", "uninstall"], "Stop starting the background host at login", &[SERVICE_HOST])
     },
     // ── Chat bots (orbit-bots) ────────────────────────────────────────────
     // Not MCP tools: letting people in is for the owner, never an agent.

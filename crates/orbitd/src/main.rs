@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! orbitd [--listen 127.0.0.1:7840] [--data <dir>] [--print-token]
-//! orbitd --local [--data <dir>] [--grace-ms <ms>]
+//! orbitd --local [--service] [--data <dir>] [--grace-ms <ms>]
 //! orbitd --local --stdio [--data <dir>]
 //! orbitd --probe
 //! ```
@@ -17,7 +17,10 @@
 //! over a named pipe or Unix socket and the CLI over loopback WebSockets
 //! (`endpoint.json`), and exits by itself: once no window is attached and,
 //! per `host.json`, nothing is working, after a grace period; or when a
-//! restart is requested. It logs to `<data>/logs/orbitd.log`.
+//! restart is requested. It logs to `<data>/logs/orbitd.log`. With
+//! `--service` (the login service, see `orbit_net::service`) it never exits
+//! for lack of a window, and when another host holds the folder it waits
+//! for it to leave instead of giving up.
 //!
 //! **Stdio mode** (`--local --stdio`) is how another computer reaches this
 //! one over SSH or WSL (`ssh host orbitd --local --stdio`, see
@@ -51,6 +54,8 @@ struct Args {
     local: bool,
     stdio: bool,
     probe: bool,
+    /// Run as the login service.
+    service: bool,
     /// How long the local host waits with nothing to do before it exits.
     grace: Option<std::time::Duration>,
 }
@@ -66,6 +71,7 @@ fn parse_args() -> Result<Args, String> {
         local: false,
         stdio: false,
         probe: false,
+        service: false,
         grace: std::env::var("ORBIT_HOST_GRACE_MS").ok().and_then(|v| v.trim().parse().ok()).map(std::time::Duration::from_millis),
     };
     let mut it = std::env::args().skip(1);
@@ -80,13 +86,14 @@ fn parse_args() -> Result<Args, String> {
             "--local" => args.local = true,
             "--stdio" => args.stdio = true,
             "--probe" => args.probe = true,
+            "--service" => args.service = true,
             "--grace-ms" => {
                 let value = it.next().ok_or("--grace-ms needs a number")?;
                 let ms = value.parse().map_err(|e| format!("--grace-ms {value}: {e}"))?;
                 args.grace = Some(std::time::Duration::from_millis(ms));
             }
             "-h" | "--help" => {
-                println!("orbitd [--listen ADDR] [--data DIR] [--print-token]\norbitd --local [--data DIR] [--grace-ms MS]");
+                println!("orbitd [--listen ADDR] [--data DIR] [--print-token]\norbitd --local [--service] [--data DIR] [--grace-ms MS]");
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument {other}")),
@@ -252,6 +259,14 @@ fn run_local(args: &Args) -> i32 {
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && started.elapsed().as_secs() < 5 => {
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
+            // The service waits for the window's own host to leave (it
+            // does once idle), then takes over.
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && args.service => {
+                if started.elapsed().as_secs() < 6 {
+                    log::info!("another host runs on {}; waiting for it to stop", args.data.display());
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
             Err(err) => {
                 log::error!("couldn’t open {}: {err}", args.data.display());
                 return if err.kind() == std::io::ErrorKind::WouldBlock { 3 } else { 1 };
@@ -277,7 +292,7 @@ fn run_local(args: &Args) -> i32 {
     let grace = lifetime::Grace::with_override(args.grace);
     let exit = runtime.block_on(async {
         tokio::select! {
-            exit = lifetime::run(engine.clone(), control, args.data.clone(), grace) => exit,
+            exit = lifetime::run(engine.clone(), control, args.data.clone(), grace, args.service) => exit,
             _ = tokio::signal::ctrl_c() => lifetime::Exit::Signal,
         }
     });
