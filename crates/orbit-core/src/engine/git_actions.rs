@@ -257,6 +257,11 @@ impl Orchestrator {
                     .map_err(|e| e.to_string())?;
                     let mut repos = Vec::new();
                     for rel in found.into_iter().filter(|r| !r.is_empty()) {
+                        // A repository with no commit has nothing a worktree
+                        // could start from: the checklist leaves it out.
+                        if !git.has_commits(&root.join(&rel)).await {
+                            continue;
+                        }
                         let status = git.status(&root.join(&rel)).await.ok();
                         repos.push(WorkspaceRepo {
                             branch: status.as_ref().and_then(|s| s.branch.clone()),

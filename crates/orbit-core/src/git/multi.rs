@@ -64,6 +64,12 @@ fn link_shared(from: &Path, to: &Path, keep: &[String], prefix: &str) {
 }
 
 impl Git {
+    /// The repository at `repo` has a commit to branch from (its HEAD
+    /// resolves), unlike one just made with `git init`.
+    pub async fn has_commits(&self, repo: &Path) -> bool {
+        self.git_output(repo, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], Default::default()).await.is_ok_and(|out| out.ok())
+    }
+
     /// Records a worktree made by other means (a multi-repo thread folder, a
     /// layout command) like one of Orbit's own: its ports, and its place in
     /// the registry so it is cleaned up and listed.
@@ -98,7 +104,9 @@ impl Git {
     /// each of `repos` (relative paths) gets a worktree on `branch` (from
     /// `base` when the repository has that branch, else its own HEAD), and
     /// everything else in the project folder is linked in. Nothing is left
-    /// behind when a repository fails.
+    /// behind when a repository fails. A repository with no commit yet has
+    /// nothing to branch from: it is left out, with a note, rather than
+    /// failing the others.
     pub async fn create_multi_worktree(
         &self,
         project_root: &Path,
@@ -111,6 +119,19 @@ impl Git {
         if repos.is_empty() {
             return Err(GitError::Invalid("Choose at least one repository for the worktree.".into()));
         }
+        let mut notes = Vec::new();
+        let mut usable = Vec::with_capacity(repos.len());
+        for rel in repos {
+            if self.has_commits(&project_root.join(rel)).await {
+                usable.push(rel.clone());
+            } else {
+                notes.push(format!("{rel} has no commits yet, so the worktree leaves it out."));
+            }
+        }
+        if usable.is_empty() {
+            return Err(GitError::Invalid("None of the chosen repositories has a commit yet to start a worktree from.".into()));
+        }
+        let repos = usable.as_slice();
         let folder = self.thread_folder(project_root, branch);
         std::fs::create_dir_all(&folder)?;
         let mut made: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
@@ -148,7 +169,6 @@ impl Git {
             }
             made.push((main, target, !exists));
         }
-        let mut notes = Vec::new();
         for (_, target, _) in &made {
             if let Err(e) = self.update_submodules_in(target, extras.submodules).await {
                 notes.push(format!("Submodules in {} didn’t check out ({e}).", target.display()));
