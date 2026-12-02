@@ -7,7 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-orbit-core = { workspace = true }
+# `voice`: dictation from clients is transcribed here (`Command::Voice`).
+orbit-core = { workspace = true, features = ["voice"] }
 orbit-net = { workspace = true }
 orbit-bots = { workspace = true }
 tokio = { workspace = true }

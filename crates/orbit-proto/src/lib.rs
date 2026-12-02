@@ -41,6 +41,7 @@ pub mod teams;
 pub mod threads;
 pub mod telemetry;
 pub mod usage;
+pub mod voice;
 pub mod wire;
 pub mod workflow;
 pub mod outside;
@@ -79,6 +80,7 @@ pub use teams::*;
 pub use threads::*;
 pub use telemetry::*;
 pub use usage::*;
+pub use voice::*;
 pub use wire::*;
 pub use workflow::*;
 pub use outside::*;
@@ -162,6 +164,9 @@ pub use workspace::*;
 /// Version 48, the T3 file preview package (`FileBody::Text::not_utf8`)
 /// and the T3 git package (`expected`, the branch the user confirmed, on
 /// `GitCommand::Commit`, `Sync` and `Publish`).
+/// The chat and composer package adds dictation on the thread's host
+/// (`Command::Voice` with `VoiceCommand`, `Reply::Voice` with
+/// `VoiceReply`); it leaves the number to the merge.
 pub const PROTOCOL_VERSION: u16 = 48;
 
 /// WebSocket subprotocol name negotiated during the upgrade.

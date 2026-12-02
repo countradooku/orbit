@@ -42,14 +42,16 @@ pub fn page(cx: &App) -> SettingPage {
             .items([
                 SettingItem::new("Transcribe with", engine_field())
                     .description(if super::Engine::System.available() {
-                        "Whisper, with the model below, or Apple Speech: the system’s recognizer, on this Mac only, with \
-                         no download, in the languages macOS has offline. The vocabulary’s replacements and the clean-up \
-                         apply to both."
+                        "Whisper, with the model below; Apple Speech: the system’s recognizer, on this Mac only, with \
+                         no download, in the languages macOS has offline; or Whisper on the thread’s host: the \
+                         recording goes to that host when you stop, and the model is installed there. The \
+                         vocabulary’s replacements and the clean-up apply to all three."
                     } else {
-                        "Whisper, with the model below. Apple Speech is offered on macOS."
+                        "Whisper, with the model below, here or on the thread’s host: the recording goes to that \
+                         host when you stop, and the model is installed there. Apple Speech is offered on macOS."
                     })
-                    .disabled(!super::Engine::System.available())
-                    .keywords(["engine", "apple speech", "siri", "system", "recognizer", "whisper"]),
+                    .keywords(["engine", "apple speech", "siri", "system", "recognizer", "whisper", "host", "remote"]),
+                SettingItem::render(|_, window, cx| super::host::model_row(window, cx)).keywords(["host", "remote", "install"]),
                 SettingItem::render(|_, window, cx| models_list(window, cx)).keywords(["whisper", "download", "model", "speech"]),
                 SettingItem::new("Use a model file you have", SettingField::render(|_, _, cx| existing_file_button(cx)))
                     .description(
@@ -175,15 +177,26 @@ fn language_field() -> SettingField<SharedString> {
 }
 
 fn engine_field() -> SettingField<SharedString> {
-    let options = vec![("whisper".into(), "Whisper (in Orbit)".into()), ("system".into(), "Apple Speech (on this Mac)".into())];
+    let mut options = vec![("whisper".into(), "Whisper (in Orbit)".into())];
+    if super::Engine::System.available() {
+        options.push(("system".into(), "Apple Speech (on this Mac)".into()));
+    }
+    options.push(("host".into(), "Whisper on the thread’s host".into()));
     dropdown(
         options,
         |p| match p.engine {
             super::Engine::Whisper => "whisper",
             super::Engine::System => "system",
+            super::Engine::Host => "host",
         }
         .to_owned(),
-        |p, v| p.engine = if v == "system" { super::Engine::System } else { super::Engine::Whisper },
+        |p, v| {
+            p.engine = match v.as_str() {
+                "system" => super::Engine::System,
+                "host" => super::Engine::Host,
+                _ => super::Engine::Whisper,
+            }
+        },
         "whisper",
         false,
     )

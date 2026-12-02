@@ -52,9 +52,17 @@ toml = "1"
 ring = "0.17"
 # The foreground process's name for a terminal tab (`proc_name`).
 libc = "0.2"
+# Dictation transcribed on this host (`Command::Voice`, `engine/voice.rs`):
+# Whisper on candle and its model store. The `voice` feature turns it on;
+# orbitd and the desktop's own engine use it.
+orbit-voice = { workspace = true, optional = true }
+
+[features]
+voice = ["dep:orbit-voice"]
 
 [dev-dependencies]
 tempfile = "3"
+orbit-voice = { workspace = true, features = ["test-support"] }
 orbit-plugin = { workspace = true, features = ["host", "testing"] }
 
 # Setting the umask in the data folder permissions test (`tests/data_dir.rs`).
