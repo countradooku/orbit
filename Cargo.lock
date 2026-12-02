@@ -7660,6 +7660,7 @@ dependencies = [
  "orbit-bots",
  "orbit-browser",
  "orbit-core",
+ "orbit-drag",
  "orbit-markdown",
  "orbit-net",
  "orbit-plugin",
@@ -7806,6 +7807,14 @@ dependencies = [
  "toml 1.2.2+spec-1.1.0",
  "uuid",
  "wincode",
+]
+
+[[package]]
+name = "orbit-drag"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "windows 0.62.2",
 ]
 
 [[package]]

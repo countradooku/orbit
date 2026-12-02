@@ -388,6 +388,12 @@ impl AppState {
         self.active.state.read_only
     }
 
+    /// As if the host had said so in its Welcome.
+    #[cfg(test)]
+    pub(crate) fn set_read_only_for_test(&mut self, read_only: bool) {
+        self.active.state.read_only = read_only;
+    }
+
     // ── Hosts ────────────────────────────────────────────────────────────
 
     pub fn data_dir(&self) -> &Path {

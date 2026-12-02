@@ -24,6 +24,7 @@ mod bots;
 mod composer;
 mod copy_keys;
 mod debug_input;
+mod drag_out;
 mod files;
 #[cfg(debug_assertions)]
 mod demo;

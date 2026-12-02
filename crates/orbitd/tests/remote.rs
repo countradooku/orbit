@@ -640,6 +640,23 @@ fn a_device_pairs_connects_and_is_revoked() {
     assert_eq!(laptop.call(Command::UpdateThread { id: thread, patch: pin }).unwrap_err(), READ_ONLY_REFUSAL);
     assert!(laptop.call(Command::DeleteThread { id: thread }).is_err());
     desk.until("the thread to stay", |s| s.threads.contains_key(&thread));
+    // Terminals: the device watches the desk's, and can't type into one,
+    // resize, wake or take it over.
+    let cwd = data.path().display().to_string();
+    let opened = desk.call(Command::Host(HostCommand::AttachTerminal { thread, cwd, cols: 90, rows: 25, wake: true }));
+    let Ok(Reply::Host(HostReply::Terminal { session, .. })) = opened else { panic!("{opened:?}") };
+    let term = session.term;
+    assert!(desk.call(Command::Host(HostCommand::TerminalReady { term })).is_ok());
+    let watched = laptop.call(Command::Host(HostCommand::ObserveTerminal { term }));
+    let Ok(Reply::Host(HostReply::Terminal { session: watched, .. })) = watched else { panic!("{watched:?}") };
+    assert_eq!((watched.term, watched.cols, watched.rows), (term, 90, 25));
+    assert!(laptop.call(Command::Host(HostCommand::TerminalReady { term })).is_ok());
+    let typed = laptop.call(Command::TerminalInput { term, data: b"echo typed\r".to_vec() });
+    assert_eq!(typed.unwrap_err(), READ_ONLY_REFUSAL, "an observer's paste never reaches the shell");
+    assert!(laptop.call(Command::ResizeTerminal { term, cols: 40, rows: 10 }).is_err());
+    assert!(laptop.call(Command::Host(HostCommand::ReattachTerminal { term, cols: 40, rows: 10, wake: true })).is_err());
+    assert!(laptop.call(Command::CloseTerminal { term }).is_err());
+    assert!(desk.call(Command::CloseTerminal { term }).is_ok());
     share(&mut desk, ShareCommand::SetReadOnly { device, read_only: false });
     laptop.until("full access again", |s| !s.read_only && s.connection == Some(ConnectionStatus::Connected));
 

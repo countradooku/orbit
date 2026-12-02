@@ -4,11 +4,12 @@
 //! on that commit when the thread's repository has it, and a pull request
 //! link opens its page here when Settings › Diffs says so.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::*;
 
 use super::ThreadView;
+use crate::files::DraggedPath;
 
 /// Where a link in a reply leads.
 #[derive(Debug, PartialEq, Eq)]
@@ -54,6 +55,21 @@ pub fn target(link: &str, root: Option<&Path>) -> Target {
     match root.and_then(|r| Path::new(&path).strip_prefix(r).ok()) {
         Some(rel) => Target::Workspace { path: rel.to_string_lossy().replace('\\', "/"), line },
         None => Target::Elsewhere(path),
+    }
+}
+
+/// What a file link drags: inside the window, its path (relative to the
+/// thread's folder, or absolute outside it; onto the composer it is a
+/// mention), and out of it, the file it names when that can be told.
+/// `None` for anything but a file.
+pub(crate) fn dragged(link: &str, root: Option<&Path>) -> Option<(DraggedPath, Option<PathBuf>)> {
+    match target(link, root) {
+        Target::Workspace { path, .. } if !path.is_empty() => {
+            let file = root.map(|r| r.join(path.trim_end_matches('/').replace('/', std::path::MAIN_SEPARATOR_STR)));
+            Some((DraggedPath { is_dir: path.ends_with('/'), path }, file))
+        }
+        Target::Elsewhere(path) => Some((DraggedPath { path: path.clone(), is_dir: false }, Some(PathBuf::from(path)))),
+        _ => None,
     }
 }
 
@@ -166,8 +182,26 @@ impl ThreadView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Target, forge_key, reply_links, target};
-    use std::path::Path;
+    use super::{Target, dragged, forge_key, reply_links, target};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_file_link_drags_as_its_path_and_its_file() {
+        let root = Some(Path::new("/home/me/repo"));
+        let (drag, file) = dragged("src/cart/shipping.ts#L42", root).unwrap();
+        assert_eq!((drag.path.as_str(), drag.is_dir), ("src/cart/shipping.ts", false));
+        assert_eq!(file, Some(Path::new("/home/me/repo").join("src").join("cart").join("shipping.ts")));
+        let (drag, file) = dragged("docs/", root).unwrap();
+        assert_eq!((drag.path.as_str(), drag.is_dir), ("docs/", true));
+        assert_eq!(file, Some(Path::new("/home/me/repo").join("docs")));
+        // Outside the folder: the absolute path, both ways.
+        let (drag, file) = dragged("/etc/hosts", root).unwrap();
+        assert_eq!((drag.path.as_str(), file), ("/etc/hosts", Some(PathBuf::from("/etc/hosts"))));
+        // No folder known: it drags in the window only.
+        assert_eq!(dragged("src/a.rs", None).unwrap().1, None);
+        assert!(dragged("https://example.com/a", root).is_none());
+        assert!(dragged("orbit://thread/thr_1f", root).is_none());
+    }
 
     #[test]
     fn links_lead_to_the_web_the_viewer_or_the_system() {

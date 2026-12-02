@@ -1,0 +1,24 @@
+[package]
+name = "orbit-drag"
+description = "Native file drags out of Orbit's window where the toolkit has none: OLE drag and drop on Windows."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# GPUI hands a drag that leaves the window to the system itself on macOS
+# (NSDraggingSession) and Wayland (wl_data_device). This crate adds the
+# Windows session, apart from the app so it can be checked for Windows from
+# any computer: `cargo check -p orbit-drag --target x86_64-pc-windows-msvc`.
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+] }
+
+[dev-dependencies]
+tempfile = "3"

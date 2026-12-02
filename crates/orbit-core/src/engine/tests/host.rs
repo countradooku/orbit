@@ -545,3 +545,45 @@ fn the_process_tree_lists_descendants_and_signals_only_them() {
     let status = child.wait().unwrap();
     assert!(!status.success(), "the child was killed");
 }
+
+#[test]
+fn an_observer_watches_a_terminal_without_resizing_or_waking_it() {
+    let mut h = Harness::new();
+    let thread = h.new_thread();
+    let dir = tempfile::tempdir().unwrap();
+    let (session, _) = attach(&h, thread, dir.path());
+    let term = session.term;
+    assert_eq!((session.cols, session.rows), (100, 30));
+    host(&h, HostCommand::TerminalReady { term });
+    type_line(&h, term, "echo orbit-watched");
+    output_until(&mut h, term, "orbit-watched", Duration::from_secs(20)).expect("output");
+
+    // The observer gets the scrollback, and the owner's size stays.
+    let (watched, scrollback) = terminal_reply(host(&h, HostCommand::ObserveTerminal { term }));
+    assert_eq!(watched.term, term);
+    assert_eq!((watched.cols, watched.rows), (100, 30), "watching keeps the owner's size");
+    assert!(String::from_utf8_lossy(&scrollback).contains("orbit-watched"));
+    host(&h, HostCommand::TerminalReady { term });
+    let listed = sessions(&h);
+    assert_eq!((listed[0].cols, listed[0].rows), (100, 30));
+
+    // A sleeping terminal stays asleep while it is watched.
+    host(&h, HostCommand::SleepTerminal { term });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while activity(&h).sleeping_terminals == 0 || activity(&h).terminals != 0 {
+        assert!(Instant::now() < deadline, "never fell asleep");
+        while let Ok(env) = h.events.try_recv() {
+            h.apply(env.event);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (asleep, _) = terminal_reply(host(&h, HostCommand::ObserveTerminal { term }));
+    assert!(asleep.sleeping, "watching never wakes it");
+    host(&h, HostCommand::TerminalReady { term });
+    assert_eq!(activity(&h).sleeping_terminals, 1);
+
+    // A closed one can't be watched.
+    h.call(Command::CloseTerminal { term });
+    exits_of(&mut h, &[term], Duration::from_secs(5));
+    assert!(h.engine.call(Command::Host(HostCommand::ObserveTerminal { term })).recv().unwrap().is_err());
+}

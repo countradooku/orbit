@@ -68,6 +68,13 @@ pub enum HostCommand {
     /// `AttachTerminal`. Fails when the terminal is closed. Replies
     /// [`HostReply::Terminal`].
     ReattachTerminal { term: TermId, cols: u16, rows: u16, wake: bool },
+    /// Watches one terminal without taking it over: the session and its
+    /// scrollback, like `ReattachTerminal`, but the terminal keeps its size,
+    /// a sleeping one stays asleep, and nothing is typed into it. What a
+    /// read-only device may do with a terminal ([`crate::Command::allowed_read_only`]);
+    /// send `TerminalReady` once the scrollback is drawn. Fails when the
+    /// terminal is closed. Replies [`HostReply::Terminal`].
+    ObserveTerminal { term: TermId },
     /// Reads (`None`) or sets the shell new terminals on this host start
     /// instead of the user's default: a program and its arguments (`fish`,
     /// `/bin/zsh -l`, `pwsh -NoLogo`); empty goes back to the default. A
@@ -558,6 +565,7 @@ mod tests {
         for cmd in [
             HostCommand::NewTerminal { thread: ThreadId(3), cwd: "/r".into(), cols: 80, rows: 24 },
             HostCommand::ReattachTerminal { term: TermId(4), cols: 80, rows: 24, wake: false },
+            HostCommand::ObserveTerminal { term: TermId(4) },
         ] {
             let cmd = Command::Host(cmd);
             assert_eq!(decode::<Command>(&encode(&cmd)).unwrap(), cmd);
