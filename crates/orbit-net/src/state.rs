@@ -199,6 +199,8 @@ pub struct Changes {
     pub plugins: bool,
     /// Notifications plugins asked for: (plugin, title, body).
     pub plugin_notices: Vec<(String, String, String)>,
+    /// Clones that advanced, stalled or ended, latest state each.
+    pub clones: Vec<CloneState>,
 }
 
 impl Changes {
@@ -232,6 +234,7 @@ impl Changes {
             && !self.quota
             && !self.plugins
             && self.plugin_notices.is_empty()
+            && self.clones.is_empty()
     }
 
     /// The shell (sidebar, inbox, fleet) needs a render.
@@ -304,6 +307,9 @@ pub struct ClientState {
     /// Provider instances' custom models, secret names and update checks,
     /// once read (`ProvidersCommand::State`) or broadcast.
     pub provider_extras: Option<ProvidersState>,
+    /// Clones running on the host (`WorkspaceCommand::Clone`); an ended one
+    /// leaves the map, and is in that batch's `Changes::clones`.
+    pub clones: HashMap<u64, CloneState>,
     timelines: HashMap<ThreadId, Timeline>,
     /// Timelines being fetched: the reply and the stream are separate
     /// channels, so events are held until both the reply and its mark have
@@ -762,6 +768,15 @@ impl ClientState {
                 }
             }
             Event::PluginNotice { plugin, title, body } => changes.plugin_notices.push((plugin, title, body)),
+            Event::CloneProgress(state) => {
+                if state.phase.is_over() {
+                    self.clones.remove(&state.id);
+                } else {
+                    self.clones.insert(state.id, (*state).clone());
+                }
+                changes.clones.retain(|c| c.id != state.id);
+                changes.clones.push(*state);
+            }
             Event::ProvidersState(state) => {
                 self.provider_extras = Some(*state);
                 changes.providers = true;
@@ -842,6 +857,28 @@ mod tests {
 
     fn events(events: Vec<Event>) -> Vec<Update> {
         vec![Update::Events(events.into_iter().map(|event| Envelope { seq: 1, event }).collect())]
+    }
+
+    #[test]
+    fn clones_are_tracked_while_they_run_and_reported_when_they_end() {
+        let mut state = ClientState::default();
+        let clone = |phase: ClonePhase, percent: Option<u8>| CloneState {
+            id: 4,
+            url: "https://github.com/a/b.git".into(),
+            folder: "/code/b".into(),
+            phase,
+            stage: "Receiving objects".into(),
+            percent,
+            stalled: false,
+        };
+        let running = [clone(ClonePhase::Running, Some(10)), clone(ClonePhase::Running, Some(60))];
+        let changes = state.apply(events(running.iter().cloned().map(|c| Event::CloneProgress(Box::new(c))).collect()));
+        assert_eq!(changes.clones, vec![running[1].clone()], "the latest state of each, once");
+        assert_eq!(state.clones.get(&4).and_then(|c| c.percent), Some(60));
+        let done = clone(ClonePhase::Done(ProjectId(9)), Some(100));
+        let changes = state.apply(events(vec![Event::CloneProgress(Box::new(done.clone()))]));
+        assert_eq!(changes.clones, vec![done]);
+        assert!(state.clones.is_empty(), "an ended clone leaves the map");
     }
 
     #[test]

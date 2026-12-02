@@ -3,8 +3,8 @@
 //! `orbit.toml` is Orbit's own file (documented in `docs/orbit-toml.md`).
 //! Other tools' files are read where that is cheap, so a team switching to
 //! Orbit keeps its setup: Conductor's `conductor.json`, Codex's
-//! `.codex/environments/*.toml`, a dev container's `devcontainer.json`, and
-//! as suggestions the scripts of `package.json` and a Cargo workspace.
+//! `.codex/environments/*.toml`, a dev container's `devcontainer.json`, T3
+//! Code's `t3.json`, and as suggestions the scripts of `package.json` and a Cargo workspace.
 //!
 //! Sources are applied from the weakest to the strongest, so `orbit.toml`
 //! wins: suggestions only fill what is empty, the other files override.
@@ -26,6 +26,7 @@ pub(crate) fn import(root: &Path, project: &Project, config: &ProjectConfig) -> 
     devcontainer(root, &mut merged);
     codex(root, &mut merged);
     conductor(root, &mut merged);
+    t3_json(root, &mut merged);
     if let Some(text) = read(&root.join("orbit.toml")) {
         match orbit_toml(&text) {
             Ok(file) => {
@@ -239,6 +240,80 @@ fn conductor(root: &Path, merged: &mut Merge) {
         merged.target(ProjectTarget { name: "Run".into(), kind: TargetKind::guess(&run), command: run, url: String::new() }, false);
     }
     merged.sources.push("conductor.json".into());
+}
+
+/// The checked-in files a project added without a configuration is set up
+/// from at once (Import… also reads the others).
+pub(crate) const CHECKED_IN: [&str; 2] = ["orbit.toml", "t3.json"];
+
+/// T3 Code: `t3.json` at the repository root, so a team switching keeps
+/// its checked-in scripts. Scripts become run targets (`previewUrl` their
+/// address); those that run when a worktree is created make up the setup
+/// script, in order; `defaultThreadEnvMode` says whether new threads start
+/// on a worktree. Keys Orbit has no equivalent for (`iconPath`, submodules,
+/// sparse patterns, a custom worktree layout) are left alone.
+fn t3_json(root: &Path, merged: &mut Merge) {
+    let Some(text) = read(&root.join("t3.json")) else { return };
+    let file = match sonic_rs::from_str::<T3Json>(&strip_json_comments(&text)) {
+        Ok(file) => file,
+        Err(err) => {
+            log::warn!("{}: {err}", root.join("t3.json").display());
+            return;
+        }
+    };
+    match file.default_thread_env_mode.as_deref().map(str::trim) {
+        Some("worktree") => merged.config.worktree_by_default = Some(true),
+        Some("local") => merged.config.worktree_by_default = Some(false),
+        _ => {}
+    }
+    let mut setup: Vec<String> = Vec::new();
+    for script in file.scripts.unwrap_or_default().into_iter().take(50) {
+        let (name, command) = (script.name.trim().to_owned(), script.command.trim().to_owned());
+        if name.is_empty() || command.is_empty() {
+            continue;
+        }
+        if script.run_on_worktree_create == Some(true) {
+            setup.push(command);
+            continue;
+        }
+        let kind = script.icon.as_deref().map(t3_icon_kind).unwrap_or_else(|| TargetKind::guess(&name));
+        let url = script.preview_url.unwrap_or_default().trim().to_owned();
+        merged.target(ProjectTarget { name, command, kind, url }, false);
+    }
+    if !setup.is_empty() {
+        merged.set_setup(setup.join(" && "), false);
+    }
+    merged.sources.push("t3.json".into());
+}
+
+/// T3's script icons, as the kind of command they mark.
+fn t3_icon_kind(icon: &str) -> TargetKind {
+    match icon.trim() {
+        "test" => TargetKind::Test,
+        "lint" => TargetKind::Lint,
+        "build" | "configure" => TargetKind::Build,
+        "play" | "debug" => TargetKind::Dev,
+        _ => TargetKind::Other,
+    }
+}
+
+/// `t3.json`, the parts Orbit reads. Unknown keys are allowed: T3's schema
+/// grows, and the file is T3's, not Orbit's.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct T3Json {
+    default_thread_env_mode: Option<String>,
+    scripts: Option<Vec<T3Script>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct T3Script {
+    name: String,
+    command: String,
+    icon: Option<String>,
+    run_on_worktree_create: Option<bool>,
+    preview_url: Option<String>,
 }
 
 /// Codex: `.codex/environments/*.toml`, `[setup] script` and `[[actions]]`
@@ -564,6 +639,41 @@ access = "full"
         let (project, config, _) = import(empty.path(), &self::project(), &ProjectConfig::default());
         assert_eq!(project.scripts.setup.as_deref(), Some("npm ci"));
         assert_eq!(config.targets[0].command, "npm start");
+    }
+
+    #[test]
+    fn t3_json_scripts_become_targets_and_setup_with_orbit_toml_winning() {
+        let t3 = r#"{
+          "$schema": "https://t3.codes/schema/t3.json",
+          "defaultThreadEnvMode": "worktree",
+          "worktreeSubmodules": "none",
+          "scripts": [
+            { "name": "Install", "command": "bun install", "runOnWorktreeCreate": true },
+            { "name": "Env", "command": "cp ../.env .", "runOnWorktreeCreate": true, "async": false },
+            { "name": "Dev", "command": "bun dev", "icon": "play", "previewUrl": "http://localhost:3000", "autoOpenPreview": true },
+            { "name": "Check", "command": "bun typecheck", "icon": "lint" },
+            { "name": "  ", "command": "ignored" }
+          ]
+        }"#;
+        let dir = files(&[("t3.json", t3)]);
+        let (project, config, sources) = import(dir.path(), &project(), &ProjectConfig::default());
+        assert_eq!(sources, vec!["t3.json"]);
+        assert_eq!(project.scripts.setup.as_deref(), Some("bun install && cp ../.env ."));
+        assert_eq!(config.worktree_by_default, Some(true));
+        let targets: Vec<(&str, TargetKind, &str)> = config.targets.iter().map(|t| (t.name.as_str(), t.kind, t.url.as_str())).collect();
+        assert_eq!(targets, vec![("Dev", TargetKind::Dev, "http://localhost:3000"), ("Check", TargetKind::Lint, "")]);
+
+        // `orbit.toml` beside it wins.
+        let both = files(&[("t3.json", t3), ("orbit.toml", "worktree = false\n[[targets]]\nname = \"Dev\"\ncommand = \"bun run dev:orbit\"\n")]);
+        let (_, config, sources) = import(both.path(), &self::project(), &ProjectConfig::default());
+        assert_eq!(sources, vec!["t3.json", "orbit.toml"]);
+        assert_eq!(config.worktree_by_default, Some(false));
+        assert_eq!(config.targets[0].command, "bun run dev:orbit");
+
+        // A broken file is skipped, not half applied.
+        let broken = files(&[("t3.json", "{ \"scripts\": 3 }")]);
+        let (_, config, sources) = import(broken.path(), &self::project(), &ProjectConfig::default());
+        assert!(sources.is_empty() && config.targets.is_empty());
     }
 
     #[test]

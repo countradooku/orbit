@@ -633,13 +633,14 @@ impl Store {
 
     fn apply_meta(&mut self, event: Event) {
         match event {
-            Event::ProjectUpserted(project) => match self.projects.iter_mut().find(|p| p.id == project.id) {
-                Some(slot) => *slot = *project,
-                None => {
-                    self.projects.push(*project);
-                    self.projects.sort_by_key(|p| p.order);
+            Event::ProjectUpserted(project) => {
+                match self.projects.iter_mut().find(|p| p.id == project.id) {
+                    Some(slot) => *slot = *project,
+                    None => self.projects.push(*project),
                 }
-            },
+                // A reorder moves projects that exist (a stable sort).
+                self.projects.sort_by_key(|p| p.order);
+            }
             Event::ProjectRemoved(id) => {
                 self.projects.retain(|p| p.id != id);
                 self.project_configs.remove(&id);

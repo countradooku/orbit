@@ -938,6 +938,7 @@ impl Orchestrator {
             Command::OpenSideChat { parent } => self.open_side_chat(parent),
             Command::CloseSideChat { thread } => self.close_side_chat(thread),
             Command::TurnPrompts { thread } => self.turn_prompts(thread),
+            Command::ReorderProjects { order } => self.reorder_projects(&order),
             // Its slow work finishes on the engine thread, which blocking
             // here would hold: it runs in a task as `handle` would run it,
             // and what it finds arrives as `Event::ProvidersState`. With no
@@ -958,6 +959,29 @@ impl Orchestrator {
                 },
             },
         }
+    }
+
+    /// `Command::ReorderProjects`: the listed projects first, in that order,
+    /// then the rest as they were. Orders are renumbered from 1, and only
+    /// projects whose order changed are sent.
+    fn reorder_projects(&mut self, order: &[ProjectId]) -> CommandResult {
+        let mut projects: Vec<Project> = self.store.projects().to_vec();
+        projects.sort_by_key(|p| p.order);
+        let mut ranked: Vec<Project> = Vec::with_capacity(projects.len());
+        for id in order {
+            if let Some(ix) = projects.iter().position(|p| p.id == *id) {
+                ranked.push(projects.remove(ix));
+            }
+        }
+        ranked.extend(projects);
+        for (ix, mut project) in ranked.into_iter().enumerate() {
+            let order = ix as i64 + 1;
+            if project.order != order {
+                project.order = order;
+                self.emit(Event::ProjectUpserted(Box::new(project)));
+            }
+        }
+        Ok(Reply::Done)
     }
 
     pub(crate) fn add_project(&mut self, path: &str) -> CommandResult {
