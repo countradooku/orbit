@@ -82,6 +82,9 @@ pub struct Snapshot {
     /// [`crate::WorkspaceCommand::SetAccess`]); a project not listed
     /// follows Settings › Agents.
     pub project_access: Vec<(ProjectId, Access)>,
+    /// Thread lifecycle and sidebar state (see [`crate::threads`]). Boxed
+    /// like `settings`.
+    pub threads_state: Box<crate::threads::ThreadsState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -178,6 +181,10 @@ pub enum Event {
     /// follows Settings › Agents). Ephemeral; the levels are in the
     /// snapshot.
     ProjectAccess { project: ProjectId, access: Option<Access> },
+    /// Thread preferences, tags, auto-settle choices or the arranged order
+    /// changed (see [`crate::threads`]). Ephemeral; the latest state is in
+    /// the snapshot.
+    Threads(Box<crate::threads::ThreadsState>),
 }
 
 impl Event {
@@ -206,6 +213,7 @@ impl Event {
                 | Event::PluginNotice { .. }
                 | Event::ProvidersState(_)
                 | Event::ProjectAccess { .. }
+                | Event::Threads(_)
         )
     }
 }
@@ -478,6 +486,9 @@ pub enum Command {
     /// read from its whole log, also turns not paged in yet (the review
     /// sheet's turn picker). Returns [`Reply::TurnPrompts`].
     TurnPrompts { thread: ThreadId },
+    /// Thread preferences, tags, auto-settle and the arranged order; see
+    /// [`crate::threads::ThreadsCommand`]. Replies [`Reply::Threads`].
+    Threads(crate::threads::ThreadsCommand),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -698,6 +709,8 @@ pub enum Reply {
     TimelinePage(TimelinePage),
     /// Each turn's opening message, oldest first ([`Command::TurnPrompts`]).
     TurnPrompts(Vec<TurnPrompt>),
+    /// The thread lifecycle state now in force ([`Command::Threads`]).
+    Threads(Box<crate::threads::ThreadsState>),
 }
 
 /// A local merge of a thread's branch, previewed or done.

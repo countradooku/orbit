@@ -12,6 +12,7 @@ mod automations;
 mod git_actions;
 mod history;
 mod host;
+mod lifecycle;
 mod maintenance;
 mod providers;
 mod restart;

@@ -20,6 +20,7 @@ mod git_actions;
 mod guard;
 mod host;
 mod integrations;
+mod lifecycle;
 mod links;
 mod maintenance;
 mod orchestrator;

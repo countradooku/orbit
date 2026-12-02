@@ -74,7 +74,10 @@ impl Orchestrator {
         let Some(launch) = self.text_launch(thread) else {
             return Box::pin(async { Err("No signed-in agent can write this. Set one up in Settings.".to_owned()) });
         };
-        let prompt = task_prompt(&task, &input);
+        let prompt = match (&task, thread) {
+            (TextTask::ThreadTitle, Some(thread)) => self.title_prompt(thread, &input),
+            _ => task_prompt(&task, &input),
+        };
         let future = self.generate(launch, prompt);
         Box::pin(async move {
             match future.await? {
@@ -82,6 +85,13 @@ impl Orchestrator {
                 other => Ok(other),
             }
         })
+    }
+
+    /// The title prompt for `thread`, with the title instructions of its
+    /// project or host (Settings › Threads).
+    fn title_prompt(&self, thread: ThreadId, input: &str) -> String {
+        let project = self.store.thread(thread).and_then(|t| t.project);
+        with_title_instructions(task_prompt(&TextTask::ThreadTitle, input), self.thread_prefs().title_instructions_for(project))
     }
 
     /// Remembers the title seeded from the first message, so a generated
@@ -106,7 +116,8 @@ impl Orchestrator {
             return;
         }
         let Some(launch) = self.text_launch(Some(thread)) else { return };
-        let future = self.generate(launch, task_prompt(&TextTask::ThreadTitle, &conversation));
+        let prompt = self.title_prompt(thread, &conversation);
+        let future = self.generate(launch, prompt);
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {
             let title = match future.await {
@@ -125,11 +136,16 @@ impl Orchestrator {
         if title.is_empty() {
             return;
         }
+        let mut named = false;
         self.update_thread(thread, |t| {
             if t.title == seed {
                 t.title = title;
+                named = true;
             }
         });
+        if named {
+            self.name_branch_after_title(thread);
+        }
     }
 }
 
@@ -195,6 +211,15 @@ pub(crate) fn regenerate_input(items: &[Item]) -> String {
     out
 }
 
+/// A title prompt with the user's own instructions added.
+pub fn with_title_instructions(prompt: String, instructions: &str) -> String {
+    let instructions = instructions.trim();
+    if instructions.is_empty() {
+        return prompt;
+    }
+    format!("{prompt}\n\nThe user's instructions for titles, followed where they don't conflict with the above:\n<instructions>\n{instructions}\n</instructions>")
+}
+
 /// The prompt for a task.
 pub fn task_prompt(task: &TextTask, input: &str) -> String {
     let input = cut(input, TASK_INPUT);
@@ -256,6 +281,14 @@ mod tests {
         assert_eq!(clean(&TextTask::ThreadTitle, "title"), "");
         let long = "word ".repeat(30);
         assert!(clean(&TextTask::ThreadTitle, &long).chars().count() <= TITLE_MAX + 1);
+    }
+
+    #[test]
+    fn title_instructions_are_added_only_when_given() {
+        let base = task_prompt(&TextTask::ThreadTitle, "User: hi");
+        assert_eq!(with_title_instructions(base.clone(), "  "), base);
+        let with = with_title_instructions(base.clone(), "Start with the ticket key.");
+        assert!(with.starts_with(&base) && with.contains("<instructions>\nStart with the ticket key.\n</instructions>"), "{with}");
     }
 
     #[test]

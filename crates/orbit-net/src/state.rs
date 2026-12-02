@@ -199,6 +199,8 @@ pub struct Changes {
     pub plugins: bool,
     /// Notifications plugins asked for: (plugin, title, body).
     pub plugin_notices: Vec<(String, String, String)>,
+    /// Thread preferences, tags or the arranged order changed.
+    pub threads_state: bool,
 }
 
 impl Changes {
@@ -232,6 +234,7 @@ impl Changes {
             && !self.quota
             && !self.plugins
             && self.plugin_notices.is_empty()
+            && !self.threads_state
     }
 
     /// The shell (sidebar, inbox, fleet) needs a render.
@@ -250,6 +253,7 @@ impl Changes {
             || !self.git.is_empty()
             || self.quota
             || self.plugins
+            || self.threads_state
     }
 }
 
@@ -304,6 +308,9 @@ pub struct ClientState {
     /// Provider instances' custom models, secret names and update checks,
     /// once read (`ProvidersCommand::State`) or broadcast.
     pub provider_extras: Option<ProvidersState>,
+    /// Thread preferences, tags, auto-settle choices and the arranged order
+    /// (see `orbit_proto::threads`).
+    pub threads_state: ThreadsState,
     timelines: HashMap<ThreadId, Timeline>,
     /// Timelines being fetched: the reply and the stream are separate
     /// channels, so events are held until both the reply and its mark have
@@ -562,6 +569,7 @@ impl ClientState {
                     self.runs = snapshot.runs.into_iter().map(|r| ((r.thread, r.target.clone()), r)).collect();
                     self.quota = *snapshot.quota;
                     self.plugins = *snapshot.plugins;
+                    self.threads_state = *snapshot.threads_state;
                     self.live_usage.clear();
                     // Open timelines may be stale; the UI refetches them.
                     self.timelines.clear();
@@ -629,6 +637,10 @@ impl ClientState {
             Event::ProjectConfigChanged { project, config } => {
                 self.project_configs.insert(project, *config);
                 changes.project_configs = true;
+            }
+            Event::Threads(state) => {
+                self.threads_state = *state;
+                changes.threads_state = true;
             }
             Event::ProjectAccess { project, access } => {
                 match access {
@@ -940,6 +952,19 @@ mod tests {
         let changes = state.apply(events(vec![Event::SettingsChanged(Box::new(settings.clone()))]));
         assert!(changes.settings && changes.affects_shell());
         assert_eq!(state.settings.composer.submit, SubmitKey::ModEnter);
+    }
+
+    #[test]
+    fn thread_preferences_come_from_the_snapshot_and_follow_events() {
+        let mut state = ClientState::default();
+        let mut threads = ThreadsState::default();
+        threads.prefs.multiline_rows = true;
+        state.apply(vec![Update::Reset(Box::new(Snapshot { threads_state: Box::new(threads.clone()), ..Default::default() }))]);
+        assert_eq!(state.threads_state, threads);
+        threads.pinned_order = vec![ThreadId(4)];
+        let changes = state.apply(events(vec![Event::Threads(Box::new(threads.clone()))]));
+        assert!(changes.threads_state && changes.affects_shell());
+        assert_eq!(state.threads_state.pinned_order, vec![ThreadId(4)]);
     }
 
     #[test]
