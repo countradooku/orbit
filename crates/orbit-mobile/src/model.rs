@@ -11,46 +11,75 @@ use orbit_proto::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Why a core call failed, in words the app can show. Flat: each case
-/// reaches Swift and Kotlin with its message as the text to show.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
-#[uniffi(flat_error)]
-pub enum MobileError {
+/// What kind of failure a [`MobileError`] is.
+#[boltffi::data]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MobileErrorKind {
     /// The address, code or link can't be used.
-    #[error("{message}")]
-    Invalid { message: String },
+    Invalid,
     /// No host by that id.
-    #[error("No paired host has that id.")]
     UnknownHost,
     /// Not connected, or the host refused or failed the request.
-    #[error("{message}")]
-    Host { message: String },
+    Host,
     /// The on-device cache.
-    #[error("{message}")]
-    Storage { message: String },
-    /// A blocking method was called from inside an observer callback.
-    #[error("Call this from another thread, not from an observer callback.")]
+    Storage,
+    /// A blocking method was called from the core's own thread.
     WrongThread,
 }
 
+/// Why a core call failed: its kind and the words the app shows. Swift
+/// throws it as an `Error`, Kotlin as an `Exception` whose `message` is
+/// the text.
+#[boltffi::error]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MobileError {
+    pub kind: MobileErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for MobileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for MobileError {}
+
 impl MobileError {
+    pub(crate) fn new(kind: MobileErrorKind, message: impl Into<String>) -> Self {
+        MobileError { kind, message: message.into() }
+    }
+
     pub(crate) fn host(message: impl Into<String>) -> Self {
-        MobileError::Host { message: message.into() }
+        Self::new(MobileErrorKind::Host, message)
     }
 
     pub(crate) fn invalid(message: impl Into<String>) -> Self {
-        MobileError::Invalid { message: message.into() }
+        Self::new(MobileErrorKind::Invalid, message)
+    }
+
+    pub(crate) fn storage(message: impl Into<String>) -> Self {
+        Self::new(MobileErrorKind::Storage, message)
+    }
+
+    pub(crate) fn unknown_host() -> Self {
+        Self::new(MobileErrorKind::UnknownHost, "No paired host has that id.")
+    }
+
+    pub(crate) fn wrong_thread() -> Self {
+        Self::new(MobileErrorKind::WrongThread, "Call this from the app’s own threads, not from the core’s.")
     }
 }
 
 impl From<crate::cache::CacheError> for MobileError {
     fn from(err: crate::cache::CacheError) -> Self {
-        MobileError::Storage { message: err.to_string() }
+        Self::storage(err.to_string())
     }
 }
 
 /// A host this device is paired with.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[boltffi::data]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostInfo {
     /// Local id, random, stable while paired.
     pub id: String,
@@ -70,7 +99,9 @@ pub(crate) struct HostRecord {
     pub token: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[boltffi::data]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionPhase {
     /// No host selected, or suspended (the app is in the background).
     Offline,
@@ -80,7 +111,9 @@ pub enum ConnectionPhase {
     Disconnected,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[boltffi::data]
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionState {
     pub host_id: Option<String>,
     pub phase: ConnectionPhase,
@@ -93,7 +126,8 @@ pub struct ConnectionState {
 }
 
 /// Where a thread sits in the list, most urgent first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, uniffi::Enum)]
+#[boltffi::data]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ThreadSection {
     /// An approval, a question or a failure the user has not seen.
     NeedsYou,
@@ -108,7 +142,8 @@ pub enum ThreadSection {
 }
 
 /// The status glyph, the same vocabulary as the desktop sidebar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+#[boltffi::data]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThreadGlyph {
     Permission,
     NeedsYou,
@@ -139,7 +174,9 @@ impl From<LiveStatus> for ThreadGlyph {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[boltffi::data]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectRow {
     pub id: u64,
     pub name: String,
@@ -152,7 +189,9 @@ impl From<&Project> for ProjectRow {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[boltffi::data]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadRow {
     pub id: u64,
     pub project: Option<u64>,
@@ -219,7 +258,9 @@ pub fn sort_rows(rows: &mut [ThreadRow]) {
     rows.sort_by(|a, b| a.section.cmp(&b.section).then(b.updated_ms.cmp(&a.updated_ms)).then(b.id.cmp(&a.id)));
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[boltffi::data]
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadList {
     pub projects: Vec<ProjectRow>,
     /// In display order (see [`ThreadSection`]).
@@ -229,7 +270,8 @@ pub struct ThreadList {
 }
 
 /// What changed in the thread list since the last diff.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[boltffi::data]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadListDiff {
     /// Replace the whole list with `upserted` (and `projects`).
     pub reset: bool,
@@ -241,7 +283,9 @@ pub struct ThreadListDiff {
     pub from_cache: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+#[boltffi::data]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RowKind {
     User,
     Assistant,
@@ -258,7 +302,9 @@ pub enum RowKind {
     Handoff,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+#[boltffi::data]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RowStatus {
     Streaming,
     Done,
@@ -282,7 +328,8 @@ impl From<ItemStatus> for RowStatus {
 /// One timeline item, flattened for a list cell. `text` is the body as
 /// Markdown or plain output; `title` the one-line heading (a tool's
 /// command, a request's question).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[boltffi::data]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineRow {
     pub id: u64,
     pub turn: u32,
@@ -544,7 +591,9 @@ pub fn row_at(items: &[Item], ix: usize, folds: &[(u32, String)], thread: u64, p
     row
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[boltffi::data]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeKind {
     Inserted,
     Updated,
@@ -553,7 +602,8 @@ pub enum ChangeKind {
 
 /// One row change, applied in order. `index` is the row's position after
 /// the changes before it.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[boltffi::data]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowChange {
     pub kind: ChangeKind,
     pub index: u32,
@@ -563,7 +613,8 @@ pub struct RowChange {
 
 /// What changed in one open timeline. A `reset` means: drop what is shown
 /// and read the rows again with `timeline_rows` (only the visible window).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[boltffi::data]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineDiff {
     pub thread: u64,
     pub reset: bool,

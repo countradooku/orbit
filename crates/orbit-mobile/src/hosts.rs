@@ -11,7 +11,8 @@ use std::net::IpAddr;
 use crate::model::{HostInfo, ThreadRow, ThreadSection};
 
 /// How a host's address is reached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[boltffi::data]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostRoute {
     /// A private address: the same Wi-Fi or wired network.
     LocalNetwork,
@@ -49,7 +50,7 @@ fn host_part(address: &str) -> &str {
 }
 
 /// How `address` is reached.
-#[uniffi::export]
+#[boltffi::export]
 pub fn host_route(address: String) -> HostRoute {
     let host = host_part(&address).to_ascii_lowercase();
     match host.parse::<IpAddr>() {
@@ -87,7 +88,8 @@ pub fn host_route(address: String) -> HostRoute {
 }
 
 /// What is wrong with a connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[boltffi::data]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionProblem {
     None,
     /// The address didn't answer.
@@ -147,7 +149,8 @@ pub fn fix_for(problem: ConnectionProblem, name: &str, address: &str) -> String 
 }
 
 /// One paired host on the Hosts screen.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[boltffi::data]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSummary {
     pub host: HostInfo,
     pub route: HostRoute,

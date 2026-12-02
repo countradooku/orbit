@@ -11,7 +11,8 @@ use orbit_proto::{AgentRequest, ChoiceKind, Decision, ProviderKind, RequestKind,
 use serde::{Deserialize, Serialize};
 
 /// What a request asks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+#[boltffi::data]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequestType {
     /// Run a command.
     Command,
@@ -26,7 +27,8 @@ pub enum RequestType {
 }
 
 /// How a button reads (its colour and place).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+#[boltffi::data]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChoiceTone {
     Allow,
     AllowForSession,
@@ -50,7 +52,8 @@ impl From<ChoiceKind> for ChoiceTone {
 }
 
 /// An answer to a request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+#[boltffi::data]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Answer {
     Allow,
     AllowForSession,
@@ -81,7 +84,8 @@ impl From<Answer> for Decision {
 }
 
 /// One button.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[boltffi::data]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestChoiceRow {
     pub label: String,
     pub tone: ChoiceTone,
@@ -89,14 +93,16 @@ pub struct RequestChoiceRow {
 }
 
 /// A question's suggested answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[boltffi::data]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuestionOptionRow {
     pub label: String,
     pub description: String,
 }
 
 /// A request, ready to draw and answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[boltffi::data]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestCard {
     pub thread: u64,
     /// The timeline item that holds it.
@@ -123,7 +129,8 @@ pub struct RequestCard {
 }
 
 /// An Inbox entry: a request and the thread it waits in.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[boltffi::data]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxItem {
     pub card: RequestCard,
     pub thread_title: String,

@@ -3,8 +3,8 @@ import Observation
 import OrbitCore
 import UIKit
 
-/// The app's state, fed by the Rust core's diffs. Views read it; only the
-/// core's observer callbacks and the user's actions change it.
+/// The app's state, fed by the Rust core's streams. Views read it; only the
+/// streams and the user's actions change it.
 @MainActor
 @Observable
 final class AppModel {
@@ -35,12 +35,13 @@ final class AppModel {
     @ObservationIgnored private var rows: [UInt64: ThreadRow] = [:]
     @ObservationIgnored private var timelines: [UInt64: TimelineModel] = [:]
     @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var streams: [Task<Void, Never>] = []
 
     init(dataDirectory: URL, key: Data) {
         do {
-            let bridge = CoreBridge()
-            core = try OrbitCore(dataDir: dataDirectory.path, cacheKey: key, observer: bridge)
-            bridge.model = self
+            let core = try OrbitCore(dataDir: dataDirectory.path, cacheKey: key)
+            self.core = core
+            listen(to: core)
             refreshHosts()
         } catch {
             errorMessage = describe(error)
@@ -49,6 +50,32 @@ final class AppModel {
 
     /// A model with no core, for previews and tests of the diff logic.
     init() {}
+
+    isolated deinit {
+        streams.forEach { $0.cancel() }
+    }
+
+    /// Reads the core's streams on the main actor, each in order. Every
+    /// stream starts with the current state, so nothing is missed.
+    private func listen(to core: OrbitCore) {
+        streams = [
+            Task { [weak self] in
+                for await state in core.connectionUpdates() { self?.apply(state) }
+            },
+            Task { [weak self] in
+                for await diff in core.threadUpdates() { self?.apply(diff) }
+            },
+            Task { [weak self] in
+                for await diff in core.timelineUpdates() { self?.apply(diff) }
+            },
+            Task { [weak self] in
+                for await update in core.inboxUpdates() { self?.apply(inbox: update.items) }
+            },
+            Task { [weak self] in
+                for await notice in core.notices() { self?.notice(notice.message) }
+            },
+        ]
+    }
 
     var currentHost: HostInfo? {
         hosts.first { $0.id == connection.hostId }
@@ -112,11 +139,12 @@ final class AppModel {
         isPairing = true
         pairingDigits = nil
         errorMessage = nil
-        let listener = DigitsListener(model: self)
         Task.detached {
             let result: Result<HostInfo, Error>
             do {
-                result = .success(try core.pair(addressOrLink: addressOrLink, code: code, deviceName: deviceName, listener: listener))
+                result = .success(try core.pair(addressOrLink: addressOrLink, code: code, deviceName: deviceName) { digits in
+                    Task { @MainActor [weak self] in self?.pairingDigits = digits }
+                })
             } catch {
                 result = .failure(error)
             }
@@ -313,48 +341,10 @@ extension ThreadSection {
 }
 
 /// The words for a core error.
-func describe(_ error: Error) -> String {
-    guard let error = error as? MobileError else { return error.localizedDescription }
-    switch error {
-    case .Invalid(let message), .Host(let message), .Storage(let message), .UnknownHost(let message),
-         .WrongThread(let message):
-        return message
-    }
+nonisolated func describe(_ error: Error) -> String {
+    (error as? MobileError)?.message ?? error.localizedDescription
 }
 
-/// Hands the core's callbacks to the model on the main thread, in order.
-final class CoreBridge: CoreObserver, @unchecked Sendable {
-    weak var model: AppModel?
-
-    func connectionChanged(state: ConnectionState) {
-        DispatchQueue.main.async { MainActor.assumeIsolated { self.model?.apply(state) } }
-    }
-
-    func threadsChanged(diff: ThreadListDiff) {
-        DispatchQueue.main.async { MainActor.assumeIsolated { self.model?.apply(diff) } }
-    }
-
-    func timelineChanged(diff: TimelineDiff) {
-        DispatchQueue.main.async { MainActor.assumeIsolated { self.model?.apply(diff) } }
-    }
-
-    func inboxChanged(items: [InboxItem]) {
-        DispatchQueue.main.async { MainActor.assumeIsolated { self.model?.apply(inbox: items) } }
-    }
-
-    func notice(message: String) {
-        DispatchQueue.main.async { MainActor.assumeIsolated { self.model?.notice(message) } }
-    }
-}
-
-final class DigitsListener: PairingListener, @unchecked Sendable {
-    private weak var model: AppModel?
-
-    init(model: AppModel) {
-        self.model = model
-    }
-
-    func verify(digits: String) {
-        DispatchQueue.main.async { MainActor.assumeIsolated { self.model?.pairingDigits = digits } }
-    }
-}
+// The core is thread-safe (BoltFFI checks `Send + Sync` on the Rust side):
+// the blocking calls (pair, ping, unpair) run off the main actor.
+extension OrbitCore: @retroactive @unchecked Sendable {}

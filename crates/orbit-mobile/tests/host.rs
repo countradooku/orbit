@@ -77,6 +77,36 @@ enum Heard {
     Notice(String),
 }
 
+/// Reads one of the core's streams on its own thread, as an app's task
+/// would, until the stream ends (the core is dropped).
+fn read<T: Send + 'static>(subscription: Arc<boltffi::EventSubscription<T>>, recorder: Arc<Recorder>, heard: fn(T) -> Heard) {
+    std::thread::spawn(move || {
+        loop {
+            subscription.wait_for_events(50);
+            while let Some(event) = subscription.pop_event() {
+                recorder.push(heard(event));
+            }
+            if !subscription.is_active() {
+                while let Some(event) = subscription.pop_event() {
+                    recorder.push(heard(event));
+                }
+                break;
+            }
+        }
+    });
+}
+
+/// A core on `dir` whose streams `recorder` hears.
+fn open(dir: &std::path::Path, key: Vec<u8>, recorder: &Arc<Recorder>) -> Arc<OrbitCore> {
+    let core = Arc::new(OrbitCore::new(dir.to_string_lossy().into_owned(), key).unwrap());
+    read(core.connection_updates(), recorder.clone(), Heard::Connection);
+    read(core.thread_updates(), recorder.clone(), Heard::Threads);
+    read(core.timeline_updates(), recorder.clone(), Heard::Timeline);
+    read(core.inbox_updates(), recorder.clone(), |update| Heard::Inbox(update.items));
+    read(core.notices(), recorder.clone(), |notice| Heard::Notice(notice.message));
+    core
+}
+
 /// Records what the core says and keeps a copy of the thread list, applied
 /// from the diffs exactly as an app would.
 #[derive(Default)]
@@ -122,24 +152,6 @@ impl Recorder {
     }
 }
 
-impl CoreObserver for Recorder {
-    fn connection_changed(&self, state: ConnectionState) {
-        self.push(Heard::Connection(state));
-    }
-    fn threads_changed(&self, diff: ThreadListDiff) {
-        self.push(Heard::Threads(diff));
-    }
-    fn timeline_changed(&self, diff: TimelineDiff) {
-        self.push(Heard::Timeline(diff));
-    }
-    fn inbox_changed(&self, items: Vec<InboxItem>) {
-        self.push(Heard::Inbox(items));
-    }
-    fn notice(&self, message: String) {
-        self.push(Heard::Notice(message));
-    }
-}
-
 /// The Inbox as last heard.
 fn last_inbox(heard: &[Heard]) -> Option<&Vec<InboxItem>> {
     heard.iter().rev().find_map(|h| match h {
@@ -177,7 +189,7 @@ fn pair_phone(core: &Arc<OrbitCore>, share: &Arc<Share>, link: String, name: &st
     let digits = Arc::new(Digits(Mutex::new(None)));
     let pairing = {
         let (core, digits, name) = (core.clone(), digits.clone(), name.to_owned());
-        std::thread::spawn(move || core.pair(link, String::new(), name, digits))
+        std::thread::spawn(move || core.pair(link, String::new(), name, digits.verifier()))
     };
     let deadline = Instant::now() + WAIT;
     let request = loop {
@@ -215,9 +227,11 @@ fn timeline_reset(heard: &[Heard], thread: u64, from_cache: bool) -> bool {
 
 struct Digits(Mutex<Option<String>>);
 
-impl PairingListener for Digits {
-    fn verify(&self, digits: String) {
-        *self.0.lock().unwrap() = Some(digits);
+impl Digits {
+    /// What `pair` calls with the digits to show.
+    fn verifier(self: &Arc<Self>) -> impl Fn(String) + use<> {
+        let shown = self.clone();
+        move |digits| *shown.0.lock().unwrap() = Some(digits)
     }
 }
 
@@ -237,16 +251,16 @@ fn a_phone_pairs_connects_reads_and_starts_offline_from_its_cache() {
 
     let key = new_cache_key();
     let recorder = Arc::new(Recorder::default());
-    let core = OrbitCore::new(phone_dir.path().to_string_lossy().into_owned(), key.clone(), recorder.clone()).unwrap();
+    let core = open(phone_dir.path(), key.clone(), &recorder);
     assert!(core.hosts().is_empty());
     // A bad code is refused before anything is sent.
     let digits = Arc::new(Digits(Mutex::new(None)));
-    assert!(matches!(core.pair("127.0.0.1".into(), "nope".into(), "Phone".into(), digits.clone()), Err(MobileError::Invalid { .. })));
+    assert!(matches!(core.pair("127.0.0.1".into(), "nope".into(), "Phone".into(), digits.verifier()), Err(MobileError { kind: MobileErrorKind::Invalid, .. })));
 
     // Pair: the phone shows digits, the host sees the same and allows it.
     let pairing = {
         let (core, digits) = (core.clone(), digits.clone());
-        std::thread::spawn(move || core.pair(link, String::new(), "Test phone".into(), digits))
+        std::thread::spawn(move || core.pair(link, String::new(), "Test phone".into(), digits.verifier()))
     };
     let deadline = Instant::now() + WAIT;
     let request = loop {
@@ -312,11 +326,14 @@ fn a_phone_pairs_connects_reads_and_starts_offline_from_its_cache() {
     share.command(ShareCommand::Disable).unwrap();
     engine.shutdown();
     let recorder = Arc::new(Recorder::default());
-    let core = OrbitCore::new(phone_dir.path().to_string_lossy().into_owned(), key, recorder.clone()).unwrap();
+    let core = open(phone_dir.path(), key, &recorder);
     assert_eq!(core.hosts().len(), 1);
     core.connect(host.id.clone()).unwrap();
     let list = core.thread_list();
     assert!(list.from_cache);
+    recorder.wait("the cached list", |heard, list| {
+        list.len() == 2 && heard.iter().any(|h| matches!(h, Heard::Threads(d) if d.reset && d.from_cache))
+    });
     assert_eq!(recorder.titles(), vec!["Fix the parser", "Write the docs"]);
     core.open_timeline(fixed.0);
     recorder.wait("the cached timeline", |heard, _| timeline_reset(heard, fixed.0, true));
@@ -327,7 +344,7 @@ fn a_phone_pairs_connects_reads_and_starts_offline_from_its_cache() {
     drop(core);
 
     // Another key (a reinstall that lost its Keychain item) holds nothing.
-    let core = OrbitCore::new(phone_dir.path().to_string_lossy().into_owned(), new_cache_key(), Arc::new(Recorder::default())).unwrap();
+    let core = open(phone_dir.path(), new_cache_key(), &Arc::new(Recorder::default()));
     assert!(core.hosts().is_empty());
 }
 
@@ -341,7 +358,7 @@ fn switching_hosts_replaces_the_list_and_suspend_closes_the_connection() {
 
     let phone = tempfile::tempdir().unwrap();
     let recorder = Arc::new(Recorder::default());
-    let core = OrbitCore::new(phone.path().to_string_lossy().into_owned(), new_cache_key(), recorder.clone()).unwrap();
+    let core = open(phone.path(), new_cache_key(), &recorder);
     let desk = core.add_host(urls[0].clone(), "desk-token".into(), "Desk".into()).unwrap();
     let server = core.add_host(urls[1].clone(), "server-token".into(), String::new()).unwrap();
     assert_eq!(server.name, "127.0.0.1");
@@ -377,7 +394,7 @@ fn switching_hosts_replaces_the_list_and_suspend_closes_the_connection() {
         }
     );
     assert_eq!(core.hosts().len(), 1);
-    assert!(matches!(core.connect(server.id), Err(MobileError::UnknownHost)));
+    assert!(matches!(core.connect(server.id), Err(MobileError { kind: MobileErrorKind::UnknownHost, .. })));
     for engine in engines {
         engine.shutdown();
     }
@@ -390,7 +407,7 @@ fn a_wrong_token_says_why() {
     let url = token_host(engine.clone(), "right");
     let phone = tempfile::tempdir().unwrap();
     let recorder = Arc::new(Recorder::default());
-    let core = OrbitCore::new(phone.path().to_string_lossy().into_owned(), new_cache_key(), recorder.clone()).unwrap();
+    let core = open(phone.path(), new_cache_key(), &recorder);
     let host = core.add_host(url, "wrong".into(), String::new()).unwrap();
     core.connect(host.id).unwrap();
     recorder.wait("the refusal", |heard, _| {
@@ -439,7 +456,7 @@ fn the_inbox_answers_requests_and_swipes_change_threads() {
     let url = token_host(engine.clone(), "t");
     let phone = tempfile::tempdir().unwrap();
     let recorder = Arc::new(Recorder::default());
-    let core = OrbitCore::new(phone.path().to_string_lossy().into_owned(), new_cache_key(), recorder.clone()).unwrap();
+    let core = open(phone.path(), new_cache_key(), &recorder);
     let host = core.add_host(url, "t".into(), "Desk".into()).unwrap();
     core.connect(host.id.clone()).unwrap();
     recorder.wait("the request in the Inbox", |heard, list| {
@@ -516,7 +533,7 @@ fn hosts_say_what_waits_and_removing_one_removes_the_phone_there() {
     let (share, port) = sharing(&engine, host_dir.path());
     let phone = tempfile::tempdir().unwrap();
     let recorder = Arc::new(Recorder::default());
-    let core = OrbitCore::new(phone.path().to_string_lossy().into_owned(), new_cache_key(), recorder.clone()).unwrap();
+    let core = open(phone.path(), new_cache_key(), &recorder);
 
     let host = pair_phone(&core, &share, new_link(&share, port), "Phone");
     // Before connecting: nothing known yet.

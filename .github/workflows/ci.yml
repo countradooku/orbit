@@ -152,7 +152,7 @@ jobs:
             -destination "platform=iOS Simulator,id=$device" \
             CODE_SIGNING_ALLOWED=NO test
 
-  # The Rust core through cargo-ndk, the Compose app's unit tests, and a
+  # The Rust core through BoltFFI, the Compose app's unit tests, and a
   # smoke test of the core on an emulator.
   mobile-android:
     name: Mobile (Android)
@@ -174,9 +174,9 @@ jobs:
           key: mobile-android
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install cargo-ndk and the SDK platform
+      - name: Install the BoltFFI CLI and the SDK platform
         run: |
-          cargo install cargo-ndk --locked
+          cargo install boltffi_cli --version 0.32.1 --locked
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" > /dev/null
 
       # The runner image's newest NDK.

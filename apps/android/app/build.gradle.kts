@@ -34,8 +34,8 @@ android {
     }
 }
 
-// The Rust core (crates/orbit-mobile): the `.so` per ABI through cargo-ndk,
-// and the Kotlin bindings UniFFI generates. `-Porbit.skipCore=true` uses
+// The Rust core (crates/orbit-mobile): the `.so` per ABI and the Kotlin
+// bindings, both from `boltffi pack android`. `-Porbit.skipCore=true` uses
 // what `scripts/mobile/build-core.sh android` already built.
 val repoRoot = rootDir.resolve("../..")
 val buildRustCore = tasks.register<Exec>("buildRustCore") {
@@ -49,7 +49,8 @@ val buildRustCore = tasks.register<Exec>("buildRustCore") {
     inputs.dir(repoRoot.resolve("crates/orbit-proto/src"))
     inputs.file(repoRoot.resolve("Cargo.lock"))
     outputs.dir(file("src/main/jniLibs"))
-    outputs.dir(file("src/main/java/uniffi"))
+    inputs.file(repoRoot.resolve("crates/orbit-mobile/boltffi.toml"))
+    outputs.dir(file("src/main/java/dev/orbit/core"))
 }
 tasks.named("preBuild") { dependsOn(buildRustCore) }
 
@@ -63,8 +64,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
     implementation("androidx.lifecycle:lifecycle-process:2.11.1")
     implementation("androidx.core:core-ktx:1.19.1")
-    // UniFFI's Kotlin bindings call the core through JNA.
-    implementation("net.java.dev.jna:jna:5.18.1@aar")
+    // BoltFFI's Kotlin bindings deliver the core's streams as Flows.
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     testImplementation("junit:junit:4.13.2")
 

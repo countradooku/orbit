@@ -1,9 +1,9 @@
 package dev.orbit.mobile
 
-import uniffi.orbit_mobile.ProjectRow
-import uniffi.orbit_mobile.ThreadListDiff
-import uniffi.orbit_mobile.ThreadRow
-import uniffi.orbit_mobile.ThreadSection
+import dev.orbit.core.ProjectRow
+import dev.orbit.core.ThreadListDiff
+import dev.orbit.core.ThreadRow
+import dev.orbit.core.ThreadSection
 
 /**
  * The thread list as the app shows it, kept current by the core's diffs:

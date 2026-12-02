@@ -1,0 +1,74 @@
+# BoltFFI's configuration for the mobile core: what `boltffi pack apple` and
+# `boltffi pack android` build and where they put it. Run through
+# `scripts/mobile/build-core.sh`, from this folder. See docs/MOBILE.md.
+
+experimental = []
+
+[package]
+name = "OrbitCore"
+crate = "orbit-mobile"
+
+# ── iOS ─────────────────────────────────────────────────────────────────────
+# The XCFramework, its C module, the Swift bindings and the Package.swift
+# wrapping them make the Swift package the app depends on
+# (apps/ios/OrbitCore), all generated.
+[targets.apple]
+enabled = true
+output = "../../apps/ios/OrbitCore"
+deployment_target = "17.0"
+include_macos = false
+ios_architectures = ["arm64"]
+simulator_architectures = ["arm64"]
+
+[targets.apple.swift]
+module_name = "OrbitCore"
+error_style = "throwing"
+
+[targets.apple.spm]
+distribution = "local"
+layout = "ffi-only"
+skip_package_swift = false
+
+# ── Android ─────────────────────────────────────────────────────────────────
+# A `.so` per ABI (with BoltFFI's JNI glue linked in) and the Kotlin
+# bindings, under target/; build-core.sh copies them into the app.
+[targets.android]
+enabled = true
+output = "../../target/mobile/android"
+min_sdk = 29
+architectures = ["arm64", "x86_64"]
+
+[targets.android.kotlin]
+package = "dev.orbit.core"
+library_name = "orbit_mobile"
+api_style = "top_level"
+error_style = "throwing"
+factory_style = "constructors"
+
+# ── Everything else BoltFFI can make: not used. ─────────────────────────────
+[targets.wasm]
+enabled = false
+
+[targets.java.jvm]
+enabled = false
+
+[targets.java.android]
+enabled = false
+
+[targets.kotlin_multiplatform]
+enabled = false
+
+[targets.dart]
+enabled = false
+
+[targets.python]
+enabled = false
+
+[targets.csharp]
+enabled = false
+
+[targets.c]
+enabled = false
+
+[targets.ruby]
+enabled = false

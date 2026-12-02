@@ -15,7 +15,8 @@
 use markdown::mdast::Node;
 
 /// What a block is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[boltffi::data]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockKind {
     Paragraph,
     /// `level` 1 to 6.
@@ -35,7 +36,8 @@ pub enum BlockKind {
 }
 
 /// A run of text with one style.
-#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+#[boltffi::data]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MdSpan {
     pub text: String,
     pub bold: bool,
@@ -48,18 +50,23 @@ pub struct MdSpan {
     pub link: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+#[boltffi::data]
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MdCell {
     pub spans: Vec<MdSpan>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+#[boltffi::data]
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MdTableRow {
     pub cells: Vec<MdCell>,
 }
 
 /// What a code token is, for its colour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[boltffi::data]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
     Plain,
     Keyword,
@@ -78,13 +85,17 @@ pub enum TokenKind {
     Meta,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[boltffi::data]
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeToken {
     pub text: String,
     pub kind: TokenKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[boltffi::data]
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MdBlock {
     pub kind: BlockKind,
     /// A heading's level.
@@ -129,7 +140,7 @@ impl MdBlock {
 const PARSE_LIMIT: usize = 256 * 1024;
 
 /// Parses `text` (GitHub-flavoured Markdown with math) into blocks.
-#[uniffi::export]
+#[boltffi::export]
 pub fn parse_markdown(text: String) -> Vec<MdBlock> {
     let plain = |text: &str| {
         let mut block = MdBlock::new(BlockKind::Paragraph, &Ctx::default());
@@ -470,7 +481,7 @@ fn push_token(out: &mut Vec<CodeToken>, text: &str, kind: TokenKind) {
 
 /// Code split into coloured tokens. Concatenating the tokens' text gives
 /// `code` back exactly. A language it doesn't know is one plain token.
-#[uniffi::export]
+#[boltffi::export]
 pub fn highlight(code: String, language: String) -> Vec<CodeToken> {
     let mut out = Vec::new();
     if is_diff(&language) {

@@ -1,7 +1,7 @@
 //! [`OrbitCore`]: one app's connection to its paired hosts.
 //!
-//! The app makes one core at launch with its data folder, the cache key
-//! from its secure storage and an observer. The core:
+//! The app makes one core at launch with its data folder and the cache
+//! key from its secure storage, and reads its streams. The core:
 //!
 //! * pairs with a host (code, nonces, the six digits both screens show,
 //!   then a device token) and keeps the paired hosts, tokens sealed in the
@@ -13,20 +13,25 @@
 //!   polling, the connection comes back on [`OrbitCore::resume`];
 //! * applies the host's updates to `orbit-net`'s [`ClientState`] and turns
 //!   them into diffs of UI-shaped rows: the thread list, and each open
-//!   timeline as a window the app reads on demand;
+//!   timeline as a window the app reads on demand. The diffs, the Inbox,
+//!   the connection and notices arrive on BoltFFI streams
+//!   ([`OrbitCore::thread_updates`] and its siblings), each starting with
+//!   the current state;
 //! * writes the thread list and the last-opened timelines to the encrypted
 //!   cache, so the next launch starts on them with no connection.
 //!
-//! Observer callbacks run on the core's own thread, never the main thread:
-//! hop to it before touching the UI, and don't call the blocking methods
-//! ([`OrbitCore::pair`], [`OrbitCore::ping`]) from a callback (they return
-//! [`MobileError::WrongThread`]).
+//! The streams are read on the app's own executor (an `AsyncStream` in
+//! Swift, a `Flow` in Kotlin). The blocking methods ([`OrbitCore::pair`],
+//! [`OrbitCore::ping`], [`OrbitCore::unpair_host`]) belong off the main
+//! thread; called from the core's own thread they fail with
+//! [`MobileErrorKind::WrongThread`].
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use boltffi::{EventSubscription, export};
 use crossfire::{AsyncRx, mpsc};
 use orbit_net::state::{ClientState, ItemChange};
 use orbit_net::{ConnectionStatus, RemoteClient, Update};
@@ -34,6 +39,7 @@ use orbit_proto::{Command, HostCommand, Reach, Reply, RequestId, ThreadId, Threa
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{self, Cache};
+use crate::events::Hub;
 use crate::hosts::{ConnectionProblem, HostSummary};
 use crate::model::*;
 use crate::requests::{Answer, InboxItem};
@@ -43,23 +49,65 @@ const FLUSH_EVERY: Duration = Duration::from_secs(2);
 /// How long `ping` waits.
 const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// What the app hears from the core. Called on the core's thread.
-#[uniffi::export(with_foreign)]
-pub trait CoreObserver: Send + Sync {
-    fn connection_changed(&self, state: ConnectionState);
-    fn threads_changed(&self, diff: ThreadListDiff);
-    fn timeline_changed(&self, diff: TimelineDiff);
-    /// Every unanswered request across the host's threads, oldest first,
-    /// whenever that changes (the whole list: it is short).
-    fn inbox_changed(&self, items: Vec<InboxItem>);
-    /// Something the user asked for failed (an action, an answer): show
-    /// it briefly.
-    fn notice(&self, message: String);
+/// Every unanswered request across the host's threads, oldest first
+/// (the whole list each time: it is short).
+#[boltffi::data]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxUpdate {
+    pub items: Vec<InboxItem>,
+}
+
+/// Something the user asked for failed (an action, an answer): show it
+/// briefly.
+#[boltffi::data]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub message: String,
+}
+
+/// The streams' buffers. A consumer that falls further behind than this
+/// gets a resync (see [`crate::events`]).
+const LIST_BUFFER: usize = 1024;
+const TIMELINE_BUFFER: usize = 4096;
+const SMALL_BUFFER: usize = 256;
+
+/// What the app hears, one stream each.
+struct Events {
+    connection: Hub<ConnectionState>,
+    threads: Hub<ThreadListDiff>,
+    timelines: Hub<TimelineDiff>,
+    inbox: Hub<InboxUpdate>,
+    notices: Hub<Notice>,
+}
+
+impl Events {
+    fn new() -> Self {
+        Events {
+            connection: Hub::new(SMALL_BUFFER),
+            threads: Hub::new(LIST_BUFFER),
+            timelines: Hub::new(TIMELINE_BUFFER),
+            inbox: Hub::new(SMALL_BUFFER),
+            notices: Hub::new(SMALL_BUFFER),
+        }
+    }
+
+    fn notice(&self, message: String) {
+        self.notices.push(Notice { message });
+    }
+
+    fn close(&self) {
+        self.connection.close();
+        self.threads.close();
+        self.timelines.close();
+        self.inbox.close();
+        self.notices.close();
+    }
 }
 
 /// What a swipe or menu does to a thread. [`OrbitCore::act`] returns the
 /// action that undoes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[boltffi::data]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadAction {
     Pin,
     Unpin,
@@ -128,14 +176,9 @@ impl ThreadAction {
     }
 }
 
-/// Told the digits to show while the person at the host decides.
-#[uniffi::export(with_foreign)]
-pub trait PairingListener: Send + Sync {
-    fn verify(&self, digits: String);
-}
-
 /// The address and code an `orbit://pair` link carries.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[boltffi::data]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairLink {
     pub address: String,
     pub code: String,
@@ -143,14 +186,14 @@ pub struct PairLink {
 
 /// Reads an `orbit://pair?host=…&code=…` link (a scanned QR code or an
 /// opened app link).
-#[uniffi::export]
+#[export]
 pub fn parse_pair_link(text: String) -> Option<PairLink> {
     orbit_net::share::parse_pair_link(&text).map(|(address, code)| PairLink { address, code })
 }
 
 /// A fresh random key for the cache, for the app to keep in its secure
 /// storage on first launch.
-#[uniffi::export]
+#[export]
 pub fn new_cache_key() -> Vec<u8> {
     let mut key = vec![0u8; 32];
     getrandom::fill(&mut key).expect("system randomness");
@@ -186,7 +229,7 @@ pub fn normalize_address(text: &str) -> Result<String, MobileError> {
     Ok(format!("ws://{authority}/"))
 }
 
-#[derive(uniffi::Object)]
+#[export]
 pub struct OrbitCore {
     /// Dropped with the core, from the app's thread: tasks stop with it.
     runtime: Option<tokio::runtime::Runtime>,
@@ -196,7 +239,7 @@ pub struct OrbitCore {
 struct Inner {
     handle: tokio::runtime::Handle,
     cache: Mutex<Cache>,
-    observer: Arc<dyn CoreObserver>,
+    events: Events,
     shared: Mutex<Shared>,
 }
 
@@ -247,7 +290,7 @@ struct View {
     folds: HashMap<ThreadId, Vec<(u32, String)>>,
 }
 
-/// What a batch produced for the observer, sent once the lock is released.
+/// What a batch produced for the streams, sent once the lock is released.
 #[derive(Default)]
 struct Out {
     connection: Option<ConnectionState>,
@@ -257,18 +300,21 @@ struct Out {
 }
 
 impl Out {
-    fn emit(self, observer: &dyn CoreObserver) {
+    /// Sends it on the streams. Call with the shared lock released: a
+    /// lagged subscriber's resync reads the state again.
+    fn emit(self, inner: &Inner) {
+        let events = &inner.events;
         if let Some(state) = self.connection {
-            observer.connection_changed(state);
+            events.connection.push(state);
         }
         if let Some(diff) = self.threads {
-            observer.threads_changed(diff);
+            events.threads.push_or(diff, || inner.list_resync());
         }
         if let Some(items) = self.inbox {
-            observer.inbox_changed(items);
+            events.inbox.push(InboxUpdate { items });
         }
         for diff in self.timelines {
-            observer.timeline_changed(diff);
+            events.timelines.push_or(diff, || inner.timeline_resync());
         }
     }
 }
@@ -300,31 +346,65 @@ fn now_ms() -> u64 {
 
 fn not_on_core_thread() -> Result<(), MobileError> {
     match tokio::runtime::Handle::try_current() {
-        Ok(_) => Err(MobileError::WrongThread),
+        Ok(_) => Err(MobileError::wrong_thread()),
         Err(_) => Ok(()),
     }
 }
 
-#[uniffi::export]
+#[export]
 impl OrbitCore {
     /// Opens the core on `data_dir` (the app's private folder) with the
     /// 32-byte `cache_key` from the Keychain or Keystore.
-    #[uniffi::constructor]
-    pub fn new(data_dir: String, cache_key: Vec<u8>, observer: Arc<dyn CoreObserver>) -> Result<Arc<Self>, MobileError> {
+    pub fn new(data_dir: String, cache_key: Vec<u8>) -> Result<Self, MobileError> {
         let cache = Cache::open(&PathBuf::from(data_dir), &cache_key)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("orbit-mobile")
             .enable_all()
             .build()
-            .map_err(|e| MobileError::Storage { message: e.to_string() })?;
+            .map_err(|e| MobileError::storage(e.to_string()))?;
         let inner = Arc::new(Inner {
             handle: runtime.handle().clone(),
             cache: Mutex::new(cache),
-            observer,
+            events: Events::new(),
             shared: Mutex::new(Shared::default()),
         });
-        Ok(Arc::new(Self { runtime: Some(runtime), inner }))
+        Ok(Self { runtime: Some(runtime), inner })
+    }
+
+    // ── Streams ──────────────────────────────────────────────────────────
+
+    /// The connection to the selected host: now, then each change.
+    #[ffi_stream(item = ConnectionState)]
+    pub fn connection_updates(&self) -> Arc<EventSubscription<ConnectionState>> {
+        let now = connection_state(&self.inner.lock());
+        self.inner.events.connection.subscribe(vec![now])
+    }
+
+    /// The thread list: the whole list as a reset (when a host is
+    /// selected), then diffs.
+    #[ffi_stream(item = ThreadListDiff)]
+    pub fn thread_updates(&self) -> Arc<EventSubscription<ThreadListDiff>> {
+        self.inner.events.threads.subscribe(self.inner.list_resync())
+    }
+
+    /// The open timelines' diffs, a reset for each open one first.
+    #[ffi_stream(item = TimelineDiff)]
+    pub fn timeline_updates(&self) -> Arc<EventSubscription<TimelineDiff>> {
+        self.inner.events.timelines.subscribe(self.inner.timeline_resync())
+    }
+
+    /// The Inbox: now, then whenever it changes.
+    #[ffi_stream(item = InboxUpdate)]
+    pub fn inbox_updates(&self) -> Arc<EventSubscription<InboxUpdate>> {
+        let items = self.inner.lock().view.inbox.clone();
+        self.inner.events.inbox.subscribe(vec![InboxUpdate { items }])
+    }
+
+    /// Failures of what the user asked for, to show briefly.
+    #[ffi_stream(item = Notice)]
+    pub fn notices(&self) -> Arc<EventSubscription<Notice>> {
+        self.inner.events.notices.subscribe(Vec::new())
     }
 
     // ── Hosts ────────────────────────────────────────────────────────────
@@ -339,14 +419,14 @@ impl OrbitCore {
     /// Pairs with a host: `address_or_link` is an `orbit://pair` link (then
     /// `code` may be empty) or an address with the code typed beside it.
     /// Blocks until the person at the host allows or refuses this device
-    /// (up to three minutes); `listener` hears the digits to show
+    /// (up to three minutes); `verify` is told the digits to show
     /// meanwhile. Saves the host and returns it; it is not connected yet.
     pub fn pair(
         &self,
         address_or_link: String,
         code: String,
         device_name: String,
-        listener: Arc<dyn PairingListener>,
+        verify: impl Fn(String),
     ) -> Result<HostInfo, MobileError> {
         not_on_core_thread()?;
         let (address, code) = match orbit_net::share::parse_pair_link(&address_or_link) {
@@ -363,11 +443,11 @@ impl OrbitCore {
             return Err(MobileError::invalid("The code is eight letters and digits, like ABCD-EFGH, as the host shows it."));
         }
         let device = if device_name.trim().is_empty() { "Phone".to_owned() } else { device_name };
-        let paired = orbit_net::share::pair(&address, &code, &device, |digits| listener.verify(digits)).map_err(MobileError::host)?;
+        let paired = orbit_net::share::pair(&address, &code, &device, verify).map_err(MobileError::host)?;
         let token = paired.token;
         // The address with the host's key pinned: what to connect to from now on.
         let address = paired.url;
-        let id = orbit_net::share::random_hex(8).map_err(|e| MobileError::Storage { message: e.to_string() })?;
+        let id = orbit_net::share::random_hex(8).map_err(|e| MobileError::storage(e.to_string()))?;
         let now = now_ms();
         let info = HostInfo { id: id.clone(), name: host_label(&address), address, paired_ms: now, last_connected_ms: 0 };
         self.inner.cache().put_host(&id, &HostRecord { info: info.clone(), token })?;
@@ -381,7 +461,7 @@ impl OrbitCore {
         if token.trim().is_empty() {
             return Err(MobileError::invalid("The token is empty."));
         }
-        let id = orbit_net::share::random_hex(8).map_err(|e| MobileError::Storage { message: e.to_string() })?;
+        let id = orbit_net::share::random_hex(8).map_err(|e| MobileError::storage(e.to_string()))?;
         let name = if name.trim().is_empty() { host_label(&address) } else { name.trim().to_owned() };
         let info = HostInfo { id: id.clone(), name, address, paired_ms: now_ms(), last_connected_ms: 0 };
         self.inner.cache().put_host(&id, &HostRecord { info: info.clone(), token: token.trim().to_owned() })?;
@@ -389,7 +469,7 @@ impl OrbitCore {
     }
 
     pub fn rename_host(&self, host_id: String, name: String) -> Result<(), MobileError> {
-        let mut record = self.inner.record(&host_id).ok_or(MobileError::UnknownHost)?;
+        let mut record = self.inner.record(&host_id).ok_or_else(MobileError::unknown_host)?;
         record.info.name = name.trim().to_owned();
         self.inner.cache().put_host(&host_id, &record)?;
         if let Some(current) = self.inner.lock().host.as_mut().filter(|h| h.info.id == host_id) {
@@ -417,7 +497,7 @@ impl OrbitCore {
     /// (`remove_host`) and to remove the device on the computer by hand.
     pub fn unpair_host(&self, host_id: String) -> Result<(), MobileError> {
         not_on_core_thread()?;
-        let record = self.inner.record(&host_id).ok_or(MobileError::UnknownHost)?;
+        let record = self.inner.record(&host_id).ok_or_else(MobileError::unknown_host)?;
         orbit_net::share::unpair(&record.info.address, &record.token).map_err(|why| {
             MobileError::host(format!("{why} Remove this device on {} in Settings › Hosts › Share, or forget it here only.", record.info.name))
         })?;
@@ -461,7 +541,7 @@ impl OrbitCore {
     /// Connects to `host_id`, replacing any other connection. The cached
     /// thread list is sent at once (`from_cache`), then the host's own.
     pub fn connect(&self, host_id: String) -> Result<(), MobileError> {
-        let record = self.inner.record(&host_id).ok_or(MobileError::UnknownHost)?;
+        let record = self.inner.record(&host_id).ok_or_else(MobileError::unknown_host)?;
         self.inner.flush(true);
         let out = {
             let mut shared = self.inner.lock();
@@ -488,7 +568,7 @@ impl OrbitCore {
             out.connection = Some(connection_state(&shared));
             out
         };
-        out.emit(self.inner.observer.as_ref());
+        out.emit(&self.inner);
         Ok(())
     }
 
@@ -506,7 +586,7 @@ impl OrbitCore {
             shared.halted = None;
             connection_state(&shared)
         };
-        self.inner.observer.connection_changed(state);
+        self.inner.events.connection.push(state);
     }
 
     /// The app went to the background: write the cache and close the
@@ -520,7 +600,7 @@ impl OrbitCore {
             shared.serial += 1;
             connection_state(&shared)
         };
-        self.inner.observer.connection_changed(state);
+        self.inner.events.connection.push(state);
     }
 
     /// The app is in the foreground again: reconnect to the selected host.
@@ -536,7 +616,7 @@ impl OrbitCore {
             self.inner.start_client(&mut shared, &record);
             connection_state(&shared)
         };
-        self.inner.observer.connection_changed(state);
+        self.inner.events.connection.push(state);
     }
 
     /// While disconnected, try now instead of after the back-off (also
@@ -646,7 +726,7 @@ impl OrbitCore {
             }
             out
         };
-        out.emit(self.inner.observer.as_ref());
+        out.emit(&self.inner);
     }
 
     /// The ids of an open timeline's rows, in order: stable keys for the
@@ -731,7 +811,7 @@ impl OrbitCore {
                 }
             };
             if let Some(diff) = diff {
-                inner.observer.timeline_changed(diff);
+                inner.events.timelines.push_or(diff, || inner.timeline_resync());
             }
         });
     }
@@ -739,6 +819,7 @@ impl OrbitCore {
 
 impl Drop for OrbitCore {
     fn drop(&mut self) {
+        self.inner.events.close();
         self.inner.flush(true);
         if let Some(client) = self.inner.lock().client.take() {
             client.close();
@@ -854,6 +935,47 @@ impl Inner {
         self.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The whole thread list as a reset, for a new or lagged subscriber;
+    /// nothing while no host is selected.
+    fn list_resync(&self) -> Vec<ThreadListDiff> {
+        let shared = self.lock();
+        if shared.host.is_none() {
+            return Vec::new();
+        }
+        let mut threads: Vec<ThreadRow> = shared.view.rows.values().cloned().collect();
+        sort_rows(&mut threads);
+        vec![ThreadListDiff {
+            reset: true,
+            upserted: threads,
+            removed: vec![],
+            projects: Some(shared.view.projects.clone()),
+            from_cache: shared.view.from_cache,
+        }]
+    }
+
+    /// A reset of every open timeline, for a new or lagged subscriber.
+    fn timeline_resync(&self) -> Vec<TimelineDiff> {
+        let mut shared = self.lock();
+        let mut open: Vec<ThreadId> = shared.view.open.iter().copied().collect();
+        open.sort_unstable_by_key(|t| t.0);
+        open.into_iter()
+            .filter_map(|thread| {
+                if shared.view.state.timeline(thread).is_some() {
+                    return Some(reset_diff(&mut shared.view, thread));
+                }
+                let rows = shared.view.cached.get(&thread.0)?;
+                Some(TimelineDiff {
+                    thread: thread.0,
+                    reset: true,
+                    total: rows.len() as u32,
+                    has_earlier: true,
+                    changes: vec![],
+                    from_cache: true,
+                })
+            })
+            .collect()
+    }
+
     fn records(&self) -> Vec<HostRecord> {
         self.cache().hosts::<HostRecord>().unwrap_or_default()
     }
@@ -901,7 +1023,7 @@ impl Inner {
                         }
                         self.apply(&mut shared, batch)
                     };
-                    out.emit(self.observer.as_ref());
+                    out.emit(&self);
                 }
                 _ = tick.tick() => self.flush(false),
             }
@@ -1047,23 +1169,23 @@ impl Inner {
                 }
             };
             if let Some(diff) = diff {
-                inner.observer.timeline_changed(diff);
+                inner.events.timelines.push_or(diff, || inner.timeline_resync());
             }
         });
     }
 
-    /// Sends `command` without waiting; when it fails, the observer hears
+    /// Sends `command` without waiting; when it fails, the notices hear
     /// `failed` (nothing when it is empty) with the reason.
-    fn send(&self, client: Option<RemoteClient>, command: Command, failed: &str) {
+    fn send(self: &Arc<Self>, client: Option<RemoteClient>, command: Command, failed: &str) {
         let failed = failed.to_owned();
         let Some(client) = client else {
             if !failed.is_empty() {
-                self.observer.notice(format!("{failed}: not connected to the host."));
+                self.events.notice(format!("{failed}: not connected to the host."));
             }
             return;
         };
         let reply = client.call(command);
-        let observer = self.observer.clone();
+        let inner = self.clone();
         self.handle.spawn(async move {
             let error = match reply.await {
                 Ok(Ok(_)) => return,
@@ -1071,7 +1193,7 @@ impl Inner {
                 Err(_) => "the connection closed before the host answered.".to_owned(),
             };
             if !failed.is_empty() {
-                observer.notice(format!("{failed}: {error}"));
+                inner.events.notice(format!("{failed}: {error}"));
             }
         });
     }

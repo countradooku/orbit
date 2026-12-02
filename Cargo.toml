@@ -61,9 +61,10 @@ inherits = "release"
 strip = false
 debug = 1
 
-# The mobile core's libraries (`scripts/mobile/build-core.sh`): optimised
-# like a release, but panics unwind so UniFFI turns them into errors instead
-# of killing the app, and symbols stay for the app's own linker to strip.
+# The mobile core's libraries (`scripts/mobile/build-core.sh`, through BoltFFI):
+# optimised like a release, but panics unwind, so a panic in one of the core's
+# Tokio tasks ends that task instead of the app, and symbols stay for the
+# app's own linker to strip.
 [profile.mobile]
 inherits = "release"
 lto = "thin"

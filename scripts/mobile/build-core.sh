@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Builds the mobile core (crates/orbit-mobile) for the native apps and
-# generates their bindings:
+# Builds the mobile core (crates/orbit-mobile) for the native apps with
+# BoltFFI (`boltffi pack apple` / `boltffi pack android`, configured by
+# crates/orbit-mobile/boltffi.toml) and puts it where the apps read it:
 #
-#   ios:      apps/ios/OrbitCore/OrbitCoreFFI.xcframework  (device + simulator)
-#             apps/ios/OrbitCore/Sources/OrbitCore/orbit_mobile.swift
+#   ios:      apps/ios/OrbitCore/  a Swift package: OrbitCore.xcframework
+#             (device + simulator), the C module in FFI/, the Swift bindings
+#             in Sources/BoltFFI/ and its Package.swift
 #   android:  apps/android/app/src/main/jniLibs/<abi>/liborbit_mobile.so
-#             apps/android/app/src/main/java/uniffi/orbit_mobile/orbit_mobile.kt
+#             apps/android/app/src/main/java/dev/orbit/core/OrbitCore.kt
 #
 # The outputs are generated, not committed (see .gitignore): run this before
 # building either app. See docs/MOBILE.md.
@@ -15,55 +17,47 @@
 #   --debug   build the libraries unoptimised (faster to build, slow to run)
 #
 # Needs:
+#   both      the BoltFFI CLI; installed here with `cargo install` when
+#             missing (the version matching the crate's `boltffi`).
 #   ios       macOS with Xcode, and `rustup target add aarch64-apple-ios
-#             aarch64-apple-ios-sim` (x86_64-apple-ios too, when installed,
-#             for Intel simulators).
-#   android   the Android NDK (ANDROID_NDK_HOME, or ANDROID_HOME/ndk/<version>),
-#             `cargo install cargo-ndk`, and `rustup target add
-#             aarch64-linux-android x86_64-linux-android` (plus
-#             armv7-linux-androideabi when installed).
+#             aarch64-apple-ios-sim`.
+#   android   the Android NDK (ANDROID_NDK_HOME, or ANDROID_HOME/ndk/<version>)
+#             and `rustup target add aarch64-linux-android
+#             x86_64-linux-android`.
 
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$root"
+crate_dir="$root/crates/orbit-mobile"
+
+# The CLI generates code the crate's runtime reads: keep them on the same
+# release.
+boltffi_version="0.32.1"
 
 platform="all"
-profile="mobile"
+profile_args=(--cargo-arg=--profile=mobile)
 for arg in "$@"; do
   case "$arg" in
     ios|android|all) platform="$arg" ;;
-    --debug) profile="dev" ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    --debug) profile_args=() ;;
+    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
 
-profile_dir() {
-  if [ "$profile" = "dev" ]; then echo debug; else echo "$profile"; fi
+ensure_boltffi() {
+  if command -v boltffi >/dev/null && [ "$(boltffi --version | awk '{print $2}')" = "$boltffi_version" ]; then
+    return
+  fi
+  echo "Installing the BoltFFI CLI $boltffi_version (cargo install boltffi_cli)…"
+  cargo install boltffi_cli --version "$boltffi_version" --locked
 }
 
-target_dir="${CARGO_TARGET_DIR:-$root/target}"
-crate="orbit-mobile"
-lib="orbit_mobile"
-
 installed_targets="$(rustup target list --installed 2>/dev/null || true)"
-has_target() { grep -qx "$1" <<<"$installed_targets"; }
-
-# The bindings come from the library's own metadata (UniFFI's library
-# mode), read from a build for this machine.
-bindgen() {
-  local language="$1" out="$2"
-  cargo build -p "$crate" --lib
-  local host_lib
-  case "$(uname -s)" in
-    Darwin) host_lib="$target_dir/debug/lib$lib.dylib" ;;
-    MINGW*|MSYS*|CYGWIN*) host_lib="$target_dir/debug/$lib.dll" ;;
-    *) host_lib="$target_dir/debug/lib$lib.so" ;;
-  esac
-  mkdir -p "$out"
-  cargo run -q -p "$crate" --features bindgen --bin uniffi-bindgen -- \
-    generate --library "$host_lib" --language "$language" --out-dir "$out" --no-format
+need_targets() {
+  for t in "$@"; do
+    grep -qx "$t" <<<"$installed_targets" || { echo "missing Rust target $t: rustup target add $t" >&2; exit 1; }
+  done
 }
 
 build_ios() {
@@ -71,46 +65,18 @@ build_ios() {
     echo "iOS needs macOS and Xcode." >&2
     exit 1
   fi
+  need_targets aarch64-apple-ios aarch64-apple-ios-sim
   local pkg="$root/apps/ios/OrbitCore"
-  local gen="$target_dir/mobile/swift"
-  rm -rf "$gen"
-  bindgen swift "$gen"
-
-  local device=aarch64-apple-ios
-  local sims=(aarch64-apple-ios-sim)
-  if has_target x86_64-apple-ios; then sims+=(x86_64-apple-ios); fi
-  for t in "$device" "${sims[@]}"; do
-    has_target "$t" || { echo "missing Rust target $t: rustup target add $t" >&2; exit 1; }
-    # The deployment target matches the app's (iOS 17).
-    IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build -p "$crate" --lib --profile "$profile" --target "$t"
-  done
-
-  # One library per platform: the simulator slices are merged.
-  local sim_lib="$target_dir/mobile/ios-sim/lib$lib.a"
-  mkdir -p "$(dirname "$sim_lib")"
-  local sim_inputs=()
-  for t in "${sims[@]}"; do sim_inputs+=("$target_dir/$t/$(profile_dir)/lib$lib.a"); done
-  lipo -create "${sim_inputs[@]}" -output "$sim_lib"
-
-  # The C header and module map the Swift bindings import.
-  local headers="$target_dir/mobile/ios-headers"
-  rm -rf "$headers"
-  mkdir -p "$headers"
-  cp "$gen/${lib}FFI.h" "$headers/"
-  cp "$gen/${lib}FFI.modulemap" "$headers/module.modulemap"
-
-  rm -rf "$pkg/OrbitCoreFFI.xcframework"
-  xcodebuild -create-xcframework \
-    -library "$target_dir/$device/$(profile_dir)/lib$lib.a" -headers "$headers" \
-    -library "$sim_lib" -headers "$headers" \
-    -output "$pkg/OrbitCoreFFI.xcframework" >/dev/null
-  mkdir -p "$pkg/Sources/OrbitCore"
-  cp "$gen/$lib.swift" "$pkg/Sources/OrbitCore/$lib.swift"
-  echo "iOS: $pkg/OrbitCoreFFI.xcframework"
+  rm -rf "$pkg"
+  # Writes the whole Swift package: the XCFramework, the C module, the
+  # Swift bindings and Package.swift.
+  (cd "$crate_dir" && boltffi pack apple ${profile_args[@]+"${profile_args[@]}"})
+  # Only a remote package needs the zipped copy.
+  rm -f "$pkg/OrbitCore.xcframework.zip"
+  echo "iOS: $pkg/OrbitCore.xcframework"
 }
 
 build_android() {
-  command -v cargo-ndk >/dev/null || { echo "cargo-ndk is missing: cargo install cargo-ndk" >&2; exit 1; }
   if [ -z "${ANDROID_NDK_HOME:-}" ]; then
     local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
     if [ -n "$sdk" ] && [ -d "$sdk/ndk" ]; then
@@ -119,26 +85,22 @@ build_android() {
     fi
   fi
   [ -n "${ANDROID_NDK_HOME:-}" ] || { echo "Set ANDROID_NDK_HOME (or ANDROID_HOME with an ndk folder)." >&2; exit 1; }
+  need_targets aarch64-linux-android x86_64-linux-android
 
+  local out="$root/target/mobile/android"
   local app="$root/apps/android/app/src/main"
-  local abis=()
-  has_target aarch64-linux-android && abis+=(-t arm64-v8a)
-  has_target x86_64-linux-android && abis+=(-t x86_64)
-  has_target armv7-linux-androideabi && abis+=(-t armeabi-v7a)
-  [ ${#abis[@]} -gt 0 ] || { echo "no Android Rust targets: rustup target add aarch64-linux-android x86_64-linux-android" >&2; exit 1; }
-  rm -rf "$app/jniLibs"
-  # minSdk 29, as the app.
-  cargo ndk --platform 29 "${abis[@]}" -o "$app/jniLibs" build -p "$crate" --lib --profile "$profile"
-
-  local gen="$target_dir/mobile/kotlin"
-  rm -rf "$gen"
-  bindgen kotlin "$gen"
-  rm -rf "$app/java/uniffi"
-  mkdir -p "$app/java"
-  cp -R "$gen/uniffi" "$app/java/"
+  rm -rf "$out"
+  # A `.so` per ABI with BoltFFI's JNI glue linked in, and the Kotlin
+  # bindings (minSdk 29, as the app).
+  (cd "$crate_dir" && boltffi pack android ${profile_args[@]+"${profile_args[@]}"})
+  rm -rf "$app/jniLibs" "$app/java/dev/orbit/core"
+  mkdir -p "$app/java/dev/orbit"
+  cp -R "$out/jniLibs" "$app/jniLibs"
+  cp -R "$out/kotlin/dev/orbit/core" "$app/java/dev/orbit/core"
   echo "Android: $app/jniLibs"
 }
 
+ensure_boltffi
 case "$platform" in
   ios) build_ios ;;
   android) build_android ;;

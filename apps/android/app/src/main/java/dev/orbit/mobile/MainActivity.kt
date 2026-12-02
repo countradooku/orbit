@@ -54,8 +54,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
-import uniffi.orbit_mobile.ConnectionPhase
-import uniffi.orbit_mobile.ThreadRow
+import dev.orbit.core.ConnectionPhase
+import dev.orbit.core.ThreadRow
 
 class MainActivity : ComponentActivity() {
     private val model: AppViewModel by viewModels()
