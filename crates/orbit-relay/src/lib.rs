@@ -21,6 +21,7 @@
 
 pub mod api;
 pub mod payload;
+pub mod render;
 pub mod seal;
 #[cfg(feature = "server")]
 pub mod server;

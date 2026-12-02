@@ -7194,6 +7194,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-push-shim"
+version = "0.1.0"
+dependencies = [
+ "jni",
+ "orbit-relay",
+ "serde_json",
+]
+
+[[package]]
 name = "orbit-relay"
 version = "0.1.0"
 dependencies = [
