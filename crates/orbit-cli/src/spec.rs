@@ -153,6 +153,8 @@ pub const PLATFORMS: &[&str] = &["telegram", "slack", "discord"];
 pub const FAILOVER_POLICIES: &[&str] = &["ask", "auto", "never"];
 pub const USAGE_GROUPS: &[&str] = &["model", "account", "project", "thread", "day"];
 pub const ON_OFF: &[&str] = &["on", "off"];
+pub const WORKFLOW_STATES: &[&str] =
+    &["open", "needs-you", "running", "waiting", "paused", "succeeded", "failed", "cancelled", "stopped"];
 
 const PROJECT: Arg = arg("project", Kind::Project, "The project; default: the one containing the current folder.").short('p');
 const PR: Arg = pos("number", Kind::Str, "The pull request number (`42`, `#42`).");
@@ -169,6 +171,7 @@ pub const NOTIFY: &[&str] = &["always", "failures", "never"];
 /// Built-in recipe ids (checked against the engine's gallery in tests).
 pub const RECIPES: &[&str] =
     &["nightly-deps", "fix-ci", "triage-issues", "standup", "keep-rebased", "review-requests", "watch-pr"];
+const WORKFLOW_RUN: Arg = pos("run", Kind::Str, "The run: its id (`wfr_…`), or the end of it.");
 const AUTOMATION: Arg = pos("automation", Kind::Str, "The automation: its id, or its name or a unique part of it.");
 pub const MAIL_KINDS: &[&str] = &["message", "question", "handoff", "status", "done"];
 const TEAM_AS: Arg = arg("as", Kind::Thread, "Act as this team member; default: the thread this runs in.").cli();
@@ -738,6 +741,87 @@ pub static SPECS: &[Spec] = &[
         details: "Gives the automation's webhook a new address; the old one stops working at once.",
         tool: write("rotate_automation_hook", "Rotate an automation's webhook address"),
         ..spec(&["automation", "rotate-hook"], "Give a webhook a new address", &[AUTOMATION])
+    },
+    // ── Workflows (durable multi-step runs) ─────────────────────────────
+    Spec {
+        details: "The workflow files in Orbit's workflows folder (`<data>/workflows/*.toml`, or $ORBIT_WORKFLOWS): \
+                  their triggers and steps, or why one doesn't load. Edits are picked up as they are saved.",
+        tool: read("list_workflows", "List workflows"),
+        aliases: &["workflows"],
+        ..spec(&["workflow", "list"], "List workflows", &[])
+    },
+    Spec {
+        details: "Starts a run. A workflow file lists steps: `agent` (a prompt, with typed `returns`), `run` (a shell \
+                  command, retried after 5, 20 and 80 minutes), `ask` (a question for you, with `choices`), `stop` and \
+                  `workflow` (another workflow); `when` skips a step, and `{{input.x}}`, `{{steps.id.field}}` fill in \
+                  values. --key makes repeated starts return the first run.",
+        tool: write("start_workflow", "Start a workflow run"),
+        examples: &["orbit workflow start release --input '{\"version\": \"1.4\"}' --key release-1.4", "orbit workflow start nightly --wait"],
+        ..spec(
+            &["workflow", "start"],
+            "Start a workflow run",
+            &[
+                pos("workflow", Kind::Str, "The workflow's name (its file name without .toml)."),
+                arg("input", Kind::Str, "Its input: a JSON object, or name=value pairs separated by commas."),
+                arg("key", Kind::Str, "Starts with the same key return the first run instead of starting another."),
+                arg("wait", Kind::Flag, "Wait until the run ends or needs you."),
+                TIMEOUT,
+            ],
+        )
+    },
+    Spec {
+        details: "Open runs and the newest finished ones, newest first.",
+        tool: read("workflow_runs", "List workflow runs"),
+        ..spec(
+            &["workflow", "runs"],
+            "List workflow runs",
+            &[
+                arg("workflow", Kind::Str, "Only this workflow's runs."),
+                arg("status", Kind::Choice(WORKFLOW_STATES), "Only runs in this state."),
+                arg("limit", Kind::Int, "At most this many (0 for all).").default("20"),
+            ],
+        )
+    },
+    Spec {
+        details: "Every question a run is waiting on, with its choices.",
+        tool: read("workflow_questions", "Open workflow questions"),
+        ..spec(&["workflow", "questions"], "List open workflow questions", &[])
+    },
+    Spec {
+        details: "Its status, what started it, its input and each step: status, thread, child run, output and error.",
+        tool: read("get_workflow_run", "Show a workflow run"),
+        ..spec(&["workflow", "show"], "Show a workflow run", &[WORKFLOW_RUN])
+    },
+    Spec {
+        details: "Answers the question the run is waiting on; with choices, the answer must be one of them.",
+        tool: write("answer_workflow", "Answer a workflow's question"),
+        ..spec(&["workflow", "answer"], "Answer a run's question", &[WORKFLOW_RUN, pos("answer", Kind::Str, "The answer.")])
+    },
+    Spec {
+        details: "Takes the question back: the step answers with nothing and the run goes on.",
+        tool: write("withdraw_workflow_question", "Withdraw a workflow's question"),
+        ..spec(&["workflow", "withdraw"], "Withdraw a run's question", &[WORKFLOW_RUN])
+    },
+    Spec {
+        details: "Stops its agent turn and pauses it, and the runs under it, until you resume it.",
+        tool: write("pause_workflow", "Pause a workflow run"),
+        ..spec(&["workflow", "pause"], "Pause a workflow run", &[WORKFLOW_RUN])
+    },
+    Spec {
+        details: "Goes on from the step that stopped it, retrying a failed step now.",
+        tool: write("resume_workflow", "Resume a workflow run"),
+        ..spec(&["workflow", "resume"], "Resume a paused workflow run", &[WORKFLOW_RUN])
+    },
+    Spec {
+        details: "Ends the run for good: its agent turns stop and the runs under it are cancelled too.",
+        tool: Some(Tool { name: "cancel_workflow", title: "Cancel a workflow run", read_only: false, destructive: true, idempotent: true }),
+        ..spec(&["workflow", "cancel"], "Cancel a workflow run", &[WORKFLOW_RUN, arg("reason", Kind::Str, "Why, kept on the run.")])
+    },
+    Spec {
+        details: "Each webhook-triggered workflow's address: a POST with a JSON body starts a run with the body as its \
+                  input. Retries with the same X-GitHub-Delivery (or Idempotency-Key) are ignored.",
+        tool: read("workflow_hooks", "Workflow webhook addresses"),
+        ..spec(&["workflow", "hooks"], "Show workflows' webhook addresses", &[])
     },
     Spec {
         tool: read("search", "Search threads"),

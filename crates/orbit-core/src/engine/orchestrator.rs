@@ -143,6 +143,7 @@ pub struct Orchestrator {
     pub(crate) forge: super::forge::ForgeState,
     pub(crate) cli: super::cli::CliState,
     pub(crate) automations: super::automations::AutomationsState,
+    pub(crate) workflows: super::workflows::WorkflowsState,
     pub(crate) guard: super::guard::GuardState,
     pub(crate) bots: super::bots::BotsLink,
     /// Agent teams and races (`engine/teams.rs`).
@@ -242,6 +243,7 @@ impl Orchestrator {
             forge: Default::default(),
             cli: Default::default(),
             automations: Default::default(),
+            workflows: Default::default(),
             guard: Default::default(),
             bots: Default::default(),
             teams,
@@ -551,6 +553,7 @@ impl Orchestrator {
         }
         self.rearm_quota_resets();
         self.automations_recover();
+        self.workflows_recover();
         self.watch_projects();
     }
 
@@ -571,6 +574,7 @@ impl Orchestrator {
             quota: Box::new(self.usage_board()),
             plugins: Box::new(self.plugins.host.state()),
             project_access: self.project_access_snapshot(),
+            workflows: self.workflow_defs(),
             ..self.store.snapshot(self.providers.clone())
         }
     }
@@ -645,6 +649,7 @@ impl Orchestrator {
     pub fn tick(&mut self) {
         self.status_tick();
         self.automations_tick();
+        self.workflows_tick();
         self.teams_tick();
         self.usage_tick();
         self.host_tick();
@@ -915,6 +920,7 @@ impl Orchestrator {
             | Command::ReadTerminal { .. }
             | Command::ListTerminals) => self.cli_command(command),
             Command::Automation(command) => self.automation_command(command),
+            Command::Workflow(command) => self.workflow_command(command),
             Command::Usage(command) => match self.usage_command(command) {
                 Outcome::Ready(result) => result,
                 Outcome::Deferred(future) => futures_block_on(future),

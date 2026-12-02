@@ -84,6 +84,19 @@ impl<'a> View<'a> {
     }
 }
 
+/// A dotted path (`steps.triage.labels[].name`, `items.0`) in a JSON
+/// value.
+pub fn lookup(value: &Value, path: &str) -> Found {
+    let segments: Vec<&str> = path.trim().split('.').filter(|s| !s.is_empty()).collect();
+    let mut values = Vec::new();
+    let many = walk(value, &segments, &mut values);
+    match (many, values.len()) {
+        (true, _) => Found::Many(values),
+        (false, 0) => Found::Missing,
+        (false, _) => Found::One(values.remove(0)),
+    }
+}
+
 /// Follows `segments` from `value`, pushing the scalars found. Returns
 /// whether the path went through a `[]`.
 fn walk(value: &Value, segments: &[&str], out: &mut Vec<String>) -> bool {

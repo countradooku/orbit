@@ -15,6 +15,7 @@ use crate::status::*;
 use crate::teams::*;
 use crate::workspace::*;
 use crate::usage::*;
+use crate::workflow::*;
 
 /// Client → engine.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -82,6 +83,10 @@ pub struct Snapshot {
     /// [`crate::WorkspaceCommand::SetAccess`]); a project not listed
     /// follows Settings › Agents.
     pub project_access: Vec<(ProjectId, Access)>,
+    /// The workflow files (see [`crate::workflow`]).
+    pub workflows: Vec<WorkflowDef>,
+    /// Open workflow runs and the newest finished ones, newest first.
+    pub workflow_runs: Vec<WorkflowRun>,
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -181,6 +186,11 @@ pub enum Event {
     /// A request reached an automation's webhook (see
     /// [`AutomationCommand::Deliveries`]).
     WebhookDelivery(Box<WebhookDelivery>),
+    /// A workflow run started or advanced (the whole record).
+    WorkflowRun(Box<WorkflowRun>),
+    /// The workflow files were read again. Ephemeral; the latest list is in
+    /// the snapshot.
+    WorkflowDefs(Vec<WorkflowDef>),
 }
 
 impl Event {
@@ -209,6 +219,7 @@ impl Event {
                 | Event::PluginNotice { .. }
                 | Event::ProvidersState(_)
                 | Event::ProjectAccess { .. }
+                | Event::WorkflowDefs(_)
         )
     }
 }
@@ -481,6 +492,8 @@ pub enum Command {
     /// read from its whole log, also turns not paged in yet (the review
     /// sheet's turn picker). Returns [`Reply::TurnPrompts`].
     TurnPrompts { thread: ThreadId },
+    /// [`WorkflowCommand`]. Replies [`Reply::Workflow`] or `Done`.
+    Workflow(WorkflowCommand),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -701,6 +714,7 @@ pub enum Reply {
     TimelinePage(TimelinePage),
     /// Each turn's opening message, oldest first ([`Command::TurnPrompts`]).
     TurnPrompts(Vec<TurnPrompt>),
+    Workflow(WorkflowReply),
 }
 
 /// A local merge of a thread's branch, previewed or done.

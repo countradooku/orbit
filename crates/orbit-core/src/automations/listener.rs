@@ -88,6 +88,7 @@ where
         408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         _ => "Status",
     };
     let response = format!(

@@ -94,14 +94,14 @@ pub(crate) struct Observed {
 
 /// What a sweep has to fetch.
 #[derive(Default)]
-struct SweepPlan {
-    open: bool,
-    mine: bool,
-    account: bool,
-    labels: Vec<String>,
-    branches: Vec<String>,
-    watch: Vec<u64>,
-    new_issues: bool,
+pub(crate) struct SweepPlan {
+    pub(crate) open: bool,
+    pub(crate) mine: bool,
+    pub(crate) account: bool,
+    pub(crate) labels: Vec<String>,
+    pub(crate) branches: Vec<String>,
+    pub(crate) watch: Vec<u64>,
+    pub(crate) new_issues: bool,
 }
 
 impl Orchestrator {
@@ -362,7 +362,7 @@ impl Orchestrator {
         self.finish_run(run.id, status);
     }
 
-    fn turn_ended_cleanly(&mut self, thread: ThreadId, turn: u32) -> bool {
+    pub(crate) fn turn_ended_cleanly(&mut self, thread: ThreadId, turn: u32) -> bool {
         let was_loaded = self.store.timeline(thread).is_some();
         let clean = self.store.load_timeline(thread).ok().is_some_and(|timeline| {
             timeline.items().iter().rev().any(|i| matches!(&i.body, ItemBody::TurnEnd(s) if i.turn == turn && !s.interrupted))
@@ -1204,7 +1204,7 @@ fn var(vars: &[(String, String)], name: &str) -> Option<String> {
     vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
 }
 
-fn pr_vars(pr: &PullRequest) -> Vec<(String, String)> {
+pub(crate) fn pr_vars(pr: &PullRequest) -> Vec<(String, String)> {
     vec![
         ("pr".into(), format!("#{} {} ({})", pr.number, pr.title, pr.url)),
         ("pr_number".into(), pr.number.to_string()),
@@ -1212,7 +1212,7 @@ fn pr_vars(pr: &PullRequest) -> Vec<(String, String)> {
     ]
 }
 
-fn issue_vars(issue: &Issue) -> Vec<(String, String)> {
+pub(crate) fn issue_vars(issue: &Issue) -> Vec<(String, String)> {
     vec![("issue".into(), format!("{} {} ({})", issue.key, issue.title, issue.url))]
 }
 
@@ -1283,7 +1283,7 @@ async fn run_checks(git: &Git, path: &Path, checks: &PreChecks, last: &str) -> R
 }
 
 /// The user's shell, set to run one command.
-fn shell_command(command: &str) -> (PathBuf, Vec<String>) {
+pub(crate) fn shell_command(command: &str) -> (PathBuf, Vec<String>) {
     let shell = crate::terminal::Shell::user_default();
     let program = shell.program().to_owned();
     let name = program.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -1297,7 +1297,7 @@ fn shell_command(command: &str) -> (PathBuf, Vec<String>) {
     (program, args)
 }
 
-async fn sweep(service: &Forge, config: &ForgeConfig, git: &Git, path: &Path, plan: SweepPlan) -> Observed {
+pub(crate) async fn sweep(service: &Forge, config: &ForgeConfig, git: &Git, path: &Path, plan: SweepPlan) -> Observed {
     let mut observed = Observed::default();
     if plan.open {
         observed.open = service.pull_requests(config, git, path, PrFilter::Open, false).await.ok().map(|l| l.items);
@@ -1375,7 +1375,8 @@ impl Orchestrator {
             .store
             .automations()
             .iter()
-            .any(|a| a.spec.triggers.iter().any(|t| matches!(t, Trigger::Webhook(_))));
+            .any(|a| a.spec.triggers.iter().any(|t| matches!(t, Trigger::Webhook(_))))
+            || self.workflows_want_hooks();
         if !wanted {
             return;
         }
@@ -1413,6 +1414,9 @@ impl Orchestrator {
     /// automation, `/hooks/w/<token>` a workflow.
     pub(crate) fn webhook_answer(&mut self, request: WebhookRequest) -> listener::Answer {
         let rest = request.path.trim_start_matches("/hooks/").trim_end_matches('/').to_owned();
+        if let Some(token) = rest.strip_prefix("w/") {
+            return self.workflow_hook(token, request);
+        }
         match self.deliver(&rest, request) {
             Ok(delivery) => {
                 let message = match &delivery.outcome {

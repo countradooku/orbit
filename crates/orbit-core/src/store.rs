@@ -474,6 +474,8 @@ pub struct Store {
     open: HashMap<ThreadId, OpenTimeline>,
     /// Automations and their recent runs.
     automations: crate::automations::records::Records,
+    /// Workflow runs.
+    workflow_runs: crate::workflows::records::Runs,
     /// Projects' configurations (`engine/workspaces.rs`).
     project_configs: HashMap<ProjectId, ProjectConfig>,
     /// Threads whose turn was running when the last process ended: the
@@ -518,6 +520,7 @@ impl Store {
             settings: Settings::default(),
             open: HashMap::new(),
             automations: Default::default(),
+            workflow_runs: Default::default(),
             project_configs: HashMap::new(),
             cut_off: Vec::new(),
         };
@@ -599,6 +602,10 @@ impl Store {
         &self.automations
     }
 
+    pub fn workflow_runs(&self) -> &crate::workflows::records::Runs {
+        &self.workflow_runs
+    }
+
     /// A project's configuration; `None` when it was never set.
     pub fn project_config(&self, id: ProjectId) -> Option<&ProjectConfig> {
         self.project_configs.get(&id)
@@ -628,6 +635,9 @@ impl Store {
             plugins: Default::default(),
             // Kept by the engine beside the log (`engine/workspaces/access.rs`).
             project_access: Vec::new(),
+            // The definitions are files the engine reads.
+            workflows: Vec::new(),
+            workflow_runs: self.workflow_runs.snapshot(),
         }
     }
 
@@ -671,6 +681,7 @@ impl Store {
             | Event::WebhookDelivery(_)) => {
                 self.automations.apply(event)
             }
+            event @ Event::WorkflowRun(_) => self.workflow_runs.apply(event),
             _ => {}
         }
     }
@@ -808,6 +819,7 @@ impl Store {
             + self.threads.len()
             + self.drafts.len()
             + self.automations.len()
+            + self.workflow_runs.len()
             + 2;
         if self.meta.records > 256 && self.meta.records > live * 4 {
             self.rewrite_meta()?;
@@ -836,6 +848,7 @@ impl Store {
             records.push(Envelope { seq, event: Event::DraftSaved { target: *target, draft: Box::new(draft.clone()) } });
         }
         records.extend(self.automations.records(seq));
+        records.extend(self.workflow_runs.records(seq));
         self.meta.rewrite(records.iter())
     }
 
