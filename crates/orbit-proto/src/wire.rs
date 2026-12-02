@@ -178,6 +178,10 @@ pub enum Event {
     /// follows Settings › Agents). Ephemeral; the levels are in the
     /// snapshot.
     ProjectAccess { project: ProjectId, access: Option<Access> },
+    /// The program in a terminal's foreground changed (`vim` started, the
+    /// shell's prompt came back): what its tab is labelled with. Ephemeral;
+    /// the latest is in [`crate::TermSession::process`].
+    TerminalProcess { term: TermId, name: String },
 }
 
 impl Event {
@@ -206,6 +210,7 @@ impl Event {
                 | Event::PluginNotice { .. }
                 | Event::ProvidersState(_)
                 | Event::ProjectAccess { .. }
+                | Event::TerminalProcess { .. }
         )
     }
 }

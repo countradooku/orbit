@@ -348,6 +348,22 @@ impl Shell {
         &self.args
     }
 
+    /// A shell from a command line the user wrote (`fish`, `/bin/zsh -l`,
+    /// `"C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo`): the program,
+    /// found on PATH unless it is a path, and its arguments (quotes group
+    /// words). `None` when the line is empty or the program isn't there.
+    pub fn from_command_line(line: &str) -> Option<Self> {
+        let words = command_words(line);
+        let (program, args) = words.split_first()?;
+        let as_path = Path::new(program);
+        let resolved = if as_path.components().count() > 1 || as_path.is_absolute() {
+            crate::provider::process::resolve_binary(program, Some(as_path), &[])
+        } else {
+            crate::provider::process::resolve_binary(program, None, &[])
+        }?;
+        Some(Shell::new(resolved).args(args.iter().cloned()))
+    }
+
     /// The user's interactive shell: on Windows `pwsh`, then Windows
     /// PowerShell, then `%COMSPEC%` (cmd); on Unix `$SHELL`, then `/bin/sh`.
     /// On macOS it is a login shell (`-l`), as in Terminal.app and iTerm:
@@ -371,6 +387,73 @@ impl Shell {
             let shell = Shell::new(shell.unwrap_or_else(|| "/bin/sh".into()));
             if cfg!(target_os = "macos") { shell.arg("-l") } else { shell }
         }
+    }
+}
+
+/// Splits a command line into words: whitespace separates, double or single
+/// quotes keep a word together (backslashes are literal, as in Windows
+/// paths).
+pub fn command_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                started = true;
+            }
+            None if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            None => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+/// The name of process `pid` (`vim`, `zsh`), without its folder or `.exe`.
+#[cfg(target_os = "linux")]
+fn process_name(pid: u32) -> Option<String> {
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(comm.trim().to_owned()).filter(|n| !n.is_empty())
+}
+
+#[cfg(target_os = "macos")]
+fn process_name(pid: u32) -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is valid for its length; proc_name writes at most that
+    // many bytes and returns how many it wrote.
+    let n = unsafe { libc::proc_name(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn process_name(_pid: u32) -> Option<String> {
+    None
+}
+
+/// A program's display name from its path: the file name without `.exe`.
+pub fn program_label(path: &Path) -> String {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match name.len().checked_sub(4) {
+        Some(cut) if name[cut..].eq_ignore_ascii_case(".exe") => name[..cut].to_owned(),
+        _ => name,
     }
 }
 
@@ -575,6 +658,36 @@ impl Terminals {
         }
     }
 
+    /// The program in the terminal's foreground: the command it runs, or the
+    /// shell at its prompt. On Unix, the foreground process group's leader;
+    /// on Windows, the newest process in the terminal's job that isn't the
+    /// console host. `None` when closed or unknown.
+    pub fn foreground(&self, id: TermId) -> Option<String> {
+        let open = self.open.lock();
+        let term = open.get(&id)?;
+        #[cfg(unix)]
+        {
+            let master = term.master.lock();
+            let leader = master.as_ref()?.process_group_leader()?;
+            process_name(u32::try_from(leader).ok()?)
+        }
+        #[cfg(windows)]
+        {
+            let job = term._job.as_ref()?;
+            let pids = job.processes();
+            pids.iter()
+                .rev()
+                .filter_map(|pid| job::image_path(*pid))
+                .map(|path| program_label(&path))
+                .find(|name| !name.eq_ignore_ascii_case("conhost") && !name.eq_ignore_ascii_case("OpenConsole"))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = term;
+            None
+        }
+    }
+
     /// Ids of the terminals that are open, in creation order.
     pub fn ids(&self) -> Vec<TermId> {
         let mut ids: Vec<TermId> = self.open.lock().keys().copied().collect();
@@ -772,7 +885,17 @@ mod job {
         terminated_processes: u32,
     }
 
+    /// `JOBOBJECT_BASIC_PROCESS_ID_LIST` with room for 64 processes.
+    #[repr(C)]
+    struct ProcessIds {
+        assigned: u32,
+        listed: u32,
+        ids: [usize; 64],
+    }
+
     const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: i32 = 1;
+    const JOB_OBJECT_BASIC_PROCESS_ID_LIST: i32 = 3;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 
@@ -784,6 +907,26 @@ mod job {
         fn QueryInformationJobObject(job: Handle, class: i32, info: *mut c_void, len: u32, returned: *mut u32) -> i32;
         fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
         fn CloseHandle(handle: Handle) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn QueryFullProcessImageNameW(process: Handle, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+    }
+
+    /// The executable of process `pid`.
+    pub fn image_path(pid: u32) -> Option<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        // SAFETY: the handle is checked and closed; `buf` is valid for `len`
+        // UTF-16 units, which the call updates to what it wrote.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
+            }
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(process);
+            (ok != 0).then(|| std::ffi::OsString::from_wide(&buf[..len as usize]).into())
+        }
     }
 
     pub struct Job(Handle);
@@ -835,6 +978,26 @@ mod job {
                 )
             };
             if ok == 0 { 0 } else { info.active_processes }
+        }
+
+        /// The ids of the processes in the job, oldest first (at most 64).
+        pub fn processes(&self) -> Vec<u32> {
+            let mut list = ProcessIds { assigned: 64, listed: 0, ids: [0; 64] };
+            // SAFETY: the handle is valid until Drop; `list` is the documented
+            // layout of `JobObjectBasicProcessIdList` with room for 64 ids.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                    &mut list as *mut _ as *mut c_void,
+                    std::mem::size_of::<ProcessIds>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Vec::new();
+            }
+            list.ids[..(list.listed as usize).min(64)].iter().map(|id| *id as u32).collect()
         }
 
         /// Kills every process in the job now.
@@ -1057,6 +1220,50 @@ mod tests {
         }
         terms.close(id);
         assert!(!terms.busy(id));
+    }
+
+    #[test]
+    fn command_lines_split_into_words() {
+        assert_eq!(command_words("fish"), vec!["fish"]);
+        assert_eq!(command_words("  /bin/zsh   -l "), vec!["/bin/zsh", "-l"]);
+        assert_eq!(
+            command_words(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#),
+            vec![r"C:\Program Files\PowerShell\7\pwsh.exe", "-NoLogo"]
+        );
+        assert_eq!(command_words("bash -c 'echo hi'"), vec!["bash", "-c", "echo hi"]);
+        assert_eq!(command_words("x ''"), vec!["x", ""]);
+        assert!(command_words("   ").is_empty());
+        assert!(Shell::from_command_line("").is_none());
+        assert!(Shell::from_command_line("orbit-no-such-shell-7f3a").is_none());
+        assert_eq!(program_label(Path::new("C:/x/pwsh.EXE")), "pwsh");
+        assert_eq!(program_label(Path::new("/usr/bin/vim")), "vim");
+    }
+
+    #[test]
+    fn the_foreground_program_names_the_tab() {
+        let (terms, out, _exits) = manager();
+        let id = terms.open(&std::env::temp_dir(), TermSize::default(), Some(test_shell())).unwrap();
+        let _ = read_until(&terms, &out, id, Duration::from_millis(1500), |_| false);
+        let shell = program_label(test_shell().program()).to_lowercase();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let name = terms.foreground(id).unwrap_or_default().to_lowercase();
+            if name.contains(&shell) || shell.contains(&name) && !name.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the shell at its prompt: {name:?} vs {shell:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let sleep: &[u8] = if cfg!(windows) { b"ping -n 30 127.0.0.1 >NUL\r" } else { b"sleep 30\r" };
+        terms.input(id, sleep);
+        let want = if cfg!(windows) { "ping" } else { "sleep" };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while terms.foreground(id).is_none_or(|n| !n.to_lowercase().contains(want)) {
+            assert!(Instant::now() < deadline, "the running command: {:?}", terms.foreground(id));
+            let _ = read_until(&terms, &out, id, Duration::from_millis(50), |_| true);
+        }
+        terms.close(id);
+        assert_eq!(terms.foreground(id), None);
     }
 
     #[test]

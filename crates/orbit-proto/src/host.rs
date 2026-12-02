@@ -67,6 +67,13 @@ pub enum HostCommand {
     /// `AttachTerminal`. Fails when the terminal is closed. Replies
     /// [`HostReply::Terminal`].
     ReattachTerminal { term: TermId, cols: u16, rows: u16, wake: bool },
+    /// Reads (`None`) or sets the shell new terminals on this host start
+    /// instead of the user's default: a program and its arguments (`fish`,
+    /// `/bin/zsh -l`, `pwsh -NoLogo`); empty goes back to the default. A
+    /// preference of the host (`<data>/terminal.json`); the
+    /// `ORBIT_TERMINAL_SHELL` environment variable overrides it. Replies
+    /// [`HostReply::TerminalShell`].
+    TerminalShell(Option<String>),
 }
 
 /// What [`HostCommand::Share`] asks (see `docs/REMOTE.md`, "Share this
@@ -156,6 +163,9 @@ pub enum HostReply {
     Terminals(Vec<TermSession>),
     Dir(DirListing),
     Share(ShareStatus),
+    /// The shell override in force (empty: the user's default), and the
+    /// one the environment imposes over it, if any.
+    TerminalShell { shell: String, from_env: Option<String> },
 }
 
 /// A folder on the host, as [`HostCommand::ListDir`] lists it.
@@ -301,6 +311,13 @@ pub struct TermSession {
     pub sleeping: bool,
     /// Its shell runs a command.
     pub busy: bool,
+    /// The program in the foreground (`vim`, `cargo`, or the shell itself
+    /// at its prompt); empty when unknown. Updates arrive as
+    /// `Event::TerminalProcess`.
+    pub process: String,
+    /// Its shell was started again after Orbit restarted: the scrollback is
+    /// the previous shell's, saved to disk.
+    pub restored: bool,
 }
 
 #[cfg(test)]
@@ -321,7 +338,17 @@ mod tests {
             assert_eq!(decode::<Command>(&encode(&cmd)).unwrap(), cmd);
         }
         let reply = Reply::Host(HostReply::Terminal {
-            session: TermSession { term: TermId(4), thread: Some(ThreadId(3)), cwd: "/r".into(), cols: 80, rows: 24, sleeping: false, busy: true },
+            session: TermSession {
+                term: TermId(4),
+                thread: Some(ThreadId(3)),
+                cwd: "/r".into(),
+                cols: 80,
+                rows: 24,
+                sleeping: false,
+                busy: true,
+                process: "vim".into(),
+                restored: true,
+            },
             scrollback: b"hello\r\n".to_vec(),
         });
         assert_eq!(decode::<Reply>(&encode(&reply)).unwrap(), reply);

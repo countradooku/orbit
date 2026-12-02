@@ -320,3 +320,96 @@ fn deleting_a_thread_closes_its_terminals_awake_or_asleep() {
     assert_eq!(sessions(&h).iter().map(|s| s.term).collect::<Vec<_>>(), vec![kept]);
     h.call(Command::CloseTerminal { term: kept });
 }
+
+#[test]
+fn terminals_come_back_after_a_restart_with_their_scrollback() {
+    let data = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (thread, term);
+    {
+        let mut h = Harness::open(data.path().to_owned());
+        thread = h.new_thread();
+        let (session, _) = attach(&h, thread, work.path());
+        term = session.term;
+        assert!(!session.restored);
+        host(&h, HostCommand::TerminalReady { term });
+        type_line(&h, term, "echo orbit-saved-across-restarts");
+        output_until(&mut h, term, "orbit-saved-across-restarts", Duration::from_secs(20)).expect("output");
+        h.engine.shutdown();
+    }
+    let saved = data.path().join("terminals");
+    assert!(saved.join(format!("{term}.out")).exists(), "saved at shutdown");
+
+    let mut h = Harness::open(data.path().to_owned());
+    let (session, scrollback) = attach_with(&h, thread, work.path(), false);
+    assert_eq!(session.term, term, "the same terminal, by id");
+    assert!(session.sleeping && session.restored);
+    assert_eq!(session.cwd, work.path().display().to_string());
+    assert!(String::from_utf8_lossy(&scrollback).contains("orbit-saved-across-restarts"));
+    // Focus starts a fresh shell below the saved output.
+    host(&h, HostCommand::TerminalReady { term });
+    host(&h, HostCommand::WakeTerminal { term });
+    output_until(&mut h, term, "Restored after Orbit restarted", Duration::from_secs(20)).expect("the restored marker");
+    type_line(&h, term, "echo orbit-new-shell");
+    output_until(&mut h, term, "orbit-new-shell", Duration::from_secs(20)).expect("the new shell answers");
+
+    // Closed for good, it is not saved any more.
+    h.call(Command::CloseTerminal { term });
+    exits_of(&mut h, &[term], Duration::from_secs(20));
+    assert!(!saved.join(format!("{term}.out")).exists() && !saved.join(format!("{term}.json")).exists());
+}
+
+#[test]
+fn saved_scrollback_keeps_the_last_lines_and_the_screen_mode() {
+    use crate::engine::host::{SAVE_LINES, saved_tail};
+    let mut replay = b"\x1b[?1049h".to_vec();
+    for i in 0..SAVE_LINES + 50 {
+        replay.extend_from_slice(format!("line {i}\r\n").as_bytes());
+    }
+    let tail = saved_tail(&replay);
+    let text = String::from_utf8_lossy(&tail);
+    assert!(text.starts_with("\x1b[?1049h"), "still on the alternate screen");
+    assert!(!text.contains("line 49\r\n") && text.contains("line 51\r\n"));
+    assert_eq!(text.matches("\r\n").count(), SAVE_LINES);
+    assert_eq!(saved_tail(b"short\r\n"), b"short\r\n");
+}
+
+#[test]
+fn the_shell_override_is_saved_checked_and_used() {
+    let mut h = Harness::new();
+    let Reply::Host(HostReply::TerminalShell { shell, .. }) = host(&h, HostCommand::TerminalShell(None)) else { panic!() };
+    assert_eq!(shell, "", "the user's default at first");
+    let err = h.engine.call(Command::Host(HostCommand::TerminalShell(Some("orbit-no-such-shell".into())))).recv().unwrap();
+    assert!(err.unwrap_err().contains("orbit-no-such-shell"));
+
+    let (program, probe, expect) = if cfg!(windows) {
+        ("cmd.exe", "echo orbit-%ComSpec%", "orbit-")
+    } else {
+        ("/bin/sh", "echo \"$0\"-orbit", "sh-orbit")
+    };
+    let Reply::Host(HostReply::TerminalShell { shell, .. }) = host(&h, HostCommand::TerminalShell(Some(format!(" {program} ")))) else {
+        panic!()
+    };
+    assert_eq!(shell, program);
+    let thread = h.new_thread();
+    let dir = tempfile::tempdir().unwrap();
+    let (session, _) = attach(&h, thread, dir.path());
+    host(&h, HostCommand::TerminalReady { term: session.term });
+    type_line(&h, session.term, probe);
+    output_until(&mut h, session.term, expect, Duration::from_secs(20)).expect("the override runs");
+    // The tab's label follows the foreground program.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let name = loop {
+        assert!(Instant::now() < deadline, "no process name reported");
+        match h.events.try_recv() {
+            Ok(Envelope { event: Event::TerminalProcess { term, name }, .. }) if term == session.term => break name,
+            Ok(env) => h.apply(env.event),
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    assert!(!name.is_empty());
+    let listed = sessions(&h).into_iter().find(|s| s.term == session.term).unwrap();
+    assert_eq!(listed.process, name);
+    let Reply::Host(HostReply::TerminalShell { shell, .. }) = host(&h, HostCommand::TerminalShell(Some(String::new()))) else { panic!() };
+    assert_eq!(shell, "", "back to the default");
+}

@@ -445,6 +445,7 @@ impl Orchestrator {
     /// startup.
     pub fn recover(&mut self) {
         self.ensure_watch_loop();
+        self.restore_terminals();
         // Before the queues below, so a continued turn runs first.
         let continued = self.resume_cut_off();
         self.drop_unused_side_chats();
@@ -619,6 +620,7 @@ impl Orchestrator {
 
     pub fn shutdown(&mut self) {
         self.usage_shutdown();
+        self.host_shutdown();
         for (thread, id) in std::mem::take(&mut self.dirty) {
             if let Some(item) = self.item(thread, id) {
                 self.emit(Event::ItemUpserted { thread, item: Box::new(item) });
