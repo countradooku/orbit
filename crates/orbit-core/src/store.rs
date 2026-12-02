@@ -379,6 +379,10 @@ pub fn approx_size(item: &Item) -> usize {
         },
         ItemBody::TurnEnd(s) => 128 + s.files.len() * FILE,
         ItemBody::Handoff(h) => h.from.len() + h.to.len() + h.context.len(),
+        ItemBody::Lifecycle(l) => 64 + match l {
+            Lifecycle::ForkedFrom { title, .. } | Lifecycle::ForkedInto { title, .. } => title.len(),
+            _ => 0,
+        },
     }
 }
 

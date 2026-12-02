@@ -820,7 +820,7 @@ async fn compact_runs_codex_compaction_as_a_turn_of_its_own() {
     assert!(matches!(events[started + 1], AgentEvent::Compacting(true)), "Compacting… shows at once: {events:#?}");
     assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacting(false))), "Compacting… ends");
     assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("without instructions"))));
-    assert!(events.iter().any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("compacted the conversation"))));
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Compacted { .. })));
     assert!(events.iter().any(|e| matches!(e, AgentEvent::Checkpoint { provider_message } if provider_message == "t-compact")));
     assert_eq!(fake.requests(0, "thread/compact/start"), vec![json!({"threadId": "thr_1"})]);
     assert!(fake.requests(0, "turn/start").is_empty(), "the command never reaches the model as text");

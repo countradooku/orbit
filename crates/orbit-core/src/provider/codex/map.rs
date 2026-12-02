@@ -259,7 +259,14 @@ pub fn failure(error: Option<&TurnError>, limits: Option<&RateLimitSnapshot>) ->
     if info.as_ref().is_some_and(ErrorInfo::is_usage_limit) {
         return TurnOutcome::RateLimited { resets_ms: limits.map(reset_ms).unwrap_or(0) };
     }
-    TurnOutcome::Failed { message: error_message(error) }
+    let mut message = error_message(error);
+    // The workspace cap keeps its code, so the banner can offer the request
+    // for the admin.
+    let raw = error.codex_error_info.as_ref().map(|v| v.to_string()).unwrap_or_default();
+    if raw.contains(CHATGPT_WORKSPACE_LIMIT) && !is_chatgpt_workspace_limit(&message) {
+        message.push_str(&format!(" ({CHATGPT_WORKSPACE_LIMIT})"));
+    }
+    TurnOutcome::Failed { message }
 }
 
 pub fn error_message(error: &TurnError) -> String {
@@ -752,6 +759,12 @@ mod tests {
         assert_eq!(failure(Some(&plain), Some(&limits)), TurnOutcome::Failed { message: "usage limit\ndetails".into() });
         assert!(matches!(failure(Some(&err(r#""apiKeySpendLimitExceeded""#)), None), TurnOutcome::Failed { .. }));
         assert!(matches!(failure(Some(&err(r#"{"responseStreamDisconnected":{"httpStatusCode":null}}"#)), None), TurnOutcome::Failed { .. }));
+        // A workspace admin's cap doesn't reset: a failure that keeps its code.
+        let TurnOutcome::Failed { message } = failure(Some(&err(r#""subscription_sharing_workplace_individual_usage_limit_exceeded""#)), Some(&limits)) else {
+            panic!()
+        };
+        assert!(is_chatgpt_workspace_limit(&message), "{message}");
+        assert!(message.starts_with("You've hit your usage limit"));
     }
 
     #[test]

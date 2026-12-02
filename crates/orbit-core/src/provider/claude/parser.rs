@@ -334,6 +334,8 @@ struct CompactMeta<'a> {
     trigger: Option<Cow<'a, str>>,
     #[serde(default)]
     pre_tokens: Option<u64>,
+    #[serde(default)]
+    post_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -939,15 +941,11 @@ impl Parser {
                     out.events.push(AgentEvent::Compacting(false));
                 }
                 let meta = f.compact_metadata.as_ref();
-                let text = match meta.and_then(|m| m.pre_tokens) {
-                    Some(pre) => format!("Conversation compacted ({} tokens before)", pre),
-                    None => "Conversation compacted".to_owned(),
-                };
-                let text = match meta.and_then(|m| m.trigger.as_deref()) {
-                    Some("auto") => format!("{text}, automatically"),
-                    _ => text,
-                };
-                out.events.push(AgentEvent::Notice { level: NoticeLevel::Info, text });
+                out.events.push(AgentEvent::Compacted {
+                    before: meta.and_then(|m| m.pre_tokens).unwrap_or(0),
+                    after: meta.and_then(|m| m.post_tokens).unwrap_or(0),
+                    auto: meta.and_then(|m| m.trigger.as_deref()) == Some("auto"),
+                });
             }
             "api_retry" => {
                 let text = match (f.attempt, f.max_retries) {

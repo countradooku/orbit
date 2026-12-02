@@ -1264,7 +1264,8 @@ impl Session {
             }
             "contextCompaction" => {
                 self.emit(AgentEvent::Compacting(false));
-                self.emit(AgentEvent::Notice { level: NoticeLevel::Info, text: "Codex compacted the conversation to free context.".into() })
+                // Codex reports no token counts for it.
+                self.emit(AgentEvent::Compacted { before: 0, after: 0, auto: false })
             }
             _ => {
                 let Some(mut call) = map::tool_call(head, raw) else { return };

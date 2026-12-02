@@ -82,6 +82,7 @@ impl Orchestrator {
         let (text, attachments) = (message.text.clone(), message.attachments.clone());
         // It joins the conversation now, so it takes its place at the end.
         self.emit(Event::ItemRemoved { thread, item: item_id });
+        self.put_item(thread, Item { id: ItemId::new(), status: ItemStatus::Done, turn, body: ItemBody::Lifecycle(Lifecycle::FromQueue) });
         let id = ItemId::new();
         self.put_item(thread, Item { id, status: ItemStatus::Done, turn, body: ItemBody::User(message) });
         let prompt = self.prompt_input(thread, id, text, &attachments, true);

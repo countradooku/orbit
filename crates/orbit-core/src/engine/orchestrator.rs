@@ -1215,12 +1215,17 @@ impl Orchestrator {
             turns: items.iter().map(|i| i.turn).max().unwrap_or(0),
             ..Default::default()
         };
-        let fork_id = fork.id;
+        let (fork_id, fork_title, fork_turn) = (fork.id, fork.title.clone(), fork.turns);
         self.emit(Event::ThreadUpserted(Box::new(fork)));
         for item in items {
             let item = Item { id: ItemId::new(), ..item };
             self.put_item(fork_id, item);
         }
+        // Each side says where the other went: the fork where its copy
+        // ends, the source where it stands now.
+        let from = Lifecycle::ForkedFrom { thread: id, title: display_title(&source).to_owned() };
+        self.put_item(fork_id, Item { id: ItemId::new(), turn: fork_turn, status: ItemStatus::Done, body: ItemBody::Lifecycle(from) });
+        self.lifecycle(id, Lifecycle::ForkedInto { thread: fork_id, title: fork_title });
         // The fork's first turn resumes the source's provider history at the
         // fork point, in a new provider session.
         self.runtimes.entry(fork_id).or_default().resume_at = cursor;
@@ -1683,6 +1688,15 @@ impl Orchestrator {
         );
     }
 
+    /// A divider in `thread`'s timeline at its current turn.
+    pub(crate) fn lifecycle(&mut self, thread: ThreadId, lifecycle: Lifecycle) {
+        if self.store.load_timeline(thread).is_err() {
+            return;
+        }
+        let turn = self.store.thread(thread).map(|t| t.turns).unwrap_or(0);
+        self.put_item(thread, Item { id: ItemId::new(), turn, status: ItemStatus::Done, body: ItemBody::Lifecycle(lifecycle) });
+    }
+
     pub(crate) fn finish_turn(&mut self, thread_id: ThreadId, outcome: TurnOutcome, usage: Usage, duration_ms: u64) {
         if self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some()) {
             self.status_close_requests(thread_id);
@@ -2012,6 +2026,9 @@ impl Orchestrator {
                 }
             }
             AgentEvent::Notice { level, text } => self.notice(thread_id, level, text),
+            AgentEvent::Compacted { before, after, auto } => {
+                self.lifecycle(thread_id, Lifecycle::Compacted { before, after, auto })
+            }
             // Live state only (`status_on_agent`).
             AgentEvent::Compacting(_) => {}
             AgentEvent::Checkpoint { provider_message } => {

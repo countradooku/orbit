@@ -66,6 +66,42 @@ pub struct ShellPrefs {
     /// What renders the preview browser's pages (`crate::thread::browser`):
     /// it depends on what is installed here.
     pub preview_engine: crate::thread::browser::PreviewEngine,
+    /// How much of the agent's work the timeline shows (Settings › Chat).
+    pub tool_calls: ToolVisibility,
+    /// When each thread was last left, by id (Unix ms): the timeline marks
+    /// where activity since then begins. The newest [`MAX_VISITS`] only.
+    pub visits: Vec<(u64, u64)>,
+}
+
+/// Threads whose last visit is remembered.
+pub const MAX_VISITS: usize = 300;
+
+/// How much of the agent's work the timeline shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolVisibility {
+    /// Every step.
+    #[default]
+    ShowAll,
+    /// Only steps that failed, were stopped or still run.
+    HideSuccessful,
+    /// No steps; subagents, questions and approvals stay.
+    HideAll,
+    /// Only your messages, each turn's answer and what needs you.
+    Zen,
+}
+
+impl ToolVisibility {
+    pub const ALL: [ToolVisibility; 4] =
+        [ToolVisibility::ShowAll, ToolVisibility::HideSuccessful, ToolVisibility::HideAll, ToolVisibility::Zen];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ToolVisibility::ShowAll => "Show all",
+            ToolVisibility::HideSuccessful => "Hide successful",
+            ToolVisibility::HideAll => "Hide all",
+            ToolVisibility::Zen => "Zen",
+        }
+    }
 }
 
 impl ShellPrefs {
@@ -85,6 +121,22 @@ impl ShellPrefs {
     /// the rest as they were.
     pub fn pin_rank(&self, project: u64) -> usize {
         self.pinned_projects.iter().position(|p| *p == project).unwrap_or(usize::MAX)
+    }
+
+    /// When `thread` was last left, if remembered.
+    pub fn visit(&self, thread: u64) -> Option<u64> {
+        self.visits.iter().find(|(t, _)| *t == thread).map(|(_, ms)| *ms)
+    }
+
+    /// Remembers leaving `thread` at `ms`; the oldest visit goes past
+    /// [`MAX_VISITS`].
+    pub fn set_visit(&mut self, thread: u64, ms: u64) {
+        self.visits.retain(|(t, _)| *t != thread);
+        self.visits.push((thread, ms));
+        if self.visits.len() > MAX_VISITS {
+            let drop = self.visits.len() - MAX_VISITS;
+            self.visits.drain(..drop);
+        }
     }
 }
 
@@ -153,6 +205,8 @@ impl Default for ShellPrefs {
             wrap_code: true,
             url_scheme_offered: false,
             preview_engine: Default::default(),
+            tool_calls: ToolVisibility::default(),
+            visits: Vec::new(),
         }
     }
 }
@@ -254,6 +308,8 @@ mod tests {
             favourite_models: vec![super::FavouriteModel { instance: "claude".into(), model: "opus".into() }],
             fonts: super::FontPrefs { interface: "Inter".into(), code: String::new(), terminal: "Iosevka".into() },
             pinned_projects: vec![42, 7],
+            tool_calls: super::ToolVisibility::Zen,
+            visits: vec![(3, 1_700_000_000_000)],
             ..ShellPrefs::default()
         };
         write(&path, &prefs).unwrap();
@@ -263,6 +319,21 @@ mod tests {
         assert_eq!(read(&path), ShellPrefs { sounds: false, ..ShellPrefs::default() });
         std::fs::write(&path, "garbage").unwrap();
         assert_eq!(read(&path), ShellPrefs::default());
+    }
+
+    #[test]
+    fn visits_keep_the_newest_per_thread_up_to_the_cap() {
+        let mut prefs = ShellPrefs::default();
+        prefs.set_visit(1, 10);
+        prefs.set_visit(2, 20);
+        prefs.set_visit(1, 30);
+        assert_eq!(prefs.visit(1), Some(30));
+        assert_eq!(prefs.visits, vec![(2, 20), (1, 30)], "a new visit moves the thread last");
+        for t in 100..100 + super::MAX_VISITS as u64 {
+            prefs.set_visit(t, t);
+        }
+        assert_eq!(prefs.visits.len(), super::MAX_VISITS);
+        assert_eq!(prefs.visit(2), None, "the oldest go first");
     }
 
     #[test]

@@ -1204,4 +1204,36 @@ mod tests {
         assert_eq!(back[0], ItemBody::Assistant { text: "hi".into() });
         assert!(matches!(back[1], ItemBody::TurnEnd(_)));
     }
+
+    #[test]
+    fn lifecycle_items_append_to_schema_6_and_round_trip() {
+        // `Lifecycle` came after `Handoff`: schema 6 items written before it
+        // decode unchanged (same tags), and the new rows round-trip.
+        #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+        #[allow(dead_code)]
+        enum Schema6Body {
+            User(UserMessage),
+            Assistant { text: String },
+            Reasoning { text: String },
+            Tool(ToolCall),
+            Plan { steps: Vec<PlanStep> },
+            Request(AgentRequest),
+            Notice { level: NoticeLevel, text: String },
+            TurnEnd(TurnSummary),
+            Handoff(Handoff),
+        }
+        let old = crate::encode(&Schema6Body::Handoff(Handoff { from: "a".into(), to: "b".into(), ..Default::default() }));
+        let back: ItemBody = crate::decode(&old).unwrap();
+        assert!(matches!(back, ItemBody::Handoff(h) if h.from == "a" && h.to == "b"));
+        for lifecycle in [
+            Lifecycle::NewSession,
+            Lifecycle::ForkedFrom { thread: ThreadId(7), title: "t".into() },
+            Lifecycle::ForkedInto { thread: ThreadId(8), title: "u".into() },
+            Lifecycle::Compacted { before: 27_445, after: 1_192, auto: true },
+            Lifecycle::FromQueue,
+        ] {
+            let item = Item { id: ItemId(1), turn: 2, status: ItemStatus::Done, body: ItemBody::Lifecycle(lifecycle) };
+            assert_eq!(crate::decode::<Item>(&crate::encode(&item)).unwrap(), item);
+        }
+    }
 }

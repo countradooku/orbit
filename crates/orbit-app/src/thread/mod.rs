@@ -40,6 +40,8 @@ mod setup;
 pub(crate) mod side;
 pub(crate) mod terminal;
 mod transcript;
+mod parent_bar;
+mod background;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -173,6 +175,17 @@ pub struct ThreadView {
     blobs: HashMap<String, attachments::Blob>,
     /// Each reply's action bar and badge (see [`rows::reply_meta`]).
     replies: HashMap<ItemId, rows::ReplyMeta>,
+    /// Badges over steering messages (see [`rows::steer_badges`]).
+    steer_badges: HashMap<ItemId, rows::SteerBadge>,
+    /// Messages someone other than you sent (see [`rows::authors`]).
+    authors: HashMap<ItemId, rows::Author>,
+    /// The last visit before this one and when this one began, for the
+    /// "New" divider; set each time the thread is shown.
+    watermark: Option<(u64, u64)>,
+    /// Settings › Chat › Tool calls, as last laid out.
+    tool_calls: crate::prefs::ToolVisibility,
+    /// The background work strip is open (`background.rs`).
+    background_open: bool,
     /// Turns that ended: a subagent still running in one works in the
     /// background.
     ended_turns: HashSet<u32>,
@@ -295,6 +308,11 @@ impl ThreadView {
             }
         }));
         subscriptions.push(cx.observe_global::<crate::prefs::Prefs>(|this, cx| {
+            let tool_calls = crate::prefs::get(cx).tool_calls;
+            if tool_calls != this.tool_calls {
+                this.tool_calls = tool_calls;
+                this.rebuild(false, cx);
+            }
             let wrap = crate::prefs::get(cx).wrap_code;
             if wrap != this.wrap_code {
                 this.wrap_code = wrap;
@@ -305,6 +323,9 @@ impl ThreadView {
         }));
         subscriptions.push(cx.on_release(|this, cx| {
             let id = this.id;
+            if this.shown {
+                crate::prefs::update(cx, |p| p.set_visit(id.0, now_ms()));
+            }
             if this.position_restored {
                 let position = this.reading_position(cx);
                 tail::remember(id, position, cx);
@@ -338,6 +359,11 @@ impl ThreadView {
             editing: None,
             blobs: HashMap::new(),
             replies: HashMap::new(),
+            steer_badges: HashMap::new(),
+            authors: HashMap::new(),
+            watermark: crate::prefs::get(cx).visit(id.0).map(|last| (last, now_ms())),
+            tool_calls: crate::prefs::get(cx).tool_calls,
+            background_open: false,
             ended_turns: HashSet::new(),
             toggled: HashMap::new(),
             output_scroll: Default::default(),
@@ -570,6 +596,15 @@ impl ThreadView {
         if self.shown != shown {
             self.shown = shown;
             self.sync_browser_visibility(cx);
+            // Leaving remembers the visit; coming back marks what's new
+            // since then.
+            let id = self.id.0;
+            if shown {
+                self.watermark = crate::prefs::get(cx).visit(id).map(|last| (last, now_ms()));
+                self.rebuild(false, cx);
+            } else {
+                crate::prefs::update(cx, |p| p.set_visit(id, now_ms()));
+            }
         }
     }
 
@@ -835,15 +870,30 @@ impl ThreadView {
     fn rebuild(&mut self, full: bool, cx: &mut Context<Self>) {
         // Read the timeline in place (no copy of every item per new step);
         // collect only what needs a mutable context afterwards.
-        let (layout, item_row, marks, texts, live, urls, sent, replies, ended_turns) = {
+        let (layout, item_row, marks, texts, live, urls, sent, replies, ended_turns, steer_badges, authors) = {
             let state = self.app.read(cx).state();
             let Some(timeline) = state.timeline(self.id) else { return };
             let items = timeline.items();
             let busy = state.threads.get(&self.id).is_some_and(|t| t.status.is_busy());
-            let mut layout = rows::build(items, busy, &self.folds, format::local_day);
+            // The turns automations' runs began with in this thread.
+            let automation_turns: HashMap<u32, String> = state
+                .automations
+                .iter()
+                .flat_map(|a| state.runs(a.id).iter().map(move |r| (a, r)))
+                .filter(|(_, r)| r.thread == Some(self.id))
+                .map(|(a, r)| (r.turn + 1, a.spec.name.clone()))
+                .collect();
+            let (authors, absorbed) = rows::authors(items, &automation_turns);
+            let opts = rows::Options { tools: self.tool_calls, absorbed, watermark: self.watermark };
+            let mut layout = rows::build_with(items, busy, &self.folds, format::local_day, &opts);
             if timeline.earlier().is_some() {
                 layout.rows.insert(0, Row::Earlier);
+            } else if !layout.rows.is_empty()
+                && let Some(thread) = state.threads.get(&self.id)
+            {
+                layout.rows.insert(0, Row::Created(thread.created_ms));
             }
+            let steer_badges = rows::steer_badges(items, busy);
             let mut item_row = HashMap::with_capacity(items.len());
             let mut marks = Vec::new();
             for (ix, row) in layout.rows.iter().enumerate() {
@@ -883,9 +933,11 @@ impl ThreadView {
             let urls: Vec<Url> = if full { items.iter().flat_map(browser::item_urls).collect() } else { Vec::new() };
             let replies = rows::reply_meta(items);
             let ended_turns: HashSet<u32> = items.iter().filter(|i| matches!(i.body, ItemBody::TurnEnd(_))).map(|i| i.turn).collect();
-            (layout, item_row, marks, texts, live, urls, sent, replies, ended_turns)
+            (layout, item_row, marks, texts, live, urls, sent, replies, ended_turns, steer_badges, authors)
         };
         self.replies = replies;
+        self.steer_badges = steer_badges;
+        self.authors = authors;
         self.ended_turns = ended_turns;
         self.read_thumbnails(&sent, cx);
         if !urls.is_empty() {
@@ -1522,7 +1574,9 @@ impl ThreadView {
 
     fn render_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let thread = self.thread(cx)?.clone();
-        let banner = banners::banner(&thread.status, self.stop_requested.map(|at| at.elapsed()))?;
+        let Some(banner) = banners::banner(&thread.status, self.stop_requested.map(|at| at.elapsed())) else {
+            return self.render_cache_chip(&thread, cx);
+        };
         if self.dismissed.as_deref() == Some(banner.key().as_str()) {
             return None;
         }
@@ -1533,6 +1587,24 @@ impl ThreadView {
 }
 
 impl ThreadView {
+    /// Compact or Keep, when a big Claude conversation's prompt cache went
+    /// cold (see [`banners::cache_expired`]).
+    fn render_cache_chip(&self, thread: &Thread, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let last_end = {
+            let state = self.app.read(cx).state();
+            let timeline = state.timeline(self.id)?;
+            timeline.items().iter().rev().find(|i| matches!(i.body, ItemBody::TurnEnd(_))).map(|i| i.id)
+        };
+        let idle = !thread.status.is_busy() && thread.queued == 0;
+        let tokens =
+            banners::cache_expired(thread.config.provider, idle, last_end.map(|id| id.created_ms()), now_ms(), thread.usage.context_tokens)?;
+        let key = format!("cache-{}", last_end?.0);
+        if self.dismissed.as_deref() == Some(key.as_str()) {
+            return None;
+        }
+        Some(banners::render_cache_chip(key, tokens, cx))
+    }
+
     /// The empty thread's heading names where the agent will work.
     fn empty_copy(&self, cx: &App) -> (String, &'static str) {
         let state = self.app.read(cx).state();
@@ -1667,6 +1739,7 @@ impl Render for ThreadView {
                             .max_w(column)
                             .children(self.crew_strip(cx))
                             .children(self.questions.as_ref().map(|q| q.render(cx)))
+                            .children(self.render_background(cx))
                             .child(crate::composer::QueuePanel::new(self.id, &self.composer))
                             // Banners sit on the composer's top edge.
                             .children(self.render_banner(cx))
@@ -1702,6 +1775,7 @@ impl Render for ThreadView {
             .on_action(cx.listener(Self::run_default_target))
             .on_action(cx.listener(Self::project_settings))
             .child(self.render_header(cx))
+            .children(self.parent_bar(cx))
             .child({
                 let main = side::beside(self.panels.wrap(conversation.into_any_element(), &self.split, cx), &self.side, cx);
                 let body = div().flex_1().min_h_0();

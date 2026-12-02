@@ -479,6 +479,7 @@ impl Printer {
             }
             ItemBody::Handoff(h) => format!("── handed over from {} to {} ──
 ", h.from, h.to),
+            ItemBody::Lifecycle(l) => format!("── {} ──\n", l.label()),
             ItemBody::Assistant { .. } | ItemBody::Reasoning { .. } => String::new(),
         }
     }

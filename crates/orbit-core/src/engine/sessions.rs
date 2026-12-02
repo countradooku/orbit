@@ -246,11 +246,7 @@ impl Orchestrator {
         }
         self.update_thread(thread, |t| t.session = None);
         if had_session || self.store.thread(thread).is_some_and(|t| t.turns > 0) {
-            self.notice(
-                thread,
-                NoticeLevel::Info,
-                "New session: the agent starts fresh and no longer sees the messages above.".into(),
-            );
+            self.lifecycle(thread, Lifecycle::NewSession);
         }
         Ok(Reply::Done)
     }

@@ -346,6 +346,10 @@ pub enum AgentEvent {
     TitleChanged(String),
     /// The session's process exited. `error` explains an unexpected exit.
     Exited { error: Option<String> },
+    /// The runtime compacted the conversation: the context's size before
+    /// and after in tokens (0 when not reported), and whether it did so on
+    /// its own. Becomes a [`Lifecycle::Compacted`] row.
+    Compacted { before: u64, after: u64, auto: bool },
 }
 
 /// The engine's handle on one running session.

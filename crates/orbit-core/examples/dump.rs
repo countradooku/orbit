@@ -46,6 +46,7 @@ thread {:?} {} status={:?} turns={} project={:?} workspace={:?}",
                 s.duration_ms, s.base_checkpoint, s.checkpoint, s.files
             ),
             ItemBody::Handoff(h) => format!("handoff {} -> {} ({} tokens)", h.from, h.to, h.tokens),
+            ItemBody::Lifecycle(l) => format!("lifecycle {l:?}"),
         };
         println!("  t{} {:?} {}", item.turn, item.status, summary);
     }

@@ -143,6 +143,7 @@ fn sig(e: &AgentEvent) -> String {
         }
         AgentEvent::Notice { level, text } => format!("Notice {level:?} {text}"),
         AgentEvent::Compacting(on) => format!("Compacting {on}"),
+        AgentEvent::Compacted { before, after, auto } => format!("Compacted {before} -> {after} auto={auto}"),
         AgentEvent::Checkpoint { provider_message } => format!("Checkpoint {provider_message}"),
         AgentEvent::TurnFinished { outcome, usage, .. } => format!(
             "TurnFinished {outcome:?} cost={} ctx={} window={} in={} out={} cr={} cw={}",
