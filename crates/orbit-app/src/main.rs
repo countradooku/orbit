@@ -34,6 +34,7 @@ mod forge;
 mod format;
 mod home;
 mod host;
+mod host_mark;
 mod hosts;
 mod inbox;
 mod instance;

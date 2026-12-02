@@ -1505,7 +1505,9 @@ impl Workspace {
                                 .border_color(theme.primary.opacity(0.32))
                                 .child(Icon::new(Lucide::Orbit).small().text_color(theme.primary)),
                         )
-                        .child("Orbit"),
+                        .child("Orbit")
+                        // Which host this window shows, when not this computer.
+                        .children(crate::host_mark::title_item(&self.app, cx)),
                 )
                 .when(!in_guide, |el| el.child(div().h_4().w(px(1.)).bg(theme.title_bar_border)))
                 .when(!in_settings && !in_guide, |el| {

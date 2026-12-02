@@ -213,6 +213,17 @@ pub(super) fn chat() -> SettingPage {
             .description("How the composer shows a model’s reasoning effort: its name (High), or bars that rise with it (▂▄▆▁).")
             .keywords(["reasoning", "effort", "thinking", "bars"]),
             SettingItem::new(
+                "Host mark",
+                choice(
+                    vec![(HostMark::Artwork, "Name and artwork".into()), (HostMark::Name, "Name only".into())],
+                    |s| s.chat.host_mark,
+                    |s, v| s.chat.host_mark = v,
+                    HostMark::Artwork,
+                ),
+            )
+            .description("How the title bar shows which host a window drives, when it isn’t this computer: its name with a pattern and color of its own, or just its name.")
+            .keywords(["environment", "host", "remote", "identify", "artwork", "badge", "server"]),
+            SettingItem::new(
                 "Name threads after their first turn",
                 switch(|s| s.agents.generate_titles, |s, v| s.agents.generate_titles = v, true),
             )
