@@ -266,6 +266,8 @@
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_FILE = OrbitInfo.plist;
+				INFOPLIST_KEY_NSCameraUsageDescription = "Orbit scans the pairing code a computer shows.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Orbit connects to the computers you pair it with on your network.";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -290,6 +292,8 @@
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_FILE = OrbitInfo.plist;
+				INFOPLIST_KEY_NSCameraUsageDescription = "Orbit scans the pairing code a computer shows.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Orbit connects to the computers you pair it with on your network.";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",

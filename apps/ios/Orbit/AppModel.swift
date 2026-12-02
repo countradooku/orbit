@@ -9,27 +9,39 @@ import UIKit
 @Observable
 final class AppModel {
     private(set) var hosts: [HostInfo] = []
-    private(set) var connection = ConnectionState(hostId: nil, phase: .offline, reason: "")
+    private(set) var summaries: [HostSummary] = []
+    private(set) var connection = ConnectionState(hostId: nil, phase: .offline, reason: "", problem: .none, fix: "")
     private(set) var projects: [ProjectRow] = []
     /// In display order: by section, then newest first.
     private(set) var threads: [ThreadRow] = []
     private(set) var fromCache = false
     private(set) var pingMs: UInt64?
+    /// Every unanswered request across the host's threads, oldest first.
+    private(set) var inbox: [InboxItem] = []
+    /// Requests answered here and not yet gone from the host's list.
+    private(set) var answering: Set<UInt64> = []
 
     /// The six digits to compare with the host's screen while pairing.
     var pairingDigits: String?
     var isPairing = false
     var errorMessage: String?
+    /// A pairing link opened from outside (a scanned QR code), waiting for
+    /// the user to confirm it.
+    var pendingLink: PairLink?
+    /// A short message at the bottom (a failed action), and the last undo.
+    var toast: Toast?
 
-    @ObservationIgnored private var core: OrbitCore?
+    @ObservationIgnored private(set) var core: OrbitCore?
     @ObservationIgnored private var rows: [UInt64: ThreadRow] = [:]
+    @ObservationIgnored private var timelines: [UInt64: TimelineModel] = [:]
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
 
     init(dataDirectory: URL, key: Data) {
         do {
             let bridge = CoreBridge()
             core = try OrbitCore(dataDir: dataDirectory.path, cacheKey: key, observer: bridge)
             bridge.model = self
-            hosts = core?.hosts() ?? []
+            refreshHosts()
         } catch {
             errorMessage = describe(error)
         }
@@ -42,7 +54,16 @@ final class AppModel {
         hosts.first { $0.id == connection.hostId }
     }
 
-    // MARK: Actions
+    var isConnected: Bool { connection.phase == .connected }
+
+    func project(_ id: UInt64?) -> ProjectRow? {
+        guard let id else { return nil }
+        return projects.first { $0.id == id }
+    }
+
+    func thread(_ id: UInt64) -> ThreadRow? { rows[id] }
+
+    // MARK: Hosts
 
     /// Connects to the most recently used host, if there is one.
     func start() {
@@ -59,17 +80,34 @@ final class AppModel {
         }
     }
 
+    func refreshHosts() {
+        hosts = core?.hosts() ?? []
+        summaries = core?.hostSummaries() ?? []
+    }
+
     func connect(_ host: HostInfo) {
         do {
+            timelines.removeAll()
             try core?.connect(hostId: host.id)
         } catch {
             errorMessage = describe(error)
         }
+        refreshHosts()
+    }
+
+    /// An `orbit://pair` link opened from outside: shown for the user to
+    /// confirm, never paired on its own (a link could name any computer).
+    func open(url: URL) {
+        guard let link = parsePairLink(text: url.absoluteString) else {
+            errorMessage = "That link isn’t an Orbit pairing link."
+            return
+        }
+        pendingLink = link
     }
 
     /// Pairs off the main thread (it waits for the person at the host),
     /// then connects.
-    func pair(addressOrLink: String, code: String, deviceName: String) {
+    func pair(addressOrLink: String, code: String, deviceName: String, then done: (@MainActor (Bool) -> Void)? = nil) {
         guard let core else { return }
         isPairing = true
         pairingDigits = nil
@@ -87,10 +125,13 @@ final class AppModel {
                 self.pairingDigits = nil
                 switch result {
                 case .success(let host):
-                    self.hosts = core.hosts()
+                    self.pendingLink = nil
+                    self.refreshHosts()
                     self.connect(host)
+                    done?(true)
                 case .failure(let error):
                     self.errorMessage = describe(error)
+                    done?(false)
                 }
             }
         }
@@ -104,24 +145,99 @@ final class AppModel {
         }
     }
 
-    func removeCurrentHost() {
-        guard let id = connection.hostId else { return }
-        try? core?.removeHost(hostId: id)
-        hosts = core?.hosts() ?? []
-        rows = [:]
-        threads = []
+    func rename(_ host: HostInfo, to name: String) {
+        try? core?.renameHost(hostId: host.id, name: name)
+        refreshHosts()
+    }
+
+    /// Removes this phone on the computer too, then forgets the computer
+    /// here. `done` gets the error when the computer couldn't be told.
+    func unpair(_ host: HostInfo, done: @escaping @MainActor (String?) -> Void) {
+        guard let core else { return }
+        Task.detached {
+            var failure: String?
+            do {
+                try core.unpairHost(hostId: host.id)
+            } catch {
+                failure = describe(error)
+            }
+            await MainActor.run {
+                if failure == nil { self.forgotten(host) }
+                done(failure)
+            }
+        }
+    }
+
+    /// Forgets a computer on this phone only.
+    func forget(_ host: HostInfo) {
+        try? core?.removeHost(hostId: host.id)
+        forgotten(host)
+    }
+
+    private func forgotten(_ host: HostInfo) {
+        if connection.hostId == host.id || connection.hostId == nil {
+            rows = [:]
+            threads = []
+            inbox = []
+            timelines.removeAll()
+        }
+        refreshHosts()
     }
 
     func suspend() { core?.suspend() }
     func resume() { core?.resume() }
     func reconnectNow() { core?.reconnectNow() }
 
+    // MARK: Threads
+
+    /// Pins, settles, snoozes or archives a thread, with Undo.
+    func act(_ row: ThreadRow, _ action: ThreadAction, done label: String) {
+        guard let undo = core?.act(thread: row.id, action: action) else { return }
+        show(Toast(message: label, undo: { [weak self] in _ = self?.core?.act(thread: row.id, action: undo) }))
+    }
+
+    func timeline(for thread: UInt64) -> TimelineModel {
+        if let model = timelines[thread] { return model }
+        let model = TimelineModel(thread: thread, core: core)
+        timelines[thread] = model
+        return model
+    }
+
+    func closeTimeline(_ thread: UInt64) {
+        guard timelines.removeValue(forKey: thread) != nil else { return }
+        core?.closeTimeline(thread: thread)
+    }
+
+    // MARK: Requests
+
+    func answer(_ card: RequestCard, _ answer: Answer) {
+        answering.insert(card.request)
+        core?.answer(thread: card.thread, request: card.request, answer: answer)
+    }
+
+    // MARK: Toasts
+
+    func show(_ toast: Toast) {
+        self.toast = toast
+        toastTask?.cancel()
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(toast.undo == nil ? 4 : 6))
+            guard !Task.isCancelled else { return }
+            self?.toast = nil
+        }
+    }
+
+    func undoToast() {
+        toast?.undo?()
+        toast = nil
+    }
+
     // MARK: Updates from the core
 
     func apply(_ state: ConnectionState) {
         connection = state
-        if state.phase == .connected, let core {
-            hosts = core.hosts()
+        if state.phase == .connected {
+            refreshHosts()
         }
     }
 
@@ -140,6 +256,21 @@ final class AppModel {
         }
         fromCache = diff.fromCache
         threads = rows.values.sorted(by: AppModel.displayOrder)
+        summaries = core?.hostSummaries() ?? summaries
+    }
+
+    func apply(inbox items: [InboxItem]) {
+        inbox = items
+        let open = Set(items.map(\.card.request))
+        answering = answering.intersection(open)
+    }
+
+    func apply(_ diff: TimelineDiff) {
+        timelines[diff.thread]?.apply(diff)
+    }
+
+    func notice(_ message: String) {
+        show(Toast(message: message, undo: nil))
     }
 
     nonisolated static func displayOrder(_ a: ThreadRow, _ b: ThreadRow) -> Bool {
@@ -147,6 +278,13 @@ final class AppModel {
         if a.updatedMs != b.updatedMs { return a.updatedMs > b.updatedMs }
         return a.id > b.id
     }
+}
+
+/// A message at the bottom of the screen, with an optional Undo.
+struct Toast: Identifiable {
+    let id = UUID()
+    let message: String
+    let undo: (@MainActor () -> Void)?
 }
 
 extension ThreadSection {
@@ -197,7 +335,15 @@ final class CoreBridge: CoreObserver, @unchecked Sendable {
     }
 
     func timelineChanged(diff: TimelineDiff) {
-        // The timeline screen comes with M2.
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.model?.apply(diff) } }
+    }
+
+    func inboxChanged(items: [InboxItem]) {
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.model?.apply(inbox: items) } }
+    }
+
+    func notice(message: String) {
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.model?.notice(message) } }
     }
 }
 
