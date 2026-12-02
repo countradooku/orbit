@@ -106,6 +106,7 @@ fn provider_info(binary: Option<&Path>) -> ProviderInfo {
         quota: Vec::new(),
         instance: String::new(),
         name: String::new(),
+        skills: Vec::new(),
     }
 }
 

@@ -92,11 +92,65 @@ pub struct ThreadLive {
     /// checkout, a worktree whose project is gone too): messages wait until
     /// [`crate::ThreadsCommand::Relocate`] says where to work.
     pub missing_folder: Option<String>,
+    /// The goal the agent works toward across turns (`/goal`), as it last
+    /// said.
+    pub goal: Option<Goal>,
 }
 
 impl ThreadLive {
     pub fn is_default(&self) -> bool {
         *self == ThreadLive::default()
+    }
+}
+
+/// A goal an agent keeps working toward across turns (`/goal <objective>`
+/// on Codex and Claude Code), with what it has used so far.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct Goal {
+    pub objective: String,
+    pub status: GoalStatus,
+    /// Tokens spent on it; 0 when the agent doesn't say.
+    pub tokens_used: u64,
+    /// The token budget it may spend, when one is set.
+    pub token_budget: Option<u64>,
+    /// Seconds spent on it; 0 when the agent doesn't say.
+    pub time_used_secs: u64,
+    /// How many times the agent checked whether it is met (Claude Code).
+    pub checks: u32,
+    /// What the last check said was still missing.
+    pub last_check: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub enum GoalStatus {
+    #[default]
+    Active,
+    Paused,
+    Blocked,
+    UsageLimited,
+    BudgetLimited,
+    Complete,
+}
+
+impl GoalStatus {
+    /// Codex's word for it (`usageLimited`, `budget_limited`…).
+    pub fn parse(word: &str) -> Option<GoalStatus> {
+        Some(match word.to_ascii_lowercase().replace(['_', '-', ' '], "").as_str() {
+            "active" => GoalStatus::Active,
+            "paused" => GoalStatus::Paused,
+            "blocked" => GoalStatus::Blocked,
+            "usagelimited" => GoalStatus::UsageLimited,
+            "budgetlimited" => GoalStatus::BudgetLimited,
+            "complete" | "completed" => GoalStatus::Complete,
+            _ => return None,
+        })
+    }
+
+    /// Whether Resume picks it up again.
+    pub fn resumable(self) -> bool {
+        !matches!(self, GoalStatus::Active | GoalStatus::Complete)
     }
 }
 

@@ -952,6 +952,7 @@ mod tests {
                 missing_folder: Some("/gone".into()),
                 fresh_session: true,
                 request_origins: vec![crate::RequestOrigin { request: RequestId(5), from: "Run the tests".into() }],
+                goal: Some(Goal { objective: "ship it".into(), status: GoalStatus::BudgetLimited, tokens_used: 9, ..Default::default() }),
             }),
         };
         assert!(!live.is_durable());

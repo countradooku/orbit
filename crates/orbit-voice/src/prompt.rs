@@ -45,6 +45,41 @@ impl Vocabulary {
     }
 }
 
+/// Entries a project's and the device's vocabularies hold together.
+pub const MAX_ENTRIES: usize = 100;
+
+impl Vocabulary {
+    /// A project's vocabulary over the device's: the project's entries come
+    /// first and win (a `heard` it replaces is not replaced the device's
+    /// way), up to [`MAX_ENTRIES`] in all.
+    pub fn merged(project: &Vocabulary, device: &Vocabulary) -> Vocabulary {
+        let mut out = Vocabulary::default();
+        // A device replacement the project overrides takes its spelling along.
+        let project_heard: HashSet<String> = project.replacements.iter().map(|(h, _)| h.to_lowercase()).collect();
+        let mut seen: HashSet<String> = device
+            .replacements
+            .iter()
+            .filter(|(h, _)| project_heard.contains(&h.to_lowercase()))
+            .map(|(_, w)| w.to_lowercase())
+            .collect();
+        for term in &project.terms {
+            seen.remove(&term.to_lowercase());
+        }
+        for term in project.terms.iter().chain(&device.terms) {
+            if out.terms.len() < MAX_ENTRIES && seen.insert(term.to_lowercase()) {
+                out.terms.push(term.clone());
+            }
+        }
+        let mut heard = HashSet::new();
+        for (from, to) in project.replacements.iter().chain(&device.replacements) {
+            if out.replacements.len() < MAX_ENTRIES && heard.insert(from.to_lowercase()) {
+                out.replacements.push((from.clone(), to.clone()));
+            }
+        }
+        out
+    }
+}
+
 /// Words too common to be worth prompting.
 const COMMON: &[&str] = &[
     "index", "main", "mod", "lib", "test", "tests", "readme", "license", "changelog", "src", "build", "config", "utils",
@@ -104,6 +139,17 @@ pub fn build(vocabulary: &Vocabulary, project: &[String], files: &[String]) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_entries_win_and_both_hold_a_hundred_at_most() {
+        let project = Vocabulary::parse("Sockudo, kubectl => kube cuddle\nsock you do => Sockudo");
+        let device = Vocabulary::parse("sockudo, GPUI\nsock you do => sock-udo");
+        let merged = Vocabulary::merged(&project, &device);
+        assert_eq!(merged.terms, vec!["Sockudo", "kube cuddle", "GPUI"], "the project's first, duplicates once");
+        assert_eq!(merged.replacements.iter().find(|(h, _)| h == "sock you do").map(|(_, w)| w.as_str()), Some("Sockudo"));
+        let many = Vocabulary::parse(&(0..150).map(|n| format!("term{n}")).collect::<Vec<_>>().join("\n"));
+        assert_eq!(Vocabulary::merged(&many, &device).terms.len(), MAX_ENTRIES);
+    }
 
     #[test]
     fn vocabulary_parses_terms_and_replacements() {

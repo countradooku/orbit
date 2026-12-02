@@ -438,7 +438,7 @@ fn create(app: &Entity<AppState>, command: WorkspaceCommand, window: &mut Window
 }
 
 /// Starts the clone and shows its toast.
-fn start(app: &Entity<AppState>, request: CloneRequest, window: &mut Window, cx: &mut App) {
+pub(crate) fn start(app: &Entity<AppState>, request: CloneRequest, window: &mut Window, cx: &mut App) {
     let command = WorkspaceCommand::Clone { source: request.source.clone(), parent: request.parent.clone(), name: request.name.clone(), files: Vec::new() };
     let task = app.update(cx, |app, cx| app.call(Command::Workspace(command), cx));
     let app = app.clone();

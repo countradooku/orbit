@@ -84,12 +84,34 @@ impl Models {
     }
 
     pub fn install(&mut self, model: &'static ModelInfo, cx: &mut Context<Self>) {
+        let fetch = self.fetch.clone();
+        self.install_with(model, fetch, cx);
+    }
+
+    /// The copy of `model` in the Hugging Face cache, by URL; empty when
+    /// there is none (`orbit_voice::local`).
+    pub fn cached(&self, model: &ModelInfo) -> std::collections::HashMap<&'static str, PathBuf> {
+        if self.is_installed(model) {
+            return Default::default();
+        }
+        orbit_voice::local::cached(model, &orbit_voice::local::hf_cache_roots())
+    }
+
+    /// Installs `model` from files already on this computer (`files`, by
+    /// URL), downloading only what they don't cover. They are checked like
+    /// a download.
+    pub fn install_from(&mut self, model: &'static ModelInfo, files: std::collections::HashMap<&'static str, PathBuf>, cx: &mut Context<Self>) {
+        let fetch: Arc<dyn Fetch> = Arc::new(orbit_voice::local::LocalFetch { files, fallback: self.fetch.clone() });
+        self.install_with(model, fetch, cx);
+    }
+
+    fn install_with(&mut self, model: &'static ModelInfo, fetch: Arc<dyn Fetch>, cx: &mut Context<Self>) {
         if self.installing.contains_key(model.id) || self.is_installed(model) {
             return;
         }
         self.errors.remove(model.id);
         let progress = Arc::new(Progress::default());
-        let (store, fetch, work) = (self.store.clone(), self.fetch.clone(), progress.clone());
+        let (store, work) = (self.store.clone(), progress.clone());
         let task = cx.spawn(async move |this, cx| {
             let install = crate::update::download::on_thread("orbit-model-download", move || {
                 Ok(store.install(model, fetch.as_ref(), &work))

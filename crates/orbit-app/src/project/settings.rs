@@ -219,6 +219,22 @@ pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
                 .keywords(["permission", "approval", "default"])
                 .disabled(none),
         ]),
+        SettingGroup::new().title("Voice").items([{
+            let app = app.clone();
+            SettingItem::new(
+                "Dictation vocabulary",
+                crate::voice::settings::project_vocabulary_field(move |cx| {
+                    selected(&app, cx).and_then(|id| current(&app, id, cx)).map(|(project, _)| project.path)
+                }),
+            )
+            .layout(Axis::Vertical)
+            .description(
+                "Names and terms to spell your way when dictating in this project, as in Settings › Voice. They come \
+                 first and win over the vocabulary there; 100 entries in all. Kept on this computer.",
+            )
+            .keywords(["voice", "dictation", "vocabulary", "dictionary", "words"])
+            .disabled(none)
+        }]),
         SettingGroup::new().title("Worktree scripts").items([
             SettingItem::new(
                 "Setup",

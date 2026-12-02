@@ -49,7 +49,7 @@ use crate::app_state::AppState;
 
 pub use dictation::{Dictation, DictationEvent, Purpose};
 pub use mic::open_privacy_settings;
-pub use prefs::VoicePrefs;
+pub use prefs::{Engine, VoicePrefs};
 
 gpui_kit::actions!(
     voice,
@@ -182,6 +182,9 @@ pub struct Target {
     pub composer: Option<WeakEntity<crate::composer::Composer>>,
     /// The thread or project whose names seed the vocabulary.
     pub scope: Scope,
+    /// The transcript as Whisper hears it: no vocabulary, clean-up or
+    /// replacements (Settings › Voice › Test model).
+    pub raw: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -312,7 +315,7 @@ fn focused_target(window: &Window, cx: &App) -> Option<Target> {
     let alive = voice.fields.iter().filter(|f| f.0.is_alive());
     let focused = alive.clone().rev().find(|f| f.0.is_focused(window, cx));
     let entry = focused.or_else(|| alive.rev().find(|f| f.1.as_ref().is_some_and(|c| c.upgrade().is_some())))?;
-    Some(Target { field: entry.0.clone(), composer: entry.1.clone(), scope: entry.2 })
+    Some(Target { field: entry.0.clone(), composer: entry.1.clone(), scope: entry.2, raw: false })
 }
 
 /// The shortcut went down.
@@ -335,11 +338,15 @@ pub fn click(target: Target, window: &mut Window, cx: &mut App) {
 }
 
 fn start(target: Target, purpose: Purpose, by_key: bool, window: &mut Window, cx: &mut App) {
-    let Some(loader) = loader(cx) else {
+    let engine = crate::prefs::get(cx).voice.engine;
+    // The system's recognizer needs no model; a test of the model is Whisper's.
+    let system = engine == Engine::System && engine.available() && !target.raw;
+    let loader = if system { None } else { loader(cx) };
+    if !system && loader.is_none() {
         setup::open(window, cx);
         return;
-    };
-    let config = session_config(target.scope, cx);
+    }
+    let config = if target.raw { raw_config(cx) } else { session_config(target.scope, cx) };
     let keys = if purpose == Purpose::Steer { STEER_KEYS } else { DICTATE_KEYS };
     // Push-to-talk ends when the shortcut's key or its modifiers come up:
     // read them from the live keymap, so a rebound shortcut holds too.
@@ -349,7 +356,10 @@ fn start(target: Target, purpose: Purpose, by_key: bool, window: &mut Window, cx
         .and_then(|b| b.keystrokes().last().map(|k| (k.key().to_owned(), *k.modifiers())))
         .or_else(|| Keystroke::parse(keys).ok().map(|k| (k.key.clone(), k.modifiers)))
         .unwrap_or_else(|| ("m".to_owned(), Modifiers::control()));
-    let dictation = cx.new(|cx| Dictation::whisper(target, purpose, loader, config, release, by_key, window, cx));
+    let dictation = match loader {
+        Some(loader) => cx.new(|cx| Dictation::whisper(target, purpose, loader, config, release, by_key, window, cx)),
+        None => cx.new(|cx| Dictation::system(target, purpose, config, release, by_key, window, cx)),
+    };
     activate(dictation, cx);
 }
 
@@ -416,10 +426,27 @@ pub fn send_after_transcript(input: EntityId, cx: &mut App) -> bool {
     }
 }
 
+/// A test of the model: what Whisper hears, with nothing added or tidied.
+fn raw_config(cx: &App) -> orbit_voice::stream::SessionConfig {
+    let prefs = &crate::prefs::get(cx).voice;
+    let model = selected_model(cx);
+    let language = if model.english_only || prefs.language == "auto" { None } else { Some(prefs.language.clone()) };
+    orbit_voice::stream::SessionConfig {
+        language: if model.english_only { Some("en".into()) } else { language },
+        translate: prefs.translate && !model.english_only,
+        prompt: String::new(),
+        preview: true,
+        cleanup: orbit_voice::postprocess::Cleanup { remove_fillers: false, tidy: false, replacements: Vec::new() },
+    }
+}
+
 fn session_config(scope: Scope, cx: &App) -> orbit_voice::stream::SessionConfig {
     let prefs = &crate::prefs::get(cx).voice;
     let model = selected_model(cx);
-    let vocabulary = orbit_voice::prompt::Vocabulary::parse(&prefs.vocabulary);
+    let device = orbit_voice::prompt::Vocabulary::parse(&prefs.vocabulary);
+    // The project's own entries win.
+    let own = scope_folder(scope, cx).map(|folder| prefs.project_vocabulary(&folder).to_owned()).unwrap_or_default();
+    let vocabulary = orbit_voice::prompt::Vocabulary::merged(&orbit_voice::prompt::Vocabulary::parse(&own), &device);
     let (project, files) = if prefs.project_terms { project_terms(scope, cx) } else { (Vec::new(), Vec::new()) };
     let language = if model.english_only || prefs.language == "auto" { None } else { Some(prefs.language.clone()) };
     orbit_voice::stream::SessionConfig {
@@ -433,6 +460,18 @@ fn session_config(scope: Scope, cx: &App) -> orbit_voice::stream::SessionConfig 
             replacements: vocabulary.replacements,
         },
     }
+}
+
+/// The folder of the project a dictation's scope is in.
+fn scope_folder(scope: Scope, cx: &App) -> Option<String> {
+    let voice = voice(cx)?;
+    let state = voice.app.read(cx).state();
+    let project = match scope {
+        Scope::Thread(id) => state.threads.get(&id).and_then(|t| t.project),
+        Scope::Project(id) => Some(id),
+        Scope::None => None,
+    }?;
+    state.projects.iter().find(|p| p.id == project).map(|p| p.path.clone())
 }
 
 /// Names from the project: the project, its threads' titles and branches,

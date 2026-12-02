@@ -26,6 +26,7 @@ use super::process::{AgentProcess, JsonlReader, JsonlWriter, resolve_binary};
 use super::{AgentEvent, EventSender, PromptAttachment, SessionHandle, SessionInput, SessionSpec, TurnOutcome};
 
 pub mod catalog;
+pub mod goal;
 pub mod parser;
 pub mod tools;
 

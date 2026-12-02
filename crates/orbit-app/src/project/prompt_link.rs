@@ -1,15 +1,29 @@
 //! Prompt links: `orbit://new?prompt=…` (see [`PromptLink`]). The palette's
-//! Copy prompt link turns the composer's draft into one; opening one (from
-//! the OS, a second launch or `orbit <link>`) fills Home's composer, picks
-//! the project, agent and model it names when this Orbit has them, and
-//! never sends. The access level always stays this computer's own.
+//! Copy prompt link turns the composer's draft into one, and each sent
+//! message has its own; opening one (from the OS, a second launch or
+//! `orbit <link>`) fills Home's composer, picks the project, agent and model
+//! it names when this Orbit has them, and never sends. The access level
+//! always stays this computer's own.
+//!
+//! * `repo=owner/name` picks the project that is a clone of it (the one
+//!   used most lately), or offers to clone it or go on without a project.
+//! * `pr=owner/name/12` opens the thread already working on that pull
+//!   request, or, once confirmed, checks it out in a new worktree; the
+//!   prompt fills that thread's composer.
+//! * `orbit://thread/<id>?prompt=…` fills that thread's composer, and asks
+//!   before replacing a draft already there.
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use orbit_proto::*;
 
-use crate::instance::{PROMPT_LINK_MAX, PromptLink};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogAction, DialogClose};
+use gpui_kit::component::{ActiveTheme as _, h_flex};
+
+use crate::composer::Composer;
+use crate::instance::{CleanPrompt, PROMPT_LINK_MAX, PromptLink};
 use crate::shell::{Route, Workspace};
 
 /// What a link resolves to here: the project, the agent and model, and what
@@ -109,9 +123,237 @@ pub fn link_for(draft: &str, project: Option<&Project>, config: Option<&ThreadCo
         project: project.map(|p| p.name.clone()),
         agent: config.map(|c| c.instance_id().to_owned()),
         model: config.map(|c| c.model.clone()).filter(|m| !m.is_empty()),
-        had_hidden: false,
+        ..Default::default()
     };
     Ok(link.to_url())
+}
+
+/// A sent message's Copy prompt link: the message as a link that starts a
+/// new thread with it, with this thread's project, agent and model when
+/// `with_context`.
+pub fn copy_message(text: &str, thread: &Thread, projects: &[Project], with_context: bool, window: &mut Window, cx: &mut App) {
+    let project = thread.project.and_then(|id| projects.iter().find(|p| p.id == id));
+    let link = if with_context { link_for(text, project, Some(&thread.config)) } else { link_for(text, None, None) };
+    match link {
+        Ok(url) => {
+            cx.write_to_clipboard(ClipboardItem::new_string(url));
+            window.push_notification(Notification::info("Copied the prompt link. Opening it fills a new thread’s composer; it never sends."), cx);
+        }
+        Err(message) => window.push_notification(Notification::warning(message), cx),
+    }
+}
+
+/// The project that is a clone of `repo` (`owner/name`, any case), among
+/// `found` (each project's hosted repository): the one with the most
+/// recent thread, else the first.
+pub fn project_for_repo(repo: &str, found: &[(ProjectId, String)], threads: &[(Option<ProjectId>, u64)]) -> Option<ProjectId> {
+    let latest = |id: ProjectId| threads.iter().filter(|(p, _)| *p == Some(id)).map(|(_, ms)| *ms).max().unwrap_or(0);
+    found
+        .iter()
+        .filter(|(_, path)| path.eq_ignore_ascii_case(repo))
+        .map(|(id, _)| *id)
+        .enumerate()
+        .max_by_key(|(ix, id)| (latest(*id), std::cmp::Reverse(*ix)))
+        .map(|(_, id)| id)
+}
+
+/// The thread of `project` already working on pull request `number`.
+pub fn thread_for_pull_request(threads: &[&Thread], project: ProjectId, number: u64) -> Option<ThreadId> {
+    let key = format!("#{number}");
+    threads
+        .iter()
+        .filter(|t| t.project == Some(project) && !t.archived)
+        .filter(|t| t.links.iter().any(|l| l.kind == LinkKind::PullRequest && l.key == key))
+        .max_by_key(|t| t.updated_ms)
+        .map(|t| t.id)
+}
+
+/// A link naming a repository or pull request: finds the project first
+/// (asking each project's host which repository it is a clone of).
+fn open_with_repository(ws: &mut Workspace, link: PromptLink, window: &mut Window, cx: &mut Context<Workspace>) {
+    let Some(repo) = link.pr.as_ref().map(|(repo, _)| repo.clone()).or_else(|| link.repo.clone()) else { return };
+    let app = ws.app().clone();
+    let projects: Vec<ProjectId> = app.read(cx).state().projects.iter().map(|p| p.id).collect();
+    let asks: Vec<(ProjectId, Task<Result<Reply, String>>)> = projects
+        .into_iter()
+        .map(|project| (project, app.update(cx, |app, cx| app.call(Command::Forge(ForgeCommand::Info { project }), cx))))
+        .collect();
+    cx.spawn_in(window, async move |ws, cx| {
+        let mut found = Vec::new();
+        for (project, ask) in asks {
+            if let Ok(Reply::Forge(ForgeReply::Info(info))) = ask.await
+                && let Some(hosted) = info.repo
+            {
+                found.push((project, hosted.path));
+            }
+        }
+        let _ = ws.update_in(cx, |ws, window, cx| {
+            let state = ws.app().read(cx).state();
+            let threads: Vec<(Option<ProjectId>, u64)> = state.threads.values().map(|t| (t.project, t.updated_ms)).collect();
+            match project_for_repo(&repo, &found, &threads) {
+                Some(project) => open_in_project(ws, link, project, window, cx),
+                None => offer_clone(ws, link, repo, window, cx),
+            }
+        });
+    })
+    .detach();
+}
+
+/// With the project known: a pull request's thread (or a checkout of it),
+/// else Home with that project.
+fn open_in_project(ws: &mut Workspace, mut link: PromptLink, project: ProjectId, window: &mut Window, cx: &mut Context<Workspace>) {
+    let state = ws.app().read(cx).state();
+    let Some(path) = state.projects.iter().find(|p| p.id == project).map(|p| p.path.clone()) else { return };
+    let Some((repo, number)) = link.pr.clone() else {
+        link.project = Some(path);
+        ws.navigate(Route::Home, window, cx);
+        ws.home().clone().update(cx, |home, cx| home.open_prompt_link(link, window, cx));
+        return;
+    };
+    let prompt = CleanPrompt { text: link.prompt.clone(), had_hidden: link.had_hidden };
+    let threads: Vec<&Thread> = state.threads.values().collect();
+    if let Some(thread) = thread_for_pull_request(&threads, project, number) {
+        fill_thread(ws, thread, Ok(prompt), window, cx);
+        return;
+    }
+    let app = ws.app().clone();
+    let workspace = cx.weak_entity();
+    crate::ui::open_dialog(window, cx, move |dialog, _, cx| {
+        let (app, workspace, prompt) = (app.clone(), workspace.clone(), prompt.clone());
+        let muted = cx.theme().muted_foreground;
+        dialog
+            .title(format!("Check out pull request #{number}?"))
+            .w(px(440.))
+            .child(div().text_sm().text_color(muted).child(format!(
+                "No thread works on {repo}#{number} yet. Orbit checks out its branch in a new worktree and opens a thread \
+                 there with the link’s prompt in the composer. Nothing is sent."
+            )))
+            .footer(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(DialogClose::new().child(Button::new("pr-link-cancel").outline().label("Cancel")))
+                    .child(DialogAction::new().child(Button::new("pr-link-checkout").primary().label("Check out"))),
+            )
+            .on_ok(move |_, window, cx| {
+                let config = crate::project::new_thread_config(&app, Some(project), cx);
+                let task = app.update(cx, |app, cx| app.call(Command::Forge(ForgeCommand::Checkout { project, number, config }), cx));
+                let (workspace, prompt) = (workspace.clone(), prompt.clone());
+                window
+                    .spawn(cx, async move |cx| {
+                        let result = task.await;
+                        let _ = workspace.update_in(cx, |ws, window, cx| match result {
+                            Ok(Reply::Thread(thread)) => fill_thread(ws, thread, Ok(prompt), window, cx),
+                            Ok(_) => {}
+                            Err(why) => window.push_notification(crate::notify::error(why).title("Couldn’t check out the pull request"), cx),
+                        });
+                    })
+                    .detach();
+                true
+            })
+    });
+}
+
+/// No project is a clone of `repo`: clone it, or use the prompt without a
+/// project.
+fn offer_clone(ws: &mut Workspace, mut link: PromptLink, repo: String, window: &mut Window, cx: &mut Context<Workspace>) {
+    link.pr = None;
+    link.repo = None;
+    let app = ws.app().clone();
+    let workspace = cx.weak_entity();
+    crate::ui::open_dialog(window, cx, move |dialog, _, cx| {
+        let (app, workspace, link, repo) = (app.clone(), workspace.clone(), link.clone(), repo.clone());
+        let without = (workspace.clone(), link.clone());
+        let muted = cx.theme().muted_foreground;
+        dialog
+            .title(format!("No project here is a clone of {repo}"))
+            .w(px(460.))
+            .child(div().text_sm().text_color(muted).child(
+                "The prompt link names a repository none of your projects comes from. Clone it to add it as a \
+                 project, or use the prompt without one. Nothing is sent either way.",
+            ))
+            .footer(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(DialogClose::new().child(Button::new("repo-link-without").outline().label("Use without project").on_click(
+                        move |_, window, cx| {
+                            let (workspace, link) = (without.0.clone(), without.1.clone());
+                            let _ = workspace.update(cx, |ws, cx| open_home(ws, link, window, cx));
+                        },
+                    )))
+                    .child(DialogAction::new().child(Button::new("repo-link-clone").primary().label("Clone…"))),
+            )
+            .on_ok(move |_, window, cx| {
+                let _ = workspace.update(cx, |ws, cx| open_home(ws, link.clone(), window, cx));
+                crate::project::clone::open_with(app.clone(), crate::project::clone::Mode::Clone, Some(repo.clone()), window, cx);
+                true
+            })
+    });
+}
+
+fn open_home(ws: &mut Workspace, link: PromptLink, window: &mut Window, cx: &mut Context<Workspace>) {
+    ws.navigate(Route::Home, window, cx);
+    ws.home().clone().update(cx, |home, cx| home.open_prompt_link(link, window, cx));
+}
+
+/// `orbit://thread/<id>?prompt=…`: opens the thread and puts the prompt
+/// in its composer, asking first when a different draft is there.
+pub fn fill_thread(
+    ws: &mut Workspace,
+    thread: ThreadId,
+    prompt: Result<CleanPrompt, &'static str>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let prompt = match prompt {
+        Ok(prompt) => prompt,
+        Err(message) => {
+            window.push_notification(crate::notify::error(message).title("Couldn’t open the prompt link"), cx);
+            return;
+        }
+    };
+    ws.navigate(Route::Thread(thread), window, cx);
+    let Some(composer) = Composer::of_thread(thread, cx) else { return };
+    let draft = composer.read(cx).draft(cx);
+    let nothing_to_lose = draft.trim().is_empty() || draft.trim() == prompt.text.trim();
+    let fill = move |composer: &Entity<Composer>, window: &mut Window, cx: &mut App| {
+        Composer::restore(composer, &prompt.text, Vec::new(), window, cx);
+        Composer::focus(composer, window, cx);
+        if prompt.had_hidden {
+            window.push_notification(
+                Notification::info("The prompt had invisible characters, which were taken out. Read it before sending."),
+                cx,
+            );
+        }
+    };
+    if nothing_to_lose {
+        fill(&composer, window, cx);
+        return;
+    }
+    let title = ws.app().read(cx).state().threads.get(&thread).map(|t| crate::thread::display_title(t).to_owned()).unwrap_or_default();
+    let fill = std::rc::Rc::new(fill);
+    crate::ui::open_dialog(window, cx, move |dialog, _, cx| {
+        let (composer, fill) = (composer.clone(), fill.clone());
+        let muted = cx.theme().muted_foreground;
+        dialog
+            .title("Replace your draft?")
+            .w(px(420.))
+            .child(div().text_sm().text_color(muted).child(format!(
+                "“{title}” has a draft you haven’t sent. The link’s prompt replaces it; the draft is not kept."
+            )))
+            .footer(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(DialogClose::new().child(Button::new("thread-link-keep").outline().label("Keep my draft")))
+                    .child(DialogAction::new().child(Button::new("thread-link-replace").primary().label("Replace"))),
+            )
+            .on_ok(move |_, window, cx| {
+                fill(&composer, window, cx);
+                true
+            })
+    });
 }
 
 /// What a copied prompt link names besides the prompt.
@@ -158,10 +400,8 @@ pub fn copy_from_draft(ws: &mut Workspace, scope: LinkScope, window: &mut Window
 /// Opens a link (or says why it can't be): Home, its composer filled.
 pub fn open(ws: &mut Workspace, link: Result<PromptLink, &'static str>, window: &mut Window, cx: &mut Context<Workspace>) {
     match link {
-        Ok(link) => {
-            ws.navigate(Route::Home, window, cx);
-            ws.home().clone().update(cx, |home, cx| home.open_prompt_link(link, window, cx));
-        }
+        Ok(link) if link.repo.is_some() || link.pr.is_some() => open_with_repository(ws, link, window, cx),
+        Ok(link) => open_home(ws, link, window, cx),
         Err(message) => window.push_notification(crate::notify::error(message).title("Couldn’t open the prompt link"), cx),
     }
 }
@@ -170,7 +410,29 @@ pub fn open(ws: &mut Workspace, link: Result<PromptLink, &'static str>, window: 
 mod tests {
     use orbit_proto::*;
 
-    use super::{PromptLink, Resolved, link_for, resolve};
+    use super::{PromptLink, Resolved, link_for, project_for_repo, resolve};
+
+    #[test]
+    fn a_repository_finds_the_clone_used_most_lately() {
+        let (a, b, c) = (ProjectId(1), ProjectId(2), ProjectId(3));
+        let found = [(a, "o/r".to_owned()), (b, "other/x".to_owned()), (c, "O/R".to_owned())];
+        let threads = [(Some(a), 10), (Some(c), 50), (None, 99)];
+        assert_eq!(project_for_repo("o/r", &found, &threads), Some(c), "the clone with the newest thread");
+        assert_eq!(project_for_repo("o/r", &found, &[]), Some(a), "else the first");
+        assert_eq!(project_for_repo("nobody/none", &found, &threads), None);
+    }
+
+    #[test]
+    fn a_pull_request_finds_the_thread_working_on_it() {
+        let link = |key: &str| ThreadLink { kind: LinkKind::PullRequest, url: format!("https://x/pull/{key}"), key: key.into(), title: String::new(), manual: false };
+        let mut working = Thread { id: ThreadId(1), project: Some(ProjectId(1)), updated_ms: 5, ..Default::default() };
+        working.links.push(link("#12"));
+        let other = Thread { id: ThreadId(2), project: Some(ProjectId(1)), updated_ms: 9, ..Default::default() };
+        let threads = [&working, &other];
+        assert_eq!(super::thread_for_pull_request(&threads, ProjectId(1), 12), Some(ThreadId(1)));
+        assert_eq!(super::thread_for_pull_request(&threads, ProjectId(1), 13), None);
+        assert_eq!(super::thread_for_pull_request(&threads, ProjectId(2), 12), None, "another project's");
+    }
 
     fn project(id: u64, name: &str, path: &str) -> Project {
         Project { id: ProjectId(id), name: name.into(), path: path.into(), order: 0, scripts: Default::default(), base_branch: None }
@@ -211,7 +473,7 @@ mod tests {
             project: project.map(Into::into),
             agent: agent.map(Into::into),
             model: model.map(Into::into),
-            had_hidden: false,
+            ..Default::default()
         };
         // By name (any case), folder or folder name.
         for name in ["storefront", "/home/me/code/shop-web/", "shop-web"] {

@@ -128,6 +128,8 @@ pub(crate) struct Runtime {
     /// The folder the thread works in is gone; its messages wait for
     /// [`ThreadsCommand::Relocate`] (`engine/relocate.rs`).
     pub(crate) missing: Option<String>,
+    /// The goal the agent last said it works toward (`/goal`).
+    pub(crate) goal: Option<Goal>,
 }
 
 pub struct Orchestrator {
@@ -2174,6 +2176,13 @@ impl Orchestrator {
             AgentEvent::RequestFrom { provider_ref, task } => self.note_request_from(thread_id, &provider_ref, &task),
             // Live state only (`status_on_agent`).
             AgentEvent::Compacting(_) => {}
+            AgentEvent::Goal(goal) => {
+                let runtime = self.runtimes.entry(thread_id).or_default();
+                if runtime.goal != goal {
+                    runtime.goal = goal;
+                    self.publish_live(thread_id);
+                }
+            }
             AgentEvent::Checkpoint { provider_message } => {
                 if let Some(t) = self.runtimes.get_mut(&thread_id).and_then(|r| r.turn.as_mut()) {
                     t.cursor = Some(provider_message);

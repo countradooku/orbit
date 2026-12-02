@@ -98,8 +98,17 @@ struct Frame<'a> {
     model: Option<Cow<'a, str>>,
     #[serde(borrow, default, rename = "permissionMode")]
     permission_mode: Option<Cow<'a, str>>,
+    /// `init`: the skills among the slash commands.
+    #[serde(borrow, default)]
+    skills: Option<Vec<Cow<'a, str>>>,
     #[serde(borrow, default)]
     commands: Option<Vec<catalog::Command<'a>>>,
+    /// A system note's text (`informational`).
+    #[serde(borrow, default)]
+    content: Option<Cow<'a, str>>,
+    /// A user message the CLI wrote itself (a Stop hook's feedback).
+    #[serde(default, rename = "isSynthetic")]
+    is_synthetic: Option<bool>,
     #[serde(borrow, default)]
     title: Option<Cow<'a, str>>,
     #[serde(default)]
@@ -543,6 +552,8 @@ pub struct Parser {
     pub interrupting: bool,
     /// The CLI said it is compacting the conversation.
     compacting: bool,
+    /// The goal `/goal` set, as the transcript last said (`goal`).
+    goal: Option<orbit_proto::Goal>,
     /// Tool calls matching it are held for a person through the
     /// `PreToolUse` hook (see [`guard_hooks`]), in every permission mode.
     pub guard: GuardSettings,
@@ -574,6 +585,7 @@ impl Parser {
             rejected_reset_ms: None,
             interrupting: false,
             compacting: false,
+            goal: None,
             guard: GuardSettings { enabled: false, rules: Vec::new() },
             tool_policy: Default::default(),
         }
@@ -813,6 +825,11 @@ impl Parser {
         }
         self.ensure_turn(Self::first_prompt(f), out);
         let synthetic = msg.model.as_deref() == Some("<synthetic>");
+        if synthetic {
+            let text: String = msg.content.iter().filter(|b| b.ty == "text").filter_map(|b| b.text.as_deref()).collect();
+            let change = super::goal::from_reply(self.goal.as_ref(), &text);
+            self.apply_goal(change, out);
+        }
         if !synthetic {
             if let Some(m) = &msg.model {
                 self.model = Some(m.to_string());
@@ -864,6 +881,16 @@ impl Parser {
         }
     }
 
+    /// Applies what the transcript said about the goal.
+    fn apply_goal(&mut self, change: super::goal::Change, out: &mut Output) {
+        if let super::goal::Change::Set(goal) = change
+            && goal != self.goal
+        {
+            self.goal = goal.clone();
+            out.events.push(AgentEvent::Goal(goal));
+        }
+    }
+
     fn on_user(&mut self, f: &Frame, out: &mut Output) {
         if f.parent_tool_use_id.is_some() {
             return;
@@ -872,6 +899,17 @@ impl Parser {
         let Ok(msg) = sonic_rs::from_str::<UserMessage>(raw.as_raw_str()) else { return };
         let Some(content) = msg.content else { return };
         let raw = content.as_raw_str();
+        if f.is_synthetic == Some(true) && self.goal.is_some() {
+            // A Stop hook's feedback: a goal check that found it unmet.
+            let text = match sonic_rs::from_str::<String>(raw) {
+                Ok(text) => text,
+                Err(_) => sonic_rs::from_str::<Vec<ContentBlock>>(raw)
+                    .map(|blocks| blocks.iter().filter(|b| b.ty == "text").filter_map(|b| b.text.as_deref()).collect())
+                    .unwrap_or_default(),
+            };
+            let change = super::goal::from_stop_hook(self.goal.as_ref(), &text);
+            self.apply_goal(change, out);
+        }
         if !raw.starts_with('[') {
             return; // a plain string: a prompt echo
         }
@@ -927,6 +965,15 @@ impl Parser {
                 if let Some(mode) = &f.permission_mode {
                     self.permission_mode = Some(mode.to_string());
                 }
+                // Which commands are skills: the composer keeps them apart.
+                if let (Some(skills), Some(catalog)) = (&f.skills, self.catalog.as_mut()) {
+                    let next: Vec<String> = skills.iter().map(|s| s.to_string()).collect();
+                    if next != catalog.info.skills {
+                        catalog.info.skills = next;
+                        catalog::remember(catalog);
+                        out.events.push(AgentEvent::Catalog(catalog.info.clone()));
+                    }
+                }
                 self.ensure_turn(Self::first_prompt(f), out);
             }
             "status" => {
@@ -956,6 +1003,12 @@ impl Parser {
                     after: meta.and_then(|m| m.post_tokens).unwrap_or(0),
                     auto: meta.and_then(|m| m.trigger.as_deref()) == Some("auto"),
                 });
+            }
+            "informational" => {
+                if let Some(text) = &f.content {
+                    let change = super::goal::from_note(text);
+                    self.apply_goal(change, out);
+                }
             }
             "api_retry" => {
                 let text = match (f.attempt, f.max_retries) {
@@ -1875,6 +1928,23 @@ mod tests {
         let mut out = Output::default();
         parser.feed(br#"{"type":"system","subtype":"status","status":null,"session_id":"s"}"#, &mut out);
         assert!(!out.events.iter().any(|e| matches!(e, AgentEvent::Compacting(_))), "reported once");
+    }
+
+    #[test]
+    fn init_says_which_commands_are_skills() {
+        let mut parser = Parser::new("/repo".into(), "s".into(), Access::Ask, None);
+        parser.catalog = Some(Catalog { info: ProviderInfo::default(), resolved: Default::default(), windows: Default::default() });
+        let mut out = Output::default();
+        let init = br#"{"type":"system","subtype":"init","session_id":"s","slash_commands":["review","deep-research"],"skills":["deep-research"]}"#;
+        parser.feed(init, &mut out);
+        let catalog = out.events.iter().find_map(|e| match e {
+            AgentEvent::Catalog(info) => Some(info.clone()),
+            _ => None,
+        });
+        assert_eq!(catalog.map(|c| c.skills), Some(vec!["deep-research".to_owned()]));
+        let mut again = Output::default();
+        parser.feed(init, &mut again);
+        assert!(!again.events.iter().any(|e| matches!(e, AgentEvent::Catalog(_))), "said once");
     }
 
     #[test]

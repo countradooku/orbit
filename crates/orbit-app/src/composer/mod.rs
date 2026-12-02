@@ -23,6 +23,7 @@
 //! catalog at runtime; nothing here names a model or an effort level.
 
 mod access;
+mod annotate;
 mod attach;
 mod banner;
 mod debug;
@@ -34,7 +35,9 @@ mod menu;
 mod model_picker;
 mod queue;
 mod redirect;
+mod rich;
 mod send;
+mod spell;
 mod stash;
 mod suggest;
 mod tokens;
@@ -48,6 +51,7 @@ use gpui_kit::component::attachment::{
     AttachmentStatus, AttachmentTitle,
 };
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _, Toggle};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::input::{
     Backspace as InputBackspace, Enter as InputEnter, Escape as InputEscape, IndentInline, InlineToken, InputContent,
     InputEvent, InputToken, MoveDown, MoveUp, OutdentInline, Textarea, TextareaState,
@@ -88,6 +92,8 @@ pub enum ComposerEvent {
     Submit { text: String, attachments: Vec<Attachment>, steer: bool, background: bool },
     Stop,
     ConfigChanged(ThreadConfig),
+    /// A citation chip was clicked: show the reply it quotes.
+    RevealItem(ItemId),
 }
 
 gpui_kit::actions!(
@@ -114,6 +120,14 @@ gpui_kit::actions!(
         SendAndNewThread,
         /// Step the access level to the next one allowed.
         CycleAccess,
+        /// Bold the selected text (`**…**`), or unbold it.
+        ToggleBold,
+        /// Italicize the selected text (`*…*`), or not.
+        ToggleItalic,
+        /// Strike the selected text through (`~~…~~`), or not.
+        ToggleStrike,
+        /// Mark the selected text as code (`` `…` ``), or not.
+        ToggleCode,
     ]
 );
 
@@ -183,6 +197,12 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(platform("cmd-alt-enter", "ctrl-alt-enter"), SendAndNewThread, Some(THREAD_KEYS)),
         // T3 Code's mod+shift+a is Orbit's "next thread that needs you".
         KeyBinding::new(platform("cmd-shift-y", "ctrl-shift-y"), CycleAccess, Some("Composer")),
+        // With nothing selected these keys go on to what they do elsewhere
+        // (the sidebar, Inbox, settle).
+        KeyBinding::new(platform("cmd-b", "ctrl-b"), ToggleBold, Some("Composer")),
+        KeyBinding::new(platform("cmd-i", "ctrl-i"), ToggleItalic, Some("Composer")),
+        KeyBinding::new(platform("cmd-shift-s", "ctrl-shift-s"), ToggleStrike, Some("Composer")),
+        KeyBinding::new(platform("cmd-e", "ctrl-e"), ToggleCode, Some("Composer")),
     ]);
 }
 
@@ -280,6 +300,10 @@ pub struct Composer {
     /// A paste with `@` mentions just went in: chip them on the next
     /// change (`tokens`).
     chip_after_paste: bool,
+    /// Misspelt words, checked when typing pauses (`spell`).
+    spell: spell::Spelling,
+    /// What the field's styling was last made from (`rich`).
+    looks_key: Option<rich::LooksKey>,
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -309,6 +333,11 @@ impl Composer {
         composers.0.retain(|_, c| c.upgrade().is_some());
         composers.0.insert(thread, weak);
         Self::build(DraftTarget::Thread(thread), app, config, window, cx)
+    }
+
+    /// The open composer of `thread`, if its view is open.
+    pub fn of_thread(thread: ThreadId, cx: &App) -> Option<Entity<Composer>> {
+        cx.try_global::<ThreadComposers>().and_then(|c| c.0.get(&thread)).and_then(|c| c.upgrade())
     }
 
     /// Puts context in front of `thread`'s agent from anywhere in the app
@@ -411,6 +440,8 @@ impl Composer {
             suggest_task: None,
             placeholder: suggest::PLACEHOLDER.into(),
             chip_after_paste: false,
+            spell: Default::default(),
+            looks_key: None,
         };
         composer._subscriptions.push(cx.on_release(|this, cx| this.flush_draft(cx)));
         crate::voice::register_composer(&composer.input, cx.weak_entity(), composer.voice_scope(), cx);
@@ -509,6 +540,7 @@ impl Composer {
             field: crate::voice::Field::textarea(&self.input),
             composer: Some(cx.weak_entity()),
             scope: self.voice_scope(),
+            raw: false,
         }
     }
 
@@ -583,6 +615,7 @@ impl Composer {
                 content = next;
             }
         }
+        let content = tokens::with_model_chips(&content);
         self.input.update(cx, |input, cx| {
             input.set_value(content, window, cx);
             let end = input.value().len();
@@ -613,6 +646,7 @@ impl Composer {
         }
         self.update_completion(&text, cx);
         self.schedule_draft_save(cx);
+        self.schedule_spell_check(cx);
         cx.notify();
     }
 
@@ -664,8 +698,11 @@ impl Composer {
                     .map(Suggestion::Builtin)
                     .collect();
                 if let Some(provider) = state.provider_for(&self.config) {
+                    // Skills too, unless Settings › Composer keeps them under `$`.
+                    let skills_here = crate::prefs::get(cx).skills_in_slash_menu;
+                    let listed = menu::slash_menu_commands(provider, skills_here);
                     items.extend(
-                        menu::rank_commands(query, &provider.slash_commands, menu::MAX_ROWS)
+                        menu::rank_commands(query, &listed, menu::MAX_ROWS)
                             .into_iter()
                             .filter(|c| !Builtin::replaces(&c.name))
                             .map(Suggestion::Command),
@@ -696,7 +733,7 @@ impl Composer {
                 .collect(),
             TriggerKind::Skill => state
                 .provider_for(&self.config)
-                .map(|p| menu::rank_commands(query, &p.slash_commands, menu::MAX_ROWS))
+                .map(|p| menu::rank_commands(query, &menu::skill_menu_commands(p), menu::MAX_ROWS))
                 .unwrap_or_default()
                 .into_iter()
                 .map(Suggestion::Command)
@@ -724,9 +761,37 @@ impl Composer {
                     (t.id, title, t.project.and_then(|p| projects.get(&p).copied()), if own_side { u64::MAX } else { t.updated_ms })
                 });
                 items.extend(menu::rank_threads(query, threads, self.thread_id(), menu::MAX_THREAD_ROWS));
+                // Other projects by name: their folder's full path.
+                let open_path = self.workspace_project_path(cx);
+                let projects = state.projects.iter().map(|p| (p.name.as_str(), p.path.as_str()));
+                items.extend(menu::rank_projects(query, projects, open_path.as_deref(), menu::MAX_PROJECT_ROWS));
+                // Models to hand work to, and the user's other machines.
+                items.extend(menu::rank_models(query, &state.providers, menu::MAX_MODEL_ROWS));
+                let app = self.app.read(cx);
+                let active = app.active_entry().id.clone();
+                let machines: Vec<(String, String, String)> = app
+                    .hosts()
+                    .hosts
+                    .iter()
+                    .filter(|h| h.id != active)
+                    .map(|h| (h.id.clone(), h.label(), menu::machine_detail(h)))
+                    .collect();
+                items.extend(menu::rank_machines(
+                    query,
+                    machines.iter().map(|(id, name, detail)| (id.as_str(), name.as_str(), detail.as_str())),
+                    menu::MAX_MACHINE_ROWS,
+                ));
                 items
             }
         }
+    }
+
+    /// The folder of the project this composer works in, which `@` lists
+    /// files of already.
+    fn workspace_project_path(&self, cx: &App) -> Option<String> {
+        let state = self.app.read(cx).state();
+        let project = self.pull_request_project(cx)?;
+        state.projects.iter().find(|p| p.id == project).map(|p| p.path.clone())
     }
 
     /// The project `#` lists pull requests of: the thread's, or Home's pick.
@@ -846,6 +911,21 @@ impl Composer {
             Suggestion::Link(link) => {
                 self.replace_range(range, "", window, cx);
                 self.add_context(ContextChip::Link(link), window, cx);
+            }
+            // The folder's full path; where the thread works stays.
+            Suggestion::Project { path, .. } => {
+                let path = format!("{}/", path.trim_end_matches(['/', '\\']));
+                let text = trigger::mention_text(&path);
+                let token = mention_token(&path, &text);
+                self.insert_token(range, token, window, cx);
+            }
+            Suggestion::Model { instance, slug, .. } => {
+                let token = tokens::model_chip(&menu::model_mention(&instance, &slug));
+                self.insert_token(range, token, window, cx);
+            }
+            Suggestion::Machine { name, detail, .. } => {
+                self.replace_range(range, "", window, cx);
+                self.add_context(ContextChip::Machine { name, detail }, window, cx);
             }
             Suggestion::Language(language) => {
                 let text = self.input.read(cx).value();
@@ -1079,6 +1159,75 @@ impl Composer {
         let Some(edit) = helper(&text, input.cursor()) else { return false };
         self.apply_edit(edit, window, cx);
         true
+    }
+
+    /// The selection, when Markdown editing is on and it holds no chip: what
+    /// the formatting keys and wrap-on-type work on.
+    fn plain_selection(&self, cx: &App) -> Option<std::ops::Range<usize>> {
+        if !crate::prefs::get(cx).markdown_editing {
+            return None;
+        }
+        let input = self.input.read(cx);
+        let selection = input.selected_range();
+        let has_chip = input.tokens().iter().any(|t| t.range().start < selection.end && selection.start < t.range().end);
+        (!selection.is_empty() && !has_chip).then_some(selection)
+    }
+
+    fn apply_wrap(&mut self, wrap: markdown::Wrap, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            input.set_selected_range(wrap.range, cx);
+            input.replace(wrap.text, window, cx);
+            input.set_selected_range(wrap.select, cx);
+        });
+        self.on_text_changed(cx);
+    }
+
+    /// A formatting key: toggles the style on the selection; with nothing
+    /// selected the key goes on to its other use.
+    fn toggle_mark(&mut self, mark: markdown::Mark, window: &mut Window, cx: &mut Context<Self>) {
+        let wrap = self
+            .plain_selection(cx)
+            .filter(|_| self.input_focused(window, cx))
+            .and_then(|selection| markdown::toggle_mark(&self.input.read(cx).value(), selection, mark));
+        match wrap {
+            Some(wrap) => self.apply_wrap(wrap, window, cx),
+            None => cx.propagate(),
+        }
+    }
+
+    fn on_toggle_bold(&mut self, _: &ToggleBold, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_mark(markdown::Mark::Bold, window, cx);
+    }
+
+    fn on_toggle_italic(&mut self, _: &ToggleItalic, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_mark(markdown::Mark::Italic, window, cx);
+    }
+
+    fn on_toggle_strike(&mut self, _: &ToggleStrike, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_mark(markdown::Mark::Strike, window, cx);
+    }
+
+    fn on_toggle_code(&mut self, _: &ToggleCode, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_mark(markdown::Mark::Code, window, cx);
+    }
+
+    /// Typing a bracket, quote or emphasis marker over selected text wraps
+    /// it instead of replacing it.
+    fn on_key_down_capture(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.platform || modifiers.function || !self.input_focused(window, cx) {
+            return;
+        }
+        let Some(typed) = event.keystroke.key_char.as_deref().and_then(|k| {
+            let mut chars = k.chars();
+            chars.next().filter(|_| chars.next().is_none())
+        }) else {
+            return;
+        };
+        let Some(selection) = self.plain_selection(cx) else { return };
+        let Some(wrap) = markdown::surround(&self.input.read(cx).value(), selection, typed) else { return };
+        self.apply_wrap(wrap, window, cx);
+        cx.stop_propagation();
     }
 
     fn apply_edit(&mut self, edit: markdown::Edit, window: &mut Window, cx: &mut Context<Self>) {
@@ -1373,6 +1522,9 @@ impl Composer {
                 Suggestion::Link(_) => "Pull requests and issues",
                 Suggestion::Command(_) | Suggestion::Builtin(_) => "Commands",
                 Suggestion::Language(_) => "Languages",
+                Suggestion::Project { .. } => "Projects",
+                Suggestion::Model { .. } => "Models",
+                Suggestion::Machine { .. } => "Machines",
             };
             if completion.trigger.kind == TriggerKind::Mention && previous_section != Some(section) {
                 list = list.child(
@@ -1513,6 +1665,18 @@ impl Composer {
                 .child(Icon::new(Lucide::Orbit).xsmall().text_color(muted))
                 .child(div().flex_none().font_family(theme.mono_font_family.clone()).child(format!("/{}", builtin.name())))
                 .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(builtin.description(self.compaction(cx)))),
+            Suggestion::Project { name, path } => row
+                .child(Icon::new(Lucide::FolderGit2).xsmall().text_color(muted))
+                .child(div().flex_none().child(name.clone()))
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(path.clone())),
+            Suggestion::Model { name, agent, .. } => row
+                .child(Icon::new(Lucide::Bot).xsmall().text_color(muted))
+                .child(div().flex_none().child(name.clone()))
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(agent.clone())),
+            Suggestion::Machine { name, detail, .. } => row
+                .child(Icon::new(Lucide::Server).xsmall().text_color(muted))
+                .child(div().flex_none().child(name.clone()))
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(detail.clone())),
         }
     }
 
@@ -1593,7 +1757,13 @@ impl Composer {
             });
             // Pictures are tiles; click one to see it whole.
             if let Some(image) = self.thumbnails.get(&hash) {
-                row = row.child(image_tile(&hash, &attachment.name, attachment.size, image.clone(), remove, &theme));
+                let annotate = cx.listener({
+                    let hash = hash.clone();
+                    move |this: &mut Self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>| {
+                        this.annotate(hash.clone(), window, cx)
+                    }
+                });
+                row = row.child(image_tile(&hash, &attachment.name, attachment.size, image.clone(), remove, annotate, &theme));
                 continue;
             }
             let kind = attach::context_kind(&attachment.mime);
@@ -1619,6 +1789,10 @@ impl Composer {
                 .on_remove(remove);
             if let Some(kind) = kind {
                 chip = chip.tooltip(kind.tooltip());
+            }
+            // A citation leads back to the reply it quotes.
+            if let Some((_, item)) = attach::citation_target(&attachment.mime) {
+                chip = chip.on_click(cx.listener(move |_, _, _, cx| cx.emit(ComposerEvent::RevealItem(item))));
             }
             if self.pasted.contains_key(&hash) {
                 let hash = hash.clone();
@@ -1755,6 +1929,7 @@ fn image_tile(
     size: u64,
     image: Arc<Image>,
     remove: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    annotate: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     theme: &gpui_kit::component::Theme,
 ) -> AnyElement {
     let title: SharedString = format!("{name} · {}", attach::size_label(size)).into();
@@ -1773,6 +1948,20 @@ fn image_tile(
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx))
         .on_click(move |_, window, cx| show_image(zoom.0.clone(), zoom.1.clone(), window, cx))
         .child(img(image).size_full().object_fit(ObjectFit::Cover))
+        .child(
+            div().absolute().bottom_1().right_1().child(
+                Button::new(SharedString::from(format!("att-annotate-{hash}")))
+                    .xsmall()
+                    .icon(Lucide::Pencil)
+                    .rounded(ButtonRounded::Size(px(999.)))
+                    .tooltip("Mark up: draw, arrows and text on it before sending")
+                    .accessibility_label(format!("Mark up {name}"))
+                    .on_click(move |event, window, cx| {
+                        cx.stop_propagation();
+                        annotate(event, window, cx)
+                    }),
+            ),
+        )
         .child(
             div().absolute().top_1().right_1().child(
                 Button::new(SharedString::from(format!("att-remove-{hash}")))
@@ -1819,6 +2008,15 @@ fn char_end(s: &str, p: usize) -> usize {
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_placeholder(window, cx);
+        self.sync_looks(cx);
+        // The field reads the way the block being written does (Arabic,
+        // Hebrew: from the right).
+        let rtl = {
+            let input = self.input.read(cx);
+            let text = input.value();
+            text.chars().any(|c| c > '\u{058F}')
+                && markdown::direction_at(&text, input.cursor()) == markdown::Direction::Rtl
+        };
         let theme = cx.theme().clone();
         let blocker = self.blocker(cx);
         let token_muted = theme.muted_foreground;
@@ -1853,6 +2051,11 @@ impl Render for Composer {
             .child(
                 Textarea::new(&self.input)
                     .appearance(false)
+                    .when(rtl, |t| t.text_right())
+                    .context_menu({
+                        let this = this.clone();
+                        move |menu, _, cx| Composer::spelling_menu(&this, menu, cx)
+                    })
                     .on_paste(move |item, window, cx| this.update(cx, |this, cx| this.paste(item, window, cx)).unwrap_or(false))
                     .token(move |token, _, _| {
                         let id = token.token().id();
@@ -1866,6 +2069,8 @@ impl Render for Composer {
                         }
                         let icon = if id.starts_with("skill:") {
                             Icon::new(Lucide::Sparkles)
+                        } else if id.starts_with("model:") {
+                            Icon::new(Lucide::Bot)
                         } else if id.ends_with('/') {
                             Icon::new(IconName::Folder)
                         } else {
@@ -1885,8 +2090,25 @@ impl Render for Composer {
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::Paperclip))
-                            .tooltip("Attach files… (or drop or paste them)")
-                            .on_click(cx.listener(|this, _, window, cx| this.attach_files(window, cx))),
+                            .tooltip("Attach files or a folder (or drop or paste them)")
+                            .dropdown_menu({
+                                let this = cx.weak_entity();
+                                move |menu, _, _| {
+                                    let (files, folder) = (this.clone(), this.clone());
+                                    menu.item(PopupMenuItem::new("Files…").icon(Icon::new(IconName::File)).on_click(
+                                        move |_, window, cx| {
+                                            let _ = files.update(cx, |this, cx| this.attach_files(window, cx));
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("Folder…").icon(Icon::new(IconName::Folder)).on_click(
+                                        move |_, window, cx| {
+                                            let _ = folder.update(cx, |this, cx| this.attach_folder(window, cx));
+                                        },
+                                    ))
+                                    .separator()
+                                    .item(PopupMenuItem::label("A folder goes in as its path; nothing is uploaded."))
+                                }
+                            }),
                     )
                     .children(self.render_plan_toggle(cx))
                     .children(self.render_stash_button(cx))
@@ -1928,6 +2150,13 @@ impl Render for Composer {
             .on_action(cx.listener(Self::on_stash))
             .on_action(cx.listener(Self::on_send_and_new_thread))
             .on_action(cx.listener(Self::on_cycle_access))
+            .on_action(cx.listener(Self::on_toggle_bold))
+            .on_action(cx.listener(Self::on_toggle_italic))
+            .on_action(cx.listener(Self::on_toggle_strike))
+            .on_action(cx.listener(Self::on_toggle_code))
+            .capture_key_down(cx.listener(Self::on_key_down_capture))
+            .on_action(cx.listener(Self::on_replace_misspelling))
+            .on_action(cx.listener(Self::on_learn_spelling))
             // The primary button shows what a click does with the modifier
             // held, so it redraws when the modifier changes.
             .on_modifiers_changed(cx.listener(|_, _: &ModifiersChangedEvent, _, cx| cx.notify()))

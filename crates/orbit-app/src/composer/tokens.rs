@@ -44,6 +44,29 @@ pub(super) fn with_mention_chips(content: &InputContent) -> (InputContent, Vec<S
     (next, added)
 }
 
+/// A model mention's chip (`model:claude/opus`), labelled with its slug.
+pub(super) fn model_chip(text: &str) -> InlineToken {
+    let label = super::menu::model_mention_parts(text).map_or(text, |(_, slug)| slug).to_owned();
+    InlineToken::new(text.to_owned(), text.to_owned()).with_label(label)
+}
+
+/// `content` with every `model:<instance>/<slug>` outside a chip made a
+/// chip (`menu::model_mention_ranges`).
+pub(super) fn with_model_chips(content: &InputContent) -> InputContent {
+    let text = content.text().to_string();
+    let mut next = content.clone();
+    for range in super::menu::model_mention_ranges(&text) {
+        let overlaps = next.tokens().iter().any(|t| t.range().start < range.end && range.start < t.range().end);
+        if overlaps {
+            continue;
+        }
+        if let Ok(with) = next.clone().with_token(range.clone(), model_chip(&text[range])) {
+            next = with;
+        }
+    }
+    next
+}
+
 /// Whether a host search for `path` found it exactly.
 pub(super) fn found(path: &str, matches: &[FileMatch]) -> bool {
     let wanted = path.trim_end_matches('/');
@@ -56,7 +79,8 @@ impl Composer {
     pub(super) fn chip_pasted_mentions(&mut self, cx: &mut Context<Self>) {
         let content = self.input.read(cx).content();
         let (next, added) = with_mention_chips(&content);
-        if added.is_empty() {
+        let next = with_model_chips(&next);
+        if added.is_empty() && next.tokens().len() == content.tokens().len() {
             return;
         }
         let _ = self.input.update(cx, |input, cx| input.set_tokens(next, cx));
@@ -106,7 +130,7 @@ impl Composer {
 
 #[cfg(test)]
 mod tests {
-    use super::{MISSING, chip, found, with_mention_chips};
+    use super::{MISSING, chip, found, with_mention_chips, with_model_chips};
     use gpui_kit::component::input::InputContent;
     use orbit_proto::FileMatch;
 
@@ -120,6 +144,14 @@ mod tests {
         let (again, added) = with_mention_chips(&content);
         assert!(added.is_empty());
         assert_eq!(again.tokens().len(), 2);
+    }
+
+    #[test]
+    fn model_mentions_become_chips_once() {
+        let content = with_model_chips(&InputContent::new("Hand this to model:codex/gpt-5.5."));
+        assert_eq!(content.tokens().len(), 1);
+        assert_eq!(content.tokens()[0].token().label(), "gpt-5.5");
+        assert_eq!(with_model_chips(&content).tokens().len(), 1);
     }
 
     #[test]

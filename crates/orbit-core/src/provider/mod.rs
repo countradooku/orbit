@@ -358,6 +358,9 @@ pub enum AgentEvent {
     /// subagent the task call `task` started (Claude Code's subagents ask
     /// through their parent): the parent's request card names it.
     RequestFrom { provider_ref: String, task: String },
+    /// The goal the agent works toward across turns (`/goal`) changed;
+    /// `None`: there is none now. Shown above the composer.
+    Goal(Option<Goal>),
 }
 
 /// The engine's handle on one running session.

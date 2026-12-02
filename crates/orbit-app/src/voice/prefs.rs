@@ -34,6 +34,66 @@ pub struct VoicePrefs {
     /// The input used when `microphone` isn't connected (a headset left at
     /// the office); empty falls back to the system default.
     pub backup_microphone: String,
+    /// A model tidies the transcript before it goes in (Settings › Voice).
+    /// Off by default: the words leave this computer for the host's text
+    /// generation model.
+    pub llm_cleanup: bool,
+    /// Vocabulary for one project (by its folder), set in its settings: its
+    /// entries win over `vocabulary`, 100 in all.
+    pub project_vocabulary: Vec<ProjectVocabulary>,
+    /// What turns speech into text (Settings › Voice).
+    pub engine: Engine,
+}
+
+/// What transcribes dictation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// Whisper, in this app.
+    #[default]
+    Whisper,
+    /// The system's own recognizer, on the device only: Apple Speech on
+    /// macOS. No model to download.
+    System,
+}
+
+impl Engine {
+    /// Whether this computer has it.
+    pub fn available(self) -> bool {
+        match self {
+            Engine::Whisper => true,
+            Engine::System => cfg!(target_os = "macos"),
+        }
+    }
+}
+
+/// A project's own dictation vocabulary, written as `vocabulary` is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectVocabulary {
+    /// The project's folder.
+    pub project: String,
+    pub text: String,
+}
+
+impl VoicePrefs {
+    /// The vocabulary written for the project in `folder`.
+    pub fn project_vocabulary(&self, folder: &str) -> &str {
+        self.project_vocabulary.iter().find(|v| v.project == folder).map_or("", |v| v.text.as_str())
+    }
+
+    #[cfg(test)]
+    fn project_vocabulary_len(&self) -> usize {
+        self.project_vocabulary.len()
+    }
+
+    /// Sets it; empty text removes the entry.
+    pub fn set_project_vocabulary(&mut self, folder: &str, text: String) {
+        self.project_vocabulary.retain(|v| v.project != folder);
+        if !text.trim().is_empty() {
+            self.project_vocabulary.push(ProjectVocabulary { project: folder.to_owned(), text });
+        }
+    }
 }
 
 impl Default for VoicePrefs {
@@ -53,6 +113,9 @@ impl Default for VoicePrefs {
             silence_timeout: 30,
             gpu: true,
             unload_minutes: 5,
+            llm_cleanup: false,
+            project_vocabulary: Vec::new(),
+            engine: Engine::Whisper,
         }
     }
 }
@@ -62,11 +125,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_project_keeps_its_own_vocabulary() {
+        let mut prefs = VoicePrefs::default();
+        prefs.set_project_vocabulary("/code/api", "Sockudo".into());
+        prefs.set_project_vocabulary("/code/web", "Remix".into());
+        assert_eq!(prefs.project_vocabulary("/code/api"), "Sockudo");
+        prefs.set_project_vocabulary("/code/api", "  ".into());
+        assert_eq!((prefs.project_vocabulary("/code/api"), prefs.project_vocabulary_len()), ("", 1), "emptied: gone");
+    }
+
+    #[test]
     fn missing_fields_take_defaults() {
         let prefs: VoicePrefs = sonic_rs::from_str(r#"{"model":"tiny.en","mode":"hold"}"#).unwrap();
         assert_eq!(prefs.model, "tiny.en");
         assert_eq!(prefs.mode, Mode::Hold);
         assert_eq!(prefs.silence_timeout, 30);
         assert!(prefs.live_preview);
+        assert_eq!(prefs.engine, Engine::Whisper, "Whisper unless chosen");
+        let apple: VoicePrefs = sonic_rs::from_str(r#"{"engine":"system"}"#).unwrap();
+        assert_eq!(apple.engine, Engine::System);
+        assert!(Engine::Whisper.available());
     }
 }

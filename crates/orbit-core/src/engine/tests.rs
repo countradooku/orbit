@@ -136,6 +136,13 @@ fn fake_launcher() -> Launcher {
                                     finish(&emit);
                                 }
                             }
+                            t if t.starts_with("goal ") => {
+                                let objective = t["goal ".len()..].to_owned();
+                                let goal = Goal { objective, tokens_used: 1_200, ..Default::default() };
+                                emit(AgentEvent::Goal((goal.objective != "clear").then_some(goal)));
+                                emit(AgentEvent::BlockDone { block: block.clone(), kind: BlockKind::Text, text: "on it".into() });
+                                finish(&emit);
+                            }
                             "compact" => {
                                 emit(AgentEvent::Compacting(true));
                                 emit(AgentEvent::Compacting(false));
@@ -1217,6 +1224,22 @@ fn a_clear_can_be_taken_back_until_the_next_message() {
 }
 
 #[test]
+fn the_agents_goal_is_live_state_of_the_thread() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "goal all tests pass");
+    let goal = |h: &Harness| h.live.get(&id).and_then(|l| l.goal.clone());
+    h.wait("the goal shows", |h| goal(h).is_some_and(|g| g.objective == "all tests pass" && g.tokens_used == 1_200));
+    // A fresh client gets it in its snapshot.
+    let snapshot = h.engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap();
+    let live = snapshot.live.iter().find(|(t, _)| *t == id).map(|(_, l)| l.goal.clone());
+    assert_eq!(live.flatten().map(|g| g.objective), Some("all tests pass".to_owned()));
+    h.wait("the turn ends", |h| h.thread(id).status == ThreadStatus::Idle);
+    h.send(id, "goal clear");
+    h.wait("the goal is gone", |h| goal(h).is_none() && h.thread(id).turns == 2);
+}
+
+#[test]
 fn restarting_the_agent_keeps_the_conversation_and_resumes_it() {
     let specs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let dir = tempfile::tempdir().unwrap();
@@ -1336,7 +1359,7 @@ fn drafts_persist_across_restarts_and_go_with_their_thread() {
 }
 
 #[test]
-fn the_stash_keeps_the_newest_prompts_with_their_attachments_across_restarts() {
+fn the_stash_keeps_prompts_with_their_attachments_across_restarts_and_refuses_when_full() {
     let dir = tempfile::tempdir().unwrap();
     let stashed = |h: &Harness| -> Vec<(u64, Draft)> {
         let snapshot = h.engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap();
@@ -1359,27 +1382,30 @@ fn the_stash_keeps_the_newest_prompts_with_their_attachments_across_restarts() {
         };
         let first = Draft { text: "Idea 1".into(), attachments: vec![blob.clone()], updated_ms: 0 };
         h.call(Command::SaveDraft { target: DraftTarget::Stash(1), draft: first });
-        for n in 2..=(MAX_STASHED as u64 + 1) {
+        for n in 2..=(MAX_STASHED as u64) {
             let draft = Draft { text: format!("Idea {n}"), ..Default::default() };
             h.call(Command::SaveDraft { target: DraftTarget::Stash(n), draft });
         }
+        // Full: one more is refused, and nothing already stashed goes.
+        let more = Draft { text: "One too many".into(), ..Default::default() };
+        let refused = h.engine.call(Command::SaveDraft { target: DraftTarget::Stash(1_000), draft: more }).recv().unwrap();
+        assert!(refused.is_err_and(|e| e.contains("full")), "a full stash says so");
         let kept = stashed(&h);
-        assert_eq!(kept.len(), MAX_STASHED, "the oldest goes once the stash is full");
-        assert_eq!(kept[0].0, 2);
-        assert_eq!(kept.last().unwrap().1.text, format!("Idea {}", MAX_STASHED + 1));
-        // Stashing the first again (with its attachment) keeps it now.
-        let again = Draft { text: "Idea 1".into(), attachments: vec![blob], updated_ms: 0 };
-        h.call(Command::SaveDraft { target: DraftTarget::Stash(100), draft: again });
-        // Restoring an entry takes it out of the stash.
+        assert_eq!(kept.len(), MAX_STASHED);
+        assert_eq!(kept[0].0, 1, "the oldest stays");
+        // An entry already stashed can still change.
+        h.call(Command::SaveDraft { target: DraftTarget::Stash(2), draft: Draft { text: "Idea 2, edited".into(), ..Default::default() } });
+        // Restoring an entry takes it out of the stash, which makes room.
         h.call(Command::SaveDraft { target: DraftTarget::Stash(5), draft: Draft::default() });
+        h.call(Command::SaveDraft { target: DraftTarget::Stash(1_000), draft: Draft { text: "Now it fits".into(), ..Default::default() } });
         h.engine.shutdown();
     }
     let h = Harness::open(dir.path().to_owned());
     let kept = stashed(&h);
-    assert_eq!(kept.len(), MAX_STASHED - 1);
+    assert_eq!(kept.len(), MAX_STASHED);
     assert!(!kept.iter().any(|(id, _)| *id == 5));
-    let (_, last) = kept.last().unwrap();
-    assert_eq!(last.attachments.len(), 1, "stashed attachments come back with the prompt");
+    assert_eq!(kept[0].1.attachments.len(), 1, "stashed attachments come back with the prompt");
+    assert_eq!(kept.last().unwrap().1.text, "Now it fits");
 }
 
 #[test]

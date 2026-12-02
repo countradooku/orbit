@@ -17,6 +17,7 @@
 //! between your messages.
 
 mod approvals;
+mod cite;
 mod attachments;
 mod banners;
 pub(crate) mod browser;
@@ -1178,6 +1179,10 @@ impl ThreadView {
                 self.stop(window, cx);
                 return;
             }
+            ComposerEvent::RevealItem(item) => {
+                self.reveal_item(*item, cx);
+                return;
+            }
             ComposerEvent::ConfigChanged(config) => Command::UpdateThread {
                 id: self.id,
                 patch: ThreadPatch { config: Some(config.clone()), ..Default::default() },
@@ -1259,6 +1264,44 @@ impl ThreadView {
             selected
         };
         Composer::append_to_draft(&self.composer, &transcript::quote(&text), window, cx);
+    }
+
+    /// Cites the selected part of a reply (or all of it) into the composer
+    /// as a quote chip, with a comment the user writes first; the chip
+    /// leads back here.
+    pub(crate) fn cite_reply(&mut self, item: ItemId, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.markdown.get(&item).map(|md| md.read(cx).selected_text()).unwrap_or_default();
+        let quote = if selected.trim().is_empty() {
+            match self.app.read(cx).state().timeline(self.id).and_then(|t| t.get(item)).map(|i| &i.body) {
+                Some(ItemBody::Assistant { text }) => text.clone(),
+                _ => return,
+            }
+        } else {
+            selected
+        };
+        cite::open(self.id, item, quote, self.composer.clone(), window, cx);
+    }
+
+    /// A sent message's Copy prompt link (with this thread's project, agent
+    /// and model when `with_context`).
+    pub(crate) fn copy_prompt_link(&mut self, item: ItemId, with_context: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.app.read(cx).state();
+        let Some(ItemBody::User(message)) = state.timeline(self.id).and_then(|t| t.get(item)).map(|i| &i.body) else { return };
+        let Some(thread) = state.threads.get(&self.id) else { return };
+        let (text, thread, projects) = (message.text.clone(), thread.clone(), state.projects.clone());
+        crate::project::prompt_link::copy_message(&text, &thread, &projects, with_context, window, cx);
+    }
+
+    /// Scrolls the timeline to `item` (a citation's reply), opening the
+    /// fold it is hidden in.
+    pub(crate) fn reveal_item(&mut self, item: ItemId, cx: &mut Context<Self>) {
+        if let Some(key) = self.folded.get(&item).copied() {
+            self.folds.insert(key);
+            self.rebuild(false, cx);
+        }
+        let Some(&row) = self.item_row.get(&item) else { return };
+        self.scroller.update(cx, |s, cx| s.scroll_to_item(row, cx));
+        cx.notify();
     }
 
     /// A new thread with the history up to `item`, opened when ready: the

@@ -334,11 +334,39 @@ pub(super) fn composer(cx: &App) -> SettingPage {
                 .default_value(true),
             )
             .description(
-                "Lists continue on a new line and nest with Tab, Backspace after a marker removes it, a code fence \
-                 offers languages and closes itself, and code keeps its indent. The message stays Markdown, as the \
-                 agent reads it. Off, the composer is a plain text box.",
+                "The message is drawn as rich text: headings and bold are bold, code is tinted, and the Markdown \
+                 markers stay visible but quiet, quieter away from the caret. Lists continue on a new line and nest \
+                 with Tab, Backspace after a marker removes it, a code fence offers languages and closes itself, \
+                 Mod+B, Mod+I, Mod+Shift+S and Mod+E style the selection, and typing a bracket or quote over it wraps \
+                 it. The message stays Markdown, as the agent reads it. Off, the composer is a plain text box.",
             )
-            .keywords(["markdown", "rich text", "lists", "bullets", "code block", "fence", "formatting"]),
+            .keywords(["markdown", "rich text", "lists", "bullets", "code block", "fence", "formatting", "bold", "italic"]),
+            SettingItem::new(
+                "Check spelling",
+                SettingField::switch(
+                    |cx| crate::prefs::get(cx).spell_check,
+                    |v, cx| crate::prefs::update(cx, |p| p.spell_check = v),
+                )
+                .default_value(true),
+            )
+            .description(
+                "Underlines misspelt words in the composer, in the system's languages; right-click one for \
+                 suggestions or Learn Spelling. Code, links, paths and chips are left alone.",
+            )
+            .keywords(["spelling", "spell check", "dictionary", "typo", "language"]),
+            SettingItem::new(
+                "Skills in the / menu",
+                SettingField::switch(
+                    |cx| crate::prefs::get(cx).skills_in_slash_menu,
+                    |v, cx| crate::prefs::update(cx, |p| p.skills_in_slash_menu = v),
+                )
+                .default_value(true),
+            )
+            .description(
+                "The / menu lists the agent's skills beside its commands. Off, skills are listed only under $, and \
+                 / keeps to commands.",
+            )
+            .keywords(["skills", "slash", "commands", "$", "menu"]),
             SettingItem::new(
                 "Suggest the next prompt",
                 SettingField::switch(

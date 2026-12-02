@@ -158,6 +158,7 @@ fn sig(e: &AgentEvent) -> String {
         AgentEvent::TitleChanged(t) => format!("Title {t}"),
         AgentEvent::Exited { error } => format!("Exited {error:?}"),
         AgentEvent::RequestFrom { provider_ref, task } => format!("RequestFrom {provider_ref} {task}"),
+        AgentEvent::Goal(goal) => format!("Goal {:?}", goal.as_ref().map(|g| (&g.objective, g.status, g.checks))),
     }
 }
 
@@ -337,11 +338,13 @@ fn a_steer_that_misses_the_turn_runs_as_the_next_turn() {
     let r = replay("steer.jsonl", REAL_CWD);
     let s: Vec<String> = filtered(&r).into_iter().filter(|l| !l.starts_with("Quota")).collect();
     assert_eq!(s[2], "TurnStarted Some(\"29932a0b-17bb-4d46-8b7c-43ffd832a901\")");
-    assert!(s[3].starts_with("Delta Text msg_011ChNhW88z46Wqg8Eyh6Rxz:0 x27 \"one\\ntwo"), "{}", s[3]);
-    assert!(s[4].ends_with("thirty-nine\\nforty\""), "{}", s[4]);
+    // The init that starts the turn says which commands are skills.
+    assert_eq!(s[3], "Catalog models=14 commands=4");
+    assert!(s[4].starts_with("Delta Text msg_011ChNhW88z46Wqg8Eyh6Rxz:0 x27 \"one\\ntwo"), "{}", s[4]);
+    assert!(s[5].ends_with("thirty-nine\\nforty\""), "{}", s[5]);
     // The steer was queued (`priority: next`), but the turn had no tool
     // boundary, so the CLI ran it as its own turn right after.
-    assert_eq!(&s[5..], [
+    assert_eq!(&s[6..], [
         "Catalog models=14 commands=4",
         "Checkpoint 25d34f34-eb17-454c-9102-720520986a4b",
         "TurnFinished Completed cost=784 ctx=61231 window=1000000 in=2 out=193 cr=60630 cw=406",

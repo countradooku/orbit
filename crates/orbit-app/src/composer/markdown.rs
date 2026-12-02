@@ -11,6 +11,9 @@
 //!   inserts spaces, and Backspace at the start of the first line unwraps
 //!   the block (the fences go, the code stays).
 //! * **Backspace after a marker** removes the marker (or outdents).
+//! * **Formatting keys and wrapping.** Mod+B, Mod+I, Mod+Shift+S and Mod+E
+//!   toggle bold, italic, strike and code on the selection; typing a
+//!   bracket, quote or emphasis marker over a selection wraps it.
 //!
 //! Pure text logic: each helper looks at the caret's line (and, for code
 //! blocks, counts fence lines above it), so it costs one pass over the text
@@ -280,9 +283,454 @@ pub fn fence_for(line: &str, language: &str, line_start: usize) -> Edit {
     Edit { range: line_start..line_start + line.len(), text, caret }
 }
 
+/// How a stretch of the source looks in the field (`looks`): styled like
+/// what it means, with its Markdown markers drawn quietly, and quieter still
+/// away from the caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Heading,
+    Bold,
+    Italic,
+    Strike,
+    /// An inline code span or a code block's lines.
+    Code,
+    Quote,
+    /// A link's text.
+    Link,
+    /// A marker (`**`, `# `, a fence, a link's address) in the span the
+    /// caret is in.
+    Marker,
+    /// A marker away from the caret: dimmed further.
+    FarMarker,
+}
+
+/// A span's markers and the text they style.
+struct Styled {
+    whole: Range<usize>,
+    content: Range<usize>,
+    look: Look,
+    markers: Vec<Range<usize>>,
+}
+
+/// The closing `marker` for an opening one at `from` on `line` (offsets in
+/// the line): not right after the opening, not after a space.
+fn closing(line: &str, from: usize, marker: &str) -> Option<usize> {
+    let mut at = from;
+    while let Some(found) = line[at..].find(marker) {
+        let close = at + found;
+        let after_space = line[..close].ends_with(char::is_whitespace);
+        if close > from && !after_space {
+            return Some(close);
+        }
+        at = close + marker.len();
+    }
+    None
+}
+
+/// The inline spans of one line (`offset`: where the line starts).
+fn inline_spans(line: &str, offset: usize, out: &mut Vec<Styled>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &line[i..];
+        let span = |open: usize, close: usize, close_len: usize, look| Styled {
+            whole: offset + i..offset + close + close_len,
+            content: offset + i + open..offset + close,
+            look,
+            markers: vec![offset + i..offset + i + open, offset + close..offset + close + close_len],
+        };
+        let found = if rest.starts_with('`') {
+            line[i + 1..].find('`').map(|j| span(1, i + 1 + j, 1, Look::Code))
+        } else if rest.starts_with("**") || rest.starts_with("__") || rest.starts_with("~~") {
+            let marker = &rest[..2];
+            let look = if marker == "~~" { Look::Strike } else { Look::Bold };
+            let word_start = !(marker == "__" && line[..i].ends_with(char::is_alphanumeric));
+            let opens = word_start && !rest[2..].starts_with(char::is_whitespace);
+            opens.then(|| closing(line, i + 2, marker)).flatten().map(|close| span(2, close, 2, look))
+        } else if rest.starts_with('*') || rest.starts_with('_') {
+            let marker = &rest[..1];
+            // `snake_case` is a word, not emphasis.
+            let word_start = !(marker == "_" && line[..i].ends_with(char::is_alphanumeric));
+            let opens = word_start && !rest[1..].starts_with(char::is_whitespace) && !rest[1..].starts_with(marker);
+            opens.then(|| closing(line, i + 1, marker)).flatten().map(|close| span(1, close, 1, Look::Italic))
+        } else if rest.starts_with('[') {
+            rest.find("](").and_then(|mid| {
+                let close = rest[mid..].find(')')? + mid;
+                (mid > 1).then(|| Styled {
+                    whole: offset + i..offset + i + close + 1,
+                    content: offset + i + 1..offset + i + mid,
+                    look: Look::Link,
+                    markers: vec![offset + i..offset + i + 1, offset + i + mid..offset + i + close + 1],
+                })
+            })
+        } else {
+            None
+        };
+        match found {
+            Some(styled) => {
+                i = styled.whole.end - offset;
+                out.push(styled);
+            }
+            None => i += rest.chars().next().map_or(1, char::len_utf8),
+        }
+    }
+}
+
+/// How the source should look: each styled stretch, as byte ranges, with
+/// the markers of the span holding `caret` kept clearer than the rest.
+/// Pure and one pass over the text.
+pub fn looks(text: &str, caret: usize) -> Vec<(Range<usize>, Look)> {
+    let mut spans = Vec::new();
+    let mut in_code = false;
+    let mut offset = 0;
+    for line in text.split('\n') {
+        let end = offset + line.len();
+        if is_fence(line) {
+            let fence = offset..end;
+            spans.push(Styled { whole: fence.clone(), content: end..end, look: Look::Code, markers: vec![fence] });
+            in_code = !in_code;
+        } else if in_code {
+            if !line.is_empty() {
+                spans.push(Styled { whole: offset..end, content: offset..end, look: Look::Code, markers: Vec::new() });
+            }
+        } else {
+            let body = line.trim_start();
+            let indent = line.len() - body.len();
+            let hashes = body.chars().take_while(|&c| c == '#').count();
+            if (1..=6).contains(&hashes) && body[hashes..].starts_with(' ') {
+                let marker = offset + indent..offset + indent + hashes + 1;
+                spans.push(Styled { whole: offset..end, content: marker.end..end, look: Look::Heading, markers: vec![marker] });
+            } else if let Some(quoted) = body.strip_prefix('>') {
+                let marker_len = 1 + (quoted.starts_with(' ') as usize);
+                let marker = offset + indent..offset + indent + marker_len;
+                spans.push(Styled { whole: offset..end, content: marker.end..end, look: Look::Quote, markers: vec![marker] });
+            }
+            inline_spans(line, offset, &mut spans);
+        }
+        offset = end + 1;
+    }
+    let mut out = Vec::new();
+    for span in spans {
+        if !span.content.is_empty() {
+            out.push((span.content.clone(), span.look));
+        }
+        let near = span.whole.start <= caret && caret <= span.whole.end;
+        for marker in span.markers.into_iter().filter(|m| !m.is_empty()) {
+            out.push((marker, if near { Look::Marker } else { Look::FarMarker }));
+        }
+    }
+    out
+}
+
+/// Which way a block of text reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Ltr,
+    Rtl,
+}
+
+/// Whether `c` is a letter of a right-to-left script (Hebrew, Arabic,
+/// Syriac, Thaana, N'Ko and their presentation forms).
+fn is_rtl(c: char) -> bool {
+    matches!(c, '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}' | '\u{10800}'..='\u{10FFF}' | '\u{1E800}'..='\u{1EFFF}')
+}
+
+/// The direction of the first letter in `text` that has one; code spans
+/// and chips don't count.
+fn first_strong(text: &str) -> Option<Direction> {
+    let mut in_code = false;
+    for c in text.chars() {
+        if c == '`' {
+            in_code = !in_code;
+        } else if !in_code && is_rtl(c) {
+            return Some(Direction::Rtl);
+        } else if !in_code && c.is_alphabetic() {
+            return Some(Direction::Ltr);
+        }
+    }
+    None
+}
+
+/// The direction of each block of `text` (a run of lines between blank
+/// lines), as T3 Code sets it: by the block's first strong letter; a block
+/// without letters yet continues the one above (a new line after Arabic
+/// starts on the right); code blocks stay left to right. Byte ranges.
+pub fn block_directions(text: &str) -> Vec<(Range<usize>, Direction)> {
+    let mut out = Vec::new();
+    let mut previous = Direction::Ltr;
+    let mut offset = 0;
+    let mut block_start: Option<usize> = None;
+    let mut in_code = false;
+    let mut code_start = 0;
+    let lines: Vec<&str> = text.split('\n').collect();
+    let flush = |start: usize, end: usize, out: &mut Vec<(Range<usize>, Direction)>, previous: &mut Direction| {
+        let dir = first_strong(&text[start..end]).unwrap_or(*previous);
+        out.push((start..end, dir));
+        *previous = dir;
+    };
+    for line in lines {
+        let end = offset + line.len();
+        if is_fence(line) {
+            if let Some(start) = block_start.take() {
+                flush(start, offset.saturating_sub(1).max(start), &mut out, &mut previous);
+            }
+            if in_code {
+                out.push((code_start..end, Direction::Ltr));
+            } else {
+                code_start = offset;
+            }
+            in_code = !in_code;
+        } else if !in_code {
+            if line.trim().is_empty() {
+                if let Some(start) = block_start.take() {
+                    flush(start, offset.saturating_sub(1).max(start), &mut out, &mut previous);
+                }
+            } else if block_start.is_none() {
+                block_start = Some(offset);
+            }
+        }
+        offset = end + 1;
+    }
+    if in_code {
+        out.push((code_start..text.len(), Direction::Ltr));
+    } else if let Some(start) = block_start {
+        flush(start, text.len(), &mut out, &mut previous);
+    }
+    out
+}
+
+/// The direction of the block the caret is in (or ends): the field reads
+/// that way while it is being written.
+pub fn direction_at(text: &str, caret: usize) -> Direction {
+    let blocks = block_directions(text);
+    blocks
+        .iter()
+        .find(|(r, _)| r.start <= caret && caret <= r.end)
+        .or_else(|| blocks.iter().rev().find(|(r, _)| r.end <= caret))
+        .map_or(Direction::Ltr, |(_, d)| *d)
+}
+
+/// A change that leaves a range selected: replace `range` with `text`,
+/// then select `select` (byte offsets in the new text).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wrap {
+    pub range: Range<usize>,
+    pub text: String,
+    pub select: Range<usize>,
+}
+
+/// Inline styles the formatting keys toggle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// Mod+B: `**bold**`.
+    Bold,
+    /// Mod+I: `*italic*`.
+    Italic,
+    /// Mod+Shift+S: `~~strike~~`.
+    Strike,
+    /// Mod+E: `` `code` ``.
+    Code,
+}
+
+impl Mark {
+    pub fn marker(self) -> &'static str {
+        match self {
+            Mark::Bold => "**",
+            Mark::Italic => "*",
+            Mark::Strike => "~~",
+            Mark::Code => "`",
+        }
+    }
+}
+
+/// How many `c` end `s`.
+fn run_end(s: &str, c: char) -> usize {
+    s.chars().rev().take_while(|&x| x == c).count()
+}
+
+/// How many `c` start `s`.
+fn run_start(s: &str, c: char) -> usize {
+    s.chars().take_while(|&x| x == c).count()
+}
+
+/// Whether a run of `n` marker characters holds `marker` (for `*`, an odd
+/// run: `*a*` or `***a***`, not the bold `**a**`).
+fn run_holds(n: usize, marker: &str) -> bool {
+    match marker {
+        "*" => n % 2 == 1,
+        "**" => n >= 2,
+        _ => n >= marker.chars().count(),
+    }
+}
+
+/// Toggles `mark` on the selected text: markers around it (or just inside
+/// it) come off, else it is wrapped. The text stays selected. `None` when
+/// nothing is selected.
+pub fn toggle_mark(text: &str, selection: Range<usize>, mark: Mark) -> Option<Wrap> {
+    if selection.is_empty() || selection.end > text.len() {
+        return None;
+    }
+    let marker = mark.marker();
+    let m = marker.len();
+    let c = marker.chars().next()?;
+    let selected = &text[selection.clone()];
+    let (before, after) = (&text[..selection.start], &text[selection.end..]);
+    // `**word**` with `word` selected: the markers outside come off.
+    if run_holds(run_end(before, c), marker) && run_holds(run_start(after, c), marker) {
+        let range = selection.start - m..selection.end + m;
+        let start = range.start;
+        return Some(Wrap { range, text: selected.to_owned(), select: start..start + selected.len() });
+    }
+    // `**word**` selected whole: the markers inside come off.
+    if selected.len() > 2 * m && run_holds(run_start(selected, c), marker) && run_holds(run_end(selected, c), marker) {
+        let inner = &selected[m..selected.len() - m];
+        let start = selection.start;
+        return Some(Wrap { range: selection, text: inner.to_owned(), select: start..start + inner.len() });
+    }
+    Some(surround_with(selection, selected, marker, marker))
+}
+
+fn surround_with(selection: Range<usize>, selected: &str, open: &str, close: &str) -> Wrap {
+    let start = selection.start + open.len();
+    Wrap { range: selection, text: format!("{open}{selected}{close}"), select: start..start + selected.len() }
+}
+
+/// What typing `typed` over a selection closes with: brackets, quotes and
+/// emphasis markers wrap the selection instead of replacing it.
+pub fn closer(typed: char) -> Option<char> {
+    Some(match typed {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        '\'' | '"' | '`' | '*' | '_' => typed,
+        '“' => '”',
+        '«' => '»',
+        _ => return None,
+    })
+}
+
+/// Typing `typed` with `selection` selected: wraps the selection when
+/// `typed` opens a pair. The selection stays, inside the new pair.
+pub fn surround(text: &str, selection: Range<usize>, typed: char) -> Option<Wrap> {
+    if selection.is_empty() || selection.end > text.len() {
+        return None;
+    }
+    let close = closer(typed)?;
+    let selected = &text[selection.clone()];
+    Some(surround_with(selection, selected, &typed.to_string(), &close.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Applies `wrap` and shows the selection as `[` … `]`.
+    fn wrapped(text: &str, wrap: Wrap) -> String {
+        let mut out = String::new();
+        out.push_str(&text[..wrap.range.start]);
+        out.push_str(&wrap.text);
+        out.push_str(&text[wrap.range.end..]);
+        out.insert(wrap.select.end, '⟧');
+        out.insert(wrap.select.start, '⟦');
+        out
+    }
+
+    fn sel(text: &str, part: &str) -> Range<usize> {
+        let start = text.find(part).unwrap();
+        start..start + part.len()
+    }
+
+    /// The looks of `text` (caret at the end), as `look:text` strings.
+    fn shown(text: &str, caret: usize) -> Vec<String> {
+        looks(text, caret).into_iter().map(|(r, look)| format!("{look:?}:{}", &text[r])).collect()
+    }
+
+    #[test]
+    fn the_source_is_styled_and_markers_away_from_the_caret_dim() {
+        let text = "# Plan\nUse **bold**, *it*, ~~old~~ and `code`; see [docs](https://x).";
+        let far = shown(text, 0);
+        for expected in [
+            "Heading:Plan",
+            "Bold:bold",
+            "FarMarker:**",
+            "Italic:it",
+            "Strike:old",
+            "Code:code",
+            "Link:docs",
+            "FarMarker:](https://x)",
+        ] {
+            assert!(far.contains(&expected.to_owned()), "{expected} in {far:?}");
+        }
+        assert!(far.contains(&"Marker:# ".to_owned()), "the caret's heading keeps its marker clear");
+        let caret_in_bold = text.find("bold").unwrap() + 2;
+        let near = shown(text, caret_in_bold);
+        assert_eq!(near.iter().filter(|s| *s == "Marker:**").count(), 2, "{near:?}");
+        assert!(near.contains(&"FarMarker:# ".to_owned()));
+    }
+
+    #[test]
+    fn code_blocks_quotes_and_words_with_underscores() {
+        let text = "> quoted\n```rust\nlet **x** = 1;\n```\nsnake_case_name and _it_";
+        let s = shown(text, text.len());
+        assert!(s.contains(&"Quote:quoted".to_owned()));
+        assert!(s.contains(&"Code:let **x** = 1;".to_owned()), "code is code: {s:?}");
+        assert!(!s.contains(&"Bold:x".to_owned()), "no bold inside a code block");
+        assert!(s.contains(&"FarMarker:```rust".to_owned()));
+        assert!(!s.iter().any(|x| x == "Italic:case"), "snake_case is a word: {s:?}");
+        assert!(s.contains(&"Italic:it".to_owned()));
+        assert!(shown("2 * 3 * 4", 0).iter().all(|s| !s.starts_with("Italic")), "spaced stars are arithmetic");
+    }
+
+    #[test]
+    fn styling_a_long_message_is_quick() {
+        let text = "Some **bold** and `code` in a line.\n".repeat(2_000);
+        let start = std::time::Instant::now();
+        assert!(!looks(&text, 10).is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_millis(100));
+    }
+
+    #[test]
+    fn each_block_reads_the_way_its_first_letter_does() {
+        let text = "Fix the parser\n\nمرحبا بالعالم\n123\n\n```\nلا\n```\n\n`code` שלום";
+        let dirs: Vec<Direction> = block_directions(text).into_iter().map(|(_, d)| d).collect();
+        assert_eq!(dirs, vec![Direction::Ltr, Direction::Rtl, Direction::Ltr, Direction::Rtl]);
+        let arabic = text.find("مرحبا").unwrap();
+        assert_eq!(direction_at(text, arabic + 2), Direction::Rtl);
+        assert_eq!(direction_at(text, 3), Direction::Ltr);
+        // A block with no letters yet continues the one above.
+        let typing = "שלום\n\n12";
+        assert_eq!(direction_at(typing, typing.len()), Direction::Rtl);
+        assert_eq!(direction_at("", 0), Direction::Ltr);
+    }
+
+    #[test]
+    fn formatting_keys_wrap_and_unwrap_the_selection() {
+        let t = "make it bold now";
+        assert_eq!(wrapped(t, toggle_mark(t, sel(t, "bold"), Mark::Bold).unwrap()), "make it **⟦bold⟧** now");
+        let t = "make it **bold** now";
+        assert_eq!(wrapped(t, toggle_mark(t, sel(t, "bold"), Mark::Bold).unwrap()), "make it ⟦bold⟧ now", "off again");
+        assert_eq!(wrapped(t, toggle_mark(t, sel(t, "**bold**"), Mark::Bold).unwrap()), "make it ⟦bold⟧ now", "selected whole");
+        // Italic inside bold adds a star; it doesn't take one of bold's.
+        assert_eq!(wrapped(t, toggle_mark(t, sel(t, "bold"), Mark::Italic).unwrap()), "make it ***⟦bold⟧*** now");
+        let t = "an *idea*";
+        assert_eq!(wrapped(t, toggle_mark(t, sel(t, "idea"), Mark::Italic).unwrap()), "an ⟦idea⟧");
+        let t = "run cargo test";
+        assert_eq!(wrapped(t, toggle_mark(t, sel(t, "cargo test"), Mark::Code).unwrap()), "run `⟦cargo test⟧`");
+        assert_eq!(wrapped(t, toggle_mark(t, sel(t, "test"), Mark::Strike).unwrap()), "run cargo ~~⟦test⟧~~");
+        assert_eq!(toggle_mark(t, 3..3, Mark::Bold), None, "nothing selected: the key does what it does elsewhere");
+    }
+
+    #[test]
+    fn typing_a_bracket_or_quote_over_a_selection_wraps_it() {
+        let t = "see the docs";
+        assert_eq!(wrapped(t, surround(t, sel(t, "docs"), '(').unwrap()), "see the (⟦docs⟧)");
+        assert_eq!(wrapped(t, surround(t, sel(t, "docs"), '"').unwrap()), "see the \"⟦docs⟧\"");
+        assert_eq!(wrapped(t, surround(t, sel(t, "the docs"), '_').unwrap()), "see _⟦the docs⟧_");
+        assert_eq!(wrapped(t, surround(t, sel(t, "docs"), '“').unwrap()), "see the “⟦docs⟧”");
+        assert_eq!(surround(t, sel(t, "docs"), 'x'), None, "other keys replace the selection");
+        assert_eq!(surround(t, 4..4, '('), None);
+    }
 
     /// Applies `edit` and shows the caret as `|`.
     fn apply(text: &str, edit: Edit) -> String {

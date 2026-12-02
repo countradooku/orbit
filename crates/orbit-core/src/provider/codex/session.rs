@@ -903,6 +903,11 @@ impl Session {
                     match result {
                         Ok(raw) => {
                             let text = map::command_done(&command, raw);
+                            // A goal command's answer carries the goal as it is now.
+                            if let map::CodexCommand::Goal(action) = &command {
+                                let goal = if *action == map::GoalAction::Clear { None } else { map::goal(raw) };
+                                self.emit(AgentEvent::Goal(goal));
+                            }
                             self.emit(AgentEvent::Notice { level: NoticeLevel::Info, text });
                             self.finish_turn(conn, TurnOutcome::Completed, None);
                         }
@@ -969,6 +974,7 @@ impl Session {
             models: self.models.clone(),
             modes: self.modes.clone(),
             slash_commands: self.skills.iter().cloned().chain(map::commands()).collect(),
+            skills: self.skills.iter().map(|s| s.name.clone()).collect(),
             message: self.account_message.clone(),
             ..super::provider_info(super::resolve(self.spec.binary.as_deref()).as_deref())
         }));
@@ -1172,6 +1178,8 @@ impl Session {
                     self.emit(AgentEvent::Plan(map::plan(&update)));
                 }
             }
+            "thread/goal/updated" => self.emit(AgentEvent::Goal(map::goal(params))),
+            "thread/goal/cleared" => self.emit(AgentEvent::Goal(None)),
             "thread/tokenUsage/updated" => {
                 let Ok(n) = sonic_rs::from_str::<TokenUsageNotification>(params) else { return };
                 let prev = self.usage_total.replace(n.token_usage.total);

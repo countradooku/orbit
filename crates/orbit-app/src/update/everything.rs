@@ -79,6 +79,17 @@ fn pending(app: &Entity<AppState>, cx: &App) -> Vec<Pending> {
     out
 }
 
+/// The hosts this window reached whose `orbitd` is another version than
+/// this app, skipping what Later hid (the composer's update banners).
+pub fn hosts_behind(app: &Entity<AppState>, cx: &App) -> Vec<Pending> {
+    pending(app, cx).into_iter().filter(|p| matches!(p, Pending::Host { .. })).collect()
+}
+
+/// Later: hides `item` until a newer version is out.
+pub fn put_off(item: &Pending, cx: &mut App) {
+    hide(item.later_key(), cx);
+}
+
 fn row(app: &Entity<AppState>, item: Pending, cx: &App) -> AnyElement {
     let theme = cx.theme().clone();
     let key = item.later_key();

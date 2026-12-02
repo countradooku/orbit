@@ -26,7 +26,7 @@ use std::ops::Range;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
-use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
@@ -928,6 +928,20 @@ fn render_user(
                 })
                 .child(time_label(("user-time", id.0), id.created_ms(), now, theme))
                 .child(Clipboard::new(("copy-user", id.0)).value(text.clone()))
+                .child({
+                    let weak = weak.clone();
+                    Button::new(("link-user", id.0)).ghost().xsmall().icon(Lucide::Link).tooltip("Copy prompt link").dropdown_menu(
+                        move |menu, _, _| {
+                            let (plain, full) = (weak.clone(), weak.clone());
+                            menu.item(PopupMenuItem::new("Copy prompt link").on_click(move |_, window, cx| {
+                                let _ = plain.update(cx, |this, cx| this.copy_prompt_link(id, false, window, cx));
+                            }))
+                            .item(PopupMenuItem::new("Copy prompt link with project and model").on_click(move |_, window, cx| {
+                                let _ = full.update(cx, |this, cx| this.copy_prompt_link(id, true, window, cx));
+                            }))
+                        },
+                    )
+                })
                 .when(!busy && !archived, |el| {
                     let weak = weak.clone();
                     el.child(
@@ -1242,7 +1256,7 @@ fn render_assistant(
             let (weak, text) = (weak.clone(), copied.clone());
             let links = super::file_links::reply_links(&text);
             move |event, window, cx| {
-                let (quote, copy, fork, view) = (weak.clone(), text.clone(), weak.clone(), weak.clone());
+                let (quote, copy, fork, view, cite) = (weak.clone(), text.clone(), weak.clone(), weak.clone(), weak.clone());
                 let (links, weak) = (links.clone(), weak.clone());
                 let Some(this) = view.upgrade() else { return };
                 let menu = gpui_kit::component::menu::PopupMenu::build(window, cx, move |menu, _, cx| {
@@ -1252,6 +1266,9 @@ fn render_assistant(
                         }))
                         .item(PopupMenuItem::new("Quote in reply").on_click(move |_, window, cx| {
                             let _ = quote.update(cx, |this, cx| this.quote_reply(id, window, cx));
+                        }))
+                        .item(PopupMenuItem::new("Cite with a comment…").on_click(move |_, window, cx| {
+                            let _ = cite.update(cx, |this, cx| this.cite_reply(id, window, cx));
                         }))
                         .separator()
                         .item(PopupMenuItem::new("Fork from here").on_click(move |_, window, cx| {
@@ -1278,7 +1295,7 @@ fn render_assistant(
         // A reply that did not finish says so even without the bar.
         .when(!meta.last && !streaming, |el| el.when_some(badge, |el, label| el.child(h_flex().child(status_badge(label, theme)))))
         .when(meta.last && !streaming, |el| {
-            let (quote, fork) = (weak.clone(), weak.clone());
+            let (quote, fork, cite) = (weak.clone(), weak.clone(), weak.clone());
             el.child(
                 h_flex()
                     .h_6()
@@ -1294,6 +1311,16 @@ fn render_assistant(
                             .tooltip("Reply: quotes your selection, or the whole reply")
                             .on_click(move |_, window, cx| {
                                 let _ = quote.update(cx, |this, cx| this.quote_reply(id, window, cx));
+                            }),
+                    )
+                    .child(
+                        Button::new(("cite", id.0))
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::TextQuote)
+                            .tooltip("Cite: your selection (or the whole reply) as a quote chip with a comment")
+                            .on_click(move |_, window, cx| {
+                                let _ = cite.update(cx, |this, cx| this.cite_reply(id, window, cx));
                             }),
                     )
                     .child(

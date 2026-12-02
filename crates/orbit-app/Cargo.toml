@@ -43,7 +43,7 @@ orbit-markdown = { workspace = true }
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav", "pcm", "flac", "ogg", "vorbis", "aac", "isomp4"] }
 # "Copy as PNG" for reply tables: the SVG drawn with system fonts, the
 # version GPUI already builds.
-resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+# (Declared once below, with its default features, which include these.)
 orbit-proto = { workspace = true }
 orbit-core = { workspace = true }
 orbit-net = { workspace = true }
@@ -88,6 +88,10 @@ qrcode = { version = "0.14", default-features = false }
 # Scaling large photos down before they are attached (`composer::images`);
 # the version and codecs GPUI already builds.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# Drawing the marks made on an attached picture into a PNG
+# (`composer::annotate`); the resvg GPUI already links.
+resvg = "0.46"
+base64 = "0.22"
 # Watching keybindings.json so edits in another editor apply at once
 # (`keymap::watch`); the version the engine already links.
 notify = "9"
@@ -101,6 +105,12 @@ ring = "0.17"
 blake2 = "0.10"
 gpui-kit = { version = "0.11", features = ["tree-sitter", "x11", "speech", "test-support"] }
 orbit-voice = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+# The composer's spell checking (`composer::spell`): Hunspell dictionaries
+# for the system's languages.
+spellbook = "0.4"
+sys-locale = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
@@ -128,5 +138,6 @@ orbit-voice = { workspace = true, features = ["metal"] }
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat"] }
 # The dock tile's badge with the count of threads that need you (`badge`).
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSDockTile", "NSPasteboard"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSRange"] }
+# The composer's spell checking (`composer::spell`): NSSpellChecker.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSDockTile", "NSPasteboard", "NSSpellChecker"] }
