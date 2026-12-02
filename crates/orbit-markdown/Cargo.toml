@@ -1,0 +1,20 @@
+[package]
+name = "orbit-markdown"
+description = "Orbit's Markdown pipeline without a UI: the source rewrites replies need (math delimiters, directives, footnotes, file paths, alerts), TeX math and Mermaid diagrams laid out as SVG, and the helpers a renderer draws with. The desktop draws it with GPUI; the mobile app can draw the same output."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# TeX math: a TeX-faithful box layout (Appendix G) with the STIX Two Math
+# face built in, drawn as glyph outlines, so no font has to be installed.
+latex-rust = { version = "3.0.3", default-features = false, features = ["std"] }
+# Mermaid: parse, lay out and draw flowcharts, sequence, class, state, ER,
+# Gantt, pie and other diagrams as SVG, with no browser. No CLI, no PNG.
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+
+[dev-dependencies]
+# The parser GPUI Kit's Markdown view uses, so the conformance test reads
+# prepared replies as the view will.
+markdown = "1"
