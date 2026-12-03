@@ -8,8 +8,8 @@
 //! * Documents: PDF pages, Word, RTF and PowerPoint text, Excel sheets and
 //!   EPUB chapters; password-protected PDF and Office files ask for their
 //!   password.
-//! * Media: pictures, fonts (a specimen in the font itself) and audio with
-//!   play, pause and seek.
+//! * Media: pictures, fonts (a specimen in the font itself), audio with
+//!   play, pause and seek, and videos played in place ([`crate::video`]).
 //! * ZIP archives browsed up to 50 MB, each entry previewed on its own,
 //!   encrypted ones behind their password. Anything else as hex.
 //!
@@ -51,6 +51,8 @@ pub enum Format {
     Zip,
     Font,
     Audio,
+    /// MP4, QuickTime, WebM: played by the system's decoder.
+    Video,
     Binary,
 }
 
@@ -110,6 +112,7 @@ pub fn format_of(name: &str, head: &[u8]) -> Format {
         "zip" | "jar" | "whl" | "nupkg" | "vsix" | "apk" | "ipa" => Format::Zip,
         "ttf" | "otf" | "ttc" => Format::Font,
         "mp3" | "wav" | "wave" | "m4a" | "aac" | "flac" | "ogg" | "oga" | "opus" => Format::Audio,
+        "mp4" | "m4v" | "mov" | "webm" => Format::Video,
         "png" => Format::Image(ImageFormat::Png),
         "jpg" | "jpeg" => Format::Image(ImageFormat::Jpeg),
         "gif" => Format::Image(ImageFormat::Gif),
@@ -239,6 +242,8 @@ mod tests {
         assert!(!Format::Rtf.is_text());
         assert_eq!(format_of("song.mp3", b"ID3"), Format::Audio);
         assert_eq!(format_of("Inter.ttf", b""), Format::Font);
+        assert_eq!(format_of("demo.MP4", b""), Format::Video);
+        assert_eq!(format_of("clip.webm", b""), Format::Video);
         assert_eq!(format_of("notes.txt", b"plain"), Format::Code("text"));
         assert!(Format::Markdown.is_text() && !Format::Pdf.is_text());
         assert_eq!(Format::Table { separator: b',' }.rendered_label(), Some("Table"));

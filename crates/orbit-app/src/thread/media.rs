@@ -3,9 +3,10 @@
 //! * Images (`![alt](src)`, `<img>`) show in the reply; a click opens the
 //!   viewer on it with the reply's other images, to step through.
 //! * Audio is a player chip on the line ([`super::audio`]).
-//! * Video is a card that opens the viewer, which hands it to the system's
-//!   player: GPUI has no video decoder, and a bundled one (ffmpeg) would
-//!   outweigh the rest of the app.
+//! * Video plays on its line ([`crate::video`]: the system decodes, Orbit
+//!   draws), and in the viewer. Where the system can't (Linux without
+//!   GStreamer) it is a card that opens the viewer, which hands it to the
+//!   system's player.
 //!
 //! The viewer zooms (fit to 300%), steps with Previous and Next (or the
 //! arrow keys), copies the file's path or the image's address, and saves
@@ -38,6 +39,15 @@ pub(crate) enum Source {
 }
 
 impl Source {
+    /// What a video plays from: a web address or a file.
+    fn video_address(&self) -> Option<String> {
+        match self {
+            Source::Uri(uri) if uri.starts_with("http://") || uri.starts_with("https://") => Some(uri.to_string()),
+            Source::Path(path) => Some(path.display().to_string()),
+            _ => None,
+        }
+    }
+
     fn image(&self) -> ImageSource {
         match self {
             Source::Image(image) => ImageSource::from(image.clone()),
@@ -140,6 +150,13 @@ pub(crate) fn reply_image(reply: &Reply, id: &str, src: &str, alt: &str, window:
             open(items, index, window, cx);
         }
     };
+    if kind == MediaKind::Video
+        && crate::video::available()
+        && let Some(address) = resolve(src, root.as_deref()).video_address()
+    {
+        let spec = crate::video::VideoSpec::new(address, name);
+        return crate::video::InlineVideo::new(ElementId::Name(format!("{id}-video").into()), spec).into_any_element();
+    }
     if kind == MediaKind::Video {
         return h_flex()
             .id(ElementId::Name(id.to_owned().into()))
@@ -221,7 +238,12 @@ pub(crate) fn open(items: Vec<Media>, index: usize, window: &mut Window, cx: &mu
                 window.refresh();
             }
         };
+        let inline = (media.kind == MediaKind::Video && crate::video::available()).then(|| media.source.video_address()).flatten();
         let body: AnyElement = match media.kind {
+            MediaKind::Video if let Some(address) = inline => {
+                let spec = crate::video::VideoSpec::new(address, media.name.to_string());
+                div().w_full().flex().justify_center().child(crate::video::InlineVideo::new(ElementId::Name(format!("media-viewer-video-{ix}").into()), spec)).into_any_element()
+            }
             MediaKind::Video => {
                 let location = media.source.location();
                 v_flex()

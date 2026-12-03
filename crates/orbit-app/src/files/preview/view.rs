@@ -66,6 +66,7 @@ enum Shown {
     Archive(Arc<Listing>),
     Font { family: SharedString, glyphs: u16 },
     Audio(Arc<Clip>),
+    Video(Entity<crate::video::VideoPlayer>),
     Binary(Arc<Vec<String>>),
 }
 
@@ -80,6 +81,8 @@ enum Parsed {
     Archive(Listing),
     Font(String, u16),
     Audio(Clip),
+    /// The video, written to a file the system's player reads.
+    Video(std::path::PathBuf),
     Locked { wrong: bool },
     Failed(String),
 }
@@ -308,6 +311,14 @@ impl FilePreview {
                 Ok(clip) => Parsed::Audio(clip),
                 Err(message) => Parsed::Failed(message),
             })),
+            Format::Video if !crate::video::available() => {
+                self.shown = Shown::Failed("Videos can’t play inside Orbit on this computer. Open it in your video player.".into());
+                None
+            }
+            Format::Video => Some(Box::new(move || match crate::video::write_preview(&bytes, &extension) {
+                Ok(path) => Parsed::Video(path),
+                Err(message) => Parsed::Failed(message),
+            })),
         };
         let Some(parse) = parse else {
             cx.notify();
@@ -369,6 +380,10 @@ impl FilePreview {
                 Shown::Font { family: family.into(), glyphs }
             }
             Parsed::Audio(clip) => Shown::Audio(Arc::new(clip)),
+            Parsed::Video(path) => {
+                let spec = crate::video::VideoSpec::new(path.display().to_string(), self.name.clone());
+                Shown::Video(cx.new(|cx| crate::video::VideoPlayer::new(spec, window, cx)))
+            }
             Parsed::Locked { wrong } => {
                 let input = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Password"));
                 self._subscriptions.push(cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
@@ -1058,6 +1073,7 @@ impl FilePreview {
                     .into_any_element()
             }
             Shown::Audio(clip) => self.render_audio(clip.clone(), cx),
+            Shown::Video(player) => div().size_full().p_4().flex().justify_center().child(player.clone()).into_any_element(),
             Shown::Binary(lines) => {
                 let lines = lines.clone();
                 let shown = (HEX_BYTES as u64).min(self.bytes.as_ref().map_or(0, |b| b.len() as u64));
