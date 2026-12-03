@@ -15,6 +15,7 @@ pub mod cache;
 pub mod code;
 pub mod composer;
 pub mod core;
+pub mod devices;
 pub mod events;
 pub mod files;
 pub mod forge;
@@ -34,6 +35,7 @@ pub use crate::core::{
 };
 pub use crate::code::CodeUpdate;
 pub use crate::composer::*;
+pub use crate::devices::*;
 pub use crate::events::Subscription;
 pub use crate::files::*;
 pub use crate::forge::*;
