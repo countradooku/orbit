@@ -1,0 +1,58 @@
+[package]
+name = "orbit-video"
+description = "Orbit's video playback: the operating system decodes, Orbit draws the frames."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Linux: GStreamer's playbin with an appsink for the frames. Needs the
+# GStreamer development files to build and GStreamer at run time; without
+# the feature (or without GStreamer installed) `available()` is false and
+# the app keeps its player window.
+gstreamer = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
+
+[dependencies]
+log = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# AVPlayer plays (and outputs the sound); AVPlayerItemVideoOutput hands
+# out BGRA pixel buffers. The versions orbit-app already links.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSDictionary", "NSValue", "NSError", "NSObject"] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = [
+    "std", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "AVAsset", "objc2-core-media", "objc2-core-video", "objc2-core-foundation",
+] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMTime", "CMBase"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFCGTypes"] }
+
+[target.'cfg(windows)'.dependencies]
+# Media Foundation's media engine in frame-server mode: it decodes and
+# plays the sound; TransferVideoFrame copies each frame into a WIC bitmap.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
+windows-core = "0.62"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = { version = "0.24", optional = true }
+gstreamer-app = { version = "0.24", optional = true }
+gstreamer-video = { version = "0.24", optional = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# Spinning the main run loop in the test, as the app's does.
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSRunLoop", "NSDate", "NSString"] }
+
+[[test]]
+name = "decode"
+# AVPlayer belongs to the main thread: the test runs there, spinning the
+# run loop the way the app's would.
+harness = false

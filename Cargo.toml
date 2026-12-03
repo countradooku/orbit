@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/orbit-proto", "crates/orbit-drag", "crates/orbit-core", "crates/orbit-net", "crates/orbitd", "crates/orbit-bench", "crates/orbit-terminal", "crates/orbit-browser", "crates/orbit-cdp", "crates/orbit-app", "crates/orbit-cli", "crates/orbit-bots", "crates/orbit-plugin", "crates/orbit-voice", "crates/orbit-mobile", "crates/orbit-markdown", "crates/orbit-relay", "crates/orbit-push-shim"]
+members = ["crates/orbit-proto", "crates/orbit-drag", "crates/orbit-core", "crates/orbit-net", "crates/orbitd", "crates/orbit-bench", "crates/orbit-terminal", "crates/orbit-browser", "crates/orbit-cdp", "crates/orbit-app", "crates/orbit-cli", "crates/orbit-bots", "crates/orbit-plugin", "crates/orbit-voice", "crates/orbit-mobile", "crates/orbit-markdown", "crates/orbit-relay", "crates/orbit-push-shim", "crates/orbit-video"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,7 @@ orbit-net = { path = "crates/orbit-net" }
 orbit-bots = { path = "crates/orbit-bots" }
 orbit-plugin = { path = "crates/orbit-plugin" }
 orbit-voice = { path = "crates/orbit-voice" }
+orbit-video = { path = "crates/orbit-video" }
 orbit-markdown = { path = "crates/orbit-markdown" }
 orbit-relay = { path = "crates/orbit-relay" }
 orbit-cdp = { path = "crates/orbit-cdp" }
