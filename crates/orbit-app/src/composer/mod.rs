@@ -68,7 +68,7 @@ use orbit_proto::*;
 use crate::actions::SendAlternate;
 use crate::app_state::{AppEvent, AppState};
 use crate::assets::Lucide;
-use crate::{settings, ui};
+use crate::{settings, t, ui};
 
 pub use attach::ContextChip;
 pub use banner::Banner;
@@ -408,7 +408,7 @@ impl Composer {
             TextareaState::new(window, cx)
                 .auto_grow(MIN_ROWS, MAX_ROWS)
                 .submit_on_enter(enter_sends)
-                .placeholder(suggest::PLACEHOLDER)
+                .placeholder(suggest::placeholder())
         });
         let input_sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
             InputEvent::PressEnter { shift, secondary } => this.on_press_enter(*shift, *secondary, window, cx),
@@ -479,7 +479,7 @@ impl Composer {
             pull_request_note: None,
             suggestion: None,
             suggest_task: None,
-            placeholder: suggest::PLACEHOLDER.into(),
+            placeholder: suggest::placeholder().into(),
             chip_after_paste: false,
             spell: Default::default(),
             looks_key: None,
@@ -1816,7 +1816,7 @@ impl Composer {
                 Toggle::new("plan-mode")
                     .small()
                     .icon(Icon::new(Lucide::ListTodo))
-                    .label("Plan")
+                    .label(t!("composer.plan"))
                     .tooltip(access::no_plan_note(&agent))
                     .checked(false)
                     .disabled(true)
@@ -1828,8 +1828,8 @@ impl Composer {
             Toggle::new("plan-mode")
                 .small()
                 .icon(Icon::new(Lucide::ListTodo))
-                .label("Plan")
-                .tooltip("Plan first: the agent proposes a plan and waits for your go-ahead (/plan)")
+                .label(t!("composer.plan"))
+                .tooltip(t!("composer.plan.tooltip"))
                 .checked(planning)
                 .on_click(cx.listener(|this, checked: &bool, _, cx| {
                     let checked = *checked;
@@ -1951,7 +1951,7 @@ impl Composer {
                             .ghost()
                             .xsmall()
                             .label(label)
-                            .tooltip("Write or change what you say about the quote")
+                            .tooltip(t!("composer.quote.edit"))
                             .on_click(cx.listener(move |this, _, window, cx| this.edit_citation(hash.clone(), window, cx))),
                     ),
                 );
@@ -1962,7 +1962,7 @@ impl Composer {
                         Button::new(SharedString::from(format!("inline-{hash}")))
                             .ghost()
                             .xsmall()
-                            .label("Insert as text")
+                            .label(t!("composer.quote.insert"))
                             .on_click(cx.listener(move |this, _, window, cx| this.inline_pasted(&hash, window, cx))),
                     ),
                 );
@@ -2017,17 +2017,17 @@ impl Composer {
                     .p_0()
                     .size_6()
                     .child(SpeechIndicator::new(&state).small())
-                    .tooltip("Stop dictating")
-                    .accessibility_label("Stop dictating")
+                    .tooltip(t!("composer.stop_dictating"))
+                    .accessibility_label(t!("composer.stop_dictating"))
             }
-            (Some(SpeechStatus::Stopping), _) => button.icon(IconName::Mic).loading(true).tooltip("Transcribing…"),
+            (Some(SpeechStatus::Stopping), _) => button.icon(IconName::Mic).loading(true).tooltip(t!("composer.transcribing")),
             _ => button
                 .icon(IconName::Mic)
                 .tooltip(match keys {
-                    Some(keys) => format!("Dictate ({keys})"),
-                    None => "Dictate".to_owned(),
+                    Some(keys) => format!("{} ({keys})", t!("composer.dictate")),
+                    None => t!("composer.dictate").to_owned(),
                 })
-                .accessibility_label("Dictate"),
+                .accessibility_label(t!("composer.dictate")),
         };
         div()
             .id("dictate-wrap")
@@ -2118,7 +2118,7 @@ fn image_tile(
                     .xsmall()
                     .icon(Lucide::Pencil)
                     .rounded(ButtonRounded::Size(px(999.)))
-                    .tooltip("Mark up: draw, arrows and text on it before sending")
+                    .tooltip(t!("composer.mark_up"))
                     .accessibility_label(format!("Mark up {name}"))
                     .on_click(move |event, window, cx| {
                         cx.stop_propagation();
@@ -2132,7 +2132,7 @@ fn image_tile(
                     .xsmall()
                     .icon(IconName::Close)
                     .rounded(ButtonRounded::Size(px(999.)))
-                    .tooltip("Remove")
+                    .tooltip(t!("composer.remove"))
                     .accessibility_label(format!("Remove {name}"))
                     // Removing is not zooming: the tile keeps the click.
                     .on_click(move |event, window, cx| {
@@ -2273,23 +2273,23 @@ impl Render for Composer {
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::Paperclip))
-                            .tooltip("Attach files or a folder (or drop or paste them)")
+                            .tooltip(t!("composer.attach"))
                             .dropdown_menu({
                                 let this = cx.weak_entity();
                                 move |menu, _, _| {
                                     let (files, folder) = (this.clone(), this.clone());
-                                    menu.item(PopupMenuItem::new("Files…").icon(Icon::new(IconName::File)).on_click(
+                                    menu.item(PopupMenuItem::new(t!("composer.attach.files")).icon(Icon::new(IconName::File)).on_click(
                                         move |_, window, cx| {
                                             let _ = files.update(cx, |this, cx| this.attach_files(window, cx));
                                         },
                                     ))
-                                    .item(PopupMenuItem::new("Folder…").icon(Icon::new(IconName::Folder)).on_click(
+                                    .item(PopupMenuItem::new(t!("composer.attach.folder")).icon(Icon::new(IconName::Folder)).on_click(
                                         move |_, window, cx| {
                                             let _ = folder.update(cx, |this, cx| this.attach_folder(window, cx));
                                         },
                                     ))
                                     .separator()
-                                    .item(PopupMenuItem::label("A folder goes in as its path; nothing is uploaded."))
+                                    .item(PopupMenuItem::label(t!("composer.attach.folder_note")))
                                 }
                             }),
                     )

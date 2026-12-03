@@ -21,7 +21,7 @@ use orbit_proto::*;
 
 use super::{Composer, ComposerEvent, SendAndNewThread, SendBackground};
 use crate::assets::Lucide;
-use crate::settings;
+use crate::{settings, t};
 
 /// What a send key asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,13 +121,13 @@ impl Primary {
     /// The button's name, as its tooltip and accessible label say it.
     pub(super) fn label(self) -> &'static str {
         match self {
-            Primary::Send => "Send",
-            Primary::Queue => "Queue message",
-            Primary::Steer => "Steer the turn",
-            Primary::Background => "Start in the background",
-            Primary::Resume => "Resume the queue",
-            Primary::Deny => "Deny with this feedback",
-            Primary::SaveEdit => "Save the queued message",
+            Primary::Send => t!("composer.send"),
+            Primary::Queue => t!("composer.queue_message"),
+            Primary::Steer => t!("composer.steer"),
+            Primary::Background => t!("composer.background"),
+            Primary::Resume => t!("composer.resume"),
+            Primary::Deny => t!("composer.deny"),
+            Primary::SaveEdit => t!("composer.save_edit"),
         }
     }
 }
@@ -250,11 +250,11 @@ impl Composer {
                 .rounded(ButtonRounded::Size(px(999.)))
                 .map(|b| {
                     if stopping {
-                        b.label("Stopping…")
-                            .tooltip("Waiting for the agent to stop; Force stop appears if it doesn’t")
-                            .accessibility_label("Stopping")
+                        b.label(t!("composer.stopping"))
+                            .tooltip(t!("composer.stopping.tooltip"))
+                            .accessibility_label(t!("composer.stopping"))
                     } else {
-                        b.tooltip_with_action("Stop", &crate::actions::StopTurn, Some("Workspace")).accessibility_label("Stop")
+                        b.tooltip_with_action(t!("composer.stop"), &crate::actions::StopTurn, Some("Workspace")).accessibility_label(t!("composer.stop"))
                     }
                 })
                 .on_click(cx.listener(|this, _, _, cx| this.request_stop(cx)))
@@ -294,11 +294,11 @@ impl Composer {
                             .checked(submit == key)
                             .on_click(move |_, _, cx| settings::update(cx, |s| s.composer.submit = key))
                     };
-                    menu.label("Send with")
-                        .item(item("Enter (Shift+Enter for a new line)".into(), SubmitKey::Enter))
-                        .item(item(format!("{mod_key}+Enter (Enter for a new line)"), SubmitKey::ModEnter))
+                    menu.label(t!("composer.send_with"))
+                        .item(item(t!("composer.send_with.enter").into(), SubmitKey::Enter))
+                        .item(item(crate::i18n::fill(t!("composer.send_with.mod_enter"), &[("key", mod_key)]), SubmitKey::ModEnter))
                         .item(item(
-                            format!("Enter, or {mod_key}+Enter once it has several lines"),
+                            crate::i18n::fill(t!("composer.send_with.multiline"), &[("key", mod_key)]),
                             SubmitKey::ModEnterMultiline,
                         ))
                 })

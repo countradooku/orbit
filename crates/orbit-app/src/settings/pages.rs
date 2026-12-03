@@ -172,8 +172,15 @@ fn language_group() -> SettingGroup {
             )
             .default_value(SharedString::default()),
         )
-        .description(t!("general.language.description"))
-        .keywords(["language", "locale", "translation", "english", "system"]),
+        .description(match crate::i18n::draft_note() {
+            Some(note) => format!("{} {note}", t!("general.language.description")),
+            None => t!("general.language.description").to_owned(),
+        })
+        .keywords(
+            ["language", "locale", "translation", "english", "system", "draft"]
+                .into_iter()
+                .chain(crate::i18n::LOCALES.iter().map(|l| l.name)),
+        ),
     )
 }
 
@@ -213,9 +220,9 @@ fn labs_group() -> SettingGroup {
 
 pub(super) fn chat() -> SettingPage {
     SettingPage::new(nav::CHAT).groups([
-        SettingGroup::new().title("Layout").item(
+        SettingGroup::new().title(t!("chat.group.layout")).item(
             SettingItem::new(
-                "Chat width",
+                t!("chat.chat_width"),
                 SettingField::slider(
                     SliderOptions::new(0., (ChatWidth::ALL.len() - 1) as f64, 1.).badge(|v| width_name(width_at(v)).into()),
                     |cx| ChatWidth::ALL.iter().position(|w| *w == get(cx).appearance.chat_width).unwrap_or(1) as f64,
@@ -223,17 +230,17 @@ pub(super) fn chat() -> SettingPage {
                 )
                 .default_value(ChatWidth::ALL.iter().position(|w| *w == ChatWidth::default()).unwrap_or(1) as f64),
             )
-            .description("Width of the conversation, the inbox and the start page.")
+            .description(t!("chat.chat_width.description"))
             .keywords(["column", "reading width", "narrow", "wide", "layout"]),
         )
         .item(
             SettingItem::new(
-                "Preview width",
+                t!("chat.preview_width"),
                 choice(
                     vec![
-                        (PreviewWidth::Chat, "Match chat".into()),
-                        (PreviewWidth::Wide, "Wide".into()),
-                        (PreviewWidth::Full, "As wide as it fits".into()),
+                        (PreviewWidth::Chat, t!("chat.preview_width.chat").into()),
+                        (PreviewWidth::Wide, t!("chat.width.wide").into()),
+                        (PreviewWidth::Full, t!("chat.preview_width.full").into()),
                     ],
                     |s| s.chat.preview_width,
                     |s, v| s.chat.preview_width = v,
@@ -243,14 +250,14 @@ pub(super) fn chat() -> SettingPage {
             .description("How wide the preview browser opens beside a thread. Dragging its edge changes it until the setting changes.")
             .keywords(["browser", "html", "preview", "width", "page"]),
         ),
-        SettingGroup::new().title("Timeline").items([
+        SettingGroup::new().title(t!("chat.group.timeline")).items([
             SettingItem::new(
-                "Show replies",
+                t!("chat.show_replies"),
                 choice(
                     vec![
-                        (StreamingMode::Live, "Word by word".into()),
-                        (StreamingMode::Paragraph, "A paragraph at a time".into()),
-                        (StreamingMode::Turn, "When the turn ends".into()),
+                        (StreamingMode::Live, t!("chat.show_replies.live").into()),
+                        (StreamingMode::Paragraph, t!("chat.show_replies.paragraph").into()),
+                        (StreamingMode::Turn, t!("chat.show_replies.turn").into()),
                     ],
                     |s| s.chat.streaming,
                     |s, v| s.chat.streaming = v,
@@ -262,31 +269,31 @@ pub(super) fn chat() -> SettingPage {
             )
             .managed("chat.streaming")
             .keywords(["streaming", "stream", "paragraph", "typing", "animation"]),
-            SettingItem::new("Render math", switch(|s| s.chat.math, |s, v| s.chat.math = v, false))
+            SettingItem::new(t!("chat.render_math"), switch(|s| s.chat.math, |s, v| s.chat.math = v, false))
                 .description(
                     "Typesets TeX in replies: $…$ and \\(…\\) in the line, $$…$$, \\[…\\] and ```math blocks on their own, with fractions, limits, roots, matrices and aligned equations laid out. Off, they show as the agent wrote them. Code is never touched.",
                 )
                 .managed("chat.math")
                 .keywords(["latex", "katex", "tex", "math", "equations", "formula"]),
             SettingItem::new(
-                "Clock",
+                t!("chat.clock"),
                 choice(
                     vec![
-                        (ClockFormat::Locale, "As the language writes it".into()),
-                        (ClockFormat::H24, "24-hour (14:05)".into()),
-                        (ClockFormat::H12, "12-hour (2:05 PM)".into()),
+                        (ClockFormat::Locale, t!("chat.clock.locale").into()),
+                        (ClockFormat::H24, t!("chat.clock.h24").into()),
+                        (ClockFormat::H12, t!("chat.clock.h12").into()),
                     ],
                     |s| s.appearance.clock,
                     |s, v| s.appearance.clock = v,
                     ClockFormat::H24,
                 ),
             )
-            .description("How times of day are written in the timeline, the inbox and usage-limit resets.")
+            .description(t!("chat.clock.description"))
             .keywords(["time format", "timestamp", "am pm", "12 hour", "24 hour", "locale"]),
             SettingItem::new(
-                "Effort",
+                t!("chat.effort"),
                 choice(
-                    vec![(EffortDisplay::Word, "Word".into()), (EffortDisplay::Bars, "Bars".into())],
+                    vec![(EffortDisplay::Word, t!("chat.effort.word").into()), (EffortDisplay::Bars, t!("chat.effort.bars").into())],
                     |s| s.chat.effort,
                     |s, v| s.chat.effort = v,
                     EffortDisplay::Word,
@@ -295,9 +302,9 @@ pub(super) fn chat() -> SettingPage {
             .description("How the composer shows a model’s reasoning effort: its name (High), or bars that rise with it (▂▄▆▁).")
             .keywords(["reasoning", "effort", "thinking", "bars"]),
             SettingItem::new(
-                "Host mark",
+                t!("chat.host_mark"),
                 choice(
-                    vec![(HostMark::Artwork, "Name and artwork".into()), (HostMark::Name, "Name only".into())],
+                    vec![(HostMark::Artwork, t!("chat.host_mark.artwork").into()), (HostMark::Name, t!("chat.host_mark.name").into())],
                     |s| s.chat.host_mark,
                     |s, v| s.chat.host_mark = v,
                     HostMark::Artwork,
@@ -306,7 +313,7 @@ pub(super) fn chat() -> SettingPage {
             .description("How the title bar shows which host a window drives, when it isn’t this computer: its name with a pattern and color of its own, or just its name.")
             .keywords(["environment", "host", "remote", "identify", "artwork", "badge", "server"]),
             SettingItem::new(
-                "Name threads after their first turn",
+                t!("chat.generate_titles"),
                 switch(|s| s.agents.generate_titles, |s, v| s.agents.generate_titles = v, true),
             )
             .description(
@@ -315,14 +322,14 @@ pub(super) fn chat() -> SettingPage {
             .managed("agents.generate_titles")
             .keywords(["title", "rename", "generate", "name"]),
             // This computer's choice (`ShellPrefs`).
-            SettingItem::new("Open links", link_target_field())
+            SettingItem::new(t!("chat.open_links"), link_target_field())
                 .description(
                     "Where a web link in a reply opens: the system's browser, or the preview beside the thread. Right-click a link to open it the other way or copy it.",
                 )
                 .keywords(["links", "browser", "preview", "integrated browser", "open in", "url"]),
             // This computer's choice (`ShellPrefs`).
             SettingItem::new(
-                "Wrap long lines in code blocks",
+                t!("chat.wrap_code"),
                 SettingField::switch(|cx| crate::prefs::get(cx).wrap_code, |v, cx| crate::prefs::update(cx, |p| p.wrap_code = v))
                     .default_value(true),
             )
@@ -331,7 +338,7 @@ pub(super) fn chat() -> SettingPage {
             )
             .keywords(["wrap", "word wrap", "line wrap", "code block", "horizontal scroll", "long lines"]),
             // This computer's choice (`ShellPrefs`).
-            SettingItem::new("Tool calls", tool_calls_field())
+            SettingItem::new(t!("chat.tool_calls"), tool_calls_field())
                 .description(
                     "How much of the agent's work the timeline shows. Hide successful keeps steps that failed or still run; Zen shows only your messages, each turn's answer, and what needs you.",
                 )
@@ -358,10 +365,10 @@ fn width_at(v: f64) -> ChatWidth {
 
 fn width_name(width: ChatWidth) -> &'static str {
     match width {
-        ChatWidth::Narrow => "Narrow",
-        ChatWidth::Comfortable => "Comfortable",
-        ChatWidth::Wide => "Wide",
-        ChatWidth::Full => "Full width",
+        ChatWidth::Narrow => t!("chat.width.narrow"),
+        ChatWidth::Comfortable => t!("chat.width.comfortable"),
+        ChatWidth::Wide => t!("chat.width.wide"),
+        ChatWidth::Full => t!("chat.width.full"),
     }
 }
 
@@ -369,13 +376,13 @@ pub(super) fn composer(cx: &App) -> SettingPage {
     let m = super::mod_key();
     let (_, alternate) = super::send_keys(cx);
     SettingPage::new(nav::COMPOSER).group(
-        SettingGroup::new().title("Sending").items([
+        SettingGroup::new().title(t!("composer_settings.group.sending")).items([
             SettingItem::new(
-                "Send with",
+                t!("composer_settings.send_with"),
                 choice(
                     vec![
                         (SubmitKey::Enter, "Enter".into()),
-                        (SubmitKey::ModEnterMultiline, format!("{m}+Enter for several lines").into()),
+                        (SubmitKey::ModEnterMultiline, crate::i18n::fill(t!("composer_settings.send_with.multiline"), &[("key", m)]).into()),
                         (SubmitKey::ModEnter, format!("{m}+Enter").into()),
                     ],
                     |s| s.composer.submit,
@@ -390,24 +397,27 @@ pub(super) fn composer(cx: &App) -> SettingPage {
             ))
             .keywords(["submit", "enter", "newline", "keyboard", "multiline", "shift enter"]),
             SettingItem::new(
-                "While an agent works",
+                t!("composer_settings.while_working"),
                 choice(
-                    vec![(FollowUp::Queue, "Queue the message".into()), (FollowUp::Steer, "Steer the turn".into())],
+                    vec![
+                        (FollowUp::Queue, t!("composer_settings.while_working.queue").into()),
+                        (FollowUp::Steer, t!("composer_settings.while_working.steer").into()),
+                    ],
                     |s| s.composer.follow_up,
                     |s, v| s.composer.follow_up = v,
                     FollowUp::Queue,
                 ),
             )
-            .description(format!("What sending does during a turn; {alternate} does the other."))
+            .description(crate::i18n::fill(t!("composer_settings.while_working.description"), &[("key", &alternate)]))
             .managed("composer.follow_up")
             .keywords(["steer", "queue", "follow-up"]),
         ]),
     )
     .group(
-        SettingGroup::new().title("Writing").items([
+        SettingGroup::new().title(t!("composer_settings.group.writing")).items([
             // This computer's choice (`ShellPrefs`).
             SettingItem::new(
-                "Markdown editing",
+                t!("composer_settings.markdown_editing"),
                 SettingField::switch(
                     |cx| crate::prefs::get(cx).markdown_editing,
                     |v, cx| crate::prefs::update(cx, |p| p.markdown_editing = v),
@@ -423,7 +433,7 @@ pub(super) fn composer(cx: &App) -> SettingPage {
             )
             .keywords(["markdown", "rich text", "lists", "bullets", "code block", "fence", "formatting", "bold", "italic"]),
             SettingItem::new(
-                "Check spelling",
+                t!("composer_settings.check_spelling"),
                 SettingField::switch(
                     |cx| crate::prefs::get(cx).spell_check,
                     |v, cx| crate::prefs::update(cx, |p| p.spell_check = v),
@@ -436,7 +446,7 @@ pub(super) fn composer(cx: &App) -> SettingPage {
             )
             .keywords(["spelling", "spell check", "dictionary", "typo", "language"]),
             SettingItem::new(
-                "Skills in the / menu",
+                t!("composer_settings.skills_in_slash_menu"),
                 SettingField::switch(
                     |cx| crate::prefs::get(cx).skills_in_slash_menu,
                     |v, cx| crate::prefs::update(cx, |p| p.skills_in_slash_menu = v),
@@ -449,7 +459,7 @@ pub(super) fn composer(cx: &App) -> SettingPage {
             )
             .keywords(["skills", "slash", "commands", "$", "menu"]),
             SettingItem::new(
-                "Suggest the next prompt",
+                t!("composer_settings.suggest_next_prompt"),
                 SettingField::switch(
                     |cx| crate::prefs::get(cx).suggest_prompts,
                     |v, cx| crate::prefs::update(cx, |p| p.suggest_prompts = v),
@@ -469,25 +479,25 @@ pub(super) fn composer(cx: &App) -> SettingPage {
 pub(super) fn notifications() -> SettingPage {
     SettingPage::new(nav::NOTIFICATIONS).group(
         SettingGroup::new()
-            .title("Notifications")
+            .title(t!("notifications.group"))
             .description(
                 "A toast while Orbit is in front; the system notification center, and the taskbar or Dock asking for attention, while it is in the background. Clicking one opens the thread. Nothing is shown for threads on screen, and bursts arrive as one notification.",
             )
             .items([
-                SettingItem::new("Agent needs you", switch(|s| s.notifications.requests, |s, v| s.notifications.requests = v, true))
-                    .description("An approval or a question is waiting.")
+                SettingItem::new(t!("notifications.needs_you"), switch(|s| s.notifications.requests, |s, v| s.notifications.requests = v, true))
+                    .description(t!("notifications.needs_you.description"))
                     .managed("notifications.requests")
                     .keywords(["approval", "question", "request"]),
-                SettingItem::new("Turn finished", switch(|s| s.notifications.finished, |s, v| s.notifications.finished = v, true))
-                    .description("An agent finished and its result is ready to read.")
+                SettingItem::new(t!("notifications.finished"), switch(|s| s.notifications.finished, |s, v| s.notifications.finished = v, true))
+                    .description(t!("notifications.finished.description"))
                     .managed("notifications.finished")
                     .keywords(["done", "completion"]),
-                SettingItem::new("Turn failed", switch(|s| s.notifications.failed, |s, v| s.notifications.failed = v, true))
-                    .description("A turn failed, or an agent hit its usage limit.")
+                SettingItem::new(t!("notifications.failed"), switch(|s| s.notifications.failed, |s, v| s.notifications.failed = v, true))
+                    .description(t!("notifications.failed.description"))
                     .managed("notifications.failed")
                     .keywords(["error", "rate limit", "quota"]),
                 SettingItem::new(
-                    "Play sounds",
+                    t!("notifications.play_sounds"),
                     SettingField::switch(|cx| crate::prefs::get(cx).sounds, |v, cx| crate::prefs::update(cx, |p| p.sounds = v))
                         .default_value(true),
                 )

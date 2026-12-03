@@ -65,7 +65,7 @@ use crate::assets::Lucide;
 use crate::shell::{Route, Workspace};
 use crate::row_layout::{RowForm, RowItem};
 use crate::ui::{self, Attention, Glyph, StatusGlyph};
-use crate::{format, prefs, thread::display_title, thread_menu, undo};
+use crate::{format, i18n, prefs, t, thread::display_title, thread_menu, tn, undo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Section {
@@ -80,12 +80,12 @@ pub enum Section {
 impl Section {
     fn label(self) -> &'static str {
         match self {
-            Section::Pinned => "Pinned",
-            Section::NeedsYou => "Needs you",
-            Section::Working => "Working",
-            Section::Recent => "Recent",
-            Section::Snoozed => "Snoozed",
-            Section::Settled => "Settled",
+            Section::Pinned => t!("sidebar.section.pinned"),
+            Section::NeedsYou => t!("sidebar.section.needs_you"),
+            Section::Working => t!("sidebar.section.working"),
+            Section::Recent => t!("sidebar.section.recent"),
+            Section::Snoozed => t!("sidebar.section.snoozed"),
+            Section::Settled => t!("sidebar.section.settled"),
         }
     }
 
@@ -185,11 +185,11 @@ pub(crate) enum DropVerb {
 impl DropVerb {
     fn label(self) -> &'static str {
         match self {
-            DropVerb::Pin => "Pin",
-            DropVerb::Unpin => "Unpin",
-            DropVerb::Settle => "Settle",
-            DropVerb::BringBack => "Bring back",
-            DropVerb::Wake => "Wake",
+            DropVerb::Pin => t!("sidebar.drop.pin"),
+            DropVerb::Unpin => t!("thread_menu.unpin"),
+            DropVerb::Settle => t!("thread_menu.settle"),
+            DropVerb::BringBack => t!("sidebar.drop.bring_back"),
+            DropVerb::Wake => t!("sidebar.drop.wake"),
         }
     }
 
@@ -359,11 +359,11 @@ fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &g
     let muted = theme.muted_foreground;
     // Settled, snoozed or pinned while the host was unreachable.
     if state.is_waiting_to_sync(thread.id) {
-        return ("Pending · waiting to sync with its host".into(), muted);
+        return (t!("sidebar.status.pending_sync").into(), muted);
     }
     if let Some(pending) = thread.pending.first() {
         let text = match &pending.request.kind {
-            RequestKind::Question { .. } => "Has a question for you".to_owned(),
+            RequestKind::Question { .. } => t!("sidebar.status.question").to_owned(),
             kind => ui::request_line(kind),
         };
         return (text, theme.warning);
@@ -371,20 +371,20 @@ fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &g
     let live = state.live.get(&thread.id);
     match &thread.status {
         // Its own state: messages wait until the folder is ready.
-        ThreadStatus::Starting if thread.workspace.worktree.is_none() => ("Making the worktree…".into(), muted),
-        ThreadStatus::Starting => ("Running the setup script…".into(), muted),
+        ThreadStatus::Starting if thread.workspace.worktree.is_none() => (t!("sidebar.status.making_worktree").into(), muted),
+        ThreadStatus::Starting => (t!("sidebar.status.setup_script").into(), muted),
         ThreadStatus::Running => {
             let started = live.map_or(0, |l| l.turn_started_ms);
             match started {
-                0 => ("Working…".into(), muted),
-                started => (format!("Working · {}", working_time(now.saturating_sub(started))), muted),
+                0 => (t!("sidebar.status.working").into(), muted),
+                started => (i18n::fill(t!("sidebar.status.working_for"), &[("time", &working_time(now.saturating_sub(started)))]), muted),
             }
         }
-        ThreadStatus::Failed { message } if thread.unread => (format!("Failed · {message}"), theme.danger),
+        ThreadStatus::Failed { message } if thread.unread => (i18n::fill(t!("sidebar.status.failed"), &[("message", message)]), theme.danger),
         // Seen: ready again, the failure still named.
-        ThreadStatus::Failed { .. } => ("Ready · the last turn failed".into(), muted),
+        ThreadStatus::Failed { .. } => (t!("sidebar.status.last_turn_failed").into(), muted),
         ThreadStatus::RateLimited { resets_ms } => (format::resets_at(*resets_ms, now_ms()), theme.warning),
-        _ if thread.snoozed_until == Some(SNOOZE_INDEFINITELY) => ("Snoozed until woken".into(), muted),
+        _ if thread.snoozed_until == Some(SNOOZE_INDEFINITELY) => (t!("sidebar.status.snoozed_until_woken").into(), muted),
         _ if thread.snoozed_until.is_some() => {
             let until = thread.snoozed_until.unwrap_or_default();
             let local = chrono::Local
@@ -392,13 +392,13 @@ fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &g
                 .single()
                 .map(|t| t.format("%a %H:%M").to_string())
                 .unwrap_or_default();
-            (format!("Snoozed until {local}"), muted)
+            (i18n::fill(t!("sidebar.status.snoozed_until"), &[("time", &local)]), muted)
         }
         _ if live.is_some_and(|l| l.background > 0) => {
             let n = live.map_or(0, |l| l.background);
-            (format!("{n} background agent{} working", if n == 1 { "" } else { "s" }), muted)
+            (tn!("sidebar.status.background_agents", n), muted)
         }
-        _ if thread.unread => ("New result".into(), theme.primary),
+        _ if thread.unread => (t!("sidebar.status.new_result").into(), theme.primary),
         // The project has a line of its own; at rest the row names the agent.
         _ => (ui::model_label(&thread.config, &state.providers), muted),
     }
@@ -605,7 +605,7 @@ impl Sidebar {
             }
             cx.notify();
         });
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads").clean_on_escape());
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("sidebar.search_threads")).clean_on_escape());
         let search_sub = cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.query = input.read(cx).value().trim().to_lowercase();
@@ -613,8 +613,8 @@ impl Sidebar {
                 cx.notify();
             }
         });
-        let reply = cx.new(|cx| InputState::new(window, cx).placeholder("Reply…"));
-        let filter_search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a project"));
+        let reply = cx.new(|cx| InputState::new(window, cx).placeholder(t!("sidebar.reply")));
+        let filter_search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("sidebar.find_a_project")));
         let filter_sub = cx.subscribe(&filter_search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -819,7 +819,7 @@ impl Sidebar {
                 ProjectSort::Name => groups.sort_by_key(|(_, name)| name.to_lowercase()),
             }
             groups.sort_by_key(|(id, _)| id.map_or(usize::MAX, |p| shell.pin_rank(p.0)));
-            groups.push((None, "No project".into()));
+            groups.push((None, t!("sidebar.no_project").into()));
             for (project, name) in groups {
                 let in_group: Vec<&&Thread> =
                     threads.iter().filter(|t| group_of(t.project) == project && t.settled_ms.is_none()).collect();
@@ -1468,8 +1468,8 @@ impl Sidebar {
                         Button::new("bulk-clear")
                             .ghost()
                             .xsmall()
-                            .label("Clear")
-                            .tooltip_with_action("Clear the selection", &ClearSelection, None)
+                            .label(t!("sidebar.bulk.clear"))
+                            .tooltip_with_action(t!("sidebar.bulk.clear_selection"), &ClearSelection, None)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.clear_selection(cx);
                             })),
@@ -1479,16 +1479,16 @@ impl Sidebar {
                 h_flex()
                     .gap_0p5()
                     .child(
-                        action("bulk-tiles", Icon::new(Lucide::LayoutGrid), "Open side by side")
+                        action("bulk-tiles", Icon::new(Lucide::LayoutGrid), t!("sidebar.bulk.open_side_by_side"))
                             .disabled(n < 2)
                             .on_click(cx.listener(|this, _, window, cx| this.open_selection_as_tiles(window, cx))),
                     )
-                    .child(action("bulk-settle", Icon::new(Lucide::ListChecks), "Settle").on_click(cx.listener(|this, _, window, cx| {
+                    .child(action("bulk-settle", Icon::new(Lucide::ListChecks), t!("thread_menu.settle")).on_click(cx.listener(|this, _, window, cx| {
                         this.bulk_undoable(ThreadPatch { settled: Some(true), ..Default::default() }, "Settled", window, cx)
                     })))
                     .child({
                         let this = cx.weak_entity();
-                        action("bulk-snooze", Icon::new(Lucide::Clock), "Snooze").dropdown_menu(move |mut menu, _, cx| {
+                        action("bulk-snooze", Icon::new(Lucide::Clock), t!("sidebar.bulk.snooze")).dropdown_menu(move |mut menu, _, cx| {
                             let presets = this
                                 .upgrade()
                                 .map(|s| s.read(cx).app.read(cx).state().threads_state.prefs.snooze_presets.clone())
@@ -1505,7 +1505,7 @@ impl Sidebar {
                                 }));
                             }
                             let this = this.clone();
-                            menu.item(PopupMenuItem::new("Custom…").on_click(move |_, window, cx| {
+                            menu.item(PopupMenuItem::new(t!("thread_menu.custom")).on_click(move |_, window, cx| {
                                 let _ = this.update(cx, |this, cx| {
                                     let threads = this.selected_threads(cx);
                                     thread_menu::custom_snooze(this.app.clone(), threads, window, cx);
@@ -1516,26 +1516,26 @@ impl Sidebar {
                         })
                     })
                     .child(
-                        action("bulk-read", Icon::new(Lucide::CheckCheck), "Mark read").disabled(!any_unread).on_click(cx.listener(
+                        action("bulk-read", Icon::new(Lucide::CheckCheck), t!("sidebar.bulk.mark_read")).disabled(!any_unread).on_click(cx.listener(
                             |this, _, window, cx| this.bulk_patch(ThreadPatch { unread: Some(false), ..Default::default() }, window, cx),
                         )),
                     )
                     .child(
-                        action("bulk-unread", Icon::new(Lucide::Mail), "Mark unread").disabled(!any_read).on_click(cx.listener(
+                        action("bulk-unread", Icon::new(Lucide::Mail), t!("thread_menu.mark_unread")).disabled(!any_read).on_click(cx.listener(
                             |this, _, window, cx| this.bulk_patch(ThreadPatch { unread: Some(true), ..Default::default() }, window, cx),
                         )),
                     )
                     .child(
-                        action("bulk-unpin", Icon::new(Lucide::PinOff), "Unpin").disabled(!any_pinned || read_only).on_click(cx.listener(
+                        action("bulk-unpin", Icon::new(Lucide::PinOff), t!("thread_menu.unpin")).disabled(!any_pinned || read_only).on_click(cx.listener(
                             |this, _, window, cx| this.bulk_undoable(ThreadPatch { pinned: Some(false), ..Default::default() }, "Unpinned", window, cx),
                         )),
                     )
                     .child(
-                        action("bulk-titles", Icon::new(Lucide::Sparkles), "Regenerate titles")
+                        action("bulk-titles", Icon::new(Lucide::Sparkles), t!("sidebar.bulk.regenerate_titles"))
                             .disabled(!any_titled || read_only)
                             .on_click(cx.listener(|this, _, window, cx| this.bulk_regenerate_titles(window, cx))),
                     )
-                    .child(action("bulk-archive", Icon::new(Lucide::Archive), "Archive").disabled(read_only).on_click(cx.listener(|this, _, window, cx| {
+                    .child(action("bulk-archive", Icon::new(Lucide::Archive), t!("sidebar.bulk.archive")).disabled(read_only).on_click(cx.listener(|this, _, window, cx| {
                         let threads = this.selected_threads(cx);
                         thread_menu::archive(&this.app, threads, window, cx);
                         this.selection = Selection::default();
@@ -1543,7 +1543,7 @@ impl Sidebar {
                     })))
                     .child(div().flex_1())
                     .child(
-                        action("bulk-delete", Icon::new(Lucide::Trash), "Delete…")
+                        action("bulk-delete", Icon::new(Lucide::Trash), t!("sidebar.bulk.delete"))
                             .disabled(read_only)
                             .on_click(cx.listener(|this, _, window, cx| this.bulk_delete(window, cx))),
                     ),
@@ -1565,12 +1565,12 @@ impl Sidebar {
             self.measure_worktree(id, cx);
             let placeholder = match self.app.read(cx).state().threads.get(&id) {
                 Some(t) => match t.pending.first().map(|p| &p.request.kind) {
-                    Some(RequestKind::Question { .. }) => "Answer…",
-                    Some(_) => "Tell the agent what to do instead…",
-                    None if t.status.is_busy() => "Queue a message…",
-                    None => "Reply…",
+                    Some(RequestKind::Question { .. }) => t!("sidebar.answer"),
+                    Some(_) => t!("sidebar.instead"),
+                    None if t.status.is_busy() => t!("sidebar.queue_a_message"),
+                    None => t!("sidebar.reply"),
                 },
-                None => "Reply…",
+                None => t!("sidebar.reply"),
             };
             self.reply.update(cx, |input, cx| {
                 input.set_value("", window, cx);
@@ -1617,7 +1617,7 @@ impl Sidebar {
         };
         self.app.update(cx, |app, cx| app.run(command, window, cx));
         self.reply.update(cx, |input, cx| input.set_value("", window, cx));
-        window.push_notification(gpui_kit::component::notification::Notification::success("Sent to the agent."), cx);
+        window.push_notification(gpui_kit::component::notification::Notification::success(t!("sidebar.sent_to_agent")), cx);
     }
 
     fn render_peek(&self, id: ThreadId, cx: &App) -> AnyElement {
@@ -1752,7 +1752,7 @@ impl Sidebar {
             .hover(|s| s.bg(theme.sidebar_accent.opacity(0.55)))
             .on_click(move |_, window, cx| open(window, cx))
             .child(Icon::new(Lucide::Pencil).xsmall().text_color(theme.muted_foreground))
-            .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child("Unsent draft"))
+            .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(t!("sidebar.unsent_draft")))
             .child(div().flex_1().min_w_0().truncate().child(text))
             .context_menu({
                 let workspace = self.workspace.clone();
@@ -1763,24 +1763,24 @@ impl Sidebar {
                     let path = project.and_then(|p| state.projects.iter().find(|r| r.id == p)).map(|p| p.path.clone());
                     let branch = project.and_then(|p| state.git.get(&WorkspaceRoot::Project(p))).and_then(|g| g.branch.clone());
                     if let Some(path) = path {
-                        menu = menu.item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
+                        menu = menu.item(PopupMenuItem::new(t!("thread_menu.copy_path")).on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
                         }));
                     }
                     if let Some(branch) = branch {
-                        menu = menu.item(PopupMenuItem::new("Copy branch").on_click(move |_, _, cx| {
+                        menu = menu.item(PopupMenuItem::new(t!("thread_menu.copy_branch")).on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(branch.clone()))
                         }));
                     }
                     if let Some(project) = project {
                         menu = menu.item(
-                            PopupMenuItem::new("Project settings…")
+                            PopupMenuItem::new(t!("thread_menu.project_settings"))
                                 .icon(gpui_kit::component::IconName::Settings2)
                                 .on_click(move |_, window, cx| crate::project::settings::open(Some(project), window, cx)),
                         );
                     }
                     let app = app.clone();
-                    menu.separator().item(PopupMenuItem::new("Discard draft").icon(Lucide::Trash).on_click(move |_, window, cx| {
+                    menu.separator().item(PopupMenuItem::new(t!("thread_menu.discard_draft")).icon(Lucide::Trash).on_click(move |_, window, cx| {
                         thread_menu::discard_home_draft(&app, window, cx)
                     }))
                 }
@@ -1968,7 +1968,7 @@ impl Sidebar {
                                             .ghost()
                                             .xsmall()
                                             .icon(Lucide::SquarePen)
-                                            .tooltip("New thread in this project")
+                                            .tooltip(t!("sidebar.new_thread_in_project"))
                                             .on_click(move |_, window, cx| {
                                                 window.dispatch_action(Box::new(NewThreadIn { project: project.0 }), cx)
                                             }),
@@ -2012,7 +2012,7 @@ impl Sidebar {
                     let project_path = project.map(|p| p.path.clone());
                     let (mark_name, mark_seed) = match project {
                         Some(p) => (p.name.clone(), p.id.0),
-                        None => ("No project".to_owned(), 0),
+                        None => (t!("sidebar.no_project").to_owned(), 0),
                     };
                     let settled = thread.settled_ms.is_some();
                     let has_draft = state.drafts.get(&DraftTarget::Thread(id)).is_some_and(|d| !d.text.trim().is_empty() || !d.attachments.is_empty());
@@ -2039,12 +2039,12 @@ impl Sidebar {
                     // one, settle the rest (also in the menu and mod-shift-s).
                     // Dragged up or down, it sweeps over a range of rows.
                     let (quick_label, quick_icon, quick_patch, quick_verb, sweep_action) = if thread.snoozed_until.is_some() {
-                        ("Wake now", Icon::new(Lucide::Clock), ThreadPatch { snooze_until: Some(None), ..Default::default() }, None, SweepAction::Wake)
+                        (t!("thread_menu.wake_now"), Icon::new(Lucide::Clock), ThreadPatch { snooze_until: Some(None), ..Default::default() }, None, SweepAction::Wake)
                     } else if settled {
-                        ("Bring back", Icon::new(Lucide::Undo2), ThreadPatch { settled: Some(false), ..Default::default() }, None, SweepAction::BringBack)
+                        (t!("sidebar.drop.bring_back"), Icon::new(Lucide::Undo2), ThreadPatch { settled: Some(false), ..Default::default() }, None, SweepAction::BringBack)
                     } else {
                         (
-                            "Settle",
+                            t!("thread_menu.settle"),
                             Icon::new(Lucide::ListChecks),
                             ThreadPatch { settled: Some(true), ..Default::default() },
                             Some("Settled"),
@@ -2290,7 +2290,7 @@ impl Sidebar {
                                                 el.child(
                                                     div()
                                                         .id(("draft", id.0))
-                                                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Unsent draft").build(window, cx))
+                                                        .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(t!("sidebar.unsent_draft")).build(window, cx))
                                                         .child(Icon::new(Lucide::Pencil).xsmall().text_color(theme.muted_foreground)),
                                                 )
                                             })
@@ -2512,7 +2512,7 @@ impl Sidebar {
         let query = self.filter_search.read(cx).value().trim().to_owned();
         let mut options: Vec<(u64, String)> = state.active_projects().map(|p| (p.id.0, p.name.clone())).collect();
         if state.threads.values().any(|t| t.project.is_none() && !t.side) {
-            options.push((0, "No project".into()));
+            options.push((0, t!("sidebar.no_project").into()));
         }
         let options: Vec<(u64, String)> = if query.is_empty() {
             options
@@ -2559,12 +2559,12 @@ impl Sidebar {
                     .justify_between()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(if shown.is_empty() { "All projects".to_owned() } else { format!("{} shown", shown.len()) })
+                    .child(if shown.is_empty() { t!("sidebar.all_projects").to_owned() } else { tn!("sidebar.projects_shown", shown.len()) })
                     .child(
                         Button::new("filter-all")
                             .ghost()
                             .xsmall()
-                            .label("Show all")
+                            .label(t!("sidebar.show_all"))
                             .disabled(shown.is_empty())
                             .on_click(|_, _, cx| prefs::update(cx, |p| p.sidebar_projects.clear())),
                     ),
@@ -2646,7 +2646,7 @@ impl Render for Sidebar {
                         .xsmall()
                         .icon(Lucide::ListFilter)
                         .selected(filtered)
-                        .tooltip(if filtered { "Showing some projects" } else { "Show only some projects" }),
+                        .tooltip(if filtered { t!("sidebar.showing_some_projects") } else { t!("sidebar.show_only_some_projects") }),
                 )
                 .content(move |_, _, cx| match this.upgrade() {
                     Some(sidebar) => sidebar.read(cx).render_project_filter(cx),
@@ -2693,7 +2693,7 @@ impl Render for Sidebar {
                             .small()
                             .icon(Lucide::ArrowLeft)
                             .disabled(!can_back)
-                            .tooltip_with_action("Back", &GoBack, None)
+                            .tooltip_with_action(t!("sidebar.back"), &GoBack, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(GoBack), cx)),
                     )
                     .child(
@@ -2702,7 +2702,7 @@ impl Render for Sidebar {
                             .small()
                             .icon(Lucide::ArrowRight)
                             .disabled(!can_forward)
-                            .tooltip_with_action("Forward", &GoForward, None)
+                            .tooltip_with_action(t!("sidebar.forward"), &GoForward, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(GoForward), cx)),
                     )
                     .child(
@@ -2718,7 +2718,7 @@ impl Render for Sidebar {
                             .ghost()
                             .small()
                             .icon(Lucide::Command)
-                            .tooltip_with_action("Search and commands", &OpenPalette, None)
+                            .tooltip_with_action(t!("sidebar.search_and_commands"), &OpenPalette, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenPalette), cx)),
                     )
                     .child(
@@ -2726,7 +2726,7 @@ impl Render for Sidebar {
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::SquarePen))
-                            .tooltip_with_action("New thread", &NewThread, None)
+                            .tooltip_with_action(t!("sidebar.new_thread"), &NewThread, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(NewThread), cx)),
                     ),
             )
@@ -2734,22 +2734,22 @@ impl Render for Sidebar {
                 v_flex()
                     .px_2()
                     .gap_0p5()
-                    .child(nav_item("nav-inbox", Icon::new(IconName::Inbox), "Inbox", Route::Inbox, Some(waiting), &GoInbox))
-                    .child(nav_item("nav-fleet", Icon::new(IconName::LayoutDashboard), "Fleet", Route::Fleet, None, &GoFleet)),
+                    .child(nav_item("nav-inbox", Icon::new(IconName::Inbox), t!("sidebar.inbox"), Route::Inbox, Some(waiting), &GoInbox))
+                    .child(nav_item("nav-fleet", Icon::new(IconName::LayoutDashboard), t!("sidebar.fleet"), Route::Fleet, None, &GoFleet)),
             )
             .child(
                 h_flex()
                     .px_2()
                     .pt_3()
                     .pb_1()
-                    .child(ui::section_label("Threads", cx).px_2().pt_0().pb_0().flex_1())
+                    .child(ui::section_label(t!("sidebar.threads"), cx).px_2().pt_0().pb_0().flex_1())
                     .child(filter)
                     .child(
                         Button::new("search-in-files")
                             .ghost()
                             .xsmall()
                             .icon(Lucide::TextSearch)
-                            .tooltip_with_action("Search in files…", &SearchInFiles, None)
+                            .tooltip_with_action(t!("sidebar.search_in_files"), &SearchInFiles, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(SearchInFiles), cx)),
                     )
                     .child(
@@ -2757,7 +2757,7 @@ impl Render for Sidebar {
                             .ghost()
                             .xsmall()
                             .icon(if by_project { IconName::Folder } else { IconName::Menu })
-                            .tooltip(if by_project { "Group by status" } else { "Group by project" })
+                            .tooltip(if by_project { t!("sidebar.group_by_status") } else { t!("sidebar.group_by_project") })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.by_project = !this.by_project;
                                 this.rebuild(cx);
@@ -2770,7 +2770,7 @@ impl Render for Sidebar {
                             .ghost()
                             .xsmall()
                             .icon(Lucide::FolderPlus)
-                            .tooltip_with_action("Add project…", &AddProject, None)
+                            .tooltip_with_action(t!("sidebar.add_project"), &AddProject, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(AddProject), cx)),
                     ),
             )
@@ -2783,15 +2783,15 @@ impl Render for Sidebar {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(if !self.query.is_empty() {
-                        "No thread matches. Search messages too with # in the palette."
+                        t!("sidebar.empty.no_match")
                     } else if filtered {
-                        "No thread in the projects shown. The filter above shows the others."
+                        t!("sidebar.empty.filtered")
                     } else if unreached {
-                        "Threads on this host show once it is connected."
+                        t!("sidebar.empty.unreached")
                     } else if has_projects {
-                        "No threads yet. Start one from New thread."
+                        t!("sidebar.empty.no_threads")
                     } else {
-                        "Add a folder to start working in it. Orbit uses your existing checkout."
+                        t!("sidebar.empty.no_projects")
                     })
                     .when(!has_projects && !unreached, |el| {
                         el.child(
@@ -2799,7 +2799,7 @@ impl Render for Sidebar {
                                 .small()
                                 .outline()
                                 .icon(Lucide::FolderPlus)
-                                .label("Add project…")
+                                .label(t!("sidebar.add_project"))
                                 .on_click(|_, window, cx| window.dispatch_action(Box::new(AddProject), cx)),
                         )
                     })
@@ -2839,7 +2839,7 @@ impl Render for Sidebar {
                             .ghost()
                             .small()
                             .icon(Lucide::Keyboard)
-                            .tooltip_with_action("Keyboard shortcuts", &ShowShortcuts, None)
+                            .tooltip_with_action(t!("sidebar.keyboard_shortcuts"), &ShowShortcuts, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowShortcuts), cx)),
                     )
                     .child(
@@ -2847,7 +2847,7 @@ impl Render for Sidebar {
                             .ghost()
                             .small()
                             .icon(IconName::Settings)
-                            .tooltip_with_action("Settings", &OpenSettings, None)
+                            .tooltip_with_action(t!("sidebar.settings"), &OpenSettings, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx)),
                     ),
             )
