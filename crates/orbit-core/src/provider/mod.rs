@@ -369,6 +369,25 @@ pub enum SessionInput {
     Configure(ThreadConfig),
     /// End the session and its process tree.
     Shutdown,
+    /// A step of signing in to an MCP server the session reported with
+    /// [`AgentEvent::McpSignIn`]. Runtimes that sign in on their own
+    /// ignore it (the engine doesn't send it to them).
+    McpSignIn { server: String, step: McpSignInStep },
+}
+
+/// What an adapter learned about an MCP server's sign-in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpUpdate {
+    /// The server needs a sign-in before the agent can use it.
+    Needed,
+    /// The sign-in page to open.
+    Open { url: String },
+    /// The sign-in failed (interface copy).
+    Failed { message: String },
+    /// The sign-in the user went through succeeded.
+    SignedIn,
+    /// The server is connected (signed in elsewhere, or no longer asks).
+    Connected,
 }
 
 /// The kind of a streamed content block.
@@ -434,6 +453,8 @@ pub enum AgentEvent {
     /// Account quota state; `utilization` is 0.0–1.0 of the current window.
     Quota { window: String, utilization: Option<f32>, resets_ms: u64, rejected: bool },
     Notice { level: NoticeLevel, text: String },
+    /// An MCP server's sign-in changed (see [`McpUpdate`]).
+    McpSignIn { server: String, update: McpUpdate },
     /// The runtime started (`true`) or finished (`false`) compacting the
     /// conversation to free context; the thread shows "Compacting…" until
     /// it is done or the turn ends.

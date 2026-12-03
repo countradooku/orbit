@@ -10,6 +10,7 @@ mod agent_prefs;
 mod agent_tools;
 #[cfg(test)]
 pub(crate) use agent_tools::read_linked as agent_tools_linked;
+mod accounts;
 mod automations;
 mod awake;
 mod bots;
@@ -31,6 +32,7 @@ mod lifecycle;
 mod links;
 mod maintenance;
 mod mcp_apps;
+mod mcp_sign_in;
 mod orchestrator;
 mod plugins;
 mod policy;

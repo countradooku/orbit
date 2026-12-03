@@ -499,6 +499,8 @@ impl Session {
                 self.apply_config(&config);
             }
             SessionInput::Shutdown => return false,
+            // ACP has no MCP sign-in request; agents sign in on their own.
+            SessionInput::McpSignIn { .. } => {}
         }
         true
     }

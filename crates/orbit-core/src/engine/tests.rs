@@ -10,6 +10,7 @@ use crate::provider::{AgentEvent, BlockKind, SessionHandle, SessionInput, Sessio
 
 mod agent_prefs;
 mod agent_tools;
+mod accounts;
 mod automations;
 mod diffs;
 mod git_actions;
@@ -17,6 +18,7 @@ mod history;
 mod host;
 mod lifecycle;
 mod maintenance;
+mod mcp_sign_in;
 mod providers;
 mod restart;
 mod review;

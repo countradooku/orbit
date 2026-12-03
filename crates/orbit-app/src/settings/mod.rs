@@ -40,6 +40,7 @@ mod outside;
 mod pages;
 mod providers;
 mod threads;
+pub(crate) use providers::open_sign_in;
 pub mod search;
 pub mod themes;
 mod view;

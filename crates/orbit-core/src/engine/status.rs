@@ -423,6 +423,7 @@ impl Orchestrator {
         let fresh_session = self.runtimes.get(&thread).is_some_and(|r| r.cleared.is_some());
         let missing_folder = self.runtimes.get(&thread).and_then(|r| r.missing.clone());
         let goal = self.runtimes.get(&thread).and_then(|r| r.goal.clone());
+        let mcp_sign_ins = self.runtimes.get(&thread).map(|r| r.mcp_sign_ins.clone()).unwrap_or_default();
         ThreadLive {
             liveness,
             last_signal_ms,
@@ -435,6 +436,7 @@ impl Orchestrator {
             request_origins: self.request_origins(thread),
             missing_folder,
             goal,
+            mcp_sign_ins,
         }
     }
 
@@ -455,7 +457,8 @@ impl Orchestrator {
             && previous.fresh_session == live.fresh_session
             && previous.request_origins == live.request_origins
             && previous.missing_folder == live.missing_folder
-            && previous.goal == live.goal;
+            && previous.goal == live.goal
+            && previous.mcp_sign_ins == live.mcp_sign_ins;
         // A turn starting or ending is worth an event; a new signal is not.
         let same_turn = (previous.last_signal_ms == 0) == (live.last_signal_ms == 0);
         if same && same_turn {
@@ -477,6 +480,7 @@ impl Orchestrator {
         threads.extend(self.runtimes.iter().filter(|(_, r)| !r.background.is_empty()).map(|(id, _)| *id));
         threads.extend(self.runtimes.iter().filter(|(_, r)| r.missing.is_some()).map(|(id, _)| *id));
         threads.extend(self.runtimes.iter().filter(|(_, r)| r.goal.is_some()).map(|(id, _)| *id));
+        threads.extend(self.runtimes.iter().filter(|(_, r)| !r.mcp_sign_ins.is_empty()).map(|(id, _)| *id));
         threads.sort();
         threads.dedup();
         threads

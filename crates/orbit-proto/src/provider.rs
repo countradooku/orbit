@@ -75,6 +75,26 @@ pub enum ProvidersCommand {
     /// [`crate::ProviderInfo::message`] says so with the end of its output.
     /// Refused for agents that don't offer one.
     SignIn { instance: String },
+    /// The accounts saved for the configuration folder `instance` runs
+    /// in (Claude Code or Codex), and which one is signed in there now.
+    /// The signed-in account is saved first, so it can always be switched
+    /// back to. Replies [`ProvidersReply::Accounts`].
+    Accounts { instance: String },
+    /// Signs the configuration folder of `instance` in to the saved
+    /// account `account` ([`SavedAccount::id`]): the signed-in account is
+    /// saved and its credential files backed up before they are replaced.
+    /// The folder's idle agent processes end, so the next message starts
+    /// them on the new account; refused while one of them runs a turn.
+    /// Replies [`ProvidersReply::Accounts`].
+    SwitchAccount { instance: String, account: String },
+    /// Removes a saved account from the switcher. Its credentials are moved
+    /// to the backups, not deleted, and the signed-in account can't be
+    /// forgotten. Replies [`ProvidersReply::Accounts`].
+    ForgetAccount { instance: String, account: String },
+    /// Saves the signed-in account, then runs the agent's own sign-in
+    /// (`claude auth login`, `codex login`) for this configuration folder in
+    /// a terminal the user watches. Replies [`ProvidersReply::SigningIn`].
+    AddAccount { instance: String },
 }
 
 impl std::fmt::Debug for ProvidersCommand {
@@ -97,6 +117,14 @@ impl std::fmt::Debug for ProvidersCommand {
             ProvidersCommand::SetUpdateChecks { on } => f.debug_struct("SetUpdateChecks").field("on", on).finish(),
             ProvidersCommand::UpdateAll => f.write_str("UpdateAll"),
             ProvidersCommand::SignIn { instance } => f.debug_struct("SignIn").field("instance", instance).finish(),
+            ProvidersCommand::Accounts { instance } => f.debug_struct("Accounts").field("instance", instance).finish(),
+            ProvidersCommand::SwitchAccount { instance, account } => {
+                f.debug_struct("SwitchAccount").field("instance", instance).field("account", account).finish()
+            }
+            ProvidersCommand::ForgetAccount { instance, account } => {
+                f.debug_struct("ForgetAccount").field("instance", instance).field("account", account).finish()
+            }
+            ProvidersCommand::AddAccount { instance } => f.debug_struct("AddAccount").field("instance", instance).finish(),
         }
     }
 }
@@ -116,7 +144,11 @@ pub enum ProvidersReply {
     Repinned { version: String },
     /// What "Update all" did, per instance.
     UpdatingAll(Vec<UpdateStarted>),
-    /// The agent's sign-in runs in `term`, like [`Self::Updating`].
+    /// The accounts of one configuration folder.
+    Accounts(Box<AccountList>),
+    /// The agent's sign-in runs in `term`, like [`Self::Updating`]. After
+    /// [`ProvidersCommand::AddAccount`], list the accounts again once it
+    /// ends to see the new one.
     SigningIn { term: TermId, command: String },
 }
 
@@ -140,6 +172,45 @@ pub enum UpdateOutcome {
     Repinned { version: String },
     /// It couldn't be updated: why.
     Failed { message: String },
+}
+
+// ── Accounts ─────────────────────────────────────────────────────────────
+
+/// The accounts of one configuration folder (instances that share the
+/// folder share the list).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct AccountList {
+    /// The folder, as the agent sees it.
+    pub config_dir: String,
+    /// The id of the account signed in there now; `None` when signed out.
+    pub current: Option<String>,
+    /// Every saved account, the signed-in one included, by label.
+    pub saved: Vec<SavedAccount>,
+    /// Why the signed-in account could not be read (interface copy).
+    pub problem: Option<String>,
+}
+
+impl AccountList {
+    pub fn current(&self) -> Option<&SavedAccount> {
+        let id = self.current.as_deref()?;
+        self.saved.iter().find(|a| a.id == id)
+    }
+}
+
+/// A saved sign-in. Its credentials stay in Orbit's data folder (readable
+/// by the user only) and never travel: only the label does.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+pub struct SavedAccount {
+    /// Stable for the account (the provider's account id, or a hash).
+    pub id: String,
+    /// The e-mail address, or what else tells the account apart.
+    pub label: String,
+    /// The plan, when the credentials say (`Max 20x`, `plus`).
+    pub plan: Option<String>,
+    /// When its credentials were last saved (Unix ms).
+    pub saved_ms: u64,
 }
 
 /// Everything about provider instances that is not in the settings.
@@ -485,6 +556,35 @@ impl RegistryRunner {
 mod tests {
     use super::*;
     use crate::codec::{decode, encode};
+
+    #[test]
+    fn account_commands_and_lists_round_trip_and_sign_in_codes_stay_out_of_logs() {
+        let list = AccountList {
+            config_dir: "/home/u/.codex".into(),
+            current: Some("ab12".into()),
+            saved: vec![SavedAccount { id: "ab12".into(), label: "me@x.io".into(), plan: Some("Plus".into()), saved_ms: 5 }],
+            problem: None,
+        };
+        assert_eq!(list.current().unwrap().label, "me@x.io");
+        let reply = crate::Reply::Providers(ProvidersReply::Accounts(Box::new(list)));
+        let back: crate::Reply = decode(&encode(&reply)).unwrap();
+        assert_eq!(back, reply);
+        for command in [
+            ProvidersCommand::Accounts { instance: "codex".into() },
+            ProvidersCommand::SwitchAccount { instance: "codex".into(), account: "ab12".into() },
+            ProvidersCommand::ForgetAccount { instance: "codex".into(), account: "ab12".into() },
+            ProvidersCommand::AddAccount { instance: "claude".into() },
+        ] {
+            let wire = crate::Command::Providers(command);
+            let back: crate::Command = decode(&encode(&wire)).unwrap();
+            assert_eq!(back, wire);
+        }
+        let step = crate::McpSignInStep::Finish { callback_url: "http://localhost/cb?code=SECRET".into() };
+        let command = crate::Command::McpSignIn { thread: crate::ThreadId(1), server: "linear".into(), step };
+        assert!(!format!("{command:?}").contains("SECRET"), "the one-time code never reaches a log");
+        let back: crate::Command = decode(&encode(&command)).unwrap();
+        assert_eq!(back, command);
+    }
 
     #[test]
     fn versions_compare_by_number_and_releases_beat_prereleases() {

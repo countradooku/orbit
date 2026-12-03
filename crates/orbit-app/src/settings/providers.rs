@@ -195,11 +195,19 @@ fn open_update(app: Entity<AppState>, term: TermId, command: String, name: &str,
     open_terminal(app, Job::Update, term, command, name, window, cx);
 }
 
+/// The agent's own sign-in (`ProvidersCommand::AddAccount`) running in
+/// `term`, in a dialog like an update's.
+pub(crate) fn open_sign_in(app: Entity<AppState>, term: TermId, command: String, name: &str, window: &mut Window, cx: &mut App) {
+    open_terminal(app, Job::AddAccount, term, command, name, window, cx);
+}
+
 /// What a terminal dialog runs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Job {
     Update,
     SignIn,
+    /// Signs a Claude Code or Codex folder in to another account.
+    AddAccount,
 }
 
 fn open_terminal(app: Entity<AppState>, job: Job, term: TermId, command: String, name: &str, window: &mut Window, cx: &mut App) {
@@ -208,6 +216,7 @@ fn open_terminal(app: Entity<AppState>, job: Job, term: TermId, command: String,
     let title = match job {
         Job::Update => format!("Updating {name}"),
         Job::SignIn => format!("Signing in to {name}"),
+        Job::AddAccount => format!("Sign {name} in to another account"),
     };
     crate::ui::open_dialog(window, cx, move |dialog, _, _| dialog.title(title.clone()).w(px(720.)).child(view.clone()));
     window.focus(&focus, cx);
@@ -294,7 +303,16 @@ impl Render for UpdateView {
             (Job::SignIn, Some(Some(code))) => {
                 (format!("The sign-in failed (exit code {code}). Its output is above and on the agent’s card."), theme.danger)
             }
-            (Job::SignIn, Some(None)) => ("The sign-in stopped.".to_owned(), theme.muted_foreground),
+            (Job::SignIn | Job::AddAccount, Some(None)) => ("The sign-in stopped.".to_owned(), theme.muted_foreground),
+            (Job::AddAccount, None) => {
+                ("Signing in. Follow the agent in the terminal; it may open your browser.".to_owned(), theme.muted_foreground)
+            }
+            (Job::AddAccount, Some(Some(0))) => {
+                ("Signed in. Both accounts are in the model picker’s Account list now.".to_owned(), theme.success)
+            }
+            (Job::AddAccount, Some(Some(code))) => {
+                (format!("The sign-in failed (exit code {code}). Your previous account is saved."), theme.danger)
+            }
         };
         v_flex()
             .gap_3()

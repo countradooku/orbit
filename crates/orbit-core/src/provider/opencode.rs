@@ -536,6 +536,8 @@ impl Session {
                 self.spec.config = config;
             }
             SessionInput::Shutdown => {}
+            // OpenCode signs in to MCP servers itself (`opencode mcp auth`).
+            SessionInput::McpSignIn { .. } => {}
         }
     }
 

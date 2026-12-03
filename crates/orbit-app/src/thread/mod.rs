@@ -33,6 +33,7 @@ mod history;
 mod inspector;
 mod inspector_results;
 mod jump;
+mod mcp_sign_in;
 mod message_edit;
 mod mcp_apps;
 mod missing;
@@ -268,6 +269,8 @@ pub struct ThreadView {
     /// Runs whose preview opened by itself (target, start), so each start
     /// opens it once.
     auto_previewed: std::collections::HashSet<(String, u64)>,
+    /// The field for the address an MCP sign-in ended on (`mcp_sign_in.rs`).
+    mcp_paste: Option<mcp_sign_in::PasteField>,
     /// Debug builds: steps to run once the timeline loads, from
     /// `ORBIT_DEBUG_THREAD` (for screenshots), e.g. `find:token;inspect`.
     debug_steps: Option<String>,
@@ -463,6 +466,7 @@ impl ThreadView {
             stop_requested: None,
             dismissed: None,
             auto_previewed: Default::default(),
+            mcp_paste: None,
             debug_steps: if cfg!(debug_assertions) { std::env::var("ORBIT_DEBUG_THREAD").ok() } else { None },
             debug_questions: false,
             header: Default::default(),
@@ -2031,6 +2035,7 @@ impl Focusable for ThreadView {
 
 impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mcp_banners = self.render_mcp_sign_ins(window, cx);
         if self.loaded && let Some(steps) = self.debug_steps.take() {
             let view = cx.entity();
             window.defer(cx, move |window, cx| view.update(cx, |this, cx| this.run_debug_steps(&steps, window, cx)));
@@ -2142,6 +2147,7 @@ impl Render for ThreadView {
                             .children(self.render_background(cx))
                             .child(crate::composer::QueuePanel::new(self.id, &self.composer))
                             // Banners sit on the composer's top edge.
+                            .children(mcp_banners)
                             .children(self.render_banner(cx))
                             .children(crate::review::branch_banner(&self.app, self.id, cx))
                             .child(self.composer.clone()),

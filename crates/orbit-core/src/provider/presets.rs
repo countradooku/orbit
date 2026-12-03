@@ -66,6 +66,9 @@ pub fn all() -> Vec<Preset> {
         acp("goose", "Goose", "goose", &["acp"]),
         acp("antigravity", "Antigravity", "agy", &["acp"]),
         acp("fx", "fx", "fx", &["acp"]),
+        // Meta's Muse Code speaks ACP natively (`muse acp`), so Orbit drives
+        // it like any ACP agent: no Node SDK, no bundled runtime.
+        acp("muse", "Muse Code", "muse", &["acp"]),
     ]
     .into_iter()
     // Plugin agents are listed even before they are installed: their
@@ -120,5 +123,14 @@ mod tests {
         assert!(list.iter().any(|(i, listed)| i.id == "claude" && *listed));
         assert!(list.iter().any(|(i, listed)| i.id == "qwen" && !*listed), "found only when installed");
         assert_eq!(find(&[], "grok").unwrap().args, ["agent", "stdio"]);
+    }
+
+    #[test]
+    fn muse_code_runs_through_its_own_acp_mode() {
+        let muse = find(&[], "muse").expect("Muse Code is a preset");
+        assert_eq!((muse.kind, muse.name.as_str(), muse.binary.as_str()), (ProviderKind::Acp, "Muse Code", "muse"));
+        assert_eq!(muse.args, ["acp"]);
+        let listed = effective(&[]);
+        assert!(listed.iter().any(|(i, listed)| i.id == "muse" && !*listed), "listed only once `muse` is found");
     }
 }

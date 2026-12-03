@@ -34,6 +34,7 @@ mod history;
 mod images;
 mod markdown;
 mod menu;
+mod accounts;
 mod model_picker;
 mod queue;
 mod redirect;

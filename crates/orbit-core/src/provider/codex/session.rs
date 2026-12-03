@@ -8,7 +8,8 @@ use serde::Serialize;
 use sonic_rs::{JsonValueTrait, LazyValue, Value, json};
 use tokio::time::Instant;
 
-use super::super::{AgentEvent, BlockKind, EventSender, PromptAttachment, SessionInput, SessionSpec, TurnOutcome};
+use super::super::{AgentEvent, BlockKind, EventSender, McpUpdate, PromptAttachment, SessionInput, SessionSpec, TurnOutcome};
+use super::mcp_login;
 use super::map;
 use super::rpc::Connection;
 use super::wire::*;
@@ -97,6 +98,8 @@ enum Call {
     Command { seq: u64, command: map::CodexCommand },
     Steer(Prompt),
     Interrupt,
+    /// `mcpServer/oauth/login` for this server.
+    McpLogin { server: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -216,6 +219,8 @@ struct Session {
     calls: HashMap<u64, (Call, Option<Instant>)>,
     catalog_waiting: usize,
     model_buffer: Vec<Model>,
+    /// MCP sign-ins Codex started, by server: where its listener waits.
+    mcp_logins: HashMap<String, mcp_login::Pending>,
 }
 
 impl Session {
@@ -253,6 +258,7 @@ impl Session {
             calls: HashMap::new(),
             catalog_waiting: 0,
             model_buffer: Vec::new(),
+            mcp_logins: HashMap::new(),
         }
     }
 
@@ -319,7 +325,7 @@ impl Session {
                         self.queue.push_back(Prompt { uuid: Some(uuid), text, attachments });
                     }
                     Ok(SessionInput::Configure(config)) => self.configure(config),
-                    Ok(SessionInput::Interrupt | SessionInput::Resolve { .. }) => {}
+                    Ok(SessionInput::Interrupt | SessionInput::Resolve { .. } | SessionInput::McpSignIn { .. }) => {}
                 },
             }
         }
@@ -381,6 +387,49 @@ impl Session {
             SessionInput::Resolve { provider_ref, decision } => self.resolve(conn, &provider_ref, decision),
             SessionInput::Configure(config) => self.configure(config),
             SessionInput::Shutdown => {}
+            SessionInput::McpSignIn { server, step } => self.mcp_sign_in(conn, server, step),
+        }
+    }
+
+    /// Starts or finishes signing in to an MCP server.
+    fn mcp_sign_in(&mut self, conn: &mut Connection, server: String, step: McpSignInStep) {
+        match step {
+            McpSignInStep::Start => {
+                let Some(thread_id) = self.thread_id.clone() else {
+                    let message = "Codex hasn’t opened this thread yet. Send a message, then sign in.".to_owned();
+                    self.emit(AgentEvent::McpSignIn { server, update: McpUpdate::Failed { message } });
+                    return;
+                };
+                // With the thread, Codex reconnects the server there once
+                // the sign-in succeeds.
+                let id = conn.request("mcpServer/oauth/login", &json!({ "name": server, "threadId": thread_id }));
+                self.calls.insert(id, (Call::McpLogin { server }, None));
+            }
+            McpSignInStep::Finish { callback_url } => {
+                let Some(pending) = self.mcp_logins.get(&server) else {
+                    let message = format!("Start the sign-in to {server} again.");
+                    self.emit(AgentEvent::McpSignIn { server, update: McpUpdate::Failed { message } });
+                    return;
+                };
+                let address = match pending.callback(&callback_url) {
+                    Ok(address) => address,
+                    Err(message) => {
+                        self.emit(AgentEvent::McpSignIn { server, update: McpUpdate::Failed { message } });
+                        return;
+                    }
+                };
+                // Codex's listener is on this machine; the answer arrives
+                // as `mcpServer/oauthLogin/completed`.
+                let events = self.events.clone();
+                let thread = self.spec.thread;
+                tokio::spawn(async move {
+                    if let Err(message) = mcp_login::deliver(&address).await {
+                        use crossfire::BlockingTxTrait as _;
+                        let _ = events.send((thread, AgentEvent::McpSignIn { server, update: McpUpdate::Failed { message } }));
+                    }
+                });
+            }
+            McpSignInStep::Dismiss => {}
         }
     }
 
@@ -940,6 +989,24 @@ impl Session {
                     self.emit(AgentEvent::Notice { level: NoticeLevel::Warning, text: format!("Codex couldn't stop the turn: {}", err.message) });
                 }
             }
+            Call::McpLogin { server } => {
+                let update = match result.map(sonic_rs::from_str::<McpOauthLogin>) {
+                    Ok(Ok(login)) => {
+                        match mcp_login::Pending::of(&login.authorization_url) {
+                            Some(pending) => {
+                                self.mcp_logins.insert(server.clone(), pending);
+                            }
+                            None => {
+                                self.mcp_logins.remove(&server);
+                            }
+                        }
+                        McpUpdate::Open { url: login.authorization_url }
+                    }
+                    Ok(Err(err)) => McpUpdate::Failed { message: format!("Codex’s answer was unreadable: {err}") },
+                    Err(err) => McpUpdate::Failed { message: format!("Codex couldn’t start the sign-in: {}", err.message) },
+                };
+                self.emit(AgentEvent::McpSignIn { server, update });
+            }
         }
         None
     }
@@ -1247,12 +1314,26 @@ impl Session {
                 }
             }
             "mcpServer/startupStatus/updated" => {
-                if let Ok(n) = sonic_rs::from_str::<McpServerStatus>(params)
-                    && n.status == "failed"
-                {
-                    let error = n.error.map(|e| format!(": {e}")).unwrap_or_default();
-                    self.emit(AgentEvent::Notice { level: NoticeLevel::Warning, text: format!("MCP server {} failed to start{error}", n.name) });
+                let Ok(n) = sonic_rs::from_str::<McpServerStatus>(params) else { return };
+                match mcp_login::startup_update(&n.status, n.error.as_deref(), n.failure_reason.as_deref()) {
+                    // The thread offers the sign-in instead of an error.
+                    Some(update) => self.emit(AgentEvent::McpSignIn { server: n.name, update }),
+                    None if n.status == "failed" => {
+                        let error = n.error.map(|e| format!(": {e}")).unwrap_or_default();
+                        self.emit(AgentEvent::Notice { level: NoticeLevel::Warning, text: format!("MCP server {} failed to start{error}", n.name) });
+                    }
+                    None => {}
                 }
+            }
+            "mcpServer/oauthLogin/completed" => {
+                let Ok(n) = sonic_rs::from_str::<McpOauthCompleted>(params) else { return };
+                self.mcp_logins.remove(&n.name);
+                let update = if n.success {
+                    McpUpdate::SignedIn
+                } else {
+                    McpUpdate::Failed { message: n.error.unwrap_or_else(|| format!("{} didn’t accept the sign-in. Start again.", n.name)) }
+                };
+                self.emit(AgentEvent::McpSignIn { server: n.name, update });
             }
             _ => {}
         }

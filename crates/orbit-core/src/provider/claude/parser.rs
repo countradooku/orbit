@@ -29,12 +29,14 @@ use sonic_rs::LazyValue;
 
 use super::catalog::{self, Catalog, InitResponse};
 use super::tools;
-use crate::provider::{AgentEvent, BlockKind, TurnOutcome};
+use crate::provider::{AgentEvent, BlockKind, McpUpdate, TurnOutcome};
 
 /// Request id of the `initialize` control request.
 pub const INIT_ID: &str = "orbit_init";
 /// Prefix of interrupt control request ids.
 pub const INTERRUPT_PREFIX: &str = "orbit_interrupt_";
+/// Request ids of MCP sign-in control requests.
+pub const MCP_PREFIX: &str = "orbit_mcp_";
 
 /// What one line produced.
 #[derive(Debug, Default)]
@@ -132,6 +134,9 @@ struct Frame<'a> {
     // rate_limit_event
     #[serde(borrow, default)]
     rate_limit_info: Option<RateLimitInfo<'a>>,
+    // system/init: the MCP servers and their state
+    #[serde(borrow, default)]
+    mcp_servers: Option<Vec<McpServerEntry<'a>>>,
     // result
     #[serde(default)]
     is_error: bool,
@@ -391,6 +396,35 @@ struct ControlResponse<'a> {
 }
 
 #[derive(Deserialize)]
+struct McpServerEntry<'a> {
+    #[serde(borrow, default)]
+    name: Cow<'a, str>,
+    #[serde(borrow, default)]
+    status: Cow<'a, str>,
+    /// `user`, `project`, `dynamic`… or `claudeai` for claude.ai's
+    /// connectors.
+    #[serde(borrow, default)]
+    source: Option<Cow<'a, str>>,
+}
+
+/// The answer to `mcp_authenticate`.
+#[derive(Deserialize)]
+struct McpAuthenticated {
+    #[serde(default, rename = "requiresUserAction")]
+    requires_user_action: bool,
+    #[serde(default, rename = "authUrl")]
+    auth_url: Option<String>,
+}
+
+/// Which MCP sign-in control request a response answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpCall {
+    Authenticate,
+    Callback,
+    Reconnect,
+}
+
+#[derive(Deserialize)]
 struct Applied<'a> {
     #[serde(borrow, default)]
     model: Option<Cow<'a, str>>,
@@ -559,6 +593,9 @@ pub struct Parser {
     pub guard: GuardSettings,
     /// Plugin hooks that veto tool calls through the same hook.
     pub tool_policy: crate::provider::ToolPolicy,
+    /// MCP sign-in requests waiting for their answer, by request id.
+    mcp_calls: HashMap<String, (String, McpCall)>,
+    next_mcp: u64,
 }
 
 impl Parser {
@@ -588,7 +625,61 @@ impl Parser {
             goal: None,
             guard: GuardSettings { enabled: false, rules: Vec::new() },
             tool_policy: Default::default(),
+            mcp_calls: HashMap::new(),
+            next_mcp: 0,
         }
+    }
+
+    /// The control request for an MCP sign-in step; its answer becomes an
+    /// [`AgentEvent::McpSignIn`].
+    pub fn mcp_request(&mut self, server: &str, call: McpCall, callback_url: Option<&str>) -> String {
+        self.next_mcp += 1;
+        let id = format!("{MCP_PREFIX}{}", self.next_mcp);
+        let name = json_str(server);
+        let request = match call {
+            McpCall::Authenticate => format!(r#"{{"subtype":"mcp_authenticate","serverName":{name}}}"#),
+            McpCall::Callback => format!(
+                r#"{{"subtype":"mcp_oauth_callback_url","serverName":{name},"callbackUrl":{}}}"#,
+                json_str(callback_url.unwrap_or_default())
+            ),
+            McpCall::Reconnect => format!(r#"{{"subtype":"mcp_reconnect","serverName":{name}}}"#),
+        };
+        self.mcp_calls.insert(id.clone(), (server.to_owned(), call));
+        format!(r#"{{"type":"control_request","request_id":"{id}","request":{request}}}"#)
+    }
+
+    /// Answers to MCP sign-in requests; a pasted address is followed by a
+    /// reconnect.
+    fn on_mcp_response(&mut self, server: String, call: McpCall, r: &ControlResponse, out: &mut Output) {
+        let ok = r.subtype == "success";
+        let error = || r.error.as_deref().unwrap_or("no details").to_owned();
+        let update = match (call, ok) {
+            (McpCall::Authenticate, true) => {
+                let answer = r.response.as_ref().and_then(|v| sonic_rs::from_str::<McpAuthenticated>(v.as_raw_str()).ok());
+                match answer {
+                    Some(McpAuthenticated { requires_user_action: true, auth_url: Some(url) }) if !url.is_empty() => McpUpdate::Open { url },
+                    // Signed in already (another client, a token on disk).
+                    _ => McpUpdate::SignedIn,
+                }
+            }
+            (McpCall::Authenticate, false) => McpUpdate::Failed { message: format!("Claude Code couldn’t start the sign-in: {}", error()) },
+            (McpCall::Callback, true) => {
+                // The CLI reconnects after its own callback page, not after
+                // a pasted address.
+                let line = self.mcp_request(&server, McpCall::Reconnect, None);
+                out.replies.push(line);
+                return;
+            }
+            (McpCall::Callback, false) => McpUpdate::Failed {
+                message: "Claude Code didn’t accept that address. Paste the address your browser went to after you approved, or start again."
+                    .into(),
+            },
+            (McpCall::Reconnect, true) => McpUpdate::SignedIn,
+            (McpCall::Reconnect, false) => McpUpdate::Failed {
+                message: format!("Signed in, but {server} didn’t reconnect ({}). Restart the agent to use it.", error()),
+            },
+        };
+        out.events.push(AgentEvent::McpSignIn { server, update });
     }
 
     pub fn turn_active(&self) -> bool {
@@ -974,6 +1065,20 @@ impl Parser {
                         out.events.push(AgentEvent::Catalog(catalog.info.clone()));
                     }
                 }
+                for server in f.mcp_servers.iter().flatten() {
+                    // claude.ai's connectors the user never connected
+                    // report `needs-auth` too; they are connected on
+                    // claude.ai, not here.
+                    if server.source.as_deref() == Some("claudeai") || server.name.starts_with("claude.ai ") {
+                        continue;
+                    }
+                    let update = match server.status.as_ref() {
+                        "needs-auth" => McpUpdate::Needed,
+                        "connected" => McpUpdate::Connected,
+                        _ => continue,
+                    };
+                    out.events.push(AgentEvent::McpSignIn { server: server.name.to_string(), update });
+                }
                 self.ensure_turn(Self::first_prompt(f), out);
             }
             "status" => {
@@ -1251,6 +1356,10 @@ impl Parser {
         let Some(raw) = &f.response else { return };
         let Ok(r) = sonic_rs::from_str::<ControlResponse>(raw.as_raw_str()) else { return };
         let ok = r.subtype == "success";
+        if let Some((server, call)) = self.mcp_calls.remove(r.request_id.as_ref()) {
+            self.on_mcp_response(server, call, &r, out);
+            return;
+        }
         if r.request_id == INIT_ID {
             let parsed = r.response.as_ref().and_then(|v| sonic_rs::from_str::<InitResponse>(v.as_raw_str()).ok());
             match parsed {
@@ -1952,5 +2061,57 @@ mod tests {
         let cwd = std::path::Path::new("/repo");
         assert_eq!(path_rule("/repo/src/a.rs", cwd), "src/a.rs");
         assert_eq!(path_rule("/etc/hosts", cwd), "//etc/hosts");
+    }
+    fn mcp_events(out: &Output) -> Vec<(String, McpUpdate)> {
+        out.events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::McpSignIn { server, update } => Some((server.clone(), update.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn init_reports_servers_that_need_a_sign_in_but_not_claude_ai_connectors() {
+        let mut p = Parser::new("/repo".into(), "s1".into(), Access::Ask, None);
+        let mut out = Output::default();
+        let init = br#"{"type":"system","subtype":"init","session_id":"s1","mcp_servers":[{"name":"linear","status":"needs-auth"},{"name":"claude.ai Gmail","status":"needs-auth"},{"name":"files","status":"connected"},{"name":"slow","status":"pending"}]}"#;
+        p.feed(init, &mut out);
+        assert_eq!(mcp_events(&out), [("linear".into(), McpUpdate::Needed), ("files".into(), McpUpdate::Connected)]);
+    }
+
+    #[test]
+    fn a_sign_in_runs_through_control_requests_and_reconnects_after_a_pasted_address() {
+        let mut p = Parser::new("/repo".into(), "s1".into(), Access::Ask, None);
+        let start = p.mcp_request("linear", McpCall::Authenticate, None);
+        assert!(start.contains(r#""request":{"subtype":"mcp_authenticate","serverName":"linear"}"#), "{start}");
+        let mut out = Output::default();
+        p.feed(br#"{"type":"control_response","response":{"subtype":"success","request_id":"orbit_mcp_1","response":{"requiresUserAction":true,"authUrl":"https://auth.example/a"}}}"#, &mut out);
+        assert_eq!(mcp_events(&out), [("linear".into(), McpUpdate::Open { url: "https://auth.example/a".into() })]);
+
+        let finish = p.mcp_request("linear", McpCall::Callback, Some("http://localhost:5/cb?code=1&state=2"));
+        assert!(finish.contains(r#""callbackUrl":"http://localhost:5/cb?code=1&state=2""#), "{finish}");
+        out.clear();
+        p.feed(br#"{"type":"control_response","response":{"subtype":"success","request_id":"orbit_mcp_2","response":{}}}"#, &mut out);
+        assert!(mcp_events(&out).is_empty(), "not signed in until it reconnects");
+        assert_eq!(out.replies.len(), 1);
+        assert!(out.replies[0].contains(r#""subtype":"mcp_reconnect","serverName":"linear""#), "{}", out.replies[0]);
+        out.clear();
+        p.feed(br#"{"type":"control_response","response":{"subtype":"success","request_id":"orbit_mcp_3","response":{}}}"#, &mut out);
+        assert_eq!(mcp_events(&out), [("linear".into(), McpUpdate::SignedIn)]);
+
+        // Refusals become a failed step, never a setting-change warning.
+        p.mcp_request("linear", McpCall::Callback, Some("http://x"));
+        out.clear();
+        p.feed(br#"{"type":"control_response","response":{"subtype":"error","request_id":"orbit_mcp_4","error":"bad state"}}"#, &mut out);
+        assert!(matches!(&mcp_events(&out)[..], [(_, McpUpdate::Failed { .. })]));
+        assert!(!out.events.iter().any(|e| matches!(e, AgentEvent::Notice { .. })));
+
+        // Already signed in: no page to open.
+        p.mcp_request("github", McpCall::Authenticate, None);
+        out.clear();
+        p.feed(br#"{"type":"control_response","response":{"subtype":"success","request_id":"orbit_mcp_5","response":{"requiresUserAction":false}}}"#, &mut out);
+        assert_eq!(mcp_events(&out), [("github".into(), McpUpdate::SignedIn)]);
     }
 }

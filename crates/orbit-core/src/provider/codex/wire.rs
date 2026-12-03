@@ -413,6 +413,27 @@ pub struct McpServerStatus {
     pub status: String,
     #[serde(default)]
     pub error: Option<String>,
+    /// `reauthenticationRequired` when the server needs a sign-in.
+    #[serde(default, rename = "failureReason")]
+    pub failure_reason: Option<String>,
+}
+
+/// The answer to `mcpServer/oauth/login`.
+#[derive(Deserialize)]
+pub struct McpOauthLogin {
+    #[serde(rename = "authorizationUrl")]
+    pub authorization_url: String,
+}
+
+/// `mcpServer/oauthLogin/completed`.
+#[derive(Deserialize)]
+pub struct McpOauthCompleted {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

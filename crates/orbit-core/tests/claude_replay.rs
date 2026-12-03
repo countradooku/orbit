@@ -144,6 +144,7 @@ fn sig(e: &AgentEvent) -> String {
         AgentEvent::Notice { level, text } => format!("Notice {level:?} {text}"),
         AgentEvent::Compacting(on) => format!("Compacting {on}"),
         AgentEvent::Compacted { before, after, auto } => format!("Compacted {before} -> {after} auto={auto}"),
+        AgentEvent::McpSignIn { server, update } => format!("McpSignIn {server} {update:?}"),
         AgentEvent::Checkpoint { provider_message } => format!("Checkpoint {provider_message}"),
         AgentEvent::TurnFinished { outcome, usage, .. } => format!(
             "TurnFinished {outcome:?} cost={} ctx={} window={} in={} out={} cr={} cw={}",
@@ -336,7 +337,11 @@ fn readonly_threads_deny_side_effects_without_asking() {
 #[test]
 fn a_steer_that_misses_the_turn_runs_as_the_next_turn() {
     let r = replay("steer.jsonl", REAL_CWD);
-    let s: Vec<String> = filtered(&r).into_iter().filter(|l| !l.starts_with("Quota")).collect();
+    // The recorded `system/init` lists its MCP servers, all connected.
+    assert!(filtered(&r).iter().any(|l| l == "McpSignIn herd Connected"));
+    assert!(!filtered(&r).iter().any(|l| l.starts_with("McpSignIn claude.ai")), "claude.ai's connectors are not this machine's");
+    let s: Vec<String> =
+        filtered(&r).into_iter().filter(|l| !l.starts_with("Quota") && !l.starts_with("McpSignIn")).collect();
     assert_eq!(s[2], "TurnStarted Some(\"29932a0b-17bb-4d46-8b7c-43ffd832a901\")");
     // The init that starts the turn says which commands are skills.
     assert_eq!(s[3], "Catalog models=14 commands=4");

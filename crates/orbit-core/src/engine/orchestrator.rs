@@ -130,6 +130,8 @@ pub(crate) struct Runtime {
     pub(crate) missing: Option<String>,
     /// The goal the agent last said it works toward (`/goal`).
     pub(crate) goal: Option<Goal>,
+    /// MCP servers waiting for a sign-in (`engine/mcp_sign_in.rs`).
+    pub(crate) mcp_sign_ins: Vec<McpSignIn>,
 }
 
 pub struct Orchestrator {
@@ -1072,6 +1074,7 @@ impl Orchestrator {
                 Outcome::Ready(result) => result,
                 Outcome::Deferred(future) => futures_block_on(future),
             },
+            Command::McpSignIn { thread, server, step } => self.mcp_sign_in(thread, server, step),
             // Its slow work finishes on the engine thread, which blocking
             // here would hold: it runs in a task as `handle` would run it,
             // and what it finds arrives as `Event::ProvidersState`. With no
@@ -2271,6 +2274,7 @@ impl Orchestrator {
                 self.lifecycle(thread_id, Lifecycle::Compacted { before, after, auto })
             }
             AgentEvent::RequestFrom { provider_ref, task } => self.note_request_from(thread_id, &provider_ref, &task),
+            AgentEvent::McpSignIn { server, update } => self.on_mcp_update(thread_id, server, update),
             // Live state only (`status_on_agent`).
             AgentEvent::Compacting(_) => {}
             AgentEvent::Goal(goal) => {
@@ -2311,6 +2315,7 @@ impl Orchestrator {
                         self.put_item(thread_id, item);
                     }
                 }
+                self.clear_mcp_sign_ins(thread_id);
                 let busy = self.runtimes.get(&thread_id).is_some_and(|r| r.turn.is_some());
                 if busy {
                     let message = error.unwrap_or_else(|| "The agent exited unexpectedly.".into());

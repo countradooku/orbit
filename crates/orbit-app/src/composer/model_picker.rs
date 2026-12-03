@@ -56,6 +56,8 @@ pub(super) struct ModelPicker {
     /// The rail's agent shows its older models too.
     show_older: bool,
     scroll: ScrollHandle,
+    /// The Account section for the agent on the rail (`accounts.rs`).
+    pub(super) accounts: super::accounts::Accounts,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -78,6 +80,7 @@ impl ModelPicker {
             rail: Rail::Favourites,
             show_older: false,
             scroll: ScrollHandle::new(),
+            accounts: Default::default(),
             _subscriptions: vec![sub],
         }
     }
@@ -107,6 +110,7 @@ impl ModelPicker {
             show_older: self.show_older,
             scroll: self.scroll.clone(),
             ultrathink_typed,
+            accounts: super::accounts::AccountsView::of(&self.accounts),
         };
         // A floating surface: the kit keeps its surface and shadow, Orbit
         // its floating corner radius.
@@ -154,6 +158,7 @@ struct MenuView {
     scroll: ScrollHandle,
     /// The message typed asks for Ultrathink by its keyword (Claude Code).
     ultrathink_typed: bool,
+    accounts: Option<super::accounts::AccountsView>,
 }
 
 /// What the effort control says while the message holds the keyword.
@@ -193,6 +198,7 @@ impl Composer {
         // (`track_focus`), so typing and the arrow keys reach it.
         picker.search.update(cx, |search, cx| search.set_value("", window, cx));
         self.highlight_current(cx);
+        self.load_rail_accounts(cx);
         cx.notify();
     }
 
@@ -262,6 +268,7 @@ impl Composer {
         self.model_picker.rail = rail;
         self.model_picker.show_older = false;
         self.highlight_current(cx);
+        self.load_rail_accounts(cx);
         cx.notify();
     }
 
@@ -281,6 +288,14 @@ impl Composer {
             self.model_picker.selected = ix;
             self.pick_selected_model(window, cx);
         }
+    }
+    /// The accounts of the agent on the rail (none for the starred models).
+    fn load_rail_accounts(&mut self, cx: &mut Context<Self>) {
+        let instance = match &self.model_picker.rail {
+            Rail::Instance(id) => Some(id.clone()),
+            Rail::Favourites => None,
+        };
+        self.load_accounts(instance, cx);
     }
 
     fn toggle_favourite(instance: String, model: String, cx: &mut App) {
@@ -716,6 +731,9 @@ fn render_menu(
                 );
             }
         }
+    }
+    if let Some(accounts) = view.accounts.as_ref().filter(|_| query.is_empty()) {
+        pane = pane.child(div().my_1().h_px().bg(theme.border)).child(super::accounts::render(accounts, this, cx));
     }
     h_flex()
         .items_start()

@@ -186,7 +186,11 @@ pub use workspace::*;
 /// read-only device with `TerminalReady`); and preview browser, SnapShot and
 /// Devices (`HostCommand::Devices` and `Browser`, `HostReply::Devices` and
 /// `Browser`; see [`devices`]).
-pub const PROTOCOL_VERSION: u16 = 54;
+/// Version 55, the missing-rows agents package: MCP sign-in from the thread
+/// (`Command::McpSignIn`, `ThreadLive::mcp_sign_ins`) and account switching
+/// (new `ProvidersCommand` variants `Accounts`, `SwitchAccount`,
+/// `ForgetAccount` and `AddAccount`, `ProvidersReply::Accounts`).
+pub const PROTOCOL_VERSION: u16 = 55;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";

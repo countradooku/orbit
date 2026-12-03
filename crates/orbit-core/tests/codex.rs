@@ -901,3 +901,64 @@ async fn goal_sets_codex_working_toward_it_and_its_turns_follow() {
     assert!(message.contains("Update Codex"), "{message}");
     session.send(SessionInput::Shutdown);
 }
+
+// ---------------------------------------------------------------------------
+// MCP sign-in
+
+#[tokio::test]
+async fn an_mcp_server_sign_in_is_delivered_to_codexs_listener_and_reported() {
+    use provider::McpUpdate;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    // Codex's loopback listener, as `mcpServer/oauth/login` starts it.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let callback = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let n = socket.read(&mut buf).await.unwrap();
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    });
+    let page = format!("https://auth.example/authorize?client_id=c&redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fcallback&state=st-1");
+    let fake = Fake::new(vec![run(vec![
+        expect("thread/start", thread("thr_1")),
+        send(
+            "mcpServer/startupStatus/updated",
+            json!({"threadId": "thr_1", "name": "linear", "status": "failed",
+                   "error": "The linear MCP server is not logged in. Run `codex mcp login linear`.",
+                   "failureReason": "reauthenticationRequired"}),
+        ),
+        send("mcpServer/startupStatus/updated", json!({"threadId": "thr_1", "name": "broken", "status": "failed", "error": "spawn failed"})),
+        expect("mcpServer/oauth/login", json!({"authorizationUrl": page})),
+        json!({"sleepMs": 400}),
+        send("mcpServer/oauthLogin/completed", json!({"threadId": "thr_1", "name": "linear", "success": true})),
+    ])]);
+    let (session, rx) = fake.start(fake.spec(codex_config()));
+    let events = until(&rx, |e| matches!(e, AgentEvent::McpSignIn { .. })).await;
+    assert!(matches!(events.last(), Some(AgentEvent::McpSignIn { server, update: McpUpdate::Needed }) if server == "linear"));
+    let events = until(&rx, |e| matches!(e, AgentEvent::Notice { .. })).await;
+    assert!(matches!(events.last(), Some(AgentEvent::Notice { text, .. }) if text.contains("broken")), "other failures stay notices");
+
+    session.send(SessionInput::McpSignIn { server: "linear".into(), step: McpSignInStep::Start });
+    let events = until(&rx, |e| matches!(e, AgentEvent::McpSignIn { .. })).await;
+    assert!(matches!(events.last(), Some(AgentEvent::McpSignIn { update: McpUpdate::Open { url }, .. }) if *url == page));
+    assert_eq!(str_at(&fake.requests(0, "mcpServer/oauth/login")[0], &["threadId"]), Some("thr_1"));
+
+    // A pasted address from another sign-in is refused without a request.
+    session.send(SessionInput::McpSignIn {
+        server: "linear".into(),
+        step: McpSignInStep::Finish { callback_url: format!("http://127.0.0.1:{port}/callback?code=x&state=other") },
+    });
+    let events = until(&rx, |e| matches!(e, AgentEvent::McpSignIn { .. })).await;
+    assert!(matches!(events.last(), Some(AgentEvent::McpSignIn { update: McpUpdate::Failed { .. }, .. })));
+
+    session.send(SessionInput::McpSignIn {
+        server: "linear".into(),
+        step: McpSignInStep::Finish { callback_url: format!("http://127.0.0.1:{port}/callback?code=c0de&state=st-1") },
+    });
+    let request = tokio::time::timeout(WAIT, callback).await.unwrap().unwrap();
+    assert!(request.starts_with("GET /callback?code=c0de&state=st-1 HTTP/1.1"), "{request}");
+    let events = until(&rx, |e| matches!(e, AgentEvent::McpSignIn { .. })).await;
+    assert!(matches!(events.last(), Some(AgentEvent::McpSignIn { update: McpUpdate::SignedIn, .. })));
+    session.send(SessionInput::Shutdown);
+}
