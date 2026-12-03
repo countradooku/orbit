@@ -493,13 +493,19 @@ fn dictation_on_the_computer_reaches_the_host_and_says_what_it_lacks() {
     // Refused on the phone: nothing is sent for an empty recording.
     let empty = block_on(phone.core.transcribe_on_host(DEFAULT_HOST_MODEL.into(), vec![], None)).unwrap_err();
     assert_eq!(empty.message, "Nothing was recorded.");
-    // A second of audio reaches the host, which says what it can't do: this
-    // test host is built without speech recognition (orbitd has it).
+    // A second of audio reaches the host, which says what it can't do. Built
+    // alone, this test host has no speech recognition; under
+    // `cargo test --workspace` feature unification gives orbit-core orbitd's
+    // speech recognition, and the host says the model isn't installed.
     let second = to_host_audio(&vec![0.0; 48_000], 48_000);
     let answer = block_on(phone.core.transcribe_on_host(DEFAULT_HOST_MODEL.into(), second, Some("en".into())));
     let error = answer.unwrap_err();
     assert_eq!(error.kind, MobileErrorKind::Host);
-    assert!(error.message.contains("no speech recognition"), "{error:?}");
-    let models = block_on(phone.core.host_speech_models()).unwrap_err();
-    assert!(models.message.contains("no speech recognition"), "{models:?}");
+    let without_speech = error.message.contains("no speech recognition");
+    assert!(without_speech || error.message.contains("installed on this host"), "{error:?}");
+    let models = block_on(phone.core.host_speech_models());
+    if without_speech {
+        let models = models.unwrap_err();
+        assert!(models.message.contains("no speech recognition"), "{models:?}");
+    }
 }
