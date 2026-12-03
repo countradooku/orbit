@@ -19,9 +19,9 @@ The table is computed from the rows by `scripts/parity-summary.sh` (run it after
 
 | Status | Rows | P0 | P1 | P2 |
 |---|---:|---:|---:|---:|
-| Done | 301 | 57 | 198 | 46 |
+| Done | 302 | 57 | 198 | 47 |
 | Partial | 66 | 0 | 2 | 64 |
-| Missing | 243 | 0 | 0 | 243 |
+| Missing | 242 | 0 | 0 | 242 |
 | N/A | 13 | 0 | 0 | 13 |
 | **Total** | **623** | **57** | **200** | **366** |
 <!-- summary:end -->
@@ -653,7 +653,7 @@ The remaining work is planned in work packages WP1 to WP10 (docs/plans/t3-parity
 | Screenshot and screen recording with cursor overlay | desk/preview/RecordingInput.ts | Partial | crates/orbit-browser/src/engine/chrome/capture.rs, crates/orbit-browser/src/engine/chrome/page.rs | Chrome engine: Add screenshot captures a dragged region or (a click) the whole view as a PNG at the device scale, attached to the composer. No recording. | P2 |
 | Agent browser automation (MCP tools, tab ownership, cursor overlay) | ct/previewAutomation.ts:20-50 | Missing | | | P2 |
 | Port discovery attributed to threads | srv/preview/PortScanner.ts | Partial | app/thread/browser.rs | The worktree's reserved port (core/git/worktree.rs) is offered with the addresses seen in the thread; no port scanning. | P2 |
-| Remote localhost tunnel and port forwarding | desk/preview/LoopbackTunnel.ts, srv/preview/PreviewTunnel.ts | Missing | | | P2 |
+| Remote localhost tunnel and port forwarding | desk/preview/LoopbackTunnel.ts, srv/preview/PreviewTunnel.ts | Done | proto/tunnel.rs, core/ports.rs, core/engine/tunnel.rs, net/forward.rs, net/server.rs, app/hosts/ports.rs, app/thread/browser.rs `loopback_route`, crates/orbit-browser/src/view.rs `set_loopback_route` | A remote host's localhost rides the paired connection Orbit already has to it (`Command::Tunnel`, `Event::TunnelData`/`TunnelClosed`): no hosted relay, no port opened on the host, which connects only to its own loopback. On a remote host's thread the preview opens `localhost:N` through a forward started on first use, under the same port number here when it is free (cookies and allowed origins still match), else another; the system-browser fallback routes too. Settings › Hosts › Ports lists the host's listening ports (lsof on macOS, /proc on Linux with the owning process, netstat on Windows) with Forward, Open, copy and Stop, and the connections each forward carries. Credit-based flow control (the host reads only what the client acknowledged, 1 MiB ahead), so a large download never piles up in the event queues; a connection's streams close on the host when it drops. Tests: core engine/tests/tunnel.rs and ports.rs, net tests/tunnel.rs (a 2.5 MiB body through a real server and client), app_state `another_computers_localhost_opens_through_its_forward`. Tunnel bytes reach every client of that host like terminal output does, each keeping only its own streams. | P2 |
 | Browser profiles, cookie import, passkeys | desk/preview/BrowserImport/ | Missing | | | P2 |
 | Default browser on macOS | doc/default-browser.md | Missing | | | P2 |
 | Headless server browser streamed as a screencast | srv/preview/ServerBrowser.ts | Partial | crates/orbit-browser/src/engine/chrome/ | The preview itself is a headless Chrome screencast (frames decoded off the UI thread, input sent back), on this computer; not streamed from a remote host. | P2 |

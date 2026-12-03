@@ -183,6 +183,29 @@ digests, and devices are revocable. What it does not: an attacker who can
 already read and alter traffic on the network during pairing. SSH hosts don't
 have this problem; prefer them.
 
+## Ports on a remote host
+
+A dev server an agent starts on another computer listens on that computer's
+`localhost`. Its threads' preview opens such an address through a forward
+here: `127.0.0.1` on this computer listens under the same port number when it
+is free (otherwise another), and each connection to it opens a stream on the
+host (`TunnelCommand::Open`), whose bytes travel over the connection Orbit
+already has to that host: SSH's encryption for SSH hosts, the shared host's
+for paired devices. Nothing relays it, no port opens on the host, and the
+host connects only to its own loopback (`127.0.0.1`, then `[::1]`).
+
+* **Settings › Hosts › Ports** lists what listens on the shown host
+  (`core/ports.rs`: `lsof` on macOS, `/proc/net/tcp*` with the owning process
+  on Linux, `netstat` on Windows), with Forward, Open, copy and Stop.
+* **Flow control.** The host reads a stream only as far as the client
+  acknowledged (`TunnelCommand::Ack`, 1 MiB ahead, nothing before the first),
+  so a large download never piles up in the event queues.
+* **Ends.** Stopping a forward closes its listener and connections; a
+  connection that drops closes its streams on the host (`net/server.rs`), and
+  the browser retries once it is back.
+* Tunnel bytes are ephemeral events: like terminal output, every client of
+  the host receives them, and each keeps only the streams it opened.
+
 ## Status and reconnecting
 
 The switcher shows the shown host's state at the sidebar's foot: connected
@@ -243,8 +266,6 @@ To look at it by hand without a remote machine, copy the test binary as
 * Windows computers as SSH hosts: the remote commands are POSIX shell.
 * No published `orbitd` builds for other platforms yet, so installing needs
   this computer's own binary (same platform) or a file the user provides.
-* Ports opened on a remote host (dev servers) are not forwarded; the
-  preview browser sees this computer's localhost.
 * Appearance settings live in each engine's settings, so a host shows its own
   theme.
 * No TLS on the shared listener (see the threat model).
