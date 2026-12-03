@@ -23,6 +23,12 @@ log = "0.4"
 # cache. Only it speaks to the host.
 orbit-mobile = { path = "../../crates/orbit-mobile" }
 getrandom = "0.3"
+# Dictation: nsh-extra's Speech runs the session (and declares the
+# microphone and speech recognition to the system); the app's own nshm
+# gives it a recognizer that stays on the device, and records for the
+# computer.
+nsh-extra = { version = "0.8.0", features = ["speech"] }
+orbit-mobile-voice = { path = "voice" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux = { version = "0.8.0", default-features = false, features = ["highlight", "math", "svg", "net"] }

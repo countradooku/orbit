@@ -67,6 +67,8 @@ pub enum Route {
     Outbox,
     /// Crash reports and Copy diagnostics.
     Diagnostics,
+    /// Where dictation is recognized.
+    Dictation,
 }
 
 /// The open thread's timeline as the app holds it: the rows the core sent,
