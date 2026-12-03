@@ -146,8 +146,15 @@ pub fn text_in(index: usize, key: &'static str) -> &'static str {
 /// `key` in the language at `index`, else in English.
 fn lookup(index: usize, key: &str) -> Option<&'static str> {
     let maps = maps();
-    maps.get(index).and_then(|m| m.get(key)).or_else(|| maps[0].get(key)).copied()
+    pick(maps.get(index), &maps[0], key)
 }
+
+/// `key` in `own`, else in `english`.
+fn pick(own: Option<&Map>, english: &Map, key: &str) -> Option<&'static str> {
+    own.and_then(|m| m.get(key)).or_else(|| english.get(key)).copied()
+}
+
+type Map = HashMap<&'static str, &'static str>;
 
 /// The form of the counted string `key` for `n` in the language shown,
 /// with `{count}` filled in.
@@ -248,7 +255,7 @@ pub fn apply(setting: &str) {
 mod tests {
     use std::collections::{HashMap, HashSet};
 
-    use super::{LOCALES, Plural, draft_note_in, en, fill, plural_in, resolve, slots, text_in};
+    use super::{LOCALES, Plural, draft_note_in, en, fill, pick, plural_in, resolve, slots, text_in};
 
     fn index(code: &str) -> usize {
         LOCALES.iter().position(|l| l.code == code).unwrap()
@@ -297,14 +304,18 @@ mod tests {
 
     #[test]
     fn a_missing_key_falls_back_to_english() {
+        // A table with one key of two: the other reads English.
+        let english: HashMap<&'static str, &'static str> = [("a", "Open"), ("b", "Close")].into();
+        let german: HashMap<&'static str, &'static str> = [("a", "Öffnen")].into();
+        assert_eq!(pick(Some(&german), &english, "a"), Some("Öffnen"));
+        assert_eq!(pick(Some(&german), &english, "b"), Some("Close"));
+        assert_eq!(pick(Some(&german), &english, "c"), None);
+        // The shipped tables: a German key in German, an unknown key as
+        // itself, an unknown language in English.
         let de = index("de");
-        // Every shipped key is translated (another test), so ask for one
-        // only English has by construction: an unknown key comes back as
-        // itself, a known one in German.
-        assert_eq!(text_in(de, "general.group.labs"), "Labs");
         assert_ne!(text_in(de, "general.language"), text_in(0, "general.language"));
         assert_eq!(text_in(de, "no.such.key"), "no.such.key");
-        assert_eq!(text_in(99, "general.language"), text_in(0, "general.language"), "an unknown language reads English");
+        assert_eq!(text_in(99, "general.language"), text_in(0, "general.language"));
     }
 
     #[test]
