@@ -19,27 +19,26 @@ The table is computed from the rows by `scripts/parity-summary.sh` (run it after
 
 | Status | Rows | P0 | P1 | P2 |
 |---|---:|---:|---:|---:|
-| Done | 745 | 57 | 216 | 472 |
+| Done | 746 | 57 | 216 | 473 |
 | Partial | 19 | 0 | 4 | 15 |
-| Missing | 1 | 0 | 0 | 1 |
+| Missing | 0 | 0 | 0 | 0 |
 | N/A | 0 | 0 | 0 | 0 |
 | **Total** | **765** | **57** | **220** | **488** |
 <!-- summary:end -->
 
-Where the gaps are (2026-12-03, after merging the missing-rows packages that landed: terminal observers and drag out, the phone's Devices page, the phone's dictation, and Muse Code, account switching and MCP sign-in, on top of the second desktop pass, pass 2, pass 1 and the mobile track M0 to M7). The localhost tunnel and translations packages brought nothing back, so those two desktop rows are unchanged.
+Where the gaps are (2026-12-03, after the missing-rows retry merged the Remote localhost tunnel, Translations and the phone's preview browser through the tunnel, on top of the earlier missing-rows packages (terminal observers and drag out, the phone's Devices page and dictation, Muse Code, account switching and MCP sign-in), the second desktop pass, pass 2, pass 1 and the mobile track M0 to M7). No row is Missing any more.
 
 * **P0 is closed.** Every P0 row is Done.
 * **P1: four rows, all Partial, all on the phone.** Every desktop P1 row is Done. The four left are the mobile thread list, timeline, composer and push notifications; each row's "Better" column says what is still missing.
-* **Desktop P2: 8 Partial and 2 Missing rows.** What is left falls in four groups:
-  * *Needs a protocol channel that isn't built yet:* the localhost tunnel and port forwarding.
+* **Desktop P2: 8 Partial rows, none Missing.** What is left falls in three groups:
   * *Needs toolkit work in GPUI or GPUI Kit:* per-block alignment for right-to-left text in the composer, videos playing in place in a pull request description (no video element), and dragging files out on Linux.
   * *Work left in Orbit:* routing the rest of the interface through `t!` (Language row), MCP Apps on Windows and Linux and with HTTP servers, and the last pull request anchors (headings, reviews, lines).
-  * *Product or release decisions:* translations (human review of drafted locales), publishing update channels (the release key and the manifest host), and Antigravity's managed install.
+  * *Product or release decisions:* publishing update channels (the release key and the manifest host) and Antigravity's managed install. The translations are Done but machine-drafted, so each locale wants a human review before a release.
 * **Mobile: 16 of 26 rows Done**, 10 Partial and none Missing, plus the Partial push, Live Activities and widgets row under Notifications. Voice dictation, the Devices page and the preview browser through the localhost tunnel are now Done. Push, Live Activities and widgets are Partial: the host and relay side works, but the notification extension, widgets and Android push services are still Swift and Kotlin shims (apps/mobile/native), which the move to an NSH-only mobile app has to replace or drop.
 * **No N/A rows remain.**
 * **Section F.14's defects are all fixed**, the last two (checkpoint pruning and the idle-session policy) on 2026-11-30.
 
-Pass 2's packages (docs/plans/t3-parity-full-prompt.md) and the second desktop pass's packages are all merged; the rows above are what they left. Protocol version 55.
+Pass 2's packages (docs/plans/t3-parity-full-prompt.md) and the second desktop pass's packages are all merged; the rows above are what they left. Protocol version 56.
 
 ---
 
