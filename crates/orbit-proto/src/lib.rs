@@ -43,6 +43,7 @@ pub mod teams;
 pub mod threads;
 pub mod telemetry;
 pub mod theme;
+pub mod tunnel;
 pub mod usage;
 pub mod voice;
 pub mod wire;
@@ -85,6 +86,7 @@ pub use status::*;
 pub use teams::*;
 pub use threads::*;
 pub use telemetry::*;
+pub use tunnel::*;
 pub use usage::*;
 pub use voice::*;
 pub use wire::*;
@@ -190,6 +192,9 @@ pub use workspace::*;
 /// (`Command::McpSignIn`, `ThreadLive::mcp_sign_ins`) and account switching
 /// (new `ProvidersCommand` variants `Accounts`, `SwitchAccount`,
 /// `ForgetAccount` and `AddAccount`, `ProvidersReply::Accounts`).
+/// The Remote localhost tunnel package adds `Command::Tunnel`, `Reply::Tunnel`,
+/// `Event::TunnelData` and `Event::TunnelClosed` (see [`tunnel`]); it leaves
+/// the number to the merge.
 pub const PROTOCOL_VERSION: u16 = 55;
 
 /// WebSocket subprotocol name negotiated during the upgrade.

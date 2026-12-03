@@ -20,6 +20,7 @@ pub mod resources;
 pub mod secrets;
 pub mod status;
 pub mod tailscale;
+pub mod tunnel_ports;
 pub mod store;
 pub mod teams;
 pub mod telemetry;

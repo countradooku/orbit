@@ -919,6 +919,8 @@ impl ClientState {
                 changes.workspace.insert(thread);
             }
             Event::TerminalOutput { term, data } => changes.terminals.push((term, data)),
+            // Carried to the forwarded ports (`crate::forward`), not state.
+            Event::TunnelData { .. } | Event::TunnelClosed { .. } => {}
             Event::TimelineMark { .. } => {}
             Event::TerminalExited { term, code } => {
                 self.terminal_processes.remove(&term);

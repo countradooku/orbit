@@ -51,6 +51,7 @@ mod textapi;
 mod textgen;
 mod title_links;
 mod timeline;
+mod tunnel;
 mod workspaces;
 mod usage;
 mod voice;

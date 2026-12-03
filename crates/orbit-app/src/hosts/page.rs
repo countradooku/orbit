@@ -51,6 +51,7 @@ pub fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
         super::linked::group(app),
         wsl_backend_group(app),
         super::guests::tailscale_group(app),
+        super::ports::group(app, cx),
         super::share::group(app, cx),
         super::push::group(app, cx),
     ])

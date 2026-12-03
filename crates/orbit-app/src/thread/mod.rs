@@ -633,6 +633,11 @@ impl ThreadView {
     /// (Wayland without Chrome).
     pub(crate) fn open_preview(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
         if !orbit_browser::embeds_pages(cx) {
+            // Another computer's `localhost` opens through its tunnel.
+            let url = match self.app.read(cx).forwards().cloned() {
+                Some(forwards) if orbit_browser::is_loopback(&url) => browser::loopback_route(forwards)(&url).unwrap_or(url),
+                _ => url,
+            };
             cx.open_url(url.as_str());
             return;
         }
@@ -651,6 +656,11 @@ impl ThreadView {
             let entry = self.app.read(cx).active_entry();
             let host = (!entry.is_local()).then(|| SharedString::from(entry.label()));
             browser.update(cx, |b, cx| b.set_host_browser(host, cx));
+            // Another computer's thread: its `localhost` opens through that
+            // host's tunnel.
+            if let Some(forwards) = self.app.read(cx).forwards().cloned() {
+                browser.update(cx, |b, cx| b.set_loopback_route(Some(browser::loopback_route(forwards)), cx));
+            }
             let memory = browser::remembered(self.id, cx);
             let recent = crate::prefs::get(cx).preview.recent();
             browser.update(cx, |b, cx| b.set_recent_urls(recent, cx));

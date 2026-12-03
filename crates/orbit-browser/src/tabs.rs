@@ -46,6 +46,9 @@ pub struct BrowserTabs {
     pops_out: bool,
     /// The remote host whose own browser the strip offers, by name.
     host_browser: Option<SharedString>,
+    /// Where every tab's loopback addresses really open (a remote host's
+    /// forwards); see [`BrowserView::set_loopback_route`].
+    loopback_route: Option<crate::LoopbackRoute>,
 }
 
 struct Tab {
@@ -81,6 +84,7 @@ impl BrowserTabs {
             compact: false,
             pops_out: true,
             host_browser: None,
+            loopback_route: None,
         };
         let tab = this.make_tab(window, cx);
         this.tabs.push(tab);
@@ -91,6 +95,7 @@ impl BrowserTabs {
         let view = cx.new(|cx| BrowserView::new(window, cx));
         view.update(cx, |view, cx| {
             view.offer_x11_switch(self.offer_x11, cx);
+            view.set_loopback_route(self.loopback_route.clone());
             view.set_suggested_urls(self.suggestions.clone(), cx);
             view.set_local_servers(self.servers.clone(), cx);
             view.set_recent_urls(self.recent.clone(), cx);
@@ -362,6 +367,15 @@ impl BrowserTabs {
         self.offer_x11 = offer;
         for tab in &self.tabs {
             tab.view.update(cx, |view, cx| view.offer_x11_switch(offer, cx));
+        }
+    }
+
+    /// Routes every tab's loopback addresses, also tabs opened later; see
+    /// [`BrowserView::set_loopback_route`].
+    pub fn set_loopback_route(&mut self, route: Option<crate::LoopbackRoute>, cx: &mut Context<Self>) {
+        self.loopback_route = route.clone();
+        for tab in &self.tabs {
+            tab.view.update(cx, |view, _| view.set_loopback_route(route.clone()));
         }
     }
 

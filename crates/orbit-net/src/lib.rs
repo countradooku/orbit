@@ -9,6 +9,7 @@
 pub mod balance;
 pub mod client;
 pub mod endpoint;
+pub mod forward;
 pub mod host;
 #[cfg(feature = "engine")]
 pub mod linked;
@@ -32,6 +33,7 @@ use orbit_core::{EngineHandle, engine::EventRx};
 use orbit_proto::*;
 
 pub use client::RemoteClient;
+pub use forward::{ForwardInfo, Forwards};
 pub use host::{HostLink, LocalHost};
 #[cfg(feature = "engine")]
 pub use server::{ServerOptions, serve};

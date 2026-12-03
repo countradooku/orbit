@@ -374,3 +374,5 @@ fn a_thread_continues_on_a_linked_machine_with_its_work() {
     here.shutdown();
     there.shutdown();
 }
+
+mod tunnel;

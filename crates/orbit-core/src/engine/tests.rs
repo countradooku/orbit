@@ -26,6 +26,7 @@ mod side;
 mod status;
 mod teams;
 mod project_setup;
+mod tunnel;
 mod workspaces;
 mod worktrees;
 mod usage;

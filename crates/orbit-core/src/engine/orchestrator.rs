@@ -175,6 +175,9 @@ pub struct Orchestrator {
     pub(crate) usage: super::usage::UsageState,
     /// Terminal sessions that outlive the app (`engine/host.rs`).
     pub(crate) host: super::host::HostState,
+    /// Tunnelled streams to this computer's localhost ports
+    /// (`engine/tunnel.rs`).
+    pub(crate) tunnels: super::tunnel::TunnelState,
     /// Installed plugins and their hooks (`engine/plugins.rs`).
     pub(crate) plugins: super::plugins::PluginRuntime,
     /// Idle sessions and checkpoint pruning (`engine/maintenance.rs`).
@@ -306,6 +309,7 @@ impl Orchestrator {
             workspaces,
             usage: Default::default(),
             host: Default::default(),
+            tunnels: Default::default(),
             plugins,
             maintenance: Default::default(),
             policy: Default::default(),
@@ -815,6 +819,7 @@ impl Orchestrator {
             Command::AgentTool(command) => self.agent_tool(command),
             Command::Usage(command @ (UsageCommand::UseReset { .. } | UsageCommand::SetSourceKey { .. })) => self.usage_command(command),
             Command::McpApp(command) => self.mcp_app_command(command),
+            Command::Tunnel(command) => self.tunnel_command(command),
             Command::Host(HostCommand::ListDir { path }) => Outcome::Deferred(Box::pin(async move {
                 tokio::task::spawn_blocking(move || super::host::list_host_dir(&path))
                     .await
@@ -1045,6 +1050,15 @@ impl Orchestrator {
             Command::AgentTool(command) => match self.agent_tool(command) {
                 Outcome::Ready(result) => result,
                 Outcome::Deferred(_) => Err("This tool waits for the user; call it through the engine's channel.".into()),
+            },
+            // Streams live on the engine's own runtime: only the commands
+            // that answer at once are handled here.
+            Command::Tunnel(TunnelCommand::Ports | TunnelCommand::Open { .. }) => {
+                Err("Tunnels are opened through the engine’s handle.".into())
+            }
+            Command::Tunnel(command) => match self.tunnel_command(command) {
+                Outcome::Ready(result) => result,
+                Outcome::Deferred(_) => Err("Tunnels are opened through the engine’s handle.".into()),
             },
             Command::Plugin(command) => match self.plugin_command(*command) {
                 Outcome::Ready(result) => result,

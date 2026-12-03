@@ -365,8 +365,14 @@ async fn connection(
     let (reply_tx, reply_rx) = mpsc::unbounded_async::<(ServerMsg, Option<RestartWhen>)>();
     let events = sub.events;
     let restarts = control.clone();
+    // Tunnelled streams this connection opened: closed when it ends, so a
+    // client that went away leaves no socket open on the host.
+    // `None` once it ended.
+    let streams: Arc<std::sync::Mutex<Option<std::collections::HashSet<StreamId>>>> =
+        Arc::new(std::sync::Mutex::new(Some(Default::default())));
     let reader_task = {
         let engine = engine.clone();
+        let streams = streams.clone();
         tokio::spawn(async move {
             // The reader decodes calls with its own reused buffers.
             let mut calls = ServerEncoder::new();
@@ -448,9 +454,26 @@ async fn connection(
                         continue;
                     }
                 }
+                let opening = matches!(command, Command::Tunnel(TunnelCommand::Open { .. }));
+                if let Command::Tunnel(TunnelCommand::Close { stream }) = &command
+                    && let Some(open) = streams.lock().unwrap().as_mut()
+                {
+                    open.remove(stream);
+                }
                 let reply = engine.call(command);
+                let streams = streams.clone();
+                let engine = engine.clone();
                 tokio::spawn(async move {
                     let result = reply.await.unwrap_or_else(|_| Err("The host is shutting down.".into()));
+                    if let (true, Ok(Reply::Tunnel(TunnelReply::Opened { stream }))) = (opening, &result) {
+                        match streams.lock().unwrap().as_mut() {
+                            Some(open) => {
+                                open.insert(*stream);
+                            }
+                            // The connection ended meanwhile.
+                            None => engine.send(Command::Tunnel(TunnelCommand::Close { stream: *stream })),
+                        }
+                    }
                     let _ = crossfire::BlockingTxTrait::send(&tx, (ServerMsg::Reply { id, result }, None));
                 });
             }
@@ -537,6 +560,10 @@ async fn connection(
         }
     };
     reader_task.abort();
+    // A stream whose reply comes later is closed by its reply's task.
+    for stream in streams.lock().unwrap().take().unwrap_or_default() {
+        engine.send(Command::Tunnel(TunnelCommand::Close { stream }));
+    }
     // A restart the client asked for just before it left still happens.
     while let Ok((_, restart)) = reply_rx.try_recv() {
         if let (Some(when), Some(control)) = (restart, &restarts) {

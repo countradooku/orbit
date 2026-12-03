@@ -29,6 +29,10 @@ use crate::{
     Stop, ToggleDevTools, ToggleRecording, Viewport, ZoomInPage, ZoomOutPage, probe, step_zoom, zoom_label,
 };
 
+/// Maps a loopback address to where it really opens; see
+/// [`BrowserView::set_loopback_route`].
+pub type LoopbackRoute = std::rc::Rc<dyn Fn(&Url) -> Option<Url>>;
+
 /// How often an unreachable local server is asked again.
 const RETRY_INTERVAL: Duration = Duration::from_millis(1000);
 
@@ -216,6 +220,8 @@ pub struct BrowserView {
     recording_since: Option<std::time::Instant>,
     /// Repaints the recording's elapsed time each second.
     _recording_clock: Task<()>,
+    /// Where loopback addresses really open (see [`Self::set_loopback_route`]).
+    loopback_route: Option<LoopbackRoute>,
     _engine_events: Task<()>,
     probe: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -289,6 +295,7 @@ impl BrowserView {
             agent_pointer: None,
             recording_since: None,
             _recording_clock: Task::ready(()),
+            loopback_route: None,
             _engine_events: Task::ready(()),
             probe: Task::ready(()),
             _subscriptions: subscriptions,
@@ -330,15 +337,32 @@ impl BrowserView {
         }
     }
 
+    /// Sends loopback addresses through `route` before loading them: a page
+    /// of another computer's `localhost` opens at the address its tunnel
+    /// listens on here. `route` returns `None` to load an address as it is.
+    pub fn set_loopback_route(&mut self, route: Option<LoopbackRoute>) {
+        self.loopback_route = route;
+    }
+
     /// Loads `url`, probing a local server first.
     pub fn navigate(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
+        // A routed address is served by a forward here, which accepts
+        // whether or not the server behind it is up: it is loaded without
+        // asking it first.
+        let (url, probe) = match &self.loopback_route {
+            Some(route) if is_loopback(&url) => (route(&url).unwrap_or(url), false),
+            _ => {
+                let probe = is_loopback(&url);
+                (url, probe)
+            }
+        };
         self.set_url(Some(url.clone()), window, cx);
         self.set_title(None, cx);
         if let Some(page) = no_engine_page(&crate::active_engine(cx)) {
             self.probe = Task::ready(());
             self.set_loading(false, cx);
             self.set_page(page, cx);
-        } else if is_loopback(&url) {
+        } else if probe {
             self.set_page(Page::Probing, cx);
             self.set_loading(true, cx);
             self.probe_then_load(url, window, cx);

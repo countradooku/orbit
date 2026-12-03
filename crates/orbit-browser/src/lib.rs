@@ -160,7 +160,7 @@ pub fn page_key(keystroke: &gpui_kit::Keystroke) -> Option<PageKey> {
         modifiers: keys::modifier_bits(&keystroke.modifiers),
     })
 }
-pub use view::{BrowserEvent, BrowserView, ServerOffer};
+pub use view::{BrowserEvent, BrowserView, LoopbackRoute, ServerOffer};
 
 use gpui_kit::{App, KeyBinding, actions};
 

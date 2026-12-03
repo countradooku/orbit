@@ -231,6 +231,12 @@ pub enum Event {
     /// ([`crate::theme::ThemeCommand`]). Ephemeral: clients ask for the
     /// list when they connect.
     ThemesPublished(Vec<crate::theme::PublishedTheme>),
+    /// Bytes a tunnelled stream's port on the host sent (see
+    /// [`crate::tunnel`]). Ephemeral.
+    TunnelData { stream: crate::tunnel::StreamId, data: Vec<u8> },
+    /// A tunnelled stream ended on the host's side: the port closed it, or
+    /// it failed with `error`. Ephemeral.
+    TunnelClosed { stream: crate::tunnel::StreamId, error: Option<String> },
 }
 
 impl Event {
@@ -268,6 +274,8 @@ impl Event {
                 | Event::AgentPrefs(_)
                 | Event::WatchedThreads(_)
                 | Event::ThemesPublished(_)
+                | Event::TunnelData { .. }
+                | Event::TunnelClosed { .. }
         )
     }
 }
@@ -594,6 +602,9 @@ pub enum Command {
     /// arrives as `ThreadLive`. Refused when the thread has no running
     /// agent, or its agent signs in to MCP servers on its own.
     McpSignIn { thread: ThreadId, server: String, step: crate::status::McpSignInStep },
+    /// A remote host's localhost ports, carried over this connection (see
+    /// [`crate::tunnel`]). Replies [`Reply::Tunnel`] or `Done`.
+    Tunnel(crate::tunnel::TunnelCommand),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -903,6 +914,7 @@ pub enum Reply {
     Voice(crate::voice::VoiceReply),
     McpApp(crate::mcp_app::McpAppReply),
     Theme(Box<crate::theme::ThemeReply>),
+    Tunnel(crate::tunnel::TunnelReply),
 }
 
 /// A local merge of a thread's branch, previewed or done.
