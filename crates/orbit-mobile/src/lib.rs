@@ -29,6 +29,7 @@ pub mod usage;
 pub mod voice;
 pub mod workflows;
 pub mod outbox;
+pub mod preview;
 pub mod diagnostics;
 
 pub use crate::core::{
@@ -48,5 +49,6 @@ pub use crate::terminal::*;
 pub use crate::usage::*;
 pub use crate::voice::*;
 pub use crate::workflows::*;
+pub use crate::preview::{PreviewPage, PreviewPort, address_on_computer, preview_address};
 pub use crate::outbox::{OutboxUpdate, QueuedChange};
 pub use crate::diagnostics::{AppFacts, CrashReport, crash_reports, delete_crash_reports, install_crash_reporter};

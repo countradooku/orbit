@@ -308,6 +308,9 @@ pub(crate) struct Shared {
     halted: Option<String>,
     /// The selected host's offline queue (`crate::outbox`).
     pub(crate) outbox: crate::outbox::Outbox,
+    /// The preview browser's forwards to the selected host
+    /// (`crate::preview`).
+    pub(crate) preview: Option<crate::preview::Preview>,
 }
 
 /// The cached thread list.
@@ -618,6 +621,9 @@ impl OrbitCore {
                 client.close();
             }
             shared.serial += 1;
+            if shared.host.as_ref().is_none_or(|h| h.info.id != record.info.id) {
+                shared.stop_preview();
+            }
             shared.host = Some(record.clone());
             shared.view = View::default();
             shared.halted = None;
@@ -652,6 +658,7 @@ impl OrbitCore {
                 client.close();
             }
             shared.serial += 1;
+            shared.stop_preview();
             shared.host = None;
             shared.view = View::default();
             shared.halted = None;
@@ -930,8 +937,12 @@ impl Drop for OrbitCore {
     fn drop(&mut self) {
         self.inner.events.close();
         self.inner.flush(true);
-        if let Some(client) = self.inner.lock().client.take() {
-            client.close();
+        {
+            let mut shared = self.inner.lock();
+            shared.stop_preview();
+            if let Some(client) = shared.client.take() {
+                client.close();
+            }
         }
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(Duration::from_secs(1));
@@ -1108,6 +1119,7 @@ impl Inner {
         // installed in order with the stream.
         client.order_replies(true);
         let Some(updates) = client.updates() else { return };
+        shared.follow_preview(&record.info.id, &client);
         shared.client = Some(client);
         let serial = shared.serial;
         let inner = self.clone();
@@ -1183,6 +1195,7 @@ impl Inner {
         {
             shared.halted = Some(reason.clone());
             shared.serial += 1;
+            shared.stop_preview();
             if let Some(client) = shared.client.take() {
                 client.close();
             }

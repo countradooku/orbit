@@ -119,3 +119,37 @@ fn a_clients_streams_close_on_the_host_when_it_disconnects() {
     let mut buf = [0u8; 1];
     assert!(matches!(on_host.read(&mut buf), Ok(0)), "the host closed the stream with the connection");
 }
+
+#[test]
+fn a_forward_moves_to_a_new_connection_on_the_same_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = server(engine(dir.path()), "secret");
+    let first = connected(url.clone());
+    let dev = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote = dev.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for socket in dev.incoming() {
+            let mut socket = socket.unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(&socket).read_line(&mut line).unwrap();
+            socket.write_all(b"pong").unwrap();
+        }
+    });
+    let ask = |local: u16| {
+        let mut socket = std::net::TcpStream::connect(("127.0.0.1", local)).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        socket.write_all(b"ping\n").unwrap();
+        let mut got = Vec::new();
+        let _ = socket.read_to_end(&mut got);
+        got
+    };
+    let forwards = Forwards::new(first.clone());
+    let local = forwards.start(remote, None).unwrap();
+    assert_eq!(ask(local), b"pong");
+    // The old connection closes; the forward follows the new one, on the
+    // same local port.
+    first.close();
+    forwards.set_client(connected(url));
+    assert_eq!(forwards.local_port(remote), Some(local));
+    assert_eq!(ask(local), b"pong");
+}
