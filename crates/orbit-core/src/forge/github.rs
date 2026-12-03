@@ -66,6 +66,20 @@ impl GitHub {
         args
     }
 
+    /// The token gh signs in with: the chosen account's or the saved one,
+    /// else gh's active login's.
+    async fn token(&self) -> Result<String, ForgeError> {
+        if let Some((_, token)) = self.env.iter().find(|(name, _)| name == "GH_TOKEN") {
+            return Ok(token.clone());
+        }
+        let args = ["auth", "token", "--hostname", self.repo.host.as_str()].map(str::to_owned).to_vec();
+        let token = self.run(args, None).await?.stdout_text().trim().to_owned();
+        if token.is_empty() {
+            return Err(ForgeError::SignedOut { program: "gh".into(), fix: format!("gh auth login --hostname {}", self.repo.host) });
+        }
+        Ok(token)
+    }
+
     /// `gh api` against this repository's host.
     async fn api(&self, method: &str, endpoint: &str, input: Option<&[u8]>) -> Result<Output, ForgeError> {
         let mut args = vec!["api".to_owned(), "-X".into(), method.into(), endpoint.to_owned()];
@@ -478,6 +492,26 @@ impl ForgeHost for GitHub {
         })
     }
 
+    fn media_address<'a>(&'a self, url: &'a str) -> BoxFuture<'a, String> {
+        Box::pin(async move {
+            if !is_upload(url, &self.repo.host) {
+                return Ok(url.to_owned());
+            }
+            let token = self.token().await?;
+            // HEAD: the answer is the redirect, not the video.
+            let response = super::http::send("HEAD", url, &[("authorization", format!("token {token}"))], None).await?;
+            match response.status {
+                300..=399 => response
+                    .location
+                    .filter(|l| l.starts_with("https://"))
+                    .ok_or_else(|| ForgeError::Failed(format!("{} redirected the upload without saying where.", self.repo.host))),
+                200..=299 => Ok(url.to_owned()),
+                401 | 403 | 404 => Err(ForgeError::NotFound("The upload isn’t there, or this sign-in can’t see it.".into())),
+                code => Err(ForgeError::Failed(format!("{} answered {code} for the upload.", self.repo.host))),
+            }
+        })
+    }
+
     fn commit_diff(&self, sha: &str) -> BoxFuture<'_, String> {
         let sha = sha.to_owned();
         Box::pin(async move {
@@ -737,6 +771,19 @@ impl IssueTracker for GitHub {
 // ── Parsing ──────────────────────────────────────────────────────────────
 
 /// Turns a failed `gh` run into a typed error with the fix.
+/// An upload to `host` (`https://host/user-attachments/assets/…`, or the
+/// older `https://host/owner/name/assets/…`): the only addresses the
+/// sign-in is sent to.
+fn is_upload(url: &str, host: &str) -> bool {
+    let Some(path) = url.strip_prefix("https://").and_then(|rest| rest.strip_prefix(host)).and_then(|rest| rest.strip_prefix('/')) else {
+        return false;
+    };
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let parts: Vec<&str> = path.split('/').collect();
+    matches!(parts.as_slice(), ["user-attachments", "assets", id] if !id.is_empty())
+        || matches!(parts.as_slice(), [_, _, "assets", id] if !id.is_empty())
+}
+
 pub(crate) fn classify(message: &str, host: &str) -> ForgeError {
     let lower = message.to_ascii_lowercase();
     if lower.contains("gh auth login")
@@ -1328,6 +1375,21 @@ mod tests {
     fn fixture(name: &str) -> Value {
         let path = format!("{}/tests/fixtures/forge/{name}", env!("CARGO_MANIFEST_DIR"));
         json::parse(&std::fs::read(path).unwrap(), name).unwrap()
+    }
+
+    #[test]
+    fn only_the_host_s_own_uploads_get_the_sign_in() {
+        let id = "1b2c3d4e-0000-4000-8000-000000000000";
+        assert!(is_upload(&format!("https://github.com/user-attachments/assets/{id}"), "github.com"));
+        assert!(!is_upload(&format!("https://github.com/acme/app/assets/12/{id}"), "github.com"));
+        assert!(is_upload("https://github.com/acme/app/assets/42", "github.com"));
+        assert!(is_upload(&format!("https://ghe.example.com/user-attachments/assets/{id}?x=1"), "ghe.example.com"));
+        // Another host, a look-alike, plain HTTP, a page of the repository.
+        assert!(!is_upload(&format!("https://github.com.evil.example/user-attachments/assets/{id}"), "github.com"));
+        assert!(!is_upload(&format!("https://evil.example/user-attachments/assets/{id}"), "github.com"));
+        assert!(!is_upload(&format!("http://github.com/user-attachments/assets/{id}"), "github.com"));
+        assert!(!is_upload("https://github.com/acme/app/pull/3", "github.com"));
+        assert!(!is_upload("https://cdn.example.com/demo.mp4", "github.com"));
     }
 
     #[test]

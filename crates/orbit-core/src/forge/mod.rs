@@ -237,6 +237,12 @@ pub trait ForgeHost: Send + Sync {
         let _ = sha;
         unsupported(self.kind())
     }
+    /// Where an upload to this host (a video in a description) downloads
+    /// from without a sign-in. Hosts whose uploads are public answer the
+    /// address itself.
+    fn media_address<'a>(&'a self, url: &'a str) -> BoxFuture<'a, String> {
+        Box::pin(async move { Ok(url.to_owned()) })
+    }
     /// Points the pull request at another base branch.
     fn retarget(&self, number: u64, base: &str) -> BoxFuture<'_, ()> {
         let _ = (number, base);
@@ -1089,6 +1095,13 @@ impl Forge {
             return Ok(String::from_utf8_lossy(&out).into_owned());
         }
         self.host(config, &at).await?.commit_diff(sha).await
+    }
+
+    /// Where an upload to the repository's host downloads from without a
+    /// sign-in (see [`ForgeHost::media_address`]).
+    pub async fn media_address(&self, config: &ForgeConfig, git: &Git, path: &Path, url: &str) -> Result<String, ForgeError> {
+        let at = self.locate(git, path).await?;
+        self.host(config, &at).await?.media_address(url).await
     }
 
     /// A check's log: the failing part of a failed check, else its end.

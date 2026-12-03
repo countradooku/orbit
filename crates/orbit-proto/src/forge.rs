@@ -1035,6 +1035,13 @@ pub enum ForgeCommand {
     /// `project` picks the repository for GitHub and GitLab issues.
     /// Replies [`ForgeReply::Links`].
     LinkIssue { thread: ThreadId, project: Option<ProjectId>, tracker: TrackerKind, key: String },
+    /// Where a file uploaded to the project's host (a video in a pull
+    /// request's description) can be downloaded from without signing in:
+    /// for a GitHub upload, the short-lived signed address it redirects to
+    /// when asked with the host's sign-in (so a private repository's video
+    /// plays without a browser sign-in); elsewhere, `url` itself. Only the
+    /// host's own addresses get the sign-in. Replies `Reply::Text`.
+    MediaAddress { project: ProjectId, url: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]

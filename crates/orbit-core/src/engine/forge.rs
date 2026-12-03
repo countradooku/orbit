@@ -92,6 +92,7 @@ impl Orchestrator {
                 | ForgeCommand::MergeStack { .. }
                 | ForgeCommand::RebaseStack { .. }
                 | ForgeCommand::ApproveWorkflows { .. }
+                | ForgeCommand::MediaAddress { .. }
         );
         if !allowed {
             return Outcome::Ready(Err("This needs the repository on this machine; it can’t be routed.".into()));
@@ -325,6 +326,10 @@ impl Orchestrator {
             | ForgeCommand::Watch { .. }
             | ForgeCommand::LinkIssue { .. }) => {
                 Ok(self.links_command(command))
+            }
+            ForgeCommand::MediaAddress { project, url } => {
+                let path = self.project_path(project)?;
+                deferred(Box::pin(async move { service.media_address(&config, &git, &path, &url).await.map(Reply::Text).map_err(|e| e.to_string()) }))
             }
             ForgeCommand::PullRequestDiff { project, number } => {
                 let path = self.project_path(project)?;

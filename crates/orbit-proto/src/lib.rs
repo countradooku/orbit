@@ -195,7 +195,10 @@ pub use workspace::*;
 /// Version 56, the Remote localhost tunnel package: `Command::Tunnel`,
 /// `Reply::Tunnel`, `Event::TunnelData` and `Event::TunnelClosed` (see
 /// [`tunnel`]).
-pub const PROTOCOL_VERSION: u16 = 56;
+/// Version 57, inline videos in pull request descriptions: the address a
+/// host's upload plays from, read with the host's sign-in
+/// (`ForgeCommand::MediaAddress`, replied with `Reply::Text`).
+pub const PROTOCOL_VERSION: u16 = 57;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";
