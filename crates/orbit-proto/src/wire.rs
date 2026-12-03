@@ -178,6 +178,12 @@ pub enum Event {
     /// follows Settings › Agents). Ephemeral; the levels are in the
     /// snapshot.
     ProjectAccess { project: ProjectId, access: Option<Access> },
+    /// Bytes a tunnelled stream's port on the host sent (see
+    /// [`crate::tunnel`]). Ephemeral.
+    TunnelData { stream: crate::tunnel::StreamId, data: Vec<u8> },
+    /// A tunnelled stream ended on the host's side: the port closed it, or
+    /// it failed with `error`. Ephemeral.
+    TunnelClosed { stream: crate::tunnel::StreamId, error: Option<String> },
 }
 
 impl Event {
@@ -206,6 +212,8 @@ impl Event {
                 | Event::PluginNotice { .. }
                 | Event::ProvidersState(_)
                 | Event::ProjectAccess { .. }
+                | Event::TunnelData { .. }
+                | Event::TunnelClosed { .. }
         )
     }
 }
@@ -478,6 +486,9 @@ pub enum Command {
     /// read from its whole log, also turns not paged in yet (the review
     /// sheet's turn picker). Returns [`Reply::TurnPrompts`].
     TurnPrompts { thread: ThreadId },
+    /// A remote host's localhost ports, carried over this connection (see
+    /// [`crate::tunnel`]). Replies [`Reply::Tunnel`] or `Done`.
+    Tunnel(crate::tunnel::TunnelCommand),
 }
 
 /// The message that started a turn ([`Command::TurnPrompts`]).
@@ -698,6 +709,7 @@ pub enum Reply {
     TimelinePage(TimelinePage),
     /// Each turn's opening message, oldest first ([`Command::TurnPrompts`]).
     TurnPrompts(Vec<TurnPrompt>),
+    Tunnel(crate::tunnel::TunnelReply),
 }
 
 /// A local merge of a thread's branch, previewed or done.

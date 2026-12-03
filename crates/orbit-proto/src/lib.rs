@@ -31,6 +31,7 @@ pub mod provider;
 pub mod settings;
 pub mod status;
 pub mod teams;
+pub mod tunnel;
 pub mod usage;
 pub mod wire;
 pub mod workspace;
@@ -55,6 +56,7 @@ pub use provider::*;
 pub use settings::*;
 pub use status::*;
 pub use teams::*;
+pub use tunnel::*;
 pub use usage::*;
 pub use wire::*;
 pub use workspace::*;
@@ -115,6 +117,9 @@ pub use workspace::*;
 /// `ProvidersState::auto_update_checks`), side chats opened empty and closed
 /// (`Command::OpenSideChat`, `CloseSideChat`) and turn prompts for the review
 /// picker (`Command::TurnPrompts`, `Reply::TurnPrompts`).
+/// The Remote localhost tunnel package adds `Command::Tunnel`, `Reply::Tunnel`,
+/// `Event::TunnelData` and `Event::TunnelClosed` (see [`tunnel`]); it leaves
+/// the number to the merge.
 pub const PROTOCOL_VERSION: u16 = 21;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
