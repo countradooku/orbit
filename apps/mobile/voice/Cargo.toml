@@ -1,0 +1,29 @@
+[package]
+name = "orbit-mobile-voice"
+description = "Orbit's dictation module for the mobile app (an nshm): on-device speech recognition (SFSpeechRecognizer with on-device recognition on iOS, SpeechRecognizer's on-device service on Android) behind nsh-extra's Speech, and a 16 kHz recorder for transcription on the paired computer."
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+keywords = ["nshm"]
+
+[dependencies]
+nsh-core = "0.8.0"
+# The session plumbing, the system prompts' declarations (usage
+# descriptions, RECORD_AUDIO) and the headless fake are nsh-extra's; this
+# crate gives it a recognizer that never sends audio off the phone.
+nsh-extra = { version = "0.8.0", features = ["speech"] }
+log = "0.4"
+
+[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
+objc2 = "0.6.5"
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSError", "NSLocale", "NSOperation", "NSString", "NSObject"] }
+objc2-speech = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-avf-audio", "SFSpeechRecognizer", "SFSpeechRecognitionRequest", "SFSpeechRecognitionResult", "SFSpeechRecognitionTask", "SFTranscription"] }
+objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "block2", "AVAudioEngine", "AVAudioNode", "AVAudioIONode", "AVAudioFormat", "AVAudioBuffer", "AVAudioTime", "AVAudioTypes", "AVAudioSession", "AVAudioSessionTypes"] }
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+nsh-platform-android = { version = "0.8.0", default-features = false }
+ndk-context = "0.1.1"

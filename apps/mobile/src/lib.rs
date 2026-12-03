@@ -10,6 +10,7 @@
 
 pub mod composer;
 pub mod devices;
+pub mod dictation;
 pub mod files;
 pub mod forge;
 pub mod hosts;
@@ -64,6 +65,8 @@ fn tab_title(tab: Tab) -> &'static str {
 #[component]
 pub fn App() -> impl IntoElement {
     crate::look::apply();
+    // Dictation recognizes on the device, never on a speech server.
+    orbit_mobile_voice::install();
     // Before anything else can panic: reports stay on the phone.
     orbit_mobile::install_crash_reporter(&crate::store::data_folder(), crate::lifecycle::app_facts());
     let store = Store::open();
@@ -156,6 +159,7 @@ fn main_view() -> impl IntoElement {
                         Route::Diagnostics => simple_page("Diagnostics", crate::offline::diagnostics_view().into_element()),
                         Route::Devices => simple_page("Devices", crate::devices::devices_view().into_element()),
                         Route::Device(id, name) => simple_page(name, crate::devices::device_view(id).into_element()),
+                        Route::Dictation => simple_page("Dictation", crate::dictation::settings_view().into_element()),
                     };
                     // The user went back natively: drop this page and those above.
                     page.on_dismiss(move || store.truncate(index.get_untracked()))

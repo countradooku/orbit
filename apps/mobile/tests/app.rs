@@ -762,3 +762,104 @@ fn screen_readers_hear_named_buttons_and_large_text_and_dark_mode_keep_working()
     app.press("label:Quiet one").unwrap();
     wait(&mut app, "Hello from Quiet one");
 }
+
+/// The app paired with `host`, with the dictation modules' fakes: nsh-extra's
+/// recognizer (the test speaks into it) and the app's recorder.
+fn paired_app_that_listens(host: &Host, data: &std::path::Path) -> Headless {
+    let mut config = EngineConfig::new(Root::of::<orbit_mobile_app::App>());
+    config.data_dir = Some(data.to_owned());
+    config.environment.os = nsh_core::platform::Os::Linux;
+    config.ui_sets = vec![nsh_extra::registry(), orbit_mobile_voice::registry()];
+    let mut app = Headless::start(config).unwrap();
+    wait(&mut app, "Pair with a computer");
+    app.type_text("id:pair-address", &host.link()).unwrap();
+    app.press("Pair").unwrap();
+    let request = host.pairing_request();
+    host.allow(&request);
+    wait(&mut app, "Inbox");
+    app
+}
+
+fn composer_text(app: &Headless) -> String {
+    app.screen().input_text("id:composer-input").unwrap().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn dictation_fills_the_draft_on_the_phone_and_sends_the_recording_to_the_computer_when_picked() {
+    let host = Host::start();
+    let quiet = thread(&host.engine, "Talk to me");
+    host.finish(quiet);
+    let data = tempfile::tempdir().unwrap();
+    let mut app = paired_app_that_listens(&host, data.path());
+    open_thread(&mut app, "Talk to me");
+    wait(&mut app, "Hello from Talk to me");
+
+    // On the phone (the default): the words show as they come, Done puts
+    // them into the draft, capitalised.
+    app.press("Dictate").unwrap();
+    wait(&mut app, "Listening…");
+    app.call_fake("nsh-extra/speech", "hear", &["fix the parser".into()]).unwrap();
+    wait(&mut app, "fix the parser");
+    app.press("Done").unwrap();
+    app.wait_for_gone("id:dictation", WAIT).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(composer_text(&app), "Fix the parser");
+
+    // More words continue the draft; Cancel drops them.
+    app.press("Dictate").unwrap();
+    app.call_fake("nsh-extra/speech", "hear", &["and the tests".into()]).unwrap();
+    wait(&mut app, "and the tests");
+    app.press("Done").unwrap();
+    app.wait_for_gone("id:dictation", WAIT).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(composer_text(&app), "Fix the parser and the tests");
+    app.press("Dictate").unwrap();
+    app.call_fake("nsh-extra/speech", "hear", &["never mind".into()]).unwrap();
+    wait(&mut app, "never mind");
+    app.press("Cancel dictation").unwrap();
+    app.wait_for_gone("id:dictation", WAIT).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(composer_text(&app), "Fix the parser and the tests");
+
+    // A refusal says where to allow it, and the draft stays.
+    app.press("Dictate").unwrap();
+    wait(&mut app, "Listening…");
+    app.call_fake("nsh-extra/speech", "end", &["not-allowed".into()]).unwrap();
+    wait(&mut app, "text:/Allow it in Settings/");
+    // The notice goes after a while.
+    app.wait(Duration::from_secs(5)).unwrap();
+    assert_eq!(composer_text(&app), "Fix the parser and the tests");
+    // The session asked for interim results in the user's language.
+    let requests = app.call_fake("nsh-extra/speech", "requests", &[]).unwrap();
+    assert!(requests.as_array().is_some_and(|r| r.len() == 4 && r.iter().all(|r| r["interim"] == true)), "{requests}");
+
+    // Picking the computer: its models are asked for, and this test host
+    // says it has no speech recognition.
+    app.press("Back").unwrap();
+    app.press("More").unwrap();
+    app.press("label:Dictation").unwrap();
+    wait(&mut app, "On this phone");
+    app.press("label:On the computer").unwrap();
+    wait(&mut app, "label:On the computer, selected");
+    wait(&mut app, "text:/no speech recognition/");
+
+    // Dictating now records for the computer and sends it there.
+    app.press("Back").unwrap();
+    open_thread(&mut app, "Talk to me");
+    app.press("Dictate").unwrap();
+    wait(&mut app, "Recording for the computer…");
+    app.call_fake("orbit-mobile-voice/recorder", "hear", &[1.0.into()]).unwrap();
+    app.press("Done").unwrap();
+    wait(&mut app, "text:/no speech recognition/");
+    // The notice goes after a while.
+    app.wait(Duration::from_secs(5)).unwrap();
+    app.wait_for_gone("id:dictation", WAIT).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(app.call_fake("orbit-mobile-voice/recorder", "recordings", &[]).unwrap(), 1);
+    // No speech session ran for it: the recording went only to the host.
+    let requests = app.call_fake("nsh-extra/speech", "requests", &[]).unwrap();
+    assert_eq!(requests.as_array().map(Vec::len), Some(4));
+
+    // A refused microphone ends the recording with the reason.
+    app.press("Dictate").unwrap();
+    wait(&mut app, "Recording for the computer…");
+    app.call_fake("orbit-mobile-voice/recorder", "fail", &["not-allowed".into()]).unwrap();
+    wait(&mut app, "text:/Allow it in Settings/");
+    app.wait_for_gone("id:dictation", WAIT).unwrap_or_else(|e| panic!("{e}"));
+}

@@ -362,6 +362,48 @@ copied".
   waiting, and the crash reports with the newest in full.
 * **Benchmarks:** see "Mobile" in [BENCHMARKS.md](BENCHMARKS.md).
 
+## Voice
+
+Dictate in the composer starts the microphone; a pill shows the time, the
+words heard so far, "Stops in 30 s" before the five-minute cap, Cancel and
+Done. Done puts the words after the draft (one space, a capital after a
+sentence; the phone's text field reports no caret), Cancel drops them, and
+Send is off while dictating. More › Dictation picks where the words are
+recognized:
+
+* **On this phone** (the default): nsh-extra 0.8's `Speech` runs the
+  session (one at a time, its events, the system prompts' declarations:
+  the microphone and speech recognition usage descriptions on iOS,
+  `RECORD_AUDIO` on Android), and the app's own nshm,
+  `apps/mobile/voice` (`orbit-mobile-voice`), gives it the recognizer.
+  nsh-extra's own recognizers may send audio to Apple's or Google's
+  servers, so they are never used: on iOS (and macOS development builds)
+  `SFSpeechRecognizer` with `requiresOnDeviceRecognition`, refused before
+  it hears anything when the language has no on-device model; on Android
+  the on-device `SpeechRecognizer` service (Android 12+,
+  `createOnDeviceSpeechRecognizer`), through JNI with Java proxies of Rust
+  (`nsh::proxy`), no Kotlin. Where the device can't recognize on itself
+  the session ends `Unavailable` and the notice points at the computer;
+  Windows and the web, whose recognizers are online services, refuse.
+* **On the computer**: `orbit-mobile-voice::record` keeps the microphone's
+  samples in memory (`AVAudioEngine` on iOS, `AudioRecord` at 16 kHz on
+  Android), the core converts them to 16 kHz mono 16-bit
+  (`orbit_mobile::to_host_audio`) and sends them with the desktop's
+  existing `VoiceCommand::Transcribe`; the host runs Whisper from its own
+  model store (`orbit-core`'s `engine/voice.rs`, orbitd built with
+  `voice`). The page lists the host's models and installs one there.
+  Nothing is sent anywhere else, and audio is never written to disk.
+
+The platform-independent parts are tested on every machine: the cap,
+placing the words, resampling, the stored setting, the recorder's sink and
+each platform's error mapping (`apps/mobile/voice/src/errors.rs`). The
+headless app test speaks through nsh-extra's fake recognizer and the
+module's fake recorder (`"orbit-mobile-voice/recorder"`: `hear`, `fail`,
+`recordings`). The iOS and Android files are checked with
+`cargo check` / `cargo clippy` for `aarch64-apple-ios` and
+`aarch64-linux-android`; they have not been linked into a packaged app or
+run on a device here.
+
 ## Native shims
 
 The app is Rust throughout. Swift and Kotlin appear only for targets the
@@ -375,10 +417,6 @@ no logic of its own (see "Push and the relay").
 
 * **The camera** in the composer: NSH 0.8's pickers offer the photo
   library and files, not the camera.
-* **Voice**: NSH 0.8 has no speech or microphone API. On-device
-  transcription needs a small Rust nshm on `SFSpeechRecognizer` (iOS,
-  objc2) and `SpeechRecognizer` (Android, JNI); until then the system
-  keyboard's dictation key works in the composer.
 * **Preview** (the localhost tunnel) waits on the host's tunnel.
 
 ## Push and the relay

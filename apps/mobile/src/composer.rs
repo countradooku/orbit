@@ -4,7 +4,8 @@
 //! model, its options, the mode and the access level (each opens the
 //! thread's settings page), the queue of messages waiting for the turn
 //! (reorder, edit, Send now, remove), and Stop, then Force stop four
-//! seconds later when the agent won't stop.
+//! seconds later when the agent won't stop. Dictate fills the draft by
+//! voice (`crate::dictation`).
 //!
 //! What it shows is the core's `ComposerState` for the open thread; every
 //! button calls a core command.
@@ -55,8 +56,9 @@ pub fn composer_bar(thread: u64) -> impl IntoElement {
             draft.force.set(false);
         }
     });
+    let dictation = crate::dictation::Dictation::new(draft.text);
     let can_send = move || {
-        draft.uploading.get() == 0 && (!draft.text.with(|t| t.trim().is_empty()) || !draft.attached.with(Vec::is_empty))
+        !dictation.is_on() && draft.uploading.get() == 0 && (!draft.text.with(|t| t.trim().is_empty()) || !draft.attached.with(Vec::is_empty))
     };
     let send = move || {
         if !can_send() {
@@ -79,6 +81,7 @@ pub fn composer_bar(thread: u64) -> impl IntoElement {
         .gap_2()
         .child(queue_view(thread))
         .child(attachments_row(draft))
+        .child(crate::dictation::pill(dictation))
         .child(when(move || draft.preview.get(), move || {
             view()
                 .max_h(px(220.0))
@@ -111,6 +114,7 @@ pub fn composer_bar(thread: u64) -> impl IntoElement {
                 .gap_1()
                 .child(text_button("Photo", move || pick(draft, true)))
                 .child(text_button("File", move || pick(draft, false)))
+                .child(when(move || !dictation.is_on(), move || text_button("Dictate", move || dictation.start())))
                 .child(
                     when(move || draft.preview.get(), move || text_button("Edit", move || draft.preview.set(false)))
                         .otherwise(move || text_button("Preview", move || draft.preview.set(true))),

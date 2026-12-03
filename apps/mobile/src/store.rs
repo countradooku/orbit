@@ -71,6 +71,8 @@ pub enum Route {
     Devices,
     /// One device, live: its id and name.
     Device(String, String),
+    /// Where dictation is recognized.
+    Dictation,
 }
 
 /// The open thread's timeline as the app holds it: the rows the core sent,

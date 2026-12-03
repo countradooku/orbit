@@ -486,3 +486,20 @@ fn a_terminal_opens_on_the_host_takes_input_and_shows_its_output_on_the_grid() {
     phone.core.close_terminal(term);
     phone.heard.wait("the terminal's end", |u| u.iter().any(|u| matches!(u, CodeUpdate::TerminalExited { term: t, .. } if *t == term)));
 }
+
+#[test]
+fn dictation_on_the_computer_reaches_the_host_and_says_what_it_lacks() {
+    let phone = Phone::start();
+    // Refused on the phone: nothing is sent for an empty recording.
+    let empty = block_on(phone.core.transcribe_on_host(DEFAULT_HOST_MODEL.into(), vec![], None)).unwrap_err();
+    assert_eq!(empty.message, "Nothing was recorded.");
+    // A second of audio reaches the host, which says what it can't do: this
+    // test host is built without speech recognition (orbitd has it).
+    let second = to_host_audio(&vec![0.0; 48_000], 48_000);
+    let answer = block_on(phone.core.transcribe_on_host(DEFAULT_HOST_MODEL.into(), second, Some("en".into())));
+    let error = answer.unwrap_err();
+    assert_eq!(error.kind, MobileErrorKind::Host);
+    assert!(error.message.contains("no speech recognition"), "{error:?}");
+    let models = block_on(phone.core.host_speech_models()).unwrap_err();
+    assert!(models.message.contains("no speech recognition"), "{models:?}");
+}
