@@ -19,23 +19,23 @@ The table is computed from the rows by `scripts/parity-summary.sh` (run it after
 
 | Status | Rows | P0 | P1 | P2 |
 |---|---:|---:|---:|---:|
-| Done | 738 | 57 | 216 | 465 |
+| Done | 740 | 57 | 216 | 467 |
 | Partial | 19 | 0 | 4 | 15 |
-| Missing | 8 | 0 | 0 | 8 |
+| Missing | 6 | 0 | 0 | 6 |
 | N/A | 0 | 0 | 0 | 0 |
 | **Total** | **765** | **57** | **220** | **488** |
 <!-- summary:end -->
 
-Where the gaps are (2026-12-02, after merging the second desktop pass: chat and composer, providers and MCP Apps, pull requests beside the thread, preview browser, SnapShot and Devices, automations, settings, appearance and updates, and terminal observers and drag out, on top of pass 2, pass 1 and the mobile track M0 to M7). Six rows (two provider rows and four mobile rows) had lost their priority cell and were not counted; they are P2 again, which is why the total grew by six.
+Where the gaps are (2026-12-03, after merging the missing-rows packages that landed: terminal observers and drag out, the phone's Devices page and the phone's dictation, on top of the second desktop pass, pass 2, pass 1 and the mobile track M0 to M7). The Muse Code, account switching and MCP sign-in package is built on its branch but not merged yet, and the localhost tunnel and translations packages brought nothing back, so those five desktop rows are unchanged.
 
 * **P0 is closed.** Every P0 row is Done.
 * **P1: four rows, all Partial, all on the phone.** Every desktop P1 row is Done. The four left are the mobile thread list, timeline, composer and push notifications; each row's "Better" column says what is still missing.
-* **Desktop P2: 8 Partial and 5 Missing rows.** The second desktop pass closed voice transcription on the thread's host, PR, issue and run views as tabs beside the thread, the relay holding webhooks, the automation base branch, the Labs switches, Tailscale serve and the WSL backend, host-published themes, read-only terminal observers, browser profiles, cookie import and passkeys, the remote headless browser and the Devices panel through a remote host. What is left falls in four groups:
-  * *Needs a protocol channel that isn't built yet:* the localhost tunnel and port forwarding, and an agent's own MCP sign-in (each agent's OAuth flow surfaced through its protocol).
+* **Desktop P2: 8 Partial and 5 Missing rows.** What is left falls in four groups:
+  * *Needs a protocol channel that isn't built yet:* the localhost tunnel and port forwarding, and an agent's own MCP sign-in (each agent's OAuth flow surfaced through its protocol; built on an unmerged branch).
   * *Needs toolkit work in GPUI or GPUI Kit:* per-block alignment for right-to-left text in the composer, videos playing in place in a pull request description (no video element), and dragging files out on Linux.
-  * *Work left in Orbit:* routing the rest of the interface through `t!` (Language row), MCP Apps on Windows and Linux and with HTTP servers, the last pull request anchors (headings, reviews, lines), and switching accounts inside one agent config folder.
-  * *Product or release decisions:* the Muse Code driver (no public protocol), translations (human review of drafted locales), publishing update channels (the release key and the manifest host), and Antigravity's managed install.
-* **Mobile: 13 of 26 rows Done**, 10 Partial and 3 Missing, plus the Partial push, Live Activities and widgets row under Notifications. Push, Live Activities and widgets are Partial: the host and relay side works, but the notification extension, widgets and Android push services are still Swift and Kotlin shims (apps/mobile/native), which the move to an NSH-only mobile app has to replace or drop. The phone's Devices panel and preview browser wait on a phone screen and on the localhost tunnel.
+  * *Work left in Orbit:* routing the rest of the interface through `t!` (Language row), MCP Apps on Windows and Linux and with HTTP servers, the last pull request anchors (headings, reviews, lines), and switching accounts inside one agent config folder (built on an unmerged branch).
+  * *Product or release decisions:* the Muse Code driver (no public protocol; a preset is on the unmerged branch), translations (human review of drafted locales), publishing update channels (the release key and the manifest host), and Antigravity's managed install.
+* **Mobile: 15 of 26 rows Done**, 10 Partial and 1 Missing, plus the Partial push, Live Activities and widgets row under Notifications. Voice dictation and the Devices page are now Done. Push, Live Activities and widgets are Partial: the host and relay side works, but the notification extension, widgets and Android push services are still Swift and Kotlin shims (apps/mobile/native), which the move to an NSH-only mobile app has to replace or drop. The phone's preview browser (the one Missing row) waits on the localhost tunnel.
 * **No N/A rows remain.**
 * **Section F.14's defects are all fixed**, the last two (checkpoint pruning and the idle-session policy) on 2026-11-30.
 
