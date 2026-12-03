@@ -154,8 +154,18 @@ impl AgentProcess {
         tokio::spawn(async move {
             let status = tokio::select! {
                 status = child.wait() => status,
-                // An explicit kill, or the process handle was dropped.
+                // An explicit kill, or the process handle was dropped. The
+                // child is not reaped yet, so its pid (and the group id it
+                // leads) cannot have been reused: killing the group here
+                // never reaches another process.
                 _ = kill_rx => {
+                    #[cfg(unix)]
+                    if let Some(pid) = pid {
+                        // SAFETY: plain syscall; a negative pid targets the group.
+                        unsafe {
+                            libc_kill(-(pid as i32), 9);
+                        }
+                    }
                     let _ = child.start_kill();
                     child.wait().await
                 }
@@ -202,19 +212,24 @@ impl AgentProcess {
         }
     }
 
-    /// Kills the process tree now.
+    /// Kills the process tree now. The watcher sends the signal, before
+    /// it reaps the child: from here the child may already be reaped and
+    /// its pid given to another process.
     pub fn kill(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.pid
-            && !self.exit.has_exited()
-        {
-            // SAFETY: plain syscall; a negative pid targets the process group.
-            unsafe {
-                libc_kill(-(pid as i32), 9);
+        let Some(kill) = self.kill.take() else { return };
+        if kill.send(()).is_err() {
+            // The watcher is gone (the runtime is shutting down), so nobody
+            // else will signal the group: do it here while the exit is
+            // still unpublished.
+            #[cfg(unix)]
+            if let Some(pid) = self.pid
+                && !self.exit.has_exited()
+            {
+                // SAFETY: plain syscall; a negative pid targets the group.
+                unsafe {
+                    libc_kill(-(pid as i32), 9);
+                }
             }
-        }
-        if let Some(kill) = self.kill.take() {
-            let _ = kill.send(());
         }
     }
 }
