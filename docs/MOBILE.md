@@ -79,7 +79,8 @@ Computers and More.
 | Changes (`review.rs`) | The thread's diff (whole thread or uncommitted) as a virtualized list read from the core by row: files, hunks and lines with numbers. Revert a file or a change (a second tap confirms), comment on a line or a file, send the comments to the agent. A pull request's changed files use the same page, read only. |
 | Files (`files.rs`) | The thread's folder, a search by name, a file's text highlighted by its language, images. |
 | Terminal (`terminal.rs`) | The host's terminals and a new one in the thread's folder. NSH's `Terminal` view with the core's `VtGrid` (the desktop's `alacritty_terminal`) as its emulator, a key bar (Esc, Tab, ^C, ^D, ^Z, ^L, arrows) and Watch only. |
-| **More** (`more.rs`, `forge.rs`) | Workflows (the run feed, what needs you first, answer, pause, resume, cancel; workflows to start; schedules with Run now and Pause), Pull requests (filters, checks, conversation, changed files, comment, approve, request changes, merge, close), Issues (GitHub, GitLab, Linear, Jira; triage: comment, label, assign, close, start a thread) and Usage (limit windows, tokens and cost by day, model and project). |
+| **More** (`more.rs`, `forge.rs`) | Workflows (the run feed, what needs you first, answer, pause, resume, cancel; workflows to start; schedules with Run now and Pause), Pull requests (filters, checks, conversation, changed files, comment, approve, request changes, merge, close), Issues (GitHub, GitLab, Linear, Jira; triage: comment, label, assign, close, start a thread), Usage (limit windows, tokens and cost by day, model and project) and Devices. |
+| Devices (`devices.rs`) | The computer's booted iOS Simulators and Android devices (`HostCommand::Devices`, as the desktop's Devices window). A device's screen is drawn fit into the page, pulled about three times a second while the page is open; a touch is a tap at the device's pixel; Back (Android), Home, typed text and Open link. A simulator takes taps, text and Home only when the computer has Meta's idb, and says so. A read-only pairing watches only. |
 | Computers (`hosts.rs`) | Each paired computer: what waits there, how it is reached (local network, Tailscale, this device, internet), its key's fingerprint, and for the current one the connection's problem with the fix. Switch, reconnect, forget on this phone, or remove from both (the host forgets the phone too); "Pair another computer". |
 
 A strip under the title says when the host isn't connected and what to do. Another
@@ -378,9 +379,7 @@ no logic of its own (see "Push and the relay").
   transcription needs a small Rust nshm on `SFSpeechRecognizer` (iOS,
   objc2) and `SpeechRecognizer` (Android, JNI); until then the system
   keyboard's dictation key works in the composer.
-* **Devices** (simulator and emulator streaming) and **Preview** (the
-  localhost tunnel) wait on the host features they show, which the
-  desktop doesn't have yet.
+* **Preview** (the localhost tunnel) waits on the host's tunnel.
 
 ## Push and the relay
 
