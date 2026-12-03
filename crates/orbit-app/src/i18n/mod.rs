@@ -330,7 +330,9 @@ mod tests {
         assert_eq!(plural_in(0, "sidebar.status.background_agents", 1), "1 background agent working");
         assert_eq!(plural_in(0, "sidebar.status.background_agents", 3), "3 background agents working");
         let ru = index("ru");
-        let forms: HashSet<String> = [1, 3, 5].iter().map(|n| plural_in(ru, "sidebar.status.background_agents", *n)).collect();
+        // The words around the number, not the number, differ.
+        let forms: HashSet<String> =
+            [1, 3, 5].iter().map(|n| plural_in(ru, "sidebar.status.background_agents", *n).replace(&n.to_string(), "#")).collect();
         assert_eq!(forms.len(), 3, "Russian has three forms for whole numbers: {forms:?}");
         assert!(plural_in(ru, "sidebar.status.background_agents", 21).starts_with("21 "));
     }
