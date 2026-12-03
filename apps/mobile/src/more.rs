@@ -52,6 +52,14 @@ pub fn more_view() -> impl IntoElement {
             .child(link("Usage", String::new, Route::Usage))
             .child(link("Devices", String::new, Route::Devices))
             .child(link(
+                "Preview",
+                move || {
+                    let open = store.core().map_or(0, |core| core.preview_forwards().len());
+                    if open > 0 { format!("{open} open") } else { String::new() }
+                },
+                Route::Previews,
+            ))
+            .child(link(
                 "Dictation",
                 || if crate::dictation::engine().is_host() { "On the computer".to_owned() } else { "On this phone".to_owned() },
                 Route::Dictation,

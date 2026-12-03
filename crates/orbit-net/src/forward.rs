@@ -117,14 +117,24 @@ impl Drop for Forward {
 
 /// The ports forwarded from one host. Dropping it stops them all.
 pub struct Forwards {
-    client: RemoteClient,
+    /// The connection new streams open on ([`Forwards::set_client`]).
+    client: Arc<Mutex<RemoteClient>>,
     runtime: OnceLock<tokio::runtime::Runtime>,
     forwards: Mutex<BTreeMap<u16, Forward>>,
 }
 
 impl Forwards {
     pub fn new(client: RemoteClient) -> Self {
-        Self { client, runtime: OnceLock::new(), forwards: Mutex::new(BTreeMap::new()) }
+        Self { client: Arc::new(Mutex::new(client)), runtime: OnceLock::new(), forwards: Mutex::new(BTreeMap::new()) }
+    }
+
+    /// The host's connection was replaced (the app came back from the
+    /// background, a better route): connections made from now on open
+    /// their streams on `client`. The listeners stay on their ports, so a
+    /// page reloads where it was; connections carried by the old client
+    /// end with it.
+    pub fn set_client(&self, client: RemoteClient) {
+        *self.client.lock().unwrap() = client;
     }
 
     fn runtime(&self) -> Result<&tokio::runtime::Runtime, String> {
@@ -225,14 +235,14 @@ fn bind(port: u16) -> std::io::Result<std::net::TcpListener> {
     Ok(listener)
 }
 
-async fn accept(listener: tokio::net::TcpListener, remote: u16, client: RemoteClient, connections: Arc<AtomicUsize>) {
+async fn accept(listener: tokio::net::TcpListener, remote: u16, client: Arc<Mutex<RemoteClient>>, connections: Arc<AtomicUsize>) {
     // Aborted with the accept loop: stopping a forward closes them.
     let mut open = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((socket, _)) => {
-                    let client = client.clone();
+                    let client = client.lock().unwrap().clone();
                     let connections = connections.clone();
                     open.spawn(async move {
                         connections.fetch_add(1, Ordering::Relaxed);

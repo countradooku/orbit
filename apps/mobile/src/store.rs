@@ -73,6 +73,11 @@ pub enum Route {
     Device(String, String),
     /// Where dictation is recognized.
     Dictation,
+    /// The computer's localhost ports, to preview.
+    Previews,
+    /// A page of the computer's localhost, in the web view: what was
+    /// typed or picked (`5173`, `localhost:3000/path`).
+    Preview(String),
 }
 
 /// The open thread's timeline as the app holds it: the rows the core sent,
