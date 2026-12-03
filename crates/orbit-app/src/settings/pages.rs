@@ -382,7 +382,7 @@ pub(super) fn composer(cx: &App) -> SettingPage {
                 choice(
                     vec![
                         (SubmitKey::Enter, "Enter".into()),
-                        (SubmitKey::ModEnterMultiline, crate::i18n::fill(t!("composer_settings.send_with.multiline"), &[("key", &m)]).into()),
+                        (SubmitKey::ModEnterMultiline, crate::i18n::fill(t!("composer_settings.send_with.multiline"), &[("key", m)]).into()),
                         (SubmitKey::ModEnter, format!("{m}+Enter").into()),
                     ],
                     |s| s.composer.submit,

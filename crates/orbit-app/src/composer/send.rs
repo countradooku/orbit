@@ -296,9 +296,9 @@ impl Composer {
                     };
                     menu.label(t!("composer.send_with"))
                         .item(item(t!("composer.send_with.enter").into(), SubmitKey::Enter))
-                        .item(item(crate::i18n::fill(t!("composer.send_with.mod_enter"), &[("key", &mod_key)]), SubmitKey::ModEnter))
+                        .item(item(crate::i18n::fill(t!("composer.send_with.mod_enter"), &[("key", mod_key)]), SubmitKey::ModEnter))
                         .item(item(
-                            crate::i18n::fill(t!("composer.send_with.multiline"), &[("key", &mod_key)]),
+                            crate::i18n::fill(t!("composer.send_with.multiline"), &[("key", mod_key)]),
                             SubmitKey::ModEnterMultiline,
                         ))
                 })
