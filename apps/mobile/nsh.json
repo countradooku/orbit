@@ -6,5 +6,6 @@
   "rust": ".",
   "root": "App",
   "schemes": ["orbit"],
-  "appearance": "system"
+  "appearance": "system",
+  "android": { "usesCleartextTraffic": true }
 }
