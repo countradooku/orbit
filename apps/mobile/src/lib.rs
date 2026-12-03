@@ -9,6 +9,7 @@
 //! navigation stack.
 
 pub mod composer;
+pub mod devices;
 pub mod files;
 pub mod forge;
 pub mod hosts;
@@ -153,6 +154,8 @@ fn main_view() -> impl IntoElement {
                         }
                         Route::Outbox => simple_page("Waiting to send", crate::offline::outbox_view().into_element()),
                         Route::Diagnostics => simple_page("Diagnostics", crate::offline::diagnostics_view().into_element()),
+                        Route::Devices => simple_page("Devices", crate::devices::devices_view().into_element()),
+                        Route::Device(id, name) => simple_page(name, crate::devices::device_view(id).into_element()),
                     };
                     // The user went back natively: drop this page and those above.
                     page.on_dismiss(move || store.truncate(index.get_untracked()))

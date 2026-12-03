@@ -2,7 +2,8 @@
 //! what needs you first, answered, paused, resumed and cancelled in place;
 //! workflows to start; schedules to run now or pause) and usage (each
 //! account's limit windows, then tokens and cost by day, model and
-//! project).
+//! project). Devices (the computer's simulators and emulators) live in
+//! `devices.rs`.
 //!
 //! Each list is keyed by its rows' content, so a row that changes is
 //! drawn again and the others stay.
@@ -49,6 +50,7 @@ pub fn more_view() -> impl IntoElement {
             .child(link("Pull requests", String::new, Route::PullRequests))
             .child(link("Issues", String::new, Route::Issues))
             .child(link("Usage", String::new, Route::Usage))
+            .child(link("Devices", String::new, Route::Devices))
             .child(link("Diagnostics", String::new, Route::Diagnostics))
             .child(
                 view()
