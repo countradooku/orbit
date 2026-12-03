@@ -91,7 +91,7 @@ pub use engines::{
     ActiveEngine, EnginePreference, active_engine, chrome_browser, configure, embeds_pages, preference, set_preference,
 };
 pub use url::Url;
-pub use view::{BrowserEvent, BrowserView};
+pub use view::{BrowserEvent, BrowserView, LoopbackRoute};
 
 use gpui_kit::{App, KeyBinding, actions};
 

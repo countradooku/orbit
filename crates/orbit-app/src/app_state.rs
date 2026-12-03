@@ -37,7 +37,7 @@ use orbit_net::host::{HostLink, LocalHost};
 use orbit_net::remote::hosts::LOCAL_ID;
 use orbit_net::remote::{HostEntry, HostKind, HostsFile, LinkPhase, RemoteLink, Tools};
 use orbit_net::state::{ClientState, ItemChange};
-use orbit_net::{Backend, ConnectionStatus, RemoteClient};
+use orbit_net::{Backend, ConnectionStatus, Forwards, RemoteClient};
 use orbit_proto::*;
 
 use crate::host::HostNotice;
@@ -131,6 +131,9 @@ struct Session {
     was_connected: bool,
     /// The last measured round trip (remote hosts).
     latency: Option<Duration>,
+    /// Another computer's localhost ports served here (`orbit_net::forward`):
+    /// what its preview pages open through. `None` for this computer.
+    forwards: Option<Arc<Forwards>>,
     _pump: Task<()>,
     _ping: Option<Task<()>>,
 }
@@ -212,6 +215,10 @@ impl AppState {
             }
         });
         let ping = (!connection.entry.is_local()).then(|| Self::pinger(serial, cx));
+        let forwards = match &connection.backend {
+            Backend::Remote(client) if !connection.entry.is_local() => Some(Arc::new(Forwards::new(client.clone()))),
+            _ => None,
+        };
         Session {
             entry: connection.entry,
             serial,
@@ -223,6 +230,7 @@ impl AppState {
             kept_terminals: HashMap::new(),
             was_connected: false,
             latency: None,
+            forwards,
             _pump: pump,
             _ping: ping,
         }
@@ -275,6 +283,11 @@ impl AppState {
 
     fn find_mut(&mut self, serial: u64) -> Option<&mut Session> {
         std::iter::once(&mut self.active).chain(&mut self.parked).find(|s| s.serial == serial)
+    }
+
+    /// The shown host's forwarded ports, when it is another computer.
+    pub fn forwards(&self) -> Option<&Arc<Forwards>> {
+        self.active.forwards.as_ref()
     }
 
     /// This computer's background host, when the window shows it and the
@@ -965,5 +978,67 @@ mod tests {
         }
         endpoint.close();
         remote.shutdown();
+    }
+
+    #[gpui_kit::test]
+    fn another_computers_localhost_opens_through_its_forward(cx: &mut TestAppContext) {
+        use std::io::{Read, Write};
+        cx.executor().allow_parking();
+        let (here, there, client) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let remote = engine(there.path());
+        let endpoint = orbit_net::endpoint::start(remote.clone(), there.path(), "test").unwrap();
+        let mut hosts = HostsFile::default();
+        let other = hosts.upsert(HostEntry::url(&endpoint.info().url, &endpoint.info().token));
+        let local = engine(here.path());
+        let first = Connection { entry: HostEntry::local(), backend: Backend::Local(local.clone()), host: None, link: None, fallback: None };
+        let app = cx.new(|cx| AppState::new(first, hosts, client.path().to_owned(), cx));
+        assert!(cx.read(|cx| app.read(cx).forwards().is_none()), "this computer's ports need no forward");
+        app.update(cx, |app, cx| {
+            app.begin_switch();
+            app.activate(&other, cx).unwrap();
+        });
+        wait(cx, &app, "the other host to connect", |a| a.has_snapshot());
+        let forwards = cx.read(|cx| app.read(cx).forwards().cloned()).expect("another computer's ports are forwarded");
+
+        // A dev server on that host (this computer, in the test).
+        let dev = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = dev.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut socket, _) = dev.accept().unwrap();
+            let mut request = [0u8; 4];
+            socket.read_exact(&mut request).unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\n\r\nhello from there").unwrap();
+        });
+        let route = crate::thread::browser::loopback_route(forwards.clone());
+        let url = orbit_browser::Url::parse(&format!("http://localhost:{port}/app")).unwrap();
+        let routed = route(&url).expect("a loopback address is routed");
+        let local_port = forwards.local_port(port).unwrap();
+        assert_eq!(routed.port(), Some(local_port));
+        assert_eq!(routed.path(), "/app");
+        assert!(route(&orbit_browser::Url::parse("https://example.com/").unwrap()).is_none());
+
+        // The preview's request reaches the host's port; the app applies
+        // the host's replies meanwhile.
+        let fetch = std::thread::spawn(move || {
+            let mut socket = std::net::TcpStream::connect(("127.0.0.1", local_port)).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            socket.write_all(b"GET ").unwrap();
+            let mut body = String::new();
+            socket.read_to_string(&mut body).unwrap();
+            body
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !fetch.is_finished() {
+            assert!(Instant::now() < deadline, "the forwarded request never finished");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fetch.join().unwrap().ends_with("hello from there"));
+        for backend in cx.read(|cx| app.read(cx).backends()) {
+            backend.shutdown();
+        }
+        endpoint.close();
+        remote.shutdown();
+        local.shutdown();
     }
 }

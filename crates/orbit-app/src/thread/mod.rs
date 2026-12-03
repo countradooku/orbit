@@ -479,6 +479,11 @@ impl ThreadView {
     /// (Wayland without Chrome).
     fn open_preview(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
         if !orbit_browser::embeds_pages(cx) {
+            // Another computer's `localhost` opens through its tunnel.
+            let url = match self.app.read(cx).forwards().cloned() {
+                Some(forwards) if orbit_browser::is_loopback(&url) => browser::loopback_route(forwards)(&url).unwrap_or(url),
+                _ => url,
+            };
             cx.open_url(url.as_str());
             return;
         }
@@ -493,6 +498,11 @@ impl ThreadView {
             let browser = cx.new(|cx| BrowserView::new(window, cx));
             // Wayland without Chrome: the panel explains, and can switch Orbit to X11.
             browser.update(cx, |b, cx| b.offer_x11_switch(cfg!(target_os = "linux"), cx));
+            // Another computer's thread: its `localhost` opens through that
+            // host's tunnel.
+            if let Some(forwards) = self.app.read(cx).forwards().cloned() {
+                browser.update(cx, |b, _| b.set_loopback_route(Some(browser::loopback_route(forwards))));
+            }
             if let Some(url) = browser::remembered(self.id, cx).url {
                 browser.update(cx, |b, cx| b.navigate(url, window, cx));
             }

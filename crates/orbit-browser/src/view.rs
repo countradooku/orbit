@@ -25,6 +25,10 @@ use crate::{
     Reload, Stop, ToggleDevTools, probe,
 };
 
+/// Maps a loopback address to where it really opens; see
+/// [`BrowserView::set_loopback_route`].
+pub type LoopbackRoute = std::rc::Rc<dyn Fn(&Url) -> Option<Url>>;
+
 /// How often an unreachable local server is asked again.
 const RETRY_INTERVAL: Duration = Duration::from_millis(1000);
 
@@ -108,6 +112,8 @@ pub struct BrowserView {
     suggestions: Vec<Url>,
     /// Whether the Wayland explanation offers "Switch to X11 and restart".
     offer_x11: bool,
+    /// Where loopback addresses really open (see [`Self::set_loopback_route`]).
+    loopback_route: Option<LoopbackRoute>,
     _engine_events: Task<()>,
     probe: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -151,6 +157,7 @@ impl BrowserView {
             visible: true,
             suggestions: Vec::new(),
             offer_x11: false,
+            loopback_route: None,
             _engine_events: Task::ready(()),
             probe: Task::ready(()),
             _subscriptions: subscriptions,
@@ -192,8 +199,19 @@ impl BrowserView {
         }
     }
 
+    /// Sends loopback addresses through `route` before loading them: a page
+    /// of another computer's `localhost` opens at the address its tunnel
+    /// listens on here. `route` returns `None` to load an address as it is.
+    pub fn set_loopback_route(&mut self, route: Option<LoopbackRoute>) {
+        self.loopback_route = route;
+    }
+
     /// Loads `url`, probing a local server first.
     pub fn navigate(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
+        let url = match &self.loopback_route {
+            Some(route) if is_loopback(&url) => route(&url).unwrap_or(url),
+            _ => url,
+        };
         self.set_url(Some(url.clone()), window, cx);
         self.set_title(None, cx);
         if let Some(page) = no_engine_page(&crate::active_engine(cx)) {

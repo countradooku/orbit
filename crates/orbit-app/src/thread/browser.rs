@@ -10,6 +10,10 @@
 //!   print (`localhost:5173`, `http://127.0.0.1:8000`) are offered: in the
 //!   header as "Open preview", and on the empty page. A worktree's reserved
 //!   port is offered too.
+//! * On another computer's thread, `localhost` addresses open through that
+//!   host's tunnel ([`loopback_route`]): its port is forwarded here over the
+//!   host's connection the first time, under the same number when it is
+//!   free (Settings › Hosts › Ports lists and stops forwards).
 //! * The address and whether the panel was open are remembered per thread
 //!   for the session, so a thread opens the way it was left.
 //! * The engine (Settings › General › Preview, [`PreviewEngine`]): on Linux
@@ -163,6 +167,12 @@ fn engine_description() -> String {
         None => " No Chrome, Chromium, Brave or Edge is installed.".to_owned(),
     };
     format!("{automatic}{found} Picking elements and screenshots need Chrome. Open pages switch when reloaded.")
+}
+
+/// How a remote host's thread opens loopback addresses: through that
+/// host's tunnel, forwarded here on first use (see `orbit_net::forward`).
+pub fn loopback_route(forwards: std::sync::Arc<orbit_net::Forwards>) -> orbit_browser::LoopbackRoute {
+    std::rc::Rc::new(move |url: &Url| forwards.route_url(url.as_str()).and_then(|routed| Url::parse(&routed).ok()))
 }
 
 /// A picked element or a screenshot from the preview, as composer context.
