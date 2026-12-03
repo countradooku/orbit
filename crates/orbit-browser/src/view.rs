@@ -208,9 +208,15 @@ impl BrowserView {
 
     /// Loads `url`, probing a local server first.
     pub fn navigate(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
-        let url = match &self.loopback_route {
-            Some(route) if is_loopback(&url) => route(&url).unwrap_or(url),
-            _ => url,
+        // A routed address is served by a forward here, which accepts
+        // whether or not the server behind it is up: it is loaded without
+        // asking it first.
+        let (url, probe) = match &self.loopback_route {
+            Some(route) if is_loopback(&url) => (route(&url).unwrap_or(url), false),
+            _ => {
+                let probe = is_loopback(&url);
+                (url, probe)
+            }
         };
         self.set_url(Some(url.clone()), window, cx);
         self.set_title(None, cx);
@@ -218,7 +224,7 @@ impl BrowserView {
             self.probe = Task::ready(());
             self.set_loading(false, cx);
             self.set_page(page, cx);
-        } else if is_loopback(&url) {
+        } else if probe {
             self.set_page(Page::Probing, cx);
             self.set_loading(true, cx);
             self.probe_then_load(url, window, cx);
