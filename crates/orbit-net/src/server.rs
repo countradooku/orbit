@@ -345,10 +345,10 @@ async fn connection(
                     }
                 }
                 let opening = matches!(command, Command::Tunnel(TunnelCommand::Open { .. }));
-                if let Command::Tunnel(TunnelCommand::Close { stream }) = &command {
-                    if let Some(open) = streams.lock().unwrap().as_mut() {
-                        open.remove(stream);
-                    }
+                if let Command::Tunnel(TunnelCommand::Close { stream }) = &command
+                    && let Some(open) = streams.lock().unwrap().as_mut()
+                {
+                    open.remove(stream);
                 }
                 let reply = engine.call(command);
                 let streams = streams.clone();
