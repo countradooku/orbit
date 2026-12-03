@@ -92,7 +92,7 @@ fn closing_a_stream_closes_the_connection_on_the_port() {
     socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     assert_eq!(tunnel(&h, TunnelCommand::Close { stream }), Ok(Reply::Done));
     let mut buf = [0u8; 1];
-    assert_eq!(socket.read(&mut buf).unwrap_or(0), 0, "the port's connection is closed");
+    assert!(matches!(socket.read(&mut buf), Ok(0)), "the port's connection is closed");
     assert!(!closed(&mut h, stream, Duration::from_millis(200)), "a stream the client closed sends no close back");
     assert_eq!(tunnel(&h, TunnelCommand::Close { stream }), Ok(Reply::Done), "closing twice is fine");
 }

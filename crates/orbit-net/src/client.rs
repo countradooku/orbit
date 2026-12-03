@@ -28,6 +28,9 @@ use crate::{ConnectionStatus, PendingReply, Update, ready};
 enum Outgoing {
     /// Boxed: a command can be large (settings) and the queue holds many.
     Call { command: Box<Command>, reply: TxOneshot<Result<Reply, String>> },
+    /// A command whose answer nobody waits for (tunnel bytes): sent with
+    /// call id 0, whose reply is dropped.
+    Send(Box<Command>),
     /// Stop waiting out the backoff and try now.
     Reconnect,
     Close,
@@ -45,6 +48,9 @@ pub struct RemoteClient {
     updates: Arc<Mutex<Option<AsyncRx<mpsc::List<Update>>>>>,
     /// Replies travel through the update stream (see [`Self::order_replies`]).
     ordered: Arc<AtomicBool>,
+    /// Tunnel events, taken out of the update stream for the forwarded
+    /// ports (see [`crate::forward`]).
+    tunnels: crate::forward::TunnelRouter,
 }
 
 impl RemoteClient {
@@ -60,11 +66,13 @@ impl RemoteClient {
         let (update_tx, updates) = mpsc::unbounded_async::<Update>();
         let ordered = Arc::new(AtomicBool::new(false));
         let run_ordered = ordered.clone();
+        let tunnels = crate::forward::TunnelRouter::default();
+        let run_tunnels = tunnels.clone();
         std::thread::Builder::new().name("orbit-remote".into()).spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
-            runtime.block_on(run(resolve, out_rx, update_tx, run_ordered));
+            runtime.block_on(run(resolve, out_rx, update_tx, run_ordered, run_tunnels));
         })?;
-        Ok(Self { outgoing, updates: Arc::new(Mutex::new(Some(updates))), ordered })
+        Ok(Self { outgoing, updates: Arc::new(Mutex::new(Some(updates))), ordered, tunnels })
     }
 
     /// Delivers each reply through the update stream, after the events the
@@ -85,6 +93,16 @@ impl RemoteClient {
             Ok(()) => rx,
             Err(_) => ready(Err("The connection to the host is closed.".into())),
         }
+    }
+
+    /// Sends `command` without waiting for (or keeping) its answer. Dropped
+    /// while not connected.
+    pub fn send(&self, command: Command) {
+        let _ = self.outgoing.send(Outgoing::Send(Box::new(command)));
+    }
+
+    pub(crate) fn tunnels(&self) -> &crate::forward::TunnelRouter {
+        &self.tunnels
     }
 
     /// The update stream. Returns `None` after the first call: a remote
@@ -243,6 +261,7 @@ async fn run(
     outgoing: AsyncRx<mpsc::List<Outgoing>>,
     updates: MTx<mpsc::List<Update>>,
     ordered: Arc<AtomicBool>,
+    tunnels: crate::forward::TunnelRouter,
 ) {
     let mut epoch = 0u64;
     let mut since = 0u64;
@@ -290,11 +309,14 @@ async fn run(
                                             }
                                             let _ = updates.send(Update::Status(ConnectionStatus::Connected));
                                         }
-                                        Ok(ServerMsg::Events(envs)) => {
+                                        Ok(ServerMsg::Events(mut envs)) => {
                                             if let Some(seq) = envs.iter().rev().find(|e| e.seq != 0).map(|e| e.seq) {
                                                 since = seq;
                                             }
-                                            let _ = updates.send(Update::Events(envs));
+                                            tunnels.route(&mut envs);
+                                            if !envs.is_empty() {
+                                                let _ = updates.send(Update::Events(envs));
+                                            }
                                         }
                                         Ok(ServerMsg::Reply { id, result }) => {
                                             if let Some(reply) = pending.remove(&id) {
@@ -326,8 +348,18 @@ async fn run(
                                             }
                                         }
                                     }
+                                    Ok(Outgoing::Send(command)) => {
+                                        if !welcomed {
+                                            continue;
+                                        }
+                                        let msg = ClientMsg::Call { id: 0, command: *command };
+                                        if let Err(e) = writer.binary(&link.client(&msg)).await {
+                                            break format!("Connection lost: {e}");
+                                        }
+                                    }
                                     Ok(Outgoing::Reconnect) => {}
                                     Ok(Outgoing::Close) | Err(_) => {
+                                        tunnels.disconnected();
                                         writer.close().await;
                                         return;
                                     }
@@ -338,6 +370,8 @@ async fn run(
                 }
             },
         };
+        // The host closed this connection's streams.
+        tunnels.disconnected();
         for (_, reply) in pending.drain() {
             reply.send(Err("The connection to the host was lost before it answered.".into()));
         }
@@ -352,6 +386,7 @@ async fn run(
                     _ = &mut deadline => break,
                     out = outgoing.recv() => match out {
                         Ok(Outgoing::Call { reply, .. }) => reply.send(Err("Not connected to the host.".into())),
+                        Ok(Outgoing::Send(_)) => {}
                         Ok(Outgoing::Reconnect) => {
                             backoff = Duration::from_millis(250);
                             break;
