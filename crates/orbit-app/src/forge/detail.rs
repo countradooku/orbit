@@ -573,7 +573,7 @@ fn render_conversation(view: &ForgeView, detail: &PullRequestDetail, reveal: Opt
     let body = if detail.body.trim().is_empty() {
         div().text_sm().text_color(theme.muted_foreground).child("No description.").into_any_element()
     } else {
-        super::media::render(&format!("forge-pr-body-{number}"), &detail.body, cx)
+        super::media::render(&format!("forge-pr-body-{number}"), &detail.body, view.media_resolver(cx), cx)
     };
     let items = entries.into_iter().enumerate().map(|(i, (at, entry))| {
         let controls = match &entry {

@@ -53,6 +53,8 @@ orbit-bots = { workspace = true }
 orbit-plugin = { workspace = true }
 # On-device dictation: Whisper on candle, VAD, model installs (`voice`).
 orbit-voice = { workspace = true }
+# Videos played in place (`video`): the system decodes, Orbit draws.
+orbit-video = { workspace = true }
 crossfire = { workspace = true }
 # Capturing from the microphone the user picked (the kit's `Microphone`
 # only opens the default one). The version the kit's speech feature uses.

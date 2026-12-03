@@ -7937,6 +7937,7 @@ dependencies = [
  "orbit-plugin",
  "orbit-proto",
  "orbit-terminal",
+ "orbit-video",
  "orbit-voice",
  "qrcode",
  "quick-xml 0.41.0",

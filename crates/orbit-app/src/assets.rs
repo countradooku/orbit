@@ -74,6 +74,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     Rewind, FastForward, Save, FileType, FileMusic, BookOpenText,
     // Hosts: what a host is drawn as (Settings › Hosts › Icon).
     Square, PcCase,
+    // Videos played in place: mute, pop out.
+    VolumeX, PictureInPicture2,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

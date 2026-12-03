@@ -1,13 +1,17 @@
 //! Videos in a pull request's description. GitHub shows an uploaded video
 //! (a bare `user-attachments` address on its own line, a `.mp4` link or a
 //! `<video>` tag) as a player; the Markdown view can't play one, so the body
-//! is cut around each video and the video gets a card of its own.
+//! is cut around each video and the video gets a player of its own.
 //!
-//! Play opens the video in a small picture-in-picture window of Orbit's own
-//! (the system web view's player, or Chrome's when that engine is chosen),
-//! floating above the others so the description stays readable; where
-//! pages can't be embedded (Wayland without Chrome) it opens in the
-//! browser. The card also opens it in the browser on demand.
+//! The player plays it in place ([`crate::video`]: the system decodes,
+//! Orbit draws the frames), with Pop out to the picture-in-picture window
+//! the description used before and Open in the browser. An upload to the
+//! host (`github.com/user-attachments/assets/…`) is fetched on Play by the
+//! forge, with the host's own sign-in, into a cache file: a private
+//! repository's video plays without signing in to anything. Where videos
+//! can't play inside Orbit (Linux without GStreamer) the video gets a card
+//! whose Play opens that window instead (the system web view's player, or
+//! Chrome's; the browser where pages can't be embedded).
 //!
 //! Cutting a document breaks what one part says about another: a link
 //! reference (`[docs][1]` with `[1]: https://…` further down) and a
@@ -16,6 +20,8 @@
 //! in another part reads as the Markdown view draws one (`[1]`, in
 //! italics), so it still points at the note below the video. T3 Code lost
 //! those links when a video sat between a footnote and its note.
+
+use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::TextView;
@@ -48,8 +54,14 @@ fn video_url(line: &str) -> Option<String> {
         return None;
     }
     let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
-    let uploaded = path.contains("://github.com/user-attachments/assets/") || path.contains("://private-user-images.githubusercontent.com/");
-    (uploaded || VIDEO_EXTENSIONS.iter().any(|e| path.ends_with(e))).then_some(url)
+    (is_upload(&url) || VIDEO_EXTENSIONS.iter().any(|e| path.ends_with(e))).then_some(url)
+}
+
+/// A video uploaded to the host, which needs its sign-in in a private
+/// repository: the forge fetches it.
+fn is_upload(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    path.contains("://github.com/user-attachments/assets/") || path.contains("://private-user-images.githubusercontent.com/")
 }
 
 /// The file name shown on a video's card.
@@ -138,31 +150,46 @@ pub fn playable(url: &str) -> Option<orbit_browser::Url> {
     orbit_browser::parse_address(url).ok()
 }
 
-/// Plays `url` in a picture-in-picture window; in the browser where Orbit
-/// can't show pages.
-fn play(url: &str, name: &str, window: &mut Window, cx: &mut App) {
-    match playable(url).filter(|_| orbit_browser::embeds_pages(cx)) {
-        Some(address) => {
-            if crate::thread::preview_window::open(None, name, vec![address], 0, true, window.window_handle(), cx).is_none() {
-                super::ForgeView::open_url(url, cx);
-            }
+/// Asks the forge where an upload downloads from with the host's sign-in
+/// (`ForgeCommand::MediaAddress`).
+pub type Resolve = Rc<dyn Fn(String, &mut App) -> Task<Result<String, String>>>;
+
+/// The player for a video: fetched through `resolve` when it is the host's
+/// upload.
+fn player_spec(url: &str, name: &str, resolve: Option<&Resolve>) -> crate::video::VideoSpec {
+    let spec = crate::video::VideoSpec::new(url, name);
+    match resolve.filter(|_| is_upload(url)) {
+        Some(resolve) => {
+            let (resolve, address) = (resolve.clone(), url.to_owned());
+            spec.fetched(Rc::new(move |progress, cx: &mut App| {
+                let signed = resolve(address.clone(), cx);
+                let address = address.clone();
+                cx.spawn(async move |_| {
+                    let signed = signed.await?;
+                    crate::video::download_to_cache(address, signed, progress).await
+                })
+            }))
         }
-        None => super::ForgeView::open_url(url, cx),
+        None => spec,
     }
 }
 
-/// The description: Markdown with a card for each video, which plays in a
-/// picture-in-picture window (the Markdown view has no player).
-pub fn render(id: &str, body: &str, cx: &App) -> AnyElement {
+/// The description: Markdown with a player for each video (a card that
+/// pops it out where videos can't play inside Orbit).
+pub fn render(id: &str, body: &str, resolve: Option<Resolve>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let parts = split(body);
     if let [Segment::Markdown(text)] = parts.as_slice() {
         return TextView::markdown(SharedString::from(id.to_owned()), text.clone()).selectable(true).into_any_element();
     }
+    let inline = crate::video::available();
     v_flex()
         .gap_3()
         .children(parts.into_iter().enumerate().map(|(i, part)| match part {
             Segment::Markdown(text) => TextView::markdown(SharedString::from(format!("{id}-{i}")), text).selectable(true).into_any_element(),
+            Segment::Video { url, name } if inline => {
+                crate::video::InlineVideo::new(SharedString::from(format!("{id}-video-{i}")), player_spec(&url, &name, resolve.as_ref())).into_any_element()
+            }
             Segment::Video { url, name } => h_flex()
                 .gap_3()
                 .px_3()
@@ -187,7 +214,7 @@ pub fn render(id: &str, body: &str, cx: &App) -> AnyElement {
                         .icon(Icon::new(IconName::Play))
                         .label("Play")
                         .tooltip("Play it in a picture-in-picture window")
-                        .on_click(move |_, window, cx| play(&url, &name, window, cx))
+                        .on_click(move |_, window, cx| crate::video::pop_out(&url, &name, window, cx))
                 })
                 .child(
                     Button::new(SharedString::from(format!("{id}-browser-{i}")))

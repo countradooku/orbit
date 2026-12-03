@@ -31,7 +31,7 @@ pub mod project_prefs;
 mod talk;
 pub mod triage;
 pub mod preview;
-mod media;
+pub(crate) mod media;
 mod query;
 pub mod ship_pill;
 pub mod source_control;
@@ -702,6 +702,22 @@ impl ForgeView {
             return self.app.update(cx, |app, cx| app.call_on(&id, Command::ForgeOnRepo { repo: Box::new(repo), command: Box::new(command) }, cx));
         }
         self.app.update(cx, |app, cx| app.call(Command::Forge(command), cx))
+    }
+
+    /// Where the description's uploads download from, asked of the forge
+    /// with the host's sign-in (through the same route as everything else
+    /// here).
+    pub(crate) fn media_resolver(&self, cx: &mut Context<Self>) -> Option<media::Resolve> {
+        let project = self.project?;
+        let view = cx.entity().downgrade();
+        Some(std::rc::Rc::new(move |url: String, cx: &mut App| {
+            let Some(view) = view.upgrade() else { return Task::ready(Err("The pull request closed.".to_owned())) };
+            let reply = view.update(cx, |view, cx| view.call(ForgeCommand::MediaAddress { project, url }, cx));
+            cx.spawn(async move |_| match reply.await? {
+                Reply::Text(address) => Ok(address),
+                _ => Err("Unexpected reply.".to_owned()),
+            })
+        }))
     }
 
     fn load_info(&mut self, cx: &mut Context<Self>) {
@@ -1854,6 +1870,7 @@ pub(crate) fn changes_host(command: &ForgeCommand) -> bool {
             | ForgeCommand::Issue { .. }
             | ForgeCommand::IssueComments { .. }
             | ForgeCommand::ReviewGuide { .. }
+            | ForgeCommand::MediaAddress { .. }
     )
 }
 

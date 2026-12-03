@@ -76,6 +76,7 @@ mod usage;
 mod cli_install;
 mod update;
 mod url_scheme;
+mod video;
 mod voice;
 mod workflows;
 
