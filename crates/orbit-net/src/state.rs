@@ -703,6 +703,8 @@ impl ClientState {
                 changes.workspace.insert(thread);
             }
             Event::TerminalOutput { term, data } => changes.terminals.push((term, data)),
+            // Carried to the forwarded ports (`crate::forward`), not state.
+            Event::TunnelData { .. } | Event::TunnelClosed { .. } => {}
             Event::TimelineMark { .. } => {}
             Event::TerminalExited { term, code } => changes.exited_terminals.push((term, code)),
             Event::TerminalSleep { term, sleeping } => changes.sleeping_terminals.push((term, sleeping)),
