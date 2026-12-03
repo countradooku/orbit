@@ -192,10 +192,10 @@ pub use workspace::*;
 /// (`Command::McpSignIn`, `ThreadLive::mcp_sign_ins`) and account switching
 /// (new `ProvidersCommand` variants `Accounts`, `SwitchAccount`,
 /// `ForgetAccount` and `AddAccount`, `ProvidersReply::Accounts`).
-/// The Remote localhost tunnel package adds `Command::Tunnel`, `Reply::Tunnel`,
-/// `Event::TunnelData` and `Event::TunnelClosed` (see [`tunnel`]); it leaves
-/// the number to the merge.
-pub const PROTOCOL_VERSION: u16 = 55;
+/// Version 56, the Remote localhost tunnel package: `Command::Tunnel`,
+/// `Reply::Tunnel`, `Event::TunnelData` and `Event::TunnelClosed` (see
+/// [`tunnel`]).
+pub const PROTOCOL_VERSION: u16 = 56;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";
