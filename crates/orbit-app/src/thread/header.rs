@@ -24,7 +24,7 @@ use super::{FindInThread, ThreadView, ThreadViewEvent, display_title};
 use crate::actions::ToggleBrowser;
 use crate::assets::Lucide;
 use crate::forge::ShipPill;
-use crate::{format, ui};
+use crate::{format, i18n, t, ui};
 
 /// Below this width the header's controls show icons only.
 pub(super) const COMPACT_BELOW: Pixels = px(720.);
@@ -153,7 +153,7 @@ impl ThreadView {
                                     cx,
                                 ))
                             })
-                            .when(project.is_none(), |el| el.child("Scratch"))
+                            .when(project.is_none(), |el| el.child(t!("thread_header.scratch")))
                             .when(!compact, |el| el.child("·").child(model)),
                     )
                     // Right-click on the title area: the thread menu.
@@ -174,7 +174,7 @@ impl ThreadView {
                     .ghost()
                     .small()
                     .icon(IconName::Search)
-                    .tooltip_with_action("Find in thread", &FindInThread, Some("Thread"))
+                    .tooltip_with_action(t!("thread_header.find_in_thread"), &FindInThread, Some("Thread"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
             )
             .children(crate::forge::links::button(&self.app, id, cx))
@@ -186,7 +186,7 @@ impl ThreadView {
                     .small()
                     .icon(Icon::new(Lucide::FolderTree))
                     .selected(self.panels.files.read(cx).is_open())
-                    .tooltip_with_action("Files", &crate::files::ToggleFiles, Some("Thread"))
+                    .tooltip_with_action(t!("thread_header.files"), &crate::files::ToggleFiles, Some("Thread"))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_files(&crate::files::ToggleFiles, window, cx))),
             )
             .child(browser_button)
@@ -198,7 +198,7 @@ impl ThreadView {
                     .small()
                     .icon(Icon::new(Lucide::Info))
                     .selected(self.right.showing(&super::right_panel::Surface::Details))
-                    .tooltip_with_action("Thread details", &super::right_panel::ToggleThreadDetails, Some("Thread"))
+                    .tooltip_with_action(t!("thread_header.thread_details"), &super::right_panel::ToggleThreadDetails, Some("Thread"))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_details(&super::right_panel::ToggleThreadDetails, window, cx))),
             )
             .child(
@@ -207,7 +207,7 @@ impl ThreadView {
                     .small()
                     .icon(Icon::new(Lucide::PanelRight))
                     .selected(self.right.shown())
-                    .tooltip_with_action("Right panel", &crate::actions::ToggleRightPanel, Some("Thread"))
+                    .tooltip_with_action(t!("thread_header.right_panel"), &crate::actions::ToggleRightPanel, Some("Thread"))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_right_panel(window, cx))),
             )
             .child(
@@ -215,8 +215,8 @@ impl ThreadView {
                     .ghost()
                     .small()
                     .icon(Icon::new(Lucide::FileDiff))
-                    .when(!compact, |b| b.label("Review"))
-                    .tooltip_with_action("Review changes", &crate::actions::ToggleReview, Some("Workspace"))
+                    .when(!compact, |b| b.label(t!("thread_header.review")))
+                    .tooltip_with_action(t!("thread_header.review_changes"), &crate::actions::ToggleReview, Some("Workspace"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ThreadViewEvent::Review))),
             )
             .into_any_element()
@@ -308,7 +308,7 @@ impl ThreadView {
                     .iter()
                     .filter_map(|i| match &i.body {
                         ItemBody::Tool(c) if c.kind == ToolKind::Task => {
-                            Some((i.id, if c.title.is_empty() { "Subagent".to_owned() } else { c.title.clone() }, i.status == ItemStatus::Streaming))
+                            Some((i.id, if c.title.is_empty() { t!("thread_header.subagent").to_owned() } else { c.title.clone() }, i.status == ItemStatus::Streaming))
                         }
                         _ => None,
                     })
@@ -327,7 +327,7 @@ impl ThreadView {
                 .small()
                 .icon(Icon::new(Lucide::GitFork))
                 .label(if running > 0 { format!("{count} · {running} running") } else { count.to_string() })
-                .tooltip("Related threads: parent, forks, side chats and subagents")
+                .tooltip(t!("thread_header.related_threads"))
                 .dropdown_menu(move |menu, _, _| {
                     let mut menu = menu;
                     for r in &related {
@@ -377,7 +377,7 @@ impl ThreadView {
                 .icon(IconName::Globe)
                 .selected(self.browser_open)
                 .tooltip_with_action(
-                    if self.browser_open { "Close the preview browser" } else { "Preview browser" },
+                    if self.browser_open { t!("thread_header.close_preview_browser") } else { t!("thread_header.preview_browser") },
                     &ToggleBrowser,
                     Some("Thread"),
                 )
@@ -393,25 +393,29 @@ impl ThreadView {
         let team = state.teams.values().find(|t| t.architect == id || t.worker_of(id).is_some())?;
         let (team_id, notes) = (team.id, team.notes.len());
         let (app, workspace) = (self.app.clone(), self.workspace.clone());
-        let tooltip = if team.architect == id { "Your team" } else { "This worker’s team" };
+        let tooltip = if team.architect == id { t!("thread_header.your_team") } else { t!("thread_header.workers_team") };
         Some(
             Button::new("team")
                 .ghost()
                 .small()
                 .icon(Icon::new(Lucide::Layers))
-                .when(!compact, |b| b.label("Team"))
+                .when(!compact, |b| b.label(t!("thread_header.team")))
                 .tooltip(tooltip)
                 .dropdown_menu(move |menu, _, _| {
                     let (app, workspace) = (app.clone(), workspace.clone());
-                    let notes_label = if notes == 0 { "Notes board".to_string() } else { format!("Notes board ({notes})") };
+                    let notes_label = if notes == 0 {
+                        t!("thread_header.notes_board").to_string()
+                    } else {
+                        i18n::fill(t!("thread_header.notes_board_count"), &[("count", &notes.to_string())])
+                    };
                     menu.item(PopupMenuItem::new(notes_label).on_click(move |_, window, cx| {
                         let app = app.clone();
                         let board = cx.new(|cx| crate::teams::NotesBoard::new(app, team_id, window, cx));
                         window.open_sheet_at(gpui_kit::component::Placement::Right, cx, move |sheet, _, _| {
-                            sheet.size(rems(30.)).resizable(true).title("Team notes").child(board.clone())
+                            sheet.size(rems(30.)).resizable(true).title(t!("thread_header.team_notes")).child(board.clone())
                         });
                     }))
-                    .item(PopupMenuItem::new("Open team page").on_click(move |_, window, cx| {
+                    .item(PopupMenuItem::new(t!("thread_header.open_team_page")).on_click(move |_, window, cx| {
                         crate::teams::open_team(&workspace, team_id, window, cx);
                     }))
                 })
@@ -437,7 +441,7 @@ fn open_control(id: ThreadId, folder: std::path::PathBuf, cx: &App) -> AnyElemen
         .ghost()
         .small()
         .button(button)
-        .menu_accessibility_label("Open with")
+        .menu_accessibility_label(t!("thread_header.open_with"))
         .dropdown_menu(move |menu, _, cx| crate::files::editor::open_with_menu(menu, &folder, cx))
         .into_any_element()
 }
@@ -454,7 +458,7 @@ fn thread_menu(
 ) -> PopupMenu {
     let view = view.clone();
     crate::thread_menu::build(menu, app, thread, project_path, cx).separator().item(
-        PopupMenuItem::new("Copy thread as Markdown").on_click(move |_, window, cx| {
+        PopupMenuItem::new(t!("thread_header.copy_as_markdown")).on_click(move |_, window, cx| {
             let _ = view.update(cx, |this, cx| this.copy_markdown(window, cx));
         }),
     )

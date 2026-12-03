@@ -11,7 +11,9 @@ use orbit_proto::*;
 use super::Composer;
 
 /// The composer's resting placeholder.
-pub(super) const PLACEHOLDER: &str = "Describe a change, a fix or a question  ·  @ files  ·  # pull requests  ·  $ skills  ·  / commands";
+pub(super) fn placeholder() -> &'static str {
+    crate::t!("composer.placeholder")
+}
 
 /// How much of each side of the conversation the guess reads.
 const SIDE_CHARS: usize = 3_000;
@@ -46,8 +48,8 @@ pub(super) fn conversation_tail(items: &[Item]) -> Option<String> {
 /// The placeholder while `suggestion` is offered.
 pub(super) fn placeholder_for(suggestion: Option<&Suggestion>) -> SharedString {
     match suggestion {
-        Some(s) => format!("{}   ·  Tab to use it", s.text).into(),
-        None => PLACEHOLDER.into(),
+        Some(s) => crate::i18n::fill(crate::t!("composer.suggestion"), &[("suggestion", &s.text)]).into(),
+        None => placeholder().into(),
     }
 }
 
@@ -110,7 +112,7 @@ impl Composer {
 
 #[cfg(test)]
 mod tests {
-    use super::{PLACEHOLDER, Suggestion, conversation_tail, placeholder_for};
+    use super::{Suggestion, conversation_tail, placeholder, placeholder_for};
     use orbit_proto::{Item, ItemBody, ItemId, ItemStatus, UserMessage};
 
     fn user(id: u64, text: &str) -> Item {
@@ -138,7 +140,7 @@ mod tests {
 
     #[test]
     fn the_placeholder_offers_the_guess() {
-        assert_eq!(placeholder_for(None).as_ref(), PLACEHOLDER);
+        assert_eq!(placeholder_for(None).as_ref(), placeholder());
         let s = Suggestion { text: "Run the tests".into() };
         assert!(placeholder_for(Some(&s)).starts_with("Run the tests"));
     }
