@@ -19,6 +19,7 @@ mod review;
 mod side;
 mod status;
 mod teams;
+mod tunnel;
 mod workspaces;
 mod worktrees;
 mod usage;

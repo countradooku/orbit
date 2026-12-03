@@ -153,6 +153,9 @@ pub struct Orchestrator {
     pub(crate) usage: super::usage::UsageState,
     /// Terminal sessions that outlive the app (`engine/host.rs`).
     pub(crate) host: super::host::HostState,
+    /// Tunnelled streams to this computer's localhost ports
+    /// (`engine/tunnel.rs`).
+    pub(crate) tunnels: super::tunnel::TunnelState,
     /// Installed plugins and their hooks (`engine/plugins.rs`).
     pub(crate) plugins: super::plugins::PluginRuntime,
     /// Idle sessions and checkpoint pruning (`engine/maintenance.rs`).
@@ -248,6 +251,7 @@ impl Orchestrator {
             workspaces,
             usage: Default::default(),
             host: Default::default(),
+            tunnels: Default::default(),
             plugins,
             maintenance: Default::default(),
             awake: Default::default(),
@@ -758,6 +762,7 @@ impl Orchestrator {
             Command::Maintenance(command) => self.maintenance_command(command),
             Command::Git(command) => self.git_action(command),
             Command::Providers(command) => self.providers_command(command),
+            Command::Tunnel(command) => self.tunnel_command(command),
             Command::Host(HostCommand::ListDir { path }) => Outcome::Deferred(Box::pin(async move {
                 tokio::task::spawn_blocking(move || super::host::list_host_dir(&path))
                     .await
@@ -920,6 +925,15 @@ impl Orchestrator {
                 Outcome::Deferred(future) => futures_block_on(future),
             },
             Command::Host(command) => self.host_command(command),
+            // Streams live on the engine's own runtime: only the commands
+            // that answer at once are handled here.
+            Command::Tunnel(TunnelCommand::Ports | TunnelCommand::Open { .. }) => {
+                Err("Tunnels are opened through the engine’s handle.".into())
+            }
+            Command::Tunnel(command) => match self.tunnel_command(command) {
+                Outcome::Ready(result) => result,
+                Outcome::Deferred(_) => Err("Tunnels are opened through the engine’s handle.".into()),
+            },
             Command::Plugin(command) => match self.plugin_command(*command) {
                 Outcome::Ready(result) => result,
                 Outcome::Deferred(future) => futures_block_on(future),

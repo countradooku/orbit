@@ -35,6 +35,7 @@ mod status;
 mod teams;
 mod textgen;
 mod timeline;
+mod tunnel;
 mod workspaces;
 mod usage;
 
