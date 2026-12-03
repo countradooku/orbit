@@ -66,6 +66,27 @@ fn a_forwarded_port_carries_whole_responses_from_the_hosts_localhost() {
 }
 
 #[test]
+fn preview_addresses_on_the_host_open_through_their_forward() {
+    // No host is needed to start forwards: they bind here.
+    let client = RemoteClient::connect("ws://127.0.0.1:9/".into(), "secret".into()).unwrap();
+    let forwards = Forwards::new(client);
+    // A port number free here keeps its address.
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    assert_eq!(forwards.route_url(&format!("http://localhost:{free}/app?x=1")), Some(format!("http://localhost:{free}/app?x=1")));
+    assert_eq!(forwards.local_port(free), Some(free));
+    // One taken here gets another, and that address is left alone.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = taken.local_addr().unwrap().port();
+    let routed = forwards.route_url(&format!("http://127.0.0.1:{busy}/")).unwrap();
+    let local = forwards.local_port(busy).unwrap();
+    assert_ne!(local, busy);
+    assert_eq!(routed, format!("http://127.0.0.1:{local}/"));
+    assert_eq!(forwards.route_url(&routed), None, "a forwarded address is not forwarded again");
+    assert_eq!(forwards.route_url("https://example.com/"), None);
+    assert_eq!(forwards.list().len(), 2);
+}
+
+#[test]
 fn a_port_nothing_listens_on_closes_the_local_connection() {
     let dir = tempfile::tempdir().unwrap();
     let client = connected(server(engine(dir.path()), "secret"));

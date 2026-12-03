@@ -180,6 +180,25 @@ impl Forwards {
         self.forwards.lock().unwrap().get(&remote).map(|f| f.local)
     }
 
+    /// Where a preview of this host opens `url`: a loopback address on the
+    /// host becomes its forward here (started when needed), path and query
+    /// kept. `None` leaves `url` as it is: not a loopback address, already
+    /// one of this side's forwarded addresses, or no forward could start.
+    pub fn route_url(&self, url: &str) -> Option<String> {
+        let port = loopback_port(url)?;
+        let forwarded_here = self.forwards.lock().unwrap().iter().any(|(&remote, f)| f.local == port && remote != port);
+        if forwarded_here {
+            return None;
+        }
+        match self.start(port, None) {
+            Ok(local) => forwarded_url(url, local),
+            Err(e) => {
+                log::warn!("couldn’t forward port {port}: {e}");
+                None
+            }
+        }
+    }
+
     /// Every forward, by remote port.
     pub fn list(&self) -> Vec<ForwardInfo> {
         self.forwards
