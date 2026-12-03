@@ -99,6 +99,9 @@ pub fn preview_address(typed: &str) -> Result<(u16, String), MobileError> {
     };
     let port = loopback_port(&url)
         .ok_or_else(|| MobileError::invalid("Only the computer’s own localhost opens here: a port, or an address like localhost:3000."))?;
+    // The site's root when no path was typed, as a browser shows it.
+    let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+    let url = if rest.contains(['/', '?', '#']) { url } else { format!("{url}/") };
     Ok((port, url))
 }
 
@@ -209,8 +212,8 @@ mod tests {
         assert_eq!(preview_address("5173").unwrap(), (5173, "http://localhost:5173/".into()));
         assert_eq!(preview_address(" localhost:3000/docs?x=1 ").unwrap(), (3000, "http://localhost:3000/docs?x=1".into()));
         assert_eq!(preview_address("http://127.0.0.1:8080/a").unwrap(), (8080, "http://127.0.0.1:8080/a".into()));
-        assert_eq!(preview_address("https://app.localhost").unwrap(), (443, "https://app.localhost".into()));
-        assert_eq!(preview_address("[::1]:4000").unwrap(), (4000, "http://[::1]:4000".into()));
+        assert_eq!(preview_address("https://app.localhost").unwrap(), (443, "https://app.localhost/".into()));
+        assert_eq!(preview_address("[::1]:4000").unwrap(), (4000, "http://[::1]:4000/".into()));
     }
 
     #[test]

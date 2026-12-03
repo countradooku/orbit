@@ -17,6 +17,7 @@ pub mod hosts;
 pub mod inbox;
 pub mod more;
 pub mod pair;
+pub mod preview;
 pub mod request;
 pub mod review;
 pub mod store;
@@ -160,6 +161,8 @@ fn main_view() -> impl IntoElement {
                         Route::Devices => simple_page("Devices", crate::devices::devices_view().into_element()),
                         Route::Device(id, name) => simple_page(name, crate::devices::device_view(id).into_element()),
                         Route::Dictation => simple_page("Dictation", crate::dictation::settings_view().into_element()),
+                        Route::Previews => simple_page("Preview", crate::preview::ports_view().into_element()),
+                        Route::Preview(typed) => simple_page("Preview", crate::preview::page_view(typed).into_element()),
                     };
                     // The user went back natively: drop this page and those above.
                     page.on_dismiss(move || store.truncate(index.get_untracked()))
