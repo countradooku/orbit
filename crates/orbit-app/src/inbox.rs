@@ -640,10 +640,12 @@ impl InboxView {
         let body = self.render_body(thread, &theme);
         let more = thread.pending.len().saturating_sub(1);
 
+        let replying = self.replying == Some(id);
         let buttons = h_flex().flex_1().flex_wrap().gap_1p5().children(opts.iter().enumerate().map(|(n, option)| {
             let choice = option.choice.clone();
             let checked = matches!(option.choice, Choice::Toggle(ix) if picked.is_some_and(|p| p.contains(&ix)));
-            let strong = option.recommended && selected;
+            // While a reply is open, Enter sends it: no option is the default.
+            let strong = option.recommended && selected && !replying;
             // The keys act on the selected card only, so only it shows them.
             let button = Button::new(("deck-opt", id.0 ^ ((n as u64 + 1) << 56)))
                 .small()
@@ -666,7 +668,7 @@ impl InboxView {
                     this.selected = Some(id);
                     this.run(&thread, choice.clone(), window, cx);
                 }));
-            match (option.recommended, selected) {
+            match (option.recommended, strong) {
                 (true, true) => button.primary(),
                 (true, false) => button.outline(),
                 _ => button.selected(checked),
@@ -674,7 +676,6 @@ impl InboxView {
             .into_any_element()
         }));
 
-        let replying = self.replying == Some(id);
         let arrival = self.arrived.get(&id).copied();
         let app = self.app.clone();
         // A side chat's card offers its thread's menu: that is what it names.
