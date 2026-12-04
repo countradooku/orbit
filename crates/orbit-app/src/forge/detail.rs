@@ -5,6 +5,7 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
@@ -20,9 +21,27 @@ use crate::{format, ui};
 
 pub fn render(view: &mut ForgeView, window: &mut Window, cx: &mut Context<ForgeView>) -> AnyElement {
     let Some(detail) = view.pr.value.clone() else {
+        let sigil = view.forge_kind().review_sigil();
         return match (&view.pr.error, view.selected_pr) {
-            (Some(error), _) => ui::empty_state(Icon::new(IconName::CircleAlert), "Couldn’t load it", error.clone(), None, cx).into_any_element(),
-            (None, Some(_)) => super::list::skeleton(cx).into_any_element(),
+            (Some(error), number) => ui::empty_state(
+                Icon::new(IconName::CircleAlert),
+                match number {
+                    Some(n) => format!("Couldn’t load {sigil}{n}"),
+                    None => format!("Couldn’t load the {}", view.forge_kind().review_noun()),
+                },
+                error.clone(),
+                Some(
+                    Button::new("forge-pr-retry")
+                        .outline()
+                        .icon(IconName::RefreshCw)
+                        .label("Try again")
+                        .on_click(cx.listener(|this, _, _, cx| this.load_pr(true, cx)))
+                        .into_any_element(),
+                ),
+                cx,
+            )
+            .into_any_element(),
+            (None, Some(_)) => skeleton(cx).into_any_element(),
             (None, None) => div().into_any_element(),
         };
     };
@@ -39,12 +58,15 @@ pub fn render(view: &mut ForgeView, window: &mut Window, cx: &mut Context<ForgeV
                 .gap_2()
                 .items_start()
                 .child(div().flex_1().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).child(pr.title.clone()))
-                .child(state_tag(pr.state, cx)),
+                // Centered on the title's first line.
+                .child(div().flex_none().pt_0p5().child(state_tag(pr.state, cx))),
         )
         .child(
             h_flex()
                 .flex_wrap()
                 .gap_x_1p5()
+                .gap_y_1()
+                .min_w_0()
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .child(format!("{}{}", kind.review_sigil(), number))
@@ -71,7 +93,9 @@ pub fn render(view: &mut ForgeView, window: &mut Window, cx: &mut Context<ForgeV
         .on_click(cx.listener(|this, ix: &usize, _, cx| this.set_pr_tab(if *ix == 1 { PrTab::Code } else { PrTab::Overview }, cx)))
         .child(Tab::new().label("Overview"))
         .child(Tab::new().label(files));
-    let top = v_flex().w_full().max_w(rems(60.)).px_6().pt_5().gap_4().child(header).child(actions).child(merge_line).child(tabs);
+    // What it is, whether it can merge, then what to do about it: the
+    // status line informs the buttons under it.
+    let top = v_flex().w_full().max_w(rems(60.)).px_6().pt_5().gap_4().child(header).child(merge_line).child(actions).child(tabs);
 
     if view.pr_tab == PrTab::Code {
         // The diff scrolls on its own, under the header.
@@ -123,9 +147,29 @@ fn state_tag(state: PrState, cx: &App) -> Tag {
     })
 }
 
+/// The shape of a pull request while it loads: title, the line under it,
+/// the status and the buttons, then the first rows of the overview. Its
+/// spine and width match the loaded page, so nothing jumps when it lands.
+fn skeleton(cx: &App) -> Div {
+    let theme = cx.theme();
+    let line = |width: f32| Skeleton::new().h_3().w(relative(width)).bg(theme.muted);
+    v_flex()
+        .w_full()
+        .max_w(rems(60.))
+        .px_6()
+        .pt_5()
+        .gap_4()
+        .child(v_flex().gap_2().child(Skeleton::new().h_5().w(relative(0.7))).child(line(0.5)))
+        .child(line(0.3))
+        .child(h_flex().gap_2().child(Skeleton::new().h_6().w(rems(9.))).child(Skeleton::new().h_6().w(rems(8.))))
+        .child(v_flex().pt_5().gap_3().children([0.9, 0.75, 0.85, 0.6].map(line)))
+}
+
 fn branch_chip(name: &str, cx: &App) -> Div {
     let theme = cx.theme();
     div()
+        .max_w_full()
+        .truncate()
         .px_1()
         .rounded(theme.radius)
         .bg(theme.muted)
@@ -162,6 +206,7 @@ fn render_actions(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context
         } else if auto {
             Button::new("forge-merge")
                 .small()
+                .icon(Lucide::GitMerge)
                 .label("Disable auto-merge")
                 .loading(busy == Some("auto-off"))
                 .on_click(cx.listener(|this, _, window, cx| this.set_auto_merge(false, window, cx)))
@@ -385,21 +430,18 @@ fn merge_status(detail: &PullRequestDetail, cx: &App) -> Div {
             (icon, color, format!("{}{review}{auto}", detail.mergeable.label()))
         }
     };
+    // The file count is on the Code tab under it; the line keeps the size
+    // of the change, which the tab doesn't say.
     h_flex()
         .gap_2()
         .text_sm()
         .child(icon.small().text_color(color))
         .child(text)
-        .when(detail.changed_files > 0, |el| {
-            el.child(div().text_color(theme.muted_foreground).child(format!(
-                "· {} file{}",
-                detail.changed_files,
-                if detail.changed_files == 1 { "" } else { "s" }
-            )))
-        })
         .when(pr.additions + pr.deletions > 0, |el| {
-            el.child(div().text_color(theme.success).child(format!("+{}", pr.additions)))
-                .child(div().text_color(theme.danger).child(format!("−{}", pr.deletions)))
+            el.child(div().text_color(theme.muted_foreground).child("·"))
+                .child(h_flex().gap_1().child(div().text_color(theme.success).child(format!("+{}", pr.additions))).child(
+                    div().text_color(theme.danger).child(format!("−{}", pr.deletions)),
+                ))
         })
 }
 
@@ -431,7 +473,9 @@ fn render_checks(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<
         parts.push(format!("{} skipped", s.other));
     }
     let now = now_ms();
-    let rows = detail.checks.iter().enumerate().map(|(i, c)| {
+    let (shown, folded) = shown_checks(&detail.checks, view.all_checks, &|c| view.logs.contains_key(&check_key(c)));
+    let quiet = quiet_counts(&detail.checks);
+    let rows = shown.into_iter().map(|i| (i, &detail.checks[i])).map(|(i, c)| {
         let duration = match (c.started_ms, c.finished_ms) {
             (0, _) => String::new(),
             (start, 0) if c.state.is_pending() => format::duration(now.saturating_sub(start)),
@@ -466,7 +510,8 @@ fn render_checks(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<
             )
             .child(glyph::check(("forge-check-glyph", i), c.state, cx))
             .child(div().flex_1().min_w_0().truncate().text_sm().child(c.name.clone()))
-            .child(div().max_w(rems(14.)).truncate().text_xs().text_color(theme.muted_foreground).child(c.group.clone()))
+            // A fixed lane, so the workflow names form one column.
+            .child(div().w(rems(10.)).flex_none().truncate().text_xs().text_color(theme.muted_foreground).child(c.group.clone()))
             .child(div().w(rems(4.5)).flex_none().text_right().text_xs().text_color(theme.muted_foreground).child(duration))
             .child(h_flex().w_6().flex_none().justify_center().when(!url.is_empty(), |el| {
                 el.child(
@@ -533,6 +578,34 @@ fn render_checks(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<
                 }))
             })
     });
+    // The passed and skipped checks fold into one row that shows them; once
+    // shown, a row at the end folds them again.
+    let fold = (folded > 0 || (view.all_checks && quiet.0 + quiet.1 > QUIET_ROWS)).then(|| {
+        let expanded = folded == 0;
+        h_flex()
+            .id("forge-checks-fold")
+            .h_8()
+            .px_2()
+            .gap_2()
+            .rounded(theme.radius)
+            .cursor_default()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .hover(|s| s.bg(theme.list_hover))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.all_checks = !this.all_checks;
+                cx.notify();
+            }))
+            .child(
+                h_flex()
+                    .w_3()
+                    .flex_none()
+                    .justify_center()
+                    .child(Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall()),
+            )
+            .child(glyph::check("forge-checks-fold-glyph", if quiet.0 > 0 { CheckState::Passed } else { CheckState::Skipped }, cx))
+            .child(div().flex_1().min_w_0().truncate().child(fold_label(quiet, expanded)))
+    });
     v_flex()
         .gap_1()
         .child(section("Checks", (!parts.is_empty()).then(|| parts.join(" · ")), cx).child(div().flex_1()).children(rerun))
@@ -540,6 +613,45 @@ fn render_checks(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<
             el.child(div().py_2().text_sm().text_color(theme.muted_foreground).child("No checks ran on this commit."))
         })
         .children(rows)
+        .children(fold)
+}
+
+/// More passed and skipped checks than this, and they fold into one row.
+const QUIET_ROWS: usize = 3;
+
+/// Passed, and skipped or neutral: checks that need no look.
+fn is_quiet(state: CheckState) -> bool {
+    matches!(state, CheckState::Passed | CheckState::Skipped | CheckState::Neutral)
+}
+
+/// How many checks passed, and how many were skipped (or neutral).
+fn quiet_counts(checks: &[Check]) -> (usize, usize) {
+    let passed = checks.iter().filter(|c| c.state == CheckState::Passed).count();
+    let skipped = checks.iter().filter(|c| matches!(c.state, CheckState::Skipped | CheckState::Neutral)).count();
+    (passed, skipped)
+}
+
+/// The checks shown as rows, by index, and how many quiet ones are folded
+/// away. Failing, running, queued and cancelled ones always show; quiet
+/// ones fold once there are more than [`QUIET_ROWS`], unless `all` is set
+/// or one of them has its log open (`open`).
+pub fn shown_checks(checks: &[Check], all: bool, open: &dyn Fn(&Check) -> bool) -> (Vec<usize>, usize) {
+    let quiet = checks.iter().filter(|c| is_quiet(c.state)).count();
+    let fold = !all && quiet > QUIET_ROWS && !checks.iter().any(|c| is_quiet(c.state) && open(c));
+    if !fold {
+        return ((0..checks.len()).collect(), 0);
+    }
+    ((0..checks.len()).filter(|i| !is_quiet(checks[*i].state)).collect(), quiet)
+}
+
+/// The fold row's words: what it shows, or that it hides them again.
+fn fold_label((passed, skipped): (usize, usize), expanded: bool) -> String {
+    let what = match (passed, skipped) {
+        (0, s) => format!("{s} skipped"),
+        (p, 0) => format!("{p} passed"),
+        (p, s) => format!("{p} passed and {s} skipped"),
+    };
+    if expanded { format!("Hide {what} checks") } else { format!("Show {what} checks") }
 }
 
 /// Which conversation entry an anchor lands on: the comment it names, else
@@ -603,9 +715,10 @@ fn render_conversation(view: &ForgeView, detail: &PullRequestDetail, reveal: Opt
             .id(("forge-pr-entry", i))
             .when(is_marked, |el| el.anchor_scroll(reveal.take()))
             .gap_1p5()
-            .when(is_marked, |el| {
-                el.pl_3().border_l_2().border_color(theme.primary)
-            })
+            // The entry an address named: a soft fill on its own surface
+            // (no edge bar); the negative margin keeps its text on the
+            // section's spine.
+            .when(is_marked, |el| el.mx_neg_3().px_3().py_2().rounded(theme.radius).bg(theme.list_active))
             .child(
                 h_flex()
                     .gap_1p5()
@@ -646,6 +759,28 @@ mod tests {
     use orbit_proto::*;
 
     use super::state_actions;
+
+    fn check(name: &str, state: CheckState) -> Check {
+        Check { name: name.into(), state, ..Default::default() }
+    }
+
+    #[test]
+    fn passed_and_skipped_checks_fold_once_there_are_many() {
+        use CheckState::*;
+        let few = [check("a", Failed), check("b", Passed), check("c", Skipped)];
+        assert_eq!(super::shown_checks(&few, false, &|_| false), (vec![0, 1, 2], 0), "a short list shows whole");
+
+        let many = [check("lint", Passed), check("test", Failed), check("a", Passed), check("b", Skipped), check("run", Running), check("c", Neutral)];
+        assert_eq!(super::shown_checks(&many, false, &|_| false), (vec![1, 4], 4), "what needs a look stays, in order");
+        assert_eq!(super::shown_checks(&many, true, &|_| false).1, 0, "shown on request");
+        // A quiet check whose log is open keeps the rows out.
+        assert_eq!(super::shown_checks(&many, false, &|c| c.name == "lint").1, 0);
+
+        assert_eq!(super::quiet_counts(&many), (2, 2));
+        assert_eq!(super::fold_label((26, 15), false), "Show 26 passed and 15 skipped checks");
+        assert_eq!(super::fold_label((5, 0), true), "Hide 5 passed checks");
+        assert_eq!(super::fold_label((0, 4), false), "Show 4 skipped checks");
+    }
 
     #[test]
     fn an_anchor_lands_on_the_comment_it_names() {
