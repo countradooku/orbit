@@ -16,6 +16,15 @@ const TIMEOUT: Duration = Duration::from_secs(45);
 
 const PR_FIELDS: &str = "number,title,author,state,isDraft,headRefName,baseRefName,url,createdAt,updatedAt,\
 statusCheckRollup,reviewDecision,additions,deletions,labels,isCrossRepository,reviewRequests,assignees,mergeStateStatus";
+/// A list's fields without the two GitHub computes per pull request: on a
+/// busy repository (zed has hundreds open) asking for those across a whole
+/// page times out at GitHub's gateway.
+const PR_LIGHT_FIELDS: &str = "number,title,author,state,isDraft,headRefName,baseRefName,url,createdAt,updatedAt,\
+reviewDecision,additions,deletions,labels,isCrossRepository,reviewRequests,assignees";
+const PR_HEAVY_FIELDS: &str = "number,statusCheckRollup,mergeStateStatus";
+/// How many of the newest pull requests get checks and mergeability when
+/// the whole page couldn't.
+const PR_HEAVY_LIMIT: u32 = 25;
 const PR_DETAIL_FIELDS: &str =
     "body,headRefOid,mergeable,autoMergeRequest,reviews,comments,changedFiles,maintainerCanModify,reactionGroups,commits";
 const ISSUE_FIELDS: &str = "number,title,state,author,assignees,labels,url,updatedAt";
@@ -209,20 +218,36 @@ impl ForgeHost for GitHub {
 
     fn pull_requests(&self, filter: PrFilter, limit: u32) -> BoxFuture<'_, Vec<PullRequest>> {
         Box::pin(async move {
-            let limit = limit.to_string();
-            let mut args = self.args(&["pr", "list", "--limit", &limit, "--json", PR_FIELDS]);
-            let open_search = |q: &str| ["--state".to_owned(), "open".into(), "--search".into(), q.to_owned()];
-            match filter {
-                PrFilter::Open => args.extend(["--state".into(), "open".into()]),
-                PrFilter::Mine => args.extend(open_search("involves:@me")),
-                PrFilter::ReviewRequested => args.extend(open_search("review-requested:@me")),
-                PrFilter::Authored => args.extend(open_search("author:@me")),
-                PrFilter::Assigned => args.extend(open_search("assignee:@me")),
-                PrFilter::Merged => args.extend(["--state".into(), "merged".into()]),
-                PrFilter::Closed => args.extend(["--state".into(), "closed".into()]),
-            }
-            let v = self.json(args, "pull requests").await?;
-            let mut prs: Vec<PullRequest> = json::items(&v).iter().map(parse_pr).collect();
+            let list = |fields: &str, limit: u32| {
+                let limit = limit.to_string();
+                let mut args = self.args(&["pr", "list", "--limit", &limit, "--json", fields]);
+                let open_search = |q: &str| ["--state".to_owned(), "open".into(), "--search".into(), q.to_owned()];
+                match filter {
+                    PrFilter::Open => args.extend(["--state".into(), "open".into()]),
+                    PrFilter::Mine => args.extend(open_search("involves:@me")),
+                    PrFilter::ReviewRequested => args.extend(open_search("review-requested:@me")),
+                    PrFilter::Authored => args.extend(open_search("author:@me")),
+                    PrFilter::Assigned => args.extend(open_search("assignee:@me")),
+                    PrFilter::Merged => args.extend(["--state".into(), "merged".into()]),
+                    PrFilter::Closed => args.extend(["--state".into(), "closed".into()]),
+                }
+                args
+            };
+            let mut prs: Vec<PullRequest> = match self.json(list(PR_FIELDS, limit), "pull requests").await {
+                Ok(v) => json::items(&v).iter().map(parse_pr).collect(),
+                Err(err) if gateway_failed(&err) => {
+                    // The page without checks, then checks for the newest
+                    // ones; a list without them beats no list.
+                    let v = self.json(list(PR_LIGHT_FIELDS, limit), "pull requests").await?;
+                    let mut prs: Vec<PullRequest> = json::items(&v).iter().map(parse_pr).collect();
+                    match self.json(list(PR_HEAVY_FIELDS, limit.min(PR_HEAVY_LIMIT)), "pull request checks").await {
+                        Ok(heavy) => fill_checks(&mut prs, json::items(&heavy)),
+                        Err(err) => log::warn!("pull request checks: {err}"),
+                    }
+                    prs
+                }
+                Err(err) => return Err(err),
+            };
             if filter == PrFilter::Closed {
                 // `closed` includes merged ones; those have their own list.
                 prs.retain(|p| p.state == PrState::Closed);
@@ -1048,6 +1073,26 @@ pub(crate) fn parse_pr(v: &Value) -> PullRequest {
     }
 }
 
+/// GitHub's gateway gave up on the request (502, 503 or 504): the query
+/// was too heavy for it, not wrong.
+fn gateway_failed(err: &ForgeError) -> bool {
+    let ForgeError::Failed(message) = err else { return false };
+    let lower = message.to_ascii_lowercase();
+    ["http 502", "http 503", "http 504", "bad gateway", "gateway timeout"].iter().any(|m| lower.contains(m))
+}
+
+/// Puts checks and mergeability read on their own onto a list read without
+/// them, by number.
+fn fill_checks(prs: &mut [PullRequest], heavy: &[Value]) {
+    for v in heavy {
+        let number = u(v, "number");
+        if let Some(pr) = prs.iter_mut().find(|p| p.number == number) {
+            pr.checks = parse_checks(arr(v, "statusCheckRollup")).1;
+            pr.mergeable = merge_state(v, pr.state);
+        }
+    }
+}
+
 /// Mergeability from `mergeable` and `mergeStateStatus`.
 fn merge_state(v: &Value, state: PrState) -> Mergeability {
     match (s(v, "mergeable").as_str(), s(v, "mergeStateStatus").as_str()) {
@@ -1375,6 +1420,41 @@ mod tests {
     fn fixture(name: &str) -> Value {
         let path = format!("{}/tests/fixtures/forge/{name}", env!("CARGO_MANIFEST_DIR"));
         json::parse(&std::fs::read(path).unwrap(), name).unwrap()
+    }
+
+    #[test]
+    fn a_gateway_that_gives_up_is_told_apart_from_other_failures() {
+        assert!(gateway_failed(&classify("HTTP 502: 502 Bad Gateway (https://api.github.com/graphql)", "github.com")));
+        assert!(gateway_failed(&classify("HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)", "github.com")));
+        assert!(!gateway_failed(&classify("HTTP 401: Bad credentials", "github.com")));
+        assert!(!gateway_failed(&classify("GraphQL: Could not resolve to a Repository", "github.com")));
+        assert!(!gateway_failed(&ForgeError::Failed("some other failure".into())));
+    }
+
+    #[test]
+    fn checks_read_on_their_own_land_on_the_matching_pull_requests() {
+        let light = json::parse(
+            br#"[{"number":7,"state":"OPEN","title":"a"},{"number":8,"state":"OPEN","isDraft":true,"title":"b"},{"number":9,"state":"OPEN","title":"c"}]"#,
+            "light",
+        )
+        .unwrap();
+        let mut prs: Vec<PullRequest> = json::items(&light).iter().map(parse_pr).collect();
+        let heavy = json::parse(
+            br#"[{"number":8,"mergeStateStatus":"CLEAN","statusCheckRollup":[]},
+                {"number":7,"mergeStateStatus":"DIRTY","statusCheckRollup":[
+                  {"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"FAILURE"},
+                  {"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"SUCCESS"}]}]"#,
+            "heavy",
+        )
+        .unwrap();
+        fill_checks(&mut prs, json::items(&heavy));
+        assert_eq!(prs[0].mergeable, Mergeability::Conflicting);
+        assert_eq!((prs[0].checks.failed, prs[0].checks.passed), (1, 1));
+        // A draft stays a draft whatever GitHub says of its merge state.
+        assert_eq!(prs[1].mergeable, Mergeability::Draft);
+        // Older than the checked few: listed, with nothing known.
+        assert_eq!(prs[2].mergeable, Mergeability::Unknown);
+        assert_eq!(prs[2].checks, ChecksSummary::default());
     }
 
     #[test]
