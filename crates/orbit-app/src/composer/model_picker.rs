@@ -81,6 +81,13 @@ impl ModelPicker {
         let theme = cx.theme().clone();
         let state = app.read(cx).state();
         let (name, extras) = model_summary(config, &state.providers);
+        let shown = shown_name(&name);
+        let unavailable = shown.unavailable || not_listed(config, &state.providers);
+        let tooltip = if unavailable {
+            format!("{} isn’t available. Pick another model", shown.name)
+        } else {
+            "Agent, model and effort".to_owned()
+        };
         let providers: Rc<Vec<ProviderInfo>> = Rc::new(state.providers.clone());
         let favourites: Rc<Vec<FavouriteModel>> = Rc::new(crate::prefs::get(cx).favourite_models.clone());
         let config = config.clone();
@@ -115,13 +122,36 @@ impl ModelPicker {
                 Button::new("model-pill")
                     .ghost()
                     .small()
-                    .tooltip_with_action("Agent, model and effort", &super::OpenModelPicker, Some("Composer"))
+                    .tooltip_with_action(tooltip, &super::OpenModelPicker, Some("Composer"))
+                    .accessibility_label(if unavailable {
+                        format!("{} (unavailable)", shown.name)
+                    } else {
+                        shown.name.clone()
+                    })
                     .child(
                         h_flex()
                             .gap_1p5()
                             .child(icon.xsmall())
-                            .child(div().font_weight(FontWeight::MEDIUM).child(name))
-                            .when_some(extras, |el, extras| el.child(div().text_color(theme.muted_foreground).child(extras))),
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .when(unavailable, |el| el.text_color(theme.muted_foreground))
+                                    .child(shown.name),
+                            )
+                            // Named in words and marked with the warning
+                            // icon, not by color alone.
+                            .when(unavailable, |el| {
+                                el.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .text_color(theme.warning)
+                                        .child(Icon::new(IconName::TriangleAlert).xsmall())
+                                        .child("Unavailable"),
+                                )
+                            })
+                            .when_some(extras.filter(|_| !unavailable), |el, extras| {
+                                el.child(div().text_color(theme.muted_foreground).child(extras))
+                            }),
                     ),
             )
             .content(move |_, _, cx| render_menu(&providers, &favourites, &config, &view, &this, cx))
@@ -410,6 +440,72 @@ fn model_summary(config: &ThreadConfig, providers: &[ProviderInfo]) -> (String, 
     (name, (!extras.is_empty()).then(|| extras.join(" · ")))
 }
 
+/// A model's name as people read it, and whether its agent marked it
+/// unavailable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ShownName {
+    pub name: String,
+    pub unavailable: bool,
+}
+
+/// The name to show for a catalog name. Agents mark a model the account
+/// cannot use by appending "(Unavailable)" to its name, and name one they
+/// do not know by its raw id ("claude-opus-4-5"): the marker becomes a
+/// state, and a raw id a name ("Opus 4.5").
+pub(super) fn shown_name(raw: &str) -> ShownName {
+    let trimmed = raw.trim();
+    let (base, unavailable) = match trimmed.rfind('(') {
+        Some(at) if trimmed[at..].eq_ignore_ascii_case("(unavailable)") => (trimmed[..at].trim_end(), true),
+        _ => (trimmed, false),
+    };
+    let name = if looks_like_id(base) { pretty_model_id(base) } else { base.to_owned() };
+    ShownName { name, unavailable }
+}
+
+/// A raw model id: one lowercase word of letters, digits, dots and
+/// hyphens, with at least one hyphen ("claude-opus-4-5", "gpt-5-codex").
+fn looks_like_id(name: &str) -> bool {
+    name.contains('-')
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_'))
+}
+
+/// "claude-opus-4-5-20251101" → "Opus 4.5"; "gpt-5-codex" → "GPT 5 Codex".
+/// The vendor prefix and a trailing date go; version numbers join with dots.
+fn pretty_model_id(id: &str) -> String {
+    let mut parts: Vec<&str> = id.split(['-', '_']).filter(|p| !p.is_empty()).collect();
+    if parts.len() > 1 && parts[0] == "claude" {
+        parts.remove(0);
+    }
+    if parts.len() > 1 && parts.last().is_some_and(|p| p.len() == 8 && p.chars().all(|c| c.is_ascii_digit())) {
+        parts.pop();
+    }
+    let mut words: Vec<String> = Vec::new();
+    let mut previous_number = false;
+    for part in parts {
+        let number = part.chars().all(|c| c.is_ascii_digit() || c == '.');
+        if number && previous_number {
+            if let Some(last) = words.last_mut() {
+                last.push('.');
+                last.push_str(part);
+            }
+        } else if part == "gpt" {
+            words.push("GPT".to_owned());
+        } else {
+            let mut chars = part.chars();
+            words.push(chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default());
+        }
+        previous_number = number;
+    }
+    words.join(" ")
+}
+
+/// The config names a model its agent's catalog does not list (retired, or
+/// from another account), once the catalog has arrived.
+fn not_listed(config: &ThreadConfig, providers: &[ProviderInfo]) -> bool {
+    let Some(provider) = providers.iter().find(|p| p.serves(config)) else { return false };
+    !config.model.is_empty() && !provider.models.is_empty() && !provider.models.iter().any(|m| m.slug == config.model)
+}
+
 /// Why an agent cannot be picked right now, if it cannot.
 fn unavailable(provider: &ProviderInfo) -> Option<&'static str> {
     if provider.message.as_deref() == Some("Checking…") {
@@ -495,7 +591,26 @@ fn render_menu(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_sm().truncate().child(model.name.clone()))
+                        .child({
+                            let shown = shown_name(&model.name);
+                            h_flex()
+                                .gap_1p5()
+                                .min_w_0()
+                                .child(div().text_sm().truncate().child(shown.name))
+                                .when(shown.unavailable, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_none()
+                                            .text_xs()
+                                            .text_color(if is_highlighted {
+                                                theme.accent_foreground.opacity(0.75)
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .child("Unavailable"),
+                                    )
+                                })
+                        })
                         .when_some(model.description.clone(), |el, d| {
                             el.child(
                                 div()
@@ -646,7 +761,9 @@ fn render_option(option: &OptionDescriptor, config: &ThreadConfig, this: &WeakEn
                         .id(SharedString::from(format!("choice-{}-{}", option.id, choice.id)))
                         .flex_1()
                         .py_1()
-                        .rounded(theme.radius)
+                        // Inside the track's padding: one tier tighter, so
+                        // the band around the selected choice stays even.
+                        .rounded(theme.radius_tokens().sm)
                         .text_center()
                         .text_sm()
                         .cursor_default()
@@ -716,8 +833,19 @@ fn render_option(option: &OptionDescriptor, config: &ThreadConfig, this: &WeakEn
 mod tests {
     use orbit_proto::{ModelInfo, ProviderInfo, ProviderKind};
 
-    use super::{Rail, filtered, rails, rows, step};
+    use super::{Rail, ShownName, filtered, rails, rows, shown_name, step};
     use crate::prefs::FavouriteModel;
+
+    #[test]
+    fn a_raw_id_or_an_unavailable_marker_reads_as_a_name_and_a_state() {
+        let shown = |name: &str, unavailable: bool| ShownName { name: name.into(), unavailable };
+        assert_eq!(shown_name("claude-opus-4-5 (Unavailable)"), shown("Opus 4.5", true));
+        assert_eq!(shown_name("claude-sonnet-4-5-20250929"), shown("Sonnet 4.5", false));
+        assert_eq!(shown_name("gpt-5.1-codex-mini"), shown("GPT 5.1 Codex Mini", false));
+        assert_eq!(shown_name("Opus 5.5"), shown("Opus 5.5", false), "a catalog name stays as it is");
+        assert_eq!(shown_name("Opus 5.5 (unavailable)"), shown("Opus 5.5", true));
+        assert_eq!(shown_name("o3"), shown("o3", false), "one word is not an id to rewrite");
+    }
 
     fn model(slug: &str, name: &str) -> ModelInfo {
         ModelInfo { slug: slug.into(), name: name.into(), description: None, context_window: 0, is_default: false, options: vec![] }
