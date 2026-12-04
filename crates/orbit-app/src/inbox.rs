@@ -550,7 +550,7 @@ impl InboxView {
             self.resolve(*thread, *request, Decision::Allow, window, cx);
         }
         let n = requests.len();
-        let message = if n == 1 { format!("Allowed 1 of the {}", class.plural()) } else { format!("Allowed {n} {}", class.plural()) };
+        let message = if n == 1 { "Allowed the request".to_owned() } else { format!("Allowed {n} {}", class.plural()) };
         window.push_notification(Notification::success(message), cx);
     }
 
@@ -644,17 +644,20 @@ impl InboxView {
             let choice = option.choice.clone();
             let checked = matches!(option.choice, Choice::Toggle(ix) if picked.is_some_and(|p| p.contains(&ix)));
             let strong = option.recommended && selected;
+            // The keys act on the selected card only, so only it shows them.
             let button = Button::new(("deck-opt", id.0 ^ ((n as u64 + 1) << 56)))
                 .small()
                 .child(
                     h_flex()
                         .gap_1p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(if strong { theme.primary_foreground.opacity(0.75) } else { theme.muted_foreground })
-                                .child((n + 1).to_string()),
-                        )
+                        .when(selected, |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if strong { theme.primary_foreground.opacity(0.75) } else { theme.muted_foreground })
+                                    .child((n + 1).to_string()),
+                            )
+                        })
                         .when(checked, |el| el.child(Icon::new(IconName::Check).xsmall()))
                         .child(option.label.clone()),
                 )
@@ -685,7 +688,7 @@ impl InboxView {
             .id(("deck-card", id.0))
             .w_full()
             .p_3()
-            .gap_2p5()
+            .gap_2()
             .rounded(theme.radius_lg)
             .border_1()
             .border_color(if selected && focused { theme.ring } else { theme.border })
@@ -705,7 +708,7 @@ impl InboxView {
                         .flex_none()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(format!("{more} more after this")),
+                        .child(format!("{more} more request{} after this", if more == 1 { "" } else { "s" })),
                 )
             }))
             .when(replying, |el| {
@@ -752,8 +755,6 @@ impl InboxView {
                 .py_1p5()
                 .rounded(theme.radius)
                 .bg(theme.background)
-                .border_1()
-                .border_color(theme.border)
                 .font_family(theme.mono_font_family.clone())
                 .text_xs()
                 .line_clamp(lines)
@@ -794,7 +795,8 @@ impl InboxView {
         }
         match &thread.status {
             ThreadStatus::Failed { message } => {
-                Some(div().text_sm().text_color(theme.danger).line_clamp(3).child(clip(message, 280)).into_any_element())
+                // The octagon glyph already says it failed; the message reads as text.
+                Some(div().text_sm().line_clamp(3).child(clip(message, 280)).into_any_element())
             }
             ThreadStatus::RateLimited { resets_ms } => Some(
                 div().text_sm().text_color(theme.muted_foreground).child(format::resets_at(*resets_ms, now_ms())).into_any_element(),
@@ -811,17 +813,23 @@ impl InboxView {
             .as_ref()
             .and_then(|t| t.pending.first())
             .is_some_and(|p| RequestClass::of(&p.request.kind).is_approval());
+        let opts = thread.as_ref().map_or_else(Vec::new, |t| {
+            let picked = t.pending.first().and_then(|p| self.picked.get(&p.request.id));
+            options(t, picked)
+        });
         let item = |keys: AnyElement, label: SharedString| {
             h_flex().gap_1().child(keys).child(div().text_xs().text_color(theme.muted_foreground).child(label))
         };
         let caps = |action: &dyn Action, fallback: &'static str, cx: &App| ui::keycaps(action, cx).unwrap_or_else(|| ui::keycap(fallback));
-        let range = h_flex().gap_0p5().text_xs().child(ui::keycap("1")).child("–").child(ui::keycap("9")).into_any_element();
         let mut legend = h_flex()
             .flex_wrap()
             .gap_x_3()
             .gap_y_1()
-            .child(item(h_flex().gap_0p5().child(caps(&DeckNext, "j", cx)).child(caps(&DeckPrevious, "k", cx)).into_any_element(), "Move".into()))
-            .child(item(range, "Pick".into()));
+            .child(item(h_flex().gap_0p5().child(caps(&DeckNext, "j", cx)).child(caps(&DeckPrevious, "k", cx)).into_any_element(), "Move".into()));
+        // The digits the selected card has, not always 1–9.
+        if let Some(keys) = pick_keys(opts.len()) {
+            legend = legend.child(item(keys, "Pick".into()));
+        }
         if approval {
             legend = legend.child(item(caps(&DeckApprove, "a", cx), "Allow".into()));
             if let Some((class, all)) = kind.filter(|(_, all)| all.len() > 1) {
@@ -831,15 +839,66 @@ impl InboxView {
                 ));
             }
             legend = legend.child(item(caps(&DeckDeny, "d", cx), "Deny".into()));
-        } else {
-            legend = legend.child(item(caps(&DeckApprove, "a", cx), "Recommended".into()));
+        } else if let Some(label) = recommended_hint(&opts) {
+            // `a` takes the outlined option: name it.
+            legend = legend.child(item(caps(&DeckApprove, "a", cx), label));
         }
         let side = thread.as_ref().is_some_and(|t| t.side);
         legend
             .child(item(caps(&DeckReply, "r", cx), "Reply".into()))
-            .child(item(caps(&DeckSnooze, "s", cx), "Snooze 1 h".into()))
+            .child(item(caps(&DeckSnooze, "s", cx), "Snooze 1 hour".into()))
             .when(!side, |el| el.child(item(caps(&DeckSettle, "e", cx), "Settle".into())))
             .child(item(caps(&DeckOpen, "enter", cx), "Open".into()))
+    }
+
+    /// The settled threads that would have a card: a toggle with their
+    /// count, then (open) one row each.
+    fn render_settled(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let n = self.settled.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let theme = cx.theme().clone();
+        let open = self.show_settled;
+        let mut out = vec![
+            h_flex()
+                .py_1()
+                .child(
+                    Button::new("deck-settled")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }))
+                        .label(format!("{n} settled"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_settled = !this.show_settled;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        ];
+        if !open {
+            return out;
+        }
+        for id in self.settled.clone() {
+            let Some(thread) = self.thread(id, cx) else { continue };
+            out.push(
+                h_flex()
+                    .id(("deck-settled-row", id.0))
+                    .h_8()
+                    .px_2()
+                    .gap_2()
+                    .rounded(theme.radius)
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .cursor_default()
+                    .hover(|s| s.bg(theme.list_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| this.open(id, window, cx)))
+                    .child(StatusGlyph::glyph(("deck-settled-glyph", id.0), Glyph::of(&thread)))
+                    .child(div().flex_1().min_w_0().truncate().child(display_title(&thread).to_owned()))
+                    .into_any_element(),
+            );
+        }
+        out
     }
 
     fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -888,6 +947,48 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
     }
 }
 
+/// The digit keys of a card with `count` options: `1`, or `1`–`n`.
+fn pick_keys(count: usize) -> Option<AnyElement> {
+    const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    match count.min(DIGITS.len()) {
+        0 => None,
+        1 => Some(ui::keycap(DIGITS[0])),
+        n => Some(h_flex().gap_0p5().text_xs().child(ui::keycap(DIGITS[0])).child("–").child(ui::keycap(DIGITS[n - 1])).into_any_element()),
+    }
+}
+
+/// What `a` does on a card that is not an approval: the outlined option,
+/// by its label. `None` when that option opens the thread, which Enter
+/// already says.
+fn recommended_hint(opts: &[Opt]) -> Option<SharedString> {
+    let option = opts.iter().find(|o| o.recommended)?;
+    (option.choice != Choice::Open).then(|| clip(&option.label, 28).into())
+}
+
+/// The deck's summary line: what the cards ask, by lane, in triage order.
+fn summary(lanes: &[Lane]) -> String {
+    let count = |want: &[Lane]| lanes.iter().filter(|l| want.contains(l)).count();
+    let plural = |n: usize, one: &str, many: &str| if n == 1 { one.to_owned() } else { many.to_owned() };
+    let mut parts = Vec::new();
+    let needs = count(&[Lane::Approval, Lane::Question]);
+    if needs > 0 {
+        parts.push(format!("{needs} {}", plural(needs, "needs you", "need you")));
+    }
+    let failed = count(&[Lane::Failed]);
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    let quota = count(&[Lane::Quota]);
+    if quota > 0 {
+        parts.push(format!("{quota} waiting for quota"));
+    }
+    let unread = count(&[Lane::Unread]);
+    if unread > 0 {
+        parts.push(format!("{unread} {}", plural(unread, "new result", "new results")));
+    }
+    parts.join(" · ")
+}
+
 /// The changed lines of a diff, without its file headers.
 fn diff_excerpt(diff: &str, lines: usize) -> String {
     diff.lines()
@@ -922,40 +1023,30 @@ impl Render for InboxView {
             .on_action(cx.listener(Self::settle_action))
             .on_action(cx.listener(Self::open_action))
             .on_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| this.cancel_reply(window, cx)));
+        let column = |el: AnyElement, cx: &App| div().w_full().max_w(crate::settings::chat_column(cx)).px_4().child(el);
         if self.order.is_empty() && self.held.is_empty() {
-            let settled = self.settled.len();
-            return root.child(self.render_empty(cx)).when(settled > 0, |el| {
+            // Settled threads stay reachable from the empty deck too.
+            let settled = self.render_settled(cx);
+            return root.child(self.render_empty(cx)).when(!settled.is_empty(), |el| {
                 el.child(
-                    div()
+                    v_flex()
+                        .id("deck-settled-list")
+                        .flex_none()
+                        .max_h(rems(16.))
+                        .w_full()
+                        .items_center()
                         .pb_6()
-                        .flex()
-                        .justify_center()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{settled} settled thread{} still waiting", if settled == 1 { "" } else { "s" })),
+                        .overflow_y_scroll()
+                        .children(settled.into_iter().map(|row| column(row, cx))),
                 )
             });
         }
 
         let state = self.app.read(cx).state();
         let threads: Vec<Thread> = self.order.iter().filter_map(|id| state.threads.get(id).cloned()).collect();
-        let lane_count = |lane: Lane| threads.iter().filter(|t| Lane::of(t) == Some(lane)).count();
-        let counts = {
-            let needs = lane_count(Lane::Approval) + lane_count(Lane::Question);
-            let mut parts = Vec::new();
-            if needs > 0 {
-                parts.push(format!("{needs} need{} you", if needs == 1 { "s" } else { "" }));
-            }
-            for (lane, word) in [(Lane::Failed, "failed"), (Lane::Quota, "waiting for quota"), (Lane::Unread, "new")] {
-                let n = lane_count(lane);
-                if n > 0 {
-                    parts.push(format!("{n} {word}"));
-                }
-            }
-            parts.join(" · ")
-        };
+        let lanes: Vec<Lane> = threads.iter().filter_map(Lane::of).collect();
+        let counts = summary(&lanes);
         let held = self.held.len();
-        let column = |el: AnyElement, cx: &App| div().w_full().max_w(crate::settings::chat_column(cx)).px_4().child(el);
 
         let header = v_flex()
             .w_full()
@@ -975,7 +1066,7 @@ impl Render for InboxView {
                         Button::new("deck-held")
                             .small()
                             .icon(Icon::new(IconName::ArrowUp))
-                            .label(format!("{held} new"))
+                            .label(format!("Show {held} new card{}", if held == 1 { "" } else { "s" }))
                             .on_click(cx.listener(|this, _, _, cx| this.show_held(cx))),
                     ),
                 )
@@ -996,46 +1087,8 @@ impl Render for InboxView {
             let card = self.render_card(thread, selected == Some(thread.id), window, cx);
             list = list.child(column(div().pb_2().child(card).into_any_element(), cx));
         }
-        if !self.settled.is_empty() {
-            let n = self.settled.len();
-            let open = self.show_settled;
-            list = list.child(column(
-                h_flex()
-                    .py_1()
-                    .child(
-                        Button::new("deck-settled")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }))
-                            .label(format!("{n} settled, still waiting"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_settled = !this.show_settled;
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element(),
-                cx,
-            ));
-            if open {
-                for id in self.settled.clone() {
-                    let Some(thread) = self.thread(id, cx) else { continue };
-                    let thread = &thread;
-                    let row = h_flex()
-                        .id(("deck-settled-row", id.0))
-                        .h_8()
-                        .px_2()
-                        .gap_2()
-                        .rounded(theme.radius)
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .cursor_default()
-                        .hover(|s| s.bg(theme.list_hover))
-                        .on_click(cx.listener(move |this, _, window, cx| this.open(id, window, cx)))
-                        .child(StatusGlyph::glyph(("deck-settled-glyph", id.0), Glyph::of(thread)))
-                        .child(div().flex_1().min_w_0().truncate().child(display_title(thread).to_owned()));
-                    list = list.child(column(row.into_any_element(), cx));
-                }
-            }
+        for row in self.render_settled(cx) {
+            list = list.child(column(row, cx));
         }
         list = list.child(div().h_6());
 
@@ -1054,7 +1107,10 @@ impl Render for InboxView {
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeSet, Choice, card_title, clip, destination, diff_excerpt, merge_order, next_after, options, triage};
+    use super::{
+        BTreeSet, Choice, Lane, card_title, clip, destination, diff_excerpt, merge_order, next_after, options, recommended_hint, summary,
+        triage,
+    };
     use orbit_net::state::ClientState;
     use orbit_proto::*;
 
@@ -1182,6 +1238,32 @@ mod tests {
 
         let failed = Thread { status: ThreadStatus::Failed { message: "x".into() }, ..Default::default() };
         assert_eq!(options(&failed, None)[0].choice, Choice::Open);
+    }
+
+    #[test]
+    fn the_summary_names_each_lane_in_words() {
+        assert_eq!(summary(&[Lane::Quota, Lane::Quota, Lane::Unread, Lane::Unread]), "2 waiting for quota · 2 new results");
+        assert_eq!(summary(&[Lane::Approval, Lane::Failed, Lane::Unread]), "1 needs you · 1 failed · 1 new result");
+        assert_eq!(summary(&[Lane::Question, Lane::Approval]), "2 need you");
+        assert_eq!(summary(&[]), "");
+    }
+
+    #[test]
+    fn the_legend_names_what_a_takes() {
+        let mut t = Thread { status: ThreadStatus::Waiting, ..Default::default() };
+        t.pending = vec![pending(
+            RequestKind::Question {
+                header: String::new(),
+                question: "Which database?".into(),
+                options: vec!["Postgres".into(), "SQLite (Recommended)".into()],
+                multi_select: false,
+            },
+            0,
+        )];
+        assert_eq!(recommended_hint(&options(&t, None)).as_deref(), Some("SQLite (Recommended)"));
+        // Opening is Enter's job: `a` says nothing more there.
+        let unread = Thread { unread: true, ..Default::default() };
+        assert_eq!(recommended_hint(&options(&unread, None)), None);
     }
 
     #[test]
