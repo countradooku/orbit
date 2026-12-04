@@ -134,7 +134,7 @@ fn sigil(forge: ForgeKind, kind: LinkKind) -> &'static str {
 fn card(url: &str, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let preview = cx.try_global::<Previews>().and_then(|p| p.0.get(url).cloned()).unwrap_or(Preview::Loading);
-    let body = v_flex().w(px(320.)).gap_1p5().text_sm();
+    let body = v_flex().w(rems(21.)).gap_1p5().text_sm();
     let muted = |text: String| div().text_xs().text_color(theme.muted_foreground).child(text);
     match preview {
         Preview::Loading => body.child(muted("Loading…".into())),

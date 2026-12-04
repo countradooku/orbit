@@ -447,9 +447,12 @@ fn merge_status(detail: &PullRequestDetail, cx: &App) -> Div {
 
 fn section(title: impl Into<SharedString>, trailing: Option<String>, cx: &App) -> Div {
     let theme = cx.theme();
+    // One height for every section's header, with or without a button in
+    // it (Checks has Rerun), so the titles sit at the same distance from
+    // their rule.
     h_flex()
+        .h_8()
         .gap_2()
-        .pb_2()
         .border_b_1()
         .border_color(theme.border)
         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title.into()))
