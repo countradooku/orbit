@@ -1035,7 +1035,9 @@ impl ThreadView {
             (None, Some(p)) => p.name.clone(),
             (None, None) => "Scratch folder".to_owned(),
         });
-        let branch = thread.workspace.branch.clone().or_else(|| project.and_then(|p| p.base_branch.clone()));
+        // A folder without git has no branch to name under the box.
+        let no_git = state.git.get(&orbit_proto::WorkspaceRoot::Thread(self.id)).is_some_and(|g| !g.repo);
+        let branch = thread.workspace.branch.clone().or_else(|| project.and_then(|p| p.base_branch.clone())).filter(|_| !no_git);
         let busy = thread.status.is_busy();
         if busy != self.busy {
             self.busy = busy;

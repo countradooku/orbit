@@ -180,7 +180,14 @@ pub(crate) fn render(this: &mut ThreadView, window: &mut Window, cx: &mut Contex
         .unwrap_or_default();
     let automations: Vec<String> =
         state.automations.iter().filter(|a| a.spec.target == RunTarget::Thread(this.id)).map(|a| a.spec.name.clone()).collect();
-    let host = this.app.read(cx).active_entry().label();
+    // "On this computer" mid-sentence; another host by its name.
+    let host = {
+        let entry = this.app.read(cx).active_entry();
+        if entry.is_local() && entry.name.trim().is_empty() { "On this computer".to_owned() } else { format!("On {}", entry.label()) }
+    };
+    // A folder that isn't a git repository has no branch to show and
+    // nothing to commit, push or open a pull request from.
+    let no_git = git.as_ref().is_some_and(|g| !g.repo);
     let related = super::linked::related(this, cx);
     let subagents: Vec<(ItemId, String, bool)> = items
         .iter()
@@ -218,7 +225,7 @@ pub(crate) fn render(this: &mut ThreadView, window: &mut Window, cx: &mut Contex
                         }
                         None => line("The project’s checkout").into_any_element(),
                     })
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(format!("On {host}")))
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(host.clone()))
                     .into_any_element(),
             ),
             DetailItem::OpenIn => Some(
@@ -248,6 +255,7 @@ pub(crate) fn render(this: &mut ThreadView, window: &mut Window, cx: &mut Contex
                     .into_any_element(),
             ),
             DetailItem::Scripts => None,
+            DetailItem::Branch if no_git => None,
             DetailItem::Branch => {
                 let branch = git.as_ref().and_then(|g| g.branch.clone()).or_else(|| thread.workspace.branch.clone());
                 branch.map(|b| {
@@ -262,23 +270,21 @@ pub(crate) fn render(this: &mut ThreadView, window: &mut Window, cx: &mut Contex
                     .child(Button::new("details-review").small().ghost().icon(Lucide::FileDiff).label("Review").on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(crate::actions::ToggleReview), cx)
                     }))
-                    .child({
-                        let view = view.clone();
-                        Button::new("details-commit").small().ghost().icon(Lucide::GitCommitHorizontal).label("Commit…").on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |this, cx| this.ship_action(crate::forge::ShipAction::Commit, window, cx));
-                        })
-                    })
-                    .child({
-                        let view = view.clone();
-                        Button::new("details-push").small().ghost().icon(Lucide::ArrowUp).label("Push").on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |this, cx| this.ship_action(crate::forge::ShipAction::Push, window, cx));
-                        })
-                    })
-                    .child({
-                        let view = view.clone();
-                        Button::new("details-pr").small().ghost().icon(Lucide::GitPullRequest).label("Pull request…").on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |this, cx| this.ship_action(crate::forge::ShipAction::CreatePullRequest, window, cx));
-                        })
+                    .when(!no_git, |el| {
+                        let (commit, push, pr) = (view.clone(), view.clone(), view.clone());
+                        el.child(Button::new("details-commit").small().ghost().icon(Lucide::GitCommitHorizontal).label("Commit…").on_click(
+                            move |_, window, cx| {
+                                let _ = commit.update(cx, |this, cx| this.ship_action(crate::forge::ShipAction::Commit, window, cx));
+                            },
+                        ))
+                        .child(Button::new("details-push").small().ghost().icon(Lucide::ArrowUp).label("Push").on_click(move |_, window, cx| {
+                            let _ = push.update(cx, |this, cx| this.ship_action(crate::forge::ShipAction::Push, window, cx));
+                        }))
+                        .child(Button::new("details-pr").small().ghost().icon(Lucide::GitPullRequest).label("Pull request…").on_click(
+                            move |_, window, cx| {
+                                let _ = pr.update(cx, |this, cx| this.ship_action(crate::forge::ShipAction::CreatePullRequest, window, cx));
+                            },
+                        ))
                     })
                     .into_any_element(),
             ),
