@@ -1815,7 +1815,9 @@ impl Workspace {
         let (needs_you, working) = if sidebar_shown {
             (0, 0)
         } else {
-            let working = state.threads.values().filter(|t| !t.archived && Attention::of(t) == Attention::Working).count();
+            // Counted as Fleet and the live agents map count "working": from
+            // live evidence, side chats left to their thread.
+            let working = state.threads.values().filter(|t| !t.archived && !t.side && Glyph::live(t, state).is_working()).count();
             (InboxView::waiting(state), working)
         };
         let rings = crate::usage::rings::title_bar(&self.app, cx);

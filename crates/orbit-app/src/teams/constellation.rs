@@ -94,7 +94,8 @@ pub fn stars(state: &ClientState) -> (Vec<Star>, Vec<Link>) {
     let mut out: Vec<Star> = state
         .threads
         .values()
-        .filter(|t| !t.archived && t.settled_ms.is_none())
+        // Side chats belong to their thread, as in the sidebar and Fleet.
+        .filter(|t| !t.archived && !t.side && t.settled_ms.is_none())
         .filter(|t| {
             t.status.is_busy()
                 || !t.pending.is_empty()
@@ -166,7 +167,7 @@ pub fn stars(state: &ClientState) -> (Vec<Star>, Vec<Link>) {
 /// dots' business, not a count of work.
 fn summary(stars: &[Star]) -> String {
     let count = |want: &[Glyph]| stars.iter().filter(|s| want.contains(&s.glyph)).count();
-    let working = count(&[Glyph::SettingUp, Glyph::Working, Glyph::Quiet, Glyph::Unverified]);
+    let working = stars.iter().filter(|s| s.glyph.is_working()).count();
     let needs = count(&[Glyph::Approval, Glyph::Question]);
     let failed = count(&[Glyph::Failed]);
     let quota = count(&[Glyph::RateLimited]);

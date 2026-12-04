@@ -131,6 +131,13 @@ impl Glyph {
         }
     }
 
+    /// Work going on now: setting up, working, gone quiet or unverified.
+    /// Every "N working" count (the title bar, Fleet, the live agents map)
+    /// counts these.
+    pub fn is_working(self) -> bool {
+        matches!(self, Glyph::SettingUp | Glyph::Working | Glyph::Quiet | Glyph::Unverified)
+    }
+
     /// Calls for the user: these pulse once when they appear.
     pub fn is_call(self) -> bool {
         matches!(self, Glyph::Approval | Glyph::Question | Glyph::Failed)
