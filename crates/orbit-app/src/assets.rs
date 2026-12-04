@@ -78,6 +78,8 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     Square, PcCase,
     // Videos played in place: mute, pop out.
     VolumeX, PictureInPicture2,
+    // Thread details: a changed file that was added or deleted.
+    FilePlus, FileMinus,
 ]);
 
 /// Orbit's icons first, then GPUI Kit's defaults.

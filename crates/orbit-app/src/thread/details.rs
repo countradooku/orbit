@@ -96,13 +96,16 @@ impl ThreadView {
 }
 
 /// One item: a heading that folds it (a click, or Enter and Space once
-/// focused) and its body. Items are set apart by space, not rules.
+/// focused), an optional command on the heading's far side, and its body.
+/// The chevron shows on hover and while folded; items are set apart by
+/// space, not rules.
 #[allow(clippy::too_many_arguments)]
 fn row(
     item: DetailItem,
     view: WeakEntity<ThreadView>,
     folded: bool,
-    count: Option<usize>,
+    count: Option<AnyElement>,
+    action: Option<AnyElement>,
     theme: &gpui_kit::component::Theme,
     body: AnyElement,
     window: &mut Window,
@@ -118,10 +121,11 @@ fn row(
         });
     };
     let head_focus = crate::ui::row_focus(SharedString::from(format!("detail-head-focus-{item:?}")), window, cx);
+    let group: SharedString = format!("detail-head-{item:?}").into();
     let click = fold.clone();
     v_flex()
         .id(SharedString::from(format!("detail-{item:?}")))
-        .gap_1()
+        .gap_0p5()
         .context_menu(move |menu, _, _| {
             let edit = |f: fn(&mut super::view_prefs::DetailsPrefs, DetailItem)| {
                 let view = menu_view.clone();
@@ -135,29 +139,134 @@ fn row(
                 .item(PopupMenuItem::new(format!("Hide {}", item.label())).on_click(edit(|d, i| d.set_shown(i, false))))
         })
         .child(
-            crate::ui::focusable_row(h_flex().id(SharedString::from(format!("detail-head-{item:?}"))), &head_focus, fold, theme)
-                .gap_1()
-                // The label stays on the panel's edge; the ring and hover
-                // reach past it.
-                .px_1()
-                .mx_neg_1()
-                .rounded(theme.radius)
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.muted_foreground)
-                .hover(|s| s.text_color(theme.foreground))
-                .on_click(move |_, window, cx| click(window, cx))
-                .child(div().flex_1().min_w_0().truncate().child(item.label()))
-                .when_some(count, |el, n| el.child(n.to_string()))
-                .child(Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).xsmall()),
+            h_flex()
+                .h_6()
+                .gap_2()
+                .child(
+                    crate::ui::focusable_row(h_flex().id(group.clone()), &head_focus, fold, theme)
+                        .group(group.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .gap_1()
+                        // The label stays on the panel's edge; the ring and
+                        // hover reach past it.
+                        .px_1()
+                        .mx_neg_1()
+                        .rounded(theme.radius)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .hover(|s| s.text_color(theme.foreground))
+                        .on_click(move |_, window, cx| click(window, cx))
+                        .child(div().min_w_0().truncate().child(item.label()))
+                        .when_some(count, |el, n| el.child(h_flex().gap_1p5().font_weight(FontWeight::NORMAL).child(n)))
+                        .child(
+                            div()
+                                .when(!folded, |d| d.invisible().group_hover(group.clone(), |s| s.visible()))
+                                .child(Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).xsmall()),
+                        ),
+                )
+                .children(action),
         )
         .when(!folded, |el| el.child(body))
         .into_any_element()
 }
 
-fn line(text: impl Into<SharedString>) -> Div {
-    div().text_sm().min_w_0().child(text.into())
+/// A line of an item: a muted icon and its text, which truncates. Every
+/// line has the same height, so the items keep one rhythm; callers add a
+/// note on the far side.
+fn prop(icon: impl Into<Icon>, text: impl Into<SharedString>, theme: &gpui_kit::component::Theme) -> Div {
+    h_flex()
+        .h_7()
+        .gap_2()
+        .min_w_0()
+        .text_sm()
+        .child(icon.into().small().flex_none().text_color(theme.muted_foreground))
+        .child(div().flex_1().min_w_0().truncate().child(text.into()))
 }
+
+/// The quiet note on a line's far side: a size, a count, a kind.
+fn note(text: impl Into<SharedString>, theme: &gpui_kit::component::Theme) -> Div {
+    div().flex_none().text_xs().text_color(theme.muted_foreground).child(text.into())
+}
+
+/// A [`prop`] that does something: hover shows it, Tab reaches it, Enter
+/// and Space press it.
+#[allow(clippy::too_many_arguments)]
+fn link(
+    id: impl Into<SharedString>,
+    icon: impl Into<Icon>,
+    text: impl Into<SharedString>,
+    theme: &gpui_kit::component::Theme,
+    window: &mut Window,
+    cx: &App,
+    activate: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let focus = crate::ui::row_focus(SharedString::from(format!("{id}-focus")), window, cx);
+    let click = activate.clone();
+    crate::ui::focusable_row(prop(icon, text, theme).id(id), &focus, activate, theme)
+        .px_2()
+        .mx_neg_2()
+        .rounded(theme.radius)
+        .cursor_default()
+        .hover(|s| s.bg(theme.muted))
+        .on_click(move |_, window, cx| click(window, cx))
+}
+
+/// A body line that says there is nothing to show.
+fn empty(text: impl Into<SharedString>, theme: &gpui_kit::component::Theme) -> Div {
+    h_flex().h_7().text_sm().text_color(theme.muted_foreground).child(text.into())
+}
+
+/// A thin bar `fraction` full, with its caption and figure under it.
+fn bar(fraction: f32, color: Hsla, caption: String, figure: String, theme: &gpui_kit::component::Theme) -> Div {
+    v_flex()
+        .pt_1p5()
+        .gap_1p5()
+        .child(
+            div()
+                .h_1()
+                .w_full()
+                .rounded_full()
+                .bg(theme.muted)
+                .child(div().h_full().rounded_full().w(relative(fraction.clamp(0.0, 1.0))).bg(color)),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(div().flex_1().min_w_0().truncate().child(caption))
+                .child(figure),
+        )
+}
+
+/// Figures side by side, each over its label.
+fn stats(cells: Vec<(&'static str, String)>, theme: &gpui_kit::component::Theme) -> Div {
+    h_flex().pt_0p5().gap_5().children(cells.into_iter().map(|(label, value)| {
+        v_flex()
+            .min_w_0()
+            .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(value))
+            .child(div().text_xs().text_color(theme.muted_foreground).child(label))
+    }))
+}
+
+/// "↑2 ↓1", leaving out a direction with nothing in it; `None` when in step.
+fn sync_note(ahead: u32, behind: u32) -> Option<String> {
+    let parts: Vec<String> =
+        [(ahead, '↑'), (behind, '↓')].into_iter().filter(|(n, _)| *n > 0).map(|(n, arrow)| format!("{arrow}{n}")).collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text: SharedString = text.into();
+    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+}
+
+/// How many changed files the card lists before "N more…".
+const CHANGES_SHOWN: usize = 5;
 
 /// The card.
 pub(crate) fn render(this: &mut ThreadView, window: &mut Window, cx: &mut Context<ThreadView>) -> AnyElement {
@@ -180,14 +289,20 @@ pub(crate) fn render(this: &mut ThreadView, window: &mut Window, cx: &mut Contex
         .unwrap_or_default();
     let automations: Vec<String> =
         state.automations.iter().filter(|a| a.spec.target == RunTarget::Thread(this.id)).map(|a| a.spec.name.clone()).collect();
-    // "On this computer" mid-sentence; another host by its name.
-    let host = {
+    let project = thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p)).cloned();
+    let folder = crate::files::editor::thread_folder(&thread, &state.projects).map(|p| format::tilde(&p.to_string_lossy()));
+    let (host, local) = {
         let entry = this.app.read(cx).active_entry();
-        if entry.is_local() && entry.name.trim().is_empty() { "On this computer".to_owned() } else { format!("On {}", entry.label()) }
+        let local = entry.is_local();
+        (if local && entry.name.trim().is_empty() { "This computer".to_owned() } else { entry.label().to_string() }, local)
     };
     // A folder that isn't a git repository has no branch to show and
     // nothing to commit, push or open a pull request from.
     let no_git = git.as_ref().is_some_and(|g| !g.repo);
+    let (files, additions, deletions) = match &git {
+        Some(g) if g.changed > 0 => (g.changed as usize, g.additions, g.deletions),
+        _ => (changes.len(), changes.iter().map(|f| f.additions).sum(), changes.iter().map(|f| f.deletions).sum()),
+    };
     let related = super::linked::related(this, cx);
     let subagents: Vec<(ItemId, String, bool)> = items
         .iter()
@@ -205,52 +320,55 @@ pub(crate) fn render(this: &mut ThreadView, window: &mut Window, cx: &mut Contex
     let mut rows: Vec<AnyElement> = Vec::new();
     let open_thread = |id: ThreadId| {
         let view = view.clone();
-        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+        move |window: &mut Window, cx: &mut App| {
             let _ = view.update(cx, |this, cx| this.open_linked(id, window, cx));
         }
     };
+    let ship = |action: crate::forge::ShipAction| {
+        let view = view.clone();
+        move |window: &mut Window, cx: &mut App| {
+            let _ = view.update(cx, |this, cx| this.ship_action(action, window, cx));
+        }
+    };
+    let running = |on: bool| on.then(|| Icon::new(IconName::LoaderCircle).xsmall().text_color(theme.muted_foreground));
     for item in shown {
         let body: Option<AnyElement> = match item {
-            DetailItem::Environment => Some(
-                v_flex()
-                    .child(match &thread.workspace.worktree {
-                        // Its folder's name; the whole path on hover.
-                        Some(path) => {
-                            let full: SharedString = path.clone().into();
-                            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
-                            line(format!("Worktree · {name}"))
-                                .id("details-worktree")
-                                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(window, cx))
-                                .into_any_element()
-                        }
-                        None => line("The project’s checkout").into_any_element(),
-                    })
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(host.clone()))
-                    .into_any_element(),
-            ),
+            DetailItem::Environment => {
+                let (icon, name, kind) = match (&thread.workspace.worktree, &project) {
+                    (Some(path), _) => (
+                        Lucide::FolderGit2,
+                        std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone()),
+                        "Worktree",
+                    ),
+                    (None, Some(p)) => (Lucide::Folder, p.name.clone(), "Checkout"),
+                    (None, None) => (Lucide::Folder, "Scratch folder".to_owned(), ""),
+                };
+                Some(
+                    v_flex()
+                        .child(
+                            prop(icon, name, &theme)
+                                .id("details-folder")
+                                .when(!kind.is_empty(), |el| el.child(note(kind, &theme)))
+                                .when_some(folder.clone(), |el, path| el.tooltip(tooltip(path))),
+                        )
+                        .child(prop(if local { Lucide::Laptop } else { Lucide::Server }, host.clone(), &theme))
+                        .into_any_element(),
+                )
+            }
             DetailItem::OpenIn => Some(
-                h_flex()
-                    .child(
-                        Button::new("details-open-in")
-                            .small()
-                            .ghost()
-                            .icon(Lucide::SquareCode)
-                            .label(crate::files::editor::open_label(cx))
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenInEditor), cx)),
-                    )
-                    .into_any_element(),
+                link("details-open-in", Lucide::SquareCode, crate::files::editor::open_label(cx), &theme, window, cx, |window, cx| {
+                    window.dispatch_action(Box::new(crate::actions::OpenInEditor), cx)
+                })
+                .into_any_element(),
             ),
             DetailItem::Scripts if !targets.is_empty() => Some(
-                h_flex()
-                    .gap_1()
-                    .flex_wrap()
+                v_flex()
                     .children(targets.iter().map(|name| {
                         let (project, name) = (thread.project.map(|p| p.0).unwrap_or_default(), name.clone());
-                        Button::new(SharedString::from(format!("details-run-{name}"))).small().ghost().icon(Lucide::Play).label(name.clone()).on_click(
-                            move |_, window, cx| {
-                                window.dispatch_action(Box::new(crate::project::scripts::RunProjectTarget { project, name: name.clone() }), cx)
-                            },
-                        )
+                        let run = name.clone();
+                        link(format!("details-run-{name}"), Lucide::Play, name, &theme, window, cx, move |window, cx| {
+                            window.dispatch_action(Box::new(crate::project::scripts::RunProjectTarget { project, name: run.clone() }), cx)
+                        })
                     }))
                     .into_any_element(),
             ),
@@ -259,156 +377,167 @@ pub(crate) fn render(this: &mut ThreadView, window: &mut Window, cx: &mut Contex
             DetailItem::Branch => {
                 let branch = git.as_ref().and_then(|g| g.branch.clone()).or_else(|| thread.workspace.branch.clone());
                 branch.map(|b| {
-                    let sync = git.as_ref().map(|g| format!(" · ↑{} ↓{}", g.ahead, g.behind)).unwrap_or_default();
-                    line(format!("{b}{sync}")).into_any_element()
+                    let sync = git.as_ref().and_then(|g| sync_note(g.ahead, g.behind));
+                    prop(Lucide::GitBranch, b.clone(), &theme)
+                        .id("details-branch")
+                        .tooltip(tooltip(b))
+                        .when_some(sync, |el, s| el.child(note(s, &theme)))
+                        .into_any_element()
                 })
             }
-            DetailItem::GitActions => Some(
-                h_flex()
-                    .gap_1()
-                    .flex_wrap()
-                    .child(Button::new("details-review").small().ghost().icon(Lucide::FileDiff).label("Review").on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(crate::actions::ToggleReview), cx)
-                    }))
-                    .when(!no_git, |el| {
-                        let (commit, push, pr) = (view.clone(), view.clone(), view.clone());
-                        el.child(Button::new("details-commit").small().ghost().icon(Lucide::GitCommitHorizontal).label("Commit…").on_click(
-                            move |_, window, cx| {
-                                let _ = commit.update(cx, |this, cx| this.ship_action(crate::forge::ShipAction::Commit, window, cx));
-                            },
-                        ))
-                        .child(Button::new("details-push").small().ghost().icon(Lucide::ArrowUp).label("Push").on_click(move |_, window, cx| {
-                            let _ = push.update(cx, |this, cx| this.ship_action(crate::forge::ShipAction::Push, window, cx));
-                        }))
-                        .child(Button::new("details-pr").small().ghost().icon(Lucide::GitPullRequest).label("Pull request…").on_click(
-                            move |_, window, cx| {
-                                let _ = pr.update(cx, |this, cx| this.ship_action(crate::forge::ShipAction::CreatePullRequest, window, cx));
-                            },
-                        ))
-                    })
-                    .into_any_element(),
-            ),
-            DetailItem::Changes => {
-                let (files, add, del) = match &git {
-                    Some(g) if g.changed > 0 => (g.changed as usize, g.additions, g.deletions),
-                    _ => (changes.len(), changes.iter().map(|f| f.additions).sum(), changes.iter().map(|f| f.deletions).sum()),
-                };
-                // Code, tests and docs, from the live file list.
-                let breakdown: SharedString = crate::review::breakdown_text(&changes).into();
+            DetailItem::GitActions if no_git => None,
+            DetailItem::GitActions => {
+                let ahead = git.as_ref().map(|g| g.ahead).unwrap_or(0);
                 Some(
-                    h_flex()
-                        .id("details-changes-summary")
-                        .gap_2()
-                        .when(!changes.is_empty(), |el| {
-                            el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(breakdown.clone()).build(window, cx))
-                        })
-                        .child(line(if files == 0 { "No changes".to_owned() } else { format!("{files} file{}", if files == 1 { "" } else { "s" }) }))
-                        .when(files > 0, |el| {
-                            el.child(div().text_xs().text_color(theme.success).child(format!("+{add}")))
-                                .child(div().text_xs().text_color(theme.danger).child(format!("−{del}")))
-                                .child({
-                                    let view = view.clone();
-                                    Button::new("details-changes").xsmall().ghost().label("Show").on_click(move |_, window, cx| {
-                                        let _ = view.update(cx, |this, cx| this.open_surface(super::right_panel::Surface::Changes, window, cx));
-                                    })
-                                })
+                    v_flex()
+                        .child(link("details-commit", Lucide::GitCommitHorizontal, "Commit…", &theme, window, cx, ship(crate::forge::ShipAction::Commit)))
+                        .child(
+                            link("details-push", Lucide::ArrowUp, "Push", &theme, window, cx, ship(crate::forge::ShipAction::Push))
+                                .when(ahead > 0, |el| el.child(note(format!("{ahead} to push"), &theme))),
+                        )
+                        .child(link(
+                            "details-pr",
+                            Lucide::GitPullRequest,
+                            "Pull request…",
+                            &theme,
+                            window,
+                            cx,
+                            ship(crate::forge::ShipAction::CreatePullRequest),
+                        ))
+                        .into_any_element(),
+                )
+            }
+            DetailItem::Changes if files == 0 => Some(empty("No changes", &theme).into_any_element()),
+            DetailItem::Changes => {
+                let more = changes.len().saturating_sub(CHANGES_SHOWN);
+                Some(
+                    v_flex()
+                        .when(changes.is_empty(), |el| el.child(
+                            h_flex()
+                                .id("details-changes-summary")
+                                .h_7()
+                                .gap_2()
+                                .text_sm()
+                                .child(format!("{files} file{}", if files == 1 { "" } else { "s" }))
+                                .child(div().text_xs().text_color(theme.success).child(format!("+{additions}")))
+                                .child(div().text_xs().text_color(theme.danger).child(format!("−{deletions}"))),
+                        ))
+                        .children(changes.iter().take(CHANGES_SHOWN).enumerate().map(|(n, f)| {
+                            let (app, id, path) = (this.app.clone(), this.id, f.path.clone());
+                            let name = std::path::Path::new(&f.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.path.clone());
+                            let icon = match f.kind {
+                                ChangeKind::Added => Lucide::FilePlus,
+                                ChangeKind::Deleted => Lucide::FileMinus,
+                                _ => Lucide::File,
+                            };
+                            link(format!("details-change-{n}"), icon, name, &theme, window, cx, move |window, cx| {
+                                crate::review::open_file(app.clone(), id, None, path.clone(), window, cx)
+                            })
+                            .tooltip(tooltip(f.path.clone()))
+                            .child(div().text_xs().text_color(theme.success).child(format!("+{}", f.additions)))
+                            .child(div().text_xs().text_color(theme.danger).child(format!("−{}", f.deletions)))
+                        }))
+                        .when(more > 0, |el| {
+                            let view = view.clone();
+                            el.child(link("details-changes-more", IconName::Ellipsis, format!("{more} more"), &theme, window, cx, move |window, cx| {
+                                let _ = view.update(cx, |this, cx| this.open_surface(super::right_panel::Surface::Changes, window, cx));
+                            }))
                         })
                         .into_any_element(),
                 )
             }
             DetailItem::Servers => {
-                let servers: Vec<String> = this.servers.iter().filter(|s| s.thread == Some(this.id)).map(|s| format!("localhost:{} · {}", s.port, s.process)).collect();
-                (!servers.is_empty()).then(|| v_flex().children(servers.into_iter().map(line)).into_any_element())
+                let servers: Vec<(String, String)> =
+                    this.servers.iter().filter(|s| s.thread == Some(this.id)).map(|s| (format!("localhost:{}", s.port), s.process.clone())).collect();
+                (!servers.is_empty()).then(|| {
+                    v_flex().children(servers.into_iter().map(|(at, process)| prop(Lucide::Globe, at, &theme).child(note(process, &theme)))).into_any_element()
+                })
             }
-            DetailItem::Automations => (!automations.is_empty()).then(|| v_flex().children(automations.iter().cloned().map(line)).into_any_element()),
+            DetailItem::Automations => (!automations.is_empty())
+                .then(|| v_flex().children(automations.iter().map(|name| prop(Lucide::CalendarClock, name.clone(), &theme))).into_any_element()),
             DetailItem::Lineage => {
-                let mut list = v_flex().gap_0p5();
+                let mut list = v_flex();
                 let mut any = false;
                 for r in related.iter().filter(|r| r.relation != Relation::SideChat) {
                     any = true;
-                    list = list.child(link_row(("lineage", r.thread.0), r.relation.label(), &r.label, r.running, &theme).on_click(open_thread(r.thread)));
+                    list = list.child(
+                        link(format!("lineage-{}", r.thread.0), Lucide::GitFork, r.label.clone(), &theme, window, cx, open_thread(r.thread))
+                            .children(running(r.running))
+                            .child(note(r.relation.label(), &theme)),
+                    );
                 }
-                for (id, title, running) in &subagents {
+                for (id, title, on) in &subagents {
                     any = true;
                     let (view, id) = (view.clone(), *id);
-                    list = list.child(link_row(("lineage-sub", id.0), "Subagent", title, *running, &theme).on_click(move |_, window, cx| {
-                        let _ = view.update(cx, |this, cx| this.open_subagent(id, window, cx));
-                    }));
+                    list = list.child(
+                        link(format!("lineage-sub-{}", id.0), IconName::Bot, title.clone(), &theme, window, cx, move |window, cx| {
+                            let _ = view.update(cx, |this, cx| this.open_subagent(id, window, cx));
+                        })
+                        .children(running(*on))
+                        .child(note("Subagent", &theme)),
+                    );
                 }
                 for agent in previous_agents(&items) {
                     any = true;
-                    list = list.child(h_flex().gap_2().text_sm().child(div().w(rems(6.)).text_xs().text_color(theme.muted_foreground).child("Earlier agent")).child(agent));
+                    list = list.child(prop(IconName::Bot, agent, &theme).child(note("Earlier agent", &theme)));
                 }
                 any.then(|| list.into_any_element())
             }
             DetailItem::SideChats => {
                 let chats: Vec<&super::linked::Related> = related.iter().filter(|r| r.relation == Relation::SideChat).collect();
                 (!chats.is_empty()).then(|| {
-                    let running = chats.iter().filter(|r| r.running).count();
                     v_flex()
-                        .gap_0p5()
-                        .child(div().text_xs().text_color(theme.muted_foreground).child(format!("{} · {running} running", chats.len())))
-                        .children(chats.iter().map(|r| link_row(("side", r.thread.0), "Side chat", &r.label, r.running, &theme).on_click(open_thread(r.thread))))
+                        .children(chats.iter().map(|r| {
+                            link(format!("side-{}", r.thread.0), Lucide::MessagesSquare, r.label.clone(), &theme, window, cx, open_thread(r.thread))
+                                .children(running(r.running))
+                        }))
                         .into_any_element()
                 })
             }
-            DetailItem::Tasks => plan_progress(&items).map(|(done, all)| line(format!("{done} of {all} steps done")).into_any_element()),
-            DetailItem::Usage => {
-                let input = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
-                Some(
-                    line(if input + usage.output_tokens == 0 && usage.cost_micros == 0 {
-                        "No usage yet".to_owned()
-                    } else {
-                        format!(
-                            "{} in · {} out{}",
-                            format::tokens(input),
-                            format::tokens(usage.output_tokens),
-                            if usage.cost_micros > 0 { format!(" · {}", format::cost(usage.cost_micros)) } else { String::new() }
-                        )
-                    })
-                    .into_any_element(),
-                )
-            }
-            DetailItem::Context => context_percent(&usage).map(|_| {
-                h_flex()
-                    .gap_2()
-                    .child(crate::ui::ContextMeter::new("details-context", usage))
-                    .child(line(format!("{} of {} tokens", format::tokens(usage.context_tokens), format::tokens(usage.context_window))))
+            DetailItem::Tasks => plan_progress(&items).map(|(done, all)| {
+                bar(done as f32 / all as f32, theme.success, format!("{done} of {all} steps done"), format!("{}%", done * 100 / all), &theme)
                     .into_any_element()
             }),
-            DetailItem::Connectors => Some(if connectors.is_empty() {
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().text_sm().text_color(theme.muted_foreground).child("No MCP servers"))
-                    .child(Button::new("details-connectors-add").xsmall().ghost().label("Add server…").on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(crate::actions::OpenSettings), cx)
-                    }))
-                    .into_any_element()
-            } else {
+            DetailItem::Usage => {
+                let input = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
+                Some(if input + usage.output_tokens == 0 && usage.cost_micros == 0 {
+                    empty("No usage yet", &theme).into_any_element()
+                } else {
+                    let mut cells = vec![("Input", format::tokens(input)), ("Output", format::tokens(usage.output_tokens))];
+                    if usage.cost_micros > 0 {
+                        cells.push(("Cost", format::cost(usage.cost_micros)));
+                    }
+                    stats(cells, &theme).into_any_element()
+                })
+            }
+            DetailItem::Context => usage.context_fill().map(|fill| {
+                let color = crate::usage::ring::Level::of(fill, false).color(&theme);
+                bar(
+                    fill,
+                    color,
+                    format!("{} of {} tokens", format::tokens(usage.context_tokens), format::tokens(usage.context_window)),
+                    format!("{}%", context_percent(&usage).unwrap_or_default()),
+                    &theme,
+                )
+                .into_any_element()
+            }),
+            DetailItem::Connectors if connectors.is_empty() => Some(empty("No MCP servers", &theme).into_any_element()),
+            DetailItem::Connectors => Some(
                 v_flex()
-                    .gap_0p5()
                     .children(connectors.iter().map(|s| {
                         let kind = match s.transport {
                             McpTransport::Stdio { .. } => "Local",
                             McpTransport::Http { .. } => "Remote",
                         };
-                        h_flex()
+                        prop(Lucide::Plug, s.name.clone(), &theme)
                             .id(SharedString::from(format!("details-mcp-{}", s.name)))
-                            .gap_2()
-                            .text_sm()
-                            .tooltip({
-                                let summary: SharedString = s.transport.summary().into();
-                                move |window, cx| gpui_kit::component::tooltip::Tooltip::new(summary.clone()).build(window, cx)
-                            })
-                            .child(Icon::new(Lucide::Plug).xsmall().text_color(theme.muted_foreground))
-                            .child(div().flex_1().min_w_0().truncate().child(s.name.clone()))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(kind))
+                            .tooltip(tooltip(s.transport.summary()))
+                            .child(note(kind, &theme))
                     }))
-                    .into_any_element()
-            }),
+                    .into_any_element(),
+            ),
             DetailItem::Outputs => (!delivered.is_empty()).then(|| {
                 v_flex()
-                    .gap_0p5()
                     .children(delivered.iter().enumerate().map(|(n, (label, attachment))| {
                         let view = view.clone();
                         let size = attachment.size;
@@ -420,80 +549,92 @@ pub(crate) fn render(this: &mut ThreadView, window: &mut Window, cx: &mut Contex
                         } else {
                             Lucide::File
                         };
-                        h_flex()
-                            .id(("details-output", n))
-                            .gap_2()
-                            .px_1()
-                            .mx_neg_1()
-                            .rounded(theme.radius)
-                            .text_sm()
-                            .cursor_default()
-                            .hover(|s| s.bg(theme.muted))
-                            .on_click(move |_, window, cx| {
-                                let _ = view.update(cx, |this, cx| this.open_attachment(attachment.clone(), window, cx));
-                            })
-                            .child(Icon::new(icon).xsmall().text_color(theme.muted_foreground))
-                            .child(div().flex_1().min_w_0().truncate().child(label.clone()))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(format::bytes(size)))
+                        link(format!("details-output-{n}"), icon, label.clone(), &theme, window, cx, move |window, cx| {
+                            let _ = view.update(cx, |this, cx| this.open_attachment(attachment.clone(), window, cx));
+                        })
+                        .child(note(format::bytes(size), &theme))
                     }))
                     .into_any_element()
             }),
             DetailItem::BackgroundTasks => (!background.is_empty()).then(|| {
                 v_flex()
-                    .gap_0p5()
                     .children(background.iter().map(|job| {
                         let (view, item, kind) = (view.clone(), job.item, job.kind);
-                        let icon = match job.kind {
-                            ToolKind::Task => Icon::new(IconName::Bot),
-                            ToolKind::Command => Icon::new(Lucide::Terminal),
-                            _ => Icon::new(Lucide::Wrench),
+                        let icon: Icon = match job.kind {
+                            ToolKind::Task => IconName::Bot.into(),
+                            ToolKind::Command => Lucide::Terminal.into(),
+                            _ => Lucide::Wrench.into(),
                         };
-                        h_flex()
-                            .id(("details-bg", item.0))
-                            .gap_2()
-                            .px_1()
-                            .mx_neg_1()
-                            .rounded(theme.radius)
-                            .text_sm()
-                            .cursor_default()
-                            .hover(|s| s.bg(theme.muted))
-                            .on_click(move |_, window, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    if kind == ToolKind::Task {
-                                        this.open_subagent(item, window, cx);
-                                    } else {
-                                        super::inspector::open(this.app.clone(), this.id, item, false, window, cx);
-                                    }
-                                });
-                            })
-                            .child(icon.xsmall().text_color(theme.muted_foreground))
-                            .child(div().flex_1().min_w_0().truncate().child(job.title.clone()))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(format::duration(now.saturating_sub(job.started_ms) / 1000 * 1000)))
+                        link(format!("details-bg-{}", item.0), icon, job.title.clone(), &theme, window, cx, move |window, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                if kind == ToolKind::Task {
+                                    this.open_subagent(item, window, cx);
+                                } else {
+                                    super::inspector::open(this.app.clone(), this.id, item, false, window, cx);
+                                }
+                            });
+                        })
+                        .child(note(format::duration(now.saturating_sub(job.started_ms) / 1000 * 1000), &theme))
                     }))
                     .into_any_element()
             }),
-            DetailItem::MachineLoad => Some(
-                line(match this.machine_load {
-                    Some(load) => format!(
-                        "Processor {} · memory {} of {} free · {} working",
-                        load.cpu_busy_permille.map(|p| format!("{}%", p / 10)).unwrap_or_else(|| "…".into()),
-                        format::bytes(load.memory_available),
-                        format::bytes(load.memory_total),
-                        load.working
-                    ),
-                    None => "Reading…".to_owned(),
-                })
+            DetailItem::MachineLoad => Some(match this.machine_load {
+                Some(load) => stats(
+                    vec![
+                        ("Processor", load.cpu_busy_permille.map(|p| format!("{}%", p / 10)).unwrap_or_else(|| "…".into())),
+                        ("Memory free", format!("{} of {}", format::bytes(load.memory_available), format::bytes(load.memory_total))),
+                        ("Working", load.working.to_string()),
+                    ],
+                    &theme,
+                )
                 .into_any_element(),
-            ),
+                None => empty("Reading…", &theme).into_any_element(),
+            }),
         };
         if let Some(body) = body {
+            let number = |n: usize| Some(div().child(n.to_string()).into_any_element());
             let count = match item {
-                DetailItem::Connectors => Some(connectors.len()).filter(|n| *n > 0),
-                DetailItem::Outputs => Some(delivered.len()),
-                DetailItem::BackgroundTasks => Some(background.len()),
+                DetailItem::Connectors if !connectors.is_empty() => number(connectors.len()),
+                DetailItem::Outputs => number(delivered.len()),
+                DetailItem::BackgroundTasks => number(background.len()),
+                DetailItem::SideChats => number(related.iter().filter(|r| r.relation == Relation::SideChat).count()),
+                // How many files and lines, on the heading; code, tests and
+                // docs on hover.
+                DetailItem::Changes if files > 0 => Some(
+                    h_flex()
+                        .id("details-changes-summary")
+                        .gap_1p5()
+                        .tooltip(tooltip(crate::review::breakdown_text(&changes)))
+                        .child(files.to_string())
+                        .child(div().text_color(theme.success).child(format!("+{additions}")))
+                        .child(div().text_color(theme.danger).child(format!("−{deletions}")))
+                        .into_any_element(),
+                ),
                 _ => None,
             };
-            rows.push(row(item, view.clone(), this.details_folded.contains(&item), count, &theme, body, window, cx));
+            // A command that belongs to the whole item sits on its heading.
+            let action = match item {
+                DetailItem::Changes if files > 0 => Some(
+                    Button::new("details-review")
+                        .xsmall()
+                        .ghost()
+                        .icon(Lucide::FileDiff)
+                        .label("Review")
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::ToggleReview), cx))
+                        .into_any_element(),
+                ),
+                DetailItem::Connectors => Some(
+                    Button::new("details-connectors-add")
+                        .xsmall()
+                        .ghost()
+                        .icon(if connectors.is_empty() { IconName::Plus } else { IconName::Settings })
+                        .label(if connectors.is_empty() { "Add…" } else { "Manage" })
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenSettings), cx))
+                        .into_any_element(),
+                ),
+                _ => None,
+            };
+            rows.push(row(item, view.clone(), this.details_folded.contains(&item), count, action, &theme, body, window, cx));
         }
     }
     // The header already names the thread: the items start at once, set
@@ -502,7 +643,7 @@ pub(crate) fn render(this: &mut ThreadView, window: &mut Window, cx: &mut Contex
         .gap_4()
         .children(rows)
         .child(
-            div().child(
+            h_flex().child(
                 Button::new("details-customize")
                     .xsmall()
                     .ghost()
@@ -513,21 +654,6 @@ pub(crate) fn render(this: &mut ThreadView, window: &mut Window, cx: &mut Contex
             ),
         )
         .into_any_element()
-}
-
-fn link_row(id: impl Into<ElementId>, kind: &str, title: &str, running: bool, theme: &gpui_kit::component::Theme) -> Stateful<Div> {
-    h_flex()
-        .id(id)
-        .gap_2()
-        .px_1()
-        .mx_neg_1()
-        .rounded(theme.radius)
-        .text_sm()
-        .cursor_default()
-        .hover(|s| s.bg(theme.muted))
-        .child(div().flex_none().w(rems(6.)).text_xs().text_color(theme.muted_foreground).child(kind.to_owned()))
-        .child(div().flex_1().min_w_0().truncate().child(title.to_owned()))
-        .when(running, |el| el.child(Icon::new(IconName::LoaderCircle).xsmall().text_color(theme.muted_foreground)))
 }
 
 /// The Changes surface: the files changed in the thread's folder.
