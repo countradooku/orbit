@@ -145,7 +145,7 @@ impl Status {
 /// the check said.
 pub(super) fn status_detail(status: Status, info: Option<&ProviderInfo>) -> Option<String> {
     match status {
-        Status::Off => Some("Not offered in the model picker. Switch it on to use it.".into()),
+        Status::Off => Some("Not offered in the model picker.".into()),
         Status::Checking => None,
         Status::Ready => {
             let info = info?;
@@ -496,9 +496,7 @@ fn builtin_environment(kind: ProviderKind, dim: bool) -> SettingItem {
         });
         let editor = env_editor(kind.id().to_owned(), read, write, window, cx);
         bare(
-            "One NAME=value per line, added to the agent’s environment: a proxy or an API base URL, say. Stored in plain \
-             text in Orbit’s data folder; keep keys in Secret variables, or write a 1Password reference (op://vault/item/field), \
-             read when the agent starts."
+            "One NAME=value per line, such as a proxy or an API base URL. Stored in plain text: keep keys in Secret variables, or use a 1Password reference (op://vault/item/field)."
                 .into(),
             editor,
             cx,
@@ -602,19 +600,12 @@ fn instance_program(app: &Entity<AppState>, card: &AgentCard, dim: bool) -> Sett
             .child(field("Program", Some(program_help), binary, cx))
             .child(field(
                 "Arguments",
-                Some("Separated by spaces; quote one that holds spaces. Orbit adds nothing of its own to an ACP agent’s.".into()),
+                Some("Separated by spaces; quote one that holds spaces.".into()),
                 args,
                 cx,
             ))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(match origin_note {
-                        Some(note) => format!("ID {id}. {note}"),
-                        None => format!("ID {id}, which threads that run on it remember."),
-                    }),
-            )
+            // Where a registry agent came from; an internal id is no help.
+            .when_some(origin_note, |el, note| el.child(div().text_xs().text_color(theme.muted_foreground).child(note)))
             .into_any_element()
     });
     fold(&card.instance.id, "Program", dim, summary, body).keywords(["binary", "path", "arguments", "args", "name", "command"])
@@ -641,9 +632,7 @@ fn instance_environment(id: &str, dim: bool) -> SettingItem {
         });
         let editor = env_editor(key.clone(), read.clone(), write, window, cx);
         bare(
-            "One NAME=value per line, added to this agent’s environment after the runtime’s own. Stored in plain text in \
-             Orbit’s data folder; keep keys in Secret variables, or write a 1Password reference (op://vault/item/field), \
-             read when the agent starts."
+            "One NAME=value per line, added after the runtime’s own. Stored in plain text: keep keys in Secret variables, or use a 1Password reference (op://vault/item/field)."
                 .into(),
             editor,
             cx,
@@ -700,7 +689,7 @@ fn secrets(app: &Entity<AppState>, id: &str, name: &str, dim: bool) -> SettingIt
             _ => "in the system keychain",
         };
         let editor = providers::secrets_editor(&app, id.clone(), name.clone(), cx);
-        bare(format!("API keys and tokens the agent gets as environment variables, kept {kept}, never in the settings."), editor, cx)
+        bare(format!("API keys and tokens given to the agent as environment variables, kept {kept}."), editor, cx)
             .into_any_element()
     });
     fold(&key, "Secret variables", dim, summary, body).keywords(["secret", "api key", "token", "keychain", "env"])
@@ -753,8 +742,7 @@ fn compaction(card: &AgentCard, dim: bool) -> SettingItem {
             window,
             cx,
         );
-        let help = "Tokens of context before Claude Code compacts the conversation by itself: 100k to 1m (300000, 300k). \
-                    Empty keeps Claude Code’s default. Sessions started from now on use it."
+        let help = "Tokens of context before Claude Code compacts by itself, from 100k to 1m (300000, 300k). Empty keeps its default. Applies to new sessions."
             .to_owned();
         field("Auto-compact after", Some(help), input, cx).into_any_element()
     });
@@ -772,8 +760,7 @@ fn models(app: &Entity<AppState>, id: &str, dim: bool) -> SettingItem {
         let options = RenderOptions::new(Axis::Vertical, false);
         let editor = providers::custom_models_editor(&app, id.clone(), &options, window, cx);
         bare(
-            "One model per line, for models the agent accepts but doesn’t list: its ID, then optionally | a name | what can be set \
-             (effort=low/medium*/high, fast, thinking, context=200k). They join the model picker with those controls."
+            "One model per line, for models the agent accepts but doesn’t list: ID | name | options (effort=low/medium*/high, fast, thinking, context=200k)."
                 .into(),
             editor,
             cx,

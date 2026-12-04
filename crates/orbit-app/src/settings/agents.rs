@@ -20,7 +20,7 @@ pub(super) fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
     };
     let groups: Vec<SettingGroup> = list.into_iter().map(|card| cards::group(app, card, cx)).collect();
     SettingPage::new(nav::AGENTS)
-        .description("The agent CLIs Orbit runs. Each one switched on is offered in the model picker.")
+        .description("Agents switched on here are offered in the model picker.")
         .resettable(false)
         .groups(groups)
         .group(super::agent_prefs::models_group(app, cx))
@@ -49,7 +49,7 @@ fn more_group(app: &Entity<AppState>, missing: Vec<String>) -> SettingGroup {
                     .on_click(move |_, window, cx| super::providers::open_registry(app.clone(), window, cx))
             }),
         )
-        .description("Agents that speak the Agent Client Protocol, listed at agentclientprotocol.com, added with one click.")
+        .description("Agents from the Agent Client Protocol registry, added with one click.")
         .keywords(["acp", "registry", "agent", "add", "install", "goose"]),
         SettingItem::new(
             "Custom agent",
@@ -81,8 +81,7 @@ fn more_group(app: &Entity<AppState>, missing: Vec<String>) -> SettingGroup {
             ),
         )
         .description(
-            "Asks npm and the ACP registry about once an hour whether your agents have newer versions. \
-             Off, Orbit asks only when you click Check again.",
+            "Asks npm and the ACP registry about once an hour. Off, only Check again asks.",
         )
         .keywords(["update", "version", "automatic", "npm", "registry", "network", "offline", "privacy"]),
     )
@@ -104,7 +103,7 @@ fn more_group(app: &Entity<AppState>, missing: Vec<String>) -> SettingGroup {
                     })
             }),
         )
-        .description("Orbit checks each agent and its account when it starts. Check again does it now, and looks for new versions too.")
+        .description("Checks each agent, its account and its version now. Orbit also checks when it starts.")
         .keywords(["refresh", "probe", "status", "update", "version"]),
     )
     .item(
@@ -123,8 +122,7 @@ fn more_group(app: &Entity<AppState>, missing: Vec<String>) -> SettingGroup {
             }),
         )
         .description(
-            "Updates every agent with a newer version. Registry agents move to the new version at once; \
-             the others' updaters run one after another, each in a terminal you can watch from its card.",
+            "Updates every agent that has a newer version, one after another. Each card shows its progress.",
         )
         .keywords(["update", "upgrade", "all", "version", "npm", "registry"]),
     )

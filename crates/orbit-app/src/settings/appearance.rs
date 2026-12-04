@@ -143,7 +143,7 @@ fn text_section() -> SettingGroup {
     SettingGroup::new().title("Text").items([
         SettingItem::new("Interface", font_field(Role::Interface, "Interface font"))
             .description(format!(
-                "The font of menus, lists and messages, and the size of everything: text, spacing and controls zoom together. {m}+= and {m}+- zoom too; {m}+0 resets."
+                "The font of menus, lists and messages. Size zooms text, spacing and controls together ({m}+= and {m}+-; {m}+0 resets)."
             ))
             .keywords(["font", "family", "zoom", "font size", "scale", "interface size", "typeface"]),
         SettingItem::new("Code", font_field(Role::Code, "Code font"))

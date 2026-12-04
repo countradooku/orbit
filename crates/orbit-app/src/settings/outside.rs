@@ -303,8 +303,7 @@ fn feed(cx: &mut App) -> AnyElement {
 pub(super) fn page() -> SettingPage {
     SettingPage::new(PAGE_TITLE)
         .description(
-            "Other agents (Claude Code or Codex in a terminal, any MCP client) drive this host through `orbit mcp`. \
-             Signed in, each one is held to its level; sign-ins last 30 days.",
+            "Other agents, such as Claude Code in a terminal or any MCP client, can drive this host within their level. Sign-ins last 30 days.",
         )
         .resettable(false)
         .groups([
@@ -321,8 +320,7 @@ pub(super) fn page() -> SettingPage {
             SettingGroup::new().title("Milestone feed").item(
                 SettingItem::new("Latest", SettingField::render(|_, _, cx| feed(cx)))
                     .description(
-                        "The host keeps its latest 1,000 milestones for agents to poll (`orbit events list`) or have \
-                         posted to a webhook (`orbit events subscribe`, leases up to an hour).",
+                        "The host keeps its latest 1,000 milestones for agents to read or receive by webhook.",
                     )
                     .keywords(["events", "webhook", "subscribe", "feed", "milestones"]),
             ),

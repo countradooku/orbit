@@ -42,16 +42,16 @@ pub(super) fn items() -> Vec<SettingItem> {
             "Open subagents and linked threads",
             choice(&SideThreadTarget::ALL, SideThreadTarget::label, |p| p.side_thread_target, |p, v| p.side_thread_target = v),
         )
-        .description("A subagent's transcript, a side chat, a fork or a thread the agent started: as a tab of the right panel beside the thread, or in its place.")
+        .description("Where a subagent, side chat or fork opens: in the right panel or in place of the thread.")
         .keywords(["side panel", "main view", "subagent", "linked thread", "fork", "open"]),
         SettingItem::new(
             "Screen reader announcements",
             choice(&Announcements::ALL, Announcements::label, |p| p.announcements, |p, v| p.announcements = v),
         )
-        .description("What a screen reader says about the thread you are in: its status (working, needs you, finished), each reply as it finishes, or also each step of the agent's work.")
+        .description("What a screen reader announces in the current thread.")
         .keywords(["accessibility", "voiceover", "narrator", "orca", "screen reader", "announce", "live region"]),
         SettingItem::new("Thread details", SettingField::render(|_, _, cx| details_list(cx)))
-            .description("What the details card in the right panel shows (Mod+Alt+D), in this order. Drag a row by its handle, or right-click it, to move it.")
+            .description("What the details card in the right panel shows, in order. Drag a row by its handle to move it.")
             .keywords(["details", "card", "lineage", "side chats", "usage", "context", "machine load", "order"]),
     ]
 }

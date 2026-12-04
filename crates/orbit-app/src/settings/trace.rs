@@ -139,7 +139,7 @@ fn render(cx: &App) -> AnyElement {
 pub(super) fn group() -> SettingGroup {
     SettingGroup::new()
         .title("Trace diagnostics")
-        .description("What went wrong and what was slow, from the engine’s own spans (one per finished turn) and warnings, kept in memory since it started. `orbit trace summary` prints the same.")
+        .description("What went wrong and what was slow since the engine started.")
         .item(
             SettingItem::new(
                 "Summary",

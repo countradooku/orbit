@@ -55,7 +55,7 @@ pub(super) fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
                 }),
             )
             .description(
-                "Threads without a project work in a scratch folder in Orbit’s data folder. A deleted thread’s folder is kept, in case it held something; this removes those. A thread’s menu can turn its folder into a project.",
+                "Folders left by deleted threads that had no project, kept in case they held something.",
             )
             .keywords(["scratch", "cleanup", "disk", "no project", "folders"]),
         ),
@@ -132,7 +132,7 @@ fn cleanup(app: Entity<AppState>) -> SettingGroup {
     let defaults = StorageCleanup::default();
     SettingGroup::new()
         .title("Storage cleanup")
-        .description("Files Orbit deletes once they are old enough; it checks every few hours. 0 keeps them.")
+        .description("Old files Orbit deletes by itself, checked every few hours. 0 keeps them.")
         .items([
             SettingItem::new(
                 "Delete logs after",
@@ -155,7 +155,7 @@ fn cleanup(app: Entity<AppState>) -> SettingGroup {
                 )
                 .default_value(f64::from(defaults.browser_artifacts_days)),
             )
-            .description("Days before cached files of the preview browser are deleted. Its sign-ins and site data stay; nothing is deleted while the preview is open.")
+            .description("Days before the preview browser’s cached files are deleted. Sign-ins and site data stay.")
             .managed("storage.browser_artifacts_days")
             .keywords(["browser", "cache", "preview", "artifacts", "chrome", "disk", "cleanup"]),
             SettingItem::new(
@@ -194,7 +194,7 @@ fn cleanup(app: Entity<AppState>) -> SettingGroup {
                     }))
                 }),
             )
-            .description("When checkpoint pruning, worktree cleanup and storage cleanup last ran, by themselves or from here, and what they removed.")
+            .description("When each cleanup last ran and what it removed.")
             .keywords(["stats", "history", "last run", "maintenance"]),
         ])
 }
@@ -237,7 +237,7 @@ fn checkpoints(app: Entity<AppState>) -> SettingGroup {
             .default_value(f64::from(MaintenanceSettings::default().prune_checkpoints_days)),
         )
         .description(
-            "Days after a thread is settled or archived before its turn checkpoints are pruned. Its first checkpoint and the newest ones stay, so the thread’s whole diff still opens; undoing older turns no longer can. 0 never prunes.",
+            "Days after a thread settles or is archived before its older checkpoints are pruned. Its whole diff still opens, but older turns can’t be undone. 0 never prunes.",
         )
         .managed("maintenance.prune_checkpoints_days")
         .keywords(["checkpoints", "disk", "git", "refs", "cleanup"]),
@@ -266,7 +266,7 @@ fn checkpoints(app: Entity<AppState>) -> SettingGroup {
             }),
         )
         .description(
-            "Prunes the threads due now, and removes checkpoints left behind by threads that no longer exist. Orbit also does the first part by itself every few hours.",
+            "Prunes threads that are due and removes checkpoints of deleted threads. Orbit also prunes every few hours.",
         )
         .keywords(["checkpoints", "cleanup", "disk"]),
     ])
@@ -328,14 +328,14 @@ fn worktrees(app: Entity<AppState>) -> SettingGroup {
     SettingGroup::new()
         .title("Worktree cleanup")
         .description(
-            "When Orbit removes a thread’s worktree by itself. Its branch stays if it has commits the base branch doesn’t, and the thread makes the folder again on its next message.",
+            "When Orbit removes a thread’s worktree by itself. A branch with unmerged commits stays, and the next message recreates the folder.",
         )
         .items([
             SettingItem::new(
                 "With its thread",
                 switch(|s| s.maintenance.worktrees.with_thread, |s, v| s.maintenance.worktrees.with_thread = v, defaults.with_thread),
             )
-            .description("Archiving or deleting a thread removes its worktree, unless another thread works in it or it has uncommitted changes. The delete dialog can remove one with changes too.")
+            .description("Archiving or deleting a thread removes its worktree, unless another thread uses it or it has uncommitted changes.")
             .managed("maintenance.worktrees.with_thread")
             .keywords(["archive", "delete", "cleanup", "disk"]),
             SettingItem::new(
@@ -397,7 +397,7 @@ fn worktrees(app: Entity<AppState>) -> SettingGroup {
                 ),
             )
             .description(
-                "What spares a worktree from every rule above. Uncommitted changes: edited and new files, not ignored ones like .env or build output. Any local files: ignored files too, except node_modules. Edited tracked files: only edits to files in the repository.",
+                "Which changes keep a worktree from every rule above. Any local files includes ignored files, except node_modules.",
             )
             .keywords(["keep", "uncommitted", "ignored", "local changes", "safety"]),
             SettingItem::new(
@@ -405,7 +405,7 @@ fn worktrees(app: Entity<AppState>) -> SettingGroup {
                 super::threads::switch(&app, |p| p.worktrees.scratch, |p, v| p.worktrees.scratch = v, false),
             )
             .description(
-                "The inactive and settled rules also remove the folders of threads without a project. Never one holding a git repository. Their files aren’t in git, so they can’t be brought back.",
+                "The rules above also remove folders of threads without a project, never one holding a git repository. Their files can’t be brought back.",
             )
             .keywords(["scratch", "no project", "cleanup", "disk"]),
             crate::project::worktrees::preview_item(app).keywords(["clean up now", "worktrees", "disk", "preview"]),
@@ -428,7 +428,7 @@ fn diagnostics(app: Entity<AppState>, cx: &App) -> SettingGroup {
                     .on_click(move |_, window, cx| crate::diagnostics::processes::open(app.clone(), window, cx))
             }),
         )
-        .description("The engine, the agents it started, their tools and the terminals’ shells, with CPU and memory and their recent history. Any of them but the engine can be interrupted, terminated or killed.")
+        .description("The engine, its agents, their tools and the terminals’ shells, with CPU and memory. Any but the engine can be stopped.")
         .keywords(["process", "cpu", "memory", "kill", "signal", "tree", "resources", "task manager"]),
         SettingItem::new(
             "Open the log",
@@ -455,7 +455,7 @@ fn diagnostics(app: Entity<AppState>, cx: &App) -> SettingGroup {
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::diagnostics::CollectDiagnostics), cx))
             }),
         )
-        .description("A zip of the logs, crash reports and versions, with tokens and other secrets taken out and your home folder shortened to ~. Saved where you choose; nothing is uploaded.")
+        .description("A zip of logs, crash reports and versions with secrets removed. Saved where you choose; nothing is uploaded.")
         .keywords(["logs", "bug report", "support", "zip", "crash"]),
         SettingItem::new("Log files", reveal_button("reveal-logs", logs))
             .description("This app’s log. Past 2 MB it starts a new file, keeping one older one.")
