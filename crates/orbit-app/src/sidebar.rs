@@ -137,19 +137,37 @@ enum Entry {
 }
 
 impl Entry {
-    /// Row height in rems; the virtual list needs every height up front.
+    /// Row height in rems, with the gap that sets rows apart; the virtual
+    /// list needs every height up front.
     fn height(&self) -> f32 {
         match self {
-            Entry::Section { .. } | Entry::Project { .. } | Entry::Draft => 2.0,
-            Entry::Thread { compact: true, .. } => 2.0,
+            Entry::Section { .. } | Entry::Project { .. } => 2.0,
+            Entry::Draft | Entry::Thread { compact: true, .. } => ONE_LINE_ROW + CARD_GAP,
             Entry::Thread { compact: false, lines, tall, .. } => card_height(*lines, *tall),
         }
     }
+
+    /// Rows drawn as cards: each keeps [`CARD_GAP`] from its neighbours.
+    fn is_card(&self) -> bool {
+        matches!(self, Entry::Thread { .. } | Entry::Draft)
+    }
 }
 
-/// A thread card's height in rems: a line is 1.25, the padding 1.
+/// A line of a card in rems (`text_sm`'s line height), and the gap between
+/// a card's lines (`gap_1`).
+const CARD_LINE: f32 = 1.25;
+const CARD_LINE_GAP: f32 = 0.25;
+/// A card's padding above and below its lines (`py_1`).
+const CARD_PAD: f32 = 0.25;
+/// A one-line row (a shelf's compact row, the unsent draft), without its gap.
+const ONE_LINE_ROW: f32 = 1.75;
+
+/// A thread card's height in rems, its gap included: every card of a layout
+/// is as tall as its lines, whatever they hold, so the list keeps one
+/// rhythm. A wrapping title takes one more line.
 fn card_height(lines: u8, tall: bool) -> f32 {
-    1.0 + 1.25 * f32::from(lines.max(1)) + if tall { 1.0 } else { 0.0 }
+    let lines = f32::from(lines.max(1)) + if tall { 1.0 } else { 0.0 };
+    2.0 * CARD_PAD + CARD_LINE * lines + CARD_LINE_GAP * (lines - 1.0) + CARD_GAP
 }
 
 /// Where a thread sorts in the sidebar: pinned threads as arranged, then
@@ -403,8 +421,9 @@ fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &g
             (tn!("sidebar.status.background_agents", n), muted)
         }
         _ if thread.unread => (t!("sidebar.status.new_result").into(), strong),
-        // The project has a line of its own; at rest the row names the agent.
-        _ => (ui::model_label(&thread.config, &state.providers), muted),
+        // At rest there is nothing to say: the model is named in the
+        // thread's header, not repeated on every idle row.
+        _ => (String::new(), muted),
     }
 }
 
@@ -489,8 +508,10 @@ fn row_key_hash(key: RowKey) -> u64 {
     hasher.finish() >> 8
 }
 
-/// Space between thread cards, in rems (taken from each card's slot).
-const CARD_GAP: f32 = 0.25;
+/// Space between thread cards, in rems (`gap_2`, taken half above and half
+/// below each card's slot): wide enough that a card's lines read as one
+/// unit and not as the footer of the card above.
+const CARD_GAP: f32 = 0.5;
 
 /// Rows chosen for a bulk action.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1633,7 +1654,8 @@ impl Sidebar {
         let state = self.app.read(cx).state();
         let Some(thread) = state.threads.get(&id) else { return div().into_any_element() };
         let (status, color) = status_line(thread, state, theme, now_ms());
-        // At rest the status line names the model already.
+        // The details name the model; a status that says the same is left out
+        // of them (at rest there is no status, so the model shows there).
         let size = thread.workspace.worktree.as_ref().and_then(|p| self.worktree_sizes.get(p)).map(|(bytes, _)| *bytes);
         let details: Vec<_> = peek_details(thread, state, size).into_iter().filter(|(_, text, _)| *text != status).collect();
         let latest = state.timeline(id).and_then(|timeline| {
@@ -1685,13 +1707,15 @@ impl Sidebar {
                     .child(div().flex_1().min_w_0().line_clamp(2).text_sm().font_weight(FontWeight::SEMIBOLD).child(display_title(thread).to_owned())),
             )
             // On the peek's surface the strong color is the popover's.
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(if color == theme.muted_foreground { color } else { theme.foreground })
-                    .line_clamp(2)
-                    .child(status),
-            )
+            .when(!status.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(if color == theme.muted_foreground { color } else { theme.foreground })
+                        .line_clamp(2)
+                        .child(status),
+                )
+            })
             // Where it works and what it is linked to.
             .when(!details.is_empty(), |el| {
                 el.child(v_flex().gap_0p5().text_xs().text_color(theme.muted_foreground).children(details.into_iter().map(
@@ -1761,13 +1785,13 @@ impl Sidebar {
         let handle = self.row_focus[key].clone();
         let app = self.app.clone();
         ui::focusable_row(h_flex().id("home-draft"), &handle, open.clone(), theme)
-            .h(rems(2.0 - CARD_GAP))
-            .px_2p5()
+            .h(rems(ONE_LINE_ROW))
+            .px_2()
             .gap_2()
-            .rounded(theme.radius_lg)
+            .rounded(theme.radius)
             .text_sm()
             .cursor_default()
-            .hover(|s| s.bg(theme.sidebar_accent.opacity(0.55)))
+            .hover(|s| s.bg(crate::theme::sidebar_hover(theme)))
             .on_click(move |_, window, cx| open(window, cx))
             .child(Icon::new(Lucide::Pencil).xsmall().text_color(theme.muted_foreground))
             .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(t!("sidebar.unsent_draft")))
@@ -1863,7 +1887,7 @@ impl Sidebar {
         let mut out = Vec::with_capacity(range.len());
         for ix in range {
             let Some(entry) = self.entries.get(ix).cloned() else { continue };
-            let card = matches!(entry, Entry::Thread { .. });
+            let card = entry.is_card();
             let key = entry.key();
             let el: AnyElement = match entry {
                 Entry::Section { section, count, open } => {
@@ -2292,8 +2316,15 @@ impl Sidebar {
                         let mut drawn = Vec::with_capacity(lines.len());
                         for line in lines {
                             let has_title = line.iter().any(|t| t.item == RowItem::Title);
-                            let mut row_line = h_flex().gap_1p5().min_w_0();
-                            row_line = if has_title { row_line } else { row_line.text_xs().text_color(theme.muted_foreground) };
+                            // Every line keeps its height when what it holds
+                            // is empty (an idle thread's status), so titles
+                            // sit at the same place on every card.
+                            let mut row_line = h_flex().gap_1p5().min_w_0().flex_none();
+                            row_line = if has_title {
+                                row_line.min_h(rems(CARD_LINE))
+                            } else {
+                                row_line.h(rems(CARD_LINE)).text_xs().text_color(theme.muted_foreground)
+                            };
                             for token in line {
                                 let compact_form = token.form == Some(RowForm::Compact);
                                 let el: Option<AnyElement> = match token.item {
@@ -2344,7 +2375,13 @@ impl Sidebar {
                                             .child(div().flex_1().min_w_0().truncate().text_color(status_color).child(status.clone()))
                                             .when(thread.woke, |el| {
                                                 el.child(
-                                                    div().px_1().rounded_sm().bg(theme.primary.opacity(0.15)).text_color(theme.primary).child("Woke"),
+                                                    div()
+                                                        .flex_none()
+                                                        .px_1()
+                                                        .rounded(theme.radius * 0.5)
+                                                        .bg(theme.primary.opacity(0.15))
+                                                        .text_color(theme.primary)
+                                                        .child(t!("sidebar.status.woken")),
                                                 )
                                             })
                                             .into_any_element(),
@@ -2370,7 +2407,7 @@ impl Sidebar {
                             }
                             drawn.push(row_line);
                         }
-                        base.child(v_flex().flex_1().min_w_0().gap_1().children(drawn))
+                        base.py(rems(CARD_PAD)).items_start().child(v_flex().flex_1().min_w_0().gap_1().children(drawn))
                     };
                     let row = row.into_any_element();
                     if compact || self.drag.is_some() || self.sweep.is_some() {
@@ -3004,8 +3041,11 @@ mod tests {
         lifecycle.note_return(a, 50);
         assert_eq!(super::returned_at(&thread(a, 10), &lifecycle), 50);
         assert_eq!(super::returned_at(&thread(b, 20), &lifecycle), 20, "never back: when it was made");
-        assert_eq!(super::card_height(3, false), 4.75);
-        assert_eq!(super::card_height(2, true), 4.5);
+        // Two lines: 4px padding above and below, 2 × 20px, a 4px gap, and
+        // 8px to the next card; a wrapping title adds a line.
+        assert_eq!(super::card_height(2, false), 3.75);
+        assert_eq!(super::card_height(2, true), 5.25);
+        assert_eq!(super::card_height(3, false), 5.25);
     }
 
     #[test]

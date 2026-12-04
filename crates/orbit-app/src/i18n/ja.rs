@@ -96,6 +96,7 @@ pub const TABLE: &[(&str, &str)] = &[
     ("sidebar.status.background_agents.one", "バックグラウンドのエージェント {count} 件が作業中"),
     ("sidebar.status.background_agents.other", "バックグラウンドのエージェント {count} 件が作業中"),
     ("sidebar.status.new_result", "新しい結果"),
+    ("sidebar.status.woken", "再開"),
     ("sidebar.search_threads", "スレッドを検索"),
     ("sidebar.find_a_project", "プロジェクトを探す"),
     ("sidebar.reply", "返信…"),

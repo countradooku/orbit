@@ -98,6 +98,7 @@ pub const TABLE: &[(&str, &str)] = &[
     ("sidebar.status.background_agents.one", "{count} background agent working"),
     ("sidebar.status.background_agents.other", "{count} background agents working"),
     ("sidebar.status.new_result", "New result"),
+    ("sidebar.status.woken", "Woken"),
     ("sidebar.search_threads", "Search threads"),
     ("sidebar.find_a_project", "Find a project"),
     ("sidebar.reply", "Reply…"),
