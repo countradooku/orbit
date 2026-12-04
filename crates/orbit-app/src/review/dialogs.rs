@@ -225,7 +225,7 @@ fn open_restore_dialog(app: Entity<AppState>, thread: ThreadId, turn: u32, files
             h_flex()
                 .gap_2()
                 .text_sm()
-                .child(div().w(px(12.)).text_color(theme.muted_foreground).child(super::model::kind_letter(f.kind)))
+                .child(div().w(rems(0.75)).text_color(theme.muted_foreground).child(super::model::kind_letter(f.kind)))
                 .child(div().flex_1().min_w_0().truncate().child(f.path().to_owned()))
                 .child(div().text_xs().text_color(theme.success).child(format!("+{}", f.additions)))
                 .child(div().text_xs().text_color(theme.danger).child(format!("−{}", f.deletions)))

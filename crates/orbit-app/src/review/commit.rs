@@ -164,7 +164,7 @@ fn dialog(app: Entity<AppState>, thread: ThreadId, context: String, status: GitS
                             window.refresh();
                         }),
                 )
-                .child(div().w(px(12.)).text_xs().text_color(theme.muted_foreground).child(letter))
+                .child(div().w(rems(0.75)).text_xs().text_color(theme.muted_foreground).child(letter))
                 .child(div().flex_1().min_w_0().truncate().font_family(theme.mono_font_family.clone()).text_xs().child(f.path.clone()))
                 .when(f.additions > 0, |el| el.child(div().text_xs().text_color(theme.success).child(format!("+{}", f.additions))))
                 .when(f.deletions > 0, |el| el.child(div().text_xs().text_color(theme.danger).child(format!("−{}", f.deletions))))
