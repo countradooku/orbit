@@ -67,7 +67,7 @@ pub fn render(tex: &str, mode: Mode, size: f32, color: Rgb) -> Result<Formula, S
     let font = font()?;
     let source = normalize(tex);
     if source.is_empty() {
-        return Err("Empty formula".into());
+        return Err("The formula is empty.".into());
     }
     let ast = latex_rust::parse(&source).map_err(|e| e.to_string())?;
     let style = match mode {

@@ -56,6 +56,12 @@ impl Source {
         }
     }
 
+    /// Whether Save as can write the picture: its bytes are here (drawn,
+    /// an attachment, a data address, a file), not only on the web.
+    fn saveable(&self) -> bool {
+        !matches!(self, Source::Uri(uri) if !uri.starts_with("data:"))
+    }
+
     /// What "Copy path" copies: the file's path or the address.
     fn location(&self) -> Option<String> {
         match self {
@@ -126,8 +132,38 @@ pub(crate) fn reply_media(source: &str, root: Option<&std::path::Path>) -> Vec<(
     out
 }
 
-/// An image, audio or video in a reply, on its line.
+/// The widest a reply's picture or video is drawn.
+const MEDIA_WIDTH: f32 = 36.;
+/// A video on a line of text: the line measures it at its natural size, so
+/// it gets one.
+const INLINE_VIDEO_WIDTH: f32 = 24.;
+
+/// An image, audio or video in a reply, on a line of text.
 pub(crate) fn reply_image(reply: &Reply, id: &str, src: &str, alt: &str, window: &mut Window, cx: &mut App) -> AnyElement {
+    reply_media_element(reply, id, src, alt, false, window, cx)
+}
+
+/// An image, audio or video on its own line of a reply: a video takes the
+/// reply's width, up to the widest a picture is drawn.
+pub(crate) fn reply_media_block(reply: &Reply, id: &str, src: &str, alt: &str, window: &mut Window, cx: &mut App) -> AnyElement {
+    reply_media_element(reply, id, src, alt, true, window, cx)
+}
+
+/// A media failure or stand-in, shaped like the reply's audio chip: an icon,
+/// the name, and what happened to it.
+fn media_chip(icon: Lucide, name: &str, note: Option<&'static str>, theme: &gpui_kit::component::Theme) -> Div {
+    h_flex()
+        .gap_1p5()
+        .h_7()
+        .px_2()
+        .bg(theme.muted)
+        .text_sm()
+        .child(Icon::new(icon).xsmall().text_color(theme.muted_foreground))
+        .child(div().min_w_0().max_w(rems(22.)).truncate().child(name.to_owned()))
+        .when_some(note, |el, note| el.child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(note)))
+}
+
+fn reply_media_element(reply: &Reply, id: &str, src: &str, alt: &str, block: bool, window: &mut Window, cx: &mut App) -> AnyElement {
     let theme = cx.theme().clone();
     let root = reply.weak.upgrade().and_then(|v| v.read(cx).root.clone());
     let kind = media_kind(src).unwrap_or(MediaKind::Image);
@@ -155,56 +191,36 @@ pub(crate) fn reply_image(reply: &Reply, id: &str, src: &str, alt: &str, window:
         && let Some(address) = resolve(src, root.as_deref()).video_address()
     {
         let spec = crate::video::VideoSpec::new(address, name);
-        return crate::video::InlineVideo::new(ElementId::Name(format!("{id}-video").into()), spec).into_any_element();
+        let video = crate::video::InlineVideo::new(ElementId::Name(format!("{id}-video").into()), spec);
+        return div().when(block, |el| el.w_full().max_w(rems(MEDIA_WIDTH))).when(!block, |el| el.w(rems(INLINE_VIDEO_WIDTH))).child(video).into_any_element();
     }
-    if kind == MediaKind::Video {
-        return h_flex()
-            .id(ElementId::Name(id.to_owned().into()))
-            .gap_2()
-            .my_1()
-            .px_3()
-            .h(rems(3.))
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.muted)
-            .cursor_pointer()
-            .hover(|s| s.border_color(theme.ring))
-            .on_click(open)
-            .child(Icon::new(Lucide::Video).small().text_color(theme.muted_foreground))
-            .child(div().text_sm().child(name))
-            .into_any_element();
-    }
-    let source = resolve(src, root.as_deref());
-    let tip: SharedString = name.into();
-    div()
+    // A bordered frame that opens the viewer, shared by pictures and the
+    // stand-in for a video Orbit can't play itself.
+    let frame = div()
         .id(ElementId::Name(id.to_owned().into()))
-        .my_1()
         .max_w_full()
         .overflow_hidden()
         .rounded(theme.radius)
         .border_1()
         .border_color(theme.border)
         .cursor_pointer()
+        .hover(|s| s.border_color(theme.ring))
+        .on_click(open);
+    if kind == MediaKind::Video {
+        return frame.child(media_chip(Lucide::Video, &name, None, &theme)).into_any_element();
+    }
+    let source = resolve(src, root.as_deref());
+    let tip: SharedString = name.clone().into();
+    frame
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        .on_click(open)
         .child(
             img(source.image())
-                .max_w(rems(36.))
+                .max_w(rems(MEDIA_WIDTH))
                 .max_h(rems(24.))
                 .object_fit(ObjectFit::Contain)
                 .with_fallback({
                     let theme = theme.clone();
-                    move || {
-                        h_flex()
-                            .gap_1()
-                            .p_2()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(Icon::new(Lucide::ImageOff).xsmall())
-                            .child("Couldn’t load the image")
-                            .into_any_element()
-                    }
+                    move || media_chip(Lucide::ImageOff, &name, Some("Couldn’t load"), &theme).into_any_element()
                 }),
         )
         .into_any_element()
@@ -228,6 +244,8 @@ pub(crate) fn open(items: Vec<Media>, index: usize, window: &mut Window, cx: &mu
         let ix = at.get().min(items.len() - 1);
         let media = items[ix].clone();
         let image = media.kind == MediaKind::Image;
+        // A web picture has no bytes here to save: Copy link is its way out.
+        let saveable = image && media.source.saveable();
         let many = items.len() > 1;
         let step = {
             let (at, zoom, n) = (at.clone(), zoom.clone(), items.len());
@@ -274,7 +292,7 @@ pub(crate) fn open(items: Vec<Media>, index: usize, window: &mut Window, cx: &mu
         let save_name = media.name.clone();
         dialog
             .title(media.name.clone())
-            .w(px(840.))
+            .w(window.rem_size() * 52.5)
             .child(
                 div()
                     .track_focus(&focus)
@@ -337,7 +355,7 @@ pub(crate) fn open(items: Vec<Media>, index: usize, window: &mut Window, cx: &mu
                             window.push_notification("Copied", cx);
                         }))
                     })
-                    .when(image, |el| {
+                    .when(saveable, |el| {
                         el.child(Button::new("media-save").outline().small().icon(IconName::ArrowDown).label("Save as…").on_click(move |_, window, cx| {
                             save_as(save.clone(), save_name.to_string(), window, cx)
                         }))
@@ -384,8 +402,11 @@ fn save_as(source: Source, name: String, window: &mut Window, cx: &mut App) {
                 },
             };
             let _ = cx.update(|window, cx| match result {
-                Ok(()) => window.push_notification(format!("Saved {}", path.display()), cx),
-                Err(message) => window.push_notification(gpui_kit::component::notification::Notification::error(message).title("Couldn’t save it"), cx),
+                Ok(()) => {
+                    let file = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                    window.push_notification(format!("Saved “{file}”"), cx)
+                }
+                Err(message) => window.push_notification(gpui_kit::component::notification::Notification::error(message).title("Couldn’t save the image"), cx),
             });
         })
         .detach();
@@ -434,5 +455,12 @@ mod tests {
         assert_eq!(save_name("A screenshot", &Source::Uri("https://x/a.jpeg?x=1".into())), "A screenshot.jpeg");
         assert_eq!(save_name("shot.png", &Source::Path("/a/shot.png".into())), "shot.png");
         assert_eq!(decode_base64("aGk=").as_deref(), Some(&b"hi"[..]));
+    }
+
+    #[test]
+    fn only_pictures_whose_bytes_are_here_offer_save_as() {
+        assert!(Source::Path("/a/shot.png".into()).saveable());
+        assert!(Source::Uri("data:image/png;base64,aGk=".into()).saveable());
+        assert!(!Source::Uri("https://example.com/shot.png".into()).saveable(), "a web picture offers Copy link instead");
     }
 }
