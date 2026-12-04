@@ -31,7 +31,7 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::tree::{TreeEntry, TreeEvent, TreeItem, TreeState, tree};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -619,7 +619,14 @@ impl FilesDock {
             return div().p_3().text_xs().text_color(theme.danger).child(error.clone()).into_any_element();
         }
         if !self.dirs.contains_key("") {
-            return div().p_3().text_xs().text_color(theme.muted_foreground).child("Reading the folder…").into_any_element();
+            return h_flex()
+                .p_3()
+                .gap_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(gpui_kit::component::spinner::Spinner::new().xsmall())
+                .child("Reading the folder")
+                .into_any_element();
         }
         if self.dirs.get("").is_some_and(Vec::is_empty) {
             return div().p_3().text_xs().text_color(theme.muted_foreground).child("This folder is empty.").into_any_element();
@@ -716,7 +723,7 @@ impl FilesDock {
                                 .rounded(theme.radius)
                                 .text_xs()
                                 .cursor_default()
-                                .hover(|s| s.bg(theme.muted))
+                                .hover(|s| s.bg(theme.list_hover))
                                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                                 .on_click(cx.listener(move |this, _, window, cx| this.open_memory(&file, window, cx)))
                                 .child(icon.xsmall().text_color(theme.muted_foreground))
@@ -957,32 +964,36 @@ impl Render for FilesDock {
                             .tooltip_with_action("Open file…", &QuickOpen, Some("Thread"))
                             .on_click(cx.listener(|this, _, window, cx| this.quick_open(window, cx))),
                     )
-                    .child(
-                        Button::new("files-refresh")
+                    // The less frequent panel commands share one menu, so the
+                    // header keeps two plain icons beside the folder name.
+                    .child({
+                        let view = cx.weak_entity();
+                        let refreshing = !self.loading.is_empty();
+                        Button::new("files-more")
                             .ghost()
                             .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .tooltip("Refresh files")
-                            .disabled(!self.loading.is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx))),
-                    )
-                    .child(
-                        Button::new("files-collapse")
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::ListCollapse)
-                            .tooltip("Collapse all folders")
-                            .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
-                    )
-                    .when_some(reveal, |el, root| {
-                        el.child(
-                            Button::new("files-reveal")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::FolderOpen)
-                                .tooltip(format!("Reveal in {}", editor::file_manager()))
-                                .on_click(move |_, _, cx| editor::reveal(&root, cx)),
-                        )
+                            .icon(IconName::Ellipsis)
+                            .tooltip("More")
+                            .dropdown_menu(move |menu, _, _| {
+                                let (refresh, collapse) = (view.clone(), view.clone());
+                                let mut menu = menu
+                                    .item(PopupMenuItem::new("Refresh files").icon(IconName::RefreshCw).disabled(refreshing).on_click(
+                                        move |_, _, cx| {
+                                            let _ = refresh.update(cx, |this, cx| this.refresh_now(cx));
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("Collapse all folders").icon(Lucide::ListCollapse).on_click(move |_, _, cx| {
+                                        let _ = collapse.update(cx, |this, cx| this.collapse_all(cx));
+                                    }));
+                                if let Some(root) = reveal.clone() {
+                                    menu = menu.item(
+                                        PopupMenuItem::new(format!("Reveal in {}", editor::file_manager()))
+                                            .icon(IconName::FolderOpen)
+                                            .on_click(move |_, _, cx| editor::reveal(&root, cx)),
+                                    );
+                                }
+                                menu
+                            })
                     })
                     .child(
                         Button::new("files-close")

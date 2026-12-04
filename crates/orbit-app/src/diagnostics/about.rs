@@ -98,7 +98,7 @@ pub fn open_about(window: &mut Window, cx: &mut App) {
                             }),
                     )
                     .child(
-                        Button::new("about-licences").ghost().small().label("Licences").on_click(|_, window, cx| {
+                        Button::new("about-licences").ghost().small().label("Licenses").on_click(|_, window, cx| {
                             window.close_dialog(cx);
                             super::licenses::open(window, cx);
                         }),
