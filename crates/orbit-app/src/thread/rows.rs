@@ -209,6 +209,21 @@ pub fn display_order(items: &[Item]) -> Vec<&Item> {
     ordered
 }
 
+/// Drops a notice that says exactly what the one right before it said (two
+/// restarts in a row each report the same cut-off turn): one line says it.
+fn without_repeats(ordered: Vec<&Item>) -> Vec<&Item> {
+    let mut out: Vec<&Item> = Vec::with_capacity(ordered.len());
+    for item in ordered {
+        if let (ItemBody::Notice { level, text }, Some(prev)) = (&item.body, out.last())
+            && matches!(&prev.body, ItemBody::Notice { level: l, text: t } if l == level && t == text)
+        {
+            continue;
+        }
+        out.push(item);
+    }
+    out
+}
+
 fn is_message(item: &Item, steer: bool) -> bool {
     matches!(&item.body, ItemBody::User(m) if m.steer == steer)
 }
@@ -222,7 +237,7 @@ pub fn build(items: &[Item], busy: bool, open: &HashSet<ItemId>, day: impl Fn(u6
 
 /// [`build`] with what Settings and the reader's visits change.
 pub fn build_with(items: &[Item], busy: bool, open: &HashSet<ItemId>, day: impl Fn(u64) -> i32, opts: &Options) -> Layout {
-    let ordered = visible(display_order(items), opts);
+    let ordered = without_repeats(visible(display_order(items), opts));
     let turns: Vec<&[&Item]> = ordered.chunk_by(|a, b| a.turn == b.turn).collect();
     let days: Vec<i32> = turns.iter().map(|t| day(t[0].id.created_ms())).collect();
     let several_days = days.windows(2).any(|w| w[0] != w[1]);
@@ -417,10 +432,18 @@ pub fn splice(old: &[Row], new: &[Row]) -> Option<(Range<usize>, usize)> {
 
 // ── Rendering ─────────────────────────────────────────────────────────────
 
+/// The timeline's side gutter: room at the trailing edge for the turn
+/// navigator (`minimap.rs`), mirrored at the leading edge so the column
+/// stays centered. The rows, the find bar, the loading bars and the
+/// composer under them share it, so their edges line up at any width.
+pub(crate) fn gutter<E: Styled>(el: E) -> E {
+    el.px_10()
+}
+
 /// A row centered in the reading column, `width` wide at most (Settings ›
 /// Appearance › Chat width).
 fn column(content: impl IntoElement, width: Length) -> Div {
-    h_flex().w_full().justify_center().px_4().child(div().w_full().max_w(width).child(content))
+    gutter(h_flex().w_full().justify_center()).child(div().w_full().max_w(width).child(content))
 }
 
 /// `text` with find matches painted behind it; the current one stronger.
@@ -530,6 +553,8 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
         Row::Plan(id) => {
             let Some(item) = item(*id) else { return empty() };
             let ItemBody::Plan { steps } = &item.body else { return empty() };
+            // The timeline's one card: a hairline and the large radius on the
+            // page's own background (subagents, team mail and plans alike).
             v_flex()
                 .mt_3()
                 .p_3()
@@ -537,7 +562,6 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
                 .rounded(theme.radius_lg)
                 .border_1()
                 .border_color(theme.border)
-                .bg(theme.group_box)
                 .child(
                     h_flex()
                         .gap_1p5()
@@ -771,14 +795,12 @@ pub(crate) fn team_mail(text: &str) -> Option<Vec<TeamMail>> {
 fn render_team_mail(id: ItemId, mail: &[TeamMail], theme: &gpui_kit::component::Theme) -> AnyElement {
     v_flex()
         .id(("team-mail", id.0))
-        .mt_2()
+        .mt_3()
+        .p_3()
         .gap_1p5()
-        .px_3()
-        .py_2()
-        .rounded(theme.radius)
+        .rounded(theme.radius_lg)
         .border_1()
         .border_color(theme.border)
-        .bg(theme.muted.opacity(0.35))
         .child(
             h_flex()
                 .gap_1p5()
@@ -1031,12 +1053,13 @@ pub enum ReplyStatus {
 }
 
 impl ReplyStatus {
+    /// The badge under the reply. A stopped reply has none: the turn's end,
+    /// right below it, already says "Stopped".
     fn label(self) -> Option<&'static str> {
         match self {
-            ReplyStatus::Done => None,
-            ReplyStatus::Interrupted => Some("interrupted"),
-            ReplyStatus::Failed => Some("failed"),
-            ReplyStatus::CutBySteer => Some("cut off by a steer"),
+            ReplyStatus::Done | ReplyStatus::Interrupted => None,
+            ReplyStatus::Failed => Some("Failed"),
+            ReplyStatus::CutBySteer => Some("Cut off by a steer"),
         }
     }
 }
@@ -1197,7 +1220,6 @@ fn status_badge(label: &'static str, theme: &gpui_kit::component::Theme) -> impl
         .rounded_full()
         .border_1()
         .border_color(theme.border)
-        .font_family(theme.mono_font_family.clone())
         .text_xs()
         .text_color(theme.muted_foreground)
         .child(label)
@@ -1869,16 +1891,18 @@ fn render_turn_end(
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(div().h_px().flex_1().bg(theme.border))
-                .child(parts.join(" · "))
-                .when(files > 0, |el| {
-                    el.child(
-                        h_flex()
-                            .gap_1()
-                            .child(format!("{files} file{}", if files == 1 { "" } else { "s" }))
-                            .child(div().text_color(theme.success).child(format!("+{adds}")))
-                            .child(div().text_color(theme.danger).child(format!("−{dels}"))),
-                    )
-                })
+                // One run of facts, one separator: the files continue it.
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(parts.join(" · "))
+                        .when(files > 0, |el| {
+                            el.child("·")
+                                .child(format!("{files} file{}", if files == 1 { "" } else { "s" }))
+                                .child(div().text_color(theme.success).child(format!("+{adds}")))
+                                .child(div().text_color(theme.danger).child(format!("−{dels}")))
+                        }),
+                )
                 .child(div().h_px().flex_1().bg(theme.border)),
         )
         .child(
@@ -2094,6 +2118,18 @@ Team mail, delivered by Orbit.";
         fn layout_with(&self, busy: bool, opts: &Options) -> Layout {
             build_with(&self.items, busy, &HashSet::new(), |ms| ((ms - EPOCH) / 86_400_000) as i32, opts)
         }
+    }
+
+    #[test]
+    fn a_notice_said_twice_in_a_row_shows_once() {
+        let restart = "Orbit restarted while this thread was working.";
+        let b = Builder::new().user(1, "go").tool(1, ToolKind::Command).notice(1, restart).notice(1, restart);
+        assert_eq!(kinds(&b.layout(false, &[]).rows), vec!["user", "work", "notice"]);
+        // Different words, or something between them, keep both.
+        let other = Builder::new().user(1, "go").notice(1, restart).notice(1, "Continuing it.");
+        assert_eq!(kinds(&other.layout(false, &[]).rows), vec!["user", "notice", "notice"]);
+        let apart = Builder::new().user(1, "go").notice(1, restart).tool(1, ToolKind::Command).notice(1, restart);
+        assert_eq!(kinds(&apart.layout(false, &[]).rows), vec!["user", "notice", "work", "notice"]);
     }
 
     #[test]

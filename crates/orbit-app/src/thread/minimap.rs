@@ -10,7 +10,6 @@ use std::rc::Rc;
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
 
@@ -92,11 +91,13 @@ impl Render for Minimap {
         let marks = self.marks.clone();
         v_flex()
             .id("minimap")
+            // In the timeline's trailing gutter (`rows::gutter`), clear of
+            // the rows and of the scrollbar at the edge.
             .absolute()
-            .top(px(16.))
-            .bottom(px(16.))
-            .right(px(14.))
-            .w(px(18.))
+            .top_4()
+            .bottom_4()
+            .right(rems(0.875))
+            .w(rems(1.125))
             .justify_center()
             .children(marks.iter().enumerate().map(|(ix, mark)| {
                 let is_current = Some(ix) == current;
@@ -107,13 +108,12 @@ impl Render for Minimap {
                     .id(("mark", mark.item.0))
                     .group("mark")
                     .flex_1()
-                    .min_h(px(3.))
-                    .max_h(px(14.))
+                    .min_h(rems(0.1875))
+                    .max_h(rems(0.875))
                     .w_full()
                     .flex()
                     .items_center()
                     .justify_end()
-                    .cursor_pointer()
                     .on_click(move |_, _, cx| {
                         scroller.update(cx, |s, cx| {
                             s.scroll_to_item(row, cx);
@@ -122,13 +122,12 @@ impl Render for Minimap {
                     .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                     .child(
                         div()
-                            .h(px(2.))
+                            .h_0p5()
                             .rounded_full()
-                            .w(px(if is_current { 14. } else { 8. }))
+                            .w(if is_current { rems(0.875) } else { rems(0.5) })
                             .bg(if is_current { theme.foreground } else { theme.muted_foreground.opacity(0.4) })
-                            .group_hover("mark", |s| s.w(px(14.)).bg(theme.foreground)),
+                            .group_hover("mark", |s| s.w(rems(0.875)).bg(theme.foreground)),
                     )
-                    .when(is_current, |el| el)
             }))
     }
 }

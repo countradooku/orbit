@@ -79,11 +79,8 @@ pub fn render_cache_chip(key: String, tokens: u64, cx: &mut Context<ThreadView>)
     let theme = cx.theme().clone();
     let dismiss = key.clone();
     crate::composer::Banner::new(SharedString::from(format!("thread-banner-{key}")), Icon::new(Lucide::Clock), theme.muted_foreground)
-        .title("The prompt cache has expired")
-        .detail(format!(
-            "Your next message reads the whole conversation again, about {} tokens. Compacting first makes it smaller.",
-            format::tokens(tokens)
-        ))
+        .title("Prompt cache expired")
+        .detail(format!("Your next message rereads about {} tokens. Compact first to send less.", format::tokens(tokens)))
         .action(
             h_flex()
                 .gap_1()
@@ -146,15 +143,15 @@ pub fn render(banner: &Banner, offer: Option<AnyElement>, snoozed: bool, cx: &mu
         Banner::Failed(message) if is_chatgpt_workspace_limit(message) => (
             Icon::new(Lucide::Hourglass),
             theme.warning,
-            "Your ChatGPT workspace's limit for other apps is reached".into(),
-            Some("Your workspace admin sets it. Copy a request to send them; Retry once they've raised it.".into()),
+            "Your ChatGPT workspace’s limit for other apps is reached".into(),
+            Some("Your workspace admin sets it. Copy a request to send them; Retry once they’ve raised it.".into()),
         ),
         // The error itself is in the timeline; the banner says what Retry does.
         Banner::Failed(message) => (
             Icon::new(IconName::CircleAlert),
             theme.danger,
-            format!("This turn failed: {}", message.lines().next().unwrap_or_default()),
-            Some("Retry sends your message again from the same point; this attempt stays above, folded.".into()),
+            format!("The turn failed: {}", message.lines().next().unwrap_or_default()),
+            Some("Retry sends your message again; this attempt stays in the thread.".into()),
         ),
     };
     let actions = match banner {
