@@ -91,20 +91,20 @@ pub fn open_about(window: &mut Window, cx: &mut App) {
                             .ghost()
                             .small()
                             .icon(Lucide::Keyboard)
-                            .label("Keyboard shortcuts")
+                            .label("Keyboard shortcuts…")
                             .on_click(|_, window, cx| {
                                 window.close_dialog(cx);
                                 window.dispatch_action(Box::new(crate::actions::ShowShortcuts), cx);
                             }),
                     )
                     .child(
-                        Button::new("about-licences").ghost().small().label("Licenses").on_click(|_, window, cx| {
+                        Button::new("about-licenses").ghost().small().label("Licenses…").on_click(|_, window, cx| {
                             window.close_dialog(cx);
                             super::licenses::open(window, cx);
                         }),
                     )
                     .child(
-                        Button::new("about-whats-new").ghost().small().label("What’s new").on_click(|_, window, cx| {
+                        Button::new("about-whats-new").ghost().small().label("What’s new…").on_click(|_, window, cx| {
                             window.close_dialog(cx);
                             window.dispatch_action(Box::new(crate::update::ShowWhatsNew), cx);
                         }),

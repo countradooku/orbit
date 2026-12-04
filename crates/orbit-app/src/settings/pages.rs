@@ -781,16 +781,16 @@ pub(super) fn about(cx: &App) -> SettingPage {
             SettingItem::new("Engine", static_value(engine)),
             SettingItem::new("Platform", static_value(platform)),
             SettingItem::new(
-                "Open source licences",
+                "Open source licenses",
                 SettingField::render(|_, _, _| {
-                    Button::new("about-licences")
+                    Button::new("about-licenses")
                         .outline()
                         .small()
                         .label("Show…")
                         .on_click(|_, window, cx| crate::diagnostics::licenses::open(window, cx))
                 }),
             )
-            .description("The crates Orbit is built from, with their licences and repositories.")
+            .description("The crates Orbit is built from, with their licenses and repositories.")
             .keywords(["licence", "license", "open source", "credits", "third party", "attribution"]),
             SettingItem::new("Privacy", SettingField::render(|_, _, _| div()))
                 .description(crate::diagnostics::licenses::PRIVACY)
