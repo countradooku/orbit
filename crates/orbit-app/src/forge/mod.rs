@@ -1740,7 +1740,15 @@ impl ForgeView {
         }
         let Some(info) = &self.info.value else {
             if let Some(error) = &self.info.error {
-                return Some(ui::empty_state(Icon::new(IconName::CircleAlert), "Couldn’t read the project", error.clone(), None, cx).into_any_element());
+                let retry = Button::new("forge-info-retry")
+                    .outline()
+                    .icon(IconName::RefreshCw)
+                    .label("Try again")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(true, cx)));
+                return Some(
+                    ui::empty_state(Icon::new(IconName::CircleAlert), "Couldn’t read the project’s host", error.clone(), Some(retry.into_any_element()), cx)
+                        .into_any_element(),
+                );
             }
             return Some(list::skeleton(cx).into_any_element());
         };

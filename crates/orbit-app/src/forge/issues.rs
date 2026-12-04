@@ -12,7 +12,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_proto::*;
@@ -50,7 +50,7 @@ fn filter_button(view: &ForgeView, cx: &mut Context<ForgeView>) -> impl IntoElem
         .ghost()
         .xsmall()
         .icon(Icon::new(crate::assets::Lucide::ListFilter))
-        .when(count > 0, |b| b.label(count.to_string()))
+        .when(count > 0, |b| b.label(count.to_string()).selected(true))
         .tooltip("State, labels and people")
         .dropdown_menu(move |mut menu, window, cx| {
             menu = menu.min_w(px(220.)).label("State");
@@ -276,7 +276,9 @@ pub fn render(view: &mut ForgeView, window: &mut Window, cx: &mut Context<ForgeV
         .child(
             h_flex()
                 .gap_1()
-                .child(div().flex_1().min_w_0().child(Input::new(&view.query).small().prefix(Icon::new(IconName::Search).xsmall()).cleanable(true)))
+                // The same size as the pull request list's search, so the
+                // two pages' toolbars line up when switching between them.
+                .child(div().flex_1().min_w_0().child(Input::new(&view.query).xsmall().prefix(Icon::new(IconName::Search).xsmall()).cleanable(true)))
                 .child(filter_button(view, cx))
                 .child(
                     Button::new("forge-new-issue")
@@ -310,9 +312,21 @@ pub fn render(view: &mut ForgeView, window: &mut Window, cx: &mut Context<ForgeV
         .into_any_element()
     } else {
         match (&view.issues.value, &view.issues.error) {
-            (None, Some(error)) => {
-                ui::empty_state(Icon::new(IconName::CircleAlert), "Couldn’t load issues", error.clone(), None, cx).into_any_element()
-            }
+            (None, Some(error)) => ui::empty_state(
+                Icon::new(IconName::CircleAlert),
+                format!("Couldn’t load {} issues", view.tracker.label()),
+                error.clone(),
+                Some(
+                    Button::new("forge-issues-retry")
+                        .outline()
+                        .icon(IconName::RefreshCw)
+                        .label("Try again")
+                        .on_click(cx.listener(|this, _, _, cx| this.load_issues(true, cx)))
+                        .into_any_element(),
+                ),
+                cx,
+            )
+            .into_any_element(),
             (None, None) => list::skeleton(cx).into_any_element(),
             (Some(list), _) if list.items.is_empty() => {
                 let searching = !view.query.read(cx).value().trim().is_empty();
@@ -363,8 +377,10 @@ impl ForgeView {
                     meta.push(issue.status.clone());
                 }
                 meta.push(format::relative_time(issue.updated_ms, now));
+                // px_1 here and px_2 on the row land on the toolbar's
+                // 12-pixel spine, as the pull request rows do.
                 div()
-                    .px_1p5()
+                    .px_1()
                     .py_0p5()
                     .child(
                         h_flex()
@@ -404,7 +420,21 @@ impl ForgeView {
 pub(super) fn render_detail(view: &mut ForgeView, _: &mut Window, cx: &mut Context<ForgeView>) -> AnyElement {
     let Some(detail) = view.issue.value.clone() else {
         return match (&view.issue.error, &view.selected_issue) {
-            (Some(error), _) => ui::empty_state(Icon::new(IconName::CircleAlert), "Couldn’t load it", error.clone(), None, cx).into_any_element(),
+            (Some(error), key) => ui::empty_state(
+                Icon::new(IconName::CircleAlert),
+                key.as_ref().map(|k| format!("Couldn’t load {k}")).unwrap_or_else(|| "Couldn’t load the issue".to_owned()),
+                error.clone(),
+                Some(
+                    Button::new("forge-issue-retry")
+                        .outline()
+                        .icon(IconName::RefreshCw)
+                        .label("Try again")
+                        .on_click(cx.listener(|this, _, _, cx| this.load_issue(true, cx)))
+                        .into_any_element(),
+                ),
+                cx,
+            )
+            .into_any_element(),
             (None, Some(_)) => list::skeleton(cx).into_any_element(),
             (None, None) => div().into_any_element(),
         };
@@ -459,7 +489,7 @@ pub(super) fn render_detail(view: &mut ForgeView, _: &mut Window, cx: &mut Conte
                         .small()
                         .ghost()
                         .icon(crate::assets::Lucide::Lock)
-                        .label("Internal note")
+                        .label("Internal note…")
                         .tooltip("A comment only your team sees; Comment replies to the customer")
                         .disabled(busy.is_some())
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -564,7 +594,7 @@ pub(super) fn render_detail(view: &mut ForgeView, _: &mut Window, cx: &mut Conte
                                     .ghost()
                                     .small()
                                     .icon(Icon::new(crate::assets::Lucide::Link))
-                                    .label("Link to thread")
+                                    .label("Link to thread…")
                                     .tooltip("Add the issue to the links of a thread already working on it")
                                     .disabled(detail.issue.url.is_empty())
                                     .on_click(cx.listener(|this, _, window, cx| this.link_issue_to_thread(window, cx))),
