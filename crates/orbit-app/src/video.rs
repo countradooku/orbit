@@ -982,7 +982,7 @@ impl Render for VideoPlayer {
                     .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx))),
             )
             .when(!failed, |el| el.child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(time_label(at, length))))
-            .child(div().flex_1().min_w(rems(4.)).px_1().child(Slider::new(&self.scrub).disabled(!seekable || failed).accessibility_label("Position")))
+            .child(div().flex_1().min_w(rems(4.)).px_1().child(resting(Slider::new(&self.scrub).disabled(!seekable || failed), !seekable || failed, &theme).accessibility_label("Position")))
             .child(
                 Button::new("video-mute")
                     .ghost()
@@ -992,7 +992,7 @@ impl Render for VideoPlayer {
                     .tooltip(mute_label)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(window, cx))),
             )
-            .child(div().flex_none().w(rems(4.)).px_1().child(Slider::new(&self.volume).disabled(failed).accessibility_label("Volume")))
+            .child(div().flex_none().w(rems(4.)).px_1().child(resting(Slider::new(&self.volume).disabled(failed), failed, &theme).accessibility_label("Volume")))
             .child(
                 Button::new("video-pop-out")
                     .ghost()
@@ -1062,6 +1062,12 @@ impl RenderOnce for InlineVideo {
         let held = window.use_keyed_state(self.id, cx, move |window, cx| Held(cx.new(|cx| VideoPlayer::new(spec, window, cx))));
         held.read(cx).0.clone()
     }
+}
+
+/// A slider that can't be moved draws in the muted color, not the accent,
+/// so it reads as resting with the buttons beside it.
+fn resting(slider: Slider, disabled: bool, theme: &gpui_kit::component::Theme) -> Slider {
+    if disabled { slider.bg(theme.muted_foreground.opacity(0.5)).text_color(theme.muted_foreground) } else { slider }
 }
 
 #[cfg(test)]
