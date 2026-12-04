@@ -507,8 +507,10 @@ fn render_checks(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<
                 el.hover(|s| s.bg(theme.list_hover)).on_click(cx.listener(move |this, _, _, cx| this.toggle_log(&check, cx)))
             })
             .when(!readable && !url.is_empty(), |el| {
+                // Opens a page on the host: a link's pointer, as a linked
+                // pull request's row has.
                 let url = url.clone();
-                el.hover(|s| s.bg(theme.list_hover)).on_click(move |_, _, cx| ForgeView::open_url(&url, cx))
+                el.cursor_pointer().hover(|s| s.bg(theme.list_hover)).on_click(move |_, _, cx| ForgeView::open_url(&url, cx))
             })
             .child(
                 h_flex().w_3().flex_none().justify_center().when(readable, |el| {
@@ -668,6 +670,13 @@ pub fn landing_entry(comments: &[Comment], anchor: &str) -> Option<usize> {
     (!anchor.is_empty()).then(|| comments.iter().position(|c| c.anchor.eq_ignore_ascii_case(anchor))).flatten()
 }
 
+/// Whether a review is an entry of its own in the timeline: one with words
+/// or a verdict. A bare "commented" review only carries comments on the
+/// code, which show with the code.
+fn review_is_entry(review: &Review) -> bool {
+    !review.body.trim().is_empty() || review.state != ReviewState::Commented
+}
+
 fn render_conversation(view: &ForgeView, detail: &PullRequestDetail, reveal: Option<ScrollAnchor>, cx: &mut Context<ForgeView>) -> Div {
     let theme = cx.theme().clone();
     let number = detail.pr.number;
@@ -679,7 +688,7 @@ fn render_conversation(view: &ForgeView, detail: &PullRequestDetail, reveal: Opt
     let mut entries: Vec<(u64, Entry)> = detail
         .reviews
         .iter()
-        .filter(|r| !r.body.trim().is_empty() || r.state != ReviewState::Commented)
+        .filter(|r| review_is_entry(r))
         .map(|r| (r.submitted_ms, Entry::Review(r)))
         .chain(detail.comments.iter().map(|c| (c.created_ms, Entry::Comment(c))))
         .collect();
@@ -743,6 +752,9 @@ fn render_conversation(view: &ForgeView, detail: &PullRequestDetail, reveal: Opt
             .children(controls)
     });
     let items: Vec<Stateful<Div>> = items.collect();
+    // The count is what the timeline shows: a review with no words of its
+    // own (its comments are on the code) isn't an entry, so it isn't counted.
+    let shown = items.len();
     v_flex()
         .gap_4()
         .child(v_flex().gap_2().child(section("Description", None, cx)).child(body).when(!detail.reactions.is_empty(), |el| {
@@ -753,8 +765,8 @@ fn render_conversation(view: &ForgeView, detail: &PullRequestDetail, reveal: Opt
         .child(
             v_flex()
                 .gap_4()
-                .child(section("Activity", Some(format!("{}", detail.reviews.len() + detail.comments.len())), cx).id("forge-pr-activity").anchor_scroll(activity_anchor))
-                .when(detail.reviews.is_empty() && detail.comments.is_empty(), |el| {
+                .child(section("Activity", Some(shown.to_string()), cx).id("forge-pr-activity").anchor_scroll(activity_anchor))
+                .when(shown == 0, |el| {
                     el.child(div().text_sm().text_color(theme.muted_foreground).child("No reviews or comments yet."))
                 })
                 .children(items),
@@ -798,6 +810,16 @@ mod tests {
         // A review or an event: no comment of its own, so the activity's start.
         assert_eq!(super::landing_entry(&comments, "pullrequestreview-3"), None);
         assert_eq!(super::landing_entry(&comments, ""), None, "an empty anchor names nothing");
+    }
+
+    #[test]
+    fn a_bare_commented_review_is_not_a_timeline_entry() {
+        let review = |state: ReviewState, body: &str| Review { state, body: body.into(), ..Default::default() };
+        // Its comments are on the code; the Activity count leaves it out too.
+        assert!(!super::review_is_entry(&review(ReviewState::Commented, "  ")));
+        assert!(super::review_is_entry(&review(ReviewState::Commented, "Looks close.")));
+        assert!(super::review_is_entry(&review(ReviewState::Approved, "")));
+        assert!(super::review_is_entry(&review(ReviewState::ChangesRequested, "")));
     }
 
     #[test]
