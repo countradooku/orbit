@@ -10,8 +10,8 @@
 //!
 //! * Play / pause (Space), a scrubber, the time, mute (M) and volume, ←/→
 //!   five seconds back or forward. A click on the picture plays or pauses.
-//! * Pop out plays it in the picture-in-picture window the description
-//!   used before (the system web view's player); Open in the browser hands
+//! * Picture in picture plays it in the floating window the description
+//!   used before (the system web view's player); Open in browser hands
 //!   it to the browser.
 //! * It pauses when it scrolls out of view or stops being drawn (the pull
 //!   request closed), and stops when its view goes away.
@@ -39,6 +39,7 @@ use gpui_kit::*;
 use orbit_video::{Frame, Player, Source, State};
 
 use crate::assets::Lucide;
+use crate::t;
 use crate::update::download::Progress;
 
 /// How often the time and scrubber move while a video plays (a clock, not
@@ -917,8 +918,9 @@ impl Focusable for VideoPlayer {
 }
 
 impl Render for VideoPlayer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let ring = theme.ring;
         let status = self.status();
         let playing = is_playing(&status);
         let (at, length) = match &self.phase {
@@ -926,7 +928,6 @@ impl Render for VideoPlayer {
             _ => (Duration::ZERO, None),
         };
         let seekable = length.is_some_and(|l| !l.is_zero());
-        let focused = self.focus.is_focused(window);
         // A tall video capped at the height narrows its element: center it
         // on black across the full width, as any player letterboxes.
         let picture = div()
@@ -960,7 +961,7 @@ impl Render for VideoPlayer {
             })
             .children(self.render_overlay(&status, cx));
         let mute_label = if self.muted { "Unmute (M)" } else { "Mute (M)" };
-        let open_label = if self.spec.is_web() { "Open in the browser" } else { "Open in the default player" };
+        let open_label = if self.spec.is_web() { t!("video.open_in_browser") } else { t!("video.open_in_player") };
         let controls = h_flex()
             .gap_1()
             .px_1()
@@ -992,7 +993,7 @@ impl Render for VideoPlayer {
                     .ghost()
                     .xsmall()
                     .icon(Lucide::PictureInPicture2)
-                    .tooltip("Pop out into a floating window")
+                    .tooltip(t!("video.picture_in_picture"))
                     .on_click(cx.listener(|this, _, window, cx| this.pop_out(window, cx))),
             )
             .child({
@@ -1019,8 +1020,12 @@ impl Render for VideoPlayer {
             .w_full()
             .max_w(rems(48.))
             .rounded(theme.radius)
+            // The hairline every bordered surface has; the ring only for
+            // keyboard focus (a click focuses the player for its keys, and
+            // leaves no ring behind).
             .border_1()
-            .border_color(if focused { theme.ring } else { theme.border })
+            .border_color(theme.border)
+            .focus_visible(move |style| style.border_color(ring))
             .overflow_hidden()
             .child(picture)
             .child(controls)

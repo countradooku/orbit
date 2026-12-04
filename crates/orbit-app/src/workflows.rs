@@ -113,6 +113,7 @@ pub fn runs_section(
     }
     let theme = cx.theme().clone();
     let now = now_ms();
+    let total = found.len();
     let rows = found.into_iter().take(10).map(|run| {
         let id = run.id;
         let info = RunInfo::of(run);
@@ -143,7 +144,9 @@ pub fn runs_section(
                     .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(line)),
             )
     });
-    Some(v_flex().gap_1().child(ui::section_label("Workflow runs", cx).px_0().pt_0()).children(rows).into_any_element())
+    // The same header as the page's other sections (Checks above it,
+    // Description below on a pull request).
+    Some(v_flex().gap_1().child(crate::forge::section("Workflow runs", Some(total.to_string()), cx)).children(rows).into_any_element())
 }
 
 /// A new workflow's starting text.

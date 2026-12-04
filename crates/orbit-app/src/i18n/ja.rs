@@ -4,6 +4,12 @@
 
 /// Key → Japanese text.
 pub const TABLE: &[(&str, &str)] = &[
+    // Videos (a pull request's description, file previews)
+    ("video.play", "再生"),
+    ("video.picture_in_picture", "ピクチャ・イン・ピクチャ"),
+    ("video.open_in_browser", "ブラウザで開く"),
+    ("video.open_in_player", "既定のプレーヤーで開く"),
+    ("video.github_upload", "GitHub にアップロード済み"),
     // Settings › General
     ("general.group.language", "言語"),
     ("general.language", "表示言語"),

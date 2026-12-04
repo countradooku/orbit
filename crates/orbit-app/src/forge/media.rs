@@ -4,8 +4,8 @@
 //! is cut around each video and the video gets a player of its own.
 //!
 //! The player plays it in place ([`crate::video`]: the system decodes,
-//! Orbit draws the frames), with Pop out to the picture-in-picture window
-//! the description used before and Open in the browser. An upload to the
+//! Orbit draws the frames), with Picture in picture (the floating window
+//! the description used before) and Open in browser. An upload to the
 //! host (`github.com/user-attachments/assets/…`) is fetched on Play by the
 //! forge, with the host's own sign-in, into a cache file: a private
 //! repository's video plays without signing in to anything. Where videos
@@ -29,6 +29,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::*;
 
 use crate::assets::Lucide;
+use crate::t;
 
 /// A run of the description.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,9 +72,16 @@ fn video_name(url: &str) -> String {
     if VIDEO_EXTENSIONS.iter().any(|e| last.to_ascii_lowercase().ends_with(e)) { last.to_owned() } else { "Video".to_owned() }
 }
 
-/// The host a video is served from (`github.com`), for its card.
-fn video_host(url: &str) -> String {
-    url.split_once("://").map(|(_, rest)| rest).unwrap_or(url).split(['/', '?', '#']).next().unwrap_or("").to_owned()
+/// The site a video plays from, for its card under the file name: the
+/// site's name (`cdn.example.com`), never the whole address. `None` for an
+/// upload to the host, which the card names in words instead.
+fn video_site(url: &str) -> Option<String> {
+    if is_upload(url) {
+        return None;
+    }
+    let host = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url).split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    Some(host.strip_prefix("www.").unwrap_or(host).to_owned())
 }
 
 /// `[label]: url` (not a footnote's `[^id]:`).
@@ -210,7 +218,13 @@ pub fn render(id: &str, body: &str, resolve: Option<Resolve>, cx: &App) -> AnyEl
                         .min_w_0()
                         .child(div().text_sm().truncate().child(name.clone()))
                         // Where it plays from, not the whole address.
-                        .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(video_host(&url))),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(video_site(&url).unwrap_or_else(|| t!("video.github_upload").to_owned())),
+                        ),
                 )
                 .child({
                     let (url, name) = (url.clone(), name.clone());
@@ -218,8 +232,8 @@ pub fn render(id: &str, body: &str, resolve: Option<Resolve>, cx: &App) -> AnyEl
                         .outline()
                         .xsmall()
                         .icon(Icon::new(IconName::Play))
-                        .label("Play")
-                        .tooltip("Play it in a picture-in-picture window")
+                        .label(t!("video.play"))
+                        .tooltip(t!("video.picture_in_picture"))
                         .on_click(move |_, window, cx| crate::video::pop_out(&url, &name, window, cx))
                 })
                 .child(
@@ -227,7 +241,7 @@ pub fn render(id: &str, body: &str, resolve: Option<Resolve>, cx: &App) -> AnyEl
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(IconName::ExternalLink))
-                        .tooltip("Open it in the browser")
+                        .tooltip(t!("video.open_in_browser"))
                         .on_click(move |_, _, cx| super::ForgeView::open_url(&url, cx)),
                 )
                 .into_any_element(),
@@ -269,7 +283,10 @@ mod tests {
         // Not a video: an image, a page, a sentence with an address in it.
         assert_eq!(video_url("https://example.com/shot.png"), None);
         assert_eq!(video_url("See https://example.com/a.mp4 here"), None);
-        assert_eq!(super::video_host(VIDEO), "github.com");
+        // The card names the site, not the address; an upload in words.
+        assert_eq!(super::video_site(VIDEO), None);
+        assert_eq!(super::video_site("https://www.example.com/clips/demo.mp4?t=3").as_deref(), Some("example.com"));
+        assert_eq!(super::video_site("https://cdn.example.com/demo.mp4").as_deref(), Some("cdn.example.com"));
     }
 
     #[test]

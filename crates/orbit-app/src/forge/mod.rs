@@ -16,6 +16,7 @@ pub mod activity;
 pub mod branches;
 mod code;
 mod detail;
+pub(crate) use detail::section;
 pub mod drafts;
 mod edit;
 mod glyph;
@@ -1833,7 +1834,7 @@ impl ForgeView {
                         Button::new("forge-open-hosts")
                             .small()
                             .outline()
-                            .label("Open host settings")
+                            .label("Host settings…")
                             .on_click(|_, window, cx| crate::settings::open_at(source_control::PAGE_TITLE, window, cx))
                             .into_any_element(),
                     ),

@@ -3,6 +3,12 @@
 
 /// Key → Swedish text.
 pub const TABLE: &[(&str, &str)] = &[
+    // Videos (a pull request's description, file previews)
+    ("video.play", "Spela upp"),
+    ("video.picture_in_picture", "Bild-i-bild"),
+    ("video.open_in_browser", "Öppna i webbläsaren"),
+    ("video.open_in_player", "Öppna i standardspelaren"),
+    ("video.github_upload", "Uppladdad till GitHub"),
     // Settings › General
     ("general.group.language", "Språk"),
     ("general.language", "Gränssnittets språk"),

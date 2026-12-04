@@ -398,7 +398,7 @@ impl Render for ReposView {
                             el.child(Button::new(key("publish")).xsmall().ghost().label("Publish").on_click(act(RepoAction::Publish)))
                         })
                         .when(repo.has_remote && repo.branch.is_some(), |el| {
-                            el.child(Button::new(key("pr")).xsmall().ghost().label("Pull request").on_click(act(pr)))
+                            el.child(Button::new(key("pr")).xsmall().ghost().label("Create pull request").on_click(act(pr)))
                         })
                 }))
                 .into_any_element(),

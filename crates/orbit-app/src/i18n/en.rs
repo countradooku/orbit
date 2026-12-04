@@ -6,6 +6,12 @@
 
 /// Key → English text.
 pub const TABLE: &[(&str, &str)] = &[
+    // Videos (a pull request's description, file previews)
+    ("video.play", "Play"),
+    ("video.picture_in_picture", "Picture in picture"),
+    ("video.open_in_browser", "Open in browser"),
+    ("video.open_in_player", "Open in default player"),
+    ("video.github_upload", "Uploaded to GitHub"),
     // Settings › General
     ("general.group.language", "Language"),
     ("general.language", "Interface language"),
