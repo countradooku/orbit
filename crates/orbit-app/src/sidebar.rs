@@ -2402,6 +2402,9 @@ impl Sidebar {
                                             .children(tags.iter().take(2).map(|tag| format!("#{tag}")))
                                             .into_any_element()
                                     }),
+                                    // The title already takes the line's free width;
+                                    // a spacer beside it would halve the title.
+                                    RowItem::Spacer if has_title => None,
                                     RowItem::Spacer => Some(div().flex_1().into_any_element()),
                                 };
                                 row_line = row_line.children(el);

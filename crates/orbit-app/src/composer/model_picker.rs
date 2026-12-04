@@ -921,8 +921,11 @@ fn render_rail(providers: &[ProviderInfo], picked: Option<&Rail>, this: &WeakEnt
         let selected = picked == Some(&entry);
         rail = rail.child(
             div().when(dim, |el| el.opacity(0.55)).child(
+                // A 26px button draws its icon at about 20px: an agent's
+                // mark reads at a glance.
                 Button::new(id)
                     .ghost()
+                    .with_size(px(26.))
                     .icon(icon)
                     .selected(selected)
                     .tooltip(tooltip.clone())
