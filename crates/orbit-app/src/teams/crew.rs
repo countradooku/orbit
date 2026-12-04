@@ -149,11 +149,16 @@ impl CrewStrip {
         let key = w.key.clone();
         let row_id = SharedString::from(format!("crew-{}-{}", team.id, w.key));
         // The status slot: the thread's own glyph once it runs; before that,
-        // a still hourglass (waiting is not working, and not a call).
+        // a still hourglass (waiting is not working, and not a call). A
+        // thread that shows nothing yet (idle) leaves the worker's state to
+        // fill the slot, so no row has an empty lane.
+        let shows = |t: &Thread| ui::Look::of(t, state).glyph != ui::Glyph::Idle;
+        let glyph_id = SharedString::from(format!("{row_id}-glyph"));
         let glyph = match (thread, &w.state) {
-            (Some(t), WorkerState::Working | WorkerState::Failed { .. }) => {
-                ui::StatusGlyph::new(SharedString::from(format!("{row_id}-glyph")), t, state).into_any_element()
+            (Some(t), WorkerState::Working | WorkerState::Failed { .. }) if shows(t) => {
+                ui::StatusGlyph::new(glyph_id, t, state).into_any_element()
             }
+            (_, WorkerState::Working) => ui::StatusGlyph::glyph(glyph_id, ui::Glyph::Working).into_any_element(),
             (_, WorkerState::Done) => Icon::new(IconName::CircleCheck).size_3p5().text_color(theme.success).into_any_element(),
             (_, WorkerState::Merged) => Icon::new(Lucide::GitMerge).size_3p5().text_color(theme.magenta).into_any_element(),
             (_, WorkerState::Failed { .. }) => Icon::new(Lucide::OctagonAlert).size_3p5().text_color(theme.danger).into_any_element(),
