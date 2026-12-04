@@ -1113,11 +1113,14 @@ impl Sidebar {
             .w(rems(22.))
             .gap_2()
             .p_1()
+            // The whole title (the row truncates it), wrapping to a second
+            // line, its glyph on the first.
             .child(
                 h_flex()
+                    .items_start()
                     .gap_2()
-                    .child(StatusGlyph::new(("peek-glyph", id.0), thread, state))
-                    .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(display_title(thread).to_owned())),
+                    .child(div().flex().h_5().items_center().child(StatusGlyph::new(("peek-glyph", id.0), thread, state)))
+                    .child(div().flex_1().min_w_0().line_clamp(2).text_sm().font_weight(FontWeight::SEMIBOLD).child(display_title(thread).to_owned())),
             )
             .when_some(status, |el, (status, strong)| {
                 el.child(
