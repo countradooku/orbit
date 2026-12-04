@@ -445,7 +445,11 @@ fn merge_status(detail: &PullRequestDetail, cx: &App) -> Div {
         })
 }
 
-fn section(title: impl Into<SharedString>, trailing: Option<String>, cx: &App) -> Div {
+/// A section's header on a pull request's or an issue's page: its title on
+/// a hairline rule, with an optional count or summary after it. Every
+/// section of those pages (Checks, Workflow runs, Description, Activity,
+/// Linked pull requests, History, Comments) uses this one.
+pub(crate) fn section(title: impl Into<SharedString>, trailing: Option<String>, cx: &App) -> Div {
     let theme = cx.theme();
     // One height for every section's header, with or without a button in
     // it (Checks has Rerun), so the titles sit at the same distance from

@@ -16,6 +16,7 @@ pub mod activity;
 pub mod branches;
 mod code;
 mod detail;
+pub(crate) use detail::section;
 pub mod drafts;
 mod edit;
 mod glyph;
