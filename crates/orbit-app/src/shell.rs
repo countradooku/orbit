@@ -2479,11 +2479,10 @@ fn ask_quit(window: &mut Window, cx: &mut App, stopping: Vec<Stopping>) {
         let body = v_flex()
             .gap_3()
             .child(
+                // The threads as a plain list: their titles carry it, with
+                // no edge bar beside them.
                 v_flex()
                     .gap_1()
-                    .pl_3()
-                    .border_l_2()
-                    .border_color(theme.border)
                     .text_sm()
                     .children(rows)
                     .when(more > 0, |el| {
