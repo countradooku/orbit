@@ -1485,9 +1485,12 @@ impl Sidebar {
                             None if !project_line => Some((ui::model_label(&thread.config, &state.providers), false)),
                             status => status,
                         };
-                        // Its pull request and issues, muted, before the age.
-                        let pr = thread.links.iter().find(|l| l.kind == LinkKind::PullRequest).map(|l| l.key.clone());
-                        let issues: Vec<String> = thread.links.iter().filter(|l| l.kind == LinkKind::Issue).map(|l| l.key.clone()).collect();
+                        // At rest, its pull request and issues, muted, before
+                        // the age; a status needs the room more (the peek
+                        // still lists them).
+                        let links = if status.is_none() || !project_line { &thread.links[..] } else { &thread.links[..0] };
+                        let pr = links.iter().find(|l| l.kind == LinkKind::PullRequest).map(|l| l.key.clone());
+                        let issues: Vec<String> = links.iter().filter(|l| l.kind == LinkKind::Issue).map(|l| l.key.clone()).collect();
                         let mark = |icon: Lucide, text: String| h_flex().flex_none().gap_0p5().child(Icon::new(icon).xsmall()).child(text);
                         let quiet_icon = |icon: Lucide| Icon::new(icon).xsmall().text_color(theme.muted_foreground);
                         base.child(
