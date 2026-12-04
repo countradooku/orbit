@@ -2179,8 +2179,19 @@ impl Sidebar {
                         })
                         .when(picked && !open, |el| el.bg(theme.primary.opacity(0.12)))
                         .when(swept_verb.is_some() && !open, |el| el.bg(theme.primary.opacity(0.08)))
-                        .when(!open && !picked, |el| el.hover(|s| s.bg(theme.sidebar_accent.opacity(0.55))))
-                        .when(recedes, |el| el.opacity(0.72).hover(|s| s.opacity(1.)))
+                        // One hover style: a second `hover` replaces the first
+                        // (and trips GPUI's debug check).
+                        .when(recedes, |el| el.opacity(0.72))
+                        .when((!open && !picked) || recedes, |el| {
+                            let lift = (!open && !picked).then_some(theme.sidebar_accent.opacity(0.55));
+                            el.hover(move |s| {
+                                let s = match lift {
+                                    Some(fill) => s.bg(fill),
+                                    None => s,
+                                };
+                                if recedes { s.opacity(1.) } else { s }
+                            })
+                        })
                         .when(dragged, |el| el.opacity(0.45))
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| this.click_thread(id, event, window, cx)))
                         // Dragged within the list it moves (and pins, unpins,
