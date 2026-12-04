@@ -58,7 +58,10 @@ pub enum Link {
     Clash(ThreadId, ThreadId),
 }
 
-/// The live agents and their links, from the client state.
+/// The live agents and their links, from the client state: threads at work
+/// or waiting on the user, failures not yet seen (a seen one is ready
+/// again, as the sidebar lists it), and team members and race candidates
+/// still in play.
 pub fn stars(state: &ClientState) -> (Vec<Star>, Vec<Link>) {
     let mut lead_of: HashMap<ThreadId, ThreadId> = HashMap::new();
     let mut active_team: HashSet<ThreadId> = HashSet::new();
@@ -95,7 +98,7 @@ pub fn stars(state: &ClientState) -> (Vec<Star>, Vec<Link>) {
         .filter(|t| {
             t.status.is_busy()
                 || !t.pending.is_empty()
-                || matches!(t.status, ThreadStatus::Failed { .. })
+                || (matches!(t.status, ThreadStatus::Failed { .. }) && t.unread)
                 || active_team.contains(&t.id)
                 || racing.contains(&t.id)
         })
@@ -154,6 +157,33 @@ pub fn stars(state: &ClientState) -> (Vec<Star>, Vec<Link>) {
     clashes.sort();
     links.extend(clashes.into_iter().map(|(a, b)| Link::Clash(a, b)));
     (out, links)
+}
+
+/// The mini map's count, in the words the fleet board and the sidebar use:
+/// how many agents are working now (setting up, working, quiet or
+/// unverified, as Fleet counts "working"), then how many need the user.
+/// Quota waits are named only when nothing else is going on: they are the
+/// dots' business, not a count of work.
+fn summary(stars: &[Star]) -> String {
+    let count = |want: &[Glyph]| stars.iter().filter(|s| want.contains(&s.glyph)).count();
+    let working = count(&[Glyph::SettingUp, Glyph::Working, Glyph::Quiet, Glyph::Unverified]);
+    let needs = count(&[Glyph::Approval, Glyph::Question]);
+    let failed = count(&[Glyph::Failed]);
+    let quota = count(&[Glyph::RateLimited]);
+    let mut parts = Vec::new();
+    if working > 0 {
+        parts.push(format!("{working} working"));
+    }
+    if needs > 0 {
+        parts.push(format!("{needs} {}", if needs == 1 { "needs you" } else { "need you" }));
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    if parts.is_empty() {
+        parts.push(if quota > 0 { format!("{quota} waiting for quota") } else { "No agents working".to_owned() });
+    }
+    parts.join(" · ")
 }
 
 /// Where each star sits, in `0..1` of the map's width and height. Projects
@@ -501,7 +531,7 @@ impl Render for Constellation {
                         .into_any_element();
                 }
                 let clashes = links.iter().filter(|l| matches!(l, Link::Clash(..))).count();
-                let live = stars.len();
+                let count = summary(&stars);
                 // What the dots mean, for whoever wonders: the map itself
                 // has no room for a legend (the full view has one).
                 let legend: SharedString = "Each dot is an agent at work: its color is its state, its size the work done. \
@@ -525,7 +555,7 @@ impl Render for Constellation {
                                     .gap_1p5()
                                     .tooltip(move |window, cx| Tooltip::new(legend.clone()).build(window, cx))
                                     .child(Icon::new(Lucide::Orbit).xsmall())
-                                    .child(div().truncate().child(format!("{live} live agent{}", if live == 1 { "" } else { "s" })))
+                                    .child(div().truncate().child(count))
                                     // A clash is a real conflict, so it keeps
                                     // its color; it says what clashes.
                                     .when(clashes > 0, |el| {
@@ -557,7 +587,7 @@ impl Render for Constellation {
                 if stars.is_empty() {
                     return crate::ui::empty_state(
                         Icon::new(Lucide::Orbit),
-                        format!("All quiet · {settled} settled"),
+                        format!("No live agents · {settled} settled"),
                         "Live agents show here as stars: color for state, size for the work, lines for teams and clashes.",
                         None,
                         cx,
@@ -602,8 +632,9 @@ impl Render for Constellation {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConstellationMode, Star, layout, radius};
+    use super::{ConstellationMode, Star, layout, radius, stars, summary};
     use crate::ui::Glyph;
+    use orbit_net::state::ClientState;
     use orbit_proto::*;
 
     fn star(id: u64, project: u64, lead: Option<u64>) -> Star {
@@ -622,6 +653,40 @@ mod tests {
         for (x, y) in at.values() {
             assert!((0.0..=1.0).contains(x) && (0.0..=1.0).contains(y));
         }
+    }
+
+    #[test]
+    fn seen_failures_are_not_live_agents() {
+        let mut state = ClientState::default();
+        let failed = |unread| Thread {
+            id: ThreadId::new(),
+            status: ThreadStatus::Failed { message: "x".into() },
+            unread,
+            ..Default::default()
+        };
+        let (seen, unseen) = (failed(false), failed(true));
+        let working = Thread { id: ThreadId::new(), status: ThreadStatus::Running, ..Default::default() };
+        for t in [&seen, &unseen, &working] {
+            state.threads.insert(t.id, t.clone());
+        }
+        let (found, _) = stars(&state);
+        let ids: Vec<ThreadId> = found.iter().map(|s| s.thread).collect();
+        assert!(!ids.contains(&seen.id), "the sidebar lists it as ready again");
+        assert!(ids.contains(&unseen.id) && ids.contains(&working.id));
+    }
+
+    #[test]
+    fn the_count_is_agents_working_now_as_fleet_counts_them() {
+        let with = |glyphs: &[Glyph]| -> Vec<Star> {
+            glyphs.iter().enumerate().map(|(n, g)| Star { glyph: *g, ..star(n as u64, 1, None) }).collect()
+        };
+        let quota = [Glyph::RateLimited; 8];
+        let mut busy = vec![Glyph::Working, Glyph::Quiet, Glyph::Question];
+        busy.extend(quota);
+        assert_eq!(summary(&with(&busy)), "2 working · 1 needs you", "quota waits are not work");
+        assert_eq!(summary(&with(&quota)), "8 waiting for quota", "named when nothing else is going on");
+        assert_eq!(summary(&with(&[Glyph::Failed, Glyph::Approval, Glyph::Question])), "2 need you · 1 failed");
+        assert_eq!(summary(&with(&[Glyph::Idle])), "No agents working", "an architect between its workers' turns");
     }
 
     #[test]
