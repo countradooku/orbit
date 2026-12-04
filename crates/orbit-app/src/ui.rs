@@ -779,16 +779,9 @@ pub fn empty_state(
         .justify_center()
         .gap_2()
         .p_8()
-        // The icon on a plain tile: no border, so it reads as one mark and
-        // not as a card inside the page.
-        .child(
-            div()
-                .p_3()
-                .mb_1()
-                .rounded(theme.radius_lg)
-                .bg(theme.muted)
-                .child(icon.into().with_size(Size::Large).text_color(theme.muted_foreground)),
-        )
+        // The icon alone, muted, above the title: no tile around it, so the
+        // empty page holds one quiet mark and not a box inside the page.
+        .child(div().mb_1().child(icon.into().with_size(Size::Large).text_color(theme.muted_foreground)))
         .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(title.into()))
         .child(div().max_w(rems(26.)).text_sm().text_center().text_color(theme.muted_foreground).child(help.into()))
         .when_some(action, |el, action| el.child(div().mt_2().child(action)))
