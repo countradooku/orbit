@@ -1,8 +1,9 @@
-//! The activation checklist on Home: five first wins, each with the button
-//! that gets it done. It leaves once every step is done or it is dismissed.
+//! The activation checklist on Home: five first wins, the next one with the
+//! button that gets it done. It leaves once every step is done or it is
+//! dismissed.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -81,13 +82,20 @@ impl Facts {
         Step::ALL.iter().filter(|s| self.is_done(**s)).count()
     }
 
-    /// Why a step can't be started yet, if it can't.
-    pub fn blocked(&self, step: Step) -> Option<&'static str> {
+    /// Whether a step can't be started yet: a review needs an agent's
+    /// changes, a race needs a project.
+    pub fn is_blocked(&self, step: Step) -> bool {
         match step {
-            Step::ReviewDiff if !self.threads => Some("Run an agent first: its changes are what you review."),
-            Step::TryRace if !self.projects => Some("Add a project first: races run in a project."),
-            _ => None,
+            Step::ReviewDiff => !self.threads,
+            Step::TryRace => !self.projects,
+            _ => false,
         }
+    }
+
+    /// The step to do next: the first one not done that can be started.
+    /// Only it shows its help, keys and button; the others are plain text.
+    pub fn next(&self) -> Option<Step> {
+        Step::ALL.into_iter().find(|s| !self.is_done(*s) && !self.is_blocked(*s))
     }
 }
 
@@ -117,12 +125,15 @@ fn step_action(step: Step) -> (&'static str, Box<dyn Action>) {
         Step::AddProject => ("Add project…", Box::new(AddProject)),
         Step::RunAgent => ("Write a task", Box::new(FocusComposer)),
         Step::ReviewDiff => ("Open review", Box::new(ReviewLatestThread)),
-        Step::TryRace => ("Set up a race", Box::new(SetUpRace)),
+        Step::TryRace => ("Set up a race…", Box::new(SetUpRace)),
         Step::UsePalette => ("Open palette", Box::new(OpenPalette)),
     }
 }
 
-/// The checklist card, or nothing.
+/// The checklist, or nothing. It sits in the same group box as Home's
+/// Recent list, under a label on the rows' text edge. Only the next step
+/// carries its help, keys and button; done steps are muted and the other
+/// pending ones are plain text.
 pub fn render(cx: &App) -> Option<AnyElement> {
     if !is_visible(cx) {
         return None;
@@ -131,18 +142,20 @@ pub fn render(cx: &App) -> Option<AnyElement> {
     let theme = cx.theme().clone();
     let done = facts.done_count();
     let total = Step::ALL.len();
-    let next = Step::ALL.into_iter().find(|s| !facts.is_done(*s) && facts.blocked(*s).is_none());
+    let next = facts.next();
     let rows = Step::ALL.into_iter().map(|step| {
         let is_done = facts.is_done(step);
-        let blocked = facts.blocked(step);
+        let is_next = Some(step) == next;
         let (verb, action) = step_action(step);
-        let keys = (!is_done && blocked.is_none()).then(|| crate::ui::keycaps(action.as_ref(), cx)).flatten();
+        let keys = is_next.then(|| crate::ui::keycaps(action.as_ref(), cx)).flatten();
         h_flex()
             .id(("checklist-step", step.id()))
             .w_full()
-            .min_h_10()
-            .px_3()
+            .min_h_9()
+            .px_2()
             .gap_3()
+            .rounded(theme.radius)
+            .text_sm()
             .child(
                 div().flex_shrink_0().child(if is_done {
                     Icon::new(IconName::CircleCheck).small().text_color(theme.success)
@@ -157,28 +170,20 @@ pub fn render(cx: &App) -> Option<AnyElement> {
                     .py_1p5()
                     .child(
                         div()
-                            .text_sm()
                             .when(is_done, |el| el.text_color(theme.muted_foreground))
-                            .when(!is_done, |el| el.font_weight(FontWeight::MEDIUM))
+                            .when(is_next, |el| el.font_weight(FontWeight::MEDIUM))
                             .child(step.label()),
                     )
-                    .when(!is_done, |el| {
-                        el.child(div().text_xs().text_color(theme.muted_foreground).child(blocked.unwrap_or(step.help())))
-                    }),
+                    .when(is_next, |el| el.child(div().text_xs().text_color(theme.muted_foreground).child(step.help()))),
             )
-            // Fixed lanes, so keys and buttons line up from row to row.
-            .when(!is_done, |el| {
-                el.child(h_flex().w_16().flex_shrink_0().justify_end().text_xs().text_color(theme.muted_foreground).children(keys))
-                    .child(
-                        h_flex().w_32().flex_shrink_0().justify_end().child(
-                            Button::new(("checklist-do", step.id()))
-                                .small()
-                                .map(|b| if Some(step) == next { b.outline() } else { b.ghost() })
-                                .label(verb)
-                                .disabled(blocked.is_some())
-                                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx)),
-                        ),
-                    )
+            .when(is_next, |el| {
+                el.child(h_flex().flex_shrink_0().text_xs().text_color(theme.muted_foreground).children(keys)).child(
+                    Button::new(("checklist-do", step.id()))
+                        .small()
+                        .outline()
+                        .label(verb)
+                        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx)),
+                )
             })
     });
     Some(
@@ -186,16 +191,13 @@ pub fn render(cx: &App) -> Option<AnyElement> {
             .id("activation-checklist")
             .w_full()
             .mt_6()
-            .py_2()
-            .rounded(theme.radius_lg)
-            .border_1()
-            .border_color(theme.border)
+            .gap_1()
             .child(
+                // On the rows' text edge (the box's inset plus the row's).
                 h_flex()
                     .px_3()
-                    .pb_1()
                     .gap_2()
-                    .child(Icon::new(Lucide::ListChecks).small().text_color(theme.primary))
+                    .child(Icon::new(Lucide::ListChecks).small().text_color(theme.muted_foreground))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Get started"))
                     .child(div().text_xs().text_color(theme.muted_foreground).child(format!("{done} of {total}")))
                     .child(div().flex_1())
@@ -207,7 +209,7 @@ pub fn render(cx: &App) -> Option<AnyElement> {
                             .on_click(|_, _, cx| super::dismiss_checklist(cx)),
                     ),
             )
-            .children(rows)
+            .child(v_flex().p_1().gap_0p5().rounded(theme.radius_lg).bg(theme.group_box).children(rows))
             .into_any_element(),
     )
 }
@@ -221,15 +223,30 @@ mod tests {
     fn steps_unlock_in_order_and_count_up() {
         let mut facts = Facts::default();
         assert_eq!(facts.done_count(), 0);
-        assert!(facts.blocked(Step::ReviewDiff).is_some());
-        assert!(facts.blocked(Step::TryRace).is_some());
-        assert!(facts.blocked(Step::AddProject).is_none());
+        assert!(facts.is_blocked(Step::ReviewDiff));
+        assert!(facts.is_blocked(Step::TryRace));
+        assert!(!facts.is_blocked(Step::AddProject));
         facts.projects = true;
         facts.threads = true;
-        assert!(facts.blocked(Step::ReviewDiff).is_none());
-        assert!(facts.blocked(Step::TryRace).is_none());
+        assert!(!facts.is_blocked(Step::ReviewDiff));
+        assert!(!facts.is_blocked(Step::TryRace));
         assert_eq!(facts.done_count(), 2);
         facts = Facts { projects: true, threads: true, races: true, reviewed_diff: true, used_palette: true };
         assert_eq!(facts.done_count(), Step::ALL.len());
+    }
+
+    #[test]
+    fn only_the_first_open_step_is_next() {
+        let mut facts = Facts::default();
+        assert_eq!(facts.next(), Some(Step::AddProject));
+        facts.projects = true;
+        assert_eq!(facts.next(), Some(Step::RunAgent));
+        // Steps done out of order don't skip the first open one.
+        facts = Facts { projects: true, used_palette: true, ..Facts::default() };
+        assert_eq!(facts.next(), Some(Step::RunAgent));
+        facts.threads = true;
+        assert_eq!(facts.next(), Some(Step::ReviewDiff));
+        facts = Facts { projects: true, threads: true, races: true, reviewed_diff: true, used_palette: true };
+        assert_eq!(facts.next(), None);
     }
 }

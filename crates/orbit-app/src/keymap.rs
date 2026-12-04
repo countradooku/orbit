@@ -52,7 +52,7 @@ const KNOWN_CONTEXTS: &[&str] = &[
     "Combobox", "Tree", "Sheet", "NumberInput", "TimeField", "ColorPicker", "Questionnaire", "SettingsHost",
     "GridLayout", "Carousel", "AppMenuBar", "FocusRow", "BrowserPage", "BrowserView", "Review", "FileViewer",
     "Automations", "Constellation", "FilesPanel", "Forge", "MessageEdit", "ModelPicker", "Onboarding",
-    "SearchFiles", "Usage", "RightPanel",
+    "SearchFiles", "Usage", "RightPanel", "Fleet",
 ];
 
 /// Context keys Orbit's views add while a state holds, for `when`:
@@ -147,6 +147,8 @@ pub fn install(data_dir: &Path, cx: &mut App) {
         })
         .collect();
     cx.bind_keys(defaults);
+    // The Fleet board's own keys (it has no init of its own).
+    cx.bind_keys(crate::fleet::bindings());
     cx.set_global(KeymapState {
         path: data_dir.join(FILE_NAME),
         modified: None,
@@ -281,7 +283,7 @@ const TEMPLATE: &str = r#"// Orbit key bindings. Rules here win over the default
 // `mod` is Cmd on macOS and Ctrl elsewhere. A leading "-" on a command
 // removes that default from the key; "command": null silences the key.
 // Contexts for "when": Workspace, Thread, Composer, Deck, Sidebar, Tiles,
-// Terminal, Input, Usage. "script.<id>.run" runs the project's run target
+// Terminal, Input, Usage, Fleet. "script.<id>.run" runs the project's run target
 // with that id (its name in lowercase with dashes). Keys: turnRunning, terminalOpen, previewOpen,
 // filesOpen (in Thread), composerEmpty (in Composer), os == macos. Combine
 // them with &&, ||, ! and >. An unknown name is reported, not ignored.
@@ -1258,6 +1260,9 @@ mod tests {
                 assert!(check_when(when).is_ok(), "{when}: {:?}", check_when(when).err());
             }
         }
+        // The Fleet board's keys, bound beside the defaults.
+        assert!(check_when(&format!("{} && !Input", crate::fleet::CONTEXT)).is_ok());
+        assert_eq!(crate::fleet::bindings().len(), 5);
     }
 
     #[test]

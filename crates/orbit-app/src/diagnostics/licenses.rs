@@ -1,5 +1,5 @@
-//! Settings › About › Open source licences: every crate Orbit is built
-//! from, with its version, licence and repository, searchable. The list is
+//! Settings › About › Open source licenses: every crate Orbit is built
+//! from, with its version, license and repository, searchable. The list is
 //! `assets/licenses.tsv`, written by `scripts/licenses.sh` from
 //! `cargo metadata` (`--check` says when it is out of date).
 
@@ -16,55 +16,55 @@ const LIST: &str = include_str!("../../assets/licenses.tsv");
 
 /// One crate of the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Licence {
+pub struct License {
     pub name: &'static str,
     pub version: &'static str,
-    pub licence: &'static str,
+    pub license: &'static str,
     pub repository: &'static str,
 }
 
 /// The list, in name order.
-pub fn all() -> Vec<Licence> {
+pub fn all() -> Vec<License> {
     LIST.lines()
         .filter_map(|line| {
             let mut cells = line.split('\t');
-            Some(Licence {
+            Some(License {
                 name: cells.next().filter(|n| !n.is_empty())?,
                 version: cells.next()?,
-                licence: cells.next()?,
+                license: cells.next()?,
                 repository: cells.next().unwrap_or(""),
             })
         })
         .collect()
 }
 
-/// The crates whose name or licence holds `query` (any case).
-pub fn matching(list: &[Licence], query: &str) -> Vec<Licence> {
+/// The crates whose name or license holds `query` (any case).
+pub fn matching(list: &[License], query: &str) -> Vec<License> {
     let query = query.trim().to_lowercase();
-    list.iter().filter(|l| query.is_empty() || l.name.to_lowercase().contains(&query) || l.licence.to_lowercase().contains(&query)).cloned().collect()
+    list.iter().filter(|l| query.is_empty() || l.name.to_lowercase().contains(&query) || l.license.to_lowercase().contains(&query)).cloned().collect()
 }
 
-/// How many crates use each licence, most used first.
-pub fn summary(list: &[Licence]) -> Vec<(&'static str, usize)> {
+/// How many crates use each license, most used first.
+pub fn summary(list: &[License]) -> Vec<(&'static str, usize)> {
     let mut counts: Vec<(&'static str, usize)> = Vec::new();
     for l in list {
-        match counts.iter_mut().find(|(name, _)| *name == l.licence) {
+        match counts.iter_mut().find(|(name, _)| *name == l.license) {
             Some((_, n)) => *n += 1,
-            None => counts.push((l.licence, 1)),
+            None => counts.push((l.license, 1)),
         }
     }
     counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     counts
 }
 
-struct LicencesView {
-    all: Vec<Licence>,
-    shown: Vec<Licence>,
+struct LicensesView {
+    all: Vec<License>,
+    shown: Vec<License>,
     search: Entity<InputState>,
     _search: Subscription,
 }
 
-impl LicencesView {
+impl LicensesView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let all = all();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search by crate or license"));
@@ -84,15 +84,15 @@ impl LicencesView {
             .map(|l| {
                 let repo = l.repository;
                 h_flex()
-                    .id(SharedString::from(format!("licence-{}-{}", l.name, l.version)))
+                    .id(SharedString::from(format!("license-{}-{}", l.name, l.version)))
                     .h(px(30.))
                     .gap_3()
                     .px_2()
                     .text_sm()
                     .child(div().flex_1().min_w_0().truncate().child(format!("{} {}", l.name, l.version)))
-                    .child(div().w(rems(13.)).flex_shrink_0().truncate().text_color(theme.muted_foreground).text_xs().child(l.licence))
+                    .child(div().w(rems(13.)).flex_shrink_0().truncate().text_color(theme.muted_foreground).text_xs().child(l.license))
                     .child(
-                        Button::new(SharedString::from(format!("licence-open-{}-{}", l.name, l.version)))
+                        Button::new(SharedString::from(format!("license-open-{}-{}", l.name, l.version)))
                             .ghost()
                             .xsmall()
                             .icon(IconName::ExternalLink)
@@ -106,7 +106,7 @@ impl LicencesView {
     }
 }
 
-impl Render for LicencesView {
+impl Render for LicensesView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let common: Vec<String> = summary(&self.all).into_iter().take(4).map(|(l, n)| format!("{l} ({n})")).collect();
@@ -125,7 +125,7 @@ impl Render for LicencesView {
                     .border_1()
                     .border_color(theme.border)
                     .rounded(theme.radius)
-                    .child(uniform_list("licence-rows", self.shown.len(), cx.processor(Self::render_rows)).size_full()),
+                    .child(uniform_list("license-rows", self.shown.len(), cx.processor(Self::render_rows)).size_full()),
             )
             .when(self.shown.is_empty(), |el| el.child(div().text_sm().text_color(theme.muted_foreground).child("No crate matches.")))
     }
@@ -133,23 +133,22 @@ impl Render for LicencesView {
 
 /// Opens the list.
 pub fn open(window: &mut Window, cx: &mut App) {
-    let view = cx.new(|cx| LicencesView::new(window, cx));
+    let view = cx.new(|cx| LicensesView::new(window, cx));
     let focus = view.read(cx).search.read(cx).focus_handle(cx);
     crate::ui::open_dialog(window, cx, move |dialog, _, _| {
         dialog
             .title("Open source licenses")
             .w(px(620.))
             .child(view.clone())
-            .footer(h_flex().w_full().justify_end().child(DialogClose::new().child(Button::new("licences-done").primary().small().label("Done"))))
+            .footer(h_flex().w_full().justify_end().child(DialogClose::new().child(Button::new("licenses-done").primary().small().label("Done"))))
     });
     window.focus(&focus, cx);
 }
 
 /// What Orbit sends where, in its own words (Settings › About › Privacy).
-pub const PRIVACY: &str = "Orbit sends nothing about you or your work to its makers: no telemetry, accounts or analytics. \
-Your agents talk to their own providers as they always do. Orbit itself reaches the network only for what you can see it do: \
-update checks (Settings › Updates), new agent versions and the ACP registry (Settings › Agents), your git remotes and forge CLIs, \
-usage limits from your providers, and telemetry to a receiver only if you set one in Data & Privacy.";
+pub const PRIVACY: &str = "Orbit sends nothing about you or your work to its makers, and agents talk to their own providers as always. \
+Orbit itself goes online only for update checks, agent versions and the ACP registry, your git remotes and forge CLIs, usage limits, \
+and a telemetry receiver you set in Data & Privacy.";
 
 #[cfg(test)]
 mod tests {
@@ -159,7 +158,7 @@ mod tests {
     fn the_list_is_read_whole_and_in_order() {
         let list = all();
         assert!(list.len() > 100, "the list covers Orbit's crates");
-        assert!(list.iter().all(|l| !l.version.is_empty() && !l.licence.is_empty()));
+        assert!(list.iter().all(|l| !l.version.is_empty() && !l.license.is_empty()));
         let names: Vec<String> = list.iter().map(|l| l.name.to_lowercase()).collect();
         assert!(names.windows(2).all(|w| w[0] <= w[1]), "sorted by name");
         assert!(list.iter().any(|l| l.name == "serde"));
@@ -167,10 +166,10 @@ mod tests {
     }
 
     #[test]
-    fn search_matches_names_and_licences() {
+    fn search_matches_names_and_licenses() {
         let list = all();
-        assert!(matching(&list, "SERDE").iter().all(|l| l.name.contains("serde") || l.licence.to_lowercase().contains("serde")));
-        assert!(matching(&list, "mpl-2").iter().all(|l| l.licence.contains("MPL-2")));
+        assert!(matching(&list, "SERDE").iter().all(|l| l.name.contains("serde") || l.license.to_lowercase().contains("serde")));
+        assert!(matching(&list, "mpl-2").iter().all(|l| l.license.contains("MPL-2")));
         assert!(!matching(&list, "mpl-2").is_empty());
         assert_eq!(matching(&list, "").len(), list.len());
         let counts = summary(&list);

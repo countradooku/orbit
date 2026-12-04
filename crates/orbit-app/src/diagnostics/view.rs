@@ -1,10 +1,11 @@
 //! The crash notice and report viewer, and the Collect diagnostics dialog.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::dialog::{DialogAction, DialogClose};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, Size, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::bundle::{self, BundleInput};
@@ -14,8 +15,9 @@ use super::{CollectDiagnostics, ShowAbout};
 /// Marks the crash notice.
 struct CrashNote;
 
-/// "Orbit closed unexpectedly" with View report, Copy and Dismiss. Closing
-/// the notice any way dismisses the report: it is offered once.
+/// "Orbit closed unexpectedly" with View report… and Copy. Closing the
+/// notice any way, its own close button included, dismisses the report: it
+/// is offered once.
 pub fn offer_crash_report(report: CrashReport, window: &mut Window, cx: &mut App) {
     let title = if report.closed { "Orbit closed unexpectedly" } else { "Orbit hit an internal error" };
     let dismissed = report.clone();
@@ -27,7 +29,7 @@ pub fn offer_crash_report(report: CrashReport, window: &mut Window, cx: &mut App
             let _ = crash::dismiss(&dismissed);
         })
         .content(move |_, _, cx| {
-            let (view, copy) = (report.clone(), report.text.clone());
+            let view = report.clone();
             h_flex()
                 .mt_2()
                 .gap_2()
@@ -37,22 +39,16 @@ pub fn offer_crash_report(report: CrashReport, window: &mut Window, cx: &mut App
                         note.dismiss(window, cx);
                     },
                 )))
-                .child(Button::new("crash-copy").small().outline().icon(IconName::Copy).label("Copy").on_click(cx.listener(
-                    move |_, _, window, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                        window.push_notification("Crash report copied", cx);
-                    },
-                )))
-                .child(
-                    Button::new("crash-dismiss")
-                        .small()
-                        .ghost()
-                        .label("Dismiss")
-                        .on_click(cx.listener(|note, _, window, cx| note.dismiss(window, cx))),
-                )
+                .child(copy_button("crash-copy", report.text.clone()).small())
                 .into_any_element()
         });
     window.push_notification(note, cx);
+}
+
+/// Copy for the report, ghost: it turns into a check mark in place, so no
+/// second notice says it was copied.
+fn copy_button(id: &'static str, text: impl Into<SharedString>) -> Clipboard {
+    Clipboard::new(id).label("Copy").accessibility_label("Copy the crash report").value(text)
 }
 
 /// The report itself, with Copy and Show in folder.
@@ -93,12 +89,7 @@ fn open_report(report: CrashReport, window: &mut Window, cx: &mut App) {
                             .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
                     )
                     .child(div().flex_1())
-                    .child(Button::new("crash-copy-all").outline().icon(IconName::Copy).label("Copy").on_click(
-                        move |_, window, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                            window.push_notification("Crash report copied", cx);
-                        },
-                    ))
+                    .child(copy_button("crash-copy-all", copy).with_size(Size::Medium))
                     .child(DialogClose::new().child(Button::new("crash-done").primary().label("Done"))),
             )
     });

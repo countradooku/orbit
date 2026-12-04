@@ -104,6 +104,14 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "Fleet",
+        &[
+            ("FleetNext", "Next row"),
+            ("FleetPrevious", "Previous row"),
+            ("FleetOpen", "Open the row’s thread"),
+        ],
+    ),
+    (
         "Tiles",
         &[
             ("FocusTileLeft", "Focus the tile to the left"),
