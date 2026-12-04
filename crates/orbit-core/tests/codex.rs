@@ -221,7 +221,9 @@ async fn probe_reports_a_missing_binary() {
     let info = provider::probe(provider::Launch::builtin(ProviderKind::Codex, Some(dir.path().join("nope").join("codex.exe")), Vec::new())).await;
     assert!(!info.installed);
     assert_eq!(info.kind, ProviderKind::Codex);
-    assert!(info.message.as_deref().unwrap().contains("not found"), "{:?}", info.message);
+    // Plain words that name where it looked and what to do.
+    let message = info.message.as_deref().unwrap();
+    assert!(message.contains("codex.exe") && message.contains("Check its path"), "{message:?}");
 }
 
 #[tokio::test]
@@ -781,7 +783,7 @@ async fn a_missing_binary_ends_the_session_with_a_helpful_error() {
     let (tx, rx) = crossfire::mpsc::unbounded_async();
     let _handle = provider::start(ProviderKind::Codex, spec, tx);
     let Ok(Ok((_, AgentEvent::Exited { error: Some(error) }))) = tokio::time::timeout(WAIT, rx.recv()).await else { panic!() };
-    assert!(error.contains("not found"), "{error}");
+    assert!(error.contains("wasn’t found") && error.contains("Check its path"), "{error}");
 }
 
 #[tokio::test]
