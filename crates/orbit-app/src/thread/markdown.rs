@@ -27,7 +27,7 @@ use gpui_kit::component::text::{
     InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView, markdown_ast as mdast,
 };
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, Theme, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Theme, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_markdown as om;
@@ -394,11 +394,28 @@ fn framed(id: String, label: impl Into<SharedString>, icon: Lucide, actions: Vec
         .into_any_element()
 }
 
-/// A fence's code as the reply's code blocks draw it (highlighted).
-fn code_view(id: String, lang: &str, code: &str) -> AnyElement {
+/// A fence as Markdown, whatever backticks its code holds.
+fn fenced(lang: &str, code: &str) -> String {
     let fence = "`".repeat(code.split(|c| c != '`').map(str::len).max().unwrap_or(0).max(2) + 1);
-    let source = format!("{fence}{lang}\n{code}\n{fence}");
-    div().px_2().child(TextView::markdown(ElementId::Name(id.into()), source).selectable(true)).into_any_element()
+    format!("{fence}{lang}\n{code}\n{fence}")
+}
+
+/// A fence's code as the reply's code blocks draw it (highlighted), on the
+/// reply's own edge.
+fn code_view(id: String, lang: &str, code: &str) -> AnyElement {
+    TextView::markdown(ElementId::Name(id.into()), fenced(lang, code)).selectable(true).into_any_element()
+}
+
+/// A fence's code as the body of a [`framed`] block: the frame is its box,
+/// so the code draws no second border or corners, and no language in its
+/// corner (the header names what it is).
+fn framed_code(id: String, lang: &str, code: &str) -> AnyElement {
+    let flat = StyleRefinement::default().border_0().rounded_none();
+    TextView::markdown(ElementId::Name(id.into()), fenced(lang, code))
+        .selectable(true)
+        .style(gpui_kit::component::text::TextViewStyle::default().code_block(flat))
+        .code_block_actions(|_, _, _| div())
+        .into_any_element()
 }
 
 /// `what` failed, then why, as sentences: the reason may be a library's
@@ -419,11 +436,27 @@ fn failure_text(what: &str, why: &str) -> String {
 fn failure_note(text: String, theme: &Theme) -> AnyElement {
     h_flex()
         .gap_1p5()
-        .px_2()
         .text_xs()
         .text_color(theme.muted_foreground)
         .child(Icon::new(Lucide::TriangleAlert).xsmall().text_color(theme.warning))
         .child(div().flex_1().min_w_0().child(text))
+        .into_any_element()
+}
+
+/// A display formula's actions: Show TeX (or Show formula) and Copy.
+fn tex_actions(base: &str, source: &Entity<bool>, tex: &str, show_source: bool) -> AnyElement {
+    let toggle = source.clone();
+    h_flex()
+        .gap_0p5()
+        .child(
+            Button::new(ElementId::Name(format!("{base}-toggle").into()))
+                .ghost()
+                .xsmall()
+                .icon(if show_source { Lucide::Sigma } else { Lucide::Code })
+                .tooltip(if show_source { "Show formula" } else { "Show TeX" })
+                .on_click(move |_, _, cx| flip(&toggle, cx)),
+        )
+        .child(Clipboard::new(ElementId::Name(format!("{base}-copy").into())).value(SharedString::from(tex.to_owned())))
         .into_any_element()
 }
 
@@ -450,41 +483,30 @@ fn render_block(reply: &Reply, node: &MarkdownNode, window: &mut Window, cx: &mu
                     .py_2()
                     .child(h_flex().child(div().mx_auto().flex_none().child(img(shown.image.clone()).w(px(shown.width)).h(px(shown.height)))))
                     .into_any_element(),
-                (result, _) => v_flex()
-                    .gap_1()
-                    .py_1()
-                    // What failed above the source it leaves, as a diagram's does.
-                    .when_some(result.as_ref().err(), |el, err| el.child(failure_note(failure_text("Couldn’t draw the formula", err), &theme)))
+                // The TeX a formula is drawn from: the toggle back and Copy
+                // sit in the code block's own corner, where a reply's code
+                // block keeps its actions.
+                (Ok(_), true) => {
+                    let (base, toggle, tex) = (base.clone(), source.clone(), tex.clone());
+                    TextView::markdown(ElementId::Name(format!("{base}-tex").into()), fenced("latex", &tex))
+                        .selectable(true)
+                        .code_block_actions(move |_, _, _| tex_actions(&base, &toggle, &tex, true))
+                        .into_any_element()
+                }
+                // What failed above the source it leaves, as a diagram's does.
+                (Err(err), _) => v_flex()
+                    .gap_2()
+                    .child(failure_note(failure_text("Couldn’t draw the formula", err), &theme))
                     .child(code_view(format!("{base}-tex"), "latex", tex))
                     .into_any_element(),
             };
-            let toggle = source.clone();
             div()
                 .relative()
                 .w_full()
                 .group(group.clone())
                 .child(body)
-                .when(drawn.is_ok(), |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .flex()
-                            .gap_0p5()
-                            .opacity(if show_source { 1. } else { 0. })
-                            .group_hover(group, |s| s.opacity(1.))
-                            .child(
-                                Button::new(ElementId::Name(format!("{base}-toggle").into()))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(if show_source { Lucide::Sigma } else { Lucide::Code })
-                                    .selected(show_source)
-                                    .tooltip(if show_source { "Show formula" } else { "Show TeX" })
-                                    .on_click(move |_, _, cx| flip(&toggle, cx)),
-                            )
-                            .child(Clipboard::new(ElementId::Name(format!("{base}-copy").into())).value(SharedString::from(tex.clone()))),
-                    )
+                .when(drawn.is_ok() && !show_source, |el| {
+                    el.child(div().absolute().top_0().right_0().opacity(0.).group_hover(group, |s| s.opacity(1.)).child(tex_actions(&base, &source, tex, false)))
                 })
                 .into_any_element()
         }
@@ -492,19 +514,19 @@ fn render_block(reply: &Reply, node: &MarkdownNode, window: &mut Window, cx: &mu
             let Some(fence) = node.data::<Fence>() else { return div().into_any_element() };
             let kind = om::mermaid::kind(&fence.code).unwrap_or("Diagram");
             if reply.streaming {
-                return framed(base.clone(), kind, Lucide::Workflow, vec![], code_view(format!("{base}-code"), "mermaid", &fence.code), &theme);
+                return framed(base.clone(), kind, Lucide::Workflow, vec![], framed_code(format!("{base}-code"), "mermaid", &fence.code), &theme);
             }
             let source = toggle_state(format!("{base}-src"), false, window, cx);
             let show_code = *source.read(cx);
             let state = diagram(&fence.code, &theme, cx);
             let body: AnyElement = match (&state, show_code) {
-                (_, true) => code_view(format!("{base}-code"), "mermaid", &fence.code),
+                (_, true) => framed_code(format!("{base}-code"), "mermaid", &fence.code),
                 (DiagramState::Laying, _) => h_flex().h(rems(6.)).justify_center().child(Spinner::new().small()).into_any_element(),
                 (DiagramState::Failed(err), _) => v_flex()
                     .gap_1()
                     .pt_2()
-                    .child(failure_note(failure_text("Couldn’t draw the diagram", err), &theme))
-                    .child(code_view(format!("{base}-code"), "mermaid", &fence.code))
+                    .child(div().px_2().child(failure_note(failure_text("Couldn’t draw the diagram", err), &theme)))
+                    .child(framed_code(format!("{base}-code"), "mermaid", &fence.code))
                     .into_any_element(),
                 (DiagramState::Ready(shown), false) => {
                     let (image, name) = (shown.image.clone(), kind.to_owned());
@@ -552,7 +574,7 @@ fn render_block(reply: &Reply, node: &MarkdownNode, window: &mut Window, cx: &mu
                     .child(TextView::markdown(ElementId::Name(format!("{base}-md").into()), text).selectable(true).markdown_extensions(extensions(&nested)))
                     .into_any_element()
             } else {
-                code_view(format!("{base}-code"), &fence.lang, &fence.code)
+                framed_code(format!("{base}-code"), &fence.lang, &fence.code)
             };
             let toggle = rendered.clone();
             let actions = vec![
@@ -759,7 +781,8 @@ fn render_inline(reply: &Reply, node: &MarkdownNode, context: &InlineRenderConte
             let tooltip = if back { "Back to the reference" } else { "Go to the note" };
             let element = div()
                 .id(ElementId::Name(base.into()))
-                .px_0p5()
+                // A reference number sits right against its word, as in print.
+                .when(back, |el| el.px_0p5())
                 .text_color(theme.link)
                 .cursor_pointer()
                 .hover(|s| s.underline())
