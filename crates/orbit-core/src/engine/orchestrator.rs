@@ -533,18 +533,22 @@ impl Orchestrator {
         self.ensure_fetch_loop();
         self.restore_terminals();
         // Before the queues below, so a continued turn runs first.
-        let continued = self.resume_cut_off();
+        let mut cut = self.resume_cut_off();
         self.drop_unused_side_chats();
         let threads: Vec<Thread> = self.store.threads().cloned().collect();
         for thread in threads {
             let id = thread.id;
+            // One notice per thread the restart stopped: how, then what
+            // waits for the user.
+            let mut stopped = cut.stopped.remove(&id);
+            let mut held = 0;
             if !thread.pending.is_empty() {
                 let pending: Vec<RequestId> = thread.pending.iter().map(|p| p.request.id).collect();
                 if self.store.load_timeline(id).is_ok() {
                     for request in pending {
-                        self.settle_request(id, request, Decision::Deny { feedback: "Orbit restarted before this was answered.".into() });
+                        self.settle_request(id, request, Decision::unanswered(UnansweredReason::Restarted));
                     }
-                    self.notice(id, NoticeLevel::Info, "Orbit restarted while this thread was waiting for you. Send a message to continue.".into());
+                    stopped.get_or_insert_with(|| super::resume::STOPPED.to_owned());
                 }
                 self.update_thread(id, |t| t.pending.clear());
             }
@@ -573,17 +577,22 @@ impl Orchestrator {
                 // the restart. Any other queue waits for the user to resume
                 // it: it was written for a turn the restart cut short.
                 let limited = matches!(thread.status, ThreadStatus::RateLimited { .. });
-                if count > 0 && !limited && !continued.contains(&id) {
+                if count > 0 && !limited && !cut.continued.contains(&id) {
                     if let Some(runtime) = self.runtimes.get_mut(&id) {
                         runtime.queue_held = true;
                     }
-                    let held = match count {
-                        1 => "Orbit restarted with a message queued. It waits until you resume the queue.".to_owned(),
-                        n => format!("Orbit restarted with {n} messages queued. They wait until you resume the queue."),
-                    };
-                    self.notice(id, NoticeLevel::Info, held);
+                    held = count;
                     self.publish_live(id);
                 }
+            }
+            if stopped.is_some() || held > 0 {
+                let first = stopped.unwrap_or_else(|| "Orbit restarted.".to_owned());
+                let then = match held {
+                    0 => "Send a message to continue.".to_owned(),
+                    1 => "1 queued message waits until you resume the queue.".to_owned(),
+                    n => format!("{n} queued messages wait until you resume the queue."),
+                };
+                self.notice(id, NoticeLevel::Info, format!("{first} {then}"));
             }
             if !self.open.contains(&id) && self.runtimes.get(&id).is_none_or(|r| r.turn.is_none()) {
                 self.unload_timeline(id);
@@ -2259,7 +2268,7 @@ impl Orchestrator {
                     .and_then(|t| t.pending.iter().find(|p| p.request.provider_ref == provider_ref))
                     .map(|p| p.request.id);
                 if let Some(request) = request {
-                    self.settle_request(thread_id, request, Decision::Deny { feedback: "Withdrawn by the agent.".into() });
+                    self.settle_request(thread_id, request, Decision::unanswered(UnansweredReason::Withdrawn));
                 }
             }
             AgentEvent::Usage(usage) => {

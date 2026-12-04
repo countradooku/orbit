@@ -2,18 +2,20 @@
 //!
 //! When Orbit (or its background host) stops while an agent works, the turn
 //! stops with it: the store finds those threads still marked running when it
-//! opens ([`crate::store::Store::take_cut_off`]). On start, each one gets a
-//! notice in its timeline. With the setting on and the turn active within
-//! the last hour ([`CONTINUE_WITHIN_MS`]), a message asks the agent to
-//! continue in the same session, and the thread's queue sends after it as
-//! usual. Otherwise nothing is sent: the notice says why, and the queue waits
-//! for Resume ([`Orchestrator::recover`]).
+//! opens ([`crate::store::Store::take_cut_off`]). On start, each one is
+//! marked idle in the log, so the next start doesn't find it again, and
+//! gets one short notice in its timeline. With the setting on and the turn
+//! active within the last hour ([`CONTINUE_WITHIN_MS`]), a message asks the
+//! agent to continue in the same session, and the thread's queue sends
+//! after it as usual. Otherwise nothing is sent: [`Orchestrator::recover`]
+//! posts the notice, with what waits for the user (a message, or the held
+//! queue) in the same line.
 //!
 //! A turn that was itself such a continuation is not continued again, so a
 //! turn that keeps bringing Orbit down cannot restart it in a loop. Archived,
 //! settled and snoozed threads are left alone.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use orbit_proto::*;
 
@@ -27,6 +29,20 @@ repeat anything that changes files or state, and say so if you can't tell.";
 /// A turn last active longer ago than this is not continued: the work around
 /// it has likely moved on, and an agent picking it up unasked would surprise.
 pub const CONTINUE_WITHIN_MS: u64 = 60 * 60 * 1000;
+
+/// The first words of the notice for a turn a restart stopped.
+pub const STOPPED: &str = "Orbit restarted; this turn stopped.";
+
+/// What [`Orchestrator::resume_cut_off`] did with the turns a restart cut
+/// off.
+#[derive(Debug, Default)]
+pub(crate) struct CutOff {
+    /// Threads whose turn it continued; their queues are not held.
+    pub continued: HashSet<ThreadId>,
+    /// Threads whose stopped turn waits for the user, with the notice's
+    /// first sentence; [`Orchestrator::recover`] says what waits after it.
+    pub stopped: HashMap<ThreadId, String>,
+}
 
 /// What happened to a cut-off thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,15 +59,17 @@ enum Fate {
 }
 
 impl Orchestrator {
-    /// Continues (or reports) the turns the last process's end cut off.
-    /// Called once from [`Orchestrator::recover`]; returns the threads whose
-    /// turn it continued, whose queues therefore are not held.
-    pub(crate) fn resume_cut_off(&mut self) -> HashSet<ThreadId> {
+    /// Continues the turns the last process's end cut off, or says which
+    /// wait for the user. Called once from [`Orchestrator::recover`].
+    pub(crate) fn resume_cut_off(&mut self) -> CutOff {
         let enabled = self.store.settings().sessions.resume_after_restart;
         let now = self.restart_clock.unwrap_or_else(now_ms);
-        let mut continued = HashSet::new();
+        let mut cut = CutOff::default();
         for id in self.store.take_cut_off() {
             let Some(thread) = self.store.thread(id).cloned() else { continue };
+            // The store marked it idle in memory only: log that, or every
+            // later start would find the same turn cut off and say so again.
+            self.emit(Event::ThreadUpserted(Box::new(thread.clone())));
             let fate = if thread.archived || thread.settled_ms.is_some() || thread.snoozed_until.is_some() {
                 Fate::Skip
             } else if !enabled {
@@ -64,34 +82,26 @@ impl Orchestrator {
                     _ => Fate::Continue,
                 }
             };
-            let notice = match fate {
+            let stopped = match fate {
                 Fate::Skip => continue,
                 Fate::Continue => {
-                    "Orbit restarted while this thread was working, which stopped its turn. Continuing it.".to_owned()
-                }
-                Fate::Off => "Orbit restarted while this thread was working, which stopped its turn. It wasn’t \
-                              continued because Continue turns cut off by a restart is off in Settings. Send a \
-                              message to continue."
-                    .to_owned(),
-                Fate::Again => "Orbit restarted again before the continued turn finished, so it isn’t continued a \
-                                second time. Send a message to continue."
-                    .to_owned(),
-                Fate::Old { ago_ms } => format!(
-                    "Orbit restarted {} after this turn was cut off, so it wasn’t continued. Send a message to continue.",
-                    ago_words(ago_ms)
-                ),
-            };
-            self.notice(id, NoticeLevel::Info, notice);
-            if fate == Fate::Continue {
-                match self.send(id, CONTINUE_PROMPT.into(), Vec::new(), false) {
-                    Ok(_) => {
-                        continued.insert(id);
+                    self.notice(id, NoticeLevel::Info, format!("{STOPPED} Continuing it."));
+                    match self.send(id, CONTINUE_PROMPT.into(), Vec::new(), false) {
+                        Ok(_) => {
+                            cut.continued.insert(id);
+                        }
+                        Err(err) => self.notice(id, NoticeLevel::Error, format!("Couldn’t continue the turn: {err}")),
                     }
-                    Err(err) => self.notice(id, NoticeLevel::Error, format!("Couldn’t continue the turn: {err}")),
+                    continue;
                 }
-            }
+                Fate::Off => STOPPED.to_owned(),
+                // Why it isn't continued: once is the limit.
+                Fate::Again => "Orbit restarted again; this turn stopped.".to_owned(),
+                Fate::Old { ago_ms } => format!("Orbit restarted {} after this turn stopped.", ago_words(ago_ms)),
+            };
+            cut.stopped.insert(id, stopped);
         }
-        continued
+        cut
     }
 
     /// When the cut-off turn last did anything, as near as the log tells.
