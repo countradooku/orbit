@@ -96,7 +96,7 @@ pub fn needs_forge(trigger: &Trigger) -> bool {
     )
 }
 
-/// A short description of a trigger: `weekdays 9:00`, `when checks fail`.
+/// A short description of a trigger: `weekdays 09:00`, `when checks fail`.
 pub fn describe(trigger: &Trigger) -> String {
     match trigger {
         Trigger::Event(event) => match event {
