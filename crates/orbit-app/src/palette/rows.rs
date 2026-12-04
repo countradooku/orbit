@@ -102,17 +102,8 @@ pub fn wide_row(lead: AnyElement, label: &Text, meta: Option<&Text>, trail: Opti
         .into_any_element()
 }
 
-/// A short muted tag at a row's end ("Current").
+/// A short muted word at a row's end ("Current"): text in the trailing
+/// lane, like an age, not a chip.
 pub fn tag(text: impl Into<SharedString>, cx: &App) -> AnyElement {
-    let theme = cx.theme();
-    div()
-        .flex_none()
-        .px_1p5()
-        .rounded(theme.radius_tokens().sm)
-        .border_1()
-        .border_color(theme.border)
-        .text_xs()
-        .text_color(theme.muted_foreground)
-        .child(text.into())
-        .into_any_element()
+    note(text, cx)
 }

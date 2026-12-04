@@ -126,7 +126,7 @@ impl SearchFiles {
             let task = app.update(cx, |app, cx| app.call(command, cx));
             let result = match task.await {
                 Ok(Reply::Workspace(WorkspaceReply::Contents(found))) => Ok(*found),
-                Ok(_) => Err("The host answered something else.".to_owned()),
+                Ok(_) => Err("Orbit got an answer it can’t read. Try again.".to_owned()),
                 Err(message) => Err(message),
             };
             let _ = this.update(cx, |this, cx| {
@@ -186,7 +186,7 @@ impl Render for SearchFiles {
         let status: String = match (&self.found, self.searching) {
             (_, true) if self.answered.is_empty() => "Searching…".into(),
             (None, _) => format!("Searching {}. Ignored and binary files are left out.", self.place),
-            (Some(Err(message)), _) => message.clone(),
+            (Some(Err(message)), _) => format!("Couldn’t search the files. {message}"),
             (Some(Ok(found)), _) if found.matches.is_empty() => format!("No line contains “{}”.", self.answered),
             (Some(Ok(found)), _) => {
                 let files = {
@@ -195,9 +195,9 @@ impl Render for SearchFiles {
                     paths.len()
                 };
                 let lines = found.matches.len();
-                let more = if found.truncated { " · more not shown: narrow the search" } else { "" };
+                let (first, more) = if found.truncated { ("First ", " · Narrow the search to see the rest") } else { ("", "") };
                 format!(
-                    "{lines} line{} in {files} file{}{more}",
+                    "{first}{lines} line{} in {files} file{}{more}",
                     if lines == 1 { "" } else { "s" },
                     if files == 1 { "" } else { "s" }
                 )
@@ -211,7 +211,7 @@ impl Render for SearchFiles {
                     h_flex()
                         .id(SharedString::from(format!("file-{}", found.path)))
                         .gap_1p5()
-                        .px_3()
+                        .px_4()
                         .pt_2()
                         .pb_0p5()
                         .text_xs()
@@ -229,7 +229,8 @@ impl Render for SearchFiles {
                 .map(|(a, b)| {
                     (
                         *a as usize..*b as usize,
-                        HighlightStyle { background_color: Some(theme.warning.opacity(0.28)), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() },
+                        // As the palette's `%` rows mark the same matches.
+                        HighlightStyle { color: Some(theme.list_highlight_foreground), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() },
                     )
                 })
                 .collect();
@@ -238,15 +239,17 @@ impl Render for SearchFiles {
             rows.push(
                 h_flex()
                     .id(("match", ix))
-                    .mx_1p5()
-                    .px_1p5()
+                    // Margin and padding together land on the dialog's
+                    // leading spine, as the file headers do.
+                    .mx_2()
+                    .px_2()
                     .py_0p5()
                     .gap_2()
                     .rounded(theme.radius)
                     .text_sm()
                     .cursor_default()
-                    .when(selected, |el| el.bg(theme.accent).text_color(theme.accent_foreground))
-                    .when(!selected, |el| el.hover(|s| s.bg(theme.accent.opacity(0.5))))
+                    .when(selected, |el| el.bg(theme.list_active))
+                    .when(!selected, |el| el.hover(|s| s.bg(theme.list_hover)))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_match(&item, window, cx)))
                     .child(
                         div()
@@ -270,6 +273,9 @@ impl Render for SearchFiles {
                     .into_any_element(),
             );
         }
+        let hint = |keys: &[&'static str], label: &'static str| {
+            h_flex().gap_1().children(keys.iter().map(|k| crate::ui::keycap(k))).child(label)
+        };
         v_flex()
             .key_context("SearchFiles")
             // Up and Down pick a line while the field keeps the focus.
@@ -326,13 +332,14 @@ impl Render for SearchFiles {
                 h_flex()
                     .px_4()
                     .py_2()
-                    .gap_3()
+                    .gap_4()
                     .border_t_1()
                     .border_color(theme.border)
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("↑ ↓ pick a line")
-                    .child("Enter opens it"),
+                    .child(hint(&["up", "down"], "Move"))
+                    .when(!matches.is_empty(), |el| el.child(hint(&["enter"], "Open")))
+                    .child(hint(&["escape"], "Close")),
             )
     }
 }

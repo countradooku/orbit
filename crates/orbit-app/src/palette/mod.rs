@@ -573,10 +573,22 @@ fn thread_key(id: ThreadId) -> String {
     format!("t:{}", id.0)
 }
 
+/// Whether a thread belongs in Needs you, as the sidebar sorts it: a
+/// request, a usage limit, or a failure the user has not seen yet (a seen
+/// one is ready again).
+fn needs_you(thread: &Thread) -> bool {
+    match Attention::of(thread) {
+        Attention::Waiting | Attention::RateLimited => true,
+        Attention::Failed => thread.unread,
+        Attention::Working | Attention::Unread | Attention::Idle => false,
+    }
+}
+
 /// How much a thread's state lifts it in results.
 fn attention_boost(thread: &Thread) -> i32 {
     match Attention::of(thread) {
         Attention::Waiting => 30,
+        Attention::Failed if !thread.unread => 0,
         Attention::Failed | Attention::RateLimited => 20,
         Attention::Unread => 12,
         Attention::Working => 6,
@@ -605,19 +617,13 @@ fn activity_boost(ctx: &Ctx, thread: &Thread) -> i32 {
 /// commands and the searches.
 fn home_groups(ctx: &Ctx) -> Groups {
     let mut groups: Groups = Vec::new();
-    // The sidebar's Needs you: a question or approval, a failure or a usage
-    // limit; questions first.
+    // The sidebar's Needs you: a question or approval, a usage limit or an
+    // unseen failure; questions first.
     let mut needs: Vec<&Thread> = ctx
         .state
         .threads
         .values()
-        .filter(|t| {
-            !t.archived
-                && !t.side
-                && t.settled_ms.is_none()
-                && t.snoozed_until.is_none()
-                && matches!(Attention::of(t), Attention::Waiting | Attention::Failed | Attention::RateLimited)
-        })
+        .filter(|t| !t.archived && !t.side && t.settled_ms.is_none() && t.snoozed_until.is_none() && needs_you(t))
         .collect();
     needs.sort_by_key(|t| (std::cmp::Reverse(attention_boost(t)), std::cmp::Reverse(t.updated_ms)));
     needs.truncate(5);
@@ -956,7 +962,7 @@ fn placeholder(session: &Session, page: Option<Page>, query: &str, cx: &App) -> 
         Mode::All => "Search threads, commands and settings".into(),
         Mode::Commands => "Run a command…".into(),
         Mode::Messages => "Search the text of every message…".into(),
-        Mode::Files => format!("Find a file in {} · name:line opens at a line", root()).into(),
+        Mode::Files => format!("Find a file in {} (name:line opens at the line)", root()).into(),
         Mode::Contents => format!("Search the text of {}’s files…", root()).into(),
         Mode::Paths => "A folder to add: ~/Code/app, ./packages/web (from the project)…".into(),
     }
@@ -973,14 +979,14 @@ fn empty_text(session: &Session, query: &str, cx: &App) -> SharedString {
         Mode::Commands => "No command matches.".into(),
         Mode::Messages if short => "Type at least two characters to search messages.".into(),
         Mode::Messages => match session.messages.borrow().answer_for(rest) {
-            Some(Err(error)) => error.clone().into(),
+            Some(Err(error)) => format!("Couldn’t search messages. {error}").into(),
             Some(Ok(_)) => "No message contains that.".into(),
             None => "Searching…".into(),
         },
         _ if search_root(session, cx).is_none() => "Add a project to search its files.".into(),
         Mode::Files if split_line(rest).0.is_empty() => "Type part of a file’s name.".into(),
         Mode::Files => match session.files.borrow().answer_for(split_line(rest).0) {
-            Some(Err(error)) => error.clone().into(),
+            Some(Err(error)) => format!("Couldn’t list files. {error}").into(),
             Some(Ok(_)) => "No file has that name.".into(),
             None => "Searching…".into(),
         },
@@ -992,7 +998,7 @@ fn empty_text(session: &Session, query: &str, cx: &App) -> SharedString {
         },
         Mode::Contents if short => "Type at least two characters to search the files’ text.".into(),
         Mode::Contents => match session.contents.borrow().answer_for(rest) {
-            Some(Err(error)) => error.clone().into(),
+            Some(Err(error)) => format!("Couldn’t search the files. {error}").into(),
             Some(Ok(_)) => "No file contains that.".into(),
             None => "Searching…".into(),
         },
@@ -1014,6 +1020,11 @@ fn render_footer(session: &Session, state: &CommandState, cx: &App) -> AnyElemen
     } else {
         "Close"
     };
+    // Enter's word follows the highlighted row: a command runs, a theme
+    // is used, everything else opens.
+    let enter = state
+        .selected_index()
+        .and_then(|ix| session.targets.borrow().get(ix.section).and_then(|s| s.get(ix.row)).map(|(t, _)| enter_label(t)));
     let (mode, rest) = Mode::of(&query);
     let status: Option<String> = match mode {
         _ if in_menu => None,
@@ -1045,7 +1056,7 @@ fn render_footer(session: &Session, state: &CommandState, cx: &App) -> AnyElemen
         .text_xs()
         .text_color(theme.muted_foreground)
         .child(hint(&["up", "down"], "Move"))
-        .child(hint(&["enter"], "Open"))
+        .when_some(enter, |el, enter| el.child(hint(&["enter"], enter)))
         .map(|el| match (in_menu, query.is_empty()) {
             (true, true) => el.child(hint(&["backspace", "escape"], "Back")),
             (true, false) => el.child(hint(&["escape"], escape)),
@@ -1056,13 +1067,29 @@ fn render_footer(session: &Session, state: &CommandState, cx: &App) -> AnyElemen
         .into_any_element()
 }
 
+/// What Enter does to a row, in one word.
+fn enter_label(target: &Target) -> &'static str {
+    match target {
+        Target::Action(_) | Target::Run(_) | Target::NewThreadIn(_) => "Run",
+        Target::Theme { .. } => "Use",
+        Target::Thread(_)
+        | Target::Message { .. }
+        | Target::File { .. }
+        | Target::Setting(_)
+        | Target::Page(_)
+        | Target::Mode(_)
+        | Target::ModeIn(..) => "Open",
+    }
+}
+
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Groups, Mode, Row, Target, next_mode, promote, split_line};
+    use super::{Groups, Mode, Row, Target, needs_you, next_mode, promote, split_line};
+    use orbit_proto::{Thread, ThreadStatus};
     use gpui_kit::component::command::CommandItem;
     use orbit_proto::ColorMode;
 
@@ -1094,6 +1121,16 @@ mod tests {
         assert_eq!(split_line("src/main.rs"), ("src/main.rs", None));
         assert_eq!(split_line("a:b"), ("a:b", None));
         assert_eq!(split_line(":3"), (":3", None));
+    }
+
+    #[test]
+    fn needs_you_agrees_with_the_sidebar() {
+        let failed = |unread| Thread { status: ThreadStatus::Failed { message: "x".into() }, unread, ..Default::default() };
+        assert!(needs_you(&failed(true)), "an unseen failure needs you");
+        assert!(!needs_you(&failed(false)), "a seen failure is ready again");
+        assert!(needs_you(&Thread { status: ThreadStatus::RateLimited { resets_ms: 0 }, ..Default::default() }));
+        assert!(needs_you(&Thread { status: ThreadStatus::Waiting, ..Default::default() }));
+        assert!(!needs_you(&Thread { unread: true, ..Default::default() }), "a new result is not a request");
     }
 
     fn row(key: &str) -> Row {
