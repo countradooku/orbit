@@ -490,7 +490,10 @@ fn render_block(reply: &Reply, node: &MarkdownNode, window: &mut Window, cx: &mu
                     let (base, toggle, tex) = (base.clone(), source.clone(), tex.clone());
                     TextView::markdown(ElementId::Name(format!("{base}-tex").into()), fenced("latex", &tex))
                         .selectable(true)
-                        .code_block_actions(move |_, _, _| tex_actions(&base, &toggle, &tex, true))
+                        .code_block_actions(move |_, window, cx| {
+                            let (top, right) = super::rows::code_actions_offset(cx.theme().mono_font_size, window.rem_size());
+                            div().mt(top).mr(right).child(tex_actions(&base, &toggle, &tex, true))
+                        })
                         .into_any_element()
                 }
                 // What failed above the source it leaves, as a diagram's does.

@@ -1272,8 +1272,9 @@ fn render_assistant(
                     let _ = tasks.update(cx, |this, cx| this.toggle_task(id, event.marker_range(), event.checked(), cx));
                 })
                 .table_actions(|table, _, cx| super::markdown::table_actions(table, cx))
-                .code_block_actions(move |block, _, cx| {
-                    code_block_actions(&code, id, wrap, block.lang(), block.meta(), block.code(), cx)
+                .code_block_actions(move |block, window, cx| {
+                    let (top, right) = code_actions_offset(cx.theme().mono_font_size, window.rem_size());
+                    div().mt(top).mr(right).child(code_block_actions(&code, id, wrap, block.lang(), block.meta(), block.code(), cx))
                 }),
         )
         // The reply's menu on a right click away from its links (a link's
@@ -1493,6 +1494,19 @@ impl ThreadView {
         }
         cx.notify();
     }
+}
+
+/// Where a code block's action row sits inside the corner GPUI Kit gives
+/// it (`top_2`/`right_2` of the block, on the code's own background), as
+/// `(top, right)` margins: its middle on the middle of the code's first
+/// line (the block's 14 px top padding plus half a 1.6 line of `code_size`
+/// text), and its last glyph on the code's trailing inset (`px_4`), well
+/// clear of the turn navigator in the gutter beside the column. The row is
+/// an extra-small button high (1.25 rem).
+pub(super) fn code_actions_offset(code_size: Pixels, rem: Pixels) -> (Pixels, Pixels) {
+    let first_line_middle = px(14.) + code_size * 0.8;
+    let row_middle = rem * 0.5 + rem * 0.625;
+    ((first_line_middle - row_middle).max(px(0.)), rem * 0.25)
 }
 
 /// The corner of a fenced code block: its language, Paste in terminal for
@@ -1962,6 +1976,19 @@ fn render_turn_end(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn code_block_actions_sit_on_the_first_line_inside_the_code_inset() {
+        use super::code_actions_offset;
+        use gpui_kit::px;
+        // 13 px code: its first line's middle is 14 + 10.4 = 24.4 px down;
+        // the kit's corner puts the row's middle at 8 + 10 = 18 px.
+        let (top, right) = code_actions_offset(px(13.), px(16.));
+        assert!((f32::from(top) - 6.4).abs() < 0.01, "{top:?}");
+        assert_eq!(right, px(4.), "the last glyph on the code's 1 rem inset");
+        // Big enough a rem that the corner is already lower: no lift above it.
+        assert_eq!(code_actions_offset(px(13.), px(40.)).0, px(0.));
+    }
+
     #[test]
     fn shell_blocks_are_pasted_without_enter() {
         use super::shell_input;
