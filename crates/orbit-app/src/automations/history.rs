@@ -64,7 +64,7 @@ pub fn timeline(runs: &[AutomationRun], view: WeakEntity<AutomationsView>, state
         return div()
             .text_sm()
             .text_color(theme.muted_foreground)
-            .child("No runs yet. Its first run appears here, linked to the thread it starts.")
+            .child("No runs yet. Each run starts a thread, listed here to open.")
             .into_any_element();
     }
     let now = now_ms();
