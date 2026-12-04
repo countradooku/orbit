@@ -306,8 +306,8 @@ fn main() {
                 MenuItem::separator(),
                 MenuItem::action("Toggle Sidebar", actions::ToggleSidebar),
                 MenuItem::action("Command Palette", actions::OpenPalette),
-                MenuItem::separator(),
-                MenuItem::action("Enter Full Screen", actions::ToggleFullScreen),
+                // No full screen item: macOS adds one to a View menu itself,
+                // reading Enter or Exit as the window is.
             ]),
             Menu::new("Window").items([
                 MenuItem::action("Minimize", actions::MinimizeWindow),
