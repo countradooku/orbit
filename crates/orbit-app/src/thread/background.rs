@@ -158,8 +158,14 @@ impl ThreadView {
         }
         let now = now_ms();
         let view = cx.weak_entity();
+        let can_stop = self.stops_tasks(cx);
+        let mut stops: std::collections::HashMap<ItemId, AnyElement> = tasks
+            .iter()
+            .filter(|t| can_stop && t.state == TaskState::Running)
+            .map(|t| (t.job.item, self.stop_control(("task-stop", t.job.item.0), t.job.item, &theme, cx)))
+            .collect();
         let (running, finished): (Vec<Task>, Vec<Task>) = tasks.into_iter().partition(|t| t.state == TaskState::Running);
-        let section = |label: &'static str, list: Vec<Task>, window: &mut Window| {
+        let mut section = |label: &'static str, list: Vec<Task>, window: &mut Window| {
             (!list.is_empty()).then(|| {
                 v_flex()
                     .gap_0p5()
@@ -192,7 +198,8 @@ impl ThreadView {
                         .map(|row| match state {
                             TaskState::Running => row
                                 .child(super::worklog::spinner(("task-spin", item.0), &theme))
-                                .child(super::details::note(format::duration(now.saturating_sub(task.job.started_ms) / 1000 * 1000), &theme)),
+                                .child(super::details::note(format::duration(now.saturating_sub(task.job.started_ms) / 1000 * 1000), &theme))
+                                .children(stops.remove(&item)),
                             TaskState::Failed => row.child(div().flex_none().text_xs().text_color(theme.danger).child(state.label())),
                             _ => row.child(super::details::note(state.label(), &theme)),
                         })
@@ -242,6 +249,49 @@ impl ThreadView {
         )
     }
 
+    /// Whether the thread's agent can stop one task on its own.
+    fn stops_tasks(&self, cx: &App) -> bool {
+        self.app.read(cx).state().threads.get(&self.id).is_some_and(|t| t.config.provider.stops_tasks())
+    }
+
+    /// Asks the agent to stop one running task; it reads Stopping… until
+    /// the agent says it ended.
+    pub(super) fn stop_task(&mut self, item: ItemId, window: &mut Window, cx: &mut Context<Self>) {
+        self.stopping_tasks.insert(item);
+        let task = self.app.update(cx, |app, cx| app.call(Command::StopTask { thread: self.id, item }, cx));
+        // Refused: the button comes back, with the reason.
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(message) = task.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    use gpui_kit::component::WindowExt as _;
+                    this.stopping_tasks.remove(&item);
+                    window.push_notification(crate::notify::error(message), cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The Stop control of a running task: a button, or "Stopping…" once
+    /// pressed.
+    fn stop_control(&self, id: impl Into<ElementId>, item: ItemId, theme: &gpui_kit::component::Theme, cx: &mut Context<Self>) -> AnyElement {
+        if self.stopping_tasks.contains(&item) {
+            return div().flex_none().text_xs().text_color(theme.muted_foreground).child("Stopping…").into_any_element();
+        }
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(Lucide::Square))
+            .tooltip("Stop this task")
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.stop_task(item, window, cx);
+            }))
+            .into_any_element()
+    }
+
     /// Shows the Tasks pane, or closes it when it is showing.
     pub(super) fn toggle_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use super::right_panel::Surface;
@@ -265,6 +315,11 @@ impl ThreadView {
         let theme = cx.theme().clone();
         let open = self.background_open;
         let now = now_ms();
+        let mut stops: std::collections::HashMap<ItemId, AnyElement> = if open && self.stops_tasks(cx) {
+            jobs.iter().map(|j| (j.item, self.stop_control(("background-stop", j.item.0), j.item, &theme, cx))).collect()
+        } else {
+            Default::default()
+        };
         Some(
             v_flex()
                 .id("background-work")
@@ -306,6 +361,7 @@ impl ThreadView {
                             .child(icon.xsmall())
                             .child(div().flex_1().min_w_0().truncate().text_color(theme.foreground).child(job.title))
                             .child(format::duration(now.saturating_sub(job.started_ms) / 1000 * 1000))
+                            .children(stops.remove(&item))
                             .child(
                                 Button::new(("background-open", item.0))
                                     .ghost()

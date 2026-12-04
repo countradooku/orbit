@@ -199,6 +199,8 @@ pub struct ThreadView {
     /// Turns that ended: a subagent still running in one works in the
     /// background.
     ended_turns: HashSet<u32>,
+    /// Tasks Stop was pressed on, until they end.
+    stopping_tasks: HashSet<ItemId>,
     /// Turns large enough to open the review by itself
     /// (`crate::review::scopes::proactive_turn`) that were seen with their
     /// final files, and whether the first load has been seen.
@@ -430,6 +432,7 @@ impl ThreadView {
             tool_calls: crate::prefs::get(cx).tool_calls,
             background_open: false,
             ended_turns: HashSet::new(),
+            stopping_tasks: HashSet::new(),
             big_turns: HashSet::new(),
             big_turns_seen: false,
             pending_review: None,
@@ -1261,6 +1264,13 @@ impl ThreadView {
         self.steer_badges = steer_badges;
         self.authors = authors;
         self.ended_turns = ended_turns;
+        // A task that ended is no longer stopping.
+        if !self.stopping_tasks.is_empty()
+            && let Some(timeline) = self.app.read(cx).state().timeline(self.id)
+        {
+            let items = timeline.items();
+            self.stopping_tasks.retain(|id| items.iter().any(|i| i.id == *id && i.status == ItemStatus::Streaming));
+        }
         // A big turn that just got its final files opens the review, when
         // the setting is on; turns already there when the thread opened don't.
         let proactive = crate::prefs::get(cx).review.proactive;
