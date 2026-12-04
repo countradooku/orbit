@@ -147,7 +147,7 @@ impl ThreadView {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.sending.remove(&request);
                 if let Err(message) = result {
-                    window.push_notification(gpui_kit::component::notification::Notification::error(message).title("Couldn’t answer"), cx);
+                    window.push_notification(crate::notify::error(message).title("Couldn’t send the answer"), cx);
                 }
                 this.remeasure_request(request, cx);
                 cx.notify();
@@ -304,6 +304,16 @@ pub(crate) fn render(
         })
         .child(actions(this, weak, request, always, theme))
         .into_any_element()
+}
+
+/// How an answered plan reads: approved, kept planning, or closed by Orbit
+/// before anyone answered (a restart), which is neither.
+fn plan_outcome(request: &AgentRequest, decision: &Decision) -> &'static str {
+    match decision.unanswered_reason() {
+        Some(reason) => reason.summary(),
+        None if decision.kind(request).allows() => "Plan approved",
+        None => "Kept planning",
+    }
 }
 
 /// Why an agent asks although its thread has Full access: its own rules or
@@ -463,7 +473,7 @@ fn render_plan(
     };
     let heading = plan_heading(plan);
     if let Some(decision) = resolution {
-        let approved = decision.kind(request).allows();
+        let outcome = plan_outcome(request, decision);
         return v_flex()
             .mt_2()
             .gap_1()
@@ -481,7 +491,7 @@ fn render_plan(
                             .hover(|s| s.text_color(theme.foreground))
                             .on_click(toggle)
                             .child(Icon::new(Lucide::ListChecks).xsmall())
-                            .child(div().flex_none().child(if approved { "Plan approved" } else { "Kept planning" }))
+                            .child(div().flex_none().child(outcome))
                             .child("·")
                             .child(div().min_w_0().truncate().child(heading))
                             .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall()),
@@ -585,7 +595,7 @@ fn plan_actions(this: &ThreadView, weak: &WeakEntity<ThreadView>, request: &Agen
 
 #[cfg(test)]
 mod tests {
-    use super::{answers, full_access_note, offers_always, resolution_label};
+    use super::{answers, full_access_note, offers_always, plan_outcome, resolution_label};
     use orbit_proto::*;
 
     #[test]
@@ -667,6 +677,20 @@ mod tests {
         // Not the user's words, so not quoted as a denial.
         let withdrawn = Decision::unanswered(UnansweredReason::Withdrawn);
         assert_eq!(resolution_label(&r, &withdrawn), "Withdrawn by the agent");
+    }
+
+    #[test]
+    fn a_plan_a_restart_closed_was_neither_approved_nor_kept() {
+        let plan = AgentRequest {
+            id: RequestId::new(),
+            provider_ref: String::new(),
+            kind: RequestKind::Plan { plan: "1. Do it".into() },
+            resolution: None,
+            choices: Vec::new(),
+        };
+        assert_eq!(plan_outcome(&plan, &Decision::Allow), "Plan approved");
+        assert_eq!(plan_outcome(&plan, &Decision::Deny { feedback: "smaller".into() }), "Kept planning");
+        assert_eq!(plan_outcome(&plan, &Decision::unanswered(UnansweredReason::Restarted)), "Not answered: Orbit restarted");
     }
 
     #[test]
