@@ -128,39 +128,45 @@ impl Entry {
         match self {
             Entry::Section { .. } | Entry::Project { .. } => 2.0,
             Entry::Thread { compact: true, .. } => 2.0,
-            Entry::Thread { compact: false, project: true, .. } => 4.75,
-            Entry::Thread { compact: false, project: false, .. } => 3.5,
+            // Two lines: the title, then where it lives and what it needs.
+            Entry::Thread { compact: false, .. } => 3.5,
         }
     }
 }
 
-/// What a thread needs, in a few words, and the color that carries it.
+/// What a thread needs, in a few words, and whether it calls for the user
+/// (drawn in the foreground color; the rest is muted). The words carry no
+/// hue: the status glyph beside the title carries the color, so a list of
+/// failures and limits does not turn red and orange line by line.
+/// `None` at rest: the row then shows only where the thread lives.
 /// `now` is Unix ms: a working thread counts its time.
-fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &gpui_kit::component::Theme, now: u64) -> (String, Hsla) {
-    let muted = theme.muted_foreground;
+fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, now: u64) -> Option<(String, bool)> {
     if let Some(pending) = thread.pending.first() {
         let text = match &pending.request.kind {
-            RequestKind::Question { .. } => "Has a question for you".to_owned(),
+            RequestKind::Question { .. } => "Has a question".to_owned(),
             kind => ui::request_line(kind),
         };
-        return (text, theme.warning);
+        return Some((text, true));
     }
     let live = state.live.get(&thread.id);
-    match &thread.status {
+    // Ongoing work is shown by the spinning glyph, so its words take no "…".
+    let line = match &thread.status {
         // Its own state: messages wait until the folder is ready.
-        ThreadStatus::Starting if thread.workspace.worktree.is_none() => ("Making the worktree…".into(), muted),
-        ThreadStatus::Starting => ("Running the setup script…".into(), muted),
+        ThreadStatus::Starting if thread.workspace.worktree.is_none() => ("Making the worktree".into(), false),
+        ThreadStatus::Starting => ("Running the setup script".into(), false),
         ThreadStatus::Running => {
             let started = live.map_or(0, |l| l.turn_started_ms);
             match started {
-                0 => ("Working…".into(), muted),
-                started => (format!("Working · {}", working_time(now.saturating_sub(started))), muted),
+                0 => ("Working".into(), false),
+                started => (format!("Working · {}", working_time(now.saturating_sub(started))), false),
             }
         }
-        ThreadStatus::Failed { message } if thread.unread => (format!("Failed · {message}"), theme.danger),
+        // The message is in the peek and the thread; the row says what
+        // happened.
+        ThreadStatus::Failed { .. } if thread.unread => ("Failed".into(), true),
         // Seen: ready again, the failure still named.
-        ThreadStatus::Failed { .. } => ("Ready · the last turn failed".into(), muted),
-        ThreadStatus::RateLimited { resets_ms } => (format::resets_at(*resets_ms, now_ms()), theme.warning),
+        ThreadStatus::Failed { .. } => ("Last turn failed".into(), false),
+        ThreadStatus::RateLimited { resets_ms } => (format::resets_at(*resets_ms, now_ms()), true),
         _ if thread.snoozed_until.is_some() => {
             let until = thread.snoozed_until.unwrap_or_default();
             let local = chrono::Local
@@ -168,16 +174,17 @@ fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &g
                 .single()
                 .map(|t| t.format("%a %H:%M").to_string())
                 .unwrap_or_default();
-            (format!("Snoozed until {local}"), muted)
+            (format!("Snoozed until {local}"), false)
         }
         _ if live.is_some_and(|l| l.background > 0) => {
             let n = live.map_or(0, |l| l.background);
-            (format!("{n} background agent{} working", if n == 1 { "" } else { "s" }), muted)
+            (format!("{n} background agent{} working", if n == 1 { "" } else { "s" }), false)
         }
-        _ if thread.unread => ("New result".into(), theme.primary),
-        // The project has a line of its own; at rest the row names the agent.
-        _ => (ui::model_label(&thread.config, &state.providers), muted),
-    }
+        _ if thread.unread => ("New result".into(), true),
+        _ if thread.woke => ("Back from snooze".into(), true),
+        _ => return None,
+    };
+    Some(line)
 }
 
 /// A working time that ticks: "12s", "4m 05s", "1h 02m".
@@ -1063,9 +1070,8 @@ impl Sidebar {
         let theme = cx.theme();
         let state = self.app.read(cx).state();
         let Some(thread) = state.threads.get(&id) else { return div().into_any_element() };
-        let (status, color) = status_line(thread, state, theme, now_ms());
-        // At rest the status line names the model already.
-        let details: Vec<_> = peek_details(thread, state).into_iter().filter(|(_, text, _)| *text != status).collect();
+        let status = status_line(thread, state, now_ms());
+        let details = peek_details(thread, state);
         let latest = state.timeline(id).and_then(|timeline| {
             timeline.items().iter().rev().find_map(|item| match &item.body {
                 ItemBody::Assistant { text } if !text.trim().is_empty() => Some(tail(text, 6, 480)),
@@ -1109,7 +1115,15 @@ impl Sidebar {
                     .child(StatusGlyph::new(("peek-glyph", id.0), thread, state))
                     .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(display_title(thread).to_owned())),
             )
-            .child(div().text_xs().text_color(color).line_clamp(2).child(status))
+            .when_some(status, |el, (status, strong)| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(if strong { theme.foreground } else { theme.muted_foreground })
+                        .line_clamp(2)
+                        .child(status),
+                )
+            })
             // Where it works and what it is linked to.
             .when(!details.is_empty(), |el| {
                 el.child(v_flex().gap_0p5().text_xs().text_color(theme.muted_foreground).children(details.into_iter().map(
@@ -1232,7 +1246,7 @@ impl Sidebar {
                         .gap_1p5()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if section == Section::NeedsYou { theme.warning } else { theme.muted_foreground })
+                        .text_color(theme.muted_foreground)
                         .cursor_default()
                         .hover(|s| s.text_color(theme.sidebar_foreground))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_section(section, cx)))
@@ -1261,7 +1275,7 @@ impl Sidebar {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.sidebar_foreground)
                         .cursor_default()
-                        .hover(|s| s.bg(theme.sidebar_accent.opacity(0.55)))
+                        .hover(|s| s.bg(crate::theme::sidebar_hover(&theme)))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(id, cx)))
                         .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall().text_color(theme.muted_foreground))
                         .child(match id.and_then(|p| state.projects.iter().find(|x| x.id == p)) {
@@ -1432,23 +1446,19 @@ impl Sidebar {
                             .into_any_element(),
                     };
                     let handle = self.row_focus[&key].clone();
+                    // Selection shows on the row's own surface (a fill), with
+                    // no outline: the list aligns on its text, not on boxes.
                     let base = ui::focusable_row(h_flex().id(("thread-row", id.0)), &handle, open_row, &theme)
                         .group(group.clone())
                         .relative()
                         .h(rems(entry.height() - CARD_GAP))
-                        .px_2p5()
-                        .gap_2p5()
-                        .rounded(theme.radius_lg)
-                        .border_1()
-                        .border_color(transparent_black())
+                        .px_2()
+                        .gap_2()
+                        .rounded(theme.radius)
                         .cursor_default()
-                        .when(open, |el| {
-                            el.bg(theme.sidebar_accent)
-                                .border_color(theme.border.opacity(0.7))
-                                .text_color(theme.sidebar_accent_foreground)
-                        })
+                        .when(open, |el| el.bg(theme.sidebar_accent).text_color(theme.sidebar_accent_foreground))
                         .when(picked && !open, |el| el.bg(theme.primary.opacity(0.12)))
-                        .when(!open && !picked, |el| el.hover(|s| s.bg(theme.sidebar_accent.opacity(0.55))))
+                        .when(!open && !picked, |el| el.hover(|s| s.bg(crate::theme::sidebar_hover(&theme))))
                         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| this.click_thread(id, event, window, cx)))
                         .on_mouse_down(
                             MouseButton::Middle,
@@ -1468,48 +1478,29 @@ impl Sidebar {
                             .child(title_el)
                             .child(trailing)
                     } else {
-                        let (status, status_color) = status_line(thread, state, &theme, now);
-                        let live = state.live.get(&id);
-                        // Trailing marks: its pull request and issues, agents
-                        // in its terminals and in the background.
+                        let status = status_line(thread, state, now);
+                        // At rest a row under a project header still says
+                        // something: the agent working in it.
+                        let status = match status {
+                            None if !project_line => Some((ui::model_label(&thread.config, &state.providers), false)),
+                            status => status,
+                        };
+                        // Its pull request and issues, muted, before the age.
                         let pr = thread.links.iter().find(|l| l.kind == LinkKind::PullRequest).map(|l| l.key.clone());
                         let issues: Vec<String> = thread.links.iter().filter(|l| l.kind == LinkKind::Issue).map(|l| l.key.clone()).collect();
-                        let terminal_agents = live.map_or(0, |l| l.terminals.len());
-                        let background = live.map_or(0, |l| l.background);
-                        let mark = |icon: Lucide, text: Option<String>| {
-                            h_flex()
-                                .flex_none()
-                                .gap_0p5()
-                                .text_color(theme.muted_foreground)
-                                .child(Icon::new(icon).xsmall())
-                                .children(text)
-                        };
-                        let (top_trailing, title_trailing) = if project_line { (Some(trailing), None) } else { (None, Some(trailing)) };
+                        let mark = |icon: Lucide, text: String| h_flex().flex_none().gap_0p5().child(Icon::new(icon).xsmall()).child(text);
+                        let quiet_icon = |icon: Lucide| Icon::new(icon).xsmall().text_color(theme.muted_foreground);
                         base.child(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
                                 .gap_1()
-                                // Where it lives, and when it last moved.
-                                .when(project_line, |el| {
-                                    el.child(
-                                        h_flex()
-                                            .gap_1p5()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(ui::Monogram::new(mark_name.clone(), mark_seed).small())
-                                            .child(div().flex_1().min_w_0().truncate().child(mark_name))
-                                            .children(top_trailing),
-                                    )
-                                })
                                 // What it is, and its state in a fixed trailing slot.
                                 .child(
                                     h_flex()
                                         .gap_1p5()
                                         .child(title_el)
-                                        .when(tiled, |el| {
-                                            el.child(Icon::new(Lucide::LayoutGrid).xsmall().text_color(theme.muted_foreground))
-                                        })
+                                        .when(tiled, |el| el.child(quiet_icon(Lucide::LayoutGrid)))
                                         .when(has_draft, |el| {
                                             el.child(
                                                 div()
@@ -1517,45 +1508,49 @@ impl Sidebar {
                                                     .tooltip(|window, cx| {
                                                         gpui_kit::component::tooltip::Tooltip::new("Unsent draft").build(window, cx)
                                                     })
-                                                    .child(Icon::new(Lucide::Pencil).xsmall().text_color(theme.muted_foreground)),
+                                                    .child(quiet_icon(Lucide::Pencil)),
                                             )
                                         })
-                                        .when(thread.pinned, |el| {
-                                            el.child(Icon::new(Lucide::Pin).xsmall().text_color(theme.muted_foreground))
-                                        })
-                                        .children(title_trailing)
+                                        // Grouped by status the Pinned section says
+                                        // it; grouped by project, pinned rows lead
+                                        // their group and the pin says why.
+                                        .when(thread.pinned && !project_line, |el| el.child(quiet_icon(Lucide::Pin)))
                                         .child(StatusGlyph::new(("glyph", id.0), thread, state)),
                                 )
-                                // Who is working on it, and what it needs.
+                                // Where it lives and what it needs, then its age.
                                 .child(
                                     h_flex()
                                         .gap_1p5()
                                         .text_xs()
-                                        .child(
-                                            h_flex()
-                                                .flex_none()
-                                                .size_4()
-                                                .justify_center()
-                                                .child(ui::provider_icon(thread.config.provider, cx).xsmall()),
-                                        )
-                                        .child(div().flex_1().min_w_0().truncate().text_color(status_color).child(status))
-                                        .when(thread.woke, |el| {
+                                        .text_color(theme.muted_foreground)
+                                        .when(project_line, |el| {
+                                            let has_status = status.is_some();
                                             el.child(
                                                 div()
-                                                    .px_1()
-                                                    .rounded_sm()
-                                                    .bg(theme.primary.opacity(0.15))
-                                                    .text_color(theme.primary)
-                                                    .child("Woke"),
+                                                    .when(has_status, |el| el.flex_initial().max_w(rems(7.)))
+                                                    .when(!has_status, |el| el.flex_1())
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(mark_name.clone()),
+                                            )
+                                            .when(has_status, |el| el.child(div().flex_none().child("·")))
+                                        })
+                                        .when_some(status, |el, (status, strong)| {
+                                            el.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .when(strong, |el| el.text_color(theme.sidebar_foreground))
+                                                    .child(status),
                                             )
                                         })
-                                        .when_some(pr, |el, key| el.child(mark(Lucide::GitPullRequest, Some(key))))
+                                        .when_some(pr, |el, key| el.child(mark(Lucide::GitPullRequest, key)))
                                         .when(!issues.is_empty(), |el| {
                                             let text = if issues.len() == 1 { issues[0].clone() } else { issues.len().to_string() };
-                                            el.child(mark(Lucide::CircleDot, Some(text)))
+                                            el.child(mark(Lucide::CircleDot, text))
                                         })
-                                        .when(terminal_agents > 0, |el| el.child(mark(Lucide::SquareTerminal, None)))
-                                        .when(background > 0, |el| el.child(mark(Lucide::Bot, Some(background.to_string())))),
+                                        .child(trailing),
                                 ),
                         )
                     };
@@ -1752,11 +1747,20 @@ impl Render for Sidebar {
         let has_projects = !state.projects.is_empty();
         // Another computer not reached yet: nothing to add projects to.
         let unreached = crate::hosts::panel::shows(&self.app, cx);
-        let nav_item = |id: &'static str, icon: Icon, label: &'static str, route: Route, badge: Option<usize>, action: &dyn Action| {
+        // Destinations are tab stops like the rows below them (Enter or
+        // Space opens one), selected by their own fill.
+        let this = cx.weak_entity();
+        let (inbox_focus, fleet_focus) = (ui::row_focus("nav-inbox", window, cx), ui::row_focus("nav-fleet", window, cx));
+        let nav_item = |id: &'static str, handle: FocusHandle, icon: Icon, label: &'static str, route: Route, badge: Option<usize>, action: &dyn Action| {
             let action = action.boxed_clone();
             let selected = current.as_ref() == Some(&route);
-            h_flex()
-                .id(id)
+            let open = {
+                let (this, route) = (this.clone(), route.clone());
+                move |window: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |this, cx| this.navigate(route.clone(), window, cx));
+                }
+            };
+            ui::focusable_row(h_flex().id(id), &handle, open, &theme)
                 .h_8()
                 .px_2()
                 .gap_2()
@@ -1766,27 +1770,17 @@ impl Render for Sidebar {
                 .when(selected, |el| {
                     el.bg(theme.sidebar_accent).text_color(theme.sidebar_accent_foreground).font_weight(FontWeight::MEDIUM)
                 })
-                .when(!selected, |el| el.hover(|s| s.bg(theme.sidebar_accent.opacity(0.6))))
+                .when(!selected, |el| el.hover(|s| s.bg(crate::theme::sidebar_hover(&theme))))
                 .on_click(cx.listener(move |this, _, window, cx| this.navigate(route.clone(), window, cx)))
                 .tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(label).action(action.as_ref(), None).build(window, cx)
                 })
-                .child(icon.small().text_color(if selected { theme.primary } else { theme.muted_foreground }))
+                .child(icon.small().text_color(if selected { theme.sidebar_accent_foreground } else { theme.muted_foreground }))
                 .child(div().flex_1().child(label))
+                // A count, like the sections' counts: the Inbox's own
+                // glyphs carry the color.
                 .when_some(badge.filter(|n| *n > 0), |el, n| {
-                    el.child(
-                        h_flex()
-                            .h_5()
-                            .min_w_5()
-                            .px_1p5()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(theme.warning.opacity(0.16))
-                            .text_color(theme.warning)
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(n.to_string()),
-                    )
+                    el.child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(theme.sidebar_foreground).child(n.to_string()))
                 })
         };
         let count = self.entries.len();
@@ -1887,8 +1881,8 @@ impl Render for Sidebar {
                 v_flex()
                     .px_2()
                     .gap_0p5()
-                    .child(nav_item("nav-inbox", Icon::new(IconName::Inbox), "Inbox", Route::Inbox, Some(waiting), &GoInbox))
-                    .child(nav_item("nav-fleet", Icon::new(IconName::LayoutDashboard), "Fleet", Route::Fleet, None, &GoFleet)),
+                    .child(nav_item("nav-inbox", inbox_focus, Icon::new(IconName::Inbox), "Inbox", Route::Inbox, Some(waiting), &GoInbox))
+                    .child(nav_item("nav-fleet", fleet_focus, Icon::new(IconName::LayoutDashboard), "Fleet", Route::Fleet, None, &GoFleet)),
             )
             .child(
                 h_flex()
@@ -1897,20 +1891,17 @@ impl Render for Sidebar {
                     .pb_1()
                     .child(ui::section_label("Threads", cx).px_2().pt_0().pb_0().flex_1())
                     .child(filter)
-                    .child(
-                        Button::new("search-in-files")
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::TextSearch)
-                            .tooltip_with_action("Search in files…", &SearchInFiles, None)
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(SearchInFiles), cx)),
-                    )
+                    // A toggle that shows its state: pressed while grouped
+                    // by project. (Searching files is not a thread command:
+                    // it is in the palette, as Search project contents, and
+                    // on its own shortcut.)
                     .child(
                         Button::new("group-toggle")
                             .ghost()
                             .xsmall()
-                            .icon(if by_project { IconName::Folder } else { IconName::Menu })
-                            .tooltip(if by_project { "Group by status" } else { "Group by project" })
+                            .icon(Lucide::FolderTree)
+                            .selected(by_project)
+                            .tooltip("Group by project")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.by_project = !this.by_project;
                                 this.rebuild(cx);
@@ -1975,7 +1966,8 @@ impl Render for Sidebar {
                     .into_any_element()
             })
             .when(selecting, |el| el.child(self.render_selection_bar(cx)))
-            .child(div().px_1().py_1p5().border_t_1().border_color(theme.sidebar_border).child(self.constellation.clone()))
+            // The live map on the rows' outer edge, its words on their text.
+            .child(div().px_2().py_1p5().border_t_1().border_color(theme.sidebar_border).child(self.constellation.clone()))
             .child(
                 h_flex()
                     .h_10()
