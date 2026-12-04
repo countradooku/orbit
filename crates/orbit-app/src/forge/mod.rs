@@ -272,6 +272,9 @@ pub struct ForgeView {
     code_subscription: Option<Subscription>,
     /// Check logs shown under their rows, by [`check_key`].
     pub(crate) logs: HashMap<String, Slot<String>>,
+    /// The checks that passed or were skipped show as rows too, not only
+    /// as a count (a long list of them hid the description).
+    pub(crate) all_checks: bool,
     pub(crate) tracker: TrackerKind,
     pub(crate) query: Entity<InputState>,
     pub(crate) issues: Slot<IssueList>,
@@ -434,6 +437,7 @@ impl ForgeView {
             code: None,
             code_subscription: None,
             logs: HashMap::new(),
+            all_checks: false,
             tracker: TrackerKind::GitHub,
             query,
             issues: Slot::default(),
@@ -1225,6 +1229,7 @@ impl ForgeView {
             self.pr.clear();
             self.code = None;
             self.logs.clear();
+            self.all_checks = false;
             self.load_pr(false, cx);
         }
     }
@@ -1276,6 +1281,7 @@ impl ForgeView {
             self.pr.clear();
             self.code = None;
             self.logs.clear();
+            self.all_checks = false;
             self.load_pr(false, cx);
         }
     }
@@ -1734,7 +1740,15 @@ impl ForgeView {
         }
         let Some(info) = &self.info.value else {
             if let Some(error) = &self.info.error {
-                return Some(ui::empty_state(Icon::new(IconName::CircleAlert), "Couldn’t read the project", error.clone(), None, cx).into_any_element());
+                let retry = Button::new("forge-info-retry")
+                    .outline()
+                    .icon(IconName::RefreshCw)
+                    .label("Try again")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(true, cx)));
+                return Some(
+                    ui::empty_state(Icon::new(IconName::CircleAlert), "Couldn’t read the project’s host", error.clone(), Some(retry.into_any_element()), cx)
+                        .into_any_element(),
+                );
             }
             return Some(list::skeleton(cx).into_any_element());
         };

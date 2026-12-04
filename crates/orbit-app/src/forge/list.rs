@@ -114,15 +114,22 @@ pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut 
             .label(involvement_label(view.involvement))
             .dropdown_caret(true)
             .disabled(!open)
-            .tooltip(if open { "Whose pull requests" } else { "Who is involved narrows open ones only" })
+            .tooltip(if open { format!("Whose {noun}s") } else { format!("Only open {noun}s narrow by who’s involved") })
             .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.min_w(px(220.));
                 for f in INVOLVEMENT {
                     let handle = handle.clone();
-                    let label = match counts.iter().find(|(c, _)| *c == f) {
-                        Some((_, n)) => format!("{}  {n}", involvement_label(f)),
-                        None => involvement_label(f).to_owned(),
-                    };
-                    menu = menu.item(PopupMenuItem::new(label).checked(f == current).on_click(move |_, _, cx| {
+                    // The count sits in its own trailing lane, muted, so the
+                    // labels keep one leading edge.
+                    let count = counts.iter().find(|(c, _)| *c == f).map(|(_, n)| n.to_string());
+                    let item = PopupMenuItem::element(move |_, cx| {
+                        h_flex()
+                            .w_full()
+                            .gap_4()
+                            .child(div().flex_1().child(involvement_label(f)))
+                            .children(count.clone().map(|n| div().text_color(cx.theme().muted_foreground).child(n)))
+                    });
+                    menu = menu.item(item.checked(f == current).on_click(move |_, _, cx| {
                         let _ = handle.update(cx, |this, cx| {
                             this.involvement = f;
                             this.set_filter(f, cx);
@@ -170,59 +177,39 @@ pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut 
         .pb_2()
         .gap_1()
         .child(div().flex_1().min_w_0().child(Input::new(&view.pr_query).xsmall().cleanable(true).prefix(Icon::new(IconName::Search).xsmall())))
-        .child(sort_button(view, cx))
-        .child(
-            Button::new("forge-group")
-                .ghost()
-                .xsmall()
-                .icon(Icon::new(Lucide::Rows3))
-                .selected(view.grouped)
-                .tooltip(if view.grouped { "Ungroup" } else { "Group: review requested, created by you, others" })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.grouped = !this.grouped;
-                    cx.notify();
-                })),
-        )
-        .child(
-            Button::new("forge-scope")
-                .ghost()
-                .xsmall()
-                .icon(Icon::new(Lucide::Layers))
-                .selected(view.all_projects)
-                .tooltip(if view.all_projects { "Show this project only" } else { "Show every project" })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let all = !this.all_projects;
-                    this.set_all_projects(all, cx)
-                })),
-        );
+        .child(arrange_button(view, cx));
     let shown = view.visible_prs();
+    let sigil = view.forge_kind().review_sigil();
+    let searching = !view.pr_search.is_empty();
     let body = match (&view.prs.value, &view.prs.error) {
-        (None, Some(error)) => {
-            ui::empty_state(Icon::new(IconName::CircleAlert), format!("Couldn’t load {noun}s"), error.clone(), None, cx).into_any_element()
-        }
+        (None, Some(error)) => ui::empty_state(
+            Icon::new(IconName::CircleAlert),
+            format!("Couldn’t load the {noun}s"),
+            error.clone(),
+            Some(
+                Button::new("forge-prs-retry")
+                    .outline()
+                    .icon(IconName::RefreshCw)
+                    .label("Try again")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(true, cx)))
+                    .into_any_element(),
+            ),
+            cx,
+        )
+        .into_any_element(),
         (None, None) => skeleton(cx).into_any_element(),
         (Some(list), _) if list.items.is_empty() => {
-            let what = match view.filter {
-                PrFilter::Open => format!("No open {noun}s"),
-                PrFilter::Mine => format!("No open {noun}s involve you"),
-                PrFilter::Merged => format!("No merged {noun}s"),
-                PrFilter::Closed => format!("No closed {noun}s"),
-                PrFilter::ReviewRequested => format!("No open {noun}s wait on your review"),
-                PrFilter::Authored => format!("You have no open {noun}s"),
-                PrFilter::Assigned => format!("No open {noun}s are assigned to you"),
-            };
-            ui::empty_state(
-                Icon::new(Lucide::GitPullRequest),
-                what,
-                "Pull requests open from a thread’s review once an agent has changes to ship. Switch the filter to see others.",
-                Some(crate::onboarding::teach::action("forge-new-thread", Lucide::SquarePen, "New thread", Box::new(crate::actions::NewThread), cx)),
-                cx,
-            )
-            .into_any_element()
+            let (what, help) = empty_list_copy(view.filter, noun);
+            // A new thread is how a pull request comes to exist; offer it
+            // only where an open one would show up.
+            let action = matches!(view.filter, PrFilter::Open | PrFilter::Mine | PrFilter::Authored).then(|| {
+                crate::onboarding::teach::action("forge-new-thread", Lucide::SquarePen, "New thread", Box::new(crate::actions::NewThread), cx)
+            });
+            ui::empty_state(Icon::new(Lucide::GitPullRequest), what, help, action, cx).into_any_element()
         }
         (Some(_), _) if shown.is_empty() && view.url_target.is_some() => ui::empty_state(
             Icon::new(Lucide::GitPullRequest),
-            format!("#{} isn’t in this list", view.url_target.unwrap_or_default()),
+            format!("{sigil}{} isn’t in this list", view.url_target.unwrap_or_default()),
             "It’s open on the right. Clear the search to see the list again.",
             Some(
                 Button::new("forge-url-target-clear")
@@ -236,12 +223,12 @@ pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut 
         .into_any_element(),
         (Some(list), _) if shown.is_empty() && let Some(number) = view.pr_search.number() => ui::empty_state(
             Icon::new(Lucide::ListFilter),
-            format!("None of {} match", list.items.len()),
-            format!("#{number} may be further down, or in another state."),
+            format!("{sigil}{number} isn’t loaded"),
+            format!("It isn’t among the {} {noun}s loaded here. It may be further down, or in another state.", list.items.len()),
             Some(
                 Button::new("forge-open-number")
                     .outline()
-                    .label(format!("Open #{number}"))
+                    .label(format!("Open {sigil}{number}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.url_target = Some(number);
                         this.select_pr(number, cx);
@@ -254,12 +241,12 @@ pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut 
         .into_any_element(),
         (Some(list), _) if shown.is_empty() => ui::empty_state(
             Icon::new(Lucide::ListFilter),
-            format!("None of {} match", list.items.len()),
-            "The search and filters hide every one in this list.",
+            "No matches",
+            no_match_help(list.items.len(), noun, searching, !view.refine.is_empty()),
             Some(
                 Button::new("forge-refine-clear-empty")
                     .outline()
-                    .label("Clear filters")
+                    .label(clear_label(searching, !view.refine.is_empty()))
                     .on_click(cx.listener(|this, _, window, cx| this.clear_pr_filters(window, cx)))
                     .into_any_element(),
             ),
@@ -306,7 +293,7 @@ pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut 
             .id("forge-close-zone")
             .flex_none()
             .m_2()
-            .h(px(40.))
+            .h_10()
             .justify_center()
             .gap_2()
             .rounded(theme.radius)
@@ -493,8 +480,10 @@ impl Render for DraggedPrPreview {
     }
 }
 
-/// Row height, the same for section headers so the list stays uniform.
-const ROW_HEIGHT: f32 = 52.;
+/// Row height in `rem`, the same for section headers so the list stays
+/// uniform. It holds a title line and a metadata line with an even inset
+/// above and below, and zooms with the text.
+const ROW_HEIGHT: f32 = 3.5;
 
 impl ForgeView {
     /// The rows on show: section headers when grouped, else pull requests.
@@ -517,7 +506,7 @@ impl ForgeView {
             .map(|row| match row {
                 order::Row::Header(group, count) => h_flex()
                     .id(SharedString::from(format!("forge-group-{group:?}")))
-                    .h(px(ROW_HEIGHT))
+                    .h(rems(ROW_HEIGHT))
                     .px_3()
                     .pb_1()
                     .items_end()
@@ -540,24 +529,28 @@ impl ForgeView {
                         None
                     };
                     let meta = format!(
-                        "{}{sigil}{} · {} · {}",
+                        "{}{sigil}{} · {} · {}{}",
                         project.map(|p| format!("{p} · ")).unwrap_or_default(),
                         pr.number,
                         pr.author,
-                        format::relative_time(pr.updated_ms, now)
+                        format::relative_time(pr.updated_ms, now),
+                        stacked.map(|below| format!(" · stacked on {sigil}{below}")).unwrap_or_default(),
                     );
                     let quick = (shift && pr.state.is_open()).then(|| quick_actions(&pr, busy, cx));
                     let drag = DraggedPr { number, url: pr.url.clone(), title: pr.title.clone().into() };
+                    // The outer inset and the row's own padding add up to
+                    // the list's 12-pixel spine (px_3), shared with the
+                    // filters, the search and the section headers above.
                     div()
-                        .h(px(ROW_HEIGHT))
-                        .px_1p5()
+                        .h(rems(ROW_HEIGHT))
+                        .px_1()
                         .py_0p5()
                         .child(
                             h_flex()
                                 .id(("forge-pr-row", number))
                                 .size_full()
                                 .px_2()
-                                .py_1p5()
+                                .py_1()
                                 .gap_2()
                                 .items_start()
                                 .rounded(theme.radius)
@@ -598,23 +591,7 @@ impl ForgeView {
                                                 .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
                                                 .child(pr.title.clone()),
                                         )
-                                        .child(
-                                            h_flex()
-                                                .gap_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .children(stacked.map(|below| {
-                                                    div()
-                                                        .flex_none()
-                                                        .px_1()
-                                                        .rounded(theme.radius)
-                                                        .border_1()
-                                                        .border_color(theme.border)
-                                                        .child(format!("Stacked on {sigil}{below}"))
-                                                }))
-                                                .child(div().truncate().child(meta)),
-                                        ),
+                                        .child(div().truncate().text_xs().text_color(theme.muted_foreground).child(meta)),
                                 )
                                 .children(quick)
                                 .child(review_mark(pr.review, &theme)),
@@ -729,15 +706,59 @@ fn quick_actions(pr: &PullRequest, busy: bool, cx: &mut Context<ForgeView>) -> D
         .child(button("close", Icon::new(IconName::CircleX), "Close"))
 }
 
-/// The order menu.
-fn sort_button(view: &ForgeView, cx: &mut Context<ForgeView>) -> impl IntoElement {
-    let (handle, current) = (cx.weak_entity(), view.sort);
-    Button::new("forge-sort")
+/// The empty list's title and help, by what the host was asked for.
+fn empty_list_copy(filter: PrFilter, noun: &str) -> (String, String) {
+    let what = match filter {
+        PrFilter::Open => format!("No open {noun}s"),
+        PrFilter::Mine => format!("No open {noun}s involve you"),
+        PrFilter::Merged => format!("No merged {noun}s"),
+        PrFilter::Closed => format!("No closed {noun}s"),
+        PrFilter::ReviewRequested => format!("No open {noun}s wait on your review"),
+        PrFilter::Authored => format!("You have no open {noun}s"),
+        PrFilter::Assigned => format!("No open {noun}s are assigned to you"),
+    };
+    let help = match filter {
+        PrFilter::Open | PrFilter::Mine | PrFilter::Authored => {
+            "A thread’s review opens one once an agent has changes to ship.".to_owned()
+        }
+        _ => "Switch the state or who’s involved to see others.".to_owned(),
+    };
+    (what, help)
+}
+
+/// Why a loaded list shows nothing, naming what hides it.
+fn no_match_help(loaded: usize, noun: &str, searching: bool, filtering: bool) -> String {
+    let what = match (searching, filtering) {
+        (true, true) => "the search and filters",
+        (true, false) => "the search",
+        _ => "the filters",
+    };
+    format!("None of the {loaded} {noun}s loaded match {what}.")
+}
+
+/// The button that empties what hides the list.
+fn clear_label(searching: bool, filtering: bool) -> &'static str {
+    match (searching, filtering) {
+        (true, true) => "Clear search and filters",
+        (true, false) => "Clear search",
+        _ => "Clear filters",
+    }
+}
+
+/// How the list is arranged: its order, its sections and which projects
+/// it covers. Selected while any differs from the default, so a changed
+/// arrangement is visible without opening the menu.
+fn arrange_button(view: &ForgeView, cx: &mut Context<ForgeView>) -> impl IntoElement {
+    let (handle, current, grouped, all) = (cx.weak_entity(), view.sort, view.grouped, view.all_projects);
+    let changed = current != PrSort::default() || grouped || all;
+    Button::new("forge-arrange")
         .ghost()
         .xsmall()
         .icon(Icon::new(Lucide::ArrowUpDown))
-        .tooltip(format!("Sort: {}", current.label()))
+        .selected(changed)
+        .tooltip(format!("Sort and group · {}", current.label()))
         .dropdown_menu(move |mut menu, _, _| {
+            menu = menu.min_w(px(220.)).label("Sort by");
             for sort in PrSort::ALL {
                 let handle = handle.clone();
                 menu = menu.item(PopupMenuItem::new(sort.label()).checked(sort == current).on_click(move |_, _, cx| {
@@ -747,7 +768,20 @@ fn sort_button(view: &ForgeView, cx: &mut Context<ForgeView>) -> impl IntoElemen
                     });
                 }));
             }
-            menu
+            let (group, scope) = (handle.clone(), handle.clone());
+            menu.separator()
+                .item(PopupMenuItem::new("Group by involvement").checked(grouped).on_click(move |_, _, cx| {
+                    let _ = group.update(cx, |this, cx| {
+                        this.grouped = !this.grouped;
+                        cx.notify();
+                    });
+                }))
+                .item(PopupMenuItem::new("Every project").checked(all).on_click(move |_, _, cx| {
+                    let _ = scope.update(cx, |this, cx| {
+                        let all = !this.all_projects;
+                        this.set_all_projects(all, cx)
+                    });
+                }))
         })
 }
 
@@ -803,6 +837,18 @@ mod tests {
     use orbit_proto::*;
 
     use super::Refine;
+
+    #[test]
+    fn empty_and_unmatched_lists_name_what_hides_them() {
+        let (title, help) = super::empty_list_copy(PrFilter::Merged, "merge request");
+        assert_eq!(title, "No merged merge requests");
+        assert!(!help.contains("thread"), "a merged list doesn't come from a thread’s review: {help}");
+        assert!(super::empty_list_copy(PrFilter::Open, "pull request").1.contains("review"));
+
+        assert_eq!(super::no_match_help(50, "pull request", true, false), "None of the 50 pull requests loaded match the search.");
+        assert_eq!(super::clear_label(true, true), "Clear search and filters");
+        assert_eq!(super::clear_label(false, true), "Clear filters");
+    }
 
     fn pr(author: &str, state: PrState, review: ReviewDecision, failed: u16, labels: &[&str]) -> PullRequest {
         PullRequest {

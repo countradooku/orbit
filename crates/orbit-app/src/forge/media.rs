@@ -71,6 +71,11 @@ fn video_name(url: &str) -> String {
     if VIDEO_EXTENSIONS.iter().any(|e| last.to_ascii_lowercase().ends_with(e)) { last.to_owned() } else { "Video".to_owned() }
 }
 
+/// The host a video is served from (`github.com`), for its card.
+fn video_host(url: &str) -> String {
+    url.split_once("://").map(|(_, rest)| rest).unwrap_or(url).split(['/', '?', '#']).next().unwrap_or("").to_owned()
+}
+
 /// `[label]: url` (not a footnote's `[^id]:`).
 fn is_link_definition(line: &str) -> bool {
     let t = line.trim_start();
@@ -204,7 +209,8 @@ pub fn render(id: &str, body: &str, resolve: Option<Resolve>, cx: &App) -> AnyEl
                         .flex_1()
                         .min_w_0()
                         .child(div().text_sm().truncate().child(name.clone()))
-                        .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(url.clone())),
+                        // Where it plays from, not the whole address.
+                        .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(video_host(&url))),
                 )
                 .child({
                     let (url, name) = (url.clone(), name.clone());
@@ -263,6 +269,7 @@ mod tests {
         // Not a video: an image, a page, a sentence with an address in it.
         assert_eq!(video_url("https://example.com/shot.png"), None);
         assert_eq!(video_url("See https://example.com/a.mp4 here"), None);
+        assert_eq!(super::video_host(VIDEO), "github.com");
     }
 
     #[test]

@@ -115,7 +115,7 @@ impl Render for Picker {
                         .text_sm()
                         .when(row.linked, |el| el.text_color(theme.muted_foreground))
                         .when(!row.linked, |el| {
-                            el.cursor_pointer()
+                            el.cursor_default()
                                 .hover(|s| s.bg(theme.list_hover))
                                 .on_click(cx.listener(move |this, _, window, cx| this.choose(id, window, cx)))
                         })

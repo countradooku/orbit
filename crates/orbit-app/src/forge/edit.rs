@@ -385,7 +385,7 @@ pub(crate) fn toolbar(view: &ForgeView, subject: Subject, cx: &mut Context<Forge
                 .small()
                 .outline()
                 .icon(Lucide::MessageSquare)
-                .label("Comment")
+                .label("Comment…")
                 .loading(view.busy == Some("comment"))
                 .disabled(busy)
                 .on_click(cx.listener(move |this, _, window, cx| this.open_comment(subject, window, cx))),
@@ -395,7 +395,7 @@ pub(crate) fn toolbar(view: &ForgeView, subject: Subject, cx: &mut Context<Forge
                 .small()
                 .ghost()
                 .icon(Lucide::FilePen)
-                .label("Edit")
+                .label("Edit…")
                 .loading(view.busy == Some("describe"))
                 .disabled(busy)
                 .on_click(cx.listener(move |this, _, window, cx| this.open_describe(subject, window, cx))),
@@ -405,7 +405,7 @@ pub(crate) fn toolbar(view: &ForgeView, subject: Subject, cx: &mut Context<Forge
                 .small()
                 .ghost()
                 .icon(Lucide::Tag)
-                .label("Labels")
+                .label("Labels…")
                 .disabled(busy)
                 .on_click(cx.listener(move |this, _, window, cx| this.open_list(subject, ListKind::Labels, window, cx))),
         );
@@ -415,7 +415,7 @@ pub(crate) fn toolbar(view: &ForgeView, subject: Subject, cx: &mut Context<Forge
                 .small()
                 .ghost()
                 .icon(Lucide::Users)
-                .label("Reviewers")
+                .label("Reviewers…")
                 .disabled(busy)
                 .on_click(cx.listener(|this, _, window, cx| this.open_list(Subject::Pr, ListKind::Reviewers, window, cx))),
         ),
@@ -424,7 +424,7 @@ pub(crate) fn toolbar(view: &ForgeView, subject: Subject, cx: &mut Context<Forge
                 .small()
                 .ghost()
                 .icon(Lucide::Users)
-                .label("Assignees")
+                .label("Assignees…")
                 .disabled(busy)
                 .on_click(cx.listener(|this, _, window, cx| this.open_list(Subject::Issue, ListKind::Assignees, window, cx))),
         ),
