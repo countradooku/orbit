@@ -1517,16 +1517,13 @@ impl ReviewView {
         let has_project = self.project(cx).is_some();
         let turn_picker = (self.scope == Scope::Turn && turns > 0).then(|| self.render_turn_picker(turns, cx));
         let branch_picker = (self.scope == Scope::Branch).then(|| match &self.branches {
-            Some(select) => Select::new(select)
-                .small()
+            // In a box of its own: the kit's select fills its parent's
+            // height (after any style given to it) and draws at the top, so
+            // the toolbar centers the box instead.
+            Some(select) => div()
+                .flex_none()
                 .w(px(180.))
-                // Its own height, not the toolbar's: the kit's select draws
-                // at the top of whatever height it fills.
-                .h_auto()
-                .flex_shrink_0()
-                .menu_width(px(280.))
-                .search_placeholder("Find a branch")
-                .placeholder("Compare with…")
+                .child(Select::new(select).small().menu_width(px(280.)).search_placeholder("Find a branch").placeholder("Compare with…"))
                 .into_any_element(),
             None => Spinner::new().small().into_any_element(),
         });

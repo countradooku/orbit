@@ -1610,15 +1610,19 @@ impl ForgeView {
             picker.state.update(cx, |s, cx| s.set_selected_value(&label, window, cx));
         }
         let picker = self.project_select.as_ref().expect("made above");
-        Select::new(&picker.state)
-            .small()
+        // In a box of its own: the kit's select fills its parent's height
+        // (after any style given to it) and draws at the top, so the toolbar
+        // centers the box instead.
+        div()
+            .flex_none()
             .w(rems(14.))
-            // The kit's select fills its parent's height and draws at its
-            // top; its own height keeps it centered in the toolbar.
-            .h_auto()
-            .menu_width(rems(20.))
-            .placeholder("Pick a project")
-            .search_placeholder("Search projects")
+            .child(
+                Select::new(&picker.state)
+                    .small()
+                    .menu_width(rems(20.))
+                    .placeholder("Pick a project")
+                    .search_placeholder("Search projects"),
+            )
             .into_any_element()
     }
 
