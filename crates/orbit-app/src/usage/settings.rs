@@ -143,15 +143,17 @@ fn pins(app: &Entity<AppState>, cx: &App) -> AnyElement {
             .collect(),
     );
     let current = settings(cx);
-    let mut rows: Vec<(PinTarget, String)> = state.projects.iter().map(|p| (PinTarget::Project(p.id), p.name.clone())).collect();
-    rows.extend(state.automations.iter().map(|a| (PinTarget::Automation(a.id), format!("{} (automation)", a.spec.name))));
+    let hints = path_hints(state.projects.iter().map(|p| (p.name.as_str(), p.path.as_str())));
+    let mut rows: Vec<(PinTarget, String, Option<String>)> =
+        state.projects.iter().zip(hints).map(|(p, hint)| (PinTarget::Project(p.id), p.name.clone(), hint)).collect();
+    rows.extend(state.automations.iter().map(|a| (PinTarget::Automation(a.id), format!("{} (automation)", a.spec.name), None)));
     if rows.is_empty() {
         return div().text_sm().text_color(theme.muted_foreground).child("Add a project to pin it to an account.").into_any_element();
     }
     v_flex()
         .w_full()
         .gap_1()
-        .children(rows.into_iter().map(|(target, label)| {
+        .children(rows.into_iter().map(|(target, label, hint)| {
             let pinned = current.pin(target).map(str::to_owned);
             let shown = match &pinned {
                 Some(id) => accounts.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone()).unwrap_or_else(|| id.clone()),
@@ -166,7 +168,16 @@ fn pins(app: &Entity<AppState>, cx: &App) -> AnyElement {
                 .w_full()
                 .gap_3()
                 .text_sm()
-                .child(div().flex_1().min_w_0().truncate().child(label))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .child(div().flex_shrink_0().max_w(relative(0.6)).truncate().child(label))
+                        .children(hint.map(|hint| {
+                            div().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(hint)
+                        })),
+                )
                 .child(Button::new(SharedString::from(key)).outline().small().label(shown).dropdown_caret(true).dropdown_menu(
                     move |mut menu, _, _| {
                         menu = menu.item(
@@ -189,4 +200,40 @@ fn pins(app: &Entity<AppState>, cx: &App) -> AnyElement {
                 ))
         }))
         .into_any_element()
+}
+
+/// For projects whose names collide, the last two parts of each one's path
+/// (`work/shop`, `clients/shop`), so the rows can be told apart; `None` for
+/// a name that is unique. In the order given.
+fn path_hints<'a>(projects: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> Vec<Option<String>> {
+    let names: Vec<&str> = projects.clone().map(|(name, _)| name).collect();
+    projects
+        .map(|(name, path)| {
+            let collides = names.iter().filter(|n| n.eq_ignore_ascii_case(name)).count() > 1;
+            collides.then(|| {
+                let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+                parts[parts.len().saturating_sub(2)..].join("/")
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_hints;
+
+    #[test]
+    fn only_colliding_project_names_get_a_path_hint() {
+        let projects = [
+            ("shop", "/Users/me/work/shop"),
+            ("shop", "/Users/me/clients/shop/"),
+            ("Shop", r"C:\code\shop"),
+            ("orbit", "/Users/me/orbit"),
+        ];
+        assert_eq!(
+            path_hints(projects.into_iter()),
+            vec![Some("work/shop".to_owned()), Some("clients/shop".to_owned()), Some("code/shop".to_owned()), None]
+        );
+        assert_eq!(path_hints([("shop", "/shop"), ("shop", "shop")].into_iter()), vec![Some("shop".to_owned()), Some("shop".to_owned())]);
+    }
 }
