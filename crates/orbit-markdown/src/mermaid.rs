@@ -108,7 +108,7 @@ pub fn render(source: &str, palette: &Palette) -> Result<Diagram, String> {
     }
     let options = RenderOptions { theme: theme(palette), ..RenderOptions::default() };
     let svg = std::panic::catch_unwind(|| mermaid_rs_renderer::render_strict(source, options))
-        .map_err(|_| "The diagram could not be laid out.".to_owned())?
+        .map_err(|_| "Mermaid can’t lay out this diagram.".to_owned())?
         .map_err(|e| e.to_string())?;
     let (width, height) = crate::svg::size(&svg).ok_or("The diagram has no size.")?;
     Ok(Diagram { svg: crate::svg::with_size(&svg, width, height), width, height })

@@ -27,7 +27,7 @@ use gpui_kit::component::text::{
     InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView, markdown_ast as mdast,
 };
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, Theme, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Theme, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_markdown as om;
@@ -42,6 +42,7 @@ const PREVIEW: &str = "orbit-preview";
 const DETAILS: &str = "orbit-details";
 const ARTIFACT: &str = "orbit-artifact";
 const RTL: &str = "orbit-rtl";
+const MEDIA: &str = "orbit-media";
 const INLINE_MATH: &str = "orbit-inline-math";
 const KEY: &str = "orbit-key";
 const SUP: &str = "orbit-sup";
@@ -190,11 +191,27 @@ fn parse_block(math: bool, nested: bool, node: &mdast::Node, cx: &MarkdownParseC
                 _ => None,
             }
         }
+        // A picture, recording or video on its own line is a block: it
+        // can take the reply's width (a line of text measures what it
+        // holds at its natural size) and keeps the reply's paragraph rhythm.
+        mdast::Node::Paragraph(p) if let Some(picture) = lone_picture(&p.children) => {
+            let alt = picture.alt.clone();
+            Some(MarkdownNode::new(MEDIA, picture).text(alt))
+        }
         mdast::Node::Paragraph(_) | mdast::Node::Heading(_) | mdast::Node::List(_) if !nested => {
             let source = cx.node_source(node)?;
             (om::direction::detect(source) == om::direction::Direction::Rtl)
                 .then(|| MarkdownNode::new(RTL, RightToLeft(source.to_owned())).text(plain(node.children().map(Vec::as_slice).unwrap_or(&[]))))
         }
+        _ => None,
+    }
+}
+
+/// The one image of a paragraph that holds nothing else.
+fn lone_picture(children: &[mdast::Node]) -> Option<Picture> {
+    let mut shown = children.iter().filter(|n| !matches!(n, mdast::Node::Text(t) if t.value.trim().is_empty()));
+    match (shown.next(), shown.next()) {
+        (Some(mdast::Node::Image(image)), None) => Some(Picture { url: image.url.clone(), alt: image.alt.clone() }),
         _ => None,
     }
 }
@@ -225,7 +242,7 @@ pub(crate) fn extensions(reply: &Reply) -> MarkdownExtensions {
     let mut ext = MarkdownExtensions::default()
         .parser_revision(1 + u64::from(math) + 2 * u64::from(nested))
         .block_parser(move |node, cx| parse_block(math, nested, node, cx));
-    for name in [MATH, MERMAID, PREVIEW, DETAILS, ARTIFACT, RTL] {
+    for name in [MATH, MERMAID, PREVIEW, DETAILS, ARTIFACT, RTL, MEDIA] {
         let reply = reply.clone();
         ext = ext.block_renderer(name, move |node, window, cx| render_block(&reply, node, window, cx));
     }
@@ -354,7 +371,6 @@ fn framed(id: String, label: impl Into<SharedString>, icon: Lucide, actions: Vec
     v_flex()
         .id(ElementId::Name(id.into()))
         .w_full()
-        .my_1()
         .rounded(theme.radius)
         .border_1()
         .border_color(theme.border)
@@ -378,11 +394,70 @@ fn framed(id: String, label: impl Into<SharedString>, icon: Lucide, actions: Vec
         .into_any_element()
 }
 
-/// A fence's code as the reply's code blocks draw it (highlighted).
-fn code_view(id: String, lang: &str, code: &str) -> AnyElement {
+/// A fence as Markdown, whatever backticks its code holds.
+fn fenced(lang: &str, code: &str) -> String {
     let fence = "`".repeat(code.split(|c| c != '`').map(str::len).max().unwrap_or(0).max(2) + 1);
-    let source = format!("{fence}{lang}\n{code}\n{fence}");
-    div().px_2().child(TextView::markdown(ElementId::Name(id.into()), source).selectable(true)).into_any_element()
+    format!("{fence}{lang}\n{code}\n{fence}")
+}
+
+/// A fence's code as the reply's code blocks draw it (highlighted), on the
+/// reply's own edge.
+fn code_view(id: String, lang: &str, code: &str) -> AnyElement {
+    TextView::markdown(ElementId::Name(id.into()), fenced(lang, code)).selectable(true).into_any_element()
+}
+
+/// A fence's code as the body of a [`framed`] block: the frame is its box,
+/// so the code draws no second border or corners, and no language in its
+/// corner (the header names what it is).
+fn framed_code(id: String, lang: &str, code: &str) -> AnyElement {
+    let flat = StyleRefinement::default().border_0().rounded_none();
+    TextView::markdown(ElementId::Name(id.into()), fenced(lang, code))
+        .selectable(true)
+        .style(gpui_kit::component::text::TextViewStyle::default().code_block(flat))
+        .code_block_actions(|_, _, _| div())
+        .into_any_element()
+}
+
+/// `what` failed, then why, as sentences: the reason may be a library's
+/// own words, without a capital or a full stop.
+fn failure_text(what: &str, why: &str) -> String {
+    let why = why.trim();
+    let mut chars = why.chars();
+    let why = match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect::<String>(),
+        None => return format!("{what}."),
+    };
+    let stop = if why.ends_with(['.', '!', '?']) { "" } else { "." };
+    format!("{what}. {why}{stop}")
+}
+
+/// Why a formula or diagram is shown as its source: under the block's code,
+/// quiet, with a warning mark.
+fn failure_note(text: String, theme: &Theme) -> AnyElement {
+    h_flex()
+        .gap_1p5()
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(Icon::new(Lucide::TriangleAlert).xsmall().text_color(theme.warning))
+        .child(div().flex_1().min_w_0().child(text))
+        .into_any_element()
+}
+
+/// A display formula's actions: Show TeX (or Show formula) and Copy.
+fn tex_actions(base: &str, source: &Entity<bool>, tex: &str, show_source: bool) -> AnyElement {
+    let toggle = source.clone();
+    h_flex()
+        .gap_0p5()
+        .child(
+            Button::new(ElementId::Name(format!("{base}-toggle").into()))
+                .ghost()
+                .xsmall()
+                .icon(if show_source { Lucide::Sigma } else { Lucide::Code })
+                .tooltip(if show_source { "Show formula" } else { "Show TeX" })
+                .on_click(move |_, _, cx| flip(&toggle, cx)),
+        )
+        .child(Clipboard::new(ElementId::Name(format!("{base}-copy").into())).value(SharedString::from(tex.to_owned())))
+        .into_any_element()
 }
 
 fn icon_button(id: String, icon: Lucide, tooltip: &'static str, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> AnyElement {
@@ -408,42 +483,30 @@ fn render_block(reply: &Reply, node: &MarkdownNode, window: &mut Window, cx: &mu
                     .py_2()
                     .child(h_flex().child(div().mx_auto().flex_none().child(img(shown.image.clone()).w(px(shown.width)).h(px(shown.height)))))
                     .into_any_element(),
-                (result, _) => v_flex()
-                    .gap_1()
-                    .py_1()
+                // The TeX a formula is drawn from: the toggle back and Copy
+                // sit in the code block's own corner, where a reply's code
+                // block keeps its actions.
+                (Ok(_), true) => {
+                    let (base, toggle, tex) = (base.clone(), source.clone(), tex.clone());
+                    TextView::markdown(ElementId::Name(format!("{base}-tex").into()), fenced("latex", &tex))
+                        .selectable(true)
+                        .code_block_actions(move |_, _, _| tex_actions(&base, &toggle, &tex, true))
+                        .into_any_element()
+                }
+                // What failed above the source it leaves, as a diagram's does.
+                (Err(err), _) => v_flex()
+                    .gap_2()
+                    .child(failure_note(failure_text("Couldn’t draw the formula", err), &theme))
                     .child(code_view(format!("{base}-tex"), "latex", tex))
-                    .when_some(result.as_ref().err(), |el, err| {
-                        el.child(div().px_2().text_xs().text_color(theme.muted_foreground).child(format!("Couldn’t lay out this formula: {err}")))
-                    })
                     .into_any_element(),
             };
-            let toggle = source.clone();
             div()
                 .relative()
                 .w_full()
                 .group(group.clone())
                 .child(body)
-                .when(drawn.is_ok(), |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .right_0()
-                            .flex()
-                            .gap_0p5()
-                            .opacity(if show_source { 1. } else { 0. })
-                            .group_hover(group, |s| s.opacity(1.))
-                            .child(
-                                Button::new(ElementId::Name(format!("{base}-toggle").into()))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(if show_source { Lucide::Sigma } else { Lucide::Code })
-                                    .selected(show_source)
-                                    .tooltip(if show_source { "Show formula" } else { "Show TeX" })
-                                    .on_click(move |_, _, cx| flip(&toggle, cx)),
-                            )
-                            .child(Clipboard::new(ElementId::Name(format!("{base}-copy").into())).value(SharedString::from(tex.clone()))),
-                    )
+                .when(drawn.is_ok() && !show_source, |el| {
+                    el.child(div().absolute().top_0().right_0().opacity(0.).group_hover(group, |s| s.opacity(1.)).child(tex_actions(&base, &source, tex, false)))
                 })
                 .into_any_element()
         }
@@ -451,19 +514,19 @@ fn render_block(reply: &Reply, node: &MarkdownNode, window: &mut Window, cx: &mu
             let Some(fence) = node.data::<Fence>() else { return div().into_any_element() };
             let kind = om::mermaid::kind(&fence.code).unwrap_or("Diagram");
             if reply.streaming {
-                return framed(base.clone(), kind, Lucide::Workflow, vec![], code_view(format!("{base}-code"), "mermaid", &fence.code), &theme);
+                return framed(base.clone(), kind, Lucide::Workflow, vec![], framed_code(format!("{base}-code"), "mermaid", &fence.code), &theme);
             }
             let source = toggle_state(format!("{base}-src"), false, window, cx);
             let show_code = *source.read(cx);
             let state = diagram(&fence.code, &theme, cx);
             let body: AnyElement = match (&state, show_code) {
-                (_, true) => code_view(format!("{base}-code"), "mermaid", &fence.code),
+                (_, true) => framed_code(format!("{base}-code"), "mermaid", &fence.code),
                 (DiagramState::Laying, _) => h_flex().h(rems(6.)).justify_center().child(Spinner::new().small()).into_any_element(),
                 (DiagramState::Failed(err), _) => v_flex()
                     .gap_1()
                     .pt_2()
-                    .child(div().px_2().text_xs().text_color(theme.danger).child(format!("Couldn’t draw the diagram: {err}")))
-                    .child(code_view(format!("{base}-code"), "mermaid", &fence.code))
+                    .child(div().px_2().child(failure_note(failure_text("Couldn’t draw the diagram", err), &theme)))
+                    .child(framed_code(format!("{base}-code"), "mermaid", &fence.code))
                     .into_any_element(),
                 (DiagramState::Ready(shown), false) => {
                     let (image, name) = (shown.image.clone(), kind.to_owned());
@@ -511,14 +574,14 @@ fn render_block(reply: &Reply, node: &MarkdownNode, window: &mut Window, cx: &mu
                     .child(TextView::markdown(ElementId::Name(format!("{base}-md").into()), text).selectable(true).markdown_extensions(extensions(&nested)))
                     .into_any_element()
             } else {
-                code_view(format!("{base}-code"), &fence.lang, &fence.code)
+                framed_code(format!("{base}-code"), &fence.lang, &fence.code)
             };
             let toggle = rendered.clone();
             let actions = vec![
                 icon_button(
                     format!("{base}-toggle"),
                     if show { Lucide::Code } else { Lucide::Eye },
-                    if show { "Show markdown source" } else { "Show rendered markdown" },
+                    if show { "Show Markdown source" } else { "Show rendered Markdown" },
                     move |_, _, cx| flip(&toggle, cx),
                 ),
                 Clipboard::new(ElementId::Name(format!("{base}-copy").into())).value(SharedString::from(fence.code.clone())).into_any_element(),
@@ -530,21 +593,25 @@ fn render_block(reply: &Reply, node: &MarkdownNode, window: &mut Window, cx: &mu
             let open_state = toggle_state(format!("{base}-open"), d.open, window, cx);
             let open = *open_state.read(cx);
             let nested = Reply { nested: true, ..reply.clone() };
-            let toggle = open_state.clone();
+            let (toggle, key) = (open_state.clone(), open_state.clone());
+            let focus = crate::ui::row_focus(ElementId::Name(format!("{base}-summary-focus").into()), window, cx);
+            let summary = h_flex()
+                .id(ElementId::Name(format!("{base}-summary").into()))
+                .self_start()
+                .gap_1()
+                .px_1()
+                // The text stays on the reply's edge; the hover and the
+                // focus ring reach past it.
+                .mx_neg_1()
+                .rounded(theme.radius)
+                .font_weight(FontWeight::MEDIUM)
+                .hover(|s| s.bg(theme.muted))
+                .on_click(move |_, _, cx| flip(&toggle, cx))
+                .child(Icon::new(if open { Lucide::ChevronDown } else { Lucide::ChevronRight }).xsmall().text_color(theme.muted_foreground))
+                .child(d.summary.clone());
             v_flex()
                 .w_full()
-                .my_1()
-                .child(
-                    h_flex()
-                        .id(ElementId::Name(format!("{base}-summary").into()))
-                        .gap_1()
-                        .cursor_pointer()
-                        .font_weight(FontWeight::MEDIUM)
-                        .hover(|s| s.text_color(theme.foreground))
-                        .on_click(move |_, _, cx| flip(&toggle, cx))
-                        .child(Icon::new(if open { Lucide::ChevronDown } else { Lucide::ChevronRight }).xsmall().text_color(theme.muted_foreground))
-                        .child(d.summary.clone()),
-                )
+                .child(crate::ui::focusable_row(summary, &focus, move |_, cx| flip(&key, cx), &theme))
                 .when(open, |el| {
                     let text = om::prepare(&d.body, &om::Options::reply(reply.math));
                     el.child(
@@ -561,7 +628,6 @@ fn render_block(reply: &Reply, node: &MarkdownNode, window: &mut Window, cx: &mu
             let (weak, prompt) = (reply.weak.clone(), template.use_prompt());
             h_flex()
                 .w_full()
-                .my_1()
                 .p_3()
                 .gap_3()
                 .rounded(theme.radius)
@@ -597,7 +663,37 @@ fn render_block(reply: &Reply, node: &MarkdownNode, window: &mut Window, cx: &mu
                 .child(TextView::markdown(ElementId::Name(format!("{base}-rtl").into()), source.clone()).selectable(true).markdown_extensions(extensions(&nested)))
                 .into_any_element()
         }
+        MEDIA => {
+            let Some(picture) = node.data::<Picture>() else { return div().into_any_element() };
+            // A row, so a picture or chip keeps its own width.
+            h_flex().w_full().child(super::media::reply_media_block(reply, &base, &picture.url, &picture.alt, window, cx)).into_any_element()
+        }
         _ => div().into_any_element(),
+    }
+}
+
+/// Superscripts, subscripts and footnote numbers, against the line's text.
+const SMALL: f32 = 0.75;
+
+/// The geometry of raised text (a superscript, a footnote number) on a line
+/// of `font`-pixel text. The text view only draws an inline element whose
+/// baseline lies inside its box, so the box reaches from the small text
+/// down to the line's baseline: its bottom is the baseline, and padding
+/// below the text lifts it by `raise`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Raised {
+    size: f32,
+    line: f32,
+    raise: f32,
+    height: f32,
+}
+
+impl Raised {
+    fn at(font: f32) -> Self {
+        let size = font * SMALL;
+        let line = size * 1.2;
+        let raise = font * 0.15;
+        Self { size, line, raise, height: line + raise }
     }
 }
 
@@ -665,26 +761,28 @@ fn render_inline(reply: &Reply, node: &MarkdownNode, context: &InlineRenderConte
                     .child(chip.text.clone()),
             ))
         }
-        SUP | SUB => {
+        SUP => {
             let chip = node.data::<Chip>()?;
-            let size = font * 0.75;
+            let r = Raised::at(font);
+            Some(InlineElement::new(div().h(px(r.height)).pb(px(r.raise)).text_size(px(r.size)).line_height(px(r.line)).child(chip.text.clone())).with_baseline(px(r.height)))
+        }
+        SUB => {
+            let chip = node.data::<Chip>()?;
+            let size = font * SMALL;
             let height = size * 1.2;
-            let baseline = if node.name() == SUP { height + font * 0.35 } else { height * 0.55 };
-            Some(InlineElement::new(div().h(px(height)).text_size(px(size)).line_height(px(height)).child(chip.text.clone())).with_baseline(px(baseline)))
+            Some(InlineElement::new(div().h(px(height)).text_size(px(size)).line_height(px(height)).child(chip.text.clone())).with_baseline(px(height * 0.55)))
         }
         FOOTNOTE | FOOTNOTE_BACK => {
             let chip = node.data::<Chip>()?;
             let back = node.name() == FOOTNOTE_BACK;
             let n: usize = chip.url.rsplit('/').next()?.parse().ok()?;
             let (weak, item) = (reply.weak.clone(), reply.item);
-            let size = if back { font } else { font * 0.75 };
             let label = if back { "↩".to_owned() } else { chip.text.clone() };
             let tooltip = if back { "Back to the reference" } else { "Go to the note" };
             let element = div()
                 .id(ElementId::Name(base.into()))
-                .px_0p5()
-                .text_size(px(size))
-                .line_height(px(size * 1.2))
+                // A reference number sits right against its word, as in print.
+                .when(back, |el| el.px_0p5())
                 .text_color(theme.link)
                 .cursor_pointer()
                 .hover(|s| s.underline())
@@ -693,7 +791,13 @@ fn render_inline(reply: &Reply, node: &MarkdownNode, context: &InlineRenderConte
                     let _ = weak.update(cx, |this, cx| this.jump_to_footnote(item, n, back, cx));
                 })
                 .child(label);
-            Some(if back { InlineElement::new(element) } else { InlineElement::new(element).with_baseline(px(size * 1.2 + font * 0.3)) })
+            Some(if back {
+                InlineElement::new(element.text_size(px(font)).line_height(px(font * 1.2)))
+            } else {
+                // A superscript number, as in print.
+                let r = Raised::at(font);
+                InlineElement::new(element.h(px(r.height)).pb(px(r.raise)).text_size(px(r.size)).line_height(px(r.line))).with_baseline(px(r.height))
+            })
         }
         FOLLOWUP => {
             let chip_data = node.data::<Chip>()?;
@@ -795,23 +899,24 @@ fn callout(alert: om::alerts::Alert, theme: &Theme) -> Div {
         Alert::Caution => (theme.danger, Lucide::OctagonAlert),
         Alert::Insight => (theme.chart_4, Lucide::Sparkle),
     };
+    // The kind's colour marks the edge and the icon; the label reads as a
+    // label, so colour, weight and tint don't all shout at once.
     v_flex()
         .w_full()
-        .my_1()
+        .gap_1()
         .py_2()
         .pl_3()
         .pr_2()
         .border_l_2()
         .border_color(color)
         .rounded_r(theme.radius)
-        .bg(color.opacity(0.08))
+        .bg(color.opacity(0.06))
         .child(
             h_flex()
                 .gap_1p5()
                 .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color)
-                .child(Icon::new(icon).small())
+                .font_weight(FontWeight::MEDIUM)
+                .child(Icon::new(icon).small().text_color(color))
                 .child(alert.label()),
         )
 }
@@ -991,7 +1096,7 @@ impl ThreadView {
                     })
                     .item(PopupMenuItem::new("Open in system browser").on_click(move |_, _, cx| cx.open_url(&web)))
                     .separator()
-                    .item(copy("Copy Link", url.clone()))
+                    .item(copy("Copy link", url.clone()))
                 }
                 super::file_links::Target::Thread(_) => {
                     let a = weak.clone();
@@ -999,7 +1104,7 @@ impl ThreadView {
                     menu.item(PopupMenuItem::new("Open thread").on_click(move |_, window, cx| {
                         let _ = a.update(cx, |this, cx| this.open_link(&u, window, cx));
                     }))
-                    .item(copy("Copy Link", url.clone()))
+                    .item(copy("Copy link", url.clone()))
                 }
                 super::file_links::Target::Workspace { path, .. } => {
                     let a = weak.clone();
@@ -1046,7 +1151,7 @@ impl ThreadView {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiagramState, Drawn, Reply, extensions, om, pandoc_math, table_actions};
+    use super::{DiagramState, Drawn, Raised, Reply, extensions, failure_text, lone_picture, om, pandoc_math, table_actions};
     use gpui_kit::component::text::TextView;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, TestAppContext, WeakEntity, Window, WindowBounds, WindowOptions, div, px, size};
@@ -1130,6 +1235,35 @@ mod tests {
         assert!(rendered.contains("inline-example.ts · L42"), "inline code too: {rendered}");
         assert!(!rendered.contains("./src/index.ts"), "the hidden path isn't searched: {rendered}");
         assert!(!rendered.contains("main.rs · L3"), "code in a link's label stays text: {rendered}");
+    }
+
+    #[test]
+    fn raised_text_keeps_its_baseline_inside_its_box() {
+        // The text view drops an inline element whose baseline is below
+        // its box and shows the bare text: "claim1" instead of "claim¹".
+        for font in [12., 15., 20.] {
+            let r = Raised::at(font);
+            assert_eq!(r.height, r.line + r.raise);
+            assert!(r.raise > 0. && r.size < font, "smaller and lifted: {r:?}");
+        }
+    }
+
+    #[test]
+    fn a_failure_reads_as_sentences() {
+        assert_eq!(failure_text("Couldn’t draw the formula", "unknown command \\foo"), "Couldn’t draw the formula. Unknown command \\foo.");
+        assert_eq!(failure_text("Couldn’t draw the diagram", "The diagram is empty."), "Couldn’t draw the diagram. The diagram is empty.");
+        assert_eq!(failure_text("Couldn’t draw the diagram", "  "), "Couldn’t draw the diagram.");
+    }
+
+    #[test]
+    fn a_picture_alone_on_its_line_is_a_block() {
+        use gpui_kit::component::text::markdown_ast as mdast;
+        let text = |v: &str| mdast::Node::Text(mdast::Text { value: v.into(), position: None });
+        let image = || mdast::Node::Image(mdast::Image { url: "clips/demo.mp4".into(), alt: "A screen capture".into(), title: None, position: None });
+        let alone = lone_picture(&[image(), text("\n")]).expect("a lone picture");
+        assert_eq!((alone.url.as_str(), alone.alt.as_str()), ("clips/demo.mp4", "A screen capture"));
+        assert!(lone_picture(&[text("See "), image()]).is_none(), "a picture in a sentence stays on its line");
+        assert!(lone_picture(&[image(), image()]).is_none());
     }
 
     #[test]

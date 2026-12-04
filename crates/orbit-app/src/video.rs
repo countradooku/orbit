@@ -174,6 +174,44 @@ pub(crate) fn should_pause_unseen(playing: bool, visible: bool, since_drawn: Opt
     playing && (!visible || since_drawn.is_none_or(|d| d > UNSEEN))
 }
 
+/// Why a video couldn't open, for people: a missing file by its name, not
+/// the folder it was looked for in.
+pub(crate) fn open_failure(err: &orbit_video::Error) -> String {
+    match err {
+        orbit_video::Error::BadSource(what) => format!("Orbit can’t find “{}”.", file_name(what)),
+        other => file_names_only(&other.to_string()),
+    }
+}
+
+/// The last part of a path (or the text itself, when it has none).
+fn file_name(path: &str) -> &str {
+    let path = path.trim_end_matches(['/', '\\']);
+    path.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or(path)
+}
+
+/// `text` with every absolute path in it cut to its file name: what the
+/// system says about a video can name the cache folder it played from.
+pub(crate) fn file_names_only(text: &str) -> String {
+    let quotes: &[char] = &['“', '”', '"', '\'', '‘', '’', '(', ')', ','];
+    text.split(' ')
+        .map(|word| {
+            let core = word.trim_matches(quotes);
+            let lead = &word[..word.len() - word.trim_start_matches(quotes).len()];
+            let tail = &word[word.trim_end_matches(quotes).len()..];
+            let windows = core.len() > 2 && core.as_bytes()[1] == b':' && matches!(core.as_bytes()[2], b'\\' | b'/');
+            let absolute = core.starts_with('/') || core.starts_with("file://") || windows;
+            if absolute && core.trim_start_matches("file://").matches(['/', '\\']).count() > 1 {
+                // A sentence's full stop stays outside the name.
+                let (path, stop) = core.strip_suffix('.').map_or((core, ""), |p| (p, "."));
+                format!("{lead}{}{stop}{tail}", file_name(path))
+            } else {
+                word.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// `3.1 of 12 MB`, or what came so far.
 pub(crate) fn progress_label(done: u64, total: Option<u64>) -> String {
     let mb = |b: u64| b as f64 / 1_000_000.;
@@ -573,7 +611,7 @@ impl VideoPlayer {
         let player = match Player::open(source) {
             Ok(player) => player,
             Err(err) => {
-                self.phase = Phase::Failed(err.to_string());
+                self.phase = Phase::Failed(open_failure(&err));
                 cx.notify();
                 return;
             }
@@ -826,19 +864,36 @@ impl VideoPlayer {
                 )
             }
             Overlay::Error(why) => Some(
+                // Inset from the picture's edges and no wider than it, so
+                // the message wraps instead of running out of the picture.
                 cover()
+                    .p_3()
                     .child(
                         v_flex()
-                            .max_w(rems(24.))
-                            .gap_1()
+                            .max_w_full()
+                            .gap_2()
                             .items_center()
-                            .px_3()
-                            .py_2()
+                            .px_4()
+                            .py_3()
                             .rounded(theme.radius)
-                            .bg(theme.background.opacity(0.92))
-                            .child(h_flex().gap_1p5().text_sm().child(Icon::new(Lucide::TriangleAlert).small().text_color(theme.danger)).child("Couldn’t play the video"))
-                            .child(div().text_xs().text_center().text_color(theme.muted_foreground).child(why))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child("Click to try again.")),
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.popover)
+                            .text_color(theme.popover_foreground)
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(Icon::new(Lucide::TriangleAlert).small().text_color(theme.danger))
+                                    .child("Couldn’t play the video"),
+                            )
+                            .child(div().text_sm().text_center().text_color(theme.muted_foreground).child(file_names_only(&why)))
+                            .child(Button::new("video-retry").small().label("Try again").on_click(cx.listener(|this, _, window, cx| {
+                                // The picture under the button retries on a click too.
+                                cx.stop_propagation();
+                                this.toggle(window, cx);
+                            }))),
                     )
                     .into_any_element(),
             ),
@@ -881,14 +936,15 @@ impl Render for VideoPlayer {
             .flex()
             .justify_center()
             .bg(black())
-            .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| {
                 this.focus.focus(window, cx);
                 this.toggle(window, cx);
             }))
             .child(SurfaceElement { surface: self.surface.clone(), aspect: self.aspect.unwrap_or(DEFAULT_ASPECT), max_height: rems(27.) })
-            .when(!self.surface.texture.borrow().has_frame(), |el| {
-                // No picture yet: the name on the video's own black.
+            .when(!self.surface.texture.borrow().has_frame() && !matches!(overlay(&status), Overlay::Error(_)), |el| {
+                // No picture yet: the name on the video's own black, in
+                // white whatever the theme (a failure names the video in
+                // its own message instead).
                 el.child(
                     div()
                         .absolute()
@@ -962,7 +1018,6 @@ impl Render for VideoPlayer {
             .on_key_down(cx.listener(Self::on_key))
             .w_full()
             .max_w(rems(48.))
-            .my_1()
             .rounded(theme.radius)
             .border_1()
             .border_color(if focused { theme.ring } else { theme.border })
@@ -1005,7 +1060,10 @@ mod tests {
     use gpui_kit::{Bounds, point, px, size};
     use orbit_video::State;
 
-    use super::{CACHE_LIMIT, KeyCommand, Overlay, STEP, Status, cache_path, clock, fit, from_scrub, is_playing, key_command, needs_tick, nudge, overlay, progress_label, prune, should_pause_unseen, time_label, to_scrub};
+    use super::{
+        CACHE_LIMIT, KeyCommand, Overlay, STEP, Status, cache_path, clock, file_names_only, fit, from_scrub, is_playing, key_command, needs_tick, nudge, open_failure, overlay,
+        progress_label, prune, should_pause_unseen, time_label, to_scrub,
+    };
 
     #[test]
     fn the_time_reads_like_a_player_s() {
@@ -1072,6 +1130,17 @@ mod tests {
         assert_eq!(overlay(&Status::Failed("no".into())), Overlay::Error("no".into()));
         assert!(is_playing(&Status::Video(State::Buffering)));
         assert!(!is_playing(&Status::Video(State::Paused)));
+    }
+
+    #[test]
+    fn a_failure_names_the_file_not_its_folder() {
+        let missing = orbit_video::Error::BadSource("/private/tmp/x/scratchpad/shop/clips/demo.mp4".into());
+        assert_eq!(open_failure(&missing), "Orbit can’t find “demo.mp4”.");
+        assert_eq!(file_names_only("Could not open file /Users/me/Library/Caches/Orbit/videos/ab12.mp4 for reading."), "Could not open file ab12.mp4 for reading.");
+        assert_eq!(file_names_only("“C:\\Users\\me\\clip.mov” is damaged."), "“clip.mov” is damaged.");
+        assert_eq!(file_names_only("Ends at /tmp/a/b.webm."), "Ends at b.webm.");
+        // Words that only look like paths stay as they are.
+        assert_eq!(file_names_only("Play/pause and 1/2 speed, /etc"), "Play/pause and 1/2 speed, /etc");
     }
 
     #[test]

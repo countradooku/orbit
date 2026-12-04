@@ -318,7 +318,7 @@ pub(crate) fn player(id: &str, name: &str, source: Source, window: &mut Window, 
             .xsmall()
             .text_color(if failed.is_some() { theme.danger } else { theme.foreground }),
         )
-        .child(Icon::new(Lucide::Music).xsmall().text_color(theme.muted_foreground))
+        // One icon: Play / Pause already says it is a recording.
         .child(name.to_owned())
         .when(!time.is_empty(), |el| el.child(div().text_xs().text_color(theme.muted_foreground).child(time)))
         .into_any_element()
