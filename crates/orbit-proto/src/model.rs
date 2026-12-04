@@ -873,6 +873,40 @@ pub enum Decision {
     AnswerWith(Box<FilesAnswer>),
 }
 
+/// Why Orbit closed a request without an answer. On the wire and in the
+/// logs it is a [`Decision::Deny`] whose feedback is the reason's own
+/// fixed words ([`UnansweredReason::feedback`]), the record older versions
+/// already write and read; build it with [`Decision::unanswered`] and read
+/// it back with [`Decision::unanswered_reason`] rather than by the words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnansweredReason {
+    /// Orbit (or its host) restarted while the request waited, and the
+    /// agent that asked went with it.
+    Restarted,
+    /// The agent took the request back before anyone answered.
+    Withdrawn,
+}
+
+impl UnansweredReason {
+    pub const ALL: [UnansweredReason; 2] = [UnansweredReason::Restarted, UnansweredReason::Withdrawn];
+
+    /// The feedback its [`Decision::Deny`] carries. Fixed: logs hold it.
+    pub const fn feedback(self) -> &'static str {
+        match self {
+            UnansweredReason::Restarted => "Orbit restarted before this was answered.",
+            UnansweredReason::Withdrawn => "Withdrawn by the agent.",
+        }
+    }
+
+    /// How a request closed for it reads where its answer shows.
+    pub const fn summary(self) -> &'static str {
+        match self {
+            UnansweredReason::Restarted => "Not answered: Orbit restarted",
+            UnansweredReason::Withdrawn => "Withdrawn by the agent",
+        }
+    }
+}
+
 /// The machine a [`Decision::Link`] links: its name, address and the
 /// pairing code (or token) it gave.
 #[derive(Clone, Default, PartialEq, Eq, Encode, Decode)]
@@ -898,6 +932,21 @@ impl Decision {
 
     pub fn answer_with(text: impl Into<String>, attachments: Vec<Attachment>) -> Decision {
         Decision::AnswerWith(Box::new(FilesAnswer { text: text.into(), attachments }))
+    }
+
+    /// A request Orbit closed without an answer, for `reason`. Only ever
+    /// logged: the agent that asked never receives it.
+    pub fn unanswered(reason: UnansweredReason) -> Decision {
+        Decision::Deny { feedback: reason.feedback().to_owned() }
+    }
+
+    /// Why Orbit closed the request without an answer, when it did (see
+    /// [`Decision::unanswered`]); `None` for anyone's real answer.
+    pub fn unanswered_reason(&self) -> Option<UnansweredReason> {
+        match self {
+            Decision::Deny { feedback } => UnansweredReason::ALL.into_iter().find(|r| feedback.trim() == r.feedback()),
+            _ => None,
+        }
     }
 }
 
@@ -1279,6 +1328,26 @@ mod tests {
 #[cfg(test)]
 mod agent_tool_tests {
     use super::*;
+
+    #[test]
+    fn a_request_closed_without_an_answer_says_why_in_new_and_old_logs() {
+        for reason in UnansweredReason::ALL {
+            let closed = Decision::unanswered(reason);
+            assert_eq!(closed.unanswered_reason(), Some(reason));
+            assert_eq!(closed.for_log().unanswered_reason(), Some(reason));
+            let wire = crate::codec::decode::<Decision>(&crate::codec::encode(&closed)).unwrap();
+            assert_eq!(wire.unanswered_reason(), Some(reason));
+        }
+        // What older versions logged reads the same.
+        let old = Decision::Deny { feedback: "Orbit restarted before this was answered.".into() };
+        assert_eq!(old.unanswered_reason(), Some(UnansweredReason::Restarted));
+        let old = Decision::Deny { feedback: "Withdrawn by the agent.".into() };
+        assert_eq!(old.unanswered_reason(), Some(UnansweredReason::Withdrawn));
+        // The user's own words are theirs, and an empty deny is a deny.
+        assert_eq!(Decision::Deny { feedback: "Not now".into() }.unanswered_reason(), None);
+        assert_eq!(Decision::Deny { feedback: String::new() }.unanswered_reason(), None);
+        assert_eq!(Decision::Cancel.unanswered_reason(), None);
+    }
 
     #[test]
     fn secrets_codes_and_attachments_never_reach_the_log() {
