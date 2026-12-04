@@ -199,7 +199,7 @@ pub(crate) fn review_threads(view: &ForgeView, detail: &PullRequestDetail, cx: &
                                 .xsmall()
                                 .outline()
                                 .icon(Lucide::Reply)
-                                .label("Reply")
+                                .label("Reply…")
                                 .disabled(busy)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_text(Subject::Pr, TextKind::Reply(tid.clone()), String::new(), window, cx)
@@ -252,7 +252,7 @@ pub(crate) fn linked_threads(view: &ForgeView, url: &str, cx: &mut Context<Forge
                     .px_2()
                     .py_1()
                     .rounded(theme.radius)
-                    .cursor_pointer()
+                    .cursor_default()
                     .hover(|s| s.bg(theme.list_hover))
                     .text_sm()
                     .child(Icon::new(Lucide::MessageSquare).xsmall().text_color(theme.muted_foreground))
