@@ -6,11 +6,13 @@
 //!   place (Enter or leaving the field saves, Escape cancels), and a
 //!   right-click on the title area opens the same menu.
 //! * The toolbar keeps what the thread needs next in sight: where its work
-//!   stands (the ship pill), a suggested preview, its run target, links,
-//!   the editor, Review and the right panel. Find, the files, the preview
-//!   browser, the details, the related threads, the team and the setup a
-//!   project lacks wait in More, with their shortcuts. The context meter
-//!   and the cost are the composer's and the details' to show.
+//!   stands (the ship pill), a suggested preview, its run target, its
+//!   links (once it has any), the editor, Review and the right panel.
+//!   Find, the files, the preview browser, the details, the related
+//!   threads, the team and the setup a project lacks (a run target, a
+//!   repository, a first link) wait in More, with their shortcuts. The
+//!   context meter and the cost are the composer's and the details' to
+//!   show.
 //! * The title truncates before the toolbar; the toolbar never shrinks.
 //! * Below [`COMPACT_BELOW`] of header width (a narrow window, tiles, a
 //!   panel beside the thread) the controls drop their labels and keep their
@@ -297,7 +299,7 @@ impl ThreadView {
     /// More: the header's less frequent commands, each with its shortcut,
     /// the panels it toggles checked. Find, the files, the preview browser
     /// and the details; the related threads and the team; and the setup a
-    /// project still lacks (a run target, a repository).
+    /// project still lacks (a run target, a repository, a first link).
     fn render_more(&self, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.weak_entity();
         let state = self.app.read(cx).state();
@@ -326,12 +328,13 @@ impl ThreadView {
         let team = state.teams.values().find(|t| t.architect == id || t.worker_of(id).is_some()).map(|t| (t.id, t.notes.len()));
         let add_target = project.filter(|_| state.targets_of(id).is_empty());
         let no_repo = project.is_some() && self.ship.as_ref().is_some_and(|s| s.stage == ShipStage::NoRepo);
+        let first_link = crate::forge::links::offers_first_link(&self.app, id, cx);
         let (app, workspace) = (self.app.clone(), self.workspace.clone());
         Button::new("thread-more")
             .ghost()
             .small()
             .icon(IconName::Ellipsis)
-            .tooltip("More")
+            .tooltip(t!("thread_header.more"))
             .accessibility_label("More thread commands")
             .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, window, cx| {
                 let on = |f: fn(&mut ThreadView, &mut Window, &mut Context<ThreadView>)| {
@@ -398,22 +401,32 @@ impl ThreadView {
                             crate::teams::open_team(&workspace, team, window, cx);
                         }));
                 }
-                if add_target.is_some() || no_repo {
+                if add_target.is_some() || no_repo || first_link {
                     menu = menu.separator();
                 }
                 if let Some(project) = add_target {
                     let app = app.clone();
                     menu = menu.item(
-                        PopupMenuItem::new("Add run target…")
+                        PopupMenuItem::new(t!("thread_header.add_run_target"))
                             .icon(IconName::Plus)
                             .on_click(move |_, window, cx| crate::project::scripts::open_editor(&app, project, None, window, cx)),
                     );
                 }
                 if no_repo {
                     menu = menu.item(
-                        PopupMenuItem::new("Create repository")
+                        PopupMenuItem::new(t!("thread_header.create_repository"))
                             .icon(Icon::new(Lucide::GitBranch))
                             .on_click(on(|this, window, cx| this.ship_action(ShipAction::Init, window, cx))),
+                    );
+                }
+                // The links button shows once there is a link; the first is
+                // linked from here.
+                if first_link {
+                    let app = app.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(t!("thread_header.link_pull_request"))
+                            .icon(Icon::new(Lucide::Link))
+                            .on_click(move |_, window, cx| crate::forge::links::open(&app, id, window, cx)),
                     );
                 }
                 menu

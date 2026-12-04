@@ -14,7 +14,7 @@ use super::ThreadView;
 use super::linked::Relation;
 use super::view_prefs::DetailItem;
 use crate::assets::Lucide;
-use crate::format;
+use crate::{format, t};
 
 /// How often machine load is read while the card shows it.
 const LOAD_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -501,7 +501,7 @@ pub(crate) fn render(this: &mut ThreadView, window: &mut Window, cx: &mut Contex
                     .xsmall()
                     .ghost()
                     .icon(Lucide::ListFilter)
-                    .label("Customize…")
+                    .label(t!("thread_details.customize"))
                     .tooltip("Choose and order these items (Settings › Chat)")
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenSettings), cx)),
             ),
