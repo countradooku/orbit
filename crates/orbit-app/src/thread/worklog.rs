@@ -310,8 +310,18 @@ fn render_tool(
                                 }),
                         ),
                 )
-                .child(status)
-                .when(can_open, |el| el.child(div().text_color(theme.muted_foreground).child(chevron(this, key, open, cx)))),
+                // Fixed trailing lanes, filled or not, so every row's
+                // actions and chevron sit on the same spine.
+                .child(div().flex_none().w_4().flex().justify_center().child(status))
+                .child(
+                    div()
+                        .flex_none()
+                        .w_4()
+                        .flex()
+                        .justify_center()
+                        .text_color(theme.muted_foreground)
+                        .when(can_open, |el| el.child(chevron(this, key, open, cx))),
+                ),
         )
         .when_some(edit, |el, diff| {
             let open = this.diffs_open.contains(&key);

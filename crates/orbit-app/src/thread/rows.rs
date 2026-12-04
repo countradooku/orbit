@@ -48,6 +48,10 @@ const CLIPPED_LINES: usize = 8;
 const WRAP_CHARS: usize = 90;
 const CLIPPED_HEIGHT: Rems = Rems(11.);
 
+/// A code line longer than this many characters may not fit the reading
+/// column: below it, a code block offers no wrap toggle.
+const WRAP_MATTERS: usize = 60;
+
 /// Tool output shown inline: the end of it. The inspector has all of it.
 const INLINE_LINES: usize = 60;
 const INLINE_BYTES: usize = 6 * 1024;
@@ -1492,8 +1496,8 @@ impl ThreadView {
 }
 
 /// The corner of a fenced code block: its language, Paste in terminal for
-/// shell code, the wrap toggle (for every code block of the reply), and
-/// copy.
+/// shell code, the wrap toggle (for every code block of the reply; shown
+/// where a line is long enough to wrap), and copy.
 fn code_block_actions(
     weak: &WeakEntity<ThreadView>,
     item: ItemId,
@@ -1543,20 +1547,23 @@ fn code_block_actions(
                     }),
             )
         })
-        .child(
-            Button::new(ElementId::Name(format!("wrap-{hash:x}").into()))
-                .ghost()
-                .xsmall()
-                .icon(Lucide::TextWrap)
-                .selected(wrap)
-                .tooltip(match wrap {
-                    true => "Don’t wrap long lines: scroll sideways (this reply’s code)",
-                    false => "Wrap long lines (this reply’s code)",
-                })
-                .on_click(move |_, _, cx| {
-                    let _ = toggle.update(cx, |this, cx| this.toggle_code_wrap(item, cx));
-                }),
-        )
+        // Only where a line is long enough for wrapping to change anything.
+        .when(code.lines().any(|l| l.chars().count() > WRAP_MATTERS), |el| {
+            el.child(
+                Button::new(ElementId::Name(format!("wrap-{hash:x}").into()))
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::TextWrap)
+                    .selected(wrap)
+                    .tooltip(match wrap {
+                        true => "Don’t wrap long lines: scroll sideways (this reply’s code)",
+                        false => "Wrap long lines (this reply’s code)",
+                    })
+                    .on_click(move |_, _, cx| {
+                        let _ = toggle.update(cx, |this, cx| this.toggle_code_wrap(item, cx));
+                    }),
+            )
+        })
         .child(Clipboard::new(ElementId::Name(format!("code-{hash:x}").into())).value(code))
         .into_any_element()
 }
