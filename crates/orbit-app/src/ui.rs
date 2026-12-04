@@ -371,6 +371,11 @@ struct GlyphMemory {
 
 /// A fixed-width status slot. Every row reserves it, so titles never shift
 /// when a status appears or clears.
+///
+/// [`Glyph::Idle`] draws nothing: an idle thread has no status to show, and
+/// an empty lane keeps a list of idle threads quiet. The slot still takes
+/// its full width (`size_4`, `flex_none`), so a caller can use it as a
+/// status lane and every row stays aligned whatever it shows.
 #[derive(IntoElement)]
 pub struct StatusGlyph {
     id: ElementId,
