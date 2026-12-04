@@ -932,33 +932,30 @@ fn set_skills(prefs: &mut AgentPrefs, project: ProjectId, hidden: bool, text: &s
 
 // ── Claude Code › Idle compaction ────────────────────────────────────────
 
-fn idle_key(mode: IdleCompaction) -> &'static str {
-    match mode {
-        IdleCompaction::OnReturn => "return",
-        IdleCompaction::BeforeCacheExpires => "cache",
-        IdleCompaction::Off => "off",
-    }
+/// When an idle Claude Code thread is compacted, now.
+pub(super) fn idle_compaction(app: &Entity<AppState>, cx: &App) -> IdleCompaction {
+    current(app, cx).idle_compaction
 }
 
-/// When an idle Claude Code thread is compacted, for its agent card.
-pub(super) fn idle_compaction_item(app: &Entity<AppState>) -> SettingItem {
-    let (get_app, set_app) = (app.clone(), app.clone());
-    SettingItem::new(
-        "Idle compaction",
-        SettingField::dropdown(
-            IdleCompaction::ALL.into_iter().map(|m| (idle_key(m).into(), m.label().into())).collect(),
-            move |cx| idle_key(current(&get_app, cx).idle_compaction).into(),
-            move |v: SharedString, cx| {
-                let mode = IdleCompaction::ALL.into_iter().find(|m| idle_key(*m) == v.as_ref()).unwrap_or_default();
-                edit(&set_app, cx, move |p| p.idle_compaction = mode)
-            },
-        )
-        .default_value(SharedString::from(idle_key(IdleCompaction::default()))),
-    )
-    .description(
-        "For an idle thread over 200,000 tokens: offer to compact it when you return, or compact it while its prompt cache is still warm.",
-    )
-    .keywords(["compact", "idle", "cache", "context", "compaction"])
+/// The menu that picks when an idle Claude Code thread is compacted, for
+/// the Compaction fold of its agent card (one setting for every Claude
+/// Code agent on this host).
+pub(super) fn idle_compaction_menu(app: &Entity<AppState>, id: &str, cx: &App) -> AnyElement {
+    let chosen = idle_compaction(app, cx);
+    let app = app.clone();
+    Button::new(SharedString::from(format!("idle-compaction-{id}")))
+        .outline()
+        .small()
+        .label(chosen.label())
+        .dropdown_caret(true)
+        .accessibility_label(format!("When idle: {}", chosen.label()))
+        .dropdown_menu(move |menu, _, _| {
+            IdleCompaction::ALL.into_iter().fold(menu, |menu, mode| {
+                let app = app.clone();
+                menu.item(PopupMenuItem::new(mode.label()).checked(mode == chosen).on_click(move |_, _, cx| edit(&app, cx, move |p| p.idle_compaction = mode)))
+            })
+        })
+        .into_any_element()
 }
 
 // ── Hosts ────────────────────────────────────────────────────────────────

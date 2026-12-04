@@ -271,9 +271,9 @@ pub fn settings_group() -> crate::settings::kit::SettingGroup {
             }))
     });
     let description = if cfg!(windows) {
-        "Adds Orbit’s folder to your PATH, so a terminal runs orbit: threads, sends, usage and more from the shell (docs/CLI.md)."
+        "Adds Orbit’s folder to your PATH, so a terminal can run orbit."
     } else {
-        "Links orbit into /usr/local/bin when that needs no password, else ~/.local/bin, so a terminal runs it: threads, sends, usage and more from the shell (docs/CLI.md)."
+        "Links orbit into /usr/local/bin or ~/.local/bin, so a terminal can run it."
     };
     SettingGroup::new().title("Command line").item(
         SettingItem::new("orbit command", field).description(description).keywords(["cli", "terminal", "path", "shell", "install"]),

@@ -143,9 +143,7 @@ pub fn group(app: &Entity<AppState>, cx: &App) -> SettingGroup {
     SettingGroup::new()
         .title("Ports")
         .description(if remote {
-            "Servers listening on the shown host’s localhost, served on this computer’s localhost through Orbit’s \
-             connection to it: no port opens on the host and no service relays it. A thread’s preview forwards the \
-             addresses it opens by itself."
+            "Servers on the shown host’s localhost, reachable on this computer’s localhost through Orbit’s connection. No port opens on the host."
         } else {
             "Shown for another computer. Switch to it to reach its localhost ports from here."
         })

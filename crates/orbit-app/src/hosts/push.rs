@@ -89,9 +89,7 @@ pub fn group(app: &Entity<AppState>, cx: &App) -> SettingGroup {
     SettingGroup::new()
         .title("Notifications on your phone")
         .description(if local {
-            "Paired phones get a notification when a turn finishes or fails and when an agent needs you, a Live Activity \
-             while it works, and widget counts. Everything is encrypted for each phone: the relay you run sees only \
-             sealed blobs. Off until you turn it on."
+            "Paired phones get notifications, a Live Activity while agents work, and widget counts. Encrypted for each phone; the relay sees nothing."
         } else {
             "Shown for This computer. Switch to it to publish its agents’ activity."
         })
