@@ -4,7 +4,7 @@
 //! A card has three lines, Top, Middle and Bottom; items left in Hidden
 //! don't show. Every item appears once, except spacers, which push what
 //! follows them to the line's end. The title can't be hidden (a hidden
-//! title goes back to the middle line), and the status glyph always ends
+//! title goes back to the top line), and the status glyph always ends
 //! the title's line. A line with nothing but spacers is left out, so every
 //! card of a layout has the same height.
 //!
@@ -228,13 +228,14 @@ impl StoredRowLayout {
     }
 }
 
-/// Orbit's card: project and age on top, the title, then the agent, what
-/// the thread needs and its links. Computer and branch are hidden.
+/// Orbit's card, two lines: the title and its age, then the project, what
+/// the thread needs and its links. The agent (named in the thread's own
+/// header), computer and branch are hidden.
 const DEFAULT: [(RowLine, &[&str]); 4] = [
-    (RowLine::Top, &["projectIcon", "projectName", "spacer", "time"]),
-    (RowLine::Middle, &["title"]),
-    (RowLine::Bottom, &["provider", "status", "pullRequest", "issues", "tags", "terminals", "subagents"]),
-    (RowLine::Hidden, &["host", "branch"]),
+    (RowLine::Top, &["title", "spacer", "time"]),
+    (RowLine::Middle, &[]),
+    (RowLine::Bottom, &["projectIcon", "projectName", "status", "pullRequest", "issues", "tags", "terminals", "subagents"]),
+    (RowLine::Hidden, &["provider", "host", "branch"]),
 ];
 
 /// A card's layout: the items of each line, in order.
@@ -268,8 +269,8 @@ impl RowLayout {
                 return;
             }
             placed.push(token.item);
-            // Every card needs its title.
-            let line = if token.item == RowItem::Title && line == RowLine::Hidden { RowLine::Middle } else { line };
+            // Every card needs its title: a hidden one goes to the top line.
+            let line = if token.item == RowItem::Title && line == RowLine::Hidden { RowLine::Top } else { line };
             layout.line_mut(line).push(token);
         };
         let use_stored = !stored.is_empty();
@@ -367,7 +368,7 @@ impl RowLayout {
     /// project's icon and name are left out, and a line left with only the
     /// time gives it to the title's line.
     pub fn visible_lines(&self, project: bool) -> Vec<Vec<RowToken>> {
-        let title_line = self.find(RowItem::Title).map_or(RowLine::Middle, |(line, _)| line);
+        let title_line = self.find(RowItem::Title).map_or(RowLine::Top, |(line, _)| line);
         let mut lines: Vec<(RowLine, Vec<RowToken>)> = RowLine::SHOWN
             .into_iter()
             .map(|line| {
@@ -414,15 +415,38 @@ mod tests {
         tokens.iter().map(|t| t.item).collect()
     }
 
+    /// The three-line card Orbit had before, as a layout someone kept.
+    fn three_lines() -> StoredRowLayout {
+        let names = |n: &[&str]| n.iter().map(|n| (*n).to_owned()).collect();
+        StoredRowLayout {
+            top: names(&["projectIcon", "projectName", "spacer", "time"]),
+            middle: names(&["title"]),
+            bottom: names(&["provider", "status", "pullRequest", "issues", "tags", "terminals", "subagents"]),
+            hidden: names(&["host", "branch"]),
+        }
+    }
+
     #[test]
-    fn the_default_is_orbits_card_and_is_stored_as_nothing() {
+    fn the_default_is_orbits_two_line_card_and_is_stored_as_nothing() {
         let layout = RowLayout::default();
-        assert_eq!(items(&layout.top), vec![RowItem::ProjectIcon, RowItem::ProjectName, RowItem::Spacer, RowItem::Time]);
-        assert_eq!(items(&layout.middle), vec![RowItem::Title]);
-        assert_eq!(items(&layout.hidden), vec![RowItem::Host, RowItem::Branch]);
-        assert_eq!(layout.middle[0].form, Some(RowForm::Truncate), "the first form is the default");
+        assert_eq!(items(&layout.top), vec![RowItem::Title, RowItem::Spacer, RowItem::Time]);
+        assert!(layout.middle.is_empty());
+        assert_eq!(&items(&layout.bottom)[..3], &[RowItem::ProjectIcon, RowItem::ProjectName, RowItem::Status]);
+        assert_eq!(items(&layout.hidden), vec![RowItem::Provider, RowItem::Host, RowItem::Branch], "the agent is named in the thread's header");
+        assert_eq!(layout.top[0].form, Some(RowForm::Truncate), "the first form is the default");
         assert!(layout.stored().is_empty());
+        assert_eq!(layout.visible_lines(true).len(), 2);
+        assert_eq!(layout.visible_lines(false).len(), 2, "every card of a layout has the same height");
+    }
+
+    #[test]
+    fn a_kept_layout_wins_over_the_default() {
+        let layout = RowLayout::resolve(&three_lines());
+        assert_eq!(items(&layout.middle), vec![RowItem::Title]);
+        assert_eq!(layout.bottom[0].item, RowItem::Provider);
         assert_eq!(layout.visible_lines(true).len(), 3);
+        assert!(!layout.stored().is_empty(), "kept as it is, not as nothing");
+        assert_eq!(RowLayout::resolve(&layout.stored()), layout);
     }
 
     #[test]
@@ -434,11 +458,11 @@ mod tests {
         let stored = layout.stored();
         assert_eq!(stored.bottom[0], "branch:compact");
         assert_eq!(RowLayout::resolve(&stored), layout);
-        let odd = StoredRowLayout { top: vec!["title:wrap".into(), "nonsense".into(), "title".into()], ..Default::default() };
+        let odd = StoredRowLayout { middle: vec!["title:wrap".into(), "nonsense".into(), "title".into()], ..Default::default() };
         let resolved = RowLayout::resolve(&odd);
-        assert_eq!(resolved.top[0].item, RowItem::Title);
-        assert_eq!(resolved.top.iter().filter(|t| t.item == RowItem::Title).count(), 1, "once each, unknown names dropped");
-        assert!(resolved.middle.is_empty());
+        assert_eq!(resolved.middle[0].item, RowItem::Title);
+        assert_eq!(resolved.middle.iter().filter(|t| t.item == RowItem::Title).count(), 1, "once each, unknown names dropped");
+        assert!(!resolved.top.iter().any(|t| t.item == RowItem::Title));
         assert!(resolved.title_wraps());
         assert!(resolved.find(RowItem::Time).is_some(), "items never mentioned take their default line");
     }
@@ -446,40 +470,41 @@ mod tests {
     #[test]
     fn the_title_cannot_be_hidden_and_hidden_spacers_go() {
         let mut layout = RowLayout::default();
-        layout.move_token((RowLine::Middle, 0), (RowLine::Hidden, 0));
-        assert_eq!(layout.find(RowItem::Title), Some((RowLine::Middle, 0)));
-        layout.move_token((RowLine::Top, 2), (RowLine::Hidden, 0));
+        layout.move_token((RowLine::Top, 0), (RowLine::Hidden, 0));
+        assert_eq!(layout.find(RowItem::Title), Some((RowLine::Top, 0)));
+        layout.move_token((RowLine::Top, 1), (RowLine::Hidden, 0));
         assert!(!layout.top.iter().any(|t| t.item == RowItem::Spacer));
         assert!(!layout.hidden.iter().any(|t| t.item == RowItem::Spacer));
         let stored = StoredRowLayout { hidden: vec!["title".into()], ..Default::default() };
-        assert_eq!(RowLayout::resolve(&stored).find(RowItem::Title).map(|(l, _)| l), Some(RowLine::Middle));
+        assert_eq!(RowLayout::resolve(&stored).find(RowItem::Title).map(|(l, _)| l), Some(RowLine::Top));
     }
 
     #[test]
     fn moving_within_a_line_lands_before_the_target() {
         let mut layout = RowLayout::default();
-        // Time (place 3) to the front of the top line.
-        layout.move_token((RowLine::Top, 3), (RowLine::Top, 0));
+        // Time (place 2) to the front of the top line.
+        layout.move_token((RowLine::Top, 2), (RowLine::Top, 0));
         assert_eq!(layout.top[0].item, RowItem::Time);
-        // Project icon (now place 1) to the end.
-        layout.move_token((RowLine::Top, 1), (RowLine::Top, 4));
-        assert_eq!(layout.top.last().unwrap().item, RowItem::ProjectIcon);
+        // The title (now place 1) to the end.
+        layout.move_token((RowLine::Top, 1), (RowLine::Top, 3));
+        assert_eq!(layout.top.last().unwrap().item, RowItem::Title);
     }
 
     #[test]
-    fn under_a_project_header_the_project_line_gives_its_time_to_the_title() {
+    fn under_a_project_header_cards_leave_out_their_project() {
         let lines = RowLayout::default().visible_lines(false);
+        assert!(lines.iter().flatten().all(|t| !matches!(t.item, RowItem::ProjectIcon | RowItem::ProjectName)));
+        assert_eq!(items(&lines[1])[0], RowItem::Status);
+        // A line left with only the time gives it to the title's line.
+        let lines = RowLayout::resolve(&three_lines()).visible_lines(false);
         assert_eq!(lines.len(), 2, "the top line had only the project and the time");
         assert_eq!(items(&lines[0]), vec![RowItem::Title, RowItem::Time]);
         // A line of spacers alone is left out.
         let mut layout = RowLayout::default();
-        for _ in 0..3 {
-            layout.move_token((RowLine::Bottom, 0), (RowLine::Hidden, 0));
-        }
         while layout.bottom.iter().any(|t| t.item != RowItem::Spacer) {
             layout.move_token((RowLine::Bottom, 0), (RowLine::Hidden, 0));
         }
         layout.add_spacer(RowLine::Bottom);
-        assert_eq!(layout.visible_lines(true).len(), 2);
+        assert_eq!(layout.visible_lines(true).len(), 1);
     }
 }

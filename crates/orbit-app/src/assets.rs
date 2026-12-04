@@ -51,8 +51,9 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     ArrowUp, ArrowDown, ArchiveRestore, FolderInput,
     // Pull requests and issues: reactions, labels, reviewers.
     FaceSlightlySmilingPlus, Tag, Users,
-    // Pull request lists and pages: order, saved views, sections, guides, triage.
-    Rows3, ArrowUpDown, Bookmark, Signpost, Bug, CircleCheckBig,
+    // Pull request lists and pages: order, the sort and group menu, saved
+    // views, sections, guides, triage.
+    Rows3, ArrowUpDown, SlidersHorizontal, Bookmark, Signpost, Bug, CircleCheckBig,
     // Review: files a pull brought in, a diff cut at the size limit.
     GitPullRequestArrow, TriangleAlert,
     // Settings: rows a managed policy locks.
@@ -61,9 +62,10 @@ gpui_kit::assets::icon_assets!(pub OrbitIcons, [
     Rocket, Code, Globe, Database, Smartphone, Gamepad2, ShoppingCart, BookOpen, Cpu, Cloud, Box, Leaf,
     Flame, Heart, Music, Camera, Palette, Briefcase, GraduationCap, Shield, Wallet, Map, Coffee,
     // Replies' Markdown: diagrams, math, previews, disclosures, templates,
-    // file chips, callouts, media and link menus (Code, Globe, Music above).
+    // file chips, callouts, media and link menus (Code, Globe, Music, Video
+    // above).
     Workflow, Sigma, Eye, FileText, ChevronDown, ChevronRight, ChevronLeft, LayoutTemplate, FileCog,
-    FileArchive, Folder, File, Lightbulb, MessageSquareWarning, Info, Video, Pause, Copy,
+    FileArchive, Folder, File, Lightbulb, MessageSquareWarning, Info, Pause, Copy,
     ExternalLink, Table,
     // Thread views: the right panel, viewed images, details.
     PanelRight, Images, GripVertical, Accessibility,

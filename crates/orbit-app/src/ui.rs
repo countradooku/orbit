@@ -131,6 +131,13 @@ impl Glyph {
         }
     }
 
+    /// Work going on now: setting up, working, gone quiet or unverified.
+    /// Every "N working" count (the title bar, Fleet, the live agents map)
+    /// counts these.
+    pub fn is_working(self) -> bool {
+        matches!(self, Glyph::SettingUp | Glyph::Working | Glyph::Quiet | Glyph::Unverified)
+    }
+
     /// Calls for the user: these pulse once when they appear.
     pub fn is_call(self) -> bool {
         matches!(self, Glyph::Approval | Glyph::Question | Glyph::Failed)
@@ -371,6 +378,11 @@ struct GlyphMemory {
 
 /// A fixed-width status slot. Every row reserves it, so titles never shift
 /// when a status appears or clears.
+///
+/// [`Glyph::Idle`] draws nothing: an idle thread has no status to show, and
+/// an empty lane keeps a list of idle threads quiet. The slot still takes
+/// its full width (`size_4`, `flex_none`), so a caller can use it as a
+/// status lane and every row stays aligned whatever it shows.
 #[derive(IntoElement)]
 pub struct StatusGlyph {
     id: ElementId,
@@ -512,7 +524,9 @@ impl RenderOnce for StatusGlyph {
 }
 
 /// Context-window fill as a ring and a percentage, with token counts in the
-/// tooltip. Always visible; never hidden behind a setting.
+/// tooltip. Never hidden behind a setting; until the first reply says how
+/// full the context is it draws nothing (no empty ring, no "–"), so callers
+/// need no case of their own for a thread that has not answered yet.
 #[derive(IntoElement)]
 pub struct ContextMeter {
     id: ElementId,
@@ -527,27 +541,27 @@ impl ContextMeter {
 
 impl RenderOnce for ContextMeter {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let fill = self.usage.context_fill();
-        let tooltip: SharedString = match fill {
-            Some(_) => format!(
-                "Context {} of {} tokens{}",
-                format::tokens(self.usage.context_tokens),
-                format::tokens(self.usage.context_window),
-                match format::cost(self.usage.cost_micros) {
-                    c if c.is_empty() => String::new(),
-                    c => format!(" · {c} so far"),
-                }
-            )
-            .into(),
-            None => "Context size appears after the first reply".into(),
+        let Some(fill) = self.usage.context_fill() else {
+            return div().into_any_element();
         };
+        let tooltip: SharedString = format!(
+            "Context {} of {} tokens{}",
+            format::tokens(self.usage.context_tokens),
+            format::tokens(self.usage.context_window),
+            match format::cost(self.usage.cost_micros) {
+                c if c.is_empty() => String::new(),
+                c => format!(" · {c} so far"),
+            }
+        )
+        .into();
         // The same ring and color ramp as the quota rings in the title bar.
         div()
             .id(self.id.clone())
             .px_1()
             .rounded_md()
             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
-            .child(crate::usage::ring::Meter::new(ElementId::NamedChild(std::sync::Arc::new(self.id), "meter".into()), fill))
+            .child(crate::usage::ring::Meter::new(ElementId::NamedChild(std::sync::Arc::new(self.id), "meter".into()), Some(fill)))
+            .into_any_element()
     }
 }
 
@@ -772,16 +786,9 @@ pub fn empty_state(
         .justify_center()
         .gap_2()
         .p_8()
-        // The icon on a plain tile: no border, so it reads as one mark and
-        // not as a card inside the page.
-        .child(
-            div()
-                .p_3()
-                .mb_1()
-                .rounded(theme.radius_lg)
-                .bg(theme.muted)
-                .child(icon.into().with_size(Size::Large).text_color(theme.muted_foreground)),
-        )
+        // The icon alone, muted, above the title: no tile around it, so the
+        // empty page holds one quiet mark and not a box inside the page.
+        .child(div().mb_1().child(icon.into().with_size(Size::Large).text_color(theme.muted_foreground)))
         .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(title.into()))
         .child(div().max_w(rems(26.)).text_sm().text_center().text_color(theme.muted_foreground).child(help.into()))
         .when_some(action, |el, action| el.child(div().mt_2().child(action)))

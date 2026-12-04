@@ -96,6 +96,7 @@ pub const TABLE: &[(&str, &str)] = &[
     ("sidebar.status.background_agents.one", "백그라운드 에이전트 {count}개 작업 중"),
     ("sidebar.status.background_agents.other", "백그라운드 에이전트 {count}개 작업 중"),
     ("sidebar.status.new_result", "새 결과"),
+    ("sidebar.status.woken", "깨어남"),
     ("sidebar.search_threads", "스레드 검색"),
     ("sidebar.find_a_project", "프로젝트 찾기"),
     ("sidebar.reply", "답장…"),

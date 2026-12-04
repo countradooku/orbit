@@ -97,6 +97,7 @@ pub const TABLE: &[(&str, &str)] = &[
     ("sidebar.status.background_agents.one", "{count} 个后台代理正在工作"),
     ("sidebar.status.background_agents.other", "{count} 个后台代理正在工作"),
     ("sidebar.status.new_result", "新结果"),
+    ("sidebar.status.woken", "已唤醒"),
     ("sidebar.search_threads", "搜索会话"),
     ("sidebar.find_a_project", "查找项目"),
     ("sidebar.reply", "回复…"),

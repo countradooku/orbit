@@ -1815,7 +1815,9 @@ impl Workspace {
         let (needs_you, working) = if sidebar_shown {
             (0, 0)
         } else {
-            let working = state.threads.values().filter(|t| !t.archived && Attention::of(t) == Attention::Working).count();
+            // Counted as Fleet and the live agents map count "working": from
+            // live evidence, side chats left to their thread.
+            let working = state.threads.values().filter(|t| !t.archived && !t.side && Glyph::live(t, state).is_working()).count();
             (InboxView::waiting(state), working)
         };
         let rings = crate::usage::rings::title_bar(&self.app, cx);
@@ -2479,11 +2481,10 @@ fn ask_quit(window: &mut Window, cx: &mut App, stopping: Vec<Stopping>) {
         let body = v_flex()
             .gap_3()
             .child(
+                // The threads as a plain list: their titles carry it, with
+                // no edge bar beside them.
                 v_flex()
                     .gap_1()
-                    .pl_3()
-                    .border_l_2()
-                    .border_color(theme.border)
                     .text_sm()
                     .children(rows)
                     .when(more > 0, |el| {
