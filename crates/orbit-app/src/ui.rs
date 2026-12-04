@@ -1100,9 +1100,9 @@ mod model_label_tests {
         config.options.push(OptionValue { id: "fast".into(), value: OptionSetting::Toggle(true) });
         assert_eq!(model_label(&config, &providers), "Opus 5.5 · Fast");
         let gone = ThreadConfig { model: "claude-opus-4-1".into(), ..Default::default() };
-        assert_eq!(model_label(&gone, &providers), "claude-opus-4-1 (Unavailable)");
-        // Before the agent has listed its models, the slug shows plain.
+        assert_eq!(model_label(&gone, &providers), "Opus 4.1 (unavailable)", "the slug reads as a name, marked");
+        // Before the agent has listed its models, the slug shows unmarked.
         let checking = vec![ProviderInfo { kind: ProviderKind::Claude, message: Some("Checking…".into()), ..Default::default() }];
-        assert_eq!(model_label(&gone, &checking), "claude-opus-4-1");
+        assert_eq!(model_label(&gone, &checking), "Opus 4.1");
     }
 }
