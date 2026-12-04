@@ -925,7 +925,7 @@ impl Sidebar {
             .flex_none()
             .mx_2()
             .mb_2()
-            .p_1p5()
+            .p_1()
             .gap_1()
             .map(|el| ui::floating(el, cx))
             .border_1()
@@ -984,29 +984,33 @@ impl Sidebar {
                             }))
                         })
                     })
-                    .child(
-                        action("bulk-read", Icon::new(Lucide::CheckCheck), "Mark read").disabled(!any_unread).on_click(cx.listener(
-                            |this, _, window, cx| this.bulk_patch(ThreadPatch { unread: Some(false), ..Default::default() }, window, cx),
-                        )),
-                    )
-                    .child(
-                        action("bulk-unread", Icon::new(Lucide::Mail), "Mark unread").disabled(!any_read).on_click(cx.listener(
-                            |this, _, window, cx| this.bulk_patch(ThreadPatch { unread: Some(true), ..Default::default() }, window, cx),
-                        )),
-                    )
-                    .child(
-                        action("bulk-unpin", Icon::new(Lucide::PinOff), "Unpin").disabled(!any_pinned).on_click(cx.listener(
-                            |this, _, window, cx| this.bulk_undoable(ThreadPatch { pinned: Some(false), ..Default::default() }, "Unpinned", window, cx),
-                        )),
-                    )
-                    .child(
-                        action("bulk-titles", Icon::new(Lucide::Sparkles), "Regenerate titles")
-                            .disabled(!any_titled)
-                            .on_click(cx.listener(|this, _, window, cx| this.bulk_regenerate_titles(window, cx))),
-                    )
                     .child(action("bulk-archive", Icon::new(Lucide::Archive), "Archive").on_click(cx.listener(|this, _, window, cx| {
                         this.bulk_undoable(ThreadPatch { archived: Some(true), ..Default::default() }, "Archived", window, cx)
                     })))
+                    // Rarer commands, named, behind one visible trigger.
+                    .child({
+                        let this = cx.weak_entity();
+                        action("bulk-more", Icon::new(IconName::Ellipsis), "More").dropdown_menu(move |menu, _, _| {
+                            let item = |label: &'static str, icon: Lucide, enabled: bool, run: fn(&mut Sidebar, &mut Window, &mut Context<Sidebar>)| {
+                                let this = this.clone();
+                                PopupMenuItem::new(label).icon(icon).disabled(!enabled).on_click(move |_, window, cx| {
+                                    let _ = this.update(cx, |this, cx| run(this, window, cx));
+                                })
+                            };
+                            menu.item(item("Mark read", Lucide::CheckCheck, any_unread, |this, window, cx| {
+                                this.bulk_patch(ThreadPatch { unread: Some(false), ..Default::default() }, window, cx)
+                            }))
+                            .item(item("Mark unread", Lucide::Mail, any_read, |this, window, cx| {
+                                this.bulk_patch(ThreadPatch { unread: Some(true), ..Default::default() }, window, cx)
+                            }))
+                            .item(item("Unpin", Lucide::PinOff, any_pinned, |this, window, cx| {
+                                this.bulk_undoable(ThreadPatch { pinned: Some(false), ..Default::default() }, "Unpinned", window, cx)
+                            }))
+                            .item(item("Regenerate titles", Lucide::Sparkles, any_titled, |this, window, cx| {
+                                this.bulk_regenerate_titles(window, cx)
+                            }))
+                        })
+                    })
                     .child(div().flex_1())
                     .child(
                         action("bulk-delete", Icon::new(Lucide::Trash), "Delete…")
@@ -1282,18 +1286,11 @@ impl Sidebar {
                             Some(project) => crate::project::mark(project, &state.project_config(project.id)),
                             None => ui::Monogram::new(name.clone(), seed).into_any_element(),
                         })
-                        // The name takes the room it needs first; the branch
-                        // badge gives way before it does.
-                        .child(div().flex_initial().min_w_0().truncate().child(name))
-                        .when_some(id, |el, project| {
-                            el.child(
-                                div().flex_shrink(8.).min_w_0().max_w(rems(7.)).child(
-                                    crate::project::GitBadge::new(("project-git", project.0), state.git.get(&WorkspaceRoot::Project(project)))
-                                        .compact(),
-                                ),
-                            )
-                        })
-                        .child(self.activity_strip(id, cx).ml_auto())
+                        // The name and what its threads need. (Its branch is
+                        // in each thread's header: a badge here could not
+                        // shrink, and ran into the activity strip.)
+                        .child(div().flex_1().min_w_0().truncate().child(name))
+                        .child(self.activity_strip(id, cx).flex_none())
                         // Open, the rows below are the count; closed, it says what is inside.
                         .when(!open && count > 0, |el| el.child(div().text_color(theme.muted_foreground).child(count.to_string())))
                         // The row's last slot: a pinned project's pin at rest,
