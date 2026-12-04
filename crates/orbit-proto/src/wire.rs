@@ -362,6 +362,10 @@ pub enum Command {
     /// End the agent's process now, for when Stop did not take. The turn
     /// ends as stopped; the next message resumes the session.
     ForceStop { thread: ThreadId },
+    /// Stop one running subagent or background command (`item`, its tool
+    /// call) and leave the rest of the thread's work going. Refused by
+    /// agents that can't (see [`ProviderKind::stops_tasks`]).
+    StopTask { thread: ThreadId, item: ItemId },
     /// Run the thread's last failed or rate-limited turn again. The
     /// provider's history is rewound to before the turn and its message is
     /// sent again; the failed attempt stays in the timeline.

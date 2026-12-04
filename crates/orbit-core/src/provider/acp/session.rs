@@ -493,6 +493,8 @@ impl Session {
                 self.start_next();
             }
             SessionInput::Interrupt => self.cancel(),
+            // ACP has no call to stop one task; the engine doesn't send it.
+            SessionInput::StopTask { .. } => {}
             SessionInput::Resolve { provider_ref, decision } => self.resolve(&provider_ref, decision),
             SessionInput::Configure(config) => {
                 self.spec.config = config.clone();

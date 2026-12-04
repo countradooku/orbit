@@ -100,6 +100,31 @@ fn fake_launcher() -> Launcher {
                                 }
                                 finish(&emit);
                             }
+                            // A subagent goes on in the background until it is
+                            // stopped by itself.
+                            "background-stop" => {
+                                let call_id = format!("task-{turn}");
+                                emit(AgentEvent::ToolStarted(ToolCall {
+                                    call_id: call_id.clone(),
+                                    kind: ToolKind::Task,
+                                    name: "Task".into(),
+                                    title: "Watch the build".into(),
+                                    input: String::new(),
+                                    output: String::new(),
+                                    output_blob: None,
+                                    exit_code: None,
+                                    files: Vec::new(),
+                                }));
+                                emit(AgentEvent::ToolBackgrounded { call_id: call_id.clone() });
+                                finish(&emit);
+                                while let Ok(msg) = rx.recv().await {
+                                    if let SessionInput::StopTask { call_id: stop } = msg {
+                                        assert_eq!(stop, call_id, "the stop names the task's call");
+                                        emit(AgentEvent::ToolStopped { call_id: stop });
+                                        break;
+                                    }
+                                }
+                            }
                             // A subagent asks while it runs (`subagent-ask`), or
                             // after its turn ended and it went on in the
                             // background (`background-ask`).
@@ -625,6 +650,24 @@ fn a_subagents_approval_reaches_the_parent_thread() {
         h.wait("the parent to settle", |h| h.thread(id).pending.is_empty() && h.thread(id).status == ThreadStatus::Idle);
         h.wait("the origin to go", |h| h.live.get(&id).is_none_or(|l| l.request_origins.is_empty()));
     }
+}
+
+/// Stop on one task: the engine names its call to the agent, and the
+/// card ends as stopped while the thread stays idle.
+#[test]
+fn one_background_task_can_be_stopped() {
+    let mut h = Harness::new();
+    let id = h.new_thread();
+    h.send(id, "background-stop");
+    h.wait("the turn to end with the task running", |h| {
+        h.thread(id).status == ThreadStatus::Idle
+            && h.items.values().any(|i| matches!(&i.body, ItemBody::Tool(c) if c.kind == ToolKind::Task) && i.status == ItemStatus::Streaming)
+    });
+    let task = h.items.values().find(|i| matches!(&i.body, ItemBody::Tool(c) if c.kind == ToolKind::Task)).map(|i| i.id).unwrap();
+    h.call(Command::StopTask { thread: id, item: task });
+    h.wait("the task to stop", |h| h.items.get(&task).is_some_and(|i| i.status == ItemStatus::Cancelled));
+    let again = h.engine.call(Command::StopTask { thread: id, item: task }).recv().unwrap();
+    assert!(again.is_err(), "a stopped task can't be stopped again: {again:?}");
 }
 
 #[test]

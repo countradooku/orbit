@@ -325,7 +325,7 @@ impl Session {
                         self.queue.push_back(Prompt { uuid: Some(uuid), text, attachments });
                     }
                     Ok(SessionInput::Configure(config)) => self.configure(config),
-                    Ok(SessionInput::Interrupt | SessionInput::Resolve { .. } | SessionInput::McpSignIn { .. }) => {}
+                    Ok(SessionInput::Interrupt | SessionInput::Resolve { .. } | SessionInput::McpSignIn { .. } | SessionInput::StopTask { .. }) => {}
                 },
             }
         }
@@ -384,6 +384,8 @@ impl Session {
                 self.prompt(conn, Prompt { uuid: Some(uuid), text, attachments }, steer)
             }
             SessionInput::Interrupt => self.interrupt(conn),
+            // Codex has no call to stop one task; the engine doesn't send it.
+            SessionInput::StopTask { .. } => {}
             SessionInput::Resolve { provider_ref, decision } => self.resolve(conn, &provider_ref, decision),
             SessionInput::Configure(config) => self.configure(config),
             SessionInput::Shutdown => {}

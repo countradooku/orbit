@@ -362,6 +362,10 @@ pub enum SessionInput {
     /// Stop the current turn without killing background work when the
     /// runtime allows it.
     Interrupt,
+    /// Stop one subagent or background command, by its tool call id,
+    /// leaving the turn and other work going. Runtimes that can't ignore
+    /// it (the engine doesn't send it to them).
+    StopTask { call_id: String },
     /// The user's answer to [`AgentEvent::Request`].
     Resolve { provider_ref: String, decision: Decision },
     /// Apply a new model, options, mode or access level, live if the runtime

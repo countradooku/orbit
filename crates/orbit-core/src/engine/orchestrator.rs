@@ -957,6 +957,7 @@ impl Orchestrator {
                 self.hold_queue(thread);
                 self.force_stop(thread)
             }
+            Command::StopTask { thread, item } => self.stop_task(thread, item),
             Command::ResumeQueue { thread } => self.resume_queue(thread),
             Command::Retry { thread } => self.retry(thread),
             Command::CancelAutoResume { thread } => self.cancel_auto_resume(thread),
@@ -1827,6 +1828,28 @@ impl Orchestrator {
         }
         self.finish_turn(thread, TurnOutcome::Interrupted, Usage::default(), 0);
         Ok(Reply::Done)
+    }
+
+    /// Asks the agent to stop one running subagent or background command;
+    /// its call ends as stopped when the agent says it did.
+    pub(crate) fn stop_task(&mut self, thread: ThreadId, item: ItemId) -> CommandResult {
+        let provider = self.store.thread(thread).map(|t| t.config.provider).ok_or("That thread no longer exists.")?;
+        if !provider.stops_tasks() {
+            return Err("This agent can’t stop one task on its own. Stop the turn instead.".into());
+        }
+        let gone = "That task already finished.";
+        let runtime = self.runtimes.get(&thread).ok_or(gone)?;
+        let call_id = runtime
+            .background
+            .iter()
+            .chain(runtime.turn.iter().flat_map(|t| t.tools.iter()))
+            .find(|(_, id)| **id == item)
+            .map(|(call, _)| call.clone())
+            .ok_or(gone)?;
+        match runtime.session.as_ref() {
+            Some(session) if session.send(SessionInput::StopTask { call_id }) => Ok(Reply::Done),
+            _ => Err(gone.into()),
+        }
     }
 
     pub(crate) fn resolve(&mut self, thread: ThreadId, request: RequestId, decision: Decision) -> CommandResult {

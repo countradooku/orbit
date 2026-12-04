@@ -492,6 +492,22 @@ fn background_subagents_run_until_their_notification() {
 }
 
 #[test]
+fn background_shells_run_until_their_notification_and_can_be_named_to_stop() {
+    let mut r = replay("background_shell.jsonl", "/repo");
+    let s = filtered(&r);
+    let launched = s.iter().position(|e| e == "ToolBackgrounded toolu_sh").unwrap_or_else(|| panic!("{s:#?}"));
+    let turn_end = s.iter().position(|e| e.starts_with("TurnFinished")).expect("the turn ends");
+    assert!(launched < turn_end, "{s:#?}");
+    assert!(!s.iter().any(|e| e.starts_with("ToolFinished toolu_sh")), "the launch result doesn't finish the shell: {s:#?}");
+    assert_eq!(r.parser.task_id("toolu_sh"), Some("b1a2b3c4d"), "stop_task names the task Claude Code reported");
+    let mut out = Output::default();
+    let killed = r#"{"type":"system","subtype":"task_notification","task_id":"b1a2b3c4d","tool_use_id":"toolu_sh","status":"killed","output_file":"","summary":"","session_id":"s-1"}"#;
+    r.parser.feed(killed.as_bytes(), &mut out);
+    assert!(matches!(out.events.as_slice(), [AgentEvent::ToolStopped { call_id }] if call_id == "toolu_sh"), "{:?}", out.events);
+    assert_eq!(r.parser.task_id("toolu_sh"), None, "an ended task can't be stopped again");
+}
+
+#[test]
 fn rate_limits_end_the_turn_with_the_reset_time() {
     let r = replay("rate_limited.jsonl", "/repo");
     assert_eq!(filtered(&r), [

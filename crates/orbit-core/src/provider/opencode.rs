@@ -472,6 +472,8 @@ impl Session {
 
     async fn on_input(&mut self, input: SessionInput) {
         match input {
+            // OpenCode has no call to stop one task; the engine doesn't send it.
+            SessionInput::StopTask { .. } => {}
             SessionInput::Prompt { uuid, text, attachments, .. } => {
                 // OpenCode cannot steer: a steer runs as the next prompt.
                 self.queue.push_back((uuid, text, attachments));

@@ -119,9 +119,11 @@ struct Frame<'a> {
     max_retries: Option<u32>,
     #[serde(borrow, default)]
     compact_metadata: Option<CompactMeta<'a>>,
-    // task_started / task_notification (background subagents)
+    // task_started / task_notification (subagents, background shells)
     #[serde(borrow, default)]
     tool_use_id: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    task_id: Option<Cow<'a, str>>,
     #[serde(default)]
     is_backgrounded: Option<bool>,
     #[serde(borrow, default)]
@@ -574,6 +576,9 @@ pub struct Parser {
     /// Subagent calls Claude Code runs in the background: their tool
     /// result only says they started, and `task_notification` ends them.
     background: HashSet<String>,
+    /// Claude Code's task ids by the call that started the task, from
+    /// `task_started`: what `stop_task` names.
+    task_ids: HashMap<String, String>,
     requests: HashMap<String, Pending>,
     /// Tool calls subagents made, by id → the task call that started the
     /// subagent: a permission request for one comes from that subagent.
@@ -614,6 +619,7 @@ impl Parser {
             message: None,
             tools: HashMap::new(),
             background: HashSet::new(),
+            task_ids: HashMap::new(),
             requests: HashMap::new(),
             subagent_calls: HashMap::new(),
             started_prompts: HashSet::new(),
@@ -680,6 +686,12 @@ impl Parser {
             },
         };
         out.events.push(AgentEvent::McpSignIn { server, update });
+    }
+
+    /// Claude Code's id for the task the call `call_id` started, while it
+    /// runs: what `stop_task` names.
+    pub fn task_id(&self, call_id: &str) -> Option<&str> {
+        self.task_ids.get(call_id).map(String::as_str)
     }
 
     pub fn turn_active(&self) -> bool {
@@ -1010,12 +1022,17 @@ impl Parser {
             let Some(call_id) = r.tool_use_id.as_deref() else { continue };
             let name = self.tools.remove(call_id).unwrap_or_default();
             let output = r.content.as_ref().map(content_text).unwrap_or_default();
-            // A background subagent's result only says it was launched (with
-            // ids meant for the model): keep the call running, without that text.
-            if !r.is_error
-                && tools::kind_of(&name) == ToolKind::Task
-                && (self.background.contains(call_id) || output.starts_with("Async agent launched"))
-            {
+            // A background subagent's or shell's result only says it was
+            // launched (with ids meant for the model): keep the call running,
+            // without that text, until `task_notification` ends it.
+            let launched = match tools::kind_of(&name) {
+                ToolKind::Task => self.background.contains(call_id) || output.starts_with("Async agent launched"),
+                ToolKind::Command => {
+                    self.background.contains(call_id) || output.starts_with("Command running in background with ID:")
+                }
+                _ => false,
+            };
+            if !r.is_error && launched {
                 self.background.insert(call_id.to_owned());
                 out.events.push(AgentEvent::ToolBackgrounded { call_id: call_id.to_owned() });
                 continue;
@@ -1132,20 +1149,23 @@ impl Parser {
                 }
             }
             "task_started" => {
-                if f.is_backgrounded == Some(true)
-                    && let Some(id) = f.tool_use_id.as_deref()
-                {
+                let Some(id) = f.tool_use_id.as_deref() else { return };
+                if let Some(task) = f.task_id.as_deref() {
+                    self.task_ids.insert(id.to_owned(), task.to_owned());
+                }
+                if f.is_backgrounded == Some(true) {
                     self.background.insert(id.to_owned());
                 }
             }
             "task_notification" => {
                 let Some(id) = f.tool_use_id.as_deref() else { return };
+                self.task_ids.remove(id);
                 if !self.background.remove(id) {
                     return; // not a call Orbit kept open (a background shell, or already ended)
                 }
                 let call_id = id.to_owned();
                 match f.status.as_deref() {
-                    Some("stopped") => out.events.push(AgentEvent::ToolStopped { call_id }),
+                    Some("stopped" | "killed") => out.events.push(AgentEvent::ToolStopped { call_id }),
                     status => out.events.push(AgentEvent::ToolFinished {
                         call_id,
                         output: f.summary.as_deref().unwrap_or_default().to_owned(),

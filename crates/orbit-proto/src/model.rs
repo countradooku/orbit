@@ -63,6 +63,12 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    /// Whether the agent can stop one subagent or background command
+    /// without stopping its turn (Claude Code's `stop_task`).
+    pub fn stops_tasks(self) -> bool {
+        self == ProviderKind::Claude
+    }
+
     pub const ALL: [ProviderKind; 5] =
         [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Acp, ProviderKind::OpenCode, ProviderKind::Pi];
 

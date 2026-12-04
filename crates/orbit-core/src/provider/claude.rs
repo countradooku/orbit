@@ -521,6 +521,12 @@ impl Session {
                     self.interrupt_deadline = Some(Instant::now() + INTERRUPT_TIMEOUT);
                 }
             }
+            SessionInput::StopTask { call_id } => match self.parser.task_id(&call_id).map(str::to_owned) {
+                Some(task) if self.proc.is_some() => {
+                    self.control("stop_task", &format!(r#"{{"subtype":"stop_task","task_id":{}}}"#, json_str(&task))).await;
+                }
+                _ => log::debug!("claude: stop for a call with no running task {call_id}"),
+            },
             SessionInput::Resolve { provider_ref, decision } => {
                 self.out.clear();
                 if !self.parser.resolve(&provider_ref, &decision, &mut self.out) {

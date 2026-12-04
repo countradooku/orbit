@@ -326,6 +326,8 @@ impl Session {
 
     fn on_input(&mut self, input: SessionInput) {
         match input {
+            // Pi has no call to stop one task; the engine doesn't send it.
+            SessionInput::StopTask { .. } => {}
             SessionInput::Prompt { uuid, text, attachments, steer } => {
                 // While consent is pending Pi is idle: a steer would start a
                 // turn of its own, so it waits in the queue instead.
