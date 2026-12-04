@@ -6,7 +6,8 @@
 //! * A usage limit: when it resets, that Orbit resumes the turn then, and
 //!   Resume now, Snooze until then (Wake now once snoozed) and Cancel
 //!   auto-resume.
-//! * A failed turn: the error, Retry and Copy.
+//! * A failed turn: "This turn failed", the error under it, then Retry,
+//!   Dismiss and Copy.
 
 use std::time::Duration;
 
@@ -111,6 +112,22 @@ pub fn render_cache_chip(key: String, tokens: u64, cx: &mut Context<ThreadView>)
         .into_any_element()
 }
 
+/// A failed turn's title and detail: the title names what happened, the
+/// detail line under it carries the agent's error (its first line, as the
+/// agent wrote it) and then what Retry does. The whole error is in the
+/// timeline and on the banner's Copy.
+pub fn failed_copy(message: &str) -> (&'static str, String) {
+    const RETRY: &str = "Retry sends your message again; this attempt stays in the thread.";
+    let first = message.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let detail = match first {
+        "" => RETRY.to_owned(),
+        // A sentence of its own, so the note after it reads as the next one.
+        line if line.ends_with(['.', '!', '?', '…']) => format!("{line} {RETRY}"),
+        line => format!("{line}. {RETRY}"),
+    };
+    ("This turn failed", detail)
+}
+
 /// `offer` holds extra actions for a usage limit: continuing on another
 /// account (`crate::usage::failover`). `snoozed`: the thread is snoozed.
 pub fn render(banner: &Banner, offer: Option<AnyElement>, snoozed: bool, cx: &mut Context<ThreadView>) -> AnyElement {
@@ -146,13 +163,10 @@ pub fn render(banner: &Banner, offer: Option<AnyElement>, snoozed: bool, cx: &mu
             "Your ChatGPT workspace’s limit for other apps is reached".into(),
             Some("Your workspace admin sets it. Copy a request to send them; Retry once they’ve raised it.".into()),
         ),
-        // The error itself is in the timeline; the banner says what Retry does.
-        Banner::Failed(message) => (
-            Icon::new(IconName::CircleAlert),
-            theme.danger,
-            format!("The turn failed: {}", message.lines().next().unwrap_or_default()),
-            Some("Retry sends your message again; this attempt stays in the thread.".into()),
-        ),
+        Banner::Failed(message) => {
+            let (title, detail) = failed_copy(message);
+            (Icon::new(IconName::CircleAlert), theme.danger, title.into(), Some(detail))
+        }
     };
     let actions = match banner {
         Banner::Unresponsive(_) => h_flex().gap_1().child(
@@ -278,6 +292,21 @@ mod tests {
         assert_eq!(cache_expired(ProviderKind::Claude, false, Some(ended), cold, 80_000), None, "a turn runs");
         assert_eq!(cache_expired(ProviderKind::Codex, true, Some(ended), cold, 80_000), None, "Claude's cache only");
         assert_eq!(cache_expired(ProviderKind::Claude, true, None, cold, 80_000), None, "no turn yet");
+    }
+
+    #[test]
+    fn a_failed_turn_titles_the_failure_and_details_the_error() {
+        use super::failed_copy;
+        let (title, detail) = failed_copy("The agent exited unexpectedly: out of memory\nstack…");
+        assert_eq!(title, "This turn failed");
+        assert_eq!(
+            detail,
+            "The agent exited unexpectedly: out of memory. Retry sends your message again; this attempt stays in the thread."
+        );
+        let (_, detail) = failed_copy("\n  Rate limited.  \n");
+        assert!(detail.starts_with("Rate limited. Retry"), "{detail}");
+        let (_, detail) = failed_copy("");
+        assert!(detail.starts_with("Retry sends"), "{detail}");
     }
 
     #[test]
