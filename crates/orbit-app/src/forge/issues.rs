@@ -610,29 +610,28 @@ pub(super) fn render_detail(view: &mut ForgeView, _: &mut Window, cx: &mut Conte
                         ),
                 )
                 .children(toolbar)
-                .child(if detail.body.trim().is_empty() {
+                // Every section on the page has the pull request page's
+                // header: its title on a hairline rule, any count after it.
+                .child(v_flex().gap_2().child(super::section("Description", None, cx)).child(if detail.body.trim().is_empty() {
                     div().text_sm().text_color(theme.muted_foreground).child("No description.").into_any_element()
                 } else {
                     TextView::markdown(SharedString::from(format!("forge-issue-body-{}", issue.key)), detail.body.clone())
                         .selectable(true)
                         .into_any_element()
-                })
+                }))
                 .children(tasks)
-                .children(timeline(&detail, cx))
+                .children(linked_section(&detail, cx))
+                .children(history_section(&detail, cx))
                 .children(runs)
                 .when(!detail.comments.is_empty(), |el| {
                     el.child(
                         v_flex()
                             .gap_4()
-                            .child(
-                                h_flex()
-                                    .pb_2()
-                                    .border_b_1()
-                                    .border_color(theme.border)
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("Comments · {comment_count}{}", if detail.more_comments { "+" } else { "" })),
-                            )
+                            .child(super::section(
+                                "Comments",
+                                Some(format!("{comment_count}{}", if detail.more_comments { "+" } else { "" })),
+                                cx,
+                            ))
                             .when(detail.more_comments, |el| {
                                 el.child(
                                     h_flex().child(
@@ -651,12 +650,12 @@ pub(super) fn render_detail(view: &mut ForgeView, _: &mut Window, cx: &mut Conte
         .into_any_element()
 }
 
-/// What happened to the issue and the pull requests that mention it.
-fn timeline(detail: &IssueDetail, cx: &mut Context<ForgeView>) -> Option<Div> {
-    if detail.events.is_empty() && detail.linked.is_empty() {
+/// What happened to the issue, newest first.
+fn history_section(detail: &IssueDetail, cx: &App) -> Option<Div> {
+    if detail.events.is_empty() {
         return None;
     }
-    let theme = cx.theme().clone();
+    let theme = cx.theme();
     let now = now_ms();
     let events = detail.events.iter().rev().take(20).map(|e| {
         let what = match e.kind {
@@ -671,14 +670,28 @@ fn timeline(detail: &IssueDetail, cx: &mut Context<ForgeView>) -> Option<Div> {
             IssueEventKind::Moved => format!("moved it to {}", e.subject),
             IssueEventKind::Other => e.subject.clone(),
         };
+        // The rows' inset matches the linked pull requests' and the
+        // checks', so their text starts on one line under the rule.
         h_flex()
+            .min_w_0()
+            .px_2()
+            .py_0p5()
             .gap_1p5()
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child(div().font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child(if e.actor.is_empty() { "Someone".to_owned() } else { e.actor.clone() }))
-            .child(what)
-            .when(e.at_ms > 0, |el| el.child(format!("· {}", format::relative_time(e.at_ms, now))))
+            .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(theme.foreground).child(if e.actor.is_empty() { "Someone".to_owned() } else { e.actor.clone() }))
+            .child(div().min_w_0().truncate().child(what))
+            .when(e.at_ms > 0, |el| el.child(div().flex_none().child(format!("· {}", format::relative_time(e.at_ms, now)))))
     });
+    Some(v_flex().gap_1().child(super::section("History", None, cx)).children(events))
+}
+
+/// The pull requests that mention the issue (or close it).
+fn linked_section(detail: &IssueDetail, cx: &App) -> Option<Div> {
+    if detail.linked.is_empty() {
+        return None;
+    }
+    let theme = cx.theme();
     let linked = detail.linked.iter().map(|l| {
         let url = l.url.clone();
         h_flex()
@@ -690,21 +703,21 @@ fn timeline(detail: &IssueDetail, cx: &mut Context<ForgeView>) -> Option<Div> {
             .cursor_pointer()
             .hover(|s| s.bg(theme.list_hover))
             .text_sm()
-            .child(Icon::new(crate::assets::Lucide::GitPullRequest).xsmall().text_color(theme.muted_foreground))
+            // The icon in the pull request's state color, as in the list.
+            .child(
+                Icon::new(if l.state == PrState::Merged { crate::assets::Lucide::GitMerge } else { crate::assets::Lucide::GitPullRequest })
+                    .xsmall()
+                    .text_color(glyph::pr_state_color(l.state, cx)),
+            )
             .child(div().flex_1().min_w_0().truncate().child(format!("#{} {}", l.number, l.title)))
-            .child(div().text_xs().text_color(theme.muted_foreground).child(if l.closes { format!("{} · closes it", l.state.label()) } else { l.state.label().to_owned() }))
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if l.closes { format!("{} · closes it", l.state.label()) } else { l.state.label().to_owned() }),
+            )
             .on_click(move |_, _, cx| ForgeView::open_url(&url, cx))
     });
-    let linked: Vec<_> = linked.collect();
-    let events: Vec<_> = events.collect();
-    Some(
-        v_flex()
-            .gap_3()
-            .when(!linked.is_empty(), |el| {
-                el.child(v_flex().gap_1().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Linked pull requests")).children(linked))
-            })
-            .when(!events.is_empty(), |el| {
-                el.child(v_flex().gap_1().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("History")).children(events))
-            }),
-    )
+    Some(v_flex().gap_1().child(super::section("Linked pull requests", Some(detail.linked.len().to_string()), cx)).children(linked))
 }
