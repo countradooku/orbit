@@ -79,6 +79,8 @@ impl DisplayServer {
 }
 
 /// The display server this launch uses: `ORBIT_DISPLAY`, else the setting.
+/// Only Linux has a choice to make.
+#[cfg(any(target_os = "linux", test))]
 pub fn chosen(env: Option<&str>, setting: DisplayServer) -> DisplayServer {
     env.and_then(DisplayServer::from_key).unwrap_or(setting)
 }
