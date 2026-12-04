@@ -157,7 +157,7 @@ pub(super) fn render(view: &AccountsView, this: &WeakEntity<Composer>, cx: &mut 
             .text_color(theme.muted_foreground)
             .child(div().flex_1().child("Account"))
             .when_some(view.list.as_ref().map(|l| l.config_dir.clone()), |el, dir| {
-                el.child(div().max_w(rems(12.)).truncate().font_family(theme.mono_font_family.clone()).child(dir))
+                el.child(div().max_w(rems(12.)).truncate().font_weight(FontWeight::NORMAL).child(home_relative(&dir)))
             }),
     );
     let Some(list) = &view.list else {
@@ -240,6 +240,14 @@ pub(super) fn render(view: &AccountsView, this: &WeakEntity<Composer>, cx: &mut 
             ),
         )
         .into_any_element()
+}
+
+/// A folder under the home folder as `~/…`, for a short label.
+fn home_relative(dir: &str) -> String {
+    match std::env::var("HOME").ok().filter(|h| !h.is_empty()).and_then(|home| dir.strip_prefix(&home).map(str::to_owned)) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+        _ => dir.to_owned(),
+    }
 }
 
 #[cfg(test)]

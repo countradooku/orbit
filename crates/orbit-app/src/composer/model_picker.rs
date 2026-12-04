@@ -828,20 +828,6 @@ fn render_menu(
         .min_w_0()
         .child(div().p_1().child(Input::new(&view.search).small().prefix(Icon::new(IconName::Search).xsmall())))
         .child(list);
-    // The options stay while searching, so the picker keeps its height.
-    if let Some(model) = selected_model(config, providers)
-        && !model.options.is_empty()
-    {
-        pane = pane.child(div().my_1().h_px().bg(theme.border));
-        for option in &model.options {
-            pane = pane.child(render_option(option, config, this, cx));
-            if view.ultrathink_typed && is_effort(option) {
-                pane = pane.child(
-                    div().px_2().pb_1().text_xs().text_color(theme.muted_foreground).whitespace_normal().child(ULTRATHINK_IN_BODY_NOTE),
-                );
-            }
-        }
-    }
     if let Some(accounts) = view.accounts.as_ref().filter(|_| query.is_empty()) {
         pane = pane.child(div().my_1().h_px().bg(theme.border)).child(super::accounts::render(accounts, this, cx));
     }
@@ -879,12 +865,45 @@ fn render_menu(
         })
         .child(rail)
         .child(pane)
+        .when_some(options_column(config, providers, view.ultrathink_typed, this, cx), |el, col| el.child(col))
+}
+
+/// The model's options, in a column of their own beside the list: each
+/// choice on its own row (the effort levels first), then the switches. It
+/// stays while searching, so the picker keeps its size.
+fn options_column(
+    config: &ThreadConfig,
+    providers: &[ProviderInfo],
+    ultrathink_typed: bool,
+    this: &WeakEntity<Composer>,
+    cx: &mut App,
+) -> Option<Stateful<Div>> {
+    let model = selected_model(config, providers).filter(|m| !m.options.is_empty())?;
+    let theme = cx.theme().clone();
+    let (selects, toggles): (Vec<&OptionDescriptor>, Vec<&OptionDescriptor>) =
+        model.options.iter().partition(|o| matches!(o.kind, OptionKind::Select { .. }));
+    let mut column = v_flex().id("model-options").w(rems(11.)).flex_none().self_stretch().overflow_y_scroll().p_1().gap_1().border_l_1().border_color(theme.border);
+    for option in &selects {
+        column = column.child(render_option(option, config, this, cx));
+        if ultrathink_typed && is_effort(option) {
+            column = column.child(div().px_2().text_xs().text_color(theme.muted_foreground).whitespace_normal().child(ULTRATHINK_IN_BODY_NOTE));
+        }
+    }
+    if !toggles.is_empty() {
+        if !selects.is_empty() {
+            column = column.child(div().mx_2().h_px().bg(theme.border));
+        }
+        for option in &toggles {
+            column = column.child(render_option(option, config, this, cx));
+        }
+    }
+    Some(column)
 }
 
 /// The rail: starred models, then one button per agent.
 fn render_rail(providers: &[ProviderInfo], picked: Option<&Rail>, this: &WeakEntity<Composer>, cx: &mut App) -> Div {
     let theme = cx.theme().clone();
-    let mut rail = v_flex().gap_0p5().p_1().mr_1().border_r_1().border_color(theme.border).self_stretch();
+    let mut rail = v_flex().gap_1().p_1().mr_1().border_r_1().border_color(theme.border).self_stretch();
     for entry in rails(providers) {
         let (id, icon, tooltip, dim): (SharedString, Icon, String, bool) = match &entry {
             Rail::Favourites => ("rail-starred".into(), Icon::new(Lucide::Star), "Starred models".into(), false),
@@ -904,7 +923,6 @@ fn render_rail(providers: &[ProviderInfo], picked: Option<&Rail>, this: &WeakEnt
             div().when(dim, |el| el.opacity(0.55)).child(
                 Button::new(id)
                     .ghost()
-                    .small()
                     .icon(icon)
                     .selected(selected)
                     .tooltip(tooltip.clone())
@@ -972,25 +990,44 @@ fn render_option(option: &OptionDescriptor, config: &ThreadConfig, this: &WeakEn
     let option_id = option.id.clone();
     match &option.kind {
         OptionKind::Select { choices } => {
-            let mut group = h_flex().gap_0p5().p_0p5().rounded(theme.radius).bg(theme.muted);
+            // The effort heading names its keys: down and up.
+            let keys = is_effort(option).then(|| {
+                h_flex()
+                    .flex_none()
+                    .gap_0p5()
+                    .children(ui::keycaps(&super::DecreaseEffort, cx))
+                    .children(ui::keycaps(&super::IncreaseEffort, cx))
+            });
+            let mut group = v_flex()
+                .gap_0p5()
+                .child(
+                    h_flex()
+                        .px_2()
+                        .pt_1()
+                        .pb_0p5()
+                        .gap_2()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .child(div().flex_1().min_w_0().truncate().child(option.label.clone()))
+                        .when_some(keys, |el, keys| el.child(keys)),
+                );
             for choice in choices {
                 let selected = current == OptionSetting::Choice(choice.id.clone());
+                // A choice called Default needs no marker saying so.
+                let marked_default = choice.is_default && !choice.label.eq_ignore_ascii_case("default");
                 let (this, option_id, id) = (this.clone(), option_id.clone(), choice.id.clone());
                 group = group.child(
-                    div()
+                    h_flex()
                         .id(SharedString::from(format!("choice-{}-{}", option.id, choice.id)))
-                        .flex_1()
-                        .py_1()
-                        // Inside the track's padding: one tier tighter, so
-                        // the band around the selected choice stays even.
-                        .rounded(theme.radius_tokens().sm)
-                        .text_center()
+                        .h_7()
+                        .px_2()
+                        .gap_2()
+                        .rounded(theme.radius)
                         .text_sm()
                         .cursor_default()
-                        .when(selected, |el| el.bg(theme.background).shadow_xs().font_weight(FontWeight::MEDIUM))
-                        .when(!selected, |el| {
-                            el.text_color(theme.muted_foreground).hover(|s| s.text_color(theme.foreground))
-                        })
+                        .hover(|s| s.bg(theme.muted))
+                        .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
                         .when_some(choice.description.clone(), |el, d| {
                             el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(d.clone()).build(window, cx))
                         })
@@ -1000,41 +1037,34 @@ fn render_option(option: &OptionDescriptor, config: &ThreadConfig, this: &WeakEn
                                 this.update_config(|c| set_option(c, option_id, OptionSetting::Choice(id)), cx)
                             });
                         })
-                        .child(choice.label.clone()),
+                        .child(div().flex_1().min_w_0().truncate().child(choice.label.clone()))
+                        .when(marked_default && !selected, |el| {
+                            el.child(div().flex_none().text_xs().text_color(theme.muted_foreground).child("Default"))
+                        })
+                        .when(selected, |el| el.child(Icon::new(IconName::Check).xsmall().text_color(theme.primary))),
                 );
             }
-            // The effort row names its keys: up, down, and round.
-            let keys = is_effort(option).then(|| {
-                h_flex()
-                    .gap_1()
-                    .children(ui::keycaps(&super::DecreaseEffort, cx))
-                    .children(ui::keycaps(&super::IncreaseEffort, cx))
-            });
-            v_flex()
-                .px_2()
-                .py_1()
-                .gap_1()
-                .child(
-                    h_flex()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(option.label.clone())
-                        .when_some(keys, |el, keys| el.child(div().flex_1()).child(keys)),
-                )
-                .child(group)
-                .into_any_element()
+            group.into_any_element()
         }
         OptionKind::Toggle { .. } => {
             let on = current == OptionSetting::Toggle(true);
             let this = this.clone();
             h_flex()
+                .h_8()
                 .px_2()
-                .py_1p5()
+                .gap_2()
                 .child(
-                    v_flex().flex_1().child(div().text_sm().child(option.label.clone())).when_some(
-                        option.description.clone(),
-                        |el, d| el.child(div().text_xs().text_color(theme.muted_foreground).child(d)),
-                    ),
+                    div()
+                        .id(SharedString::from(format!("toggle-label-{}", option.id)))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .child(option.label.clone())
+                        // The column is narrow: what it does shows on hover.
+                        .when_some(option.description.clone(), |el, d| {
+                            el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(d.clone()).build(window, cx))
+                        }),
                 )
                 .child(Switch::new(SharedString::from(format!("switch-{}", option.id))).small().checked(on).on_click(
                     move |checked: &bool, _, cx| {
