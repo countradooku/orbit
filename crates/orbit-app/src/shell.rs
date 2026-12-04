@@ -1808,8 +1808,16 @@ impl Workspace {
         let in_guide = crate::onboarding::active_view(cx).is_some();
         let theme = cx.theme().clone();
         let state = self.app.read(cx).state();
-        let needs_you = InboxView::waiting(state);
-        let working = state.threads.values().filter(|t| !t.archived && Attention::of(t) == Attention::Working).count();
+        // With the sidebar open its Inbox count and Working section say
+        // this already; the title bar says it only while the sidebar is
+        // hidden, so the count is never shown twice.
+        let sidebar_shown = self.sidebar_open && !in_settings && !in_guide;
+        let (needs_you, working) = if sidebar_shown {
+            (0, 0)
+        } else {
+            let working = state.threads.values().filter(|t| !t.archived && Attention::of(t) == Attention::Working).count();
+            (InboxView::waiting(state), working)
+        };
         let rings = crate::usage::rings::title_bar(&self.app, cx);
         // Where Orbit draws the window controls (client-side decorations, as
         // on Wayland) its close button quits through the same question.
@@ -1818,21 +1826,14 @@ impl Workspace {
                 .w_full()
                 .pr_2()
                 .gap_3()
+                // The app's name and mark, quiet: Home carries the one
+                // colored mark on screen.
                 .child(
                     h_flex()
-                        .gap_2()
+                        .gap_1p5()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(
-                            h_flex()
-                                .size_6()
-                                .justify_center()
-                                .rounded(theme.radius)
-                                .bg(theme.primary.opacity(0.14))
-                                .border_1()
-                                .border_color(theme.primary.opacity(0.32))
-                                .child(Icon::new(Lucide::Orbit).small().text_color(theme.primary)),
-                        )
+                        .child(Icon::new(Lucide::Orbit).small().text_color(theme.muted_foreground))
                         .child("Orbit")
                         // Which host this window shows, when not this computer.
                         .children(crate::host_mark::title_item(&self.app, cx)),
@@ -1880,7 +1881,7 @@ impl Workspace {
                             .small()
                             .icon(IconName::ArrowLeft)
                             .label("Back")
-                            .tooltip("Close settings (Esc)")
+                            .tooltip_with_action("Close settings", &CloseSettings, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(CloseSettings), cx)),
                     )
                 })
@@ -1896,27 +1897,21 @@ impl Workspace {
                             .child(format!("{working} working")),
                     )
                 })
+                // A destination, so a Button; its glyph carries the color.
                 .when(needs_you > 0, |el| {
                     el.child(
-                        h_flex()
-                            .id("title-needs-you")
-                            .h_6()
-                            .gap_1p5()
-                            .pl_1()
-                            .pr_2()
-                            .rounded_full()
-                            .bg(theme.warning.opacity(0.12))
-                            .hover(|s| s.bg(theme.warning.opacity(0.2)))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.warning)
-                            .cursor_default()
-                            .tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new("Open the Inbox").action(&GoInbox, None).build(window, cx)
-                            })
+                        Button::new("title-needs-you")
+                            .ghost()
+                            .small()
+                            .tooltip_with_action("Open the Inbox", &GoInbox, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(GoInbox), cx))
-                            .child(StatusGlyph::glyph("title-needs-glyph", Glyph::Question))
-                            .child(format!("{needs_you} need{} you", if needs_you == 1 { "s" } else { "" })),
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .child(StatusGlyph::glyph("title-needs-glyph", Glyph::Question))
+                                    .child(format!("{needs_you} need{} you", if needs_you == 1 { "s" } else { "" })),
+                            ),
                     )
                 })
                 .children(rings),

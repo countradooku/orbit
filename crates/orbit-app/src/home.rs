@@ -375,14 +375,66 @@ impl Render for HomeView {
                     ))
                 })
         });
+        // Keys worth knowing from here; a hint without a key is only a label
+        // that looks clickable, so it is left out.
         let shortcut = |label: &'static str, action: &dyn Action| {
-            h_flex()
-                .gap_1p5()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .children(Kbd::binding_for_action(action, None, window))
-                .child(label)
+            Kbd::binding_for_action(action, None, window).map(|kbd| {
+                h_flex().gap_1p5().text_xs().text_color(theme.muted_foreground).child(kbd).child(label)
+            })
         };
+        let hints: Vec<_> = [shortcut("Search and commands", &OpenPalette), shortcut("Inbox", &GoInbox), shortcut("Add project", &AddProject)]
+            .into_iter()
+            .flatten()
+            .collect();
+        // Recent threads as rows on one spine: the title leads, its status
+        // glyph keeps a fixed lane after it, then the project and the age.
+        let recent_rows: Vec<AnyElement> = recent
+            .iter()
+            .map(|thread| {
+                let id = thread.id;
+                let project = thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p)).map(|p| p.name.clone());
+                let open = {
+                    let workspace = self.workspace.clone();
+                    move |window: &mut Window, cx: &mut App| {
+                        let _ = workspace.update(cx, |ws, cx| ws.navigate(Route::Thread(id), window, cx));
+                    }
+                };
+                let focus = crate::ui::row_focus(("recent-focus", id.0), window, cx);
+                crate::ui::focusable_row(h_flex().id(("recent", id.0)), &focus, open, &theme)
+                    .h_9()
+                    .px_2()
+                    .gap_3()
+                    .rounded(theme.radius)
+                    .text_sm()
+                    .cursor_default()
+                    .hover(|s| s.bg(theme.secondary_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let _ = this.workspace.update(cx, |ws, cx| ws.navigate(Route::Thread(id), window, cx));
+                    }))
+                    .child(div().flex_1().min_w_0().truncate().child(display_title(thread).to_owned()))
+                    // The sidebar row's glyph: a failure already seen is no longer news.
+                    .child(StatusGlyph::new(("recent-glyph", id.0), thread, state))
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(rems(10.))
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .children(project),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w_8()
+                            .text_right()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format::relative_time(thread.updated_ms, now)),
+                    )
+                    .into_any_element()
+            })
+            .collect();
         v_flex()
             .size_full()
             .id("home")
@@ -428,8 +480,6 @@ impl Render for HomeView {
                                     .justify_center()
                                     .rounded(theme.radius_lg)
                                     .bg(theme.primary.opacity(0.12))
-                                    .border_1()
-                                    .border_color(theme.primary.opacity(0.3))
                                     .child(Icon::new(Lucide::Orbit).large().text_color(theme.primary)),
                             )
                             .child(div().text_3xl().font_weight(FontWeight::SEMIBOLD).child("What should we build?"))
@@ -444,63 +494,17 @@ impl Render for HomeView {
                             ),
                     )
                     .child(self.composer.clone())
-                    .child(
-                        h_flex()
-                            .justify_center()
-                            .gap_4()
-                            .child(shortcut("Search and commands", &OpenPalette))
-                            .child(shortcut("Inbox", &GoInbox))
-                            .child(shortcut("Add project", &AddProject)),
-                    )
+                    .when(!hints.is_empty(), |el| el.child(h_flex().justify_center().gap_4().children(hints)))
                     .children(crate::onboarding::checklist::render(cx))
-                    .when(!recent.is_empty(), |el| {
+                    .when(!recent_rows.is_empty(), |el| {
                         el.child(
                             v_flex()
                                 .mt_6()
                                 .gap_1()
-                                .child(crate::ui::section_label("Recent", cx).px_1())
-                                .child(
-                                v_flex()
-                                .p_1()
-                                .gap_0p5()
-                                .rounded(theme.radius_lg)
-                                .border_1()
-                                .border_color(theme.border)
-                                .bg(theme.group_box)
-                                .children(recent.iter().map(|thread| {
-                                    let id = thread.id;
-                                    let project = thread
-                                        .project
-                                        .and_then(|p| state.projects.iter().find(|x| x.id == p))
-                                        .map(|p| p.name.clone());
-                                    h_flex()
-                                        .id(("recent", id.0))
-                                        .h_9()
-                                        .px_2p5()
-                                        .gap_2p5()
-                                        .rounded(theme.radius)
-                                        .text_sm()
-                                        .cursor_default()
-                                        .hover(|s| s.bg(theme.secondary_hover))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            let _ = this.workspace.update(cx, |ws, cx| ws.navigate(Route::Thread(id), window, cx));
-                                        }))
-                                        // The sidebar row's glyph: a failure already seen is no longer news.
-                                        .child(StatusGlyph::new(("recent-glyph", id.0), thread, state))
-                                        .child(div().flex_1().min_w_0().truncate().child(display_title(thread).to_owned()))
-                                        .when_some(project, |el, p| {
-                                            el.child(div().text_xs().text_color(theme.muted_foreground).child(p))
-                                        })
-                                        .child(
-                                            div()
-                                                .w_8()
-                                                .text_right()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(format::relative_time(thread.updated_ms, now)),
-                                        )
-                                })),
-                                ),
+                                // The label on the rows' text edge (the list's
+                                // inset plus the row's).
+                                .child(crate::ui::section_label("Recent", cx).px_3().pt_0())
+                                .child(v_flex().p_1().gap_0p5().rounded(theme.radius_lg).bg(theme.group_box).children(recent_rows)),
                         )
                     }),
             )

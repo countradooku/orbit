@@ -1,6 +1,6 @@
-//! One ring per account in the title bar; the popover behind them lists each
-//! account's windows with their resets, pace and projected run-out, and the
-//! threads using it most. [`account`] draws one account the same way on the
+//! One labeled ring in the title bar, for the account closest to its limit;
+//! the popover behind it lists each account's windows with their resets,
+//! pace and projected run-out, and the threads using it most. [`account`] draws one account the same way on the
 //! Usage page.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -44,27 +44,38 @@ fn summary(accounts: &[&AccountQuota], now: u64) -> String {
         .join("\n")
 }
 
-/// The title bar's rings, or nothing while no account has windows.
+/// The account the title bar speaks for: the one closest to being refused.
+/// Refused first, then one on pace to run out, then the fullest window.
+fn closest_to_limit<'a>(accounts: &[&'a AccountQuota], now: u64) -> Option<&'a AccountQuota> {
+    let key = |a: &AccountQuota| {
+        let running_out = a.windows.iter().any(|w| w.runs_out_ms.is_some_and(|at| at > now));
+        (a.limited(now), running_out, a.tightest().map_or(0.0, QuotaWindowState::used))
+    };
+    accounts.iter().copied().max_by(|a, b| {
+        let (ka, kb) = (key(a), key(b));
+        (ka.0, ka.1).cmp(&(kb.0, kb.1)).then(ka.2.total_cmp(&kb.2))
+    })
+}
+
+/// The title bar's usage meter, or nothing while no account has windows.
+/// One labeled ring for the account closest to its limit, so the bar says
+/// one thing at a glance; the tooltip names every account and the popover
+/// behind it shows them all.
 pub fn title_bar(app: &Entity<AppState>, cx: &mut Context<Workspace>) -> Option<AnyElement> {
     let now = now_ms();
     let board = &app.read(cx).state().quota;
     let accounts = shown(board);
-    if accounts.is_empty() {
-        return None;
-    }
-    let several_agents = accounts.iter().any(|a| a.kind != accounts[0].kind);
-    let tooltip = summary(&accounts, now);
-    let rings = h_flex().gap_2().children(accounts.iter().map(|a| {
-        let tight = a.tightest();
-        h_flex()
-            .gap_1()
-            .when(several_agents, |el| el.child(ui::provider_icon(a.kind, cx).xsmall()))
-            .child(
-                Meter::new(SharedString::from(format!("quota-{}", a.instance)), tight.map(QuotaWindowState::used))
-                    .refused(a.limited(now))
-                    .running_out(a.windows.iter().any(|w| w.runs_out_ms.is_some_and(|at| at > now))),
-            )
-    }));
+    let closest = closest_to_limit(&accounts, now)?;
+    let tooltip = format!("Plan usage\n{}", summary(&accounts, now));
+    let meter = h_flex()
+        .gap_1p5()
+        .text_xs()
+        .child(div().text_color(cx.theme().muted_foreground).child("Usage"))
+        .child(
+            Meter::new(SharedString::from(format!("quota-{}", closest.instance)), closest.tightest().map(QuotaWindowState::used))
+                .refused(closest.limited(now))
+                .running_out(closest.windows.iter().any(|w| w.runs_out_ms.is_some_and(|at| at > now))),
+        );
     let app = app.clone();
     let workspace = cx.weak_entity();
     let opened = app.clone();
@@ -78,7 +89,7 @@ pub fn title_bar(app: &Entity<AppState>, cx: &mut Context<Workspace>) -> Option<
                     super::front(&opened, cx);
                 }
             })
-            .trigger(Button::new("quota-rings-button").ghost().small().tooltip(tooltip).child(rings))
+            .trigger(Button::new("quota-rings-button").ghost().small().tooltip(tooltip).child(meter))
             .content(move |_, _, cx| {
                 // A thread picked from the list opens, and the popover closes.
                 let (popover, workspace) = (cx.entity().downgrade(), workspace.clone());
@@ -148,7 +159,10 @@ pub fn account(a: &AccountQuota, now: u64, open: Option<OpenThread>, cx: &App) -
     let updated = match (a.updated_ms, &a.status) {
         (_, QuotaStatus::Loading) => Some("Reading…".to_owned()),
         (0, _) => None,
-        (at, _) => Some(format!("Updated {}", format::relative_time(at, now)).replace("Updated now", "Updated just now")),
+        (at, _) => Some(match format::relative_time(at, now) {
+            ago if ago == "now" => "Updated just now".to_owned(),
+            ago => format!("Updated {ago} ago"),
+        }),
     };
     let message = match &a.status {
         QuotaStatus::NoPlan(m) | QuotaStatus::Unavailable(m) => Some(m.clone()),
@@ -262,4 +276,27 @@ pub fn account(a: &AccountQuota, now: u64, open: Option<OpenThread>, cx: &App) -
             )
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::closest_to_limit;
+    use orbit_proto::*;
+
+    fn account(name: &str, used: f32, rejected: bool, runs_out_ms: Option<u64>) -> AccountQuota {
+        let window = QuotaWindow { window: "5h".into(), utilization: Some(used), resets_ms: 0, rejected };
+        let state = QuotaWindowState { window, label: "5-hour".into(), span_ms: 0, burn_per_hour: None, runs_out_ms };
+        AccountQuota { name: name.into(), windows: vec![state], status: QuotaStatus::Ok, ..Default::default() }
+    }
+
+    #[test]
+    fn the_title_bar_speaks_for_the_account_closest_to_its_limit() {
+        let (roomy, full, pacing, refused) =
+            (account("roomy", 0.2, false, None), account("full", 0.86, false, None), account("pacing", 0.62, false, Some(10)), account("refused", 0.1, true, None));
+        let name = |accounts: &[&AccountQuota]| closest_to_limit(accounts, 0).map(|a| a.name.clone());
+        assert_eq!(name(&[&roomy, &full]), Some("full".into()), "the fullest window");
+        assert_eq!(name(&[&full, &pacing]), Some("pacing".into()), "running out before the reset beats a fuller window");
+        assert_eq!(name(&[&pacing, &refused]), Some("refused".into()), "refused beats everything");
+        assert_eq!(name(&[]), None);
+    }
 }

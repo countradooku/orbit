@@ -534,6 +534,13 @@ pub fn radius_float(cx: &App) -> Pixels {
     cx.theme().radius_tokens().xl
 }
 
+/// The hover fill of a row in the sidebar (threads, sections, projects,
+/// destinations): a lighter step of its selected fill, so hover never reads
+/// as selection. One value, so every sidebar row answers the pointer alike.
+pub fn sidebar_hover(theme: &Theme) -> Hsla {
+    theme.sidebar_accent.opacity(0.6)
+}
+
 /// Ink of [`elevation`]'s two layers, in light and dark themes. A dark
 /// page needs more: a black shadow barely shows on it.
 const CONTACT_INK: (f32, f32) = (0.10, 0.32);

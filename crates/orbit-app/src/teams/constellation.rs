@@ -9,13 +9,14 @@
 //! * Dots cluster by project.
 //!
 //! The mini map is docked at the bottom of the sidebar and becomes a single
-//! line ("All quiet · 12 settled") when nothing is live; the galaxy fills
+//! line ("No live agents · 12 settled") when nothing is live; the galaxy fills
 //! the window, labels every dot, and walks them with the arrow keys. Nothing
 //! animates: the map redraws only when a thread, team or race changes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f32::consts::PI;
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -493,34 +494,53 @@ impl Render for Constellation {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .cursor_default()
+                        .tooltip(|window, cx| Tooltip::new("Open the live agents map").build(window, cx))
                         .on_click(cx.listener(|this, _, window, cx| this.open_galaxy(window, cx)))
                         .child(Icon::new(Lucide::Orbit).xsmall())
-                        .child(format!("All quiet · {settled} settled"))
+                        .child(format!("No live agents · {settled} settled"))
                         .into_any_element();
                 }
                 let clashes = links.iter().filter(|l| matches!(l, Link::Clash(..))).count();
+                let live = stars.len();
+                // What the dots mean, for whoever wonders: the map itself
+                // has no room for a legend (the full view has one).
+                let legend: SharedString = "Each dot is an agent at work: its color is its state, its size the work done. \
+                    Lines join a team; a red dashed line joins two agents editing the same file."
+                    .into();
                 v_flex()
                     .id("constellation")
                     .gap_1()
                     .child(
                         h_flex()
+                            .h_6()
                             .px_2()
-                            .gap_2()
+                            .gap_1p5()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(Icon::new(Lucide::Orbit).xsmall())
-                            .child(div().flex_1().child(format!("{} live", stars.len())))
-                            .when(clashes > 0, |el| {
-                                el.child(div().text_color(theme.danger).child(if clashes == 1 { "1 clash".to_owned() } else { format!("{clashes} clashes") }))
-                            })
                             .child(
-                                div()
-                                    .id("constellation-expand")
-                                    .cursor_default()
-                                    .hover(|s| s.text_color(theme.foreground))
-                                    .tooltip(|window, cx| Tooltip::new("Show the constellation").build(window, cx))
-                                    .on_click(cx.listener(|this, _, window, cx| this.open_galaxy(window, cx)))
-                                    .child(Icon::new(Lucide::Maximize2).xsmall()),
+                                h_flex()
+                                    .id("constellation-label")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .tooltip(move |window, cx| Tooltip::new(legend.clone()).build(window, cx))
+                                    .child(Icon::new(Lucide::Orbit).xsmall())
+                                    .child(div().truncate().child(format!("{live} live agent{}", if live == 1 { "" } else { "s" })))
+                                    // A clash is a real conflict, so it keeps
+                                    // its color; it says what clashes.
+                                    .when(clashes > 0, |el| {
+                                        el.child(div().flex_none().child("·")).child(div().flex_none().text_color(theme.danger).child(
+                                            if clashes == 1 { "1 file clash".to_owned() } else { format!("{clashes} file clashes") },
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                Button::new("constellation-expand")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Lucide::Maximize2)
+                                    .tooltip("Open the live agents map")
+                                    .on_click(cx.listener(|this, _, window, cx| this.open_galaxy(window, cx))),
                             ),
                     )
                     .child(

@@ -565,11 +565,16 @@ pub fn model_label(config: &ThreadConfig, providers: &[ProviderInfo]) -> String 
             .filter(|n| !n.is_empty() && n.len() < 40)
             .map(str::to_owned)
             .unwrap_or_else(|| model.name.clone()),
-        Some(model) => model.name.clone(),
+        // A catalog that names a model by its id ("claude-opus-4-5
+        // (Unavailable)") still reads as a name.
+        Some(model) => readable_model(&model.name),
         // A saved model the agent no longer lists stays, marked, once the
         // agent has answered with its list.
-        None if !config.model.is_empty() && provider.is_some_and(lists_models) => format!("{} (Unavailable)", config.model),
-        None if !config.model.is_empty() => config.model.clone(),
+        None if !config.model.is_empty() && provider.is_some_and(lists_models) => {
+            readable_model(&format!("{} (Unavailable)", config.model))
+        }
+        // A model the catalog does not list (yet): its id, made readable.
+        None if !config.model.is_empty() => readable_model(&config.model),
         None => provider.map(|p| p.display_name()).unwrap_or(config.provider.label()).to_owned(),
     };
     // The speed goes wherever the model shows ("Opus 5.5 · Fast").
@@ -594,6 +599,62 @@ pub fn listed_model<'a>(config: &ThreadConfig, providers: &'a [ProviderInfo]) ->
 /// being checked, and lists some).
 fn lists_models(provider: &ProviderInfo) -> bool {
     !provider.models.is_empty() && provider.message.as_deref() != Some("Checking…")
+}
+
+/// A model id made readable, the way a catalog names it: "claude-opus-4-5"
+/// reads "Opus 4.5", "gpt-5-codex" reads "GPT-5 Codex", and a release date
+/// is dropped. A note the provider appends in parentheses stays, in
+/// sentence case: "Opus 4.5 (unavailable)". Names that already read as
+/// names (they have a space or a capital before any note) are kept.
+pub fn readable_model(name: &str) -> String {
+    let (base, note) = match name.split_once(" (") {
+        Some((base, note)) => (base.trim(), Some(note.trim_end_matches(')').trim())),
+        None => (name.trim(), None),
+    };
+    let is_id = !base.is_empty() && !base.contains(' ') && base.chars().all(|c| !c.is_uppercase());
+    let readable = if is_id { readable_id(base) } else { base.to_owned() };
+    match note.filter(|n| !n.is_empty()) {
+        Some(note) => format!("{readable} ({})", note.to_lowercase()),
+        None => readable,
+    }
+}
+
+fn readable_id(id: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut parts = id.split(['-', '_']).filter(|p| !p.is_empty()).peekable();
+    // The vendor is the product the model belongs to, not its name.
+    if parts.peek().is_some_and(|p| *p == "claude") {
+        parts.next();
+    }
+    for part in parts {
+        // A release date ("20250929") says nothing a person picks by.
+        if part.len() == 8 && part.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let numeric = part.chars().all(|c| c.is_ascii_digit() || c == '.');
+        match words.last_mut() {
+            // "4", "5" after a number: a version, "4.5".
+            Some(last) if numeric && last.ends_with(|c: char| c.is_ascii_digit()) => {
+                last.push('.');
+                last.push_str(part);
+            }
+            // "gpt", "5": "GPT-5" ("GPT-4o"), as its maker writes it.
+            Some(last) if last == "GPT" && part.starts_with(|c: char| c.is_ascii_digit()) => {
+                last.push('-');
+                last.push_str(part);
+            }
+            _ if part.eq_ignore_ascii_case("gpt") => words.push("GPT".to_owned()),
+            // A plain word is capitalized; one with digits ("o3") is a
+            // name already.
+            _ if part.chars().all(|c| c.is_alphabetic()) => {
+                let mut chars = part.chars();
+                let word = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+                words.push(word);
+            }
+            _ => words.push(part.to_owned()),
+        }
+    }
+    if words.is_empty() { id.to_owned() } else { words.join(" ") }
 }
 
 /// What an agent asks for, in one short line: rows, cards, peeks and
@@ -711,14 +772,14 @@ pub fn empty_state(
         .justify_center()
         .gap_2()
         .p_8()
+        // The icon on a plain tile: no border, so it reads as one mark and
+        // not as a card inside the page.
         .child(
             div()
                 .p_3()
                 .mb_1()
                 .rounded(theme.radius_lg)
                 .bg(theme.muted)
-                .border_1()
-                .border_color(theme.border)
                 .child(icon.into().with_size(Size::Large).text_color(theme.muted_foreground)),
         )
         .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(title.into()))
@@ -769,25 +830,26 @@ impl RenderOnce for Monogram {
             .map(|el| if self.small { el.size_4() } else { el.size_5() })
             .justify_center()
             .rounded(theme.radius * if self.small { 0.5 } else { 0.75 })
-            .bg(color.opacity(0.14))
-            .border_1()
-            .border_color(color.opacity(0.3))
-            .text_color(color)
+            // A soft tint and no outline: the project's color identifies it
+            // without competing with status colors.
+            .bg(color.opacity(0.16))
+            .text_color(color.opacity(0.9))
             .text_size(rems(if self.small { 0.5 } else { 0.6 }))
             .font_weight(FontWeight::BOLD)
             .child(initials(&self.name))
     }
 }
 
-/// The mark of an agent runtime.
-pub fn provider_icon(kind: ProviderKind, cx: &App) -> Icon {
-    let theme = cx.theme();
+/// The mark of an agent runtime. Each has its own shape and takes the color
+/// of the text beside it: status colors (warning, success, info) mean "look"
+/// or "act", so a runtime's mark never borrows one.
+pub fn provider_icon(kind: ProviderKind, _cx: &App) -> Icon {
     match kind {
-        ProviderKind::Claude => Icon::new(IconName::Asterisk).text_color(theme.warning),
-        ProviderKind::Codex => Icon::new(IconName::Bot).text_color(theme.foreground),
-        ProviderKind::Acp => Icon::new(Lucide::Plug).text_color(theme.info),
-        ProviderKind::OpenCode => Icon::new(Lucide::Terminal).text_color(theme.foreground),
-        ProviderKind::Pi => Icon::new(Lucide::Sparkle).text_color(theme.success),
+        ProviderKind::Claude => Icon::new(IconName::Asterisk),
+        ProviderKind::Codex => Icon::new(IconName::Bot),
+        ProviderKind::Acp => Icon::new(Lucide::Plug),
+        ProviderKind::OpenCode => Icon::new(Lucide::Terminal),
+        ProviderKind::Pi => Icon::new(Lucide::Sparkle),
     }
 }
 
@@ -800,6 +862,28 @@ mod monogram_tests {
         assert_eq!(initials("Silver Orchard"), "SO");
         assert_eq!(initials("storefront-web"), "SW");
         assert_eq!(initials("orbit"), "OR");
+    }
+}
+
+#[cfg(test)]
+mod model_name_tests {
+    use super::readable_model;
+
+    #[test]
+    fn model_ids_read_as_names() {
+        assert_eq!(readable_model("claude-opus-4-5"), "Opus 4.5");
+        assert_eq!(readable_model("claude-sonnet-4-5-20250929"), "Sonnet 4.5");
+        assert_eq!(readable_model("gpt-5-codex"), "GPT-5 Codex");
+        assert_eq!(readable_model("gpt-4o"), "GPT-4o");
+        assert_eq!(readable_model("o3-mini"), "o3 Mini");
+        assert_eq!(readable_model("claude-opus-4-5 (Unavailable)"), "Opus 4.5 (unavailable)");
+    }
+
+    #[test]
+    fn names_that_already_read_are_kept() {
+        assert_eq!(readable_model("Opus 5.5"), "Opus 5.5");
+        assert_eq!(readable_model("GPT-5"), "GPT-5");
+        assert_eq!(readable_model("default"), "Default");
     }
 }
 

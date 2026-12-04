@@ -353,10 +353,14 @@ fn sweep_rows(order: &[ThreadId], origin: ThreadId, to: ThreadId, applies: impl 
     order[a.min(b)..=a.max(b)].iter().copied().filter(|t| applies(*t)).collect()
 }
 
-/// What a thread needs, in a few words, and the color that carries it.
-/// `now` is Unix ms: a working thread counts its time.
+/// What a thread needs, in a few words, and the color that carries it:
+/// the sidebar's foreground when it calls for the user, muted otherwise.
+/// The words carry no hue: the status glyph beside the title carries the
+/// color, so a list of failures and limits does not turn red and orange
+/// line by line. `now` is Unix ms: a working thread counts its time.
 fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &gpui_kit::component::Theme, now: u64) -> (String, Hsla) {
     let muted = theme.muted_foreground;
+    let strong = theme.sidebar_foreground;
     // Settled, snoozed or pinned while the host was unreachable.
     if state.is_waiting_to_sync(thread.id) {
         return (t!("sidebar.status.pending_sync").into(), muted);
@@ -366,7 +370,7 @@ fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &g
             RequestKind::Question { .. } => t!("sidebar.status.question").to_owned(),
             kind => ui::request_line(kind),
         };
-        return (text, theme.warning);
+        return (text, strong);
     }
     let live = state.live.get(&thread.id);
     match &thread.status {
@@ -380,10 +384,10 @@ fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &g
                 started => (i18n::fill(t!("sidebar.status.working_for"), &[("time", &working_time(now.saturating_sub(started)))]), muted),
             }
         }
-        ThreadStatus::Failed { message } if thread.unread => (i18n::fill(t!("sidebar.status.failed"), &[("message", message)]), theme.danger),
+        ThreadStatus::Failed { message } if thread.unread => (i18n::fill(t!("sidebar.status.failed"), &[("message", message)]), strong),
         // Seen: ready again, the failure still named.
         ThreadStatus::Failed { .. } => (t!("sidebar.status.last_turn_failed").into(), muted),
-        ThreadStatus::RateLimited { resets_ms } => (format::resets_at(*resets_ms, now_ms()), theme.warning),
+        ThreadStatus::RateLimited { resets_ms } => (format::resets_at(*resets_ms, now_ms()), strong),
         _ if thread.snoozed_until == Some(SNOOZE_INDEFINITELY) => (t!("sidebar.status.snoozed_until_woken").into(), muted),
         _ if thread.snoozed_until.is_some() => {
             let until = thread.snoozed_until.unwrap_or_default();
@@ -398,7 +402,7 @@ fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &g
             let n = live.map_or(0, |l| l.background);
             (tn!("sidebar.status.background_agents", n), muted)
         }
-        _ if thread.unread => (t!("sidebar.status.new_result").into(), theme.primary),
+        _ if thread.unread => (t!("sidebar.status.new_result").into(), strong),
         // The project has a line of its own; at rest the row names the agent.
         _ => (ui::model_label(&thread.config, &state.providers), muted),
     }
@@ -1452,7 +1456,7 @@ impl Sidebar {
             .flex_none()
             .mx_2()
             .mb_2()
-            .p_1p5()
+            .p_1()
             .gap_1()
             .map(|el| ui::floating(el, cx))
             .border_1()
@@ -1515,32 +1519,36 @@ impl Sidebar {
                             }))
                         })
                     })
-                    .child(
-                        action("bulk-read", Icon::new(Lucide::CheckCheck), t!("sidebar.bulk.mark_read")).disabled(!any_unread).on_click(cx.listener(
-                            |this, _, window, cx| this.bulk_patch(ThreadPatch { unread: Some(false), ..Default::default() }, window, cx),
-                        )),
-                    )
-                    .child(
-                        action("bulk-unread", Icon::new(Lucide::Mail), t!("thread_menu.mark_unread")).disabled(!any_read).on_click(cx.listener(
-                            |this, _, window, cx| this.bulk_patch(ThreadPatch { unread: Some(true), ..Default::default() }, window, cx),
-                        )),
-                    )
-                    .child(
-                        action("bulk-unpin", Icon::new(Lucide::PinOff), t!("thread_menu.unpin")).disabled(!any_pinned || read_only).on_click(cx.listener(
-                            |this, _, window, cx| this.bulk_undoable(ThreadPatch { pinned: Some(false), ..Default::default() }, "Unpinned", window, cx),
-                        )),
-                    )
-                    .child(
-                        action("bulk-titles", Icon::new(Lucide::Sparkles), t!("sidebar.bulk.regenerate_titles"))
-                            .disabled(!any_titled || read_only)
-                            .on_click(cx.listener(|this, _, window, cx| this.bulk_regenerate_titles(window, cx))),
-                    )
                     .child(action("bulk-archive", Icon::new(Lucide::Archive), t!("sidebar.bulk.archive")).disabled(read_only).on_click(cx.listener(|this, _, window, cx| {
                         let threads = this.selected_threads(cx);
                         thread_menu::archive(&this.app, threads, window, cx);
                         this.selection = Selection::default();
                         cx.notify();
                     })))
+                    // Rarer commands, named, behind one visible trigger.
+                    .child({
+                        let this = cx.weak_entity();
+                        action("bulk-more", Icon::new(IconName::Ellipsis), "More").dropdown_menu(move |menu, _, _| {
+                            let item = |label: &'static str, icon: Lucide, enabled: bool, run: fn(&mut Sidebar, &mut Window, &mut Context<Sidebar>)| {
+                                let this = this.clone();
+                                PopupMenuItem::new(label).icon(icon).disabled(!enabled).on_click(move |_, window, cx| {
+                                    let _ = this.update(cx, |this, cx| run(this, window, cx));
+                                })
+                            };
+                            menu.item(item(t!("sidebar.bulk.mark_read"), Lucide::CheckCheck, any_unread, |this, window, cx| {
+                                this.bulk_patch(ThreadPatch { unread: Some(false), ..Default::default() }, window, cx)
+                            }))
+                            .item(item(t!("thread_menu.mark_unread"), Lucide::Mail, any_read, |this, window, cx| {
+                                this.bulk_patch(ThreadPatch { unread: Some(true), ..Default::default() }, window, cx)
+                            }))
+                            .item(item(t!("thread_menu.unpin"), Lucide::PinOff, any_pinned && !read_only, |this, window, cx| {
+                                this.bulk_undoable(ThreadPatch { pinned: Some(false), ..Default::default() }, "Unpinned", window, cx)
+                            }))
+                            .item(item(t!("sidebar.bulk.regenerate_titles"), Lucide::Sparkles, any_titled && !read_only, |this, window, cx| {
+                                this.bulk_regenerate_titles(window, cx)
+                            }))
+                        })
+                    })
                     .child(div().flex_1())
                     .child(
                         action("bulk-delete", Icon::new(Lucide::Trash), t!("sidebar.bulk.delete"))
@@ -1667,13 +1675,23 @@ impl Sidebar {
             .w(rems(22.))
             .gap_2()
             .p_1()
+            // The whole title (the row truncates it), wrapping to a second
+            // line, its glyph on the first.
             .child(
                 h_flex()
+                    .items_start()
                     .gap_2()
-                    .child(StatusGlyph::new(("peek-glyph", id.0), thread, state))
-                    .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(display_title(thread).to_owned())),
+                    .child(div().flex().h_5().items_center().child(StatusGlyph::new(("peek-glyph", id.0), thread, state)))
+                    .child(div().flex_1().min_w_0().line_clamp(2).text_sm().font_weight(FontWeight::SEMIBOLD).child(display_title(thread).to_owned())),
             )
-            .child(div().text_xs().text_color(color).line_clamp(2).child(status))
+            // On the peek's surface the strong color is the popover's.
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if color == theme.muted_foreground { color } else { theme.foreground })
+                    .line_clamp(2)
+                    .child(status),
+            )
             // Where it works and what it is linked to.
             .when(!details.is_empty(), |el| {
                 el.child(v_flex().gap_0p5().text_xs().text_color(theme.muted_foreground).children(details.into_iter().map(
@@ -1861,7 +1879,7 @@ impl Sidebar {
                         .gap_1p5()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if section == Section::NeedsYou { theme.warning } else { theme.muted_foreground })
+                        .text_color(theme.muted_foreground)
                         .cursor_default()
                         .hover(|s| s.text_color(theme.sidebar_foreground))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_section(section, cx)))
@@ -1905,16 +1923,17 @@ impl Sidebar {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.sidebar_foreground)
                         .cursor_default()
-                        .hover(|s| s.bg(theme.sidebar_accent.opacity(0.55)))
+                        .hover(|s| s.bg(crate::theme::sidebar_hover(&theme)))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(id, cx)))
                         .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall().text_color(theme.muted_foreground))
                         .child(match id.and_then(|p| state.projects.iter().find(|x| x.id == p)) {
                             Some(project) => crate::project::mark(project, state, local),
                             None => ui::Monogram::new(name.clone(), seed).into_any_element(),
                         })
-                        // The name takes the room it needs first; the branch
-                        // badge gives way before it does.
-                        .child(div().flex_initial().min_w_0().truncate().child(name))
+                        // The name and what its threads need. (Its branch is
+                        // in each thread's header: a badge here could not
+                        // shrink, and ran into the activity strip.)
+                        .child(div().flex_1().min_w_0().truncate().child(name))
                         .when_some(broken.zip(id), |el, (problem, project)| {
                             el.child(
                                 div()
@@ -1929,15 +1948,7 @@ impl Sidebar {
                                     }),
                             )
                         })
-                        .when_some(id, |el, project| {
-                            el.child(
-                                div().flex_shrink(8.).min_w_0().max_w(rems(7.)).child(
-                                    crate::project::GitBadge::new(("project-git", project.0), state.git.get(&WorkspaceRoot::Project(project)))
-                                        .compact(),
-                                ),
-                            )
-                        })
-                        .child(self.activity_strip(id, cx).ml_auto())
+                        .child(self.activity_strip(id, cx).flex_none())
                         // Open, the rows below are the count; closed, it says what is inside.
                         .when(!open && count > 0, |el| el.child(div().text_color(theme.muted_foreground).child(count.to_string())))
                         // The row's last slot: a pinned project's pin at rest,
@@ -2162,28 +2173,24 @@ impl Sidebar {
                             .into_any_element(),
                     };
                     let handle = self.row_focus[&key].clone();
+                    // Selection shows on the row's own surface (a fill), with
+                    // no outline: the list aligns on its text, not on boxes.
                     let base = ui::focusable_row(h_flex().id(("thread-row", id.0)), &handle, open_row, &theme)
                         .group(group.clone())
                         .relative()
                         .h(rems(entry.height() - CARD_GAP))
-                        .px_2p5()
-                        .gap_2p5()
-                        .rounded(theme.radius_lg)
-                        .border_1()
-                        .border_color(transparent_black())
+                        .px_2()
+                        .gap_2()
+                        .rounded(theme.radius)
                         .cursor_default()
-                        .when(open, |el| {
-                            el.bg(theme.sidebar_accent)
-                                .border_color(theme.border.opacity(0.7))
-                                .text_color(theme.sidebar_accent_foreground)
-                        })
+                        .when(open, |el| el.bg(theme.sidebar_accent).text_color(theme.sidebar_accent_foreground))
                         .when(picked && !open, |el| el.bg(theme.primary.opacity(0.12)))
                         .when(swept_verb.is_some() && !open, |el| el.bg(theme.primary.opacity(0.08)))
                         // One hover style: a second `hover` replaces the first
                         // (and trips GPUI's debug check).
                         .when(recedes, |el| el.opacity(0.72))
                         .when((!open && !picked) || recedes, |el| {
-                            let lift = (!open && !picked).then_some(theme.sidebar_accent.opacity(0.55));
+                            let lift = (!open && !picked).then_some(crate::theme::sidebar_hover(&theme));
                             el.hover(move |s| {
                                 let s = match lift {
                                     Some(fill) => s.bg(fill),
@@ -2604,11 +2611,20 @@ impl Render for Sidebar {
         let has_projects = !state.projects.is_empty();
         // Another computer not reached yet: nothing to add projects to.
         let unreached = crate::hosts::panel::shows(&self.app, cx);
-        let nav_item = |id: &'static str, icon: Icon, label: &'static str, route: Route, badge: Option<usize>, action: &dyn Action| {
+        // Destinations are tab stops like the rows below them (Enter or
+        // Space opens one), selected by their own fill.
+        let this = cx.weak_entity();
+        let (inbox_focus, fleet_focus) = (ui::row_focus("nav-inbox", window, cx), ui::row_focus("nav-fleet", window, cx));
+        let nav_item = |id: &'static str, handle: FocusHandle, icon: Icon, label: &'static str, route: Route, badge: Option<usize>, action: &dyn Action| {
             let action = action.boxed_clone();
             let selected = current.as_ref() == Some(&route);
-            h_flex()
-                .id(id)
+            let open = {
+                let (this, route) = (this.clone(), route.clone());
+                move |window: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |this, cx| this.navigate(route.clone(), window, cx));
+                }
+            };
+            ui::focusable_row(h_flex().id(id), &handle, open, &theme)
                 .h_8()
                 .px_2()
                 .gap_2()
@@ -2618,27 +2634,17 @@ impl Render for Sidebar {
                 .when(selected, |el| {
                     el.bg(theme.sidebar_accent).text_color(theme.sidebar_accent_foreground).font_weight(FontWeight::MEDIUM)
                 })
-                .when(!selected, |el| el.hover(|s| s.bg(theme.sidebar_accent.opacity(0.6))))
+                .when(!selected, |el| el.hover(|s| s.bg(crate::theme::sidebar_hover(&theme))))
                 .on_click(cx.listener(move |this, _, window, cx| this.navigate(route.clone(), window, cx)))
                 .tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(label).action(action.as_ref(), None).build(window, cx)
                 })
-                .child(icon.small().text_color(if selected { theme.primary } else { theme.muted_foreground }))
+                .child(icon.small().text_color(if selected { theme.sidebar_accent_foreground } else { theme.muted_foreground }))
                 .child(div().flex_1().child(label))
+                // A count, like the sections' counts: the Inbox's own
+                // glyphs carry the color.
                 .when_some(badge.filter(|n| *n > 0), |el, n| {
-                    el.child(
-                        h_flex()
-                            .h_5()
-                            .min_w_5()
-                            .px_1p5()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(theme.warning.opacity(0.16))
-                            .text_color(theme.warning)
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(n.to_string()),
-                    )
+                    el.child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(theme.sidebar_foreground).child(n.to_string()))
                 })
         };
         let count = self.entries.len();
@@ -2745,8 +2751,8 @@ impl Render for Sidebar {
                 v_flex()
                     .px_2()
                     .gap_0p5()
-                    .child(nav_item("nav-inbox", Icon::new(IconName::Inbox), t!("sidebar.inbox"), Route::Inbox, Some(waiting), &GoInbox))
-                    .child(nav_item("nav-fleet", Icon::new(IconName::LayoutDashboard), t!("sidebar.fleet"), Route::Fleet, None, &GoFleet)),
+                    .child(nav_item("nav-inbox", inbox_focus, Icon::new(IconName::Inbox), t!("sidebar.inbox"), Route::Inbox, Some(waiting), &GoInbox))
+                    .child(nav_item("nav-fleet", fleet_focus, Icon::new(IconName::LayoutDashboard), t!("sidebar.fleet"), Route::Fleet, None, &GoFleet)),
             )
             .child(
                 h_flex()
@@ -2755,20 +2761,17 @@ impl Render for Sidebar {
                     .pb_1()
                     .child(ui::section_label(t!("sidebar.threads"), cx).px_2().pt_0().pb_0().flex_1())
                     .child(filter)
-                    .child(
-                        Button::new("search-in-files")
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::TextSearch)
-                            .tooltip_with_action(t!("sidebar.search_in_files"), &SearchInFiles, None)
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(SearchInFiles), cx)),
-                    )
+                    // A toggle that shows its state: pressed while grouped
+                    // by project. (Searching files is not a thread command:
+                    // it is in the palette, as Search project contents, and
+                    // on its own shortcut.)
                     .child(
                         Button::new("group-toggle")
                             .ghost()
                             .xsmall()
-                            .icon(if by_project { IconName::Folder } else { IconName::Menu })
-                            .tooltip(if by_project { t!("sidebar.group_by_status") } else { t!("sidebar.group_by_project") })
+                            .icon(Lucide::FolderTree)
+                            .selected(by_project)
+                            .tooltip(t!("sidebar.group_by_project"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.by_project = !this.by_project;
                                 this.rebuild(cx);
@@ -2835,7 +2838,8 @@ impl Render for Sidebar {
                     .into_any_element()
             })
             .when(selecting, |el| el.child(self.render_selection_bar(cx)))
-            .child(div().px_1().py_1p5().border_t_1().border_color(theme.sidebar_border).child(self.constellation.clone()))
+            // The live map on the rows' outer edge, its words on their text.
+            .child(div().px_2().py_1p5().border_t_1().border_color(theme.sidebar_border).child(self.constellation.clone()))
             .child(
                 h_flex()
                     .h_10()
