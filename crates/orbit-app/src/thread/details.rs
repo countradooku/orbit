@@ -95,15 +95,33 @@ impl ThreadView {
     }
 }
 
-fn row(item: DetailItem, view: WeakEntity<ThreadView>, folded: bool, count: Option<usize>, theme: &gpui_kit::component::Theme, body: AnyElement) -> AnyElement {
+/// One item: a heading that folds it (a click, or Enter and Space once
+/// focused) and its body. Items are set apart by space, not rules.
+#[allow(clippy::too_many_arguments)]
+fn row(
+    item: DetailItem,
+    view: WeakEntity<ThreadView>,
+    folded: bool,
+    count: Option<usize>,
+    theme: &gpui_kit::component::Theme,
+    body: AnyElement,
+    window: &mut Window,
+    cx: &App,
+) -> AnyElement {
     let menu_view = view.clone();
-    let fold_view = view.clone();
+    let fold = move |_: &mut Window, cx: &mut App| {
+        let _ = view.update(cx, |this, cx| {
+            if !this.details_folded.remove(&item) {
+                this.details_folded.insert(item);
+            }
+            cx.notify();
+        });
+    };
+    let head_focus = crate::ui::row_focus(SharedString::from(format!("detail-head-focus-{item:?}")), window, cx);
+    let click = fold.clone();
     v_flex()
         .id(SharedString::from(format!("detail-{item:?}")))
         .gap_1()
-        .py_2()
-        .border_b_1()
-        .border_color(theme.border.opacity(0.6))
         .context_menu(move |menu, _, _| {
             let edit = |f: fn(&mut super::view_prefs::DetailsPrefs, DetailItem)| {
                 let view = menu_view.clone();
@@ -117,25 +135,21 @@ fn row(item: DetailItem, view: WeakEntity<ThreadView>, folded: bool, count: Opti
                 .item(PopupMenuItem::new(format!("Hide {}", item.label())).on_click(edit(|d, i| d.set_shown(i, false))))
         })
         .child(
-            h_flex()
-                .id(SharedString::from(format!("detail-head-{item:?}")))
+            crate::ui::focusable_row(h_flex().id(SharedString::from(format!("detail-head-{item:?}"))), &head_focus, fold, theme)
                 .gap_1()
-                .cursor_pointer()
+                // The label stays on the panel's edge; the ring and hover
+                // reach past it.
+                .px_1()
+                .mx_neg_1()
+                .rounded(theme.radius)
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
                 .hover(|s| s.text_color(theme.foreground))
-                .on_click(move |_, _, cx| {
-                    let _ = fold_view.update(cx, |this, cx| {
-                        if !this.details_folded.remove(&item) {
-                            this.details_folded.insert(item);
-                        }
-                        cx.notify();
-                    });
-                })
-                .child(Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).xsmall())
-                .child(div().flex_1().child(item.label()))
-                .when_some(count, |el, n| el.child(div().text_color(theme.muted_foreground).child(n.to_string()))),
+                .on_click(move |_, window, cx| click(window, cx))
+                .child(div().flex_1().min_w_0().truncate().child(item.label()))
+                .when_some(count, |el, n| el.child(n.to_string()))
+                .child(Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).xsmall()),
         )
         .when(!folded, |el| el.child(body))
         .into_any_element()
@@ -146,7 +160,7 @@ fn line(text: impl Into<SharedString>) -> Div {
 }
 
 /// The card.
-pub(crate) fn render(this: &mut ThreadView, _: &mut Window, cx: &mut Context<ThreadView>) -> AnyElement {
+pub(crate) fn render(this: &mut ThreadView, window: &mut Window, cx: &mut Context<ThreadView>) -> AnyElement {
     let theme = cx.theme().clone();
     let shown = crate::prefs::get(cx).thread_details.shown();
     if shown.contains(&DetailItem::MachineLoad) {
@@ -192,18 +206,31 @@ pub(crate) fn render(this: &mut ThreadView, _: &mut Window, cx: &mut Context<Thr
         let body: Option<AnyElement> = match item {
             DetailItem::Environment => Some(
                 v_flex()
-                    .child(line(match &thread.workspace.worktree {
-                        Some(path) => format!("Worktree · {path}"),
-                        None => "The project’s checkout".to_owned(),
-                    }))
+                    .child(match &thread.workspace.worktree {
+                        // Its folder's name; the whole path on hover.
+                        Some(path) => {
+                            let full: SharedString = path.clone().into();
+                            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+                            line(format!("Worktree · {name}"))
+                                .id("details-worktree")
+                                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(window, cx))
+                                .into_any_element()
+                        }
+                        None => line("The project’s checkout").into_any_element(),
+                    })
                     .child(div().text_xs().text_color(theme.muted_foreground).child(format!("On {host}")))
                     .into_any_element(),
             ),
             DetailItem::OpenIn => Some(
                 h_flex()
-                    .child(Button::new("details-open-in").small().outline().icon(Lucide::SquareCode).label("Open in editor").on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(crate::actions::OpenInEditor), cx)
-                    }))
+                    .child(
+                        Button::new("details-open-in")
+                            .small()
+                            .ghost()
+                            .icon(Lucide::SquareCode)
+                            .label(crate::files::editor::open_label(cx))
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenInEditor), cx)),
+                    )
                     .into_any_element(),
             ),
             DetailItem::Scripts if !targets.is_empty() => Some(
@@ -232,12 +259,12 @@ pub(crate) fn render(this: &mut ThreadView, _: &mut Window, cx: &mut Context<Thr
                 h_flex()
                     .gap_1()
                     .flex_wrap()
-                    .child(Button::new("details-review").small().outline().icon(Lucide::FileDiff).label("Review").on_click(|_, window, cx| {
+                    .child(Button::new("details-review").small().ghost().icon(Lucide::FileDiff).label("Review").on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(crate::actions::ToggleReview), cx)
                     }))
                     .child({
                         let view = view.clone();
-                        Button::new("details-commit").small().ghost().icon(Lucide::GitCommitHorizontal).label("Commit").on_click(move |_, window, cx| {
+                        Button::new("details-commit").small().ghost().icon(Lucide::GitCommitHorizontal).label("Commit…").on_click(move |_, window, cx| {
                             let _ = view.update(cx, |this, cx| this.ship_action(crate::forge::ShipAction::Commit, window, cx));
                         })
                     })
@@ -249,7 +276,7 @@ pub(crate) fn render(this: &mut ThreadView, _: &mut Window, cx: &mut Context<Thr
                     })
                     .child({
                         let view = view.clone();
-                        Button::new("details-pr").small().ghost().icon(Lucide::GitPullRequest).label("Pull request").on_click(move |_, window, cx| {
+                        Button::new("details-pr").small().ghost().icon(Lucide::GitPullRequest).label("Pull request…").on_click(move |_, window, cx| {
                             let _ = view.update(cx, |this, cx| this.ship_action(crate::forge::ShipAction::CreatePullRequest, window, cx));
                         })
                     })
@@ -320,15 +347,22 @@ pub(crate) fn render(this: &mut ThreadView, _: &mut Window, cx: &mut Context<Thr
                 })
             }
             DetailItem::Tasks => plan_progress(&items).map(|(done, all)| line(format!("{done} of {all} steps done")).into_any_element()),
-            DetailItem::Usage => Some(
-                line(format!(
-                    "{} in · {} out{}",
-                    format::tokens(usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens),
-                    format::tokens(usage.output_tokens),
-                    if usage.cost_micros > 0 { format!(" · {}", format::cost(usage.cost_micros)) } else { String::new() }
-                ))
-                .into_any_element(),
-            ),
+            DetailItem::Usage => {
+                let input = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
+                Some(
+                    line(if input + usage.output_tokens == 0 && usage.cost_micros == 0 {
+                        "No usage yet".to_owned()
+                    } else {
+                        format!(
+                            "{} in · {} out{}",
+                            format::tokens(input),
+                            format::tokens(usage.output_tokens),
+                            if usage.cost_micros > 0 { format!(" · {}", format::cost(usage.cost_micros)) } else { String::new() }
+                        )
+                    })
+                    .into_any_element(),
+                )
+            }
             DetailItem::Context => context_percent(&usage).map(|_| {
                 h_flex()
                     .gap_2()
@@ -340,7 +374,7 @@ pub(crate) fn render(this: &mut ThreadView, _: &mut Window, cx: &mut Context<Thr
                 h_flex()
                     .gap_2()
                     .child(div().flex_1().text_sm().text_color(theme.muted_foreground).child("No MCP servers"))
-                    .child(Button::new("details-connectors-add").xsmall().ghost().label("Add").on_click(|_, window, cx| {
+                    .child(Button::new("details-connectors-add").xsmall().ghost().label("Add server…").on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(crate::actions::OpenSettings), cx)
                     }))
                     .into_any_element()
@@ -387,7 +421,7 @@ pub(crate) fn render(this: &mut ThreadView, _: &mut Window, cx: &mut Context<Thr
                             .mx_neg_1()
                             .rounded(theme.radius)
                             .text_sm()
-                            .cursor_pointer()
+                            .cursor_default()
                             .hover(|s| s.bg(theme.muted))
                             .on_click(move |_, window, cx| {
                                 let _ = view.update(cx, |this, cx| this.open_attachment(attachment.clone(), window, cx));
@@ -415,7 +449,7 @@ pub(crate) fn render(this: &mut ThreadView, _: &mut Window, cx: &mut Context<Thr
                             .mx_neg_1()
                             .rounded(theme.radius)
                             .text_sm()
-                            .cursor_pointer()
+                            .cursor_default()
                             .hover(|s| s.bg(theme.muted))
                             .on_click(move |_, window, cx| {
                                 let _ = view.update(cx, |this, cx| {
@@ -453,20 +487,25 @@ pub(crate) fn render(this: &mut ThreadView, _: &mut Window, cx: &mut Context<Thr
                 DetailItem::BackgroundTasks => Some(background.len()),
                 _ => None,
             };
-            rows.push(row(item, view.clone(), this.details_folded.contains(&item), count, &theme, body));
+            rows.push(row(item, view.clone(), this.details_folded.contains(&item), count, &theme, body, window, cx));
         }
     }
+    // The header already names the thread: the items start at once, set
+    // apart by space; choosing them comes last.
     v_flex()
-        .child(
-            h_flex()
-                .pb_1()
-                .gap_2()
-                .child(div().flex_1().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(super::display_title(&thread).to_owned()))
-                .child(Button::new("details-customize").xsmall().ghost().icon(Lucide::ListFilter).tooltip("Choose and order the items (Settings › Chat)").on_click(
-                    |_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenSettings), cx),
-                )),
-        )
+        .gap_4()
         .children(rows)
+        .child(
+            div().child(
+                Button::new("details-customize")
+                    .xsmall()
+                    .ghost()
+                    .icon(Lucide::ListFilter)
+                    .label("Customize…")
+                    .tooltip("Choose and order these items (Settings › Chat)")
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenSettings), cx)),
+            ),
+        )
         .into_any_element()
 }
 
@@ -478,7 +517,7 @@ fn link_row(id: impl Into<ElementId>, kind: &str, title: &str, running: bool, th
         .mx_neg_1()
         .rounded(theme.radius)
         .text_sm()
-        .cursor_pointer()
+        .cursor_default()
         .hover(|s| s.bg(theme.muted))
         .child(div().flex_none().w(rems(6.)).text_xs().text_color(theme.muted_foreground).child(kind.to_owned()))
         .child(div().flex_1().min_w_0().truncate().child(title.to_owned()))

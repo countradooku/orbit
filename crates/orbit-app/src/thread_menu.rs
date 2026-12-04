@@ -544,7 +544,7 @@ pub fn continue_elsewhere(app: Entity<AppState>, thread: &Thread, window: &mut W
                 Err(e) => {
                     let _ = cx.update(|window, cx| {
                         use gpui_kit::component::WindowExt as _;
-                        window.push_notification(e, cx)
+                        window.push_notification(crate::notify::error(e).title("Couldn’t list your other machines"), cx)
                     });
                     return;
                 }

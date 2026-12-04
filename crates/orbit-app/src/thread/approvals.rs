@@ -12,8 +12,9 @@
 //!   composer while an approval waits denies it with those words too.
 //! * Once a decision is on its way every button of the card is disabled, so
 //!   a double click can't answer twice.
-//! * A plan to approve is Markdown with a Plan badge, clipped until
-//!   expanded; once answered it folds to one line that opens again.
+//! * A plan to approve is Markdown in a card that asks to carry it out,
+//!   clipped until expanded; once answered it folds to one line that opens
+//!   again.
 
 use std::ops::Range;
 
@@ -102,6 +103,10 @@ pub(crate) fn answers(request: &AgentRequest, always: bool) -> (Vec<Answer>, Vec
     (shown.into_iter().map(|(_, a)| a).collect(), more)
 }
 
+/// The reason the engine gives a request that a restart left unanswered
+/// (`orbit-core`'s orchestrator).
+const RESTART_FEEDBACK: &str = "Orbit restarted before this was answered.";
+
 /// How an answered request reads in the timeline.
 pub(crate) fn resolution_label(request: &AgentRequest, decision: &Decision) -> String {
     if let Decision::Choose { id } = decision
@@ -118,6 +123,8 @@ pub(crate) fn resolution_label(request: &AgentRequest, decision: &Decision) -> S
         Decision::AllowForSession => "Allowed for this session".into(),
         Decision::AllowAlways => "Always allowed".into(),
         Decision::Deny { feedback } if feedback.trim().is_empty() => "Denied".into(),
+        // Orbit's own reason, not the user's words: no quotes.
+        Decision::Deny { feedback } if feedback.trim() == RESTART_FEEDBACK => "Not answered: Orbit restarted first".into(),
         Decision::Deny { feedback } => format!("Denied: “{}”", feedback.trim()),
         Decision::Cancel => "Denied and stopped".into(),
         Decision::Answer { .. } | Decision::AnswerWith { .. } | Decision::Choose { .. } => "Answered".into(),
@@ -449,19 +456,7 @@ fn render_plan(
             let _ = weak.update(cx, |this, cx| this.toggle_expanded(item, cx));
         }
     };
-    let badge = |text: &'static str, color: Hsla| {
-        div()
-            .flex_none()
-            .px_1p5()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(color.opacity(0.4))
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(color)
-            .child(text)
-    };
-    let heading = plan.lines().map(|l| l.trim().trim_start_matches('#').trim()).find(|l| !l.is_empty()).unwrap_or("Plan").to_owned();
+    let heading = plan_heading(plan);
     if let Some(decision) = resolution {
         let approved = decision.kind(request).allows();
         return v_flex()
@@ -477,12 +472,11 @@ fn render_plan(
                             .gap_1p5()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .cursor_pointer()
+                            .cursor_default()
                             .hover(|s| s.text_color(theme.foreground))
                             .on_click(toggle)
                             .child(Icon::new(Lucide::ListChecks).xsmall())
-                            .child(badge("Plan", theme.muted_foreground))
-                            .child(div().flex_none().child(if approved { "Approved" } else { "Kept planning" }))
+                            .child(div().flex_none().child(if approved { "Plan approved" } else { "Kept planning" }))
                             .child("·")
                             .child(div().min_w_0().truncate().child(heading))
                             .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall()),
@@ -497,6 +491,8 @@ fn render_plan(
             .into_any_element();
     }
     let markdown = TextView::markdown(("plan", id.0), plan.to_owned()).selectable(true);
+    // The timeline's card (see the plan row): a hairline on the page's
+    // background, no fill of its own.
     v_flex()
         .mt_3()
         .p_3()
@@ -504,14 +500,12 @@ fn render_plan(
         .rounded(theme.radius_lg)
         .border_1()
         .border_color(theme.border)
-        .bg(theme.group_box)
         .child(
             h_flex()
                 .gap_2()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .child(Icon::new(Lucide::ListChecks).small().text_color(theme.primary))
-                .child(badge("Plan", theme.primary))
                 .child(div().flex_1().min_w_0().truncate().child("Carry out this plan?"))
                 .child(super::plan_menu::menu_button(id, plan.to_owned(), this.id, this.app.clone())),
         )
@@ -524,8 +518,8 @@ fn render_plan(
                 .child(markdown)
                 .child(div().absolute().left_0().right_0().bottom_0().h_12().bg(linear_gradient(
                     180.,
-                    linear_color_stop(theme.group_box.opacity(0.), 0.),
-                    linear_color_stop(theme.group_box, 1.),
+                    linear_color_stop(theme.background.opacity(0.), 0.),
+                    linear_color_stop(theme.background, 1.),
                 )))
         } else {
             div().text_sm().child(markdown)
@@ -544,6 +538,15 @@ fn render_plan(
         })
         .child(plan_actions(this, weak, request, theme))
         .into_any_element()
+}
+
+/// A plan's name for its one-line record: its first line, without the
+/// Markdown heading marks or a leading "Plan:" the line beside it already
+/// says.
+pub(crate) fn plan_heading(plan: &str) -> String {
+    let first = plan.lines().map(|l| l.trim().trim_start_matches('#').trim()).find(|l| !l.is_empty()).unwrap_or("Plan");
+    let named = first.split_once(':').filter(|(lead, rest)| lead.trim().eq_ignore_ascii_case("plan") && !rest.trim().is_empty());
+    named.map_or(first, |(_, rest)| rest.trim()).to_owned()
 }
 
 fn plan_actions(this: &ThreadView, weak: &WeakEntity<ThreadView>, request: &AgentRequest, theme: &gpui_kit::component::Theme) -> AnyElement {
@@ -654,6 +657,18 @@ mod tests {
         assert_eq!(resolution_label(&r, &Decision::Choose { id: "no".into() }), "Denied");
         assert_eq!(resolution_label(&r, &Decision::Deny { feedback: " use pnpm ".into() }), "Denied: “use pnpm”");
         assert_eq!(resolution_label(&r, &Decision::Cancel), "Denied and stopped");
+        let restarted = Decision::Deny { feedback: "Orbit restarted before this was answered.".into() };
+        assert_eq!(resolution_label(&r, &restarted), "Not answered: Orbit restarted first");
+    }
+
+    #[test]
+    fn a_plan_is_named_by_its_first_line_without_saying_plan_twice() {
+        use super::plan_heading;
+        assert_eq!(plan_heading("# Plan: passkeys for sign-in\n\n1. Add the table"), "passkeys for sign-in");
+        assert_eq!(plan_heading("\n## Move the parser to streaming\n- a"), "Move the parser to streaming");
+        assert_eq!(plan_heading("Planning: later"), "Planning: later", "only a lead of exactly \"Plan\"");
+        assert_eq!(plan_heading("Plan:"), "Plan:");
+        assert_eq!(plan_heading(""), "Plan");
     }
 }
 

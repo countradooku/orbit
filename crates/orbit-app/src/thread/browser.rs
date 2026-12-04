@@ -472,7 +472,7 @@ fn default_browser_item() -> SettingItem {
                     Ok(()) => gpui_kit::component::notification::Notification::info(
                         "macOS asks you to confirm. Change it back in System Settings › Desktop & Dock › Default web browser.",
                     ),
-                    Err(err) => gpui_kit::component::notification::Notification::error(err),
+                    Err(err) => crate::notify::error(err).title("Couldn’t change the default browser"),
                 };
                 window.push_notification(note, cx);
             })

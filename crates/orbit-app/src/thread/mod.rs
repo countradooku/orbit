@@ -887,7 +887,7 @@ impl ThreadView {
                         gpui_kit::component::notification::Notification::success(format!("Stopped {} on port {}.", server.process, server.port)),
                         cx,
                     ),
-                    Err(message) => window.push_notification(gpui_kit::component::notification::Notification::error(message), cx),
+                    Err(message) => window.push_notification(crate::notify::error(message).title("Couldn’t stop the server"), cx),
                 }
                 this.poll_servers(cx);
             });
@@ -1948,7 +1948,7 @@ impl ThreadView {
             );
         // In the flow above the timeline, not over it: a match is never
         // hidden under the bar.
-        h_flex().flex_none().w_full().justify_end().px_4().pt_2().pb_1().child(bar).into_any_element()
+        rows::gutter(h_flex().flex_none().w_full().justify_end()).pt_2().pb_1().child(bar).into_any_element()
     }
 
     /// The crew strip above the composer while this thread leads a team.
@@ -1999,6 +1999,15 @@ impl ThreadView {
         Some(banners::render_cache_chip(key, tokens, cx))
     }
 
+    /// Whether the banner over the composer reports a failed turn or a
+    /// usage limit (and wasn't dismissed).
+    fn shows_failure(&self, cx: &App) -> bool {
+        let Some(thread) = self.thread(cx) else { return false };
+        banners::banner(&thread.status, None)
+            .filter(|b| matches!(b, banners::Banner::Failed(_) | banners::Banner::Limit(_)))
+            .is_some_and(|b| self.dismissed.as_deref() != Some(b.key().as_str()))
+    }
+
     /// The empty thread's heading names where the agent will work.
     fn empty_copy(&self, cx: &App) -> (String, &'static str) {
         let state = self.app.read(cx).state();
@@ -2022,11 +2031,7 @@ impl ThreadView {
                 div().w(relative(width)).h_4().rounded(theme.radius).bg(theme.skeleton).into_any_element()
             }
         };
-        h_flex()
-            .flex_1()
-            .items_start()
-            .justify_center()
-            .px_4()
+        rows::gutter(h_flex().flex_1().items_start().justify_center())
             .pt_8()
             .child(v_flex().id("timeline-loading").w_full().max_w(column).gap_3().child(bar(0.45)).child(bar(0.8)).child(bar(0.6)))
             .into_any_element()
@@ -2107,7 +2112,11 @@ impl Render for ThreadView {
         let pill = self.render_pill(cx);
         let conversation = v_flex()
             .size_full()
-            .child(if empty {
+            .child(if empty && self.shows_failure(cx) {
+                // The banner over the composer says what went wrong and
+                // offers Retry; an invitation to start would contradict it.
+                div().flex_1().into_any_element()
+            } else if empty {
                 let (title, help) = self.empty_copy(cx);
                 ui::empty_state(Icon::new(Lucide::MessageSquare), title, help, None, cx).into_any_element()
             } else if !self.loaded {
@@ -2141,10 +2150,7 @@ impl Render for ThreadView {
                 .into_any_element()
             })
             .child(
-                v_flex()
-                    .flex_none()
-                    .w_full()
-                    .px_4()
+                rows::gutter(v_flex().flex_none().w_full())
                     .pb_4()
                     .items_center()
                     .child(panels::drop_target(
