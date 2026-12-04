@@ -168,12 +168,6 @@ impl FleetView {
         view
     }
 
-    /// Gives the board the keys (the workspace calls it when Fleet opens).
-    pub fn focus(view: &Entity<Self>, window: &mut Window, cx: &mut App) {
-        let handle = view.read(cx).focus.clone();
-        handle.focus(window, cx);
-    }
-
     fn sort(&mut self, cx: &App) {
         let state = self.app.read(cx).state();
         let mut threads: Vec<(Glyph, &Thread)> =
@@ -249,6 +243,8 @@ impl FleetView {
     }
 }
 
+/// The board takes the keys once focused: a click on it, or the workspace
+/// focusing this handle when Fleet opens.
 impl Focusable for FleetView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
