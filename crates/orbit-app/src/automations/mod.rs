@@ -714,7 +714,6 @@ impl AutomationsView {
                             .child(
                                 h_flex().pt_2().child(
                                     Button::new("automations-empty-new")
-                                        .primary()
                                         .icon(Icon::new(IconName::Plus))
                                         .label("New automation…")
                                         .on_click(cx.listener(|this, _, window, cx| this.open_new(window, cx))),
