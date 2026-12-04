@@ -227,7 +227,8 @@ impl Composer {
         Some(
             v_flex()
                 .id("composer-stash")
-                .mb_1()
+                // The stack's one gap, as the banners and the queue.
+                .mb_2()
                 .p_1()
                 .gap_1()
                 .max_h(rems(18.))
