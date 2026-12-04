@@ -4,6 +4,12 @@
 
 /// Key → Korean text.
 pub const TABLE: &[(&str, &str)] = &[
+    // Videos (a pull request's description, file previews)
+    ("video.play", "재생"),
+    ("video.picture_in_picture", "화면 속 화면"),
+    ("video.open_in_browser", "브라우저에서 열기"),
+    ("video.open_in_player", "기본 플레이어에서 열기"),
+    ("video.github_upload", "GitHub에 업로드됨"),
     // Settings › General
     ("general.group.language", "언어"),
     ("general.language", "인터페이스 언어"),

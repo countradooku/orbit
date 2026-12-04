@@ -5,6 +5,12 @@
 
 /// Key → Simplified Chinese text.
 pub const TABLE: &[(&str, &str)] = &[
+    // Videos (a pull request's description, file previews)
+    ("video.play", "播放"),
+    ("video.picture_in_picture", "画中画"),
+    ("video.open_in_browser", "在浏览器中打开"),
+    ("video.open_in_player", "在默认播放器中打开"),
+    ("video.github_upload", "已上传到 GitHub"),
     // Settings › General
     ("general.group.language", "语言"),
     ("general.language", "界面语言"),
