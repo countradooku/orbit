@@ -950,7 +950,7 @@ impl Composer {
             return Some(format!("{} characters over the limit", group_digits((self.chars - MAX_MESSAGE_CHARS) as u64)));
         }
         if self.attachments.len() > MAX_ATTACHMENTS {
-            return Some(format!("Up to {MAX_ATTACHMENTS} attachments"));
+            return Some(format!("Remove some attachments: a message carries up to {MAX_ATTACHMENTS}."));
         }
         None
     }
@@ -1289,7 +1289,7 @@ impl Composer {
         // A static label in a button's frame, so it lines up with one.
         let label = |icon: Icon, text: String| h_flex().h_5().px_1().gap_1().child(icon.xsmall()).child(text);
         h_flex()
-            .px_4()
+            .px_3()
             .border_x_1()
             .border_color(transparent_black())
             .pt_2()
@@ -1613,9 +1613,11 @@ impl Render for Composer {
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.border_color(cx.theme().drag_border).bg(cx.theme().drop_target))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.drop_paths(paths.paths().to_vec(), window, cx)))
             .bg(theme.popover)
-            .pt_4()
-            .px_4()
-            .pb_2()
+            // One inset on every side, so Send sits evenly in the bottom
+            // corner and the text's spine is the same at top and side. The
+            // row under the box and the banners above it start at the same
+            // inset (`p_3`/`px_3`/`pl_3`): change them together.
+            .p_3()
             .children(self.render_attachments(cx))
             .children(crate::voice::pill_for(self.input.entity_id(), cx))
             .child(

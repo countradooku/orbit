@@ -92,8 +92,8 @@ impl RenderOnce for Banner {
             .bg(theme.popover)
             .child(
                 h_flex()
-                    .pl_4()
-                    .pr_2()
+                    .pl_3()
+                    .pr_1()
                     .py_2()
                     .gap_2()
                     .items_start()

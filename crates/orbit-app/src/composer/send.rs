@@ -180,12 +180,12 @@ impl Composer {
                 let other = if action == Primary::Queue { "steer" } else { "queue" };
                 format!("{} ({send_key}) · {m}+click or {alternate_key} to {other}", action.label())
             }
-            Primary::Send if situation.draft => {
-                format!("Send ({send_key}) · {m}+click to start it in the background · right-click to change the send key")
-            }
-            Primary::Send => format!("Send ({send_key}) · right-click to change the send key"),
+            // The send key's quick switch (right-click) is a shortcut to
+            // Settings › Composer, so the tooltip leaves it out.
+            Primary::Send if situation.draft => format!("Send ({send_key}) · {m}+click starts it in the background"),
+            Primary::Send => format!("Send ({send_key})"),
             Primary::Background => format!("{} and keep a fresh draft here", action.label()),
-            Primary::Resume => "Resume: send the messages held after Stop, in order".to_owned(),
+            Primary::Resume => "Send the messages held after Stop, in order".to_owned(),
             Primary::Deny => format!("{} ({send_key}): the agent reads why and carries on", action.label()),
             Primary::SaveEdit => format!("{} (Enter)", action.label()),
         }
