@@ -1613,6 +1613,9 @@ impl ForgeView {
         Select::new(&picker.state)
             .small()
             .w(rems(14.))
+            // The kit's select fills its parent's height and draws at its
+            // top; its own height keeps it centered in the toolbar.
+            .h_auto()
             .menu_width(rems(20.))
             .placeholder("Pick a project")
             .search_placeholder("Search projects")

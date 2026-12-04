@@ -618,7 +618,8 @@ impl AutomationsView {
                         .gap_1()
                         .child(ui::section_label("Next runs", cx).px_0().pt_0())
                         // Day, time and distance on three lanes: times are
-                        // right-aligned so their digits line up.
+                        // right-aligned so their digits line up; distances
+                        // start together ("in 5h", "in 1d").
                         .children(upcoming.iter().enumerate().map(|(i, t)| {
                             h_flex()
                                 .gap_3()
@@ -626,7 +627,7 @@ impl AutomationsView {
                                 .when(i > 0, |el| el.text_color(theme.muted_foreground))
                                 .child(div().w(rems(6.5)).flex_none().child(day_text(*t, now)))
                                 .child(div().w(rems(3.)).flex_none().text_right().child(format::timestamp(*t, *t)))
-                                .child(div().w(rems(3.5)).flex_none().text_right().text_xs().text_color(theme.muted_foreground).child(in_text(*t, now)))
+                                .child(div().w(rems(3.5)).flex_none().text_xs().text_color(theme.muted_foreground).child(in_text(*t, now)))
                         })),
                 )
             });

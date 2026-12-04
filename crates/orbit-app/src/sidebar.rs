@@ -410,6 +410,9 @@ fn status_line(thread: &Thread, state: &orbit_net::state::ClientState, theme: &g
                 started => (i18n::fill(t!("sidebar.status.working_for"), &[("time", &working_time(now.saturating_sub(started)))]), muted),
             }
         }
+        // A message that already says it failed reads alone, not
+        // "Failed · Failed to authenticate".
+        ThreadStatus::Failed { message } if thread.unread && says_failed(message) => (message.clone(), strong),
         ThreadStatus::Failed { message } if thread.unread => (i18n::fill(t!("sidebar.status.failed"), &[("message", message)]), strong),
         // Seen: ready again, the failure still named.
         ThreadStatus::Failed { .. } => (t!("sidebar.status.last_turn_failed").into(), muted),
@@ -2917,6 +2920,13 @@ impl Render for Sidebar {
     }
 }
 
+/// Whether an engine failure message already opens with the failure
+/// ("Failed to authenticate…", "Couldn’t start…").
+fn says_failed(message: &str) -> bool {
+    let lower = message.trim_start().to_lowercase();
+    ["failed", "couldn’t", "couldn't", "could not"].iter().any(|w| lower.starts_with(w))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Selection, search_score, tail, working_time};
@@ -3079,5 +3089,12 @@ mod tests {
         // A thread in the project's checkout has its own ports too.
         let local = Thread { workspace: Workspace { port_base: Some(41_020), ..Default::default() }, ..Default::default() };
         assert!(super::peek_details(&local, &state, None).iter().any(|(_, t, _)| t == "Port 41020"));
+    }
+
+    #[test]
+    fn a_failure_that_names_itself_is_not_prefixed_again() {
+        assert!(super::says_failed("Failed to authenticate: OAuth token revoked."));
+        assert!(super::says_failed("Couldn’t start Codex"));
+        assert!(!super::says_failed("The agent exited unexpectedly: out of memory"));
     }
 }

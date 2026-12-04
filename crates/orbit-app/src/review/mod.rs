@@ -1520,6 +1520,9 @@ impl ReviewView {
             Some(select) => Select::new(select)
                 .small()
                 .w(px(180.))
+                // Its own height, not the toolbar's: the kit's select draws
+                // at the top of whatever height it fills.
+                .h_auto()
                 .flex_shrink_0()
                 .menu_width(px(280.))
                 .search_placeholder("Find a branch")
