@@ -2875,3 +2875,20 @@ mod picker_tests {
         assert_eq!(workspace_path("libs/inner/", "src/lib.rs"), "libs/inner/src/lib.rs");
     }
 }
+
+#[cfg(test)]
+mod scope_tests {
+    use super::{SCOPES, Scope};
+
+    #[test]
+    fn a_folder_without_git_keeps_only_the_turn_scopes() {
+        let offered: Vec<&str> = SCOPES.iter().filter(|(s, _)| !s.needs_git()).map(|(_, label)| *label).collect();
+        assert_eq!(offered, ["Turn", "All turns"]);
+        assert!(Scope::Commit.needs_git() && Scope::Branch.needs_git() && Scope::Uncommitted.needs_git());
+    }
+
+    #[test]
+    fn the_commit_tab_does_not_echo_the_commit_button() {
+        assert!(SCOPES.iter().all(|(_, label)| *label != "Commit"));
+    }
+}
