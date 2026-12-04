@@ -93,7 +93,7 @@ pub fn run<T: 'static>(
                     }
                     slot.pending = None;
                     slot.query = query;
-                    slot.answer = Some(result.and_then(|reply| read(reply).ok_or_else(|| "The engine answered something else.".to_owned())));
+                    slot.answer = Some(result.and_then(|reply| read(reply).ok_or_else(|| "Orbit got an answer it can’t read. Try again.".to_owned())));
                 }
                 if let Some(state) = state.upgrade() {
                     state.update(cx, |s, cx| s.set_loading(false, window, cx));

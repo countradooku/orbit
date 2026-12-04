@@ -507,7 +507,8 @@ fn theme_groups(query: &str, ctx: &Ctx, cx: &App) -> Vec<(SharedString, Vec<Row>
             let meta = family.single_mode().map(for_mode);
             let swatches = family.variants.iter().take(LANE_ORBS).map(|v| orb::Swatch::of(&v.theme)).collect();
             let target = Target::Theme { family: family.key.clone(), variant: None };
-            rows_here.push(row(swatches, label, meta, is_current, target, family.name.clone()));
+            // Its group heading (In use) already says it is current.
+            rows_here.push(row(swatches, label, meta, false, target, family.name.clone()));
         }
         for (variant, found) in variants {
             let label = Text::matched(variant.name().clone(), Some(&found));
