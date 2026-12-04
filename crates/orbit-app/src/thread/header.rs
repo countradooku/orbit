@@ -5,6 +5,13 @@
 //!   chevron shows on hover and focus), a double-click renames the thread in
 //!   place (Enter or leaving the field saves, Escape cancels), and a
 //!   right-click on the title area opens the same menu.
+//! * The toolbar keeps what the thread needs next in sight: where its work
+//!   stands (the ship pill), a suggested preview, its run target, links,
+//!   the editor, Review and the right panel. Find, the files, the preview
+//!   browser, the details, the related threads, the team and the setup a
+//!   project lacks wait in More, with their shortcuts. The context meter
+//!   and the cost are the composer's and the details' to show.
+//! * The title truncates before the toolbar; the toolbar never shrinks.
 //! * Below [`COMPACT_BELOW`] of header width (a narrow window, tiles, a
 //!   panel beside the thread) the controls drop their labels and keep their
 //!   icons and tooltips. The width is measured as the header lays out.
@@ -23,8 +30,8 @@ use orbit_proto::*;
 use super::{FindInThread, ThreadView, ThreadViewEvent, display_title};
 use crate::actions::ToggleBrowser;
 use crate::assets::Lucide;
-use crate::forge::ShipPill;
-use crate::{format, i18n, t, ui};
+use crate::forge::{ShipAction, ShipPill};
+use crate::{t, ui};
 
 /// Below this width the header's controls show icons only.
 pub(super) const COMPACT_BELOW: Pixels = px(720.);
@@ -86,13 +93,12 @@ impl ThreadView {
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let compact = self.header.compact.get();
-        let browser_button = self.render_browser_button(compact, cx);
-        let team_button = self.render_team_button(compact, cx);
+        let preview_button = self.render_preview_suggestion(compact, cx);
+        let more = self.render_more(cx);
         let title = self.render_title(cx);
         let state = self.app.read(cx).state();
         let Some(thread) = state.threads.get(&self.id) else { return div().into_any_element() };
         let project = thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p));
-        let usage = state.usage(self.id);
         let model = ui::model_label(&thread.config, &state.providers);
         let id = self.id;
         let view = cx.entity().downgrade();
@@ -101,6 +107,15 @@ impl ThreadView {
         let path = project.map(|p| p.path.clone());
         let (menu_thread, menu_path, menu_app) = (thread.clone(), path.clone(), self.app.clone());
         let title_menu = cx.entity().downgrade();
+        // A folder without git offers "Create repository" in More; the pill
+        // still shows while git works (the init itself).
+        let ship = self
+            .ship
+            .clone()
+            .filter(|_| project.is_some())
+            .filter(|s| s.stage != ShipStage::NoRepo || crate::forge::activity::get(id, cx).is_some());
+        // With no run target yet, adding one waits in More.
+        let runs = if state.targets_of(id).is_empty() { None } else { crate::project::runs::header_control(&self.app, id, compact, cx) };
         h_flex()
             .id("thread-header")
             .relative()
@@ -138,86 +153,64 @@ impl ThreadView {
                     .child(title)
                     .child(
                         h_flex()
+                            .min_w_0()
                             .gap_1p5()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .when_some(project, |el, p| el.child(p.name.clone()))
+                            .when_some(project, |el, p| el.child(div().min_w_0().truncate().child(p.name.clone())))
                             // A scratch thread has no repository: no branch to show or switch.
                             .when(project.is_some(), |el| {
-                                el.child("·").child(crate::forge::branches::control(
+                                el.child("·").child(div().flex_none().child(crate::forge::branches::control(
                                     &self.app,
                                     id,
                                     crate::project::GitBadge::new(("thread-git", id.0), state.git.get(&WorkspaceRoot::Thread(id)))
                                         .fallback_branch(thread.workspace.branch.clone())
                                         .compact(),
                                     cx,
-                                ))
+                                )))
                             })
                             .when(project.is_none(), |el| el.child(t!("thread_header.scratch")))
-                            .when(!compact, |el| el.child("·").child(model)),
+                            .when(!compact, |el| el.child("·").child(div().min_w_0().truncate().child(model))),
                     )
                     // Right-click on the title area: the thread menu.
                     .context_menu(move |menu, _, cx| thread_menu(&title_menu, &menu_app, menu, &menu_thread, menu_path.clone(), cx)),
             )
-            .when_some(self.ship.clone().filter(|_| project.is_some()), |el, state| {
-                let view = view.clone();
-                el.child(ShipPill::new(("ship-pill", id.0), state).git(id).loading(self.ship_busy).on_action(move |action, window, cx| {
-                    let _ = view.update(cx, |this, cx| this.ship_action(action, window, cx));
-                }))
-            })
-            .child(ui::ContextMeter::new(("header-meter", id.0), usage))
-            .when(!compact && !format::cost(usage.cost_micros).is_empty(), |el| {
-                el.child(div().text_xs().text_color(theme.muted_foreground).child(format::cost(usage.cost_micros)))
-            })
+            // The toolbar: where the work stands and what to do next, then
+            // the tools; the rest waits in More. It never shrinks: the title
+            // truncates first.
             .child(
-                Button::new("find")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Search)
-                    .tooltip_with_action(t!("thread_header.find_in_thread"), &FindInThread, Some("Thread"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
-            )
-            .children(crate::forge::links::button(&self.app, id, cx))
-            .children(crate::files::editor::thread_folder(thread, &state.projects).map(|folder| open_control(id, folder, cx)))
-            .children(crate::project::runs::header_control(&self.app, id, compact, cx))
-            .child(
-                Button::new("toggle-files")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(Lucide::FolderTree))
-                    .selected(self.panels.files.read(cx).is_open())
-                    .tooltip_with_action(t!("thread_header.files"), &crate::files::ToggleFiles, Some("Thread"))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_files(&crate::files::ToggleFiles, window, cx))),
-            )
-            .child(browser_button)
-            .children(team_button)
-            .children(self.render_related(cx))
-            .child(
-                Button::new("toggle-details")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(Lucide::Info))
-                    .selected(self.right.showing(&super::right_panel::Surface::Details))
-                    .tooltip_with_action(t!("thread_header.thread_details"), &super::right_panel::ToggleThreadDetails, Some("Thread"))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_details(&super::right_panel::ToggleThreadDetails, window, cx))),
-            )
-            .child(
-                Button::new("toggle-right-panel")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(Lucide::PanelRight))
-                    .selected(self.right.shown())
-                    .tooltip_with_action(t!("thread_header.right_panel"), &crate::actions::ToggleRightPanel, Some("Thread"))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_right_panel(window, cx))),
-            )
-            .child(
-                Button::new("review")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(Lucide::FileDiff))
-                    .when(!compact, |b| b.label(t!("thread_header.review")))
-                    .tooltip_with_action(t!("thread_header.review_changes"), &crate::actions::ToggleReview, Some("Workspace"))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ThreadViewEvent::Review))),
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .when_some(ship, |el, state| {
+                        let view = view.clone();
+                        el.child(ShipPill::new(("ship-pill", id.0), state).git(id).loading(self.ship_busy).on_action(move |action, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.ship_action(action, window, cx));
+                        }))
+                    })
+                    .children(preview_button)
+                    .children(runs)
+                    .children(crate::forge::links::button(&self.app, id, cx))
+                    .children(crate::files::editor::thread_folder(thread, &state.projects).map(|folder| open_control(id, folder, cx)))
+                    .child(
+                        Button::new("review")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(Lucide::FileDiff))
+                            .when(!compact, |b| b.label(t!("thread_header.review")))
+                            .tooltip_with_action(t!("thread_header.review_changes"), &crate::actions::ToggleReview, Some("Workspace"))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ThreadViewEvent::Review))),
+                    )
+                    .child(more)
+                    .child(
+                        Button::new("toggle-right-panel")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(Lucide::PanelRight))
+                            .selected(self.right.shown())
+                            .tooltip_with_action(t!("thread_header.right_panel"), &crate::actions::ToggleRightPanel, Some("Thread"))
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_right_panel(window, cx))),
+                    ),
             )
             .into_any_element()
     }
@@ -252,25 +245,32 @@ impl ThreadView {
                 }
             }))
             .child(
-                Button::new("thread-title")
-                    .ghost()
-                    .xsmall()
-                    .group("thread-title")
-                    .min_w_0()
-                    .flex_shrink(1.)
-                    .justify_start()
-                    .gap_1()
-                    .ml(px(-4.))
-                    .accessibility_label(format!("Thread actions for {title}"))
-                    .child(div().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(
-                        div()
-                            .flex_none()
-                            .invisible()
-                            .group_hover("thread-title", |s| s.visible())
-                            .child(Icon::new(IconName::ChevronDown).xsmall().text_color(theme.muted_foreground)),
-                    )
-                    .dropdown_menu(move |menu, _, cx| thread_menu(&menu_view, &menu_app, menu, &menu_thread, path.clone(), cx)),
+                // A block that may shrink: the menu's trigger box inside it
+                // takes its width, so a long title truncates here instead of
+                // running under the toolbar (as a flex item the trigger box
+                // would keep the whole title's width as its minimum).
+                div().min_w_0().child(
+                    Button::new("thread-title")
+                        .ghost()
+                        .xsmall()
+                        .group("thread-title")
+                        .min_w_0()
+                        .justify_start()
+                        .gap_1()
+                        // The text, not the button's padding, sits on the
+                        // leading edge of the line below it.
+                        .ml_neg_1()
+                        .accessibility_label(format!("Thread actions for {title}"))
+                        .child(div().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(
+                            div()
+                                .flex_none()
+                                .invisible()
+                                .group_hover("thread-title", |s| s.visible())
+                                .child(Icon::new(IconName::ChevronDown).xsmall().text_color(theme.muted_foreground)),
+                        )
+                        .dropdown_menu(move |menu, _, cx| thread_menu(&menu_view, &menu_app, menu, &menu_thread, path.clone(), cx)),
+                ),
             )
             // Issue and pull request numbers in the title open what they name.
             .children(title_links(display_title(thread), &thread.links).into_iter().map(|link| {
@@ -294,134 +294,180 @@ impl ThreadView {
             .into_any_element()
     }
 
-    /// The related threads control: the thread's parent, forks, the threads
-    /// it started, its side chats and subagents, with how many run.
-    fn render_related(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// More: the header's less frequent commands, each with its shortcut,
+    /// the panels it toggles checked. Find, the files, the preview browser
+    /// and the details; the related threads and the team; and the setup a
+    /// project still lacks (a run target, a repository).
+    fn render_more(&self, cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        let state = self.app.read(cx).state();
+        let id = self.id;
+        let project = state.threads.get(&id).and_then(|t| t.project);
+        let files_open = self.panels.files.read(cx).is_open();
+        let browser_open = self.browser_open;
+        let details_open = self.right.showing(&super::right_panel::Surface::Details);
         let related = super::linked::related(self, cx);
-        let subagents: Vec<(ItemId, String, bool)> = self
-            .app
-            .read(cx)
-            .state()
-            .timeline(self.id)
+        let subagents: Vec<(ItemId, String, bool)> = state
+            .timeline(id)
             .map(|t| {
                 t.items()
                     .iter()
                     .filter_map(|i| match &i.body {
-                        ItemBody::Tool(c) if c.kind == ToolKind::Task => {
-                            Some((i.id, if c.title.is_empty() { t!("thread_header.subagent").to_owned() } else { c.title.clone() }, i.status == ItemStatus::Streaming))
-                        }
+                        ItemBody::Tool(c) if c.kind == ToolKind::Task => Some((
+                            i.id,
+                            if c.title.is_empty() { t!("thread_header.subagent").to_owned() } else { c.title.clone() },
+                            i.status == ItemStatus::Streaming,
+                        )),
                         _ => None,
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let count = related.len() + subagents.len();
-        if count == 0 {
-            return None;
-        }
-        let running = related.iter().filter(|r| r.running).count() + subagents.iter().filter(|s| s.2).count();
-        let view = cx.weak_entity();
-        Some(
-            Button::new("related-threads")
-                .ghost()
-                .small()
-                .icon(Icon::new(Lucide::GitFork))
-                .label(if running > 0 { format!("{count} · {running} running") } else { count.to_string() })
-                .tooltip(t!("thread_header.related_threads"))
-                .dropdown_menu(move |menu, _, _| {
-                    let mut menu = menu;
-                    for r in &related {
-                        let (view, id) = (view.clone(), r.thread);
-                        let label = format!("{} · {}{}", r.relation.label(), r.label, if r.running { " (running)" } else { "" });
-                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |this, cx| this.open_linked(id, window, cx));
-                        }));
-                    }
-                    if !subagents.is_empty() && !related.is_empty() {
-                        menu = menu.separator();
-                    }
-                    for (item, title, running) in &subagents {
-                        let (view, item) = (view.clone(), *item);
-                        let label = format!("Subagent · {title}{}", if *running { " (running)" } else { "" });
-                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |this, cx| this.open_subagent(item, window, cx));
-                        }));
-                    }
-                    menu
-                })
-                .into_any_element(),
-        )
-    }
-
-    /// The header's browser control: "Open preview localhost:3000" once the
-    /// agent or the terminal printed an address and the panel is closed;
-    /// otherwise a toggle.
-    fn render_browser_button(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
-        match self.urls.latest().filter(|_| !self.browser_open).cloned() {
-            Some(url) => {
-                let host = orbit_browser::host_label(&url);
-                // No engine embeds a page (Wayland without Chrome): the address opens in the browser.
-                let embeds = orbit_browser::embeds_pages(cx);
-                Button::new("open-preview")
-                    .ghost()
-                    .small()
-                    .icon(if embeds { IconName::Globe } else { IconName::ExternalLink })
-                    .when(!compact, |b| b.label(if embeds { format!("Open preview {host}") } else { format!("Open {host}") }))
-                    .tooltip(if embeds { format!("Show {url} beside the conversation") } else { format!("Open {url} in your browser") })
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_preview(url.clone(), window, cx)))
-                    .into_any_element()
-            }
-            None => Button::new("toggle-browser")
-                .ghost()
-                .small()
-                .icon(IconName::Globe)
-                .selected(self.browser_open)
-                .tooltip_with_action(
-                    if self.browser_open { t!("thread_header.close_preview_browser") } else { t!("thread_header.preview_browser") },
-                    &ToggleBrowser,
-                    Some("Thread"),
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_browser(window, cx)))
-                .into_any_element(),
-        }
-    }
-
-    /// For a team's architect or worker: the notes board and the team page.
-    fn render_team_button(&self, compact: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let state = self.app.read(cx).state();
-        let id = self.id;
-        let team = state.teams.values().find(|t| t.architect == id || t.worker_of(id).is_some())?;
-        let (team_id, notes) = (team.id, team.notes.len());
+        let team = state.teams.values().find(|t| t.architect == id || t.worker_of(id).is_some()).map(|t| (t.id, t.notes.len()));
+        let add_target = project.filter(|_| state.targets_of(id).is_empty());
+        let no_repo = project.is_some() && self.ship.as_ref().is_some_and(|s| s.stage == ShipStage::NoRepo);
         let (app, workspace) = (self.app.clone(), self.workspace.clone());
-        let tooltip = if team.architect == id { t!("thread_header.your_team") } else { t!("thread_header.workers_team") };
+        Button::new("thread-more")
+            .ghost()
+            .small()
+            .icon(IconName::Ellipsis)
+            .tooltip("More")
+            .accessibility_label("More thread commands")
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, window, cx| {
+                let on = |f: fn(&mut ThreadView, &mut Window, &mut Context<ThreadView>)| {
+                    let view = view.clone();
+                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                        let _ = view.update(cx, |this, cx| f(this, window, cx));
+                    }
+                };
+                let mut menu = menu
+                    .item(
+                        PopupMenuItem::new(t!("thread_header.find_in_thread"))
+                            .icon(IconName::Search)
+                            .action(Box::new(FindInThread))
+                            .on_click(on(|this, window, cx| this.open_find(window, cx))),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(t!("thread_header.files"))
+                            .icon(Icon::new(Lucide::FolderTree))
+                            .checked(files_open)
+                            .action(Box::new(crate::files::ToggleFiles))
+                            .on_click(on(|this, window, cx| this.toggle_files(&crate::files::ToggleFiles, window, cx))),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("thread_header.preview_browser"))
+                            .icon(IconName::Globe)
+                            .checked(browser_open)
+                            .action(Box::new(ToggleBrowser))
+                            .on_click(on(|this, window, cx| this.toggle_browser(window, cx))),
+                    )
+                    .item(
+                        PopupMenuItem::new(t!("thread_header.thread_details"))
+                            .icon(Icon::new(Lucide::Info))
+                            .checked(details_open)
+                            .action(Box::new(super::right_panel::ToggleThreadDetails))
+                            .on_click(on(|this, window, cx| this.toggle_details(&super::right_panel::ToggleThreadDetails, window, cx))),
+                    );
+                let count = related.len() + subagents.len();
+                if count > 0 {
+                    let running = related.iter().filter(|r| r.running).count() + subagents.iter().filter(|s| s.2).count();
+                    let label = if running > 0 { format!("Related threads · {running} running") } else { format!("Related threads · {count}") };
+                    let (related, subagents, view) = (related.clone(), subagents.clone(), view.clone());
+                    menu = menu.separator().submenu_with_icon(Some(Icon::new(Lucide::GitFork)), label, window, cx, move |menu, _, _| {
+                        related_menu(menu, &view, &related, &subagents)
+                    });
+                }
+                if let Some((team, notes)) = team {
+                    let (notes_app, workspace) = (app.clone(), workspace.clone());
+                    let notes_label = if notes == 0 {
+                        format!("{}…", t!("thread_header.team_notes"))
+                    } else {
+                        format!("{} ({notes})…", t!("thread_header.team_notes"))
+                    };
+                    menu = menu
+                        .separator()
+                        .item(PopupMenuItem::new(notes_label).icon(Icon::new(Lucide::Layers)).on_click(move |_, window, cx| {
+                            let app = notes_app.clone();
+                            let board = cx.new(|cx| crate::teams::NotesBoard::new(app, team, window, cx));
+                            window.open_sheet_at(gpui_kit::component::Placement::Right, cx, move |sheet, _, _| {
+                                sheet.size(rems(30.)).resizable(true).title(t!("thread_header.team_notes")).child(board.clone())
+                            });
+                        }))
+                        .item(PopupMenuItem::new(t!("thread_header.open_team_page")).on_click(move |_, window, cx| {
+                            crate::teams::open_team(&workspace, team, window, cx);
+                        }));
+                }
+                if add_target.is_some() || no_repo {
+                    menu = menu.separator();
+                }
+                if let Some(project) = add_target {
+                    let app = app.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Add run target…")
+                            .icon(IconName::Plus)
+                            .on_click(move |_, window, cx| crate::project::scripts::open_editor(&app, project, None, window, cx)),
+                    );
+                }
+                if no_repo {
+                    menu = menu.item(
+                        PopupMenuItem::new("Create repository")
+                            .icon(Icon::new(Lucide::GitBranch))
+                            .on_click(on(|this, window, cx| this.ship_action(ShipAction::Init, window, cx))),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    /// "Open preview localhost:3000": once the agent or the terminal printed
+    /// an address and the preview is closed, the one step that shows it.
+    /// The preview browser's own toggle is in More.
+    fn render_preview_suggestion(&self, compact: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let url = self.urls.latest().filter(|_| !self.browser_open).cloned()?;
+        let host = orbit_browser::host_label(&url);
+        // No engine embeds a page (Wayland without Chrome): the address opens in the browser.
+        let embeds = orbit_browser::embeds_pages(cx);
         Some(
-            Button::new("team")
+            Button::new("open-preview")
                 .ghost()
                 .small()
-                .icon(Icon::new(Lucide::Layers))
-                .when(!compact, |b| b.label(t!("thread_header.team")))
-                .tooltip(tooltip)
-                .dropdown_menu(move |menu, _, _| {
-                    let (app, workspace) = (app.clone(), workspace.clone());
-                    let notes_label = if notes == 0 {
-                        t!("thread_header.notes_board").to_string()
-                    } else {
-                        i18n::fill(t!("thread_header.notes_board_count"), &[("count", &notes.to_string())])
-                    };
-                    menu.item(PopupMenuItem::new(notes_label).on_click(move |_, window, cx| {
-                        let app = app.clone();
-                        let board = cx.new(|cx| crate::teams::NotesBoard::new(app, team_id, window, cx));
-                        window.open_sheet_at(gpui_kit::component::Placement::Right, cx, move |sheet, _, _| {
-                            sheet.size(rems(30.)).resizable(true).title(t!("thread_header.team_notes")).child(board.clone())
-                        });
-                    }))
-                    .item(PopupMenuItem::new(t!("thread_header.open_team_page")).on_click(move |_, window, cx| {
-                        crate::teams::open_team(&workspace, team_id, window, cx);
-                    }))
-                })
+                .icon(if embeds { IconName::Globe } else { IconName::ExternalLink })
+                .when(!compact, |b| b.label(if embeds { format!("Open preview {host}") } else { format!("Open {host}") }))
+                .tooltip(if embeds { format!("Show {url} beside the conversation") } else { format!("Open {url} in your browser") })
+                .on_click(cx.listener(move |this, _, window, cx| this.open_preview(url.clone(), window, cx)))
                 .into_any_element(),
         )
     }
+}
+
+/// The related threads, in More: the parent, forks, threads started here
+/// and side chats, then the subagents, each opening where it lives.
+fn related_menu(
+    mut menu: PopupMenu,
+    view: &WeakEntity<ThreadView>,
+    related: &[super::linked::Related],
+    subagents: &[(ItemId, String, bool)],
+) -> PopupMenu {
+    for r in related {
+        let (view, id) = (view.clone(), r.thread);
+        let label = format!("{} · {}{}", r.relation.label(), r.label, if r.running { " (running)" } else { "" });
+        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            let _ = view.update(cx, |this, cx| this.open_linked(id, window, cx));
+        }));
+    }
+    if !subagents.is_empty() && !related.is_empty() {
+        menu = menu.separator();
+    }
+    for (item, title, running) in subagents {
+        let (view, item) = (view.clone(), *item);
+        let label = format!("Subagent · {title}{}", if *running { " (running)" } else { "" });
+        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            let _ = view.update(cx, |this, cx| this.open_subagent(item, window, cx));
+        }));
+    }
+    menu
 }
 
 /// Open in the editor: the button opens the thread's folder in the one in
