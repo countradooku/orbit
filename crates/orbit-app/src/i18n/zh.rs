@@ -140,7 +140,8 @@ pub const TABLE: &[(&str, &str)] = &[
     ("sidebar.bulk.archive", "归档"),
     ("sidebar.bulk.delete", "删除…"),
     // The composer
-    ("composer.placeholder", "描述一个改动、修复或问题  ·  @ 文件  ·  # 拉取请求  ·  $ 技能  ·  / 命令"),
+    ("composer.placeholder", "描述一个改动、修复或问题"),
+    ("composer.trigger_hint", "@ 文件 · # 拉取请求 · $ 技能 · / 命令"),
     ("composer.suggestion", "{suggestion}   ·  按 Tab 使用"),
     ("composer.send", "发送"),
     ("composer.queue_message", "加入队列"),

@@ -89,6 +89,12 @@ const DRAFT_KEYS: &str = "Composer && draft";
 const MIN_ROWS: usize = 2;
 const MAX_ROWS: usize = 15;
 
+/// A corner radius past half of any button's side: an intentional circle
+/// (Send, Stop, a tile's Remove), read from the theme's `full` tier.
+fn pill(cx: &App) -> ButtonRounded {
+    ButtonRounded::Size(cx.theme().radius_tokens().full)
+}
+
 pub enum ComposerEvent {
     /// `background`: Home only, start the thread without opening it and
     /// keep a fresh draft with the same workspace choices.
@@ -408,6 +414,8 @@ impl Composer {
             TextareaState::new(window, cx)
                 .auto_grow(MIN_ROWS, MAX_ROWS)
                 .submit_on_enter(enter_sends)
+                // One sentence; the triggers show beside Send while the box
+                // has focus and is empty (`composer.trigger_hint`).
                 .placeholder(suggest::placeholder())
         });
         let input_sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -1482,7 +1490,7 @@ impl Composer {
             return Some(format!("{} characters over the limit", group_digits((self.chars - MAX_MESSAGE_CHARS) as u64)));
         }
         if self.attachments.len() > MAX_ATTACHMENTS {
-            return Some(format!("Up to {MAX_ATTACHMENTS} attachments"));
+            return Some(format!("Remove some attachments: a message carries up to {MAX_ATTACHMENTS}."));
         }
         None
     }
@@ -1729,7 +1737,8 @@ impl Composer {
             .px_2()
             .py_1()
             .gap_2()
-            .rounded(theme.radius)
+            // Concentric with the list's floating corners, one step in.
+            .rounded(theme.radius_lg)
             .text_sm()
             .cursor_default()
             .when(selected, |el| el.bg(theme.accent).text_color(theme.accent_foreground))
@@ -1827,7 +1836,12 @@ impl Composer {
         Some(
             Toggle::new("plan-mode")
                 .small()
-                .icon(Icon::new(Lucide::ListTodo))
+                // The kit's small toggle has no gap between icon and label
+                // and a tighter inset than a small button: give it the
+                // button's, so Plan and Race beside it read as one set.
+                .px_2()
+                .gap_1()
+                .icon(Icon::new(Lucide::ListTodo).small())
                 .label(t!("composer.plan"))
                 .tooltip(t!("composer.plan.tooltip"))
                 .checked(planning)
@@ -1841,27 +1855,44 @@ impl Composer {
 
     /// Workspace, branch and access: chosen once, read often. They sit
     /// under the box, quiet, out of the way of writing.
+    ///
+    /// The row shares the box's spines: its padding is the box's, plus a
+    /// transparent hairline where the box draws its border, and every item
+    /// has an extra-small button's frame (static labels included), pulled
+    /// out by that frame's inset. So the first icon sits under the text of
+    /// the box and the access label ends over Send's edge, on Home (a
+    /// workspace menu) and in a thread (plain labels) alike.
     fn render_context_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        // A static label in a button's frame, so it lines up with one.
+        let label = |icon: Icon, text: String| h_flex().h_5().px_1().gap_1().child(icon.xsmall()).child(text);
         h_flex()
-            .px_1()
-            .pt_1p5()
-            .gap_1()
+            .px_3()
+            .border_x_1()
+            .border_color(transparent_black())
+            .pt_2()
             .text_xs()
             .text_color(theme.muted_foreground)
-            .map(|el| match (self.workspace_picker.clone(), self.context.clone()) {
-                (Some(picker), _) => el.child(picker),
-                (None, Some(label)) => {
-                    el.child(h_flex().gap_1().px_1p5().child(Icon::new(IconName::Folder).xsmall()).child(label))
-                }
-                (None, None) => el,
-            })
-            .when_some(self.branch.clone(), |el, branch| {
-                el.child(h_flex().gap_1().px_1p5().child(Icon::new(Lucide::GitBranch).xsmall()).child(branch))
-            })
-            .child(div().flex_1())
-            .when_some(self.usage, |el, usage| el.child(ui::ContextMeter::new("composer-meter", usage)))
-            .child(self.render_access(cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .mx_neg_1()
+                    .gap_2()
+                    .map(|el| match (self.workspace_picker.clone(), self.context.clone()) {
+                        (Some(picker), _) => el.child(picker),
+                        (None, Some(text)) => el.child(label(Icon::new(IconName::Folder), text)),
+                        (None, None) => el,
+                    })
+                    .when_some(self.branch.clone(), |el, branch| el.child(label(Icon::new(Lucide::GitBranch), branch)))
+                    .child(div().flex_1())
+                    // The ring appears once the agent has reported a context
+                    // size; before the first reply it would be an empty dash.
+                    .when_some(self.usage.filter(|u| u.context_fill().is_some()), |el, usage| {
+                        el.child(ui::ContextMeter::new("composer-meter", usage))
+                    })
+                    .child(self.render_access(cx)),
+            )
     }
 
     /// Takes an attachment off the draft.
@@ -2040,7 +2071,7 @@ impl Composer {
             .into_any_element()
     }
 
-    fn render_status(&self, blocker: Option<&str>, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_status(&self, blocker: Option<&str>, focused: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme().clone();
         let has_content = self.has_text || !self.attachments.is_empty();
         let agent_banner = banner::trouble_for(&self.app.read(cx).state().providers, &self.config).is_some();
@@ -2060,7 +2091,9 @@ impl Composer {
                 let (verb, other) = follow_up_verbs(cx);
                 (format!("{send_key} {verb} · {alternate_key} {other}").into(), false)
             }
-            _ if self.running => ("Working…".into(), false),
+            // A running turn already shows in the timeline and by Stop; an
+            // empty, focused box says what it can complete instead.
+            _ if focused && !has_content && self.pending.is_empty() => (t!("composer.trigger_hint").into(), false),
             _ if self.chars > MAX_MESSAGE_CHARS * 9 / 10 => (
                 format!("{} / {}", group_digits(self.chars as u64), group_digits(MAX_MESSAGE_CHARS as u64)).into(),
                 false,
@@ -2082,11 +2115,9 @@ impl Composer {
     }
 }
 
-/// The side of an image tile in the attachment strip.
-const TILE: Pixels = px(64.);
-
-/// A picture in the attachment strip: a 64px tile, Remove in its corner,
-/// and a click that shows the picture whole.
+/// A picture in the attachment strip: a square tile on the rem scale (it
+/// grows with zoom, as the chips beside it do), Remove in its corner, and
+/// a click that shows the picture whole.
 fn image_tile(
     hash: &str,
     name: &str,
@@ -2102,7 +2133,7 @@ fn image_tile(
         .id(SharedString::from(format!("att-tile-{hash}")))
         .relative()
         .flex_none()
-        .size(TILE)
+        .size_16()
         .rounded(theme.radius_lg)
         .overflow_hidden()
         .border_1()
@@ -2131,7 +2162,7 @@ fn image_tile(
                 Button::new(SharedString::from(format!("att-remove-{hash}")))
                     .xsmall()
                     .icon(IconName::Close)
-                    .rounded(ButtonRounded::Size(px(999.)))
+                    .rounded(ButtonRounded::Size(theme.radius_tokens().full))
                     .tooltip(t!("composer.remove"))
                     .accessibility_label(format!("Remove {name}"))
                     // Removing is not zooming: the tile keeps the click.
@@ -2230,9 +2261,11 @@ impl Render for Composer {
             .drag_over::<DraggedThread>(|style, _, _, cx| style.border_color(cx.theme().drag_border).bg(cx.theme().drop_target))
             .on_drop(cx.listener(|this, dragged: &DraggedThread, window, cx| this.drop_thread(dragged, window, cx)))
             .bg(theme.popover)
-            .pt_4()
-            .px_4()
-            .pb_2()
+            // One inset on every side, so Send sits evenly in the bottom
+            // corner and the text's spine is the same at top and side. The
+            // row under the box and the banners above it start at the same
+            // inset (`p_3`/`px_3`/`pl_3`): change them together.
+            .p_3()
             .children(self.render_attachments(cx))
             .children(self.render_citation_edit(cx))
             .children(crate::voice::pill_for(self.input.entity_id(), cx))
@@ -2265,8 +2298,12 @@ impl Render for Composer {
             .child(
                 h_flex()
                     .mt_2()
-                    // Ghost buttons line their icons up with the text.
-                    .ml(px(-6.))
+                    // Optical alignment: the paperclip's stroke, not its
+                    // button's frame, sits on the text's leading edge. A
+                    // small icon button insets its glyph by about 0.31rem,
+                    // and the glyph's own margin adds the rest; on the rem
+                    // scale so it holds at every zoom.
+                    .ml(-rems(0.375))
                     .gap_1()
                     .child(
                         Button::new("attach")
@@ -2297,7 +2334,7 @@ impl Render for Composer {
                     .children(self.render_stash_button(cx))
                     .children(self.race.clone())
                     .child(div().flex_1())
-                    .children(self.render_status(blocker.as_deref(), cx))
+                    .children(self.render_status(blocker.as_deref(), composer_focused, cx))
                     .child(pill)
                     .child(self.render_mic(cx))
                     .child(self.render_send(blocker.as_deref(), window, cx)),

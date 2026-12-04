@@ -1,11 +1,16 @@
-//! Banners attached to the composer's top edge: one surface each, tucked
-//! under whatever sits below it (the next banner, or the composer), so a
-//! stack reads as tabs behind the box you type in. Each fades in over
-//! 150 ms when it appears (drawn still with motion reduced).
+//! Banners above the composer: one surface each, the composer's width and
+//! corner radius, stacked with the same gap as the queue above them, so
+//! nothing is drawn under anything else. Each fades in over 150 ms when it
+//! appears (drawn still with motion reduced).
 //!
 //! The thread's own banners (a failed turn, a usage limit, Stop that did
 //! not take, a changed branch) and the composer's (the agent cannot run,
 //! usage running out) use the same [`Banner`], so they stack as one.
+//!
+//! A banner is quiet: the window's floating surface and hairline, with the
+//! banner's color on its icon only, so a stack of two does not read as a
+//! wall of tinted boxes. Severity is carried by the icon's shape and color
+//! together, never by color alone.
 //!
 //! The composer's banners:
 //! * **The agent cannot run** (not installed, signed out, broken): what is
@@ -36,8 +41,6 @@ use orbit_proto::*;
 use super::Composer;
 use crate::assets::Lucide;
 
-/// How far a banner tucks under what follows it.
-const TUCK: Pixels = px(16.);
 /// How long a banner takes to fade in.
 const FADE: Duration = Duration::from_millis(150);
 
@@ -86,25 +89,23 @@ impl RenderOnce for Banner {
         let radius = crate::theme::radius_float(cx);
         let color = self.color;
         let fade_id = ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "fade".into());
-        // The surface: the popover color under a tint of the banner's own,
-        // rounded on top only; its bottom runs on under the next surface.
+        // The composer's silhouette (width, radius, hairline, surface), so a
+        // banner reads as part of the same stack. The leading inset matches
+        // the composer's text, so the icon sits on its spine.
         let surface = div()
             .id(self.id)
-            .mx_3()
-            .mb(-TUCK)
-            .rounded_t(radius)
+            .w_full()
+            .mb_2()
+            .rounded(radius)
             .border_1()
-            .border_color(color.opacity(0.4))
+            .border_color(theme.border)
             .bg(theme.popover)
             .child(
                 h_flex()
-                    .rounded_t(radius)
-                    .bg(color.opacity(0.08))
                     .pl_3()
-                    .pr_2()
-                    .pt_2()
-                    .pb(TUCK + px(8.))
-                    .gap_2p5()
+                    .pr_1()
+                    .py_2()
+                    .gap_2()
                     .items_start()
                     // In a narrow composer (beside the preview or the
                     // files) the actions wrap under the text instead of
@@ -115,6 +116,7 @@ impl RenderOnce for Banner {
                         v_flex()
                             .flex_1()
                             .min_w(rems(12.))
+                            .py_0p5()
                             .gap_0p5()
                             .child(div().text_sm().font_weight(FontWeight::MEDIUM).line_clamp(2).child(self.title))
                             .when_some(self.detail, |el, detail| {
@@ -563,7 +565,7 @@ impl Composer {
         let (title, detail, color) = match &trouble {
             AgentTrouble::Missing => (
                 format!("{name} isn’t on this computer"),
-                "Orbit didn’t find it when it looked. Install it and check again, or pick another agent.".to_owned(),
+                "Install it, then check again, or pick another agent.".to_owned(),
                 theme.warning,
             ),
             AgentTrouble::NotInstalled => (
@@ -588,13 +590,13 @@ impl Composer {
         let other = Button::new("agent-other")
             .small()
             .ghost()
-            .label("Pick another agent")
+            .label("Pick another agent…")
             .on_click(cx.listener(|this, _, window, cx| this.open_model_picker(window, cx)));
         let settings = Button::new("agent-settings")
             .small()
             .ghost()
-            .label("Settings")
-            .tooltip("Open Settings; its Agents page says where Orbit looks for it, and with what environment")
+            .label("Settings…")
+            .tooltip("Settings › Agents says where Orbit looks for it, and with what environment")
             .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenSettings), cx));
         let key = format!("agent-banner-{}-{:?}", self.config.instance_id(), trouble);
         Some(
@@ -633,17 +635,14 @@ impl Composer {
         };
         let resets = (window.window.resets_ms > 0)
             .then(|| format!("resets {}", crate::format::timestamp(window.window.resets_ms, now)));
-        // The account names a person: shown on request, like T3's.
+        // The account names a person: shown on request, like T3's. Hidden,
+        // it is left out rather than named as hidden; Show account says so.
         let who = match (&provider.account, self.account_revealed) {
-            (Some(account), true) => account.clone(),
-            (Some(_), false) => "account hidden".to_owned(),
-            (None, _) => account.name.clone(),
+            (Some(account), true) => Some(account.clone()),
+            (Some(_), false) => None,
+            (None, _) => Some(account.name.clone()).filter(|n| !n.is_empty()),
         };
-        let plan = account.plan.as_ref().map(|p| format!(" · {p}")).unwrap_or_default();
-        let detail = match resets {
-            Some(resets) => format!("{who}{plan} · {resets}"),
-            None => format!("{who}{plan}"),
-        };
+        let detail = usage_detail(who, account.plan.clone(), resets);
         let reveal = (provider.account.is_some()).then(|| {
             Button::new("usage-reveal")
                 .small()
@@ -694,11 +693,27 @@ impl Composer {
     }
 }
 
+/// The usage banner's detail line: whose account, its plan, when it
+/// resets; what is hidden or unknown is left out. A line that starts with
+/// the reset reads as a sentence.
+fn usage_detail(who: Option<String>, plan: Option<String>, resets: Option<String>) -> String {
+    let starts_with_reset = who.is_none() && plan.is_none();
+    let line = [who, plan, resets].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    if !starts_with_reset {
+        return line;
+    }
+    let mut chars = line.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => line,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use orbit_proto::*;
 
-    use super::{AgentTrouble, agent_trouble, balanced_behind, goal_presentation, retry_request, trouble_for, usage_warning};
+    use super::{AgentTrouble, agent_trouble, balanced_behind, goal_presentation, retry_request, trouble_for, usage_detail, usage_warning};
 
     #[test]
     fn a_goal_says_where_it_stands_and_what_it_used() {
@@ -743,6 +758,15 @@ mod tests {
         assert_eq!(super::stale_session(&short, IdleCompaction::OnReturn, 1_000 + 2 * hour), None);
         assert_eq!(super::group_thousands(1_234_567), "1,234,567");
         assert_eq!(super::group_thousands(999), "999");
+    }
+
+    #[test]
+    fn the_usage_detail_leaves_out_what_is_hidden_or_unknown() {
+        let s = |v: &str| Some(v.to_owned());
+        assert_eq!(usage_detail(s("ada@example.com"), s("Max"), s("resets in 2 h")), "ada@example.com · Max · resets in 2 h");
+        assert_eq!(usage_detail(None, s("Max"), s("resets in 2 h")), "Max · resets in 2 h");
+        assert_eq!(usage_detail(None, None, s("resets in 2 h")), "Resets in 2 h");
+        assert_eq!(usage_detail(None, None, None), "");
     }
 
     #[test]

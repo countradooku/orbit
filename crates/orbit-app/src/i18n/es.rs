@@ -138,7 +138,8 @@ pub const TABLE: &[(&str, &str)] = &[
     ("sidebar.bulk.archive", "Archivar"),
     ("sidebar.bulk.delete", "Eliminar…"),
     // The composer
-    ("composer.placeholder", "Describe un cambio, una corrección o una pregunta  ·  @ archivos  ·  # pull requests  ·  $ skills  ·  / comandos"),
+    ("composer.placeholder", "Describe un cambio, una corrección o una pregunta"),
+    ("composer.trigger_hint", "@ archivos · # pull requests · $ skills · / comandos"),
     ("composer.suggestion", "{suggestion}   ·  Tab para usarlo"),
     ("composer.send", "Enviar"),
     ("composer.queue_message", "Poner en cola"),

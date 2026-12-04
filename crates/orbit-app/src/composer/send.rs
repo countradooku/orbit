@@ -12,7 +12,7 @@
 //! * **Stop** is red, says "Stopping…" until the turn ends, and stays next to
 //!   Send while you type.
 
-use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Icon, IconName, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -210,14 +210,12 @@ impl Composer {
                 let other = if action == Primary::Queue { "steer" } else { "queue" };
                 format!("{} ({send_key}) · {m}+click or {alternate_key} to {other}", action.label())
             }
-            Primary::Send if situation.draft => {
-                format!("Send ({send_key}) · {m}+click to start it in the background · right-click to change the send key")
-            }
-            Primary::Send => {
-                format!("Send ({send_key}) · {m}+Alt+Enter sends and starts a new thread · right-click to change the send key")
-            }
+            // The send key's quick switch (right-click) is a shortcut to
+            // Settings › Composer, so the tooltip leaves it out.
+            Primary::Send if situation.draft => format!("Send ({send_key}) · {m}+click starts it in the background"),
+            Primary::Send => format!("Send ({send_key}) · {m}+Alt+Enter sends and starts a new thread"),
             Primary::Background => format!("{} and keep a fresh draft here", action.label()),
-            Primary::Resume => "Resume: send the messages held after Stop, in order".to_owned(),
+            Primary::Resume => "Send the messages held after Stop, in order".to_owned(),
             Primary::Deny => format!("{} ({send_key}): the agent reads why and carries on", action.label()),
             Primary::SaveEdit => format!("{} (Enter)", action.label()),
         }
@@ -247,7 +245,7 @@ impl Composer {
                 // Loading is as inert as disabled but keeps the red, so a
                 // pending stop still reads as Stop.
                 .loading(stopping)
-                .rounded(ButtonRounded::Size(px(999.)))
+                .rounded(super::pill(cx))
                 .map(|b| {
                     if stopping {
                         b.label(t!("composer.stopping"))
@@ -278,7 +276,7 @@ impl Composer {
                     Button::new("send")
                         .primary()
                         .icon(action.icon())
-                        .rounded(ButtonRounded::Size(px(999.)))
+                        .rounded(super::pill(cx))
                         .tooltip(tooltip)
                         .accessibility_label(action.label())
                         .disabled(!enabled)

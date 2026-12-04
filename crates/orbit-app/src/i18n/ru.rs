@@ -143,7 +143,8 @@ pub const TABLE: &[(&str, &str)] = &[
     ("sidebar.bulk.archive", "В архив"),
     ("sidebar.bulk.delete", "Удалить…"),
     // The composer
-    ("composer.placeholder", "Опишите изменение, исправление или вопрос  ·  @ файлы  ·  # пул-реквесты  ·  $ навыки  ·  / команды"),
+    ("composer.placeholder", "Опишите изменение, исправление или вопрос"),
+    ("composer.trigger_hint", "@ файлы · # пул-реквесты · $ навыки · / команды"),
     ("composer.suggestion", "{suggestion}   ·  Tab, чтобы использовать"),
     ("composer.send", "Отправить"),
     ("composer.queue_message", "Поставить в очередь"),

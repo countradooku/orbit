@@ -139,7 +139,8 @@ pub const TABLE: &[(&str, &str)] = &[
     ("sidebar.bulk.archive", "보관"),
     ("sidebar.bulk.delete", "삭제…"),
     // The composer
-    ("composer.placeholder", "변경, 수정 또는 질문을 적어 주세요  ·  @ 파일  ·  # 풀 리퀘스트  ·  $ 스킬  ·  / 명령"),
+    ("composer.placeholder", "변경, 수정 또는 질문을 적어 주세요"),
+    ("composer.trigger_hint", "@ 파일 · # 풀 리퀘스트 · $ 스킬 · / 명령"),
     ("composer.suggestion", "{suggestion}   ·  Tab으로 사용"),
     ("composer.send", "보내기"),
     ("composer.queue_message", "대기열에 추가"),
