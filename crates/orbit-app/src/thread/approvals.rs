@@ -235,20 +235,20 @@ pub(crate) fn render(
         }
     };
     if let Some(decision) = resolution {
-        // Closed without an answer is neither a yes nor a no.
-        let icon = if decision.unanswered_reason().is_some() {
-            IconName::Minus
-        } else if matches!(decision.kind(request), ChoiceKind::Deny | ChoiceKind::Cancel) {
-            IconName::Close
-        } else {
-            IconName::Check
+        // One line in the activity's style: the icon names what was asked,
+        // the label says how it ended.
+        let icon = match &request.kind {
+            RequestKind::Command { .. } => Icon::new(Lucide::Terminal),
+            RequestKind::FileChange { .. } => Icon::new(Lucide::FilePen),
+            _ => Icon::new(Lucide::Wrench),
         };
+        let denied = decision.unanswered_reason().is_none() && matches!(decision.kind(request), ChoiceKind::Deny | ChoiceKind::Cancel);
         return h_flex()
-            .mt_1()
+            .min_h_6()
             .gap_1p5()
-            .text_xs()
+            .text_sm()
             .text_color(theme.muted_foreground)
-            .child(Icon::new(icon).xsmall())
+            .child(icon.xsmall().when(denied, |icon| icon.text_color(theme.danger)))
             .child(div().flex_none().child(resolution_label(request, decision)))
             .child("·")
             .child(div().min_w_0().truncate().child(title))
@@ -349,11 +349,11 @@ fn render_question(
     };
     let pending = answer.is_none();
     v_flex()
-        .mt_2()
         .gap_0p5()
-        .text_xs()
+        .text_sm()
         .child(
             h_flex()
+                .min_h_6()
                 .gap_1p5()
                 .text_color(if pending { theme.warning } else { theme.muted_foreground })
                 .child(Icon::new(Lucide::MessageSquare).xsmall())
@@ -475,7 +475,6 @@ fn render_plan(
     if let Some(decision) = resolution {
         let outcome = plan_outcome(request, decision);
         return v_flex()
-            .mt_2()
             .gap_1()
             .child(
                 h_flex()
@@ -484,8 +483,9 @@ fn render_plan(
                         h_flex()
                             .id(("plan-line", id.0))
                             .min_w_0()
+                            .min_h_6()
                             .gap_1p5()
-                            .text_xs()
+                            .text_sm()
                             .text_color(theme.muted_foreground)
                             .cursor_default()
                             .hover(|s| s.text_color(theme.foreground))

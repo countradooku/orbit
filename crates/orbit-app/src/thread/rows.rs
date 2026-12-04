@@ -642,17 +642,18 @@ pub fn render_row(view: &Entity<ThreadView>, row: &Row, window: &mut Window, cx:
                 NoticeLevel::Error => (Icon::new(IconName::CircleAlert), theme.danger),
             };
             let hits = this.hits(item.id, Part::Body);
+            // Only an error gets a fill, and with it an inset; the others
+            // keep their icon on the column's edge like the activity rows.
             h_flex()
                 .mt_2()
-                .gap_2()
-                .px_3()
-                .py_2()
+                .gap_1p5()
+                .py_1()
                 .items_start()
                 .rounded(theme.radius)
-                .when(*level == NoticeLevel::Error, |el| el.bg(theme.danger.opacity(0.08)))
+                .when(*level == NoticeLevel::Error, |el| el.px_3().py_2().bg(theme.danger.opacity(0.08)))
                 .text_sm()
                 .text_color(color)
-                .child(div().pt_0p5().child(icon.small()))
+                .child(div().h(rems(1.25)).flex().items_center().child(icon.xsmall()))
                 .child(div().flex_1().min_w_0().child(marked(text.clone().into(), &hits, &theme)))
                 .into_any_element()
         }
