@@ -220,6 +220,38 @@ pub fn render_pull_requests(view: &mut ForgeView, window: &mut Window, cx: &mut 
             )
             .into_any_element()
         }
+        (Some(_), _) if shown.is_empty() && view.url_target.is_some() => ui::empty_state(
+            Icon::new(Lucide::GitPullRequest),
+            format!("#{} isn’t in this list", view.url_target.unwrap_or_default()),
+            "It’s open on the right. Clear the search to see the list again.",
+            Some(
+                Button::new("forge-url-target-clear")
+                    .outline()
+                    .label("Clear search")
+                    .on_click(cx.listener(|this, _, window, cx| this.clear_pr_filters(window, cx)))
+                    .into_any_element(),
+            ),
+            cx,
+        )
+        .into_any_element(),
+        (Some(list), _) if shown.is_empty() && let Some(number) = view.pr_search.number() => ui::empty_state(
+            Icon::new(Lucide::ListFilter),
+            format!("None of {} match", list.items.len()),
+            format!("#{number} may be further down, or in another state."),
+            Some(
+                Button::new("forge-open-number")
+                    .outline()
+                    .label(format!("Open #{number}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.url_target = Some(number);
+                        this.select_pr(number, cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ),
+            cx,
+        )
+        .into_any_element(),
         (Some(list), _) if shown.is_empty() => ui::empty_state(
             Icon::new(Lucide::ListFilter),
             format!("None of {} match", list.items.len()),

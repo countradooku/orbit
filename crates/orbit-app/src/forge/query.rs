@@ -74,6 +74,17 @@ impl PrQuery {
         *self == PrQuery::default()
     }
 
+    /// The search is only a number (`67611` or `#67611`): a pull request to
+    /// open even when the fetched page doesn't hold it.
+    pub fn number(&self) -> Option<u64> {
+        let [word] = self.words.as_slice() else { return None };
+        let rest = PrQuery { words: Vec::new(), ..self.clone() };
+        if !rest.is_empty() {
+            return None;
+        }
+        word.strip_prefix('#').unwrap_or(word).parse().ok().filter(|n| *n > 0)
+    }
+
     /// The pull request passes the Filters menu and this search together.
     /// A typed qualifier outranks the menu's value for the same condition
     /// (draft, review, checks, author), but labels from both apply: a label
@@ -207,5 +218,15 @@ mod tests {
         assert!(PrQuery::parse("#4", "").shows(&Refine::default(), &alice));
         assert!(PrQuery::parse("TOPIC-4 change", "").shows(&Refine::default(), &alice));
         assert!(!PrQuery::parse("other", "").shows(&Refine::default(), &alice));
+    }
+
+    #[test]
+    fn a_bare_number_names_a_pull_request_to_open() {
+        assert_eq!(PrQuery::parse("67611", "").number(), Some(67611));
+        assert_eq!(PrQuery::parse("#42", "").number(), Some(42));
+        assert_eq!(PrQuery::parse("42 fix", "").number(), None);
+        assert_eq!(PrQuery::parse("label:bug 42", "").number(), None);
+        assert_eq!(PrQuery::parse("fix", "").number(), None);
+        assert_eq!(PrQuery::parse("#0", "").number(), None);
     }
 }

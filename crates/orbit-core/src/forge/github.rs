@@ -25,6 +25,11 @@ const PR_HEAVY_FIELDS: &str = "number,statusCheckRollup,mergeStateStatus";
 /// How many of the newest pull requests get checks and mergeability when
 /// the whole page couldn't.
 const PR_HEAVY_LIMIT: u32 = 25;
+/// Repositories (as `repo_arg`) whose full list GitHub's gateway gave up
+/// on this run: later lists skip straight to the light read instead of
+/// waiting out the failure again.
+static TOO_BUSY: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
 const PR_DETAIL_FIELDS: &str =
     "body,headRefOid,mergeable,autoMergeRequest,reviews,comments,changedFiles,maintainerCanModify,reactionGroups,commits";
 const ISSUE_FIELDS: &str = "number,title,state,author,assignees,labels,url,updatedAt";
@@ -233,9 +238,23 @@ impl ForgeHost for GitHub {
                 }
                 args
             };
-            let mut prs: Vec<PullRequest> = match self.json(list(PR_FIELDS, limit), "pull requests").await {
-                Ok(v) => json::items(&v).iter().map(parse_pr).collect(),
-                Err(err) if gateway_failed(&err) => {
+            let key = self.repo_arg();
+            let known_busy = TOO_BUSY.lock().is_ok_and(|busy| busy.contains(&key));
+            let full = if known_busy {
+                None
+            } else {
+                match self.json(list(PR_FIELDS, limit), "pull requests").await {
+                    Ok(v) => Some(v),
+                    Err(err) if gateway_failed(&err) => None,
+                    Err(err) => return Err(err),
+                }
+            };
+            let mut prs: Vec<PullRequest> = match full {
+                Some(v) => json::items(&v).iter().map(parse_pr).collect(),
+                None => {
+                    if let Ok(mut busy) = TOO_BUSY.lock() {
+                        busy.insert(key);
+                    }
                     // The page without checks, then checks for the newest
                     // ones; a list without them beats no list.
                     let v = self.json(list(PR_LIGHT_FIELDS, limit), "pull requests").await?;
@@ -246,7 +265,6 @@ impl ForgeHost for GitHub {
                     }
                     prs
                 }
-                Err(err) => return Err(err),
             };
             if filter == PrFilter::Closed {
                 // `closed` includes merged ones; those have their own list.

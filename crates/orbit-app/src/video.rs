@@ -872,10 +872,15 @@ impl Render for VideoPlayer {
         };
         let seekable = length.is_some_and(|l| !l.is_zero());
         let focused = self.focus.is_focused(window);
+        // A tall video capped at the height narrows its element: center it
+        // on black across the full width, as any player letterboxes.
         let picture = div()
             .id("video-picture")
             .relative()
             .w_full()
+            .flex()
+            .justify_center()
+            .bg(black())
             .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| {
                 this.focus.focus(window, cx);
