@@ -4,8 +4,11 @@
 //!
 //! `ORBIT_DEBUG_INPUT="wait:2000;click:478,428;wait:600;move:560,490;key:escape;type:hello"`
 //! (`dblclick:x,y` and `rclick:x,y` double-click and right-click,
-//! `mods:ctrl` / `mods:none` hold or release modifiers, and
-//! `hscroll:x,y,dx` swipes sideways by `dx` pixels, as on a trackpad)
+//! `mods:ctrl` / `mods:none` hold or release modifiers,
+//! `scroll:x,y,dy` scrolls the region under `x,y` by `dy` pixels (negative
+//! shows what is further down: `scroll:700,400,-1200` reaches the middle
+//! of a long reply), and `hscroll:x,y,dx` swipes sideways by `dx` pixels,
+//! as on a trackpad)
 //!
 //! Positions are window pixels; each step waits 250 ms after it.
 
@@ -19,10 +22,7 @@ pub fn schedule(window: &mut Window, cx: &mut App) {
         return;
     }
     let Ok(script) = std::env::var("ORBIT_DEBUG_INPUT") else { return };
-    let steps: Vec<(String, String)> = script
-        .split(';')
-        .filter_map(|s| s.trim().split_once(':').map(|(k, v)| (k.to_owned(), v.to_owned())))
-        .collect();
+    let steps = parse(&script);
     window
         .spawn(cx, async move |cx| {
             cx.background_executor().timer(Duration::from_millis(1500)).await;
@@ -37,6 +37,18 @@ pub fn schedule(window: &mut Window, cx: &mut App) {
             }
         })
         .detach();
+}
+
+/// The script's steps: `kind:value` pairs split on `;`.
+fn parse(script: &str) -> Vec<(String, String)> {
+    script.split(';').filter_map(|s| s.trim().split_once(':').map(|(k, v)| (k.trim().to_owned(), v.to_owned()))).collect()
+}
+
+/// `x,y,d`: where a scroll happens and by how many pixels.
+fn scroll_args(value: &str) -> Option<(f32, f32, f32)> {
+    let mut parts = value.split(',').map(|p| p.trim().parse::<f32>().ok());
+    let (x, y, d) = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some((x, y, d))
 }
 
 fn play(kind: &str, value: &str, window: &mut Window, cx: &mut App) {
@@ -76,15 +88,16 @@ fn play(kind: &str, value: &str, window: &mut Window, cx: &mut App) {
                 }
             }
         }
-        // A sideways trackpad swipe: `hscroll:x,y,dx` (negative moves the
+        // A scroll of the region under the pointer: `scroll:x,y,dy` up or
+        // down (negative moves the content up, showing what is below), and
+        // `hscroll:x,y,dx` sideways as a trackpad swipe (negative moves the
         // content left, showing what is to the right).
-        "hscroll" => {
-            let mut parts = value.split(',').map(|p| p.trim().parse::<f32>().ok());
-            if let (Some(Some(x)), Some(Some(y)), Some(Some(dx))) = (parts.next(), parts.next(), parts.next()) {
+        "scroll" | "hscroll" => {
+            if let Some((x, y, d)) = scroll_args(value) {
                 let position = gpui_kit::point(px(x), px(y));
                 window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() }), cx);
-                let delta = ScrollDelta::Pixels(gpui_kit::point(px(dx), px(0.)));
-                window.dispatch_event(PlatformInput::Scroll(ScrollEvent { position, delta, ..Default::default() }), cx);
+                let delta = if kind == "scroll" { gpui_kit::point(px(0.), px(d)) } else { gpui_kit::point(px(d), px(0.)) };
+                window.dispatch_event(PlatformInput::Scroll(ScrollEvent { position, delta: ScrollDelta::Pixels(delta), ..Default::default() }), cx);
             }
         }
         // Modifiers held (`mods:ctrl`) or released (`mods:none`).
@@ -109,4 +122,26 @@ fn play(kind: &str, value: &str, window: &mut Window, cx: &mut App) {
         _ => log::warn!("ORBIT_DEBUG_INPUT: unknown step {kind}"),
     }
     window.refresh();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse, scroll_args};
+
+    #[test]
+    fn a_debug_script_reads_as_steps() {
+        let steps = parse("wait:2000; click:478,428 ;scroll:700,400,-1200;type:a:b;bogus");
+        let pairs: Vec<(&str, &str)> = steps.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        // A step without a colon is skipped; a value keeps its own colons.
+        assert_eq!(pairs, [("wait", "2000"), ("click", "478,428"), ("scroll", "700,400,-1200"), ("type", "a:b")]);
+    }
+
+    #[test]
+    fn a_debug_scroll_step_takes_a_place_and_a_distance() {
+        assert_eq!(scroll_args("700, 400, -1200"), Some((700., 400., -1200.)));
+        assert_eq!(scroll_args("10,20,3.5"), Some((10., 20., 3.5)));
+        assert_eq!(scroll_args("10,20"), None, "no distance");
+        assert_eq!(scroll_args("10,20,x"), None);
+        assert_eq!(scroll_args("10,20,30,40"), None, "one distance only");
+    }
 }
