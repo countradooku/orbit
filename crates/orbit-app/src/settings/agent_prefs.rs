@@ -652,7 +652,7 @@ fn servers_list(app: &Entity<AppState>, scope: Scope, cx: &App) -> AnyElement {
                         .ghost()
                         .xsmall()
                         .icon(Lucide::Pencil)
-                        .tooltip("Edit")
+                        .tooltip("Edit…")
                         .on_click(move |_, window, cx| open_server_dialog(edit_app.clone(), scope, Some(edit_server.clone()), window, cx)),
                 )
                 .child(
@@ -660,7 +660,7 @@ fn servers_list(app: &Entity<AppState>, scope: Scope, cx: &App) -> AnyElement {
                         .ghost()
                         .xsmall()
                         .icon(Lucide::Trash)
-                        .tooltip("Remove")
+                        .tooltip("Remove…")
                         .on_click(move |_, window, cx| confirm_remove_server(remove_app.clone(), scope, remove_name.clone(), window, cx)),
                 )
                 .child(

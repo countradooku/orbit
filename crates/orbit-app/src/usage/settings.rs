@@ -40,7 +40,7 @@ pub fn page(app: &Entity<AppState>, _: &mut App) -> SettingPage {
         ]),
         SettingGroup::new()
             .title("Alerts")
-            .description("Under Notifications › Turn failed, once per window period.")
+            .description("Sent as Turn failed notifications, once per limit window.")
             .items([
                 SettingItem::new(
                     "At 80% of a window",
@@ -93,16 +93,17 @@ pub fn page(app: &Entity<AppState>, _: &mut App) -> SettingPage {
             .description(
                 "Hubs that report other accounts’ limits, such as a CLIProxyAPI hub. Their accounts join the limit rings and the Usage page.",
             )
-            .items([SettingItem::new("Sources", SettingField::render(|_, _, cx| super::sources::list(cx)))
-                .layout(Axis::Vertical)
+            // The section's title names the list; the row repeats nothing.
+            .items([SettingItem::render(|_, _, cx| super::sources::list(cx))
+                .titled("Sources")
                 .keywords(["cliproxy", "cliproxyapi", "hub", "http", "quota", "limits", "external", "source"])]),
         SettingGroup::new()
             .title("Prices")
             .description(
                 "Prices per million tokens that replace what an agent reports. Past turns are repriced too.",
             )
-            .items([SettingItem::new("Model prices", SettingField::render(|_, _, cx| super::prices::list(cx)))
-                .layout(Axis::Vertical)
+            .items([SettingItem::render(|_, _, cx| super::prices::list(cx))
+                .titled("Model prices")
                 .keywords(["price", "cost", "override", "alias", "map to", "model", "dollar"])]),
     ])
 }
