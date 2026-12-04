@@ -416,7 +416,7 @@ impl TeamsPage {
                 .child(ui::empty_state(
                     Icon::new(IconName::Network),
                     "No teams or races yet",
-                    "A race sends one prompt to several agents and shows their work side by side. Teams start from the CLI with `orbit team start`.",
+                    "A race sends one prompt to several agents and shows their work side by side. Teams start from the terminal with orbit team start.",
                     Some(crate::onboarding::teach::action(
                         "teams-set-up-race",
                         Lucide::Columns2,
@@ -528,7 +528,7 @@ impl TeamsPage {
         let section = |label: &'static str, cards: Vec<AnyElement>| {
             v_flex()
                 .gap_2()
-                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(theme.muted_foreground).child(label))
+                .child(ui::section_label(label, cx).px_0().pt_0())
                 .child(div().grid().grid_cols(2).gap_3().children(cards))
         };
         div()

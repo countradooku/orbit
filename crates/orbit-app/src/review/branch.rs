@@ -42,6 +42,11 @@ fn live_status<'a>(app: &'a AppState, thread: &Thread) -> Option<&'a GitSummary>
     })
 }
 
+/// The thread's checkout's live git status, when the engine has sent one.
+pub fn live_git(app: &AppState, thread: ThreadId) -> Option<&GitSummary> {
+    live_status(app, app.state().threads.get(&thread)?)
+}
+
 /// The branch the thread's checkout is on now, else the one it records.
 pub fn current_branch(app: &AppState, thread: ThreadId) -> Option<String> {
     let record = app.state().threads.get(&thread)?;

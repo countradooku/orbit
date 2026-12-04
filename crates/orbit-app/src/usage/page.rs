@@ -11,6 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::BarChart;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -337,8 +338,25 @@ impl UsageView {
         let header = section_title("Tokens and cost", cx);
         let Some(stats) = &self.stats else {
             let body = match &self.error {
-                Some(error) => div().text_sm().text_color(theme.danger).child(error.clone()),
-                None => div().text_sm().text_color(theme.muted_foreground).child("Reading the usage ledger…"),
+                Some(error) => v_flex()
+                    .items_start()
+                    .gap_2()
+                    .text_sm()
+                    .child(div().text_color(theme.danger).child(format!("Couldn’t read the usage history: {error}")))
+                    .child(
+                        Button::new("usage-retry")
+                            .small()
+                            .outline()
+                            .label("Try again")
+                            .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+                    ),
+                // Real waiting, so a spinner rather than trailing dots.
+                None => h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(Spinner::new().xsmall())
+                    .child("Reading the usage history"),
             };
             return v_flex().gap_2().child(header).child(body).into_any_element();
         };

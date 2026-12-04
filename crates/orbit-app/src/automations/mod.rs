@@ -415,7 +415,9 @@ impl AutomationsView {
         h_flex()
             .flex_none()
             .h_11()
-            .px_3()
+            // The icon sits on the list's glyph lane (row inset plus padding).
+            .pl_3p5()
+            .pr_3()
             .gap_2()
             .border_b_1()
             .border_color(theme.border)
@@ -597,7 +599,8 @@ impl AutomationsView {
                     )
                 })
         });
-        let triggers = v_flex().gap_1p5().children(a.spec.triggers.iter().map(|t| {
+        let trigger_label = if a.spec.triggers.len() == 1 { "Trigger" } else { "Triggers" };
+        let triggers = v_flex().gap_1p5().child(ui::section_label(trigger_label, cx).px_0().pt_0()).children(a.spec.triggers.iter().map(|t| {
             let icon = if t.is_schedule() { Icon::new(Lucide::CalendarClock) } else { Icon::new(Lucide::Zap) };
             h_flex()
                 .gap_2()
@@ -614,13 +617,16 @@ impl AutomationsView {
                     v_flex()
                         .gap_1()
                         .child(ui::section_label("Next runs", cx).px_0().pt_0())
+                        // Day, time and distance on three lanes: times are
+                        // right-aligned so their digits line up.
                         .children(upcoming.iter().enumerate().map(|(i, t)| {
                             h_flex()
-                                .gap_2()
+                                .gap_3()
                                 .text_sm()
                                 .when(i > 0, |el| el.text_color(theme.muted_foreground))
-                                .child(div().w(rems(10.)).child(when_text(*t, now)))
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(in_text(*t, now)))
+                                .child(div().w(rems(6.5)).flex_none().child(day_text(*t, now)))
+                                .child(div().w(rems(3.)).flex_none().text_right().child(format::timestamp(*t, *t)))
+                                .child(div().w(rems(3.5)).flex_none().text_right().text_xs().text_color(theme.muted_foreground).child(in_text(*t, now)))
                         })),
                 )
             });
@@ -636,7 +642,6 @@ impl AutomationsView {
                     .border_1()
                     .border_color(theme.border)
                     .text_sm()
-                    .text_color(theme.muted_foreground)
                     .child(a.spec.prompt.clone()),
             );
         v_flex()
@@ -653,14 +658,16 @@ impl AutomationsView {
                     .child(header)
                     .children(note)
                     .child(schedule)
+                    // What it does before what it did: the run history
+                    // grows without end and would push the prompt away.
+                    .child(prompt)
                     .children(webhook)
                     .child(
                         v_flex()
                             .gap_2()
                             .child(h_flex().gap_3().child(ui::section_label("Runs", cx).px_0().pt_0()).child(stats))
                             .child(history::timeline(&runs, cx.weak_entity(), state, cx)),
-                    )
-                    .child(prompt),
+                    ),
             )
             .into_any_element()
     }
@@ -838,15 +845,16 @@ pub fn hook_url(token: &str) -> String {
 /// A future time as a day and a time: `Today 09:00`, `Tomorrow 09:00`,
 /// `Thu 26 Nov 09:00`.
 pub fn when_text(ms: u64, now: u64) -> String {
+    format!("{} {}", day_text(ms, now), format::timestamp(ms, ms))
+}
+
+/// A future day: `Today`, `Tomorrow`, `Thu 26 Nov`.
+fn day_text(ms: u64, now: u64) -> String {
     use chrono::TimeZone as _;
-    let time = format::timestamp(ms, ms);
     match format::local_day(ms) - format::local_day(now) {
-        0 => format!("Today {time}"),
-        1 => format!("Tomorrow {time}"),
-        _ => {
-            let day = chrono::Local.timestamp_millis_opt(ms as i64).single().map(|d| d.format("%a %-d %b").to_string());
-            format!("{} {time}", day.unwrap_or_default())
-        }
+        0 => "Today".into(),
+        1 => "Tomorrow".into(),
+        _ => chrono::Local.timestamp_millis_opt(ms as i64).single().map(|d| d.format("%a %-d %b").to_string()).unwrap_or_default(),
     }
 }
 

@@ -67,7 +67,7 @@ struct LicencesView {
 impl LicencesView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let all = all();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search by crate or licence"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search by crate or license"));
         let sub = cx.subscribe(&search, |this: &mut Self, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.shown = matching(&this.all, &input.read(cx).value());
@@ -137,7 +137,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
     let focus = view.read(cx).search.read(cx).focus_handle(cx);
     crate::ui::open_dialog(window, cx, move |dialog, _, _| {
         dialog
-            .title("Open source licences")
+            .title("Open source licenses")
             .w(px(620.))
             .child(view.clone())
             .footer(h_flex().w_full().justify_end().child(DialogClose::new().child(Button::new("licences-done").primary().small().label("Done"))))

@@ -1,6 +1,6 @@
 //! Projects from a repository: clone one (a URL, `owner/name`, a folder on
 //! the host, or picked from the user's GitHub or GitLab), or create a
-//! private repository on the host and clone it ("Create & Clone"). The
+//! private repository on the host and clone it ("Create and clone"). The
 //! destination is shown in full before anything runs; the machine's base
 //! folder and ghq layout decide it unless the user changes it. The host
 //! clones ([`WorkspaceCommand::Clone`]), so it works on another computer
@@ -267,7 +267,7 @@ impl Render for CloneForm {
             .outline()
             .small()
             .child(Button::new("clone-mode-clone").label("Clone").selected(self.mode == Mode::Clone))
-            .child(Button::new("clone-mode-create").label("Create & Clone").selected(self.mode == Mode::Create))
+            .child(Button::new("clone-mode-create").label("Create and clone").selected(self.mode == Mode::Create))
             .on_click(move |picked: &Vec<usize>, _, cx| {
                 if let Some(&ix) = picked.first() {
                     let _ = this.update(cx, |this, cx| {
@@ -388,7 +388,7 @@ pub fn open_with(app: Entity<AppState>, mode: Mode, source: Option<String>, wind
     crate::ui::open_dialog(window, cx, move |dialog, _, cx| {
         let (submit, app) = (form.clone(), app.clone());
         let valid = form.read(cx).request(cx).is_ok();
-        let label = if form.read(cx).mode == Mode::Create { "Create & Clone" } else { "Clone" };
+        let label = if form.read(cx).mode == Mode::Create { "Create and clone" } else { "Clone" };
         dialog
             .title("Add from a repository")
             .w(px(520.))
@@ -415,7 +415,7 @@ fn run(app: &Entity<AppState>, command: WorkspaceCommand, window: &mut Window, c
     }
 }
 
-/// Create & Clone: one call that creates the repository, clones it and
+/// Create and clone: one call that creates the repository, clones it and
 /// adds it.
 fn create(app: &Entity<AppState>, command: WorkspaceCommand, window: &mut Window, cx: &mut App) {
     let what = match &command {

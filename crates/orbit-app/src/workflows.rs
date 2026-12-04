@@ -461,7 +461,7 @@ impl WorkflowsView {
                 Button::new("workflows-new")
                     .small()
                     .icon(Icon::new(IconName::Plus))
-                    .label("New workflow")
+                    .label("New workflow…")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.filter = Filter::Files;
                         this.open_file(None, window, cx);
