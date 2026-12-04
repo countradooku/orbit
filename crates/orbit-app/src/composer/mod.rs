@@ -81,7 +81,7 @@ const MAX_ROWS: usize = 15;
 const PLACEHOLDER: &str = "Describe a change, a fix or a question";
 /// The completion triggers, shown quietly beside Send while the box has
 /// focus and nothing is typed, instead of crowding the placeholder.
-const TRIGGER_HINT: &str = "@ files and threads  ·  $ skills  ·  / commands";
+const TRIGGER_HINT: &str = "@ files and threads · $ skills · / commands";
 
 /// A corner radius past half of any button's side: an intentional circle
 /// (Send, Stop, a tile's Remove), read from the theme's `full` tier.

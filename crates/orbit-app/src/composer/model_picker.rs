@@ -559,7 +559,7 @@ fn render_menu(
                 .ghost()
                 .xsmall()
                 .icon(Icon::new(Lucide::Star).when(starred, |i| i.text_color(theme.warning)))
-                .tooltip(if starred { "Unstar" } else { "Star: keep it under ★ on the left" })
+                .tooltip(if starred { "Unstar" } else { "Star it to keep it under ★ on the left" })
                 .accessibility_label(if starred { "Unstar this model" } else { "Star this model" })
                 // Starring is not picking: the row under it keeps the click.
                 .on_click(move |_, _, cx| {
