@@ -83,6 +83,14 @@ fn groups() -> Vec<(&'static str, Vec<Row>)> {
             ],
         ),
         (
+            "Fleet",
+            vec![
+                row("Next row", crate::fleet::FleetNext),
+                row("Previous row", crate::fleet::FleetPrevious),
+                row("Open the row’s thread", crate::fleet::FleetOpen),
+            ],
+        ),
+        (
             "Tiles",
             vec![
                 row("Focus the tile to the left", FocusTileLeft),

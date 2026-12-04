@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Writes the open source licences of everything the desktop app is built
+# Writes the open source licenses of everything the desktop app is built
 # from to crates/orbit-app/assets/licenses.tsv, which Settings › About ›
-# Open source licences shows.
+# Open source licenses shows.
 #
 #   scripts/licenses.sh           rewrite the list
 #   scripts/licenses.sh --check   exit 1 if the list is out of date

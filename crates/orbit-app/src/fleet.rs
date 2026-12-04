@@ -125,7 +125,7 @@ fn summary(glyphs: &[Glyph]) -> String {
     if quota > 0 {
         parts.push(format!("{quota} waiting for quota"));
     }
-    let working = count(&[Glyph::SettingUp, Glyph::Working, Glyph::Quiet, Glyph::Unverified]);
+    let working = glyphs.iter().filter(|g| g.is_working()).count();
     if working > 0 {
         parts.push(format!("{working} working"));
     }
@@ -231,10 +231,8 @@ impl FleetView {
                     .child(div().flex_1().min_w_0().truncate().child(display_title(thread).to_owned()))
                     .child(metadata(PROJECT_W).children(project))
                     .child(metadata(AGENT_W).child(ui::model_label(&thread.config, &state.providers)))
-                    // No meter until the first reply says how full it is.
-                    .child(div().flex_none().w(rems(CONTEXT_W)).when(usage.context_fill().is_some(), |el| {
-                        el.child(ui::ContextMeter::new(("fleet-meter", id.0), usage))
-                    }))
+                    // The meter draws nothing until the first reply says how full it is.
+                    .child(div().flex_none().w(rems(CONTEXT_W)).child(ui::ContextMeter::new(("fleet-meter", id.0), usage)))
                     .child(metadata(COST_W).text_right().child(format::cost(usage.cost_micros)))
                     .child(metadata(UPDATED_W).text_right().child(format::relative_time(thread.updated_ms, now)))
                     .into_any_element()

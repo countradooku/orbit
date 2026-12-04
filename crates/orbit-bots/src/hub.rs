@@ -620,6 +620,8 @@ impl Hub {
     fn answered(&mut self, request: RequestId, decision: &Decision) {
         let Some(asked) = self.asked.remove(&request) else { return };
         let outcome = match decision {
+            // Orbit closed it itself (a restart, the agent took it back): nobody denied it.
+            Decision::Deny { .. } if let Some(reason) = decision.unanswered_reason() => reason.summary().to_owned(),
             Decision::Allow => "Approved".to_owned(),
             Decision::AllowForSession => "Approved for this session".to_owned(),
             Decision::Deny { .. } => "Denied".to_owned(),

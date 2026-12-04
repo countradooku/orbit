@@ -754,7 +754,7 @@ fn arrange_button(view: &ForgeView, cx: &mut Context<ForgeView>) -> impl IntoEle
     Button::new("forge-arrange")
         .ghost()
         .xsmall()
-        .icon(Icon::new(Lucide::ArrowUpDown))
+        .icon(Icon::new(Lucide::SlidersHorizontal))
         .selected(changed)
         .tooltip(format!("Sort and group · {}", current.label()))
         .dropdown_menu(move |mut menu, _, _| {

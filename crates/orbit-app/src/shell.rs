@@ -854,6 +854,14 @@ impl Workspace {
                 let inbox = self.inbox.clone();
                 window.defer(cx, move |window, cx| InboxView::focus(&inbox, window, cx));
             }
+            Route::Fleet => {
+                // The board takes the keys (up/down, j/k, enter) without a click first.
+                let fleet = self.fleet.clone();
+                window.defer(cx, move |window, cx| {
+                    let handle = fleet.focus_handle(cx);
+                    handle.focus(window, cx);
+                });
+            }
             _ => {}
         }
         self.route = route;
@@ -1623,6 +1631,7 @@ impl Workspace {
             (Route::Inbox, _) => targets.push(Target::container(Region::Main, self.inbox.focus_handle(cx))),
             (Route::Forge, _) => targets.push(Target::container(Region::Main, self.forge.focus_handle(cx))),
             (Route::Usage, _) => targets.push(Target::container(Region::Main, self.usage.focus_handle(cx))),
+            (Route::Fleet, _) => targets.push(Target::container(Region::Main, self.fleet.focus_handle(cx))),
             _ => {}
         }
         targets

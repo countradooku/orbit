@@ -1,7 +1,7 @@
 //! Automations: agents that start on a schedule or when something happens.
 //!
 //! A master–detail page. The list keeps every automation scannable: its
-//! last run's outcome, when it runs next ("in 3h · weekdays 9:00") and a
+//! last run's outcome, when it runs next ("in 3h · weekdays 09:00") and a
 //! switch to pause it. The detail shows what starts it, the next runs, and
 //! the history of runs, each linked to its thread. With nothing selected the
 //! detail is the recipe gallery; with no automations at all the page
@@ -813,7 +813,7 @@ fn capitalize(text: &str) -> String {
     }
 }
 
-/// A trigger in words: `weekdays 9:00 (Asia/Tokyo)`, `when my review is
+/// A trigger in words: `weekdays 09:00 (Asia/Tokyo)`, `when my review is
 /// requested`, `after “Nightly deps” succeeds`.
 pub fn trigger_text(trigger: &Trigger, state: &ClientState) -> String {
     match trigger {

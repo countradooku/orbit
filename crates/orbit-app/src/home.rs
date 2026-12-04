@@ -460,11 +460,13 @@ impl Render for HomeView {
             }))
             .overflow_y_scroll()
             .items_center()
+            // The padding sits outside the column, so Home's composer is as
+            // wide as the thread's it becomes.
+            .px_4()
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(crate::settings::chat_column(cx))
-                    .px_4()
+                    .max_w(crate::composer::column_max(cx))
                     .pt(relative(0.16))
                     .pb_8()
                     .gap_4()

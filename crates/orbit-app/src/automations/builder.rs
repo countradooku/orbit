@@ -1,5 +1,5 @@
 //! The editor's schedule builder: a few plain choices ("every weekday at
-//! 9:00") that become a recurrence rule, plus cron and rule text for experts.
+//! 09:00") that become a recurrence rule, plus cron and rule text for experts.
 //! Pure, so it is tested without a window.
 
 use orbit_core::automations::schedule::{self, Schedule};
@@ -343,7 +343,7 @@ mod tests {
         // Friday 2026-11-27 12:00 UTC.
         let (_, times, text) = b.preview(1_795_780_800_000, 5).unwrap().unwrap();
         assert_eq!(times.len(), 5);
-        assert_eq!(text, "weekdays 9:00");
+        assert_eq!(text, "weekdays 09:00");
         assert!(times.windows(2).all(|w| w[1] > w[0]));
         assert_eq!((times[1] - times[0]) / 3_600_000, 24, "Monday to Tuesday");
     }

@@ -442,6 +442,12 @@ impl Printer {
             ItemBody::Request(r) => match &r.resolution {
                 Some(decision) => {
                     let what = match decision {
+                        // Orbit closed it itself (a restart, the agent took it back): nobody denied it.
+                        Decision::Deny { .. } if let Some(reason) = decision.unanswered_reason() => {
+                            // Lowercase like the others, but only its first word ("Orbit" stays).
+                            let summary = reason.summary();
+                            summary[..1].to_lowercase() + &summary[1..]
+                        }
                         Decision::Allow => "allowed".to_owned(),
                         Decision::AllowForSession => "allowed for the session".to_owned(),
                         Decision::Deny { feedback } if feedback.is_empty() => "denied".to_owned(),

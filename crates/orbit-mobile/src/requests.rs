@@ -186,6 +186,11 @@ pub fn choices(request: &AgentRequest, always: bool) -> (Vec<RequestChoiceRow>, 
 
 /// How an answered request reads.
 pub fn resolution_label(request: &AgentRequest, decision: &Decision) -> String {
+    // A request Orbit closed itself (a restart, the agent took it back)
+    // was never denied by anyone.
+    if let Some(reason) = decision.unanswered_reason() {
+        return reason.summary().to_owned();
+    }
     if let Decision::Choose { id } = decision
         && let Some(choice) = request.choice(id)
     {
