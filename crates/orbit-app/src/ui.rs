@@ -512,7 +512,9 @@ impl RenderOnce for StatusGlyph {
 }
 
 /// Context-window fill as a ring and a percentage, with token counts in the
-/// tooltip. Always visible; never hidden behind a setting.
+/// tooltip. Never hidden behind a setting; until the first reply says how
+/// full the context is it draws nothing (no empty ring, no "–"), so callers
+/// need no case of their own for a thread that has not answered yet.
 #[derive(IntoElement)]
 pub struct ContextMeter {
     id: ElementId,
@@ -527,27 +529,27 @@ impl ContextMeter {
 
 impl RenderOnce for ContextMeter {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let fill = self.usage.context_fill();
-        let tooltip: SharedString = match fill {
-            Some(_) => format!(
-                "Context {} of {} tokens{}",
-                format::tokens(self.usage.context_tokens),
-                format::tokens(self.usage.context_window),
-                match format::cost(self.usage.cost_micros) {
-                    c if c.is_empty() => String::new(),
-                    c => format!(" · {c} so far"),
-                }
-            )
-            .into(),
-            None => "Context size appears after the first reply".into(),
+        let Some(fill) = self.usage.context_fill() else {
+            return div().into_any_element();
         };
+        let tooltip: SharedString = format!(
+            "Context {} of {} tokens{}",
+            format::tokens(self.usage.context_tokens),
+            format::tokens(self.usage.context_window),
+            match format::cost(self.usage.cost_micros) {
+                c if c.is_empty() => String::new(),
+                c => format!(" · {c} so far"),
+            }
+        )
+        .into();
         // The same ring and color ramp as the quota rings in the title bar.
         div()
             .id(self.id.clone())
             .px_1()
             .rounded_md()
             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx))
-            .child(crate::usage::ring::Meter::new(ElementId::NamedChild(std::sync::Arc::new(self.id), "meter".into()), fill))
+            .child(crate::usage::ring::Meter::new(ElementId::NamedChild(std::sync::Arc::new(self.id), "meter".into()), Some(fill)))
+            .into_any_element()
     }
 }
 
