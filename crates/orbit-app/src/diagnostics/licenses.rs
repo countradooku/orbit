@@ -146,10 +146,9 @@ pub fn open(window: &mut Window, cx: &mut App) {
 }
 
 /// What Orbit sends where, in its own words (Settings › About › Privacy).
-pub const PRIVACY: &str = "Orbit sends nothing about you or your work to its makers: no telemetry, accounts or analytics. \
-Your agents talk to their own providers as they always do. Orbit itself reaches the network only for what you can see it do: \
-update checks (Settings › Updates), new agent versions and the ACP registry (Settings › Agents), your git remotes and forge CLIs, \
-usage limits from your providers, and telemetry to a receiver only if you set one in Data & Privacy.";
+pub const PRIVACY: &str = "Orbit sends nothing about you or your work to its makers, and agents talk to their own providers as always. \
+Orbit itself goes online only for update checks, agent versions and the ACP registry, your git remotes and forge CLIs, usage limits, \
+and a telemetry receiver you set in Data & Privacy.";
 
 #[cfg(test)]
 mod tests {

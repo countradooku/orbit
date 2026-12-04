@@ -186,7 +186,7 @@ pub(super) fn group() -> SettingGroup {
                         Button::new("telemetry-test")
                             .outline()
                             .small()
-                            .label("Test")
+                            .label("Send test")
                             .disabled(none)
                             .on_click(move |_, _, cx| {
                                 for url in &urls {

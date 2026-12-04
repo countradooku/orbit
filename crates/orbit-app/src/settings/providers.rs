@@ -43,7 +43,7 @@ pub(super) fn state(app: &Entity<AppState>, cx: &App) -> Option<ProvidersState> 
     app.read(cx).state().provider_extras.clone()
 }
 
-/// "Update to x.y.z" (or "Show update" while one runs) for `instance`.
+/// "Update to x.y.z" (or "Show update…" while one runs) for `instance`.
 pub(super) fn update_button(app: &Entity<AppState>, instance: &str, name: &str, cx: &App) -> Option<AnyElement> {
     let update = state(app, cx)?.update(instance).cloned()?;
     let id = SharedString::from(format!("update-agent-{instance}"));
@@ -55,7 +55,7 @@ pub(super) fn update_button(app: &Entity<AppState>, instance: &str, name: &str, 
                 .outline()
                 .small()
                 .icon(Icon::new(Lucide::ScrollText))
-                .label("Show update")
+                .label("Show update…")
                 .on_click(move |_, window, cx| open_update(app.clone(), term, command.clone(), &name, window, cx))
                 .into_any_element(),
         );
