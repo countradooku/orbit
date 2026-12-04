@@ -26,10 +26,9 @@ pub fn page(app: &Entity<AppState>, _: &mut App) -> SettingPage {
         SettingGroup::new().title("Limits").items([
             SettingItem::new("When an account reaches its limit", policy_field())
                 .description(
-                    "Ask offers another account of the same agent (or another agent, with a warning) in the thread. \
-                     Automatically moves the thread to the account of the same agent with the most room and sends the \
-                     message again; pinned projects and automations are only offered. Never waits for the reset. A \
-                     move always leaves a note in the thread.",
+                    "Ask offers another account in the thread. Automatically moves the thread to the same agent’s \
+                     account with the most room and sends the message again (pinned projects and automations are only \
+                     offered). Never waits for the reset. Every move leaves a note in the thread.",
                 )
                 .keywords(["failover", "rate limit", "quota", "account", "switch"]),
             SettingItem::new(
@@ -37,14 +36,14 @@ pub fn page(app: &Entity<AppState>, _: &mut App) -> SettingPage {
                 SettingField::switch(|cx| settings(cx).poll, |v, cx| update_settings(cx, |s| s.poll = v)).default_value(true),
             )
             .description(
-                "While Orbit is in front, ask Claude Code’s and Codex’s usage services for each account’s windows, with \
-                 the sign-in they already have. Off: only what running threads report.",
+                "While Orbit is in front, Claude Code’s and Codex’s usage services are asked for each account’s limits, \
+                 with the sign-in they already have. Off: only running threads report them.",
             )
             .keywords(["poll", "oauth", "rate limits", "quota"]),
         ]),
         SettingGroup::new()
             .title("Alerts")
-            .description("Under Notifications › Turn failed, once per window period.")
+            .description("Sent like a failed turn’s notification (Notifications › Turn failed), at most once per limit window.")
             .items([
                 SettingItem::new(
                     "At 80% of a window",
@@ -83,7 +82,7 @@ pub fn page(app: &Entity<AppState>, _: &mut App) -> SettingPage {
                 )
                 .default_value(SharedString::default()),
             )
-            .description("Model ids, separated by commas, whose turns the Usage page’s totals, charts and export leave out (a cheap helper model, say). Case doesn’t matter.")
+            .description("Model ids, separated by commas, that the Usage page’s totals, charts and export leave out, such as a cheap helper model. Case doesn’t matter.")
             .keywords(["model filter", "exclude", "hide", "models"]),
         ]),
         SettingGroup::new()
