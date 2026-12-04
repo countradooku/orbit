@@ -5,8 +5,10 @@ use gpui_kit::component::Icon;
 
 use crate::assets::Lucide;
 
-/// The navigation's groups, in order.
-pub(super) const GROUPS: [&str; 5] = ["Preferences", "Agents", "Code", "Connections", "More"];
+/// The navigation's groups, in order. A group's name never repeats a page's
+/// (an "Agents" group over an "Agents" page reads twice), and none is a
+/// catch-all like "More".
+pub(super) const GROUPS: [&str; 5] = ["Preferences", "AI", "Code", "Connections", "App"];
 
 pub(super) struct NavPage {
     pub title: &'static str,
@@ -49,8 +51,8 @@ pub(super) const PAGES: &[NavPage] = &[
     page(NOTIFICATIONS, "Preferences", Lucide::Bell),
     page(THREADS, "Preferences", Lucide::ListTodo),
     page(KEYBOARD, "Preferences", Lucide::Keyboard),
-    page(AGENTS, "Agents", Lucide::Bot),
-    page(crate::usage::settings::PAGE_TITLE, "Agents", Lucide::Gauge),
+    page(AGENTS, "AI", Lucide::Bot),
+    page(crate::usage::settings::PAGE_TITLE, "AI", Lucide::Gauge),
     page(crate::project::settings::PAGE_TITLE, "Code", Lucide::Folder),
     page(WORKSPACE, "Code", Lucide::GitBranch),
     page(crate::forge::source_control::PAGE_TITLE, "Code", Lucide::GitMerge),
@@ -59,11 +61,11 @@ pub(super) const PAGES: &[NavPage] = &[
     page(INTEGRATIONS, "Connections", Lucide::Plug),
     page(crate::bots::page::PAGE_TITLE, "Connections", Lucide::MessagesSquare),
     page(super::outside::PAGE_TITLE, "Connections", Lucide::KeyRound),
-    page(crate::plugins::page::PAGE_TITLE, "More", Lucide::Puzzle),
-    page(MAINTENANCE, "More", Lucide::Wrench),
-    page(DATA, "More", Lucide::HardDrive),
-    page(crate::update::SETTINGS_PAGE_TITLE, "More", Lucide::CircleArrowUp),
-    page(ABOUT, "More", Lucide::Info),
+    page(crate::plugins::page::PAGE_TITLE, "App", Lucide::Puzzle),
+    page(MAINTENANCE, "App", Lucide::Wrench),
+    page(DATA, "App", Lucide::HardDrive),
+    page(crate::update::SETTINGS_PAGE_TITLE, "App", Lucide::CircleArrowUp),
+    page(ABOUT, "App", Lucide::Info),
 ];
 
 #[cfg(test)]
@@ -79,6 +81,7 @@ mod tests {
                 assert_ne!(page.icon, other.icon, "{} and {} share an icon", page.title, other.title);
             }
             assert!(!page.title.contains('/'), "{}: a slash would break row ids", page.title);
+            assert!(!GROUPS.contains(&page.title), "{} is also a group's name", page.title);
         }
     }
 

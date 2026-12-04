@@ -132,8 +132,7 @@ fn list(app: &Entity<AppState>, cx: &mut App) -> AnyElement {
         .gap_1()
         .when(!on, |list| {
             list.child(div().text_xs().text_color(theme.muted_foreground).child(
-                "Linked environments are off: turn them on in Settings › General › Labs to link machines, hand them work \
-                 and continue threads there.",
+                "Linked environments are off. Turn them on in Settings › General › Labs.",
             ))
         })
         .children(rows)
@@ -148,8 +147,7 @@ pub fn group(app: &Entity<AppState>) -> SettingGroup {
         SettingItem::new("Machines", SettingField::render(move |_, _, cx| list(&app, cx)))
             .layout(Axis::Vertical)
             .description(
-                "The host shown here can hand work to these: a workflow step with host = \"<name>\", or an agent's \
-                 `orbit --host <name>`. Their threads open here read-only.",
+                "Agents and workflow steps on the host shown here can hand work to these. Their threads open here read-only.",
             )
             .keywords(["linked", "environment", "delegate", "machine", "link"]),
     )

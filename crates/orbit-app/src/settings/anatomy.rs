@@ -85,19 +85,23 @@ pub(super) fn page(page: &SettingPage, frame: &Frame, window: &mut Window, cx: &
                 }),
         )
         .when(page.resettable, |el| {
+            // Centered on the title's line (text_xl's 1.75rem), not on the
+            // top of its box, whether or not a description follows.
             el.child(
-                Button::new("reset-page")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(Lucide::Undo2))
-                    .label("Reset all")
-                    .tooltip("Put every setting on this page back to its default")
-                    .disabled(!any_dirty)
-                    .on_click(move |_, window, cx| {
-                        for reset in &dirty {
-                            reset(window, cx);
-                        }
-                    }),
+                h_flex().flex_none().h(rems(1.75)).items_center().child(
+                    Button::new("reset-page")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(Lucide::Undo2))
+                        .label("Reset all")
+                        .tooltip("Reset every setting on this page")
+                        .disabled(!any_dirty)
+                        .on_click(move |_, window, cx| {
+                            for reset in &dirty {
+                                reset(window, cx);
+                            }
+                        }),
+                ),
             )
         });
     let mut body = v_flex().w_full().max_w(rems(FRAME_REMS)).mx_auto().px_8().pt_6().pb_12().gap_8().child(header);
@@ -159,7 +163,7 @@ fn section(page: &str, gx: usize, group: &SettingGroup, frame: &Frame, window: &
     }
     let mut card = v_flex().w_full().rounded(theme.radius_lg).border_1().border_color(theme.border).bg(theme.group_box);
     for (n, (ix, item)) in normal.iter().enumerate() {
-        card = card.child(row(page, &skey, *ix, item, n == 0, frame, window, cx));
+        card = card.child(row(page, &skey, *ix, item, n == 0, group.dense, frame, window, cx));
     }
     if !advanced.is_empty() {
         let (toggle, id) = (frame.toggle.clone(), sid.clone());
@@ -185,7 +189,7 @@ fn section(page: &str, gx: usize, group: &SettingGroup, frame: &Frame, window: &
         );
         if open {
             for (ix, item) in &advanced {
-                card = card.child(row(page, &skey, *ix, item, false, frame, window, cx));
+                card = card.child(row(page, &skey, *ix, item, false, group.dense, frame, window, cx));
             }
         }
     }
@@ -193,18 +197,23 @@ fn section(page: &str, gx: usize, group: &SettingGroup, frame: &Frame, window: &
 }
 
 /// A section's frame: its title and description, the rows to follow.
+/// The title and its description are one unit (4px apart); the card
+/// follows 12px below them.
 fn heading(group: &SettingGroup, sid: &SharedString, theme: &gpui_kit::component::Theme) -> Stateful<Div> {
-    v_flex()
-        .id(sid.clone())
-        .relative()
-        .w_full()
-        .gap_3()
-        .when_some(group.title.clone(), |el, title| {
-            el.child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(title))
-        })
-        .when_some(group.description.clone(), |el, d| {
-            el.child(div().max_w(rems(TEXT_REMS)).text_xs().text_color(theme.muted_foreground).child(d))
-        })
+    let has_heading = group.title.is_some() || group.description.is_some();
+    v_flex().id(sid.clone()).relative().w_full().gap_3().when(has_heading, |el| {
+        el.child(
+            v_flex()
+                .w_full()
+                .gap_1()
+                .when_some(group.title.clone(), |el, title| {
+                    el.child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(title))
+                })
+                .when_some(group.description.clone(), |el, d| {
+                    el.child(div().max_w(rems(TEXT_REMS)).text_xs().text_color(theme.muted_foreground).child(d))
+                }),
+        )
+    })
 }
 
 /// The row's title and description.
@@ -236,6 +245,7 @@ fn row(
     ix: usize,
     item: &SettingItem,
     first: bool,
+    dense: bool,
     frame: &Frame,
     window: &mut Window,
     cx: &mut App,
@@ -302,7 +312,7 @@ fn row(
         .relative()
         .w_full()
         .px_4()
-        .py_3()
+        .map(|el| if dense { el.py_2() } else { el.py_3() })
         .when(!first, |el| el.border_t_1().border_color(theme.border))
         .when(item.disabled, |el| el.opacity(0.5))
         .child(body)

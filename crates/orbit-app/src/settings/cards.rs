@@ -145,7 +145,7 @@ impl Status {
 /// the check said.
 pub(super) fn status_detail(status: Status, info: Option<&ProviderInfo>) -> Option<String> {
     match status {
-        Status::Off => Some("Not offered in the model picker. Switch it on to use it.".into()),
+        Status::Off => Some("Not offered in the model picker.".into()),
         Status::Checking => None,
         Status::Ready => {
             let info = info?;
@@ -332,8 +332,7 @@ pub(super) fn group(app: &Entity<AppState>, card: AgentCard, cx: &mut App) -> Se
     items.push(secrets(app, &id, card.instance.display_name(), dim));
     items.push(models(app, &id, dim));
     if card.instance.kind == ProviderKind::Claude {
-        items.push(compaction(&card, dim));
-        items.push(super::agent_prefs::idle_compaction_item(app));
+        items.push(compaction(app, &card, dim));
     }
     if let Some(var) = card.instance.kind.config_dir_env() {
         items.push(match card.origin {
@@ -496,9 +495,7 @@ fn builtin_environment(kind: ProviderKind, dim: bool) -> SettingItem {
         });
         let editor = env_editor(kind.id().to_owned(), read, write, window, cx);
         bare(
-            "One NAME=value per line, added to the agent’s environment: a proxy or an API base URL, say. Stored in plain \
-             text in Orbit’s data folder; keep keys in Secret variables, or write a 1Password reference (op://vault/item/field), \
-             read when the agent starts."
+            "One NAME=value per line, such as a proxy or an API base URL. Stored in plain text: keep keys in Secret variables, or use a 1Password reference (op://vault/item/field)."
                 .into(),
             editor,
             cx,
@@ -602,19 +599,12 @@ fn instance_program(app: &Entity<AppState>, card: &AgentCard, dim: bool) -> Sett
             .child(field("Program", Some(program_help), binary, cx))
             .child(field(
                 "Arguments",
-                Some("Separated by spaces; quote one that holds spaces. Orbit adds nothing of its own to an ACP agent’s.".into()),
+                Some("Separated by spaces; quote one that holds spaces.".into()),
                 args,
                 cx,
             ))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(match origin_note {
-                        Some(note) => format!("ID {id}. {note}"),
-                        None => format!("ID {id}, which threads that run on it remember."),
-                    }),
-            )
+            // Where a registry agent came from; an internal id is no help.
+            .when_some(origin_note, |el, note| el.child(div().text_xs().text_color(theme.muted_foreground).child(note)))
             .into_any_element()
     });
     fold(&card.instance.id, "Program", dim, summary, body).keywords(["binary", "path", "arguments", "args", "name", "command"])
@@ -641,9 +631,7 @@ fn instance_environment(id: &str, dim: bool) -> SettingItem {
         });
         let editor = env_editor(key.clone(), read.clone(), write, window, cx);
         bare(
-            "One NAME=value per line, added to this agent’s environment after the runtime’s own. Stored in plain text in \
-             Orbit’s data folder; keep keys in Secret variables, or write a 1Password reference (op://vault/item/field), \
-             read when the agent starts."
+            "One NAME=value per line, added after the runtime’s own. Stored in plain text: keep keys in Secret variables, or use a 1Password reference (op://vault/item/field)."
                 .into(),
             editor,
             cx,
@@ -700,7 +688,7 @@ fn secrets(app: &Entity<AppState>, id: &str, name: &str, dim: bool) -> SettingIt
             _ => "in the system keychain",
         };
         let editor = providers::secrets_editor(&app, id.clone(), name.clone(), cx);
-        bare(format!("API keys and tokens the agent gets as environment variables, kept {kept}, never in the settings."), editor, cx)
+        bare(format!("API keys and tokens given to the agent as environment variables, kept {kept}."), editor, cx)
             .into_any_element()
     });
     fold(&key, "Secret variables", dim, summary, body).keywords(["secret", "api key", "token", "keychain", "env"])
@@ -708,7 +696,7 @@ fn secrets(app: &Entity<AppState>, id: &str, name: &str, dim: bool) -> SettingIt
 
 /// Claude Code's auto-compact window: how many tokens of context before it
 /// compacts by itself (`super::compaction`).
-fn compaction(card: &AgentCard, dim: bool) -> SettingItem {
+fn compaction(app: &Entity<AppState>, card: &AgentCard, dim: bool) -> SettingItem {
     let builtin = card.origin == Origin::Builtin;
     let id = card.instance.id.clone();
     let env = {
@@ -726,10 +714,18 @@ fn compaction(card: &AgentCard, dim: bool) -> SettingItem {
         move |cx: &App| super::compaction::shown(&env(cx))
     };
     let summary: Summary = {
-        let read = read.clone();
-        Rc::new(move |cx| Some(read(cx)).filter(|v| !v.is_empty()).map(|v| format!("after {v} tokens")))
+        let (read, app) = (read.clone(), app.clone());
+        Rc::new(move |cx| {
+            let mut parts: Vec<String> = Some(read(cx)).filter(|v| !v.is_empty()).map(|v| format!("after {v} tokens")).into_iter().collect();
+            let idle = super::agent_prefs::idle_compaction(&app, cx);
+            if idle != IdleCompaction::default() {
+                parts.push(format!("when idle: {}", idle.label().to_lowercase()));
+            }
+            (!parts.is_empty()).then(|| parts.join(" · "))
+        })
     };
     let key = id.clone();
+    let (app, key_for_menu) = (app.clone(), id.clone());
     let body: Body = Rc::new(move |window, cx| {
         let id = id.clone();
         let input = text(
@@ -753,12 +749,23 @@ fn compaction(card: &AgentCard, dim: bool) -> SettingItem {
             window,
             cx,
         );
-        let help = "Tokens of context before Claude Code compacts the conversation by itself: 100k to 1m (300000, 300k). \
-                    Empty keeps Claude Code’s default. Sessions started from now on use it."
+        let help = "Tokens of context before Claude Code compacts by itself, from 100k to 1m (300000, 300k). Empty keeps its default. Applies to new sessions."
             .to_owned();
-        field("Auto-compact after", Some(help), input, cx).into_any_element()
+        let idle = super::agent_prefs::idle_compaction_menu(&app, &key_for_menu, cx);
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(field("Auto-compact after", Some(help), input, cx))
+            .child(field(
+                "When idle",
+                Some("For a thread over 200,000 tokens: offer to compact it when you return, or compact it while its prompt cache is still warm. Shared by every Claude Code agent on this host.".into()),
+                div().child(idle).into_any_element(),
+                cx,
+            ))
+            .into_any_element()
     });
-    fold(&key, "Compaction", dim, summary, body).keywords(["compact", "compaction", "context", "window", "tokens", "auto-compact"])
+    fold(&key, "Compaction", dim, summary, body)
+        .keywords(["compact", "compaction", "context", "window", "tokens", "auto-compact", "idle", "idle compaction", "cache"])
 }
 
 fn models(app: &Entity<AppState>, id: &str, dim: bool) -> SettingItem {
@@ -772,8 +779,7 @@ fn models(app: &Entity<AppState>, id: &str, dim: bool) -> SettingItem {
         let options = RenderOptions::new(Axis::Vertical, false);
         let editor = providers::custom_models_editor(&app, id.clone(), &options, window, cx);
         bare(
-            "One model per line, for models the agent accepts but doesn’t list: its ID, then optionally | a name | what can be set \
-             (effort=low/medium*/high, fast, thinking, context=200k). They join the model picker with those controls."
+            "One model per line, for models the agent accepts but doesn’t list: ID | name | options (effort=low/medium*/high, fast, thinking, context=200k)."
                 .into(),
             editor,
             cx,

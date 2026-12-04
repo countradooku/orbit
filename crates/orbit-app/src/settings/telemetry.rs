@@ -164,9 +164,7 @@ pub(super) fn group() -> SettingGroup {
     SettingGroup::new()
         .title("Telemetry export")
         .description(
-            "Send traces (a span per turn), metrics (turns, tokens and cost) and logs (failed turns and warnings) to \
-             your own OpenTelemetry receiver over OTLP/HTTP. Nothing is sent while these are empty. Plain http:// \
-             only reaches this computer; use https:// for anything else.",
+            "Sends traces, metrics and logs of turns to your own OpenTelemetry receiver. Nothing is sent while these are empty; use https:// for any other computer.",
         )
         .items([
             SettingItem::new("Traces", field("http://localhost:4318/v1/traces", |s| &s.traces_url, |s, v| s.traces_url = v))

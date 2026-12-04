@@ -118,9 +118,7 @@ pub fn group(app: &Entity<AppState>, cx: &App) -> SettingGroup {
     SettingGroup::new()
         .title("Share this computer")
         .description(if local {
-            "Let Orbit on your other devices run agents here. Off until you turn it on; each device pairs with a code you \
-             allow here, and you can remove it at any time. Connections are encrypted end to end, and devices check this \
-             computer’s key."
+            "Let Orbit on your other devices run agents here. Each device pairs with a code you allow; connections are encrypted end to end."
         } else {
             "Shown for This computer. Switch to it to share it."
         })
@@ -148,7 +146,7 @@ pub fn group(app: &Entity<AppState>, cx: &App) -> SettingGroup {
             SettingItem::new("Pair a device", SettingField::render(|options, _, cx| pairing(options.is_disabled(), cx)))
                 .layout(Axis::Vertical)
                 .disabled(!local)
-                .description("On the other device: Add host › Direct, with this computer’s address and the code. Both screens then show the same six digits; allow it here if they match."),
+                .description("On the other device, choose Add host › Direct with this address and code. Allow it here if both screens show the same six digits."),
             SettingItem::new("Paired devices", SettingField::render(|options, _, cx| devices(options.is_disabled(), cx)))
                 .layout(Axis::Vertical)
                 .disabled(!local)

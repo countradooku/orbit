@@ -27,8 +27,7 @@ pub fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
     SettingPage::new(PAGE_TITLE).resettable(false).groups([
         SettingGroup::new()
             .description(
-                "Computers this window shows threads from: this one, others over SSH, WSL distros, and computers \
-                 shared with you. Switch at the foot of the sidebar; the others stay connected in the background.",
+                "Computers this window shows threads from. Switch at the foot of the sidebar; the others stay connected.",
             )
             .item(
                 SettingItem::new("Computers", SettingField::render(move |_, window, cx| hosts_list(&list_app, window, cx)))
@@ -43,8 +42,7 @@ pub fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
             }))
             .layout(Axis::Vertical)
             .description(
-                "Run on › Least busy computer picks the connected computer with the most idle CPU and free memory, \
-                 and fewest agents working, weighted by these.",
+                "How Run on › Least busy computer weighs idle CPU, free memory and working agents.",
             )
             .keywords(["load balancing", "balance", "least busy", "cpu", "memory"]),
         ),
@@ -71,8 +69,7 @@ fn wsl_backend_group(app: &Entity<AppState>) -> SettingGroup {
         SettingItem::new("Runs Orbit’s engine", SettingField::render(move |_, _, cx| wsl_backend(&app, cx)))
             .layout(Axis::Vertical)
             .description(
-                "On Windows, this computer’s threads can run in a WSL distro instead: Linux paths and tools, Orbit \
-                 installed in the distro as for a WSL host. Takes effect when Orbit restarts.",
+                "Runs this computer’s threads in a WSL distro, with Linux paths and tools. Takes effect after a restart.",
             )
             .keywords(["wsl", "linux", "distro", "backend", "windows", "engine"]),
     )
@@ -331,9 +328,7 @@ fn edit_routes(app: &Entity<AppState>, id: &str, window: &mut Window, cx: &mut A
                     .gap_2()
                     .child(div().font_family(theme.mono_font_family.clone()).child(Textarea::new(&input)))
                     .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        "One per line, best first: ws://address:port/ (its local network, Tailscale or VPN address) or \
-                         ssh:user@host. Orbit uses the first that answers and moves when the network changes. Every \
-                         address keeps this computer’s key.",
+                        "One per line, best first: ws://address:port/ or ssh:user@host. Orbit uses the first that answers.",
                     ))
                     .when_some(shown, |el, message| el.child(div().text_xs().text_color(theme.danger).child(message))),
             )

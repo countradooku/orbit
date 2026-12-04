@@ -559,8 +559,7 @@ impl Render for RegistryView {
         v_flex()
             .gap_3()
             .child(div().text_sm().text_color(theme.muted_foreground).child(
-                "Agents that speak the Agent Client Protocol. Orbit runs them with npx or uvx, pinned to the version listed, \
-                 or runs their own program when it is installed.",
+                "Agents that speak the Agent Client Protocol, run at the listed version.",
             ))
             .child(
                 h_flex()
@@ -740,8 +739,7 @@ fn add_secret(app: Entity<AppState>, instance: SharedString, agent: SharedString
                     .child(v_flex().gap_1p5().child(label("Name")).child(Input::new(&name)))
                     .child(v_flex().gap_1p5().child(label("Value")).child(Input::new(&value).mask_toggle()))
                     .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        "The agent gets it as an environment variable when it starts. Orbit keeps the value in the system \
-                         keychain (or a file only you can read where there is none), never in its settings or logs.",
+                        "Given to the agent as an environment variable. Kept in the system keychain, never in settings or logs.",
                     )),
             )
             .footer(

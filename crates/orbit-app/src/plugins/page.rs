@@ -35,8 +35,7 @@ pub fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
     SettingPage::new(PAGE_TITLE).resettable(false).groups([
         SettingGroup::new()
             .description(format!(
-                "Plugins add themes, agents, panels and guardrails. They run on {host}, and do only what you approve; \
-                 every call they make is logged."
+                "Plugins add themes, agents, panels and guardrails. They run on {host} and do only what you approve."
             ))
             .item(
                 SettingItem::new("Installed", SettingField::render(move |_, window, cx| installed(&list_app, window, cx)))

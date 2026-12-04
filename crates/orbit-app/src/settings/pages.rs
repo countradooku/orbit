@@ -265,13 +265,13 @@ pub(super) fn chat() -> SettingPage {
                 ),
             )
             .description(
-                "How a reply appears while the agent writes it: as it arrives, each paragraph or code block once it is complete, or all at once when the agent is done. Tools and questions show as they happen in every mode.",
+                "How a reply appears while the agent writes it. Tools and questions always show as they happen.",
             )
             .managed("chat.streaming")
             .keywords(["streaming", "stream", "paragraph", "typing", "animation"]),
             SettingItem::new(t!("chat.render_math"), switch(|s| s.chat.math, |s, v| s.chat.math = v, false))
                 .description(
-                    "Typesets TeX in replies: $…$ and \\(…\\) in the line, $$…$$, \\[…\\] and ```math blocks on their own, with fractions, limits, roots, matrices and aligned equations laid out. Off, they show as the agent wrote them. Code is never touched.",
+                    "Typesets TeX in replies ($…$, $$…$$ and math blocks). Off, it shows as the agent wrote it.",
                 )
                 .managed("chat.math")
                 .keywords(["latex", "katex", "tex", "math", "equations", "formula"]),
@@ -299,7 +299,7 @@ pub(super) fn chat() -> SettingPage {
                     EffortDisplay::Word,
                 ),
             )
-            .description("How the composer shows a model’s reasoning effort: its name (High), or bars that rise with it (▂▄▆▁).")
+            .description("How the composer shows a model’s reasoning effort.")
             .keywords(["reasoning", "effort", "thinking", "bars"]),
             SettingItem::new(
                 t!("chat.host_mark"),
@@ -310,21 +310,21 @@ pub(super) fn chat() -> SettingPage {
                     HostMark::Artwork,
                 ),
             )
-            .description("How the title bar shows which host a window drives, when it isn’t this computer: its name with a pattern and color of its own, or just its name.")
+            .description("How the title bar marks a window that drives another host.")
             .keywords(["environment", "host", "remote", "identify", "artwork", "badge", "server"]),
             SettingItem::new(
                 t!("chat.generate_titles"),
                 switch(|s| s.agents.generate_titles, |s, v| s.agents.generate_titles = v, true),
             )
             .description(
-                "A short title written by one quick model call once the first turn ends. Off, a thread keeps the first line of its first message. A title you set yourself is never replaced.",
+                "A quick model call titles the thread after its first turn. Off, the first line of the first message is used. Titles you set stay.",
             )
             .managed("agents.generate_titles")
             .keywords(["title", "rename", "generate", "name"]),
             // This computer's choice (`ShellPrefs`).
             SettingItem::new(t!("chat.open_links"), link_target_field())
                 .description(
-                    "Where a web link in a reply opens: the system's browser, or the preview beside the thread. Right-click a link to open it the other way or copy it.",
+                    "Where a web link in a reply opens. Right-click a link for the other way.",
                 )
                 .keywords(["links", "browser", "preview", "integrated browser", "open in", "url"]),
             // This computer's choice (`ShellPrefs`).
@@ -334,13 +334,13 @@ pub(super) fn chat() -> SettingPage {
                     .default_value(true),
             )
             .description(
-                "Off, each line of code stays whole and the block scrolls sideways (with a trackpad, or Shift and the wheel). The wrap button on a code block changes one reply.",
+                "Off, code blocks scroll sideways. A block’s own wrap button changes just that reply.",
             )
             .keywords(["wrap", "word wrap", "line wrap", "code block", "horizontal scroll", "long lines"]),
             // This computer's choice (`ShellPrefs`).
             SettingItem::new(t!("chat.tool_calls"), tool_calls_field())
                 .description(
-                    "How much of the agent's work the timeline shows. Hide successful keeps steps that failed or still run; Zen shows only your messages, each turn's answer, and what needs you.",
+                    "How much of the agent’s work the timeline shows. Zen keeps only your messages, answers and what needs you.",
                 )
                 .keywords(["tools", "steps", "work log", "zen", "hide", "commands", "quiet", "focus"]),
         ]
@@ -391,9 +391,7 @@ pub(super) fn composer(cx: &App) -> SettingPage {
                 ),
             )
             .description(format!(
-                "With Enter, Shift+Enter starts a new line. With {m}+Enter for several lines, Enter sends a one-line \
-                 message; once it has several lines, Enter starts another and {m}+Enter sends. With {m}+Enter, Enter \
-                 always starts a new line."
+                "With Enter, Shift+Enter starts a new line; with {m}+Enter, Enter does. For several lines, Enter sends until a message has two lines."
             ))
             .keywords(["submit", "enter", "newline", "keyboard", "multiline", "shift enter"]),
             SettingItem::new(
@@ -425,11 +423,7 @@ pub(super) fn composer(cx: &App) -> SettingPage {
                 .default_value(true),
             )
             .description(
-                "The message is drawn as rich text: headings and bold are bold, code is tinted, and the Markdown \
-                 markers stay visible but quiet, quieter away from the caret. Lists continue on a new line and nest \
-                 with Tab, Backspace after a marker removes it, a code fence offers languages and closes itself, \
-                 Mod+B, Mod+I, Mod+Shift+S and Mod+E style the selection, and typing a bracket or quote over it wraps \
-                 it. The message stays Markdown, as the agent reads it. Off, the composer is a plain text box.",
+                "Shows Markdown as you type it, with list continuation and formatting shortcuts. The message stays Markdown. Off, the composer is plain text.",
             )
             .keywords(["markdown", "rich text", "lists", "bullets", "code block", "fence", "formatting", "bold", "italic"]),
             SettingItem::new(
@@ -441,8 +435,7 @@ pub(super) fn composer(cx: &App) -> SettingPage {
                 .default_value(true),
             )
             .description(
-                "Underlines misspelt words in the composer, in the system's languages; right-click one for \
-                 suggestions or Learn Spelling. Code, links, paths and chips are left alone.",
+                "Underlines misspelt words in the composer; right-click one for suggestions. Code, links and paths are left alone.",
             )
             .keywords(["spelling", "spell check", "dictionary", "typo", "language"]),
             SettingItem::new(
@@ -454,8 +447,7 @@ pub(super) fn composer(cx: &App) -> SettingPage {
                 .default_value(true),
             )
             .description(
-                "The / menu lists the agent's skills beside its commands. Off, skills are listed only under $, and \
-                 / keeps to commands.",
+                "The / menu lists the agent’s skills beside its commands. Off, skills are only under $.",
             )
             .keywords(["skills", "slash", "commands", "$", "menu"]),
             SettingItem::new(
@@ -467,9 +459,7 @@ pub(super) fn composer(cx: &App) -> SettingPage {
                 .default_value(false),
             )
             .description(
-                "After a turn, one quick model call guesses what you will ask next and shows it greyed in the \
-                 empty composer. Tab uses it; typing or Escape sets it aside. It spends a little of the agent's \
-                 usage after every turn.",
+                "After a turn, the empty composer suggests your next message; Tab takes it. Each suggestion uses a little of the agent’s usage.",
             )
             .keywords(["suggestion", "next prompt", "ghost text", "autocomplete", "predict"]),
         ]),
@@ -481,7 +471,7 @@ pub(super) fn notifications() -> SettingPage {
         SettingGroup::new()
             .title(t!("notifications.group"))
             .description(
-                "A toast while Orbit is in front; the system notification center, and the taskbar or Dock asking for attention, while it is in the background. Clicking one opens the thread. Nothing is shown for threads on screen, and bursts arrive as one notification.",
+                "In Orbit while it’s in front, from the system while it’s in the background. Threads on screen don’t notify.",
             )
             .items([
                 SettingItem::new(t!("notifications.needs_you"), switch(|s| s.notifications.requests, |s, v| s.notifications.requests = v, true))
@@ -501,7 +491,7 @@ pub(super) fn notifications() -> SettingPage {
                     SettingField::switch(|cx| crate::prefs::get(cx).sounds, |v, cx| crate::prefs::update(cx, |p| p.sounds = v))
                         .default_value(true),
                 )
-                .description("A short tone for the notes below while Orbit is in the background, one per kind so you can tell them apart by ear. Kept on this computer.")
+                .description("A short tone per kind while Orbit is in the background. Kept on this computer.")
                 .keywords(["sound", "audio", "beep", "bell", "chime"]),
             ]),
     )
@@ -575,7 +565,7 @@ pub(super) fn workspace(cx: &App) -> SettingPage {
                 }),
             )
             .description(format!(
-                "New worktrees go in <folder>/<project>/<branch>. Leave empty for {default_root}. Existing worktrees stay where they are. Cleanup policies are under Maintenance."
+                "New worktrees go in <folder>/<project>/<branch>. Leave empty for {default_root}."
             ))
             .managed("workspace.worktree_root")
             .keywords(["location", "path", "disk"]),
@@ -583,7 +573,7 @@ pub(super) fn workspace(cx: &App) -> SettingPage {
                 "Start worktrees from origin",
                 switch(|s| s.new_projects.start_from_origin, |s, v| s.new_projects.start_from_origin = v, false),
             )
-            .description("A new worktree’s branch starts from the remote’s copy of the base branch, fetched first, so it begins from what others pushed. Offline or without a remote, it starts from your local branch.")
+            .description("Fetches first, so a new worktree starts from what others pushed. Offline, it starts from your local branch.")
             .managed("new_projects.start_from_origin")
             .keywords(["origin", "fetch", "remote", "base branch", "upstream"]),
         ]),
@@ -592,7 +582,7 @@ pub(super) fn workspace(cx: &App) -> SettingPage {
                 "Projects folder",
                 path_field("~", |cx| get(cx).new_projects.base_dir.clone(), |v, cx| update(cx, |s| s.new_projects.base_dir = v)),
             )
-            .description("Where New project offers to make a project. Leave empty to offer the folder your other projects are in, else your home folder.")
+            .description("Where New project creates projects. Leave empty for the folder your other projects are in.")
             .managed("new_projects.base_dir")
             .keywords(["base directory", "folder", "location", "new project", "code"]),
         ),
@@ -606,7 +596,7 @@ pub(super) fn workspace(cx: &App) -> SettingPage {
                 )
                 .default_value(50.),
             )
-            .description("New untracked files larger than this many MB are left out of turn checkpoints, so a stray dataset can’t fill the disk. 0 keeps every file.")
+            .description("New untracked files over this many MB are left out of checkpoints. 0 keeps every file.")
             .managed("advanced.checkpoint_file_limit_mb")
             .keywords(["size", "large files", "MB", "checkpoint"]),
             SettingItem::new(
@@ -631,7 +621,7 @@ pub(super) fn workspace(cx: &App) -> SettingPage {
                 "Shell",
                 path_field(default_shell(), crate::terminal_shell::current, crate::terminal_shell::set),
             )
-            .description("The program new terminals start, with its arguments (fish, /bin/zsh -l, pwsh -NoLogo). It runs on the host. Leave empty for your login shell.")
+            .description("The program new terminals start, with its arguments (fish, /bin/zsh -l). Leave empty for your login shell.")
             .keywords(["shell", "bash", "zsh", "fish", "powershell", "pwsh", "terminal", "program"]),
             SettingItem::new(
                 "",
@@ -689,7 +679,7 @@ pub(super) fn diffs() -> SettingPage {
                 "Open the review after big turns",
                 SettingField::switch(|cx| crate::prefs::get(cx).review.proactive, |v, cx| crate::prefs::update(cx, |p| p.review.proactive = v)),
             )
-            .description("When a turn in the thread on screen edits 3 or more files or 50 or more lines, the review opens on that turn.")
+            .description("Opens the review when a turn edits 3 or more files or 50 or more lines.")
             .keywords(["proactive", "automatic", "panel", "open"]),
         ]),
         SettingGroup::new().title("Pull requests").item(
@@ -697,7 +687,7 @@ pub(super) fn diffs() -> SettingPage {
                 "Open pull requests in Orbit",
                 SettingField::switch(|cx| crate::prefs::get(cx).review.prs_in_app, |v, cx| crate::prefs::update(cx, |p| p.review.prs_in_app = v)),
             )
-            .description("A pull request link in a reply opens beside the thread, on the part it points at (its changes, a comment), instead of in the browser. Commit links always open in the review when the repository has the commit.")
+            .description("A pull request link in a reply opens beside the thread instead of in the browser.")
             .keywords(["pull request", "merge request", "link", "browser"]),
         ),
     ])
@@ -713,7 +703,7 @@ pub(super) fn integrations(cx: &App) -> SettingPage {
                 "GitLab CLI program",
                 path_field("glab", |cx| integ(cx).glab_binary.clone(), |v, cx| set_integ(cx, |s| s.glab_binary = v)),
             )
-            .description("Merge requests and GitLab issues are read with your own glab sign-in (`glab auth login`). Leave empty to use glab from PATH.")
+            .description("Reads merge requests and issues with your glab sign-in. Leave empty to use glab from PATH.")
             .keywords(["glab", "merge request", "gitlab"]),
         ),
         SettingGroup::new().title("Linear").item(
@@ -721,7 +711,7 @@ pub(super) fn integrations(cx: &App) -> SettingPage {
                 "API key",
                 text_field("lin_api_…", true, |cx| integ(cx).linear_api_key.clone(), |v, cx| set_integ(cx, |s| s.linear_api_key = v)),
             )
-            .description("A personal API key from Linear › Settings › Security & access. Orbit lists and searches your issues, and comments, moves and opens them when you ask. A 1Password reference (op://vault/item/field) works too: Orbit reads it with the op CLI when it needs it.")
+            .description("A personal API key from Linear › Settings › Security & access, or a 1Password reference (op://vault/item/field).")
             .keywords(["linear", "token", "issues"]),
         ),
         SettingGroup::new().title("Jira").items([
@@ -743,7 +733,7 @@ pub(super) fn integrations(cx: &App) -> SettingPage {
                 "API token",
                 text_field("Token", true, |cx| integ(cx).jira_api_token.clone(), |v, cx| set_integ(cx, |s| s.jira_api_token = v)),
             )
-            .description("Create one at id.atlassian.com › Security › API tokens (Cloud) or in Jira › Profile › Personal access tokens. Stored in Orbit’s data folder and never written to logs; or write a 1Password reference (op://vault/item/field).")
+            .description("From id.atlassian.com › Security › API tokens (Cloud) or Jira › Profile › Personal access tokens, or a 1Password reference (op://vault/item/field). Never written to logs.")
             .keywords(["jira", "token", "pat"]),
         ]),
         crate::forge::project_prefs::accounts_group(TrackerKind::Linear, cx),
@@ -761,15 +751,13 @@ pub(super) fn data(cx: &App) -> SettingPage {
     SettingPage::new(nav::DATA).resettable(false).groups([
         SettingGroup::new().title("Data").item(
             SettingItem::new("Data folder", reveal_button("reveal-data", dir))
-                .description(format!("{folder_note}. How much it holds, and cleaning it up, are under Maintenance."))
+                .description(format!("{folder_note}. Cleanup is under Maintenance."))
                 .keywords(["location", "storage", "folder"]),
         ),
         SettingGroup::new().title("Privacy").item(
             SettingItem::new("Telemetry", static_value("None".to_owned()))
                 .description(
-                    "Orbit collects nothing about you or how you use it, and has no account. It talks only to the agent \
-                     CLIs you installed, which use your own sign-in, and to git hosts through your own git and gh. \
-                     Telemetry export, below, sends only to a receiver you set up.",
+                    "Orbit collects nothing about you and has no account. It talks only to your agents and git hosts, with your own sign-ins.",
                 )
                 .keywords(["analytics", "tracking", "privacy"]),
         ),

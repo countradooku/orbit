@@ -237,7 +237,7 @@ impl AddHostView {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Orbit runs your system’s ssh, so your config, keys, agent and ProxyJump work as in a terminal. It never asks for passwords: if SSH needs one, Orbit shows the command to run once."),
+                    .child("Orbit uses your system’s ssh, with your config and keys. If SSH needs a password, Orbit shows the command to run once."),
             )
             .when(!self.suggestions.is_empty(), |el| {
                 el.child(crate::ui::section_label("From your SSH config", cx).px_0())
@@ -327,9 +327,7 @@ impl AddHostView {
             .child(Input::new(&self.url))
             .child(Input::new(&self.secret))
             .child(div().text_xs().text_color(theme.muted_foreground).child(
-                "On the other computer, open Settings › Hosts › Share this computer and show a pairing code. Or connect to \
-                 orbitd --listen with the token orbitd --print-token prints. Over anything but Tailscale or a VPN the \
-                 connection isn’t encrypted: prefer SSH there.",
+                "On the other computer, open Settings › Hosts › Share this computer to show a pairing code. Outside Tailscale or a VPN this connection isn’t encrypted: prefer SSH.",
             ))
             .when_some(self.pairing.clone(), |el, digits| {
                 el.child(

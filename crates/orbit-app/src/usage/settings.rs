@@ -26,10 +26,7 @@ pub fn page(app: &Entity<AppState>, _: &mut App) -> SettingPage {
         SettingGroup::new().title("Limits").items([
             SettingItem::new("When an account reaches its limit", policy_field())
                 .description(
-                    "Ask offers another account of the same agent (or another agent, with a warning) in the thread. \
-                     Automatically moves the thread to the account of the same agent with the most room and sends the \
-                     message again; pinned projects and automations are only offered. Never waits for the reset. A \
-                     move always leaves a note in the thread.",
+                    "Ask offers another account in the thread; Automatically moves to the account with the most room and resends. Every move leaves a note.",
                 )
                 .keywords(["failover", "rate limit", "quota", "account", "switch"]),
             SettingItem::new(
@@ -37,14 +34,13 @@ pub fn page(app: &Entity<AppState>, _: &mut App) -> SettingPage {
                 SettingField::switch(|cx| settings(cx).poll, |v, cx| update_settings(cx, |s| s.poll = v)).default_value(true),
             )
             .description(
-                "While Orbit is in front, ask Claude Code’s and Codex’s usage services for each account’s windows, with \
-                 the sign-in they already have. Off: only what running threads report.",
+                "While Orbit is in front, reads each Claude Code and Codex account’s limits. Off, only running threads report them.",
             )
             .keywords(["poll", "oauth", "rate limits", "quota"]),
         ]),
         SettingGroup::new()
             .title("Alerts")
-            .description("Under Notifications › Turn failed, once per window period.")
+            .description("Sent as Turn failed notifications, once per limit window.")
             .items([
                 SettingItem::new(
                     "At 80% of a window",
@@ -67,7 +63,7 @@ pub fn page(app: &Entity<AppState>, _: &mut App) -> SettingPage {
                 )
                 .default_value(0.),
             )
-            .description("Days of finished turns the Usage page and its export keep; older ones are forgotten. Threads keep their own totals. 0 keeps everything.")
+            .description("Days of finished turns the Usage page keeps. 0 keeps everything.")
             .managed("usage_history.retention_days")
             .keywords(["retention", "history", "days", "ledger", "forget"]),
             SettingItem::new(
@@ -83,7 +79,7 @@ pub fn page(app: &Entity<AppState>, _: &mut App) -> SettingPage {
                 )
                 .default_value(SharedString::default()),
             )
-            .description("Model ids, separated by commas, whose turns the Usage page’s totals, charts and export leave out (a cheap helper model, say). Case doesn’t matter.")
+            .description("Model IDs, separated by commas, left out of the Usage page’s totals and charts.")
             .keywords(["model filter", "exclude", "hide", "models"]),
         ]),
         SettingGroup::new()
@@ -95,20 +91,19 @@ pub fn page(app: &Entity<AppState>, _: &mut App) -> SettingPage {
         SettingGroup::new()
             .title("Limit sources")
             .description(
-                "Hubs that report other accounts’ limits: an HTTP endpoint answering Orbit’s quota format, or a \
-                 CLIProxyAPI hub. Their accounts join the limit rings and the Usage page, read while Orbit is in front.",
+                "Hubs that report other accounts’ limits, such as a CLIProxyAPI hub. Their accounts join the limit rings and the Usage page.",
             )
-            .items([SettingItem::new("Sources", SettingField::render(|_, _, cx| super::sources::list(cx)))
-                .layout(Axis::Vertical)
+            // The section's title names the list; the row repeats nothing.
+            .items([SettingItem::render(|_, _, cx| super::sources::list(cx))
+                .titled("Sources")
                 .keywords(["cliproxy", "cliproxyapi", "hub", "http", "quota", "limits", "external", "source"])]),
         SettingGroup::new()
             .title("Prices")
             .description(
-                "Prices per million tokens that replace what an agent reports for a model (or fill in for agents that \
-                 report no cost), and models counted as another one. Past turns are repriced too.",
+                "Prices per million tokens that replace what an agent reports. Past turns are repriced too.",
             )
-            .items([SettingItem::new("Model prices", SettingField::render(|_, _, cx| super::prices::list(cx)))
-                .layout(Axis::Vertical)
+            .items([SettingItem::render(|_, _, cx| super::prices::list(cx))
+                .titled("Model prices")
                 .keywords(["price", "cost", "override", "alias", "map to", "model", "dollar"])]),
     ])
 }

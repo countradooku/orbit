@@ -172,7 +172,7 @@ pub(super) fn new_thread_items(app: &Entity<AppState>) -> Vec<SettingItem> {
                 move |_, cx| edit(&reset_default, cx, |p| p.default_model = None),
             ),
         )
-        .description("What a new thread starts with on this host, unless its project has its own agent and model. Last used starts with the agent and model of the last thread you started.")
+        .description("What a new thread starts with, unless its project sets its own. Last used repeats your last thread’s agent and model.")
         .keywords(["model", "agent", "provider", "default", "new thread"]),
         SettingItem::new(
             "Fallback model",
@@ -188,7 +188,7 @@ pub(super) fn new_thread_items(app: &Entity<AppState>) -> Vec<SettingItem> {
                 move |_, cx| edit(&reset_fallback, cx, |p| p.fallback_model = None),
             ),
         )
-        .description("A new thread starts on this instead when the default’s agent is out of usage, switched off, or switched off for the project. A project can choose its own.")
+        .description("Used instead when the default’s agent is out of usage or switched off. A project can set its own.")
         .keywords(["model", "fallback", "usage", "limit", "quota", "unavailable"]),
     ]
 }
@@ -652,7 +652,7 @@ fn servers_list(app: &Entity<AppState>, scope: Scope, cx: &App) -> AnyElement {
                         .ghost()
                         .xsmall()
                         .icon(Lucide::Pencil)
-                        .tooltip("Edit")
+                        .tooltip("Edit…")
                         .on_click(move |_, window, cx| open_server_dialog(edit_app.clone(), scope, Some(edit_server.clone()), window, cx)),
                 )
                 .child(
@@ -660,7 +660,7 @@ fn servers_list(app: &Entity<AppState>, scope: Scope, cx: &App) -> AnyElement {
                         .ghost()
                         .xsmall()
                         .icon(Lucide::Trash)
-                        .tooltip("Remove")
+                        .tooltip("Remove…")
                         .on_click(move |_, window, cx| confirm_remove_server(remove_app.clone(), scope, remove_name.clone(), window, cx)),
                 )
                 .child(
@@ -744,7 +744,7 @@ pub(super) fn tools_groups(app: &Entity<AppState>) -> Vec<SettingGroup> {
     vec![
         SettingGroup::new()
             .title("MCP servers")
-            .description("Added to every agent session on this host, beside each agent’s own configuration, which Orbit never edits. Projects can switch them off or add their own.")
+            .description("Added to every agent session on this host. Projects can switch them off or add their own.")
             .item(
                 SettingItem::new("Servers", SettingField::<SharedString>::render(move |_, _, cx| servers_list(&list_app, Scope::Host, cx)))
                     .layout(Axis::Vertical)
@@ -756,7 +756,7 @@ pub(super) fn tools_groups(app: &Entity<AppState>) -> Vec<SettingGroup> {
                 lines_field(app, |_| "skills-host".into(), "deploy\nreview-pr", |p| p.disabled_skills.join("\n"), |p, text| p.disabled_skills = skill_names(text)),
             )
             .layout(Axis::Vertical)
-            .description("One skill name per line. Claude Code and Codex don’t offer them to the model; every agent’s slash and $ menus leave them out. Projects can show them again.")
+            .description("One skill name per line, kept from the model and from the / and $ menus. Projects can show them again.")
             .keywords(["skills", "slash", "commands", "hide", "disable"]),
         ),
     ]
@@ -932,35 +932,30 @@ fn set_skills(prefs: &mut AgentPrefs, project: ProjectId, hidden: bool, text: &s
 
 // ── Claude Code › Idle compaction ────────────────────────────────────────
 
-fn idle_key(mode: IdleCompaction) -> &'static str {
-    match mode {
-        IdleCompaction::OnReturn => "return",
-        IdleCompaction::BeforeCacheExpires => "cache",
-        IdleCompaction::Off => "off",
-    }
+/// When an idle Claude Code thread is compacted, now.
+pub(super) fn idle_compaction(app: &Entity<AppState>, cx: &App) -> IdleCompaction {
+    current(app, cx).idle_compaction
 }
 
-/// When an idle Claude Code thread is compacted, for its agent card.
-pub(super) fn idle_compaction_item(app: &Entity<AppState>) -> SettingItem {
-    let (get_app, set_app) = (app.clone(), app.clone());
-    SettingItem::new(
-        "Idle compaction",
-        SettingField::dropdown(
-            IdleCompaction::ALL.into_iter().map(|m| (idle_key(m).into(), m.label().into())).collect(),
-            move |cx| idle_key(current(&get_app, cx).idle_compaction).into(),
-            move |v: SharedString, cx| {
-                let mode = IdleCompaction::ALL.into_iter().find(|m| idle_key(*m) == v.as_ref()).unwrap_or_default();
-                edit(&set_app, cx, move |p| p.idle_compaction = mode)
-            },
-        )
-        .default_value(SharedString::from(idle_key(IdleCompaction::default()))),
-    )
-    .description(
-        "A thread left with more than 200,000 tokens of context: When you return, the composer offers to compact it before your next message once its cache has expired; \
-         Before the cache expires, Orbit sends /compact two minutes before the prompt cache runs out (an hour on a plan, \
-         five minutes with an API key), while it is still cheap. For every Claude Code agent on this host.",
-    )
-    .keywords(["compact", "idle", "cache", "context", "compaction"])
+/// The menu that picks when an idle Claude Code thread is compacted, for
+/// the Compaction fold of its agent card (one setting for every Claude
+/// Code agent on this host).
+pub(super) fn idle_compaction_menu(app: &Entity<AppState>, id: &str, cx: &App) -> AnyElement {
+    let chosen = idle_compaction(app, cx);
+    let app = app.clone();
+    Button::new(SharedString::from(format!("idle-compaction-{id}")))
+        .outline()
+        .small()
+        .label(chosen.label())
+        .dropdown_caret(true)
+        .accessibility_label(format!("When idle: {}", chosen.label()))
+        .dropdown_menu(move |menu, _, _| {
+            IdleCompaction::ALL.into_iter().fold(menu, |menu, mode| {
+                let app = app.clone();
+                menu.item(PopupMenuItem::new(mode.label()).checked(mode == chosen).on_click(move |_, _, cx| edit(&app, cx, move |p| p.idle_compaction = mode)))
+            })
+        })
+        .into_any_element()
 }
 
 // ── Hosts ────────────────────────────────────────────────────────────────

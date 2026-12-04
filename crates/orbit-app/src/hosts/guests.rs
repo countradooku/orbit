@@ -117,7 +117,7 @@ pub fn share_dialog(app: Entity<AppState>, thread: &Thread, window: &mut Window,
                     .child(div().text_sm().text_color(theme.muted_foreground).child(if serving {
                         "The guest opens the thread in a browser on your tailnet and follows it live; they see this thread only. Links work for a day."
                     } else {
-                        "The guest opens the thread in a browser and follows it live; they see this thread only. Turn on Tailscale HTTPS in Settings › Hosts to reach guests on your tailnet; until then the link works on this computer."
+                        "The guest follows this thread live in a browser and sees nothing else. Until Tailscale HTTPS is on in Settings › Hosts, the link works only on this computer."
                     }))
                     .child(
                         h_flex()
@@ -217,8 +217,7 @@ pub fn tailscale_group(app: &Entity<AppState>) -> SettingGroup {
     SettingGroup::new().title("Tailscale HTTPS").item(
         SettingItem::new("Serve on your tailnet", SettingField::render(move |_, _, cx| tailscale_field(&app, cx)))
             .description(
-                "`tailscale serve` puts this host's web listener (guest links, webhooks) on your tailnet over HTTPS, \
-                 with a certificate for its .ts.net name. Paired devices don't need it: they connect encrypted already.",
+                "Serves guest links and webhooks on your tailnet over HTTPS. Paired devices don’t need it.",
             )
             .keywords(["tailscale", "https", "serve", "guest", "tailnet", "certificate"]),
     )

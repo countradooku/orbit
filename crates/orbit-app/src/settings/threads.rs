@@ -106,7 +106,7 @@ pub(super) fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
                 },
             )
             .description(
-                "Days without activity before a thread settles by itself, 1 to 90. 0 never does. A thread that works, waits for you, is pinned or snoozed, has a watched pull request or a busy terminal stays. A thread’s menu can exempt it.",
+                "Days without activity before a thread settles by itself (0 never). Threads that work, wait for you or are pinned stay.",
             )
             .keywords(["auto settle", "inactive", "stale", "days", "cleanup"]),
             SettingItem::new("Settle when its pull request merges", switch(app, |p| p.settle_on_merge, |p, v| p.settle_on_merge = v, defaults.settle_on_merge))
@@ -155,7 +155,7 @@ pub(super) fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
                 ),
             )
             .description(
-                "With the Working section on, Recent lists threads by when they came back instead. As arranged keeps the order threads are dragged into (new ones on top); dragging a thread within Recent picks it. Pinned threads always keep the order you give them.",
+                "How Recent is ordered. As arranged keeps the order you drag threads into.",
             )
             .keywords(["sort", "order", "recent", "created"]),
             SettingItem::new(
@@ -175,7 +175,7 @@ pub(super) fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
                 SettingField::switch(|cx| crate::prefs::get(cx).working_section, |v, cx| crate::prefs::update(cx, |p| p.working_section = v)).default_value(true),
             )
             .description(
-                "Threads at work gather in Working and come back to the top of Recent when they finish, fail or need you; Recent lists the latest to come back first, so arranging it by hand pauses. Off, working threads stay in Recent, in the order set above. This computer only.",
+                "Working threads gather in Working and return to the top of Recent when they finish, fail or need you. This computer only.",
             )
             .keywords(["working", "shelf", "running", "sort", "return", "beta"]),
             row_layout_editor(),
@@ -229,7 +229,7 @@ pub(super) fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
 fn per_project(app: &Entity<AppState>, projects: &[(ProjectId, String)]) -> SettingGroup {
     let mut group = SettingGroup::new()
         .title("Per project")
-        .description("A project’s title instructions replace the ones above. Its settle script runs in a thread’s folder, in a terminal, when the thread settles.");
+        .description("A project’s title instructions replace these. Its settle script runs when a thread settles.");
     for (project, name) in projects {
         let project = *project;
         group = group.items([
@@ -556,7 +556,7 @@ fn row_layout_editor() -> SettingItem {
                             .gap_0p5()
                             .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Thread card"))
                             .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                "What each card in the sidebar shows, line by line, on this computer. Drag items between lines or right-click one to move it; click Branch, Computer or the title to switch between their looks. The status always ends the title’s line.",
+                                "What each sidebar card shows, line by line, on this computer. Drag items between lines to move them.",
                             )),
                     )
                     .child(
