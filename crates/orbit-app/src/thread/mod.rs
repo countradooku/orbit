@@ -887,7 +887,7 @@ impl ThreadView {
                         gpui_kit::component::notification::Notification::success(format!("Stopped {} on port {}.", server.process, server.port)),
                         cx,
                     ),
-                    Err(message) => window.push_notification(gpui_kit::component::notification::Notification::error(message), cx),
+                    Err(message) => window.push_notification(crate::notify::error(message).title("Couldn’t stop the server"), cx),
                 }
                 this.poll_servers(cx);
             });

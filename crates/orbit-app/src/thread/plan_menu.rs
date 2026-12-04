@@ -157,7 +157,7 @@ fn write(app: Entity<AppState>, thread: ThreadId, path: String, contents: String
                         })
                 });
             }
-            Err(message) => window.push_notification(crate::notify::error(message), cx),
+            Err(message) => window.push_notification(crate::notify::error(message).title("Couldn’t save the plan"), cx),
         });
     })
     .detach();
