@@ -3,7 +3,7 @@
 //! agents work.
 
 use super::*;
-use crate::engine::resume::{CONTINUE_PROMPT, CONTINUE_WITHIN_MS};
+use crate::engine::resume::{CONTINUE_PROMPT, CONTINUE_WITHIN_MS, STOPPED};
 use crate::store::Store;
 
 /// The fake agent, except that a continuation runs until shut down, as a
@@ -93,7 +93,7 @@ fn a_turn_a_restart_cut_off_continues_with_a_notice() {
     let mut h = Harness::open(dir.path().to_owned());
     h.wait("the continued turn", |h| h.thread(id).turns == 2 && h.thread(id).status == ThreadStatus::Idle);
     let items = timeline(&h, id);
-    assert!(notices(&items).iter().any(|n| n.ends_with("Continuing it.")), "{:?}", notices(&items));
+    assert_eq!(notices(&items), ["Orbit restarted; this turn stopped. Continuing it."]);
     let continued: Vec<&Item> = items.iter().filter(|i| i.turn == 2).collect();
     assert!(continued.iter().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == CONTINUE_PROMPT)));
     assert!(continued.iter().any(|i| matches!(&i.body, ItemBody::Assistant { text } if text.starts_with("echo: Orbit restarted"))));
@@ -110,8 +110,7 @@ fn a_continued_turn_sends_the_queue_after_it_without_a_hold() {
     });
     assert!(!h.queue_held(id));
     let items = timeline(&h, id);
-    assert!(notices(&items).iter().any(|n| n.ends_with("Continuing it.")), "{:?}", notices(&items));
-    assert!(!notices(&items).iter().any(|n| n.contains("resume the queue")), "{:?}", notices(&items));
+    assert_eq!(notices(&items), [format!("{STOPPED} Continuing it.")]);
     let turn_of = |said: &str| items.iter().find(|i| matches!(&i.body, ItemBody::User(m) if m.text == said)).map(|i| i.turn);
     assert_eq!((turn_of(CONTINUE_PROMPT), turn_of("after the restart")), (Some(2), Some(3)), "the continued turn goes first");
     assert!(assistant_said(&items, "echo: after the restart"));
@@ -128,9 +127,8 @@ fn nothing_continues_when_the_setting_is_off_and_the_queue_waits() {
     h.wait("queue held after the restart", |h| h.queue_held(id));
     std::thread::sleep(Duration::from_millis(300));
     let items = timeline(&h, id);
-    let said = notices(&items);
-    assert!(said.iter().any(|n| n.contains("is off in Settings") && n.ends_with("Send a message to continue.")), "{said:?}");
-    assert!(said.iter().any(|n| n.contains("resume the queue")), "{said:?}");
+    // One notice: the stopped turn and the queue it holds.
+    assert_eq!(notices(&items), ["Orbit restarted; this turn stopped. 1 queued message waits until you resume the queue."]);
     assert!(items.iter().all(|i| i.turn <= 2), "nothing was sent");
     assert!(!items.iter().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == CONTINUE_PROMPT)));
     assert_eq!(h.thread(id).status, ThreadStatus::Idle);
@@ -152,12 +150,10 @@ fn a_turn_cut_off_over_an_hour_ago_is_not_continued_and_the_queue_waits() {
         assert!(o.store.settings().sessions.resume_after_restart);
         assert!(o.runtimes.get(&id).is_some_and(|r| r.queue_held && r.queue.len() == 1 && r.turn.is_none()));
         let items = o.store.load_timeline(id).unwrap().items().to_vec();
-        let said = notices(&items);
-        assert!(
-            said.iter().any(|n| n.starts_with("Orbit restarted 5 hours after this turn was cut off, so it wasn’t continued.")),
-            "{said:?}"
+        assert_eq!(
+            notices(&items),
+            ["Orbit restarted 5 hours after this turn stopped. 1 queued message waits until you resume the queue."]
         );
-        assert!(said.iter().any(|n| n.contains("resume the queue")), "{said:?}");
         assert!(!items.iter().any(|i| matches!(&i.body, ItemBody::User(m) if m.text == CONTINUE_PROMPT)));
         assert_eq!(o.store.thread(id).unwrap().turns, 1);
         o.shutdown();
@@ -190,9 +186,52 @@ fn a_continued_turn_cut_off_again_is_not_continued_twice() {
     let h = Harness::open(dir.path().to_owned());
     std::thread::sleep(Duration::from_millis(300));
     let items = timeline(&h, id);
-    assert!(notices(&items).iter().any(|n| n.contains("isn’t continued a second time")), "{:?}", notices(&items));
+    assert_eq!(
+        notices(&items),
+        [format!("{STOPPED} Continuing it."), "Orbit restarted again; this turn stopped. Send a message to continue.".to_owned()]
+    );
     assert!(items.iter().all(|i| i.turn <= 2), "no third turn");
     assert_eq!(h.thread(id).status, ThreadStatus::Idle);
+}
+
+#[test]
+fn a_stopped_turn_is_reported_once_however_often_orbit_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = Settings::default();
+    settings.sessions.resume_after_restart = false;
+    let id = cut_off(dir.path(), fake_launcher(), Some(settings));
+    for _ in 0..3 {
+        let mut h = Harness::open(dir.path().to_owned());
+        h.wait("recovered", |h| !timeline(h, id).is_empty() && h.thread(id).status == ThreadStatus::Idle);
+        std::thread::sleep(Duration::from_millis(100));
+        h.engine.shutdown();
+    }
+    let h = Harness::open(dir.path().to_owned());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(notices(&timeline(&h, id)), [format!("{STOPPED} Send a message to continue.")]);
+}
+
+#[test]
+fn a_request_a_restart_left_unanswered_closes_with_its_reason_and_one_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let id;
+    {
+        let mut h = Harness::open(dir.path().to_owned());
+        id = h.new_thread();
+        h.send(id, "ask");
+        h.wait("the request", |h| h.thread(id).status == ThreadStatus::Waiting);
+        h.engine.shutdown();
+    }
+    let h = Harness::open(dir.path().to_owned());
+    std::thread::sleep(Duration::from_millis(300));
+    let items = timeline(&h, id);
+    let resolution = items.iter().find_map(|i| match &i.body {
+        ItemBody::Request(r) => r.resolution.clone(),
+        _ => None,
+    });
+    assert_eq!(resolution.and_then(|d| d.unanswered_reason()), Some(UnansweredReason::Restarted));
+    assert_eq!(notices(&items), [format!("{STOPPED} Send a message to continue.")]);
+    assert!(h.thread(id).pending.is_empty());
 }
 
 #[test]

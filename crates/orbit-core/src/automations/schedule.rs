@@ -82,7 +82,7 @@ impl Schedule {
         out
     }
 
-    /// A short description: `weekdays 9:00`, `every 15 min`.
+    /// A short description: `weekdays 09:00`, `every 15 min`.
     pub fn describe(&self) -> String {
         match self {
             Schedule::Interval { every_ms } => describe_minutes(every_ms / MINUTE_MS),
@@ -511,7 +511,7 @@ impl Matcher {
         let mut text = parts.join(" · ");
         if let Some((d, m)) = self.until {
             let (y, mo, dd) = civil_from_days(d);
-            text.push_str(&format!(" until {dd} {} {y} {}:{:02}", SHORT_MONTHS[mo as usize - 1], m / 60, m % 60));
+            text.push_str(&format!(" until {dd} {} {y} {}", SHORT_MONTHS[mo as usize - 1], clock(m / 60, m % 60)));
         }
         text
     }
@@ -536,12 +536,12 @@ impl Matcher {
             return (false, format!("hourly at {}", list(&minutes.iter().map(|m| format!(":{m:02}")).collect::<Vec<_>>())));
         }
         if let (Some(step), [minute]) = (step_of(&hours, 24), minutes.as_slice()) {
-            let from = if hours[0] == 0 { String::new() } else { format!(" from {}:{minute:02}", hours[0]) };
+            let from = if hours[0] == 0 { String::new() } else { format!(" from {}", clock(hours[0], *minute)) };
             return (false, format!("every {step} hours at :{minute:02}{from}"));
         }
         if hours.len() * minutes.len() <= 4 {
             let times: Vec<String> =
-                hours.iter().flat_map(|h| minutes.iter().map(move |m| format!("{h}:{m:02}"))).collect();
+                hours.iter().flat_map(|h| minutes.iter().map(move |m| clock(*h, *m))).collect();
             return (true, list(&times));
         }
         (false, format!("{} times a day", hours.len() * minutes.len()))
@@ -824,6 +824,12 @@ pub fn local_day(tz: &TimeZone, ms: u64) -> u32 {
     days_from_civil(dt.year() as i32, dt.month() as u32, dt.day() as u32).max(0) as u32
 }
 
+/// A time of day as descriptions write it: `09:00`, 24-hour with two-digit
+/// hours, like the app's own clock times and [`local_date_time`].
+fn clock(hour: u32, minute: u32) -> String {
+    format!("{hour:02}:{minute:02}")
+}
+
 /// `YYYY-MM-DD` and `HH:MM` of an instant in `tz`.
 pub fn local_date_time(tz: &TimeZone, ms: u64) -> (String, String) {
     let Ok(ts) = Timestamp::from_millisecond(ms as i64) else { return (String::new(), String::new()) };
@@ -901,10 +907,10 @@ mod tests {
         // Friday 2026-11-27 10:00 → Monday, Tuesday…
         let from = at(tz, 2026, 11, 27, 10, 0);
         assert_eq!(upcoming(&s, tz, from, 3), ["2026-11-30 09:00", "2026-12-01 09:00", "2026-12-02 09:00"]);
-        assert_eq!(s.describe(), "weekdays 9:00");
+        assert_eq!(s.describe(), "weekdays 09:00");
         let r = rule("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0", tz);
         assert_eq!(r.upcoming(from, 5), s.upcoming(from, 5));
-        assert_eq!(r.describe(), "weekdays 9:00");
+        assert_eq!(r.describe(), "weekdays 09:00");
     }
 
     #[test]
@@ -956,12 +962,12 @@ mod tests {
         assert_eq!(cron("@hourly", "UTC").describe(), "hourly at :00");
         assert_eq!(cron("*/15 * * * *", "UTC").describe(), "every 15 min");
         assert_eq!(cron("0 */2 * * *", "UTC").describe(), "every 2 hours at :00");
-        assert_eq!(cron("0 9,14 * * MON-FRI", "UTC").describe(), "weekdays 9:00 and 14:00");
-        assert_eq!(cron("0 3 * * 0", "UTC").describe(), "Sundays 3:00");
-        assert_eq!(cron("0 3 * * 7", "UTC").describe(), "Sundays 3:00");
-        assert_eq!(cron("0 2 * * *", "UTC").describe(), "daily 2:00");
-        assert_eq!(cron("0 0 1,15 * *", "UTC").describe(), "monthly on the 1st and 15th 0:00");
-        assert_eq!(cron("0 0 1 jan *", "UTC").describe(), "monthly on the 1st in Jan 0:00");
+        assert_eq!(cron("0 9,14 * * MON-FRI", "UTC").describe(), "weekdays 09:00 and 14:00");
+        assert_eq!(cron("0 3 * * 0", "UTC").describe(), "Sundays 03:00");
+        assert_eq!(cron("0 3 * * 7", "UTC").describe(), "Sundays 03:00");
+        assert_eq!(cron("0 2 * * *", "UTC").describe(), "daily 02:00");
+        assert_eq!(cron("0 0 1,15 * *", "UTC").describe(), "monthly on the 1st and 15th 00:00");
+        assert_eq!(cron("0 0 1 jan *", "UTC").describe(), "monthly on the 1st in Jan 00:00");
         for bad in ["* * * *", "61 * * * *", "* 24 * * *", "5-1 * * * *", "*/0 * * * *", "@sometimes", "0 0 0 * *"] {
             assert!(Matcher::cron(bad).is_err(), "{bad} should not parse");
         }
@@ -989,6 +995,7 @@ mod tests {
         assert_eq!(got, ["2026-11-03 03:05", "2026-11-03 06:05"]);
         let until = rule("FREQ=DAILY;BYHOUR=9;UNTIL=20261105", tz);
         assert_eq!(until.upcoming(at(tz, 2026, 11, 3, 0, 0), 10).len(), 2);
+        assert!(until.describe().ends_with(" until 5 Nov 2026 00:00"), "{}", until.describe());
         for bad in ["BYDAY=MO", "FREQ=DAILY;COUNT=3", "FREQ=WEEKLY;BYDAY=XX", "FREQ=MINUTELY", "FREQ=DAILY;BYHOUR=25", "FREQ=WEEKLY;BYDAY=1MO"] {
             assert!(Matcher::rule(bad).is_err(), "{bad} should not parse");
         }

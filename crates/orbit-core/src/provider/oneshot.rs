@@ -147,7 +147,8 @@ async fn run_cli(binary: &Path, args: &[String], env: &[(String, String)], stdin
 }
 
 async fn claude(launch: &Launch, prompt: &str, model: Option<&str>) -> Result<String, String> {
-    let binary = super::claude::resolve(launch.binary.as_deref()).ok_or("Claude Code is not installed.")?;
+    let binary = super::claude::resolve(launch.binary.as_deref())
+        .ok_or_else(|| super::claude::not_found(launch.binary.as_deref(), super::Shown::Error))?;
     let args: Vec<String> = [
         "-p",
         "--output-format",
@@ -197,7 +198,8 @@ pub fn parse_claude(out: &str) -> Result<String, String> {
 }
 
 async fn codex(launch: &Launch, prompt: &str, model: Option<&str>) -> Result<String, String> {
-    let binary = super::process::resolve_binary("codex", launch.binary.as_deref(), &[]).ok_or("Codex is not installed.")?;
+    let binary = super::process::resolve_binary("codex", launch.binary.as_deref(), &[])
+        .ok_or_else(|| super::codex::not_found_message(launch.binary.as_deref(), super::Shown::Error))?;
     let out_file = scratch_dir().join(format!("codex-{}.txt", uuid::Uuid::new_v4().simple()));
     let mut args: Vec<String> = vec![
         "exec".into(),

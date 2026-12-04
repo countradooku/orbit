@@ -103,12 +103,12 @@ pub(crate) fn answers(request: &AgentRequest, always: bool) -> (Vec<Answer>, Vec
     (shown.into_iter().map(|(_, a)| a).collect(), more)
 }
 
-/// The reason the engine gives a request that a restart left unanswered
-/// (`orbit-core`'s orchestrator).
-const RESTART_FEEDBACK: &str = "Orbit restarted before this was answered.";
-
 /// How an answered request reads in the timeline.
 pub(crate) fn resolution_label(request: &AgentRequest, decision: &Decision) -> String {
+    // Orbit's own reason, not the user's words: no quotes.
+    if let Some(reason) = decision.unanswered_reason() {
+        return reason.summary().into();
+    }
     if let Decision::Choose { id } = decision
         && let Some(choice) = request.choice(id)
     {
@@ -123,8 +123,6 @@ pub(crate) fn resolution_label(request: &AgentRequest, decision: &Decision) -> S
         Decision::AllowForSession => "Allowed for this session".into(),
         Decision::AllowAlways => "Always allowed".into(),
         Decision::Deny { feedback } if feedback.trim().is_empty() => "Denied".into(),
-        // Orbit's own reason, not the user's words: no quotes.
-        Decision::Deny { feedback } if feedback.trim() == RESTART_FEEDBACK => "Not answered: Orbit restarted first".into(),
         Decision::Deny { feedback } => format!("Denied: “{}”", feedback.trim()),
         Decision::Cancel => "Denied and stopped".into(),
         Decision::Answer { .. } | Decision::AnswerWith { .. } | Decision::Choose { .. } => "Answered".into(),
@@ -149,7 +147,7 @@ impl ThreadView {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.sending.remove(&request);
                 if let Err(message) = result {
-                    window.push_notification(gpui_kit::component::notification::Notification::error(message).title("Couldn’t answer"), cx);
+                    window.push_notification(crate::notify::error(message).title("Couldn’t send the answer"), cx);
                 }
                 this.remeasure_request(request, cx);
                 cx.notify();
@@ -237,13 +235,20 @@ pub(crate) fn render(
         }
     };
     if let Some(decision) = resolution {
-        let denied = matches!(decision.kind(request), ChoiceKind::Deny | ChoiceKind::Cancel);
+        // Closed without an answer is neither a yes nor a no.
+        let icon = if decision.unanswered_reason().is_some() {
+            IconName::Minus
+        } else if matches!(decision.kind(request), ChoiceKind::Deny | ChoiceKind::Cancel) {
+            IconName::Close
+        } else {
+            IconName::Check
+        };
         return h_flex()
             .mt_1()
             .gap_1p5()
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child(Icon::new(if denied { IconName::Close } else { IconName::Check }).xsmall())
+            .child(Icon::new(icon).xsmall())
             .child(div().flex_none().child(resolution_label(request, decision)))
             .child("·")
             .child(div().min_w_0().truncate().child(title))
@@ -301,6 +306,16 @@ pub(crate) fn render(
         .into_any_element()
 }
 
+/// How an answered plan reads: approved, kept planning, or closed by Orbit
+/// before anyone answered (a restart), which is neither.
+fn plan_outcome(request: &AgentRequest, decision: &Decision) -> &'static str {
+    match decision.unanswered_reason() {
+        Some(reason) => reason.summary(),
+        None if decision.kind(request).allows() => "Plan approved",
+        None => "Kept planning",
+    }
+}
+
 /// Why an agent asks although its thread has Full access: its own rules or
 /// checks still apply. `None` below Full access, where asking is expected.
 pub(crate) fn full_access_note(config: &ThreadConfig, agent: &str) -> Option<String> {
@@ -329,7 +344,7 @@ fn render_question(
 ) -> AnyElement {
     let answer = match resolution {
         Some(Decision::Answer { text }) => Some(format!("Answered: {}", text.replace('\n', ", "))),
-        Some(_) => Some("Not answered".to_owned()),
+        Some(d) => Some(d.unanswered_reason().map_or("Not answered", |r| r.summary()).to_owned()),
         None => None,
     };
     let pending = answer.is_none();
@@ -458,7 +473,7 @@ fn render_plan(
     };
     let heading = plan_heading(plan);
     if let Some(decision) = resolution {
-        let approved = decision.kind(request).allows();
+        let outcome = plan_outcome(request, decision);
         return v_flex()
             .mt_2()
             .gap_1()
@@ -476,7 +491,7 @@ fn render_plan(
                             .hover(|s| s.text_color(theme.foreground))
                             .on_click(toggle)
                             .child(Icon::new(Lucide::ListChecks).xsmall())
-                            .child(div().flex_none().child(if approved { "Plan approved" } else { "Kept planning" }))
+                            .child(div().flex_none().child(outcome))
                             .child("·")
                             .child(div().min_w_0().truncate().child(heading))
                             .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall()),
@@ -580,7 +595,7 @@ fn plan_actions(this: &ThreadView, weak: &WeakEntity<ThreadView>, request: &Agen
 
 #[cfg(test)]
 mod tests {
-    use super::{answers, full_access_note, offers_always, resolution_label};
+    use super::{answers, full_access_note, offers_always, plan_outcome, resolution_label};
     use orbit_proto::*;
 
     #[test]
@@ -657,8 +672,25 @@ mod tests {
         assert_eq!(resolution_label(&r, &Decision::Choose { id: "no".into() }), "Denied");
         assert_eq!(resolution_label(&r, &Decision::Deny { feedback: " use pnpm ".into() }), "Denied: “use pnpm”");
         assert_eq!(resolution_label(&r, &Decision::Cancel), "Denied and stopped");
-        let restarted = Decision::Deny { feedback: "Orbit restarted before this was answered.".into() };
-        assert_eq!(resolution_label(&r, &restarted), "Not answered: Orbit restarted first");
+        let restarted = Decision::unanswered(UnansweredReason::Restarted);
+        assert_eq!(resolution_label(&r, &restarted), "Not answered: Orbit restarted");
+        // Not the user's words, so not quoted as a denial.
+        let withdrawn = Decision::unanswered(UnansweredReason::Withdrawn);
+        assert_eq!(resolution_label(&r, &withdrawn), "Withdrawn by the agent");
+    }
+
+    #[test]
+    fn a_plan_a_restart_closed_was_neither_approved_nor_kept() {
+        let plan = AgentRequest {
+            id: RequestId::new(),
+            provider_ref: String::new(),
+            kind: RequestKind::Plan { plan: "1. Do it".into() },
+            resolution: None,
+            choices: Vec::new(),
+        };
+        assert_eq!(plan_outcome(&plan, &Decision::Allow), "Plan approved");
+        assert_eq!(plan_outcome(&plan, &Decision::Deny { feedback: "smaller".into() }), "Kept planning");
+        assert_eq!(plan_outcome(&plan, &Decision::unanswered(UnansweredReason::Restarted)), "Not answered: Orbit restarted");
     }
 
     #[test]

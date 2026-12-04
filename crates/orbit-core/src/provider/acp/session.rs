@@ -35,7 +35,7 @@ pub async fn run(spec: SessionSpec, events: EventSender, inputs: Inputs) {
         let _ = events.send((thread, event));
     };
     let Some(binary) = super::resolve(spec.binary.as_deref()) else {
-        emit(&events, spec.thread, AgentEvent::Exited { error: Some(super::not_found(spec.binary.as_deref())) });
+        emit(&events, spec.thread, AgentEvent::Exited { error: Some(super::not_found(spec.binary.as_deref(), crate::provider::Shown::Error)) });
         return;
     };
     let name = binary.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "The agent".into());

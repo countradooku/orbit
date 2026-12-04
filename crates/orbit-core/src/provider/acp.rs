@@ -102,10 +102,17 @@ pub(crate) fn resolve(binary: Option<&Path>) -> Option<PathBuf> {
     binary.and_then(|b| resolve_command(Some(b), "", &common_install_dirs()))
 }
 
-fn not_found(binary: Option<&Path>) -> String {
+/// [`super::not_found`] for an agent run by a command of the user's
+/// choosing: its card's field is Program, and the command names it.
+pub(crate) fn not_found(binary: Option<&Path>, shown: super::Shown) -> String {
+    let place = match shown {
+        super::Shown::Check => "",
+        super::Shown::Error => " in Settings › Agents",
+    };
     match binary {
-        Some(b) => format!("`{}` was not found. Install the agent, or set its path in Settings.", b.display()),
-        None => "This agent has no command configured. Set one in Settings.".to_owned(),
+        Some(b) => format!("{} wasn’t found. Install the agent, or check its program{place}.", b.display()),
+        None if shown == super::Shown::Check => "Set the program that runs it.".to_owned(),
+        None => format!("This agent has no program set. Set one{place}."),
     }
 }
 
@@ -160,7 +167,7 @@ pub(crate) fn terminal_method(result: &Value, program: &Path, configured: &[Stri
 /// Starts the agent, asks it how it signs in (advertising terminal sign-in
 /// for this handshake only) and stops it.
 pub async fn terminal_login(binary: Option<PathBuf>, args: &[String], env: &[(String, String)]) -> Result<TerminalLogin, String> {
-    let path = resolve(binary.as_deref()).ok_or_else(|| not_found(binary.as_deref()))?;
+    let path = resolve(binary.as_deref()).ok_or_else(|| not_found(binary.as_deref(), super::Shown::Error))?;
     let params = json!({
         "protocolVersion": PROTOCOL_VERSION,
         "clientCapabilities": {
@@ -221,7 +228,7 @@ pub async fn probe(binary: Option<PathBuf>, args: &[String], env: &[(String, Str
         ..Default::default()
     };
     let Some(path) = resolve(binary.as_deref()) else {
-        return ProviderInfo { models: Vec::new(), message: Some(not_found(binary.as_deref())), ..base };
+        return ProviderInfo { models: Vec::new(), message: Some(not_found(binary.as_deref(), super::Shown::Check)), ..base };
     };
     let base = ProviderInfo { installed: true, binary: Some(path.display().to_string()), ..base };
     let result = match initialize(&path, args, env, &initialize_params()).await {

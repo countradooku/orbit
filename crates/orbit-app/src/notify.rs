@@ -1,9 +1,9 @@
-//! Calm notifications: tell the user when an agent needs them, fails or
-//! finishes, and nothing more.
+//! Calm notifications: tell the user when an agent needs them, fails,
+//! waits for a usage limit or finishes, and nothing more.
 //!
 //! * **Transitions only.** A thread notifies when it gets a request it did
-//!   not have, fails, or finishes a turn; never on the first load, never
-//!   twice for the same request.
+//!   not have, fails, starts waiting for a usage limit, or finishes a turn;
+//!   never on the first load, never twice for the same request.
 //! * **Not for what you are looking at.** Threads on screen in a focused
 //!   window (the open thread and every tile) are skipped.
 //! * **Bursts coalesce.** Notes that arrive within [`QUIET`] of each other
@@ -43,6 +43,9 @@ pub enum NoteKind {
     /// Most urgent first: the order also ranks a burst's headline.
     NeedsYou,
     Failed,
+    /// Waiting for a usage limit to reset: not a failure, the turn goes on
+    /// by itself after the reset.
+    Quota,
     Finished,
 }
 
@@ -99,13 +102,21 @@ impl Tracker {
                 (Some(pending), _) if prefs.requests => {
                     Some((NoteKind::NeedsYou, request_line(&pending.request.kind)))
                 }
-                (None, Attention::Failed | Attention::RateLimited) if before.attention != attention && prefs.failed => {
+                // One setting covers both (Settings › Notifications).
+                (None, Attention::Failed) if before.attention != attention && prefs.failed => {
                     let detail = match &thread.status {
                         ThreadStatus::Failed { message } => message.clone(),
-                        ThreadStatus::RateLimited { resets_ms } => crate::format::resets_at(*resets_ms, now_ms()),
                         _ => "The turn failed.".into(),
                     };
                     Some((NoteKind::Failed, detail))
+                }
+                (None, Attention::RateLimited) if before.attention != attention && prefs.failed => {
+                    let resets_ms = match thread.status {
+                        ThreadStatus::RateLimited { resets_ms } => resets_ms,
+                        _ => 0,
+                    };
+                    let resets = crate::format::resets_at(resets_ms, now_ms());
+                    Some((NoteKind::Quota, format!("Waiting for the usage limit. {resets}.")))
                 }
                 (None, Attention::Unread) if before.attention == Attention::Working && prefs.finished => {
                     Some((NoteKind::Finished, "Finished. The result is ready.".into()))
@@ -158,12 +169,15 @@ pub fn summarize(notes: &[Note]) -> Option<Summary> {
         });
     }
     let count = |kind: NoteKind| per_thread.iter().filter(|n| n.kind == kind).count();
-    let (needs, failed, finished) = (count(NoteKind::NeedsYou), count(NoteKind::Failed), count(NoteKind::Finished));
+    let (needs, failed, quota, finished) =
+        (count(NoteKind::NeedsYou), count(NoteKind::Failed), count(NoteKind::Quota), count(NoteKind::Finished));
     let n = per_thread.len();
     let title = if needs == n {
         format!("{n} threads need you")
     } else if failed == n {
         format!("{n} turns failed")
+    } else if quota == n {
+        format!("{n} threads wait for the usage limit")
     } else if finished == n {
         format!("{n} threads finished")
     } else {
@@ -173,6 +187,9 @@ pub fn summarize(notes: &[Note]) -> Option<Summary> {
         }
         if failed > 0 {
             parts.push(format!("{failed} failed"));
+        }
+        if quota > 0 {
+            parts.push(format!("{quota} waiting for the usage limit"));
         }
         if finished > 0 {
             parts.push(format!("{finished} finished"));
@@ -391,5 +408,35 @@ mod tests {
         assert_eq!(mixed.title, "1 needs you · 1 failed · 1 finished");
         assert_eq!(mixed.body, "A, B, C");
         assert!(summarize(&[]).is_none());
+    }
+
+    #[test]
+    fn a_usage_limit_is_a_wait_not_a_failure() {
+        let prefs = NotificationSettings::default();
+        let mut tracker = Tracker::default();
+        let mut a = thread("Fix the parser");
+        let mut b = thread("Write the docs");
+        a.status = ThreadStatus::Running;
+        b.status = ThreadStatus::Running;
+        tracker.observe([&a, &b].into_iter(), &prefs, |_| false);
+        a.status = ThreadStatus::RateLimited { resets_ms: 0 };
+        b.status = ThreadStatus::RateLimited { resets_ms: 0 };
+        let notes = tracker.observe([&a, &b].into_iter(), &prefs, |_| false);
+        assert_eq!(notes.iter().map(|n| n.kind).collect::<Vec<_>>(), [NoteKind::Quota, NoteKind::Quota]);
+        assert_eq!(notes[0].detail, "Waiting for the usage limit. Resets soon.");
+        // A burst of them doesn't read as failed turns.
+        let burst = summarize(&notes).unwrap();
+        assert_eq!((burst.kind, burst.title.as_str()), (NoteKind::Quota, "2 threads wait for the usage limit"));
+        // A failure stays a failure, and ranks above the wait.
+        let c = ThreadId::new();
+        let failed = Note { thread: c, kind: NoteKind::Failed, title: "C".into(), detail: "boom".into() };
+        let mixed = summarize(&[notes[0].clone(), failed]).unwrap();
+        assert_eq!((mixed.kind, mixed.title.as_str()), (NoteKind::Failed, "1 failed · 1 waiting for the usage limit"));
+        // The failures setting covers limits too.
+        let quiet = NotificationSettings { failed: false, ..prefs };
+        a.status = ThreadStatus::Running;
+        tracker.observe([&a].into_iter(), &quiet, |_| false);
+        a.status = ThreadStatus::RateLimited { resets_ms: 0 };
+        assert!(tracker.observe([&a].into_iter(), &quiet, |_| false).is_empty());
     }
 }

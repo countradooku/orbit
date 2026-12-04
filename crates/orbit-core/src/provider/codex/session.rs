@@ -272,7 +272,7 @@ impl Session {
 
     async fn connect(&mut self, inputs: &mut Inputs) -> Exit {
         let Some(binary) = super::resolve(self.spec.binary.as_deref()) else {
-            return Exit::Fatal(super::not_found_message(self.spec.binary.as_deref()));
+            return Exit::Fatal(super::not_found_message(self.spec.binary.as_deref(), crate::provider::Shown::Error));
         };
         let (mut conn, mut lines) = match Connection::spawn_with(
             &binary,
