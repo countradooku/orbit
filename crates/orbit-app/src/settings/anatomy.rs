@@ -85,19 +85,23 @@ pub(super) fn page(page: &SettingPage, frame: &Frame, window: &mut Window, cx: &
                 }),
         )
         .when(page.resettable, |el| {
+            // Centered on the title's line (text_xl's 1.75rem), not on the
+            // top of its box, whether or not a description follows.
             el.child(
-                Button::new("reset-page")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(Lucide::Undo2))
-                    .label("Reset all")
-                    .tooltip("Reset every setting on this page")
-                    .disabled(!any_dirty)
-                    .on_click(move |_, window, cx| {
-                        for reset in &dirty {
-                            reset(window, cx);
-                        }
-                    }),
+                h_flex().flex_none().h(rems(1.75)).items_center().child(
+                    Button::new("reset-page")
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(Lucide::Undo2))
+                        .label("Reset all")
+                        .tooltip("Reset every setting on this page")
+                        .disabled(!any_dirty)
+                        .on_click(move |_, window, cx| {
+                            for reset in &dirty {
+                                reset(window, cx);
+                            }
+                        }),
+                ),
             )
         });
     let mut body = v_flex().w_full().max_w(rems(FRAME_REMS)).mx_auto().px_8().pt_6().pb_12().gap_8().child(header);
