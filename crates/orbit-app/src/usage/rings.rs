@@ -158,7 +158,10 @@ pub fn account(a: &AccountQuota, now: u64, open: Option<OpenThread>, cx: &App) -
     let updated = match (a.updated_ms, &a.status) {
         (_, QuotaStatus::Loading) => Some("Reading…".to_owned()),
         (0, _) => None,
-        (at, _) => Some(format!("Updated {}", format::relative_time(at, now)).replace("Updated now", "Updated just now")),
+        (at, _) => Some(match format::relative_time(at, now) {
+            ago if ago == "now" => "Updated just now".to_owned(),
+            ago => format!("Updated {ago} ago"),
+        }),
     };
     let message = match &a.status {
         QuotaStatus::NoPlan(m) | QuotaStatus::Unavailable(m) => Some(m.clone()),
