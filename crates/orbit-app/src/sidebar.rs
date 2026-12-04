@@ -1927,13 +1927,13 @@ impl Render for Sidebar {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(if !self.query.is_empty() {
-                        "No thread matches. Search messages too with # in the palette."
+                        "No threads match. To search messages, type # in the palette."
                     } else if filtered {
-                        "No thread in the projects shown. The filter above shows the others."
+                        "No threads in the projects shown. Use the filter above to show the others."
                     } else if unreached {
                         "Threads on this host show once it is connected."
                     } else if has_projects {
-                        "No threads yet. Start one from New thread."
+                        "No threads yet. Start one with New thread."
                     } else {
                         "Add a folder to start working in it. Orbit uses your existing checkout."
                     })
