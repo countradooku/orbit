@@ -257,7 +257,7 @@ impl Render for RaceControl {
                     .small()
                     .selected(racing)
                     .icon(Icon::new(Lucide::Layers))
-                    .label(if racing { format!("Race ×{count}") } else { "Race".to_owned() })
+                    .label(if racing { format!("Race ×{count}") } else { "Race…".to_owned() })
                     .tooltip("Race this prompt across several candidates"),
             )
             .content(move |_, _, cx| {
