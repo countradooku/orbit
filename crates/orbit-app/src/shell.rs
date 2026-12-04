@@ -1854,6 +1854,9 @@ impl Workspace {
                         .children(crate::host_mark::title_item(&self.app, cx)),
                 )
                 .when(!in_guide, |el| el.child(div().h_4().w(px(1.)).bg(theme.title_bar_border)))
+                // The title bar's buttons call the shell itself: an action
+                // dispatched from the focus is lost while the focused view
+                // hasn't drawn yet (a thread just opened).
                 .when(!in_settings && !in_guide, |el| {
                     el.child(
                         Button::new("title-forge")
@@ -1863,7 +1866,7 @@ impl Workspace {
                             .label("Pull requests")
                             .selected(self.route == Route::Forge)
                             .tooltip_with_action("Pull requests and issues", &GoPullRequests, None)
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(GoPullRequests), cx)),
+                            .on_click(cx.listener(|this, _, window, cx| this.go_pull_requests(&GoPullRequests, window, cx))),
                     )
                     .child(
                         Button::new("title-automations")
@@ -1873,7 +1876,7 @@ impl Workspace {
                             .label("Automations")
                             .selected(self.route == Route::Automations)
                             .tooltip_with_action("Scheduled and triggered runs", &GoAutomations, None)
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(GoAutomations), cx)),
+                            .on_click(cx.listener(|this, _, window, cx| this.go_automations(&GoAutomations, window, cx))),
                     )
                     // Workflows are a Labs feature: shown once switched on,
                     // or while the host has workflows.
@@ -1886,7 +1889,7 @@ impl Workspace {
                             .label(if needs > 0 { format!("Workflows · {needs}") } else { "Workflows".to_owned() })
                             .selected(self.route == Route::Workflows)
                             .tooltip_with_action("Durable multi-step runs", &crate::workflows::GoWorkflows, None)
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::workflows::GoWorkflows), cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.navigate(Route::Workflows, window, cx)))
                     }))
                 })
                 .when(in_settings && !in_guide, |el| {
@@ -1897,7 +1900,7 @@ impl Workspace {
                             .icon(IconName::ArrowLeft)
                             .label("Back")
                             .tooltip_with_action("Close settings", &CloseSettings, None)
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(CloseSettings), cx)),
+                            .on_click(cx.listener(|this, _, window, cx| this.close_settings(&CloseSettings, window, cx))),
                     )
                 })
                 .child(div().flex_1())
@@ -1919,7 +1922,7 @@ impl Workspace {
                             .ghost()
                             .small()
                             .tooltip_with_action("Open the Inbox", &GoInbox, None)
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(GoInbox), cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.go_inbox(&GoInbox, window, cx)))
                             .child(
                                 h_flex()
                                     .gap_1p5()
@@ -2113,7 +2116,7 @@ impl Render for Workspace {
                                 .xsmall()
                                 .icon(Lucide::PanelLeftOpen)
                                 .tooltip_with_action("Show sidebar", &ToggleSidebar, None)
-                                .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx)),
+                                .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(&ToggleSidebar, window, cx))),
                         ),
                     )
             });
