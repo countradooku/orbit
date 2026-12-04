@@ -268,12 +268,14 @@ impl RenderOnce for QueuePanel {
                                 .gap_1()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("Enter saves · Esc cancels · saving it empty removes it")
+                                // Cancel and Save name the keys' results;
+                                // only the empty save needs saying.
+                                .child("Save it empty to remove it")
                                 .child(div().flex_1())
-                                .child(Button::new(("queue-cancel", item.0)).ghost().xsmall().label("Cancel").on_click(
+                                .child(Button::new(("queue-cancel", item.0)).ghost().xsmall().label("Cancel").tooltip("Cancel (Esc)").on_click(
                                     move |_, window, cx| cancel.update(cx, |c, cx| c.cancel_queue_edit(window, cx)),
                                 ))
-                                .child(Button::new(("queue-save", item.0)).primary().xsmall().label("Save").on_click(
+                                .child(Button::new(("queue-save", item.0)).primary().xsmall().label("Save").tooltip("Save (Enter)").on_click(
                                     move |_, window, cx| save.update(cx, |c, cx| c.save_queue_edit(window, cx)),
                                 )),
                         ),
@@ -293,9 +295,10 @@ impl RenderOnce for QueuePanel {
                     .pr_1()
                     .py_1()
                     .rounded(theme.radius)
+                    // The muted fill alone marks a waiting message; the
+                    // edge shows only while a row is dragged over it.
                     .border_1()
-                    .border_color(theme.border)
-                    .border_dashed()
+                    .border_color(transparent_black())
                     .bg(theme.muted)
                     .text_sm()
                     .cursor_grab()

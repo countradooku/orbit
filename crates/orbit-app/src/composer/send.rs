@@ -12,7 +12,7 @@
 //! * **Stop** is red, says "Stopping…" until the turn ends, and stays next to
 //!   Send while you type.
 
-use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Icon, IconName, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -215,7 +215,7 @@ impl Composer {
                 // Loading is as inert as disabled but keeps the red, so a
                 // pending stop still reads as Stop.
                 .loading(stopping)
-                .rounded(ButtonRounded::Size(px(999.)))
+                .rounded(super::pill(cx))
                 .map(|b| {
                     if stopping {
                         b.label("Stopping…")
@@ -246,7 +246,7 @@ impl Composer {
                     Button::new("send")
                         .primary()
                         .icon(action.icon())
-                        .rounded(ButtonRounded::Size(px(999.)))
+                        .rounded(super::pill(cx))
                         .tooltip(tooltip)
                         .accessibility_label(action.label())
                         .disabled(!enabled)
