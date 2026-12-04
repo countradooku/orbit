@@ -645,6 +645,8 @@ impl Workspace {
         let note = match summary.kind {
             NoteKind::NeedsYou => Notification::warning(summary.body.clone()),
             NoteKind::Failed => crate::notify::error(summary.body.clone()),
+            // Not an error: the turn goes on by itself after the reset.
+            NoteKind::Quota => Notification::info(summary.body.clone()),
             NoteKind::Finished => Notification::success(summary.body.clone()),
         }
         .title(summary.title.clone());
@@ -665,13 +667,15 @@ impl Workspace {
             window.push_notification(note, cx);
         } else {
             window.push_notification(note.system(), cx);
-            if summary.kind != NoteKind::Finished {
+            // Only what the user has to act on asks for attention.
+            if matches!(summary.kind, NoteKind::NeedsYou | NoteKind::Failed) {
                 window.request_attention();
             }
             // Each kind its own tone (Settings › Notifications › Sounds).
             let tone = match summary.kind {
                 NoteKind::NeedsYou => crate::sounds::Tone::NeedsYou,
-                NoteKind::Failed => crate::sounds::Tone::Failed,
+                // Settings › Notifications counts a usage limit with failures.
+                NoteKind::Failed | NoteKind::Quota => crate::sounds::Tone::Failed,
                 NoteKind::Finished => crate::sounds::Tone::Finished,
             };
             let p = prefs::get(cx);
