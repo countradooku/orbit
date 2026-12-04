@@ -123,6 +123,14 @@ impl Section {
     }
 }
 
+/// Whether a thread is listed in Needs you: a request, a usage limit, or a
+/// failure the user has not seen yet (a seen one is ready again). The
+/// palette and anything else that says "needs you" asks here, so they agree
+/// with the sidebar.
+pub(crate) fn needs_you(thread: &Thread) -> bool {
+    Section::of_thread(thread, false) == Section::NeedsYou
+}
+
 #[derive(Clone, Debug)]
 enum Entry {
     Section { section: Section, count: usize, open: bool },

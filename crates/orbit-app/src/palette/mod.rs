@@ -47,6 +47,7 @@ use orbit_proto::*;
 use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::shell::{Route, Workspace};
+use crate::sidebar::needs_you;
 use crate::thread::display_title;
 use crate::ui::{self, Attention, Glyph, StatusGlyph};
 use rank::Match;
@@ -571,17 +572,6 @@ fn promote(groups: &mut Groups, key: &str) {
 
 fn thread_key(id: ThreadId) -> String {
     format!("t:{}", id.0)
-}
-
-/// Whether a thread belongs in Needs you, as the sidebar sorts it: a
-/// request, a usage limit, or a failure the user has not seen yet (a seen
-/// one is ready again).
-fn needs_you(thread: &Thread) -> bool {
-    match Attention::of(thread) {
-        Attention::Waiting | Attention::RateLimited => true,
-        Attention::Failed => thread.unread,
-        Attention::Working | Attention::Unread | Attention::Idle => false,
-    }
 }
 
 /// How much a thread's state lifts it in results.
