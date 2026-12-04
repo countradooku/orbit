@@ -119,8 +119,16 @@ const SCOPES: [(Scope, &str); 5] = [
     (Scope::Thread, "All turns"),
     (Scope::Uncommitted, "Uncommitted"),
     (Scope::Branch, "Branch"),
-    (Scope::Commit, "Commit"),
+    (Scope::Commit, "Commits"),
 ];
+
+impl Scope {
+    /// The scope reads git history, so a folder that isn't a repository
+    /// has nothing to show for it (turns use Orbit's own checkpoints).
+    fn needs_git(self) -> bool {
+        matches!(self, Scope::Uncommitted | Scope::Branch | Scope::Commit)
+    }
+}
 
 type BranchSelect = SelectState<SearchableVec<SharedString>>;
 
@@ -177,6 +185,9 @@ pub struct ReviewView {
     diff: Entity<DiffState>,
     data: Rc<ReviewData>,
     error: Option<String>,
+    /// `error` is the engine failing to read the changes, not a scope
+    /// waiting for a pick.
+    load_failed: bool,
     loading: bool,
     reload: bool,
     generation: u64,
@@ -320,6 +331,7 @@ impl ReviewView {
             diff,
             data: Rc::new(ReviewData::empty()),
             error: None,
+            load_failed: false,
             loading: false,
             reload: false,
             generation: 0,
@@ -363,6 +375,9 @@ impl ReviewView {
             Some(DiffScope::Commit(sha)) => (view.scope, view.commit) = (Scope::Commit, Some(sha.into())),
             None => {}
         }
+        if view.scope.needs_git() && !view.is_repo(cx) {
+            view.scope = Scope::Turn;
+        }
         if view.scope == Scope::Branch {
             view.load_branches(window, cx);
         }
@@ -377,6 +392,17 @@ impl ReviewView {
 
     fn thread_record(&self, cx: &App) -> Option<Thread> {
         self.app.read(cx).state().threads.get(&self.thread).cloned()
+    }
+
+    /// The checkout is a git repository, or its status isn't known yet.
+    fn is_repo(&self, cx: &App) -> bool {
+        branch::live_git(self.app.read(cx), self.thread).is_none_or(|s| s.repo)
+    }
+
+    /// The scopes the sheet offers: the git ones only in a repository.
+    fn scopes(&self, cx: &App) -> Vec<(Scope, &'static str)> {
+        let repo = self.is_repo(cx);
+        SCOPES.into_iter().filter(|(s, _)| repo || !s.needs_git()).collect()
     }
 
     fn turns(&self, cx: &App) -> u32 {
@@ -481,6 +507,7 @@ impl ReviewView {
             self.reload = true;
             return;
         }
+        self.load_failed = false;
         let Some(scope) = self.diff_scope(cx) else {
             self.error = Some(if self.scope == Scope::Commit { "Pick a commit to show." } else { "Pick a branch to compare with." }.into());
             cx.notify();
@@ -488,7 +515,7 @@ impl ReviewView {
         };
         self.enter_scope(cx);
         if matches!(scope, DiffScope::Turn(_) | DiffScope::SinceTurn(_)) && self.turns(cx) == 0 {
-            self.error = Some("Nothing has run in this thread yet.".into());
+            self.error = Some("When the agent changes files in a turn, the changes show here.".into());
             self.set_data(Rc::new(ReviewData::empty()), cx);
             return;
         }
@@ -546,6 +573,7 @@ impl ReviewView {
                 }
                 Err(message) => {
                     self.error = Some(message);
+                    self.load_failed = true;
                     self.set_data(Rc::new(ReviewData::empty()), cx);
                 }
             }
@@ -1483,7 +1511,9 @@ fn side_of(side: Side) -> DiffSide {
 impl ReviewView {
     fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let turns = self.turns(cx);
-        let scope_ix = SCOPES.iter().position(|(s, _)| *s == self.scope).unwrap_or(0);
+        let scopes = self.scopes(cx);
+        let scope_ix = scopes.iter().position(|(s, _)| *s == self.scope).unwrap_or(0);
+        let picks: Vec<Scope> = scopes.iter().map(|(s, _)| *s).collect();
         let has_project = self.project(cx).is_some();
         let turn_picker = (self.scope == Scope::Turn && turns > 0).then(|| self.render_turn_picker(turns, cx));
         let branch_picker = (self.scope == Scope::Branch).then(|| match &self.branches {
@@ -1506,8 +1536,12 @@ impl ReviewView {
                     .segmented()
                     .small()
                     .selected_index(scope_ix)
-                    .on_click(cx.listener(|this, ix: &usize, window, cx| this.set_scope(SCOPES[*ix].0, window, cx)))
-                    .children(SCOPES.iter().map(|(_, label)| Tab::new().label(*label))),
+                    .on_click(cx.listener(move |this, ix: &usize, window, cx| {
+                        if let Some(scope) = picks.get(*ix) {
+                            this.set_scope(*scope, window, cx);
+                        }
+                    }))
+                    .children(scopes.iter().map(|(_, label)| Tab::new().label(*label))),
             )
             .children(turn_picker)
             .children(branch_picker)
@@ -1690,31 +1724,40 @@ impl ReviewView {
         let restored = ReviewMarks::read(cx, self.thread, |m| m.restored);
         let (app, id) = (self.app.clone(), self.thread);
         let view = cx.weak_entity();
+        // Committing, pull requests and merging are git's: a folder that
+        // isn't a repository has none of them (its turns still restore).
+        let git = branch::live_git(self.app.read(cx), self.thread).cloned();
+        let repo = git.as_ref().is_none_or(|g| g.repo);
+        let clean = git.as_ref().is_some_and(|g| g.repo && g.is_clean());
         h_flex()
             .gap_1()
-            .child(
-                Button::new("commit")
-                    .small()
-                    .icon(Lucide::GitCommitHorizontal)
-                    .label("Commit…")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let after = this.reload_after(cx);
-                        dialogs::commit(this.app.clone(), this.thread, this.change_context(cx), after, window, cx)
-                    })),
-            )
-            .child(
-                Button::new("pull-request")
-                    .small()
-                    .outline()
-                    .icon(Lucide::GitPullRequest)
-                    .label("Pull request…")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let files = this.data.files.iter().map(|f| f.path().to_owned()).collect();
-                        let after = this.reload_after(cx);
-                        dialogs::create_pr(this.app.clone(), this.thread, files, this.change_context(cx), after, window, cx)
-                    })),
-            )
-            .when(mergeable, |el| {
+            .when(repo, |el| {
+                el.child(
+                    Button::new("commit")
+                        .small()
+                        .icon(Lucide::GitCommitHorizontal)
+                        .label("Commit…")
+                        .disabled(clean)
+                        .when(clean, |b| b.tooltip("Nothing to commit: the working tree is clean"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let after = this.reload_after(cx);
+                            dialogs::commit(this.app.clone(), this.thread, this.change_context(cx), after, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("pull-request")
+                        .small()
+                        .outline()
+                        .icon(Lucide::GitPullRequest)
+                        .label("Pull request…")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let files = this.data.files.iter().map(|f| f.path().to_owned()).collect();
+                            let after = this.reload_after(cx);
+                            dialogs::create_pr(this.app.clone(), this.thread, files, this.change_context(cx), after, window, cx)
+                        })),
+                )
+            })
+            .when(repo && mergeable, |el| {
                 el.child(
                     Button::new("merge")
                         .small()
@@ -1729,7 +1772,7 @@ impl ReviewView {
                         })),
                 )
             })
-            .child(Button::new("review-more").small().ghost().icon(IconName::Ellipsis).dropdown_menu(move |menu, _, _| {
+            .child(Button::new("review-more").small().ghost().icon(IconName::Ellipsis).accessibility_label("More actions").dropdown_menu(move |menu, _, _| {
                 let mut menu = menu.min_w(px(260.));
                 if let Some(turn) = turn {
                     let app = app.clone();
@@ -2532,7 +2575,22 @@ impl Render for ReviewView {
         let p = prefs(cx);
         let conflicts = Rc::new(self.conflicts(cx));
         let body = if let Some(error) = &self.error {
-            crate::ui::empty_state(Icon::new(Lucide::FileDiff), "No changes to show", error.clone(), None, cx).into_any_element()
+            let (title, action) = if self.load_failed {
+                let retry = Button::new("review-retry")
+                    .outline()
+                    .label("Try again")
+                    .on_click(cx.listener(|this, _, _, cx| this.load(cx)))
+                    .into_any_element();
+                ("Couldn’t load the changes", Some(retry))
+            } else {
+                let title = match self.scope {
+                    Scope::Branch => "No branch to compare with",
+                    Scope::Commit => "No commit to show",
+                    _ => "No turns yet",
+                };
+                (title, None)
+            };
+            crate::ui::empty_state(Icon::new(Lucide::FileDiff), title, error.clone(), action, cx).into_any_element()
         } else if self.loading && self.data.is_empty() {
             v_flex().flex_1().items_center().justify_center().child(Spinner::new()).into_any_element()
         } else if self.visible.is_empty() && self.hidden_tests > 0 && self.filter_text.trim().is_empty() {
@@ -2551,15 +2609,27 @@ impl Render for ReviewView {
             )
             .into_any_element()
         } else if self.data.is_empty() {
+            let turn = self.turn_number(cx);
             let help = match self.scope {
-                Scope::Uncommitted => "Everything is committed. When the agent edits files, each change shows here to keep or revert.",
-                Scope::Branch => "This branch has nothing the other one doesn’t.",
-                _ if self.ignore_whitespace => "Only whitespace changed here, and Hide whitespace changes is on.",
-                _ if !self.left_out.is_empty() => "Every file this turn changed came from a pull, merge or rebase.",
-                Scope::Commit => "This commit doesn’t change any files.",
-                _ => "This scope didn’t change any files.",
+                Scope::Uncommitted => "Everything is committed. When the agent edits files, each change shows here to keep or revert.".to_owned(),
+                Scope::Branch => "This branch has nothing the other one doesn’t.".to_owned(),
+                _ if self.ignore_whitespace => "Only whitespace changed here, and Hide whitespace changes is on.".to_owned(),
+                _ if !self.left_out.is_empty() => "Every file this turn changed came from a pull, merge or rebase.".to_owned(),
+                Scope::Commit => "This commit doesn’t change any files.".to_owned(),
+                Scope::Turn if self.through_now => format!("Turn {turn} and the turns after it didn’t change any files."),
+                Scope::Turn => format!("Turn {turn} didn’t change any files."),
+                Scope::Thread => "No turn in this thread has changed files yet.".to_owned(),
             };
-            crate::ui::empty_state(Icon::new(Lucide::FileDiff), "No changes", help, None, cx).into_any_element()
+            // The one setting that can hide every change gets its way back
+            // here, since the summary row and its View menu are hidden.
+            let action = self.ignore_whitespace.then(|| {
+                Button::new("empty-show-whitespace")
+                    .outline()
+                    .label("Show whitespace changes")
+                    .on_click(cx.listener(|this, _, _, cx| this.set_ignore_whitespace(false, cx)))
+                    .into_any_element()
+            });
+            crate::ui::empty_state(Icon::new(Lucide::FileDiff), "No changes", help, action, cx).into_any_element()
         } else {
             let tree_panel = self.render_tree_panel(conflicts.clone(), cx);
             let diff = self.render_diff(conflicts.clone(), cx);
@@ -2586,7 +2656,9 @@ impl Render for ReviewView {
             .size_full()
             .gap_2()
             .child(self.render_toolbar(cx))
-            .child(self.render_summary(cx))
+            // The summary and its View menu describe the files on show;
+            // with none, the empty state says why.
+            .when(!self.data.is_empty(), |el| el.child(self.render_summary(cx)))
             .children(branch::banner(&self.app, self.thread, cx))
             .children(self.render_conflicts(&conflicts, cx))
             .children(self.render_find(cx))
