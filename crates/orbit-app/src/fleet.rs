@@ -4,6 +4,10 @@
 //! columns (status, title, project, agent, context, cost, last update),
 //! virtualized, sorted by what needs attention. The status a row shows is
 //! the status it is sorted by, so the order never contradicts the labels.
+//!
+//! From the keyboard: down and up (or j and k) move a selected row, Enter
+//! opens its thread. The selection follows its thread when the board
+//! re-sorts.
 
 use std::ops::Range;
 
@@ -18,6 +22,56 @@ use crate::format;
 use crate::shell::{Route, Workspace};
 use crate::thread::display_title;
 use crate::ui::{self, Glyph};
+
+gpui_kit::actions!(
+    orbit,
+    [
+        /// Selects the next row of the Fleet board.
+        FleetNext,
+        /// Selects the previous row of the Fleet board.
+        FleetPrevious,
+        /// Opens the thread of the selected row.
+        FleetOpen,
+    ]
+);
+
+/// The board's key context.
+pub const CONTEXT: &str = "Fleet";
+
+/// The board's keys, as the inbox moves: down and up, or j and k.
+pub fn bindings() -> Vec<KeyBinding> {
+    const ON_BOARD: Option<&str> = Some("Fleet && !Input");
+    vec![
+        KeyBinding::new("down", FleetNext, ON_BOARD),
+        KeyBinding::new("j", FleetNext, ON_BOARD),
+        KeyBinding::new("up", FleetPrevious, ON_BOARD),
+        KeyBinding::new("k", FleetPrevious, ON_BOARD),
+        KeyBinding::new("enter", FleetOpen, ON_BOARD),
+    ]
+}
+
+/// The row `delta` rows from `selected`, held at the ends; with nothing
+/// selected, a step down picks the first row and a step up the last.
+fn step(rows: &[ThreadId], selected: Option<ThreadId>, delta: isize) -> Option<ThreadId> {
+    let last = rows.len().checked_sub(1)?;
+    let ix = match selected.and_then(|id| rows.iter().position(|r| *r == id)) {
+        Some(ix) => ix.saturating_add_signed(delta).min(last),
+        None if delta < 0 => last,
+        None => 0,
+    };
+    rows.get(ix).copied()
+}
+
+/// The selection after a re-sort: its thread wherever it moved; if that
+/// thread left the board, the row now at its old place (or the last row).
+fn reselect(before: &[ThreadId], after: &[ThreadId], selected: Option<ThreadId>) -> Option<ThreadId> {
+    let id = selected?;
+    if after.contains(&id) {
+        return Some(id);
+    }
+    let old = before.iter().position(|r| *r == id)?;
+    after.get(old.min(after.len().checked_sub(1)?)).copied()
+}
 
 /// The width of each fixed column, in rems; the title takes the rest.
 const STATUS_W: f32 = 8.;
@@ -86,8 +140,11 @@ pub struct FleetView {
     app: Entity<AppState>,
     workspace: WeakEntity<Workspace>,
     rows: Vec<ThreadId>,
+    /// The row the keys act on, by thread, so a re-sort keeps it.
+    selected: Option<ThreadId>,
     summary: String,
     scroll: UniformListScrollHandle,
+    focus: FocusHandle,
     _subscription: Subscription,
 }
 
@@ -101,12 +158,20 @@ impl FleetView {
             app,
             workspace,
             rows: Vec::new(),
+            selected: None,
             summary: String::new(),
             scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
             _subscription: sub,
         };
         view.sort(cx);
         view
+    }
+
+    /// Gives the board the keys (the workspace calls it when Fleet opens).
+    pub fn focus(view: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        let handle = view.read(cx).focus.clone();
+        handle.focus(window, cx);
     }
 
     fn sort(&mut self, cx: &App) {
@@ -115,7 +180,22 @@ impl FleetView {
             state.threads.values().filter(|t| !t.archived && !t.side).map(|t| (status(t, state).0, t)).collect();
         threads.sort_by(|(ga, a), (gb, b)| rank(*ga).cmp(&rank(*gb)).then(b.updated_ms.cmp(&a.updated_ms)));
         self.summary = summary(&threads.iter().map(|(g, _)| *g).collect::<Vec<_>>());
-        self.rows = threads.iter().map(|(_, t)| t.id).collect();
+        let rows: Vec<ThreadId> = threads.iter().map(|(_, t)| t.id).collect();
+        self.selected = reselect(&self.rows, &rows, self.selected);
+        self.rows = rows;
+    }
+
+    fn select_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.selected = step(&self.rows, self.selected, delta);
+        if let Some(ix) = self.selected.and_then(|id| self.rows.iter().position(|r| *r == id)) {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    fn open(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = Some(id);
+        let _ = self.workspace.update(cx, |ws, cx| ws.navigate(Route::Thread(id), window, cx));
     }
 
     fn render_rows(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -130,6 +210,7 @@ impl FleetView {
                 let project = thread.project.and_then(|p| state.projects.iter().find(|x| x.id == p)).map(|p| p.name.clone());
                 let (_, label) = status(thread, state);
                 let metadata = |w: f32| div().flex_none().w(rems(w)).truncate().text_xs().text_color(theme.muted_foreground);
+                let selected = self.selected == Some(id);
                 h_flex()
                     .id(("fleet-row", id.0))
                     .w_full()
@@ -140,10 +221,10 @@ impl FleetView {
                     .border_color(theme.border)
                     .text_sm()
                     .cursor_default()
-                    .hover(|s| s.bg(theme.list_hover))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let _ = this.workspace.update(cx, |ws, cx| ws.navigate(Route::Thread(id), window, cx));
-                    }))
+                    // The selection is the row's own fill, as in the other lists.
+                    .when(selected, |el| el.bg(theme.list_active))
+                    .when(!selected, |el| el.hover(|s| s.bg(theme.list_hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.open(id, window, cx)))
                     // The glyph and its words share one status lane.
                     .child(
                         h_flex()
@@ -168,11 +249,29 @@ impl FleetView {
     }
 }
 
+impl Focusable for FleetView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
 impl Render for FleetView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let root = v_flex()
+            .size_full()
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus.focus(window, cx)))
+            .on_action(cx.listener(|this, _: &FleetNext, _, cx| this.select_step(1, cx)))
+            .on_action(cx.listener(|this, _: &FleetPrevious, _, cx| this.select_step(-1, cx)))
+            .on_action(cx.listener(|this, _: &FleetOpen, window, cx| {
+                if let Some(id) = this.selected {
+                    this.open(id, window, cx);
+                }
+            }));
         if self.rows.is_empty() {
-            return v_flex().size_full().child(ui::empty_state(
+            return root.child(ui::empty_state(
                 Icon::new(IconName::LayoutDashboard),
                 "No threads yet",
                 "Every thread shows here as a row with its status, agent, context and cost, so you can watch many at once.",
@@ -188,9 +287,7 @@ impl Render for FleetView {
             };
             if right { el.text_right() } else { el }
         };
-        v_flex()
-            .size_full()
-            .child(
+        root.child(
                 // The page title, on the rows' leading spine.
                 h_flex()
                     .flex_none()
@@ -229,7 +326,32 @@ impl Render for FleetView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Glyph, rank, summary};
+    use super::{Glyph, rank, reselect, step, summary};
+    use orbit_proto::ThreadId;
+
+    #[test]
+    fn keys_move_the_selection_and_hold_at_the_ends() {
+        let rows = [ThreadId(1), ThreadId(2), ThreadId(3)];
+        // Nothing selected: down picks the first row, up the last.
+        assert_eq!(step(&rows, None, 1), Some(ThreadId(1)));
+        assert_eq!(step(&rows, None, -1), Some(ThreadId(3)));
+        assert_eq!(step(&rows, Some(ThreadId(1)), 1), Some(ThreadId(2)));
+        assert_eq!(step(&rows, Some(ThreadId(3)), 1), Some(ThreadId(3)));
+        assert_eq!(step(&rows, Some(ThreadId(1)), -1), Some(ThreadId(1)));
+        assert_eq!(step(&[], None, 1), None);
+    }
+
+    #[test]
+    fn the_selection_follows_its_thread_through_a_re_sort() {
+        let before = [ThreadId(1), ThreadId(2), ThreadId(3)];
+        // Its thread moved: the selection moves with it.
+        assert_eq!(reselect(&before, &[ThreadId(2), ThreadId(3), ThreadId(1)], Some(ThreadId(2))), Some(ThreadId(2)));
+        // Its thread left (archived): the row now in its place.
+        assert_eq!(reselect(&before, &[ThreadId(1), ThreadId(3)], Some(ThreadId(2))), Some(ThreadId(3)));
+        assert_eq!(reselect(&before, &[ThreadId(1), ThreadId(2)], Some(ThreadId(3))), Some(ThreadId(2)));
+        assert_eq!(reselect(&before, &[], Some(ThreadId(1))), None);
+        assert_eq!(reselect(&before, &before, None), None);
+    }
 
     #[test]
     fn the_summary_counts_in_the_rows_words() {
