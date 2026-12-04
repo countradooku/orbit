@@ -465,6 +465,9 @@ pub struct SettingGroup {
     /// Rows drawn straight on the page, without the card (rows that are
     /// cards themselves: the theme tiles and cards).
     pub(super) bare: bool,
+    /// Rows padded 8px down instead of 12px: long lists of one-line rows
+    /// (shortcuts).
+    pub(super) dense: bool,
 }
 
 impl SettingGroup {
@@ -496,6 +499,13 @@ impl SettingGroup {
     /// their padding: for rows that are cards of their own.
     pub fn bare(mut self) -> Self {
         self.bare = true;
+        self
+    }
+
+    /// Tighter rows, for a long list of one-line rows that is scanned
+    /// rather than read.
+    pub fn dense(mut self) -> Self {
+        self.dense = true;
         self
     }
 }

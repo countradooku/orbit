@@ -41,6 +41,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
@@ -546,42 +547,31 @@ impl Render for ThemeCards {
         }
         // Empty slots that keep a short last row's cards as wide as the rest.
         let fillers = (1..MAX_COLUMNS).map(|ix| div().id(("theme-card-filler", ix)).flex_1().flex_basis(rems(CARD_MIN_REMS)).min_w(rems(CARD_MIN_REMS)).h_0());
+        // One way in for new themes: made here, from a file, or from Open VSX.
         let toolbar = h_flex()
             .w_full()
-            .gap_2()
+            .gap_4()
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Click a card to use it for light and dark, or an orb for one mode. Hover to preview."),
+                    .child("A card sets light and dark; an orb sets one mode. Hover to preview."),
             )
             .child(
-                Button::new("theme-import")
+                Button::new("theme-add")
                     .outline()
                     .small()
-                    .icon(Icon::new(Lucide::Import))
-                    .label("Import…")
-                    .tooltip("Add a GPUI Kit or VS Code theme file")
-                    .on_click(|_, window, cx| import_files(window, cx)),
-            )
-            .child(
-                Button::new("theme-open-vsx")
-                    .outline()
-                    .small()
-                    .icon(Icon::new(IconName::Search))
-                    .label("Open VSX…")
-                    .tooltip("Find VS Code themes on open-vsx.org and add them")
-                    .on_click(|_, window, cx| openvsx::open(window, cx)),
-            )
-            .child(
-                Button::new("theme-create")
-                    .outline()
-                    .small()
-                    .icon(Icon::new(Lucide::Paintbrush))
-                    .label("Create theme…")
-                    .on_click(|_, window, cx| editor::open_new(window, cx)),
+                    .icon(IconName::Plus)
+                    .label("Add theme")
+                    .dropdown_caret(true)
+                    .dropdown_menu(|menu, _, _| {
+                        menu.item(PopupMenuItem::new("Create theme…").icon(Icon::new(Lucide::Paintbrush)).on_click(|_, window, cx| editor::open_new(window, cx)))
+                            .separator()
+                            .item(PopupMenuItem::new("Import theme file…").icon(Icon::new(Lucide::Import)).on_click(|_, window, cx| import_files(window, cx)))
+                            .item(PopupMenuItem::new("Find on Open VSX…").icon(Icon::new(IconName::Search)).on_click(|_, window, cx| openvsx::open(window, cx)))
+                    }),
             );
         v_flex()
             .id("theme-cards")

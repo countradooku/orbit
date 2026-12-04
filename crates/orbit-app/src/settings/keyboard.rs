@@ -258,6 +258,10 @@ fn start_recording(command: SharedString, old: Option<LiveBinding>, from_toolbar
 }
 
 /// Opens the `when` field under a binding's row, with its clause.
+/// What a "where it applies" clause can name.
+const WHEN_HELP: &str = "Contexts: Workspace, Thread, Composer, Terminal, Input, Usage. States: turnRunning, terminalOpen, \
+                         previewOpen, filesOpen, composerEmpty. Join them with &&, || and !.";
+
 fn edit_when(command: SharedString, binding: LiveBinding, window: &mut Window, cx: &mut App) {
     let current = binding.when.clone().unwrap_or_default();
     let input = cx.new(|cx| {
@@ -371,8 +375,10 @@ pub(super) fn page(cx: &mut App) -> SettingPage {
     let in_file: HashSet<String> = keymap::commands_in_file(cx).into_iter().collect();
     // "ctrl+k" finds what GPUI writes as ctrl-k.
     let query = cx.global::<Model>().query.to_lowercase().replace('+', "-");
+    // The search and Add binding sit on the page, not in a card of their own.
     let mut groups = vec![
         SettingGroup::new()
+            .bare()
             .item(SettingItem::render(|_, window, cx| toolbar(window, cx)).keywords(["add binding", "record", "shortcut"])),
     ];
     for (group, commands) in listed(&live) {
@@ -394,13 +400,13 @@ pub(super) fn page(cx: &mut App) -> SettingPage {
             keywords.extend(keys.into_iter().map(SharedString::from));
             SettingItem::new(name, binding_field(command.clone(), bindings, changed)).keywords(keywords).hidden(!shown)
         });
-        groups.push(SettingGroup::new().title(group).items(items));
+        groups.push(SettingGroup::new().title(group).dense().items(items));
     }
     groups.push(composer_keys());
     groups.push(file_section(cx));
     SettingPage::new(nav::KEYBOARD)
         .description(format!(
-            "Shortcuts as this keyboard types them; {} is the command modifier here. Click keys to record new ones; Escape keeps them as they were.",
+            "Click a shortcut to record new keys; Escape cancels. {} is the command key here.",
             super::mod_key()
         ))
         .resettable(false)
@@ -645,13 +651,12 @@ fn binding_field(command: SharedString, bindings: Vec<(LiveBinding, Vec<SharedSt
                     .xsmall()
                     .icon(IconName::Ellipsis)
                     .accessibility_label(format!("More for {}", label(&command)))
-                    .tooltip("Where it applies, Unassign")
                     .dropdown_menu(move |mut menu, _, _| {
                         for (binding, _) in &bindings {
-                            let keys = if several { format!(" ({})", keys_words(&binding.keys)) } else { String::new() };
+                            let (keys, it) = if several { (format!(" {}", keys_words(&binding.keys)), keys_words(&binding.keys)) } else { (String::new(), "it".to_owned()) };
                             let (c1, b1) = (command.clone(), binding.clone());
                             menu = menu.item(
-                                PopupMenuItem::new(format!("Change where it applies{keys}… now {}", where_words(binding)))
+                                PopupMenuItem::new(format!("Change where {it} applies ({})…", where_words(binding)))
                                     .on_click(move |_, window, cx| edit_when(c1.clone(), b1.clone(), window, cx)),
                             );
                             let (c2, b2) = (command.clone(), binding.clone());
@@ -706,6 +711,8 @@ fn binding_field(command: SharedString, bindings: Vec<(LiveBinding, Vec<SharedSt
                         }))
                         .child(Button::new("when-cancel").xsmall().ghost().label("Cancel").on_click(|_, window, cx| cancel_when(window, cx))),
                 )
+                // The syntax, only while it is being written.
+                .child(div().max_w(rems(28.)).text_xs().text_color(theme.muted_foreground).child(WHEN_HELP))
             })
             .when(!clashes.is_empty(), |el| {
                 el.child(
@@ -771,10 +778,7 @@ fn file_section(cx: &App) -> SettingGroup {
     let problems = Rc::new(report.problems);
     SettingGroup::new()
         .title("Your bindings")
-        .description(format!(
-            "Changes here are rules in {}, which win over the defaults. Edits saved in another app apply at once. In “where it applies”, name contexts (Workspace, Thread, Composer, Terminal, Input, Usage) and keys (turnRunning, terminalOpen, previewOpen, filesOpen, composerEmpty), joined with &&, || and !.",
-            keymap::FILE_NAME
-        ))
+        .description(format!("Changes are saved as rules in {}, which override the defaults.", keymap::FILE_NAME))
         .items([
             SettingItem::new(
                 "Bindings file",
