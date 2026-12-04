@@ -2093,7 +2093,8 @@ impl Render for ThreadView {
         .flex_1()
         .min_h_0();
 
-        let column = crate::settings::chat_column(cx);
+        // The composer's width, which the rows share (and Home's composer).
+        let column = crate::composer::column_max(cx);
         let find_bar = self.find.as_ref().map(|find| self.render_find(find, cx));
         // App frames are native views: each is hidden first and shows
         // itself again only if its row is drawn (`mcp_apps.rs`).

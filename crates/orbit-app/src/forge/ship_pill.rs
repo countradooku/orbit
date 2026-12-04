@@ -15,7 +15,7 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
+use gpui_kit::component::button::{Button, DropdownButton};
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -219,7 +219,7 @@ pub(super) fn run_git(app: &Entity<AppState>, thread: ThreadId, command: GitComm
 /// can run now.
 pub fn menu_actions(state: &ShipState) -> Vec<(ShipAction, bool)> {
     if state.stage == ShipStage::NoRepo {
-        return vec![(ShipAction::Init, true)];
+        return Vec::new();
     }
     let pushed = matches!(
         state.stage,
@@ -356,19 +356,10 @@ impl RenderOnce for ShipPill {
                 .child(activity)
                 .into_any_element();
         }
+        // A folder without git has no work to stand anywhere: nothing to
+        // show (its header offers Create repository in More).
         if state.stage == ShipStage::NoRepo {
-            // A project folder without git can become a repository.
-            return match (self.thread, self.on_action.clone()) {
-                (Some(_), Some(handler)) => Button::new(self.id)
-                    .small()
-                    .ghost()
-                    .icon(Lucide::GitBranch)
-                    .label("Create repository")
-                    .tooltip("Run git init in the project folder and commit what is there")
-                    .on_click(move |_, window, cx| handler(ShipAction::Init, window, cx))
-                    .into_any_element(),
-                _ => div().into_any_element(),
-            };
+            return div().into_any_element();
         }
         let action = next_action(&state);
         let glyph_id = ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "glyph".into());
@@ -542,7 +533,7 @@ mod tests {
         assert_eq!(enabled(&s), [ShipAction::Pull, ShipAction::Sync, ShipAction::CreatePullRequest, ShipAction::Repositories]);
         s.on_default = true;
         assert!(!enabled(&s).contains(&ShipAction::CreatePullRequest), "no pull request from the default branch");
-        assert_eq!(enabled(&with(ShipStage::NoRepo)), [ShipAction::Init]);
+        assert!(menu_actions(&with(ShipStage::NoRepo)).is_empty(), "no git, no git actions: More offers Create repository");
         // No remote: the repository can be published.
         let mut local = with(ShipStage::Committed);
         local.branch = Some("main".into());

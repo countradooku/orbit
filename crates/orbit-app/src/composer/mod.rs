@@ -46,7 +46,9 @@ mod suggest;
 mod tokens;
 mod trigger;
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::attachment::{
@@ -88,6 +90,25 @@ const DRAFT_KEYS: &str = "Composer && draft";
 /// message to about fifteen, then scrolls.
 const MIN_ROWS: usize = 2;
 const MAX_ROWS: usize = 15;
+
+/// How wide the composer gets, Home's and a thread's alike: the reading
+/// column (Settings › Appearance › Chat width). It is the composer's own
+/// width, so a page that pads the column puts that padding outside it;
+/// otherwise Home's composer comes out narrower than the thread's it
+/// becomes.
+pub fn column_max(cx: &App) -> Length {
+    settings::chat_column(cx)
+}
+
+/// The narrowest box (in rem) that shows the trigger hint beside the
+/// model and Send; narrower, the hint would squeeze them or be cut off.
+const TRIGGER_HINT_MIN_REMS: f32 = 46.;
+
+/// Whether a composer box `width` wide (at `rem`) has room for the
+/// trigger hint ("@ files and threads · # pull requests · …").
+fn shows_trigger_hint(width: Pixels, rem: Pixels) -> bool {
+    width >= rem * TRIGGER_HINT_MIN_REMS
+}
 
 /// A corner radius past half of any button's side: an intentional circle
 /// (Send, Stop, a tile's Remove), read from the theme's `full` tier.
@@ -284,6 +305,9 @@ pub struct Composer {
     stopping: bool,
     /// The queue lists every message, not just the first two.
     queue_expanded: bool,
+    /// Whether the box was wide enough for the trigger hint when it last
+    /// laid out ([`shows_trigger_hint`]).
+    hint_fits: Rc<Cell<bool>>,
     /// The composer banner the user dismissed (by key), until it changes.
     dismissed_banner: Option<String>,
     /// The usage banner shows the account's name.
@@ -415,7 +439,7 @@ impl Composer {
                 .auto_grow(MIN_ROWS, MAX_ROWS)
                 .submit_on_enter(enter_sends)
                 // One sentence; the triggers show beside Send while the box
-                // has focus and is empty (`composer.trigger_hint`).
+                // has focus, is empty and wide enough (`composer.trigger_hint`).
                 .placeholder(suggest::placeholder())
         });
         let input_sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -460,6 +484,7 @@ impl Composer {
             running: false,
             stopping: false,
             queue_expanded: false,
+            hint_fits: Rc::new(Cell::new(true)),
             dismissed_banner: None,
             account_revealed: false,
             usage: None,
@@ -2092,8 +2117,11 @@ impl Composer {
                 (format!("{send_key} {verb} · {alternate_key} {other}").into(), false)
             }
             // A running turn already shows in the timeline and by Stop; an
-            // empty, focused box says what it can complete instead.
-            _ if focused && !has_content && self.pending.is_empty() => (t!("composer.trigger_hint").into(), false),
+            // empty, focused box says what it can complete instead, quietly
+            // and only where it fits beside the model and Send.
+            _ if focused && !has_content && self.pending.is_empty() && self.hint_fits.get() => {
+                (t!("composer.trigger_hint").into(), false)
+            }
             _ if self.chars > MAX_MESSAGE_CHARS * 9 / 10 => (
                 format!("{} / {}", group_digits(self.chars as u64), group_digits(MAX_MESSAGE_CHARS as u64)).into(),
                 false,
@@ -2247,8 +2275,29 @@ impl Render for Composer {
         let pill = self.model_picker.render_pill(&self.config, &self.app, listed, ultrathink_typed, window, cx);
         let composer_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let completion = self.render_completion(cx).map(completion_layer);
+        // Measures the box: crossing the hint's width redraws it with or
+        // without the hint.
+        let measure = {
+            let (fits, view) = (self.hint_fits.clone(), cx.entity().downgrade());
+            canvas(
+                move |bounds, window, cx| {
+                    let now = shows_trigger_hint(bounds.size.width, window.rem_size());
+                    if fits.get() != now {
+                        fits.set(now);
+                        let view = view.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = view.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full()
+        };
         let surface = v_flex()
             .id("composer-box")
+            .relative()
             .w_full()
             // It floats over the end of the timeline.
             .map(|el| crate::ui::floating(el, cx))
@@ -2266,6 +2315,7 @@ impl Render for Composer {
             // row under the box and the banners above it start at the same
             // inset (`p_3`/`px_3`/`pl_3`): change them together.
             .p_3()
+            .child(measure)
             .children(self.render_attachments(cx))
             .children(self.render_citation_edit(cx))
             .children(crate::voice::pill_for(self.input.entity_id(), cx))
@@ -2392,6 +2442,16 @@ impl Render for Composer {
 #[cfg(test)]
 mod popup_tests {
     use super::{Completion, Popup, dismiss_completion};
+
+    #[test]
+    fn the_trigger_hint_shows_only_where_it_fits() {
+        use super::shows_trigger_hint;
+        use gpui_kit::px;
+        let rem = px(16.);
+        assert!(shows_trigger_hint(px(52. * 16.), rem), "a thread's comfortable column");
+        assert!(!shows_trigger_hint(px(44. * 16.), rem), "the narrow column keeps the model and Send clear");
+        assert!(!shows_trigger_hint(px(420.), rem), "beside the preview");
+    }
     use crate::composer::trigger::{Trigger, TriggerKind};
 
     #[test]

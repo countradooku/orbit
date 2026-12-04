@@ -90,8 +90,10 @@ impl RenderOnce for Banner {
         let color = self.color;
         let fade_id = ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "fade".into());
         // The composer's silhouette (width, radius, hairline, surface), so a
-        // banner reads as part of the same stack. The leading inset matches
-        // the composer's text, so the icon sits on its spine.
+        // banner reads as part of the same stack, one gap (`mb_2`, as the
+        // queue and the stash) from the next card. Both insets match the
+        // composer's (`p_3`): the icon sits on its text's spine and the last
+        // action ends where Send does.
         let surface = div()
             .id(self.id)
             .w_full()
@@ -102,8 +104,7 @@ impl RenderOnce for Banner {
             .bg(theme.popover)
             .child(
                 h_flex()
-                    .pl_3()
-                    .pr_1()
+                    .px_3()
                     .py_2()
                     .gap_2()
                     .items_start()
@@ -131,7 +132,6 @@ impl RenderOnce for Banner {
     }
 }
 
-/// Where the provider's own usage page is, for "Manage usage".
 /// How old (minutes) and how long (tokens) an idle Claude Code session is,
 /// when it is worth compacting before the next message: the mode is When
 /// you return, its cache (an hour) has expired, and its context is long.
@@ -160,6 +160,7 @@ fn group_thousands(n: u64) -> String {
     out
 }
 
+/// Where the provider's own usage page is, for "Manage usage".
 pub(super) fn usage_url(kind: ProviderKind) -> Option<&'static str> {
     match kind {
         ProviderKind::Claude => Some("https://claude.ai/settings/usage"),
@@ -501,7 +502,8 @@ impl Composer {
     }
 
     /// A long Claude Code session left idle past its cache (Settings ›
-    /// Agents › Idle compaction › When you return): compact it first.
+    /// Agents › Claude Code › Compaction › When idle, set to When you
+    /// return): compact it first.
     fn stale_session_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let thread_id = self.thread_id()?;
         let state = self.app.read(cx).state();

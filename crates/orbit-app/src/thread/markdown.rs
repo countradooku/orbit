@@ -490,7 +490,10 @@ fn render_block(reply: &Reply, node: &MarkdownNode, window: &mut Window, cx: &mu
                     let (base, toggle, tex) = (base.clone(), source.clone(), tex.clone());
                     TextView::markdown(ElementId::Name(format!("{base}-tex").into()), fenced("latex", &tex))
                         .selectable(true)
-                        .code_block_actions(move |_, _, _| tex_actions(&base, &toggle, &tex, true))
+                        .code_block_actions(move |_, window, cx| {
+                            let (top, right) = super::rows::code_actions_offset(cx.theme().mono_font_size, window.rem_size());
+                            div().mt(top).mr(right).child(tex_actions(&base, &toggle, &tex, true))
+                        })
                         .into_any_element()
                 }
                 // What failed above the source it leaves, as a diagram's does.
@@ -1020,6 +1023,13 @@ impl ThreadView {
 
     /// Brings `range` of reply `item`'s prepared source into view and
     /// flashes it.
+    ///
+    /// Two steps: the timeline first scrolls to an estimate (the share of
+    /// the reply's text before the target, of its height), which lays the
+    /// reply's row out even when it was far off screen; then the reply
+    /// reveals the target's own line, measured where it was laid out
+    /// (`reveal_range`), so tall blocks before it (videos, diagrams,
+    /// pictures) that throw the estimate off don't leave it out of view.
     pub(crate) fn jump_in_reply(&mut self, item: ItemId, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
         let Some(md) = self.markdown.get(&item).cloned() else { return };
         let rendered = md.read(cx).rendered_text();
@@ -1027,6 +1037,7 @@ impl ThreadView {
         let flash = cx.theme().warning.opacity(0.35);
         md.update(cx, |md, cx| {
             let _ = md.set_range_highlights(vec![gpui_kit::component::text::RangeHighlight::new(target.clone(), flash)], cx);
+            let _ = md.reveal_range(target.clone(), cx);
         });
         if let Some(&row) = self.item_row.get(&item) {
             let height = md.read(cx).bounds().size.height;

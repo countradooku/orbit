@@ -57,18 +57,37 @@ fn panel(app: &Entity<AppState>, thread: ThreadId, window: &mut Window, cx: &mut
     entity
 }
 
-/// Opens the panel (debug builds, for screenshots).
+/// Opens the panel: the header button's popover while the thread has
+/// links (the button shows then), otherwise a dialog with the same panel,
+/// for linking the first one (More › Link a pull request…, the palette).
 pub fn open(app: &Entity<AppState>, thread: ThreadId, window: &mut Window, cx: &mut App) {
     let entity = panel(app, thread, window, cx);
-    entity.update(cx, |p, cx| p.set_open(true, window, cx));
-    window.refresh();
+    if has_links(app, thread, cx) {
+        entity.update(cx, |p, cx| p.set_open(true, window, cx));
+        window.refresh();
+        return;
+    }
+    entity.update(cx, |p, cx| p.load(ForgeCommand::Links { thread, refresh: false }, None, window, cx));
+    let width = window.rem_size() * 28.;
+    crate::ui::open_dialog(window, cx, move |dialog, _, _| dialog.title("Link a pull request").w(width).child(entity.clone()));
 }
 
-/// The header button, with the number of links; `None` for threads
-/// outside a project that have none.
+/// Whether the thread has links, so the header shows their button.
+fn has_links(app: &Entity<AppState>, thread: ThreadId, cx: &App) -> bool {
+    app.read(cx).state().threads.get(&thread).is_some_and(|t| !t.links.is_empty())
+}
+
+/// Whether linking the first pull request or issue is offered (in More):
+/// a project thread without links, whose header has no links button yet.
+pub fn offers_first_link(app: &Entity<AppState>, thread: ThreadId, cx: &App) -> bool {
+    app.read(cx).state().threads.get(&thread).is_some_and(|t| t.project.is_some() && t.links.is_empty())
+}
+
+/// The header button, with the number of links; `None` while the thread
+/// has none (More offers linking the first, see [`offers_first_link`]).
 pub fn button(app: &Entity<AppState>, thread: ThreadId, cx: &App) -> Option<AnyElement> {
     let record = app.read(cx).state().threads.get(&thread)?;
-    if record.project.is_none() && record.links.is_empty() {
+    if record.links.is_empty() {
         return None;
     }
     let count = record.links.len();
@@ -78,7 +97,7 @@ pub fn button(app: &Entity<AppState>, thread: ThreadId, cx: &App) -> Option<AnyE
         .ghost()
         .small()
         .icon(Icon::new(Lucide::Link))
-        .when(count > 0, |b| b.label(count.to_string()))
+        .label(count.to_string())
         .tooltip("Linked pull requests and issues");
     Some(
         Popover::new(("links", thread.0))
@@ -287,17 +306,22 @@ impl Render for LinksPanel {
                 div().id("link-rows").max_h(rems(22.)).overflow_y_scroll().child(v_flex().gap_0p5().children(rows)).into_any_element()
             }
         };
+        // In the popover the panel names itself; in the dialog (no links
+        // yet) the dialog's title does.
         v_flex()
             .w(rems(26.))
+            .max_w_full()
             .gap_2()
-            .child(
-                h_flex()
-                    .px_2()
-                    .pt_1()
-                    .gap_2()
-                    .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child("Linked"))
-                    .when(self.busy, |el| el.child(Spinner::new().xsmall())),
-            )
+            .when(self.open, |el| {
+                el.child(
+                    h_flex()
+                        .px_2()
+                        .pt_1()
+                        .gap_2()
+                        .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child("Linked"))
+                        .when(self.busy, |el| el.child(Spinner::new().xsmall())),
+                )
+            })
             .child(body)
             .child(
                 h_flex()
@@ -312,6 +336,7 @@ impl Render for LinksPanel {
                             .small()
                             .outline()
                             .label("Link")
+                            .loading(self.busy)
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| this.link(window, cx))),
                     ),
