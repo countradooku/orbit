@@ -33,7 +33,7 @@ use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orbit_video::{Frame, Player, Source, State};
@@ -928,6 +928,9 @@ impl Render for VideoPlayer {
             _ => (Duration::ZERO, None),
         };
         let seekable = length.is_some_and(|l| !l.is_zero());
+        // After a failure only opening it elsewhere still works: the rest
+        // of the bar rests, so it doesn't offer what can't happen.
+        let failed = matches!(overlay(&status), Overlay::Error(_));
         // A tall video capped at the height narrows its element: center it
         // on black across the full width, as any player letterboxes.
         let picture = div()
@@ -974,25 +977,28 @@ impl Render for VideoPlayer {
                     .ghost()
                     .xsmall()
                     .icon(if playing { Lucide::Pause } else { Lucide::Play })
+                    .disabled(failed)
                     .tooltip(if playing { "Pause (Space)" } else { "Play (Space)" })
                     .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx))),
             )
-            .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(time_label(at, length)))
-            .child(div().flex_1().min_w(rems(4.)).px_1().child(Slider::new(&self.scrub).disabled(!seekable).accessibility_label("Position")))
+            .when(!failed, |el| el.child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(time_label(at, length))))
+            .child(div().flex_1().min_w(rems(4.)).px_1().child(Slider::new(&self.scrub).disabled(!seekable || failed).accessibility_label("Position")))
             .child(
                 Button::new("video-mute")
                     .ghost()
                     .xsmall()
                     .icon(if self.muted { Lucide::VolumeX } else { Lucide::Volume2 })
+                    .disabled(failed)
                     .tooltip(mute_label)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(window, cx))),
             )
-            .child(div().flex_none().w(rems(4.)).px_1().child(Slider::new(&self.volume).accessibility_label("Volume")))
+            .child(div().flex_none().w(rems(4.)).px_1().child(Slider::new(&self.volume).disabled(failed).accessibility_label("Volume")))
             .child(
                 Button::new("video-pop-out")
                     .ghost()
                     .xsmall()
                     .icon(Lucide::PictureInPicture2)
+                    .disabled(failed)
                     .tooltip(t!("video.picture_in_picture"))
                     .on_click(cx.listener(|this, _, window, cx| this.pop_out(window, cx))),
             )
