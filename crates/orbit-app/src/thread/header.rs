@@ -96,6 +96,7 @@ impl ThreadView {
         let theme = cx.theme().clone();
         let compact = self.header.compact.get();
         let preview_button = self.render_preview_suggestion(compact, cx);
+        let tasks_button = self.tasks_button(compact, cx);
         let more = self.render_more(cx);
         let title = self.render_title(cx);
         let state = self.app.read(cx).state();
@@ -190,6 +191,7 @@ impl ThreadView {
                             let _ = view.update(cx, |this, cx| this.ship_action(action, window, cx));
                         }))
                     })
+                    .children(tasks_button)
                     .children(preview_button)
                     .children(runs)
                     .children(crate::forge::links::button(&self.app, id, cx))

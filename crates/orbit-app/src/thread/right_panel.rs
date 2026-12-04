@@ -54,6 +54,8 @@ pub const KEY_CONTEXT: &str = "RightPanel";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Surface {
     Details,
+    /// The thread's subagents and background commands.
+    Tasks,
     /// Another thread: a side chat, a fork, the parent, a thread the agent
     /// started.
     Thread(ThreadId),
@@ -75,6 +77,7 @@ impl Surface {
     fn icon(&self) -> Icon {
         Icon::new(match self {
             Surface::Details => Lucide::Info,
+            Surface::Tasks => Lucide::ListTodo,
             Surface::Thread(_) => Lucide::MessagesSquare,
             Surface::Subagent(_) => Lucide::Bot,
             Surface::Files => Lucide::FolderTree,
@@ -89,7 +92,7 @@ impl Surface {
 
     /// Whether it can also be shown in place of the thread.
     fn has_main_view(&self) -> bool {
-        !matches!(self, Surface::Details | Surface::Files | Surface::Terminal)
+        !matches!(self, Surface::Details | Surface::Tasks | Surface::Files | Surface::Terminal)
     }
 }
 
@@ -330,7 +333,7 @@ impl ThreadView {
     }
 
     /// Ends what closed tabs showed.
-    fn closed_surfaces(&mut self, gone: Vec<Surface>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn closed_surfaces(&mut self, gone: Vec<Surface>, window: &mut Window, cx: &mut Context<Self>) {
         self.docks.drop_gone(&gone);
         for surface in gone {
             match surface {
@@ -462,6 +465,7 @@ impl ThreadView {
         };
         match &tab.surface {
             Surface::Details => "Details".into(),
+            Surface::Tasks => "Tasks".into(),
             Surface::Thread(id) => match state.threads.get(id) {
                 Some(t) if t.side && t.title.trim().is_empty() => "Side chat".into(),
                 Some(t) => super::display_title(t).to_owned(),
@@ -482,6 +486,7 @@ impl ThreadView {
     fn new_tab_items(&self, cx: &App) -> Vec<(String, Surface)> {
         let mut out = vec![
             ("Details".to_owned(), Surface::Details),
+            ("Tasks".to_owned(), Surface::Tasks),
             ("Files".to_owned(), Surface::Files),
             ("Preview".to_owned(), Surface::Browser),
             ("Terminal".to_owned(), Surface::Terminal),
@@ -549,7 +554,7 @@ impl ThreadView {
                     workspace.update(cx, |w, cx| w.open_workflow_run(run, window, cx));
                 }
             }
-            Surface::Details | Surface::Files | Surface::Terminal => {}
+            Surface::Details | Surface::Tasks | Surface::Files | Surface::Terminal => {}
         }
     }
 
@@ -709,6 +714,7 @@ impl ThreadView {
         let padded = |el: AnyElement| div().id("right-surface").size_full().overflow_y_scroll().p_3().child(el).into_any_element();
         match surface {
             Surface::Details => padded(super::details::render(self, window, cx)),
+            Surface::Tasks => padded(self.render_tasks(window, cx)),
             Surface::Thread(_) => self.side.clone().into_any_element(),
             Surface::Subagent(item) => {
                 let item = *item;

@@ -187,14 +187,14 @@ fn prop(icon: impl Into<Icon>, text: impl Into<SharedString>, theme: &gpui_kit::
 }
 
 /// The quiet note on a line's far side: a size, a count, a kind.
-fn note(text: impl Into<SharedString>, theme: &gpui_kit::component::Theme) -> Div {
+pub(super) fn note(text: impl Into<SharedString>, theme: &gpui_kit::component::Theme) -> Div {
     div().flex_none().text_xs().text_color(theme.muted_foreground).child(text.into())
 }
 
 /// A [`prop`] that does something: hover shows it, Tab reaches it, Enter
 /// and Space press it.
 #[allow(clippy::too_many_arguments)]
-fn link(
+pub(super) fn link(
     id: impl Into<SharedString>,
     icon: impl Into<Icon>,
     text: impl Into<SharedString>,
