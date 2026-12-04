@@ -89,6 +89,15 @@ const DRAFT_KEYS: &str = "Composer && draft";
 const MIN_ROWS: usize = 2;
 const MAX_ROWS: usize = 15;
 
+/// How wide the composer gets, Home's and a thread's alike: the reading
+/// column (Settings › Appearance › Chat width). It is the composer's own
+/// width, so a page that pads the column puts that padding outside it;
+/// otherwise Home's composer comes out narrower than the thread's it
+/// becomes.
+pub fn column_max(cx: &App) -> Length {
+    settings::chat_column(cx)
+}
+
 /// A corner radius past half of any button's side: an intentional circle
 /// (Send, Stop, a tile's Remove), read from the theme's `full` tier.
 fn pill(cx: &App) -> ButtonRounded {
