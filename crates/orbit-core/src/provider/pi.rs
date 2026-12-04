@@ -65,11 +65,8 @@ fn resolve(binary: Option<&Path>) -> Option<PathBuf> {
     resolve_command(binary, "pi", &common_install_dirs())
 }
 
-fn not_found(binary: Option<&Path>) -> String {
-    match binary {
-        Some(path) => format!("Pi was not found at {}. Check the path in Settings.", path.display()),
-        None => "Pi is not installed. Install it with `npm install -g @mariozechner/pi-coding-agent`.".to_owned(),
-    }
+pub(crate) fn not_found(binary: Option<&Path>, shown: super::Shown) -> String {
+    super::not_found("Pi", "Install it with npm install -g @mariozechner/pi-coding-agent", binary, shown)
 }
 
 fn command(kind: &str, id: u64, mut fields: Value) -> String {
@@ -119,7 +116,7 @@ fn models(data: &Value) -> Vec<ModelInfo> {
 pub async fn probe(binary: Option<PathBuf>, args: &[String], env: &[(String, String)]) -> ProviderInfo {
     let base = ProviderInfo { kind: ProviderKind::Pi, binary: binary.as_ref().map(|b| b.display().to_string()), ..Default::default() };
     let Some(path) = resolve(binary.as_deref()) else {
-        return ProviderInfo { message: Some(not_found(binary.as_deref())), ..base };
+        return ProviderInfo { message: Some(not_found(binary.as_deref(), super::Shown::Check)), ..base };
     };
     let base = ProviderInfo { installed: true, binary: Some(path.display().to_string()), ..base };
     let mut argv = vec!["--mode".to_owned(), "rpc".to_owned(), "--no-session".to_owned()];
@@ -235,7 +232,7 @@ pub async fn run(spec: SessionSpec, events: EventSender, inputs: Inputs) {
         let _ = events.send((thread, event));
     };
     let Some(binary) = resolve(spec.binary.as_deref()) else {
-        emit(&events, spec.thread, AgentEvent::Exited { error: Some(not_found(spec.binary.as_deref())) });
+        emit(&events, spec.thread, AgentEvent::Exited { error: Some(not_found(spec.binary.as_deref(), super::Shown::Error)) });
         return;
     };
     let mut argv = vec!["--mode".to_owned(), "rpc".to_owned()];

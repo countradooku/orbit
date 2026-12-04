@@ -10,7 +10,7 @@
 //! per session, and every session reports on one shared MPSC sender tagged
 //! with its thread id.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use orbit_proto::*;
 
@@ -507,6 +507,32 @@ pub fn start(kind: ProviderKind, spec: SessionSpec, events: EventSender) -> Sess
     }
 }
 
+/// Where a message that an agent's program can't be found shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shown {
+    /// The agent's check ([`ProviderInfo::message`]): its card in Settings ›
+    /// Agents and the composer's banner already say it is missing, and each
+    /// offers the place to set its path.
+    Check,
+    /// Anywhere else (a thread's error, a failed command): it says what is
+    /// missing and where to fix it.
+    Error,
+}
+
+/// What to say when `name`'s program can't be found. `install` says how to
+/// get it ("Install it with npm install -g …"); `binary` is the path the
+/// user set, if any. Plain text: no surface that shows it reads Markdown.
+pub(crate) fn not_found(name: &str, install: &str, binary: Option<&Path>, shown: Shown) -> String {
+    match (binary, shown) {
+        (Some(path), Shown::Check) => format!("Nothing runs at {}. Check its path.", path.display()),
+        (Some(path), Shown::Error) => {
+            format!("{name} wasn’t found at {}. Check its path in Settings › Agents.", path.display())
+        }
+        (None, Shown::Check) => format!("{install}, or set its path."),
+        (None, Shown::Error) => format!("{name} isn’t installed. {install}, or set its path in Settings › Agents."),
+    }
+}
+
 /// How a runtime compacts its conversation when the user asks (`/compact`
 /// in the composer). The engine sends the command as the user typed it, as
 /// any prompt; what happens to it is the adapter's business.
@@ -548,6 +574,43 @@ pub fn compact_command<'a>(text: &'a str, attachments: &[PromptAttachment]) -> O
 /// can't take.
 pub(crate) fn compact_instructions_dropped(agent: &str) -> String {
     format!("{agent} compacts without instructions, so the text after /compact wasn’t used.")
+}
+
+#[cfg(test)]
+mod not_found_tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_agent_says_how_to_fix_it_in_plain_words_for_where_it_shows() {
+        let install = "Install it with npm install -g @openai/codex";
+        // Its card and banner already say it's missing.
+        assert_eq!(
+            not_found("Codex", install, None, Shown::Check),
+            "Install it with npm install -g @openai/codex, or set its path."
+        );
+        assert_eq!(not_found("Codex", install, Some(Path::new("/opt/codex")), Shown::Check), "Nothing runs at /opt/codex. Check its path.");
+        // Anywhere else it names the agent and the place.
+        assert_eq!(
+            not_found("Codex", install, None, Shown::Error),
+            "Codex isn’t installed. Install it with npm install -g @openai/codex, or set its path in Settings › Agents."
+        );
+        assert_eq!(
+            not_found("Codex", install, Some(Path::new("/opt/codex")), Shown::Error),
+            "Codex wasn’t found at /opt/codex. Check its path in Settings › Agents."
+        );
+        // Each agent's own words are plain text too.
+        let checks = [
+            claude::not_found(None, Shown::Check),
+            codex::not_found_message(None, Shown::Check),
+            pi::not_found(None, Shown::Check),
+            opencode::not_found(None, Shown::Check),
+            acp::not_found(Some(Path::new("gemini")), Shown::Check),
+            acp::not_found(None, Shown::Error),
+        ];
+        for message in checks {
+            assert!(!message.contains('`') && !message.contains("in Settings."), "{message}");
+        }
+    }
 }
 
 #[cfg(test)]

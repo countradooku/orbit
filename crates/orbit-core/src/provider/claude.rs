@@ -157,19 +157,21 @@ fn spawn_key(config: &ThreadConfig, model: Option<&ModelInfo>) -> SpawnKey {
     }
 }
 
-const NOT_FOUND: &str =
-    "Claude Code was not found. Install it from https://claude.com/claude-code, or set its path in Settings.";
+pub(crate) fn not_found(binary: Option<&Path>, shown: super::Shown) -> String {
+    super::not_found("Claude Code", "Install it from https://claude.com/claude-code", binary, shown)
+}
 
 /// Starts a session task. Must be called inside the engine's Tokio runtime.
 pub fn start(spec: SessionSpec, events: EventSender) -> SessionHandle {
     let (input, rx) = crossfire::mpsc::bounded_blocking_async(64);
     tokio::spawn(async move {
         let thread = spec.thread;
+        let error = not_found(spec.binary.as_deref(), super::Shown::Error);
         match Session::new(spec, events.clone()) {
             Some(session) => session.run(rx).await,
             None => {
                 use crossfire::BlockingTxTrait;
-                let _ = events.send((thread, AgentEvent::Exited { error: Some(NOT_FOUND.into()) }));
+                let _ = events.send((thread, AgentEvent::Exited { error: Some(error) }));
             }
         }
     });
@@ -727,7 +729,7 @@ pub async fn probe(binary: Option<PathBuf>, user_env: Vec<(String, String)>) -> 
         return ProviderInfo {
             kind: ProviderKind::Claude,
             binary: binary.as_ref().map(|b| b.display().to_string()),
-            message: Some(NOT_FOUND.to_owned()),
+            message: Some(not_found(binary.as_deref(), super::Shown::Check)),
             ..Default::default()
         };
     };

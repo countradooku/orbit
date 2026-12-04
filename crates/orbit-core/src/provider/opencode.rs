@@ -58,11 +58,8 @@ fn resolve(binary: Option<&Path>) -> Option<PathBuf> {
     resolve_command(binary, "opencode", &common_install_dirs())
 }
 
-fn not_found(binary: Option<&Path>) -> String {
-    match binary {
-        Some(path) => format!("OpenCode was not found at {}. Check the path in Settings.", path.display()),
-        None => "OpenCode is not installed. Install it with `npm install -g opencode-ai`.".to_owned(),
-    }
+pub(crate) fn not_found(binary: Option<&Path>, shown: super::Shown) -> String {
+    super::not_found("OpenCode", "Install it with npm install -g opencode-ai", binary, shown)
 }
 
 /// A running `opencode serve` and the client for it.
@@ -176,7 +173,7 @@ fn modes() -> Vec<ModeInfo> {
 pub async fn probe(binary: Option<PathBuf>, env: &[(String, String)]) -> ProviderInfo {
     let base = ProviderInfo { kind: ProviderKind::OpenCode, binary: binary.as_ref().map(|b| b.display().to_string()), ..Default::default() };
     let Some(path) = resolve(binary.as_deref()) else {
-        return ProviderInfo { message: Some(not_found(binary.as_deref())), ..base };
+        return ProviderInfo { message: Some(not_found(binary.as_deref(), super::Shown::Check)), ..base };
     };
     let base = ProviderInfo { installed: true, binary: Some(path.display().to_string()), ..base };
     let run = async {
@@ -321,7 +318,7 @@ pub async fn run(spec: SessionSpec, events: EventSender, inputs: Inputs) {
         let _ = events.send((thread, event));
     };
     let Some(binary) = resolve(spec.binary.as_deref()) else {
-        emit(&events, spec.thread, AgentEvent::Exited { error: Some(not_found(spec.binary.as_deref())) });
+        emit(&events, spec.thread, AgentEvent::Exited { error: Some(not_found(spec.binary.as_deref(), super::Shown::Error)) });
         return;
     };
     let mut server = match serve(&binary, &spec.cwd, &spec.env).await {

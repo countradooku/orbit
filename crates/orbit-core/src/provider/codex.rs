@@ -76,7 +76,7 @@ pub async fn probe(binary: Option<PathBuf>, env: Vec<(String, String)>) -> Provi
     let Some(path) = resolve(binary.as_deref()) else {
         return ProviderInfo {
             binary: binary.as_ref().map(|b| b.display().to_string()),
-            message: Some(not_found_message(binary.as_deref())),
+            message: Some(not_found_message(binary.as_deref(), super::Shown::Check)),
             ..provider_info(None)
         };
     };
@@ -138,12 +138,8 @@ fn install_locations() -> Vec<PathBuf> {
     dirs
 }
 
-fn not_found_message(explicit: Option<&Path>) -> String {
-    match explicit {
-        Some(path) => format!("Codex was not found at {}. Check the path in Settings.", path.display()),
-        None => "Codex is not installed. Install it with `npm install -g @openai/codex`, or set its path in Settings."
-            .to_owned(),
-    }
+pub(crate) fn not_found_message(explicit: Option<&Path>, shown: super::Shown) -> String {
+    super::not_found("Codex", "Install it with npm install -g @openai/codex", explicit, shown)
 }
 
 fn initialize_params() -> sonic_rs::Value {
@@ -240,7 +236,7 @@ async fn probe_at(path: &Path, env: &[(String, String)]) -> ProviderInfo {
 /// idempotency key.
 pub async fn use_reset(binary: Option<PathBuf>, env: Vec<(String, String)>, key: String) -> Result<String, String> {
     let Some(path) = resolve(binary.as_deref()) else {
-        return Err(not_found_message(binary.as_deref()));
+        return Err(not_found_message(binary.as_deref(), super::Shown::Error));
     };
     let exchange = async move {
         let cwd = std::env::temp_dir();
@@ -287,7 +283,7 @@ pub async fn read_limits(
 ) -> Result<crate::usage::Reading, crate::usage::ReadError> {
     use crate::usage::{ReadError, Reading};
     let Some(path) = resolve(binary.as_deref()) else {
-        return Err(ReadError::unavailable(not_found_message(binary.as_deref())));
+        return Err(ReadError::unavailable(not_found_message(binary.as_deref(), super::Shown::Error)));
     };
     let exchange = async move {
         let cwd = std::env::temp_dir();
