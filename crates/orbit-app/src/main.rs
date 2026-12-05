@@ -268,8 +268,9 @@ fn main() {
             notify_active_window(cx, note);
         });
         // macOS has a menu bar: Orbit (About, Settings, updates, the command
-        // line tool, Services, Hide, Quit), Edit (with Paste as Text), View
-        // (zoom, sidebar, full screen), Window and Help. Windows and Linux
+        // line tool, Services, Hide, Quit), File (new threads, projects, the
+        // editor), Edit (with Paste as Text), View (zoom, sidebar, full
+        // screen), Go (back, forward, the app's pages), Window and Help. Windows and Linux
         // draw their own title bar with no menu bar (see docs/DESIGN.md);
         // every one of these commands is in the palette and has a key.
         #[cfg(target_os = "macos")]
@@ -288,6 +289,16 @@ fn main() {
                 MenuItem::action("Show All", actions::ShowAll),
                 MenuItem::separator(),
                 MenuItem::action("Quit Orbit", actions::Quit),
+            ]),
+            Menu::new("File").items([
+                MenuItem::action("New Thread", actions::NewThread),
+                MenuItem::action("New Thread in This Project", actions::NewThreadHere),
+                MenuItem::action("New Thread Without a Project", actions::NewThreadWithoutProject),
+                MenuItem::separator(),
+                MenuItem::action("Add Project…", actions::AddProject),
+                MenuItem::action("Open in Editor", actions::OpenInEditor),
+                MenuItem::separator(),
+                MenuItem::action("Reopen Closed Tile", actions::ReopenClosedView),
             ]),
             Menu::new("Edit").items([
                 MenuItem::os_action("Undo", gpui_kit::component::input::Undo, gpui_kit::OsAction::Undo),
@@ -308,6 +319,17 @@ fn main() {
                 MenuItem::action("Command Palette", actions::OpenPalette),
                 // No full screen item: macOS adds one to a View menu itself,
                 // reading Enter or Exit as the window is.
+            ]),
+            Menu::new("Go").items([
+                MenuItem::action("Back", actions::GoBack),
+                MenuItem::action("Forward", actions::GoForward),
+                MenuItem::separator(),
+                MenuItem::action("Inbox", actions::GoInbox),
+                MenuItem::action("Fleet", actions::GoFleet),
+                MenuItem::action("Pull Requests", forge::GoPullRequests),
+                MenuItem::action("Automations", actions::GoAutomations),
+                MenuItem::separator(),
+                MenuItem::action("Next Thread That Needs You", actions::NextAttention),
             ]),
             Menu::new("Window").items([
                 MenuItem::action("Minimize", actions::MinimizeWindow),
