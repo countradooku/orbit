@@ -5,7 +5,7 @@
 //! Integrations.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use orbit_proto::*;
 
@@ -225,10 +225,12 @@ pub fn accounts_group(tracker: TrackerKind, cx: &App) -> SettingGroup {
         );
     }
     items.push(
+        // As wide as its label, like Add host…, not the row's full width.
         SettingItem::render(move |_, _, _| {
-            Button::new(SharedString::from(format!("add-account-{tracker:?}")))
+            let add = Button::new(SharedString::from(format!("add-account-{tracker:?}")))
                 .small()
                 .outline()
+                .icon(IconName::Plus)
                 .label(if tracker == TrackerKind::Linear { "Add a Linear workspace" } else { "Add a Jira site" })
                 .on_click(move |_, _, cx| {
                     set_integ(cx, |s| {
@@ -236,7 +238,8 @@ pub fn accounts_group(tracker: TrackerKind, cx: &App) -> SettingGroup {
                         let id = format!("{}{}", if tracker == TrackerKind::Linear { "linear" } else { "jira" }, l.len() + 2);
                         l.push(TrackerAccount { id, ..Default::default() });
                     })
-                })
+                });
+            h_flex().child(add)
         })
         .titled("Add")
         .description("Projects choose which one their issues come from in Settings › Projects."),
