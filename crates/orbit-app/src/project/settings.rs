@@ -327,12 +327,15 @@ fn picker_field(app: Entity<AppState>) -> SettingField<SharedString> {
     SettingField::render(move |options: &RenderOptions, _, cx| {
         let state = app.read(cx).state();
         let id = selected(&app, cx);
-        let projects: Vec<(ProjectId, String, bool)> = state
-            .projects
-            .iter()
-            .map(|p| (p.id, p.name.clone(), state.project_config(p.id).archived))
+        let label = id
+            .and_then(|id| state.projects.iter().find(|p| p.id == id))
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "No projects".into());
+        // The menu names a project's folder too when another has its name.
+        let projects: Vec<(ProjectId, String, bool)> = crate::format::project_choices(&state.projects)
+            .into_iter()
+            .map(|(id, name)| (id, name, state.project_config(id).archived))
             .collect();
-        let label = id.and_then(|id| projects.iter().find(|p| p.0 == id)).map(|p| p.1.clone()).unwrap_or_else(|| "No projects".into());
         let mark = id.and_then(|id| state.projects.iter().find(|p| p.id == id)).map(|p| super::mark(p, state, app.read(cx).active_entry().is_local()));
         let menu_app = app.clone();
         h_flex()

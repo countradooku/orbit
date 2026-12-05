@@ -528,7 +528,7 @@ impl AutomationEditor {
     fn render_what(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.app.read(cx).state();
         let theme = cx.theme().clone();
-        let projects: Vec<(ProjectId, String)> = state.projects.iter().map(|p| (p.id, p.name.clone())).collect();
+        let projects: Vec<(ProjectId, String)> = crate::format::project_choices(&state.projects);
         let current = self.project;
         let project_name = current
             .and_then(|id| projects.iter().find(|(p, _)| *p == id))

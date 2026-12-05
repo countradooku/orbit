@@ -254,6 +254,19 @@ pub fn pretty_json(json: &str) -> String {
     out
 }
 
+/// Projects for a menu: each one's name, with its folder when another of
+/// them has the same name, so every item is one project.
+pub fn project_choices<'a>(projects: impl IntoIterator<Item = &'a orbit_proto::Project>) -> Vec<(orbit_proto::ProjectId, String)> {
+    let projects: Vec<&orbit_proto::Project> = projects.into_iter().collect();
+    projects
+        .iter()
+        .map(|p| {
+            let twin = projects.iter().filter(|q| q.name == p.name).count() > 1;
+            (p.id, if twin { format!("{} · {}", p.name, tilde(&p.path)) } else { p.name.clone() })
+        })
+        .collect()
+}
+
 /// `path` with the home folder written `~`.
 pub fn tilde(path: &str) -> String {
     match std::env::home_dir().and_then(|home| std::path::Path::new(path).strip_prefix(home).ok().map(|rest| rest.display().to_string())) {
@@ -269,6 +282,21 @@ mod tests {
 
     fn at(s: &str) -> chrono::NaiveDateTime {
         chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    #[test]
+    fn project_choices_name_the_folder_only_for_twins() {
+        let project = |id: u64, name: &str, path: &str| orbit_proto::Project {
+            id: orbit_proto::ProjectId(id),
+            name: name.into(),
+            path: path.into(),
+            order: 0,
+            scripts: Default::default(),
+            base_branch: None,
+        };
+        let projects = [project(1, "api", "/work/a/api"), project(2, "web", "/work/web"), project(3, "api", "/work/b/api")];
+        let labels: Vec<String> = project_choices(&projects).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(labels, ["api · /work/a/api", "web", "api · /work/b/api"]);
     }
 
     #[test]

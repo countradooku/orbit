@@ -241,7 +241,7 @@ impl TeamsPage {
         let state = self.app.read(cx).state();
         let project = self.race_project(cx);
         let project_name = project.and_then(|p| state.projects.iter().find(|x| x.id == p)).map(|p| p.name.clone()).unwrap_or_else(|| "No project".into());
-        let projects: Vec<(ProjectId, String)> = state.projects.iter().map(|p| (p.id, p.name.clone())).collect();
+        let projects: Vec<(ProjectId, String)> = crate::format::project_choices(&state.projects);
         let this = cx.weak_entity();
         let ready = project.is_some() && self.race_control.read(cx).is_racing() && !self.race_prompt.read(cx).value().trim().is_empty();
         v_flex()

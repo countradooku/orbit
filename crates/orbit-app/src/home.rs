@@ -296,7 +296,7 @@ impl Render for HomeView {
             .and_then(|id| state.projects.iter().find(|p| p.id == id))
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "No project".into());
-        let mut projects: Vec<(ProjectId, String)> = state.active_projects().map(|p| (p.id, p.name.clone())).collect();
+        let mut projects: Vec<(ProjectId, String)> = crate::format::project_choices(state.active_projects());
         // Pinned projects first.
         let prefs = crate::prefs::get(cx);
         projects.sort_by_key(|(id, _)| prefs.pin_rank(id.0));

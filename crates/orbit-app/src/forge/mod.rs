@@ -1586,7 +1586,7 @@ impl ForgeView {
         let all: Vec<(ProjectId, String, String)> = state.projects.iter().map(|p| (p.id, p.name.clone(), p.path.clone())).collect();
         if all.len() <= PROJECT_SEARCH_THRESHOLD {
             self.project_select = None;
-            let projects: Vec<(ProjectId, String)> = all.into_iter().map(|(id, name, _)| (id, name)).collect();
+            let projects = crate::format::project_choices(&state.projects);
             return self.project_menu(projects, cx).into_any_element();
         }
         let ids: Vec<ProjectId> = all.iter().map(|(id, ..)| *id).collect();
