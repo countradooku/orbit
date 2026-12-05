@@ -190,6 +190,8 @@ fn tailscale_field(app: &Entity<AppState>, cx: &mut App) -> AnyElement {
         .child(div().flex_1().min_w_0().text_xs().text_color(if status.error.is_empty() { theme.muted_foreground } else { theme.danger }).child(line))
         .child(
             Switch::new("tailscale-serve")
+                .accessibility_label("Serve on your tailnet")
+                .small()
                 .checked(status.serving)
                 .disabled(busy || !status.running)
                 .on_click(move |on: &bool, _, cx| {

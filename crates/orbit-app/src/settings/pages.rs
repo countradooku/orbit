@@ -519,7 +519,7 @@ fn sound_item(
     let switch_id = SharedString::from(format!("sound-switch-{title}"));
     SettingItem::new(
         title,
-        SettingField::render(move |_, _, cx| {
+        SettingField::render(move |options, _, cx| {
             let on = *field(&mut crate::prefs::get(cx).sound_kinds.clone());
             h_flex()
                 .gap_2()
@@ -528,7 +528,8 @@ fn sound_item(
                         .ghost()
                         .xsmall()
                         .icon(IconName::Play)
-                        .tooltip("Play it")
+                        .accessibility_label(format!("Play the {} sound", title.to_lowercase()))
+                        .tooltip(format!("Play the {} sound", title.to_lowercase()))
                         .on_click(move |_, window, _| {
                             if !crate::sounds::play(tone) {
                                 window.play_system_bell();
@@ -536,10 +537,15 @@ fn sound_item(
                         }),
                 )
                 .child(
-                    gpui_kit::component::switch::Switch::new(switch_id.clone()).checked(on).on_click(move |v: &bool, _, cx| {
-                        let v = *v;
-                        crate::prefs::update(cx, |p| *field(&mut p.sound_kinds) = v);
-                    }),
+                    // The size and label every other settings switch has.
+                    gpui_kit::component::switch::Switch::new(switch_id.clone())
+                        .accessibility_label(format!("{title} sound"))
+                        .with_size(options.size())
+                        .checked(on)
+                        .on_click(move |v: &bool, _, cx| {
+                            let v = *v;
+                            crate::prefs::update(cx, |p| *field(&mut p.sound_kinds) = v);
+                        }),
                 )
         }),
     )
