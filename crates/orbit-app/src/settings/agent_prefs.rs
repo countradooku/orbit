@@ -344,6 +344,7 @@ fn models_list(app: &Entity<AppState>, info: &ProviderInfo, cx: &App) -> AnyElem
                 )
                 .child(
                     Switch::new(SharedString::from(format!("picker-shown-{key}")))
+                        .accessibility_label(format!("Show {} in the model picker", if model.name.is_empty() { &model.slug } else { &model.name }))
                         .checked(!hidden)
                         .small()
                         .disabled(!can_hide)
@@ -666,6 +667,7 @@ fn servers_list(app: &Entity<AppState>, scope: Scope, cx: &App) -> AnyElement {
                 )
                 .child(
                     Switch::new(SharedString::from(format!("mcp-on-{key}")))
+                        .accessibility_label(server.name.clone())
                         .checked(server.enabled)
                         .small()
                         .on_click(move |on: &bool, _, cx| {
@@ -797,6 +799,7 @@ pub(crate) fn project_group(app: &Entity<AppState>, project: Option<ProjectId>, 
                             .child(div().flex_1().text_sm().child(name.clone()))
                             .child(
                                 Switch::new(SharedString::from(format!("project-agent-{}-{instance}", id.0)))
+                                    .accessibility_label(name.clone())
                                     .checked(on)
                                     .small()
                                     .disabled(options.is_disabled())
@@ -862,6 +865,7 @@ pub(crate) fn project_group(app: &Entity<AppState>, project: Option<ProjectId>, 
                             .child(div().flex_1().text_sm().child(name.clone()))
                             .child(
                                 Switch::new(SharedString::from(format!("project-mcp-{}-{name}", id.0)))
+                                    .accessibility_label(name.clone())
                                     .checked(own.unwrap_or(host_on))
                                     .small()
                                     .disabled(options.is_disabled())

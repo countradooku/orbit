@@ -105,7 +105,7 @@ fn details_list(cx: &App) -> AnyElement {
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_sm().child(label))
+                        .child(div().text_sm().child(label.clone()))
                         .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(item.description())),
                 )
                 .child(
@@ -128,6 +128,7 @@ fn details_list(cx: &App) -> AnyElement {
                 )
                 .child(
                     Switch::new(SharedString::from(format!("details-switch-{item:?}")))
+                        .accessibility_label(label)
                         .checked(shown)
                         .small()
                         .on_click(move |on: &bool, _, cx| crate::prefs::update(cx, |p| p.thread_details.set_shown(item, *on))),

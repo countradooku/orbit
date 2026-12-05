@@ -1072,7 +1072,19 @@ mod motion_tests {
                 }
             }
         }
-        assert!(nameless.is_empty(), "icon buttons with no accessible name (use ui::NamedTooltip):\n{}", nameless.join("\n"));
+        // A switch or checkbox beside its row's text is not named by it.
+        for (name, text) in &files {
+            let text = if name == "ui.rs" { text.split("mod motion_tests").next().unwrap_or_default() } else { text.as_str() };
+            for control in ["Switch::new(", "Checkbox::new(", "Radio::new("] {
+                for (at, _) in text.match_indices(control) {
+                    let built = chain(text, at);
+                    if ![".label(", "accessibility_label"].iter().any(|p| built.contains(p)) {
+                        nameless.push(format!("{name}:{}", text[..at].lines().count()));
+                    }
+                }
+            }
+        }
+        assert!(nameless.is_empty(), "controls with no accessible name (use ui::NamedTooltip or accessibility_label):\n{}", nameless.join("\n"));
     }
 }
 

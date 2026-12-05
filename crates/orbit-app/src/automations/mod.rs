@@ -500,6 +500,7 @@ impl AutomationsView {
                             .child(
                                 Switch::new(("automation-on", id.0))
                                     .small()
+                                    .accessibility_label(format!("Run {}", a.spec.name))
                                     .checked(!a.paused)
                                     .tooltip(if a.paused { "Resume" } else { "Pause" })
                                     .on_click(cx.listener(move |this, on: &bool, window, cx| this.set_paused(id, !*on, window, cx))),

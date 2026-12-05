@@ -577,7 +577,7 @@ impl ForgeView {
                                 }))
                                 .when(ticking, |el| {
                                     // Shows the state; the row's click ticks it.
-                                    el.child(div().pt_0p5().child(Checkbox::new(("forge-pr-tick", number)).checked(ticked)))
+                                    el.child(div().pt_0p5().child(Checkbox::new(("forge-pr-tick", number)).accessibility_label(format!("Select #{number}")).checked(ticked)))
                                 })
                                 .child(div().pt_0p5().child(glyph::pull_request(("forge-pr-glyph", number), &pr, cx)))
                                 .child(

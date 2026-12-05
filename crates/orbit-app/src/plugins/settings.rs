@@ -84,6 +84,7 @@ impl Render for SettingsForm {
                 Control::Text(input) => Input::new(input).into_any_element(),
                 Control::Choice(select) => Select::new(select).into_any_element(),
                 Control::Toggle(on) => Switch::new(SharedString::from(format!("plugin-setting-{}", f.setting.key)))
+                    .accessibility_label(f.setting.label.clone())
                     .checked(*on)
                     .on_click(cx.listener(move |this, on: &bool, _, cx| {
                         if let Some(Field { control: Control::Toggle(value), .. }) = this.fields.get_mut(ix) {

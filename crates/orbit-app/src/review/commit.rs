@@ -154,6 +154,7 @@ fn dialog(app: Entity<AppState>, thread: ThreadId, context: String, status: GitS
                 .text_sm()
                 .child(
                     Checkbox::new(SharedString::from(format!("commit-file-{}", f.path)))
+                        .accessibility_label(format!("Include {}", f.path))
                         .checked(!skipped.contains(&f.path))
                         .on_click(move |checked: &bool, window, _| {
                             let mut skipped = choices.skipped.borrow_mut();

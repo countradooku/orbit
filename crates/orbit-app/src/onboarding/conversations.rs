@@ -183,6 +183,7 @@ impl Render for ConversationImport {
                 .pt_2()
                 .child(
                     Checkbox::new(SharedString::from(format!("conv-repo-{repo}")))
+                        .accessibility_label(format!("All conversations in {}", crate::format::tilde(&repo)))
                         .checked(all_on)
                         .disabled(keys.is_empty() || self.importing)
                         .on_click(cx.listener(move |this, on: &bool, _, cx| this.toggle(group_keys.clone(), *on, cx))),
@@ -213,6 +214,7 @@ impl Render for ConversationImport {
                     .py_1()
                     .child(
                         Checkbox::new(SharedString::from(format!("conv-pick-{k}")))
+                            .accessibility_label(if session.title.is_empty() { "Untitled".to_owned() } else { session.title.clone() })
                             .checked(picked || session.imported)
                             .disabled(session.imported || self.importing)
                             .on_click(cx.listener(move |this, on: &bool, _, cx| this.toggle(vec![toggle_key.clone()], *on, cx))),

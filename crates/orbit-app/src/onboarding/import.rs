@@ -153,6 +153,7 @@ impl Render for RepoImport {
                         .py_1p5()
                         .child(
                             Checkbox::new(SharedString::from(format!("repo-pick-{}", repo.path)))
+                                .accessibility_label(repo.name.clone())
                                 .checked(picked)
                                 .disabled(self.adding)
                                 .on_click(cx.listener(move |this, _: &bool, _, cx| this.toggle(&path, cx))),

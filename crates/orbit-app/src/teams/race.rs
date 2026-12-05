@@ -231,7 +231,7 @@ impl RaceControl {
             .child(v_flex().gap_1().children(candidates.take(count.max(2))))
             .child(
                 h_flex().gap_2().child(div().flex_1().text_sm().child("Judge the results")).child(
-                    Switch::new("race-judge").small().checked(self.judge).on_click(cx.listener(|this, on: &bool, _, cx| {
+                    Switch::new("race-judge").small().accessibility_label("Judge the results").checked(self.judge).on_click(cx.listener(|this, on: &bool, _, cx| {
                         this.judge = *on;
                         cx.notify();
                     })),

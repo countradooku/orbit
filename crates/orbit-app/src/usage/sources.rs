@@ -95,7 +95,7 @@ pub fn list(cx: &App) -> AnyElement {
                                 .child(format!("{} · {} · {}", source.kind.label(), source.url, status_line(&source, &board))),
                         ),
                 )
-                .child(Switch::new(SharedString::from(format!("source-on-{id}"))).small().checked(source.enabled).on_click(
+                .child(Switch::new(SharedString::from(format!("source-on-{id}"))).small().accessibility_label(source.display_name()).checked(source.enabled).on_click(
                     move |on, _, cx| {
                         let (id, on) = (toggle_id.clone(), *on);
                         update_settings(cx, |s| {

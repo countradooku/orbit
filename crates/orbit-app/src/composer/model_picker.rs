@@ -1069,7 +1069,7 @@ fn render_option(option: &OptionDescriptor, config: &ThreadConfig, this: &WeakEn
                             el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(d.clone()).build(window, cx))
                         }),
                 )
-                .child(Switch::new(SharedString::from(format!("switch-{}", option.id))).small().checked(on).on_click(
+                .child(Switch::new(SharedString::from(format!("switch-{}", option.id))).small().accessibility_label(option.label.clone()).checked(on).on_click(
                     move |checked: &bool, _, cx| {
                         let (option_id, checked) = (option_id.clone(), *checked);
                         let _ = this.update(cx, |this, cx| {
