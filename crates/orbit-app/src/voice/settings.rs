@@ -324,6 +324,8 @@ fn models_list(_: &mut Window, cx: &mut App) -> AnyElement {
             quality(model)
         );
         let id = model.id;
+        // Every row's buttons read the same; to VoiceOver they name the model.
+        let name = super::setup::describe(model).to_string();
         let actions = h_flex().gap_1().flex_shrink_0().map(|el| {
             let models = models.clone();
             if let Some(p) = progress.clone() {
@@ -340,6 +342,7 @@ fn models_list(_: &mut Window, cx: &mut App) -> AnyElement {
                             .ghost()
                             .small()
                             .label("Cancel")
+                            .accessibility_label(format!("Cancel {name}"))
                             .on_click(move |_, _, cx| models.update(cx, |m, cx| m.cancel(model, cx))),
                     );
             }
@@ -351,6 +354,7 @@ fn models_list(_: &mut Window, cx: &mut App) -> AnyElement {
                             Button::new(item_id("voice-model-use", id))
                                 .small()
                                 .label("Use")
+                                .accessibility_label(format!("Use {name}"))
                                 .on_click(move |_, _, cx| update_prefs(cx, |p| p.model = id.to_owned())),
                         )
                     })
@@ -359,6 +363,7 @@ fn models_list(_: &mut Window, cx: &mut App) -> AnyElement {
                             .ghost()
                             .small()
                             .label("Delete")
+                            .accessibility_label(format!("Delete {name}"))
                             .tooltip(format!("Frees {}", size(model.installed_bytes)))
                             .on_click(move |_, window, cx| {
                                 if let Err(e) = delete.update(cx, |m, cx| m.delete(model, cx)) {
@@ -386,7 +391,7 @@ fn models_list(_: &mut Window, cx: &mut App) -> AnyElement {
                                 }),
                         )
                     })
-                    .child(Button::new(item_id("voice-model-download", id)).small().ghost().label(label).on_click(move |_, _, cx| {
+                    .child(Button::new(item_id("voice-model-download", id)).small().ghost().label(label).accessibility_label(format!("{label} {name}")).on_click(move |_, _, cx| {
                         update_prefs(cx, |p| p.model = id.to_owned());
                         models.update(cx, |m, cx| m.install(model, cx));
                     }))
