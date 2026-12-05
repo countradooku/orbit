@@ -27,6 +27,7 @@ use crate::app_state::{AppEvent, AppState};
 use crate::assets::Lucide;
 use crate::thread::browser::OutputScanner;
 use crate::thread::terminal::TerminalPanel;
+use crate::ui::NamedTooltip as _;
 
 /// Runs a target of the current thread's project (restarts it if it runs).
 #[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
@@ -531,7 +532,7 @@ impl RunDock {
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(Lucide::PanelBottomClose))
-                        .tooltip_with_action("Hide terminal", &crate::actions::ToggleTerminal, None)
+                        .named_tooltip_with_action("Hide terminal", &crate::actions::ToggleTerminal, None)
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(RunDockEvent::CloseShell))),
                 )
                 .into_any_element();
@@ -577,7 +578,7 @@ impl RunDock {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
-                    .tooltip(if running { "Stop and close" } else { "Close" })
+                    .named_tooltip(if running { "Stop and close" } else { "Close" })
                     .on_click(cx.listener(move |this, _, window, cx| this.close_tab(&close_name, window, cx))),
             )
             .into_any_element()

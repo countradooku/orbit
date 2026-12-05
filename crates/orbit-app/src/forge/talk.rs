@@ -18,6 +18,7 @@ use super::edit::{Edit, Subject};
 use crate::assets::Lucide;
 use crate::format;
 use crate::shell::Route;
+use crate::ui::NamedTooltip as _;
 
 /// Reaction counts, then React and (for one's own) Edit.
 pub(crate) fn comment_controls(view: &ForgeView, subject: Subject, comment: &Comment, cx: &mut Context<ForgeView>) -> Option<Div> {
@@ -34,7 +35,7 @@ pub(crate) fn comment_controls(view: &ForgeView, subject: Subject, comment: &Com
             .ghost()
             .xsmall()
             .icon(Lucide::FaceSlightlySmilingPlus)
-            .tooltip("React")
+            .named_tooltip("React")
             .disabled(busy)
             .dropdown_menu(move |mut menu, _, _| {
                 for reaction in Reaction::ALL {
@@ -70,7 +71,7 @@ pub(crate) fn comment_controls(view: &ForgeView, subject: Subject, comment: &Com
                         .ghost()
                         .xsmall()
                         .icon(Lucide::Pencil)
-                        .tooltip("Edit your comment")
+                        .named_tooltip("Edit your comment")
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, window, cx| this.open_text(subject, TextKind::EditComment(id.clone()), body.clone(), window, cx))),
                 )

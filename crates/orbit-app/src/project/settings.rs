@@ -24,6 +24,7 @@ use orbit_proto::*;
 
 use crate::app_state::AppState;
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 /// Pause after the last edit before it is saved.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
@@ -968,7 +969,7 @@ fn targets_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElem
                         .ghost()
                         .xsmall()
                         .icon(Lucide::Trash)
-                        .tooltip(format!("Remove {name}"))
+                        .named_tooltip(format!("Remove {name}"))
                         .on_click(move |_, _, cx| {
                             if defaults {
                                 super::scripts::delete_default(&remove_app, &name, cx)

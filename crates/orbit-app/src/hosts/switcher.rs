@@ -39,6 +39,7 @@ pub fn footer(app: &Entity<AppState>, cx: &App) -> impl IntoElement {
         .ghost()
         .small()
         .min_w_0()
+        .accessibility_label(format!("Host: {label}"))
         .tooltip(tooltip)
         .child(
             h_flex()

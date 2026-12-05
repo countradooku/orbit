@@ -45,6 +45,7 @@ use super::ThreadView;
 use crate::app_state::{AppEvent, AppState};
 use crate::assets::Lucide;
 use crate::composer::Composer;
+use crate::ui::NamedTooltip as _;
 
 gpui_kit::actions!(
     terminal,
@@ -1121,7 +1122,7 @@ impl TerminalPanel {
                 .xsmall()
                 .icon(icon)
                 .disabled(!enabled)
-                .tooltip_with_action(tip, action.as_ref(), CONTEXT)
+                .named_tooltip_with_action(tip, action.as_ref(), CONTEXT)
                 .on_click(move |_, window, cx| {
                     let _ = panel.update(cx, |panel, cx| panel.run(action.as_ref(), window, cx));
                 })
@@ -1204,7 +1205,7 @@ impl TerminalPanel {
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(Lucide::PanelBottomClose))
-                    .tooltip_with_action("Hide terminal", &crate::actions::ToggleTerminal, None)
+                    .named_tooltip_with_action("Hide terminal", &crate::actions::ToggleTerminal, None)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalPanelEvent::Hide))),
             )
             .into_any_element()
@@ -1261,7 +1262,7 @@ impl TerminalPanel {
                         .ghost()
                         .xsmall()
                         .icon(IconName::ChevronUp)
-                        .tooltip("Previous match (Shift+Enter)")
+                        .named_tooltip("Previous match (Shift+Enter)")
                         .disabled(!any)
                         .on_click(cx.listener(|this, _, _, cx| this.step_find(false, cx))),
                 )
@@ -1270,7 +1271,7 @@ impl TerminalPanel {
                         .ghost()
                         .xsmall()
                         .icon(IconName::ChevronDown)
-                        .tooltip("Next match (Enter)")
+                        .named_tooltip("Next match (Enter)")
                         .disabled(!any)
                         .on_click(cx.listener(|this, _, _, cx| this.step_find(true, cx))),
                 )
@@ -1279,7 +1280,7 @@ impl TerminalPanel {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Close)
-                        .tooltip("Close (Esc)")
+                        .named_tooltip("Close (Esc)")
                         .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
                 ),
         )
@@ -1345,7 +1346,7 @@ impl TerminalPanel {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Close)
-                                    .tooltip("Close terminal")
+                                    .named_tooltip("Close terminal")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.close_pane(close.clone(), window, cx);

@@ -26,6 +26,7 @@ use crate::assets::Lucide;
 use crate::format;
 use crate::shell::{Route, Workspace};
 use crate::ui;
+use crate::ui::NamedTooltip as _;
 
 /// The ranges the page offers, in days (0: everything).
 const RANGES: [(&str, u64); 5] = [("Today", 1), ("7 days", 7), ("30 days", 30), ("90 days", 90), ("All time", 0)];
@@ -261,7 +262,7 @@ impl UsageView {
                     .ghost()
                     .small()
                     .icon(IconName::RefreshCw)
-                    .tooltip_with_action("Read limits and stats again", &RefreshUsage, None)
+                    .named_tooltip_with_action("Read limits and stats again", &RefreshUsage, None)
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(RefreshUsage), cx)),
             )
     }

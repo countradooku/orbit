@@ -501,6 +501,7 @@ pub fn move_to_project(app: Entity<AppState>, thread: &Thread, window: &mut Wind
                     .ghost()
                     .w_full()
                     .justify_start()
+                    .accessibility_label(format!("{name}, {path}"))
                     .child(
                         v_flex()
                             .items_start()
@@ -568,6 +569,7 @@ pub fn continue_elsewhere(app: Entity<AppState>, thread: &Thread, window: &mut W
                                 .ghost()
                                 .w_full()
                                 .justify_start()
+                                .accessibility_label(m.name.clone())
                                 .child(
                                     v_flex()
                                         .items_start()

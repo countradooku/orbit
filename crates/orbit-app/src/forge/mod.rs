@@ -57,6 +57,7 @@ use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::shell::{Route, Workspace};
 use crate::ui;
+use crate::ui::NamedTooltip as _;
 
 pub use ship_pill::{ShipAction, ShipPill};
 
@@ -1718,7 +1719,7 @@ impl ForgeView {
                     .small()
                     .icon(IconName::RefreshCw)
                     .loading(loading)
-                    .tooltip_with_action("Refresh", &RefreshForge, Some("Forge"))
+                    .named_tooltip_with_action("Refresh", &RefreshForge, Some("Forge"))
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(true, cx))),
             )
     }
@@ -1961,7 +1962,7 @@ impl ForgeView {
                     .xsmall()
                     .icon(IconName::RefreshCw)
                     .loading(loading)
-                    .tooltip_with_action("Refresh", &RefreshForge, Some("Forge"))
+                    .named_tooltip_with_action("Refresh", &RefreshForge, Some("Forge"))
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(true, cx))),
             )
             .when(!url.is_empty(), |el| {
@@ -1970,7 +1971,7 @@ impl ForgeView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::ExternalLink)
-                        .tooltip("Open on the host")
+                        .named_tooltip("Open on the host")
                         .on_click(move |_, _, cx| Self::open_url(&url, cx)),
                 )
             })

@@ -41,6 +41,7 @@ use orbit_video::{Frame, Player, Source, State};
 use crate::assets::Lucide;
 use crate::t;
 use crate::update::download::Progress;
+use crate::ui::NamedTooltip as _;
 
 /// How often the time and scrubber move while a video plays (a clock, not
 /// an animation), and how often a loading one is looked at.
@@ -978,7 +979,7 @@ impl Render for VideoPlayer {
                     .xsmall()
                     .icon(if playing { Lucide::Pause } else { Lucide::Play })
                     .disabled(failed)
-                    .tooltip(if playing { "Pause (Space)" } else { "Play (Space)" })
+                    .named_tooltip(if playing { "Pause (Space)" } else { "Play (Space)" })
                     .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx))),
             )
             .when(!failed, |el| el.child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(time_label(at, length))))
@@ -989,7 +990,7 @@ impl Render for VideoPlayer {
                     .xsmall()
                     .icon(if self.muted { Lucide::VolumeX } else { Lucide::Volume2 })
                     .disabled(failed)
-                    .tooltip(mute_label)
+                    .named_tooltip(mute_label)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(window, cx))),
             )
             .child(div().flex_none().w(rems(4.)).px_1().child(resting(Slider::new(&self.volume).disabled(failed), failed, &theme).accessibility_label("Volume")))
@@ -999,7 +1000,7 @@ impl Render for VideoPlayer {
                     .xsmall()
                     .icon(Lucide::PictureInPicture2)
                     .disabled(failed)
-                    .tooltip(t!("video.picture_in_picture"))
+                    .named_tooltip(t!("video.picture_in_picture"))
                     .on_click(cx.listener(|this, _, window, cx| this.pop_out(window, cx))),
             )
             .child({
@@ -1008,7 +1009,7 @@ impl Render for VideoPlayer {
                     .ghost()
                     .xsmall()
                     .icon(IconName::ExternalLink)
-                    .tooltip(open_label)
+                    .named_tooltip(open_label)
                     .on_click(move |_, _, cx| {
                         let lower = address.to_ascii_lowercase();
                         if lower.starts_with("https://") || lower.starts_with("http://") {

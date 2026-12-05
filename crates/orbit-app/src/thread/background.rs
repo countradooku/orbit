@@ -15,6 +15,7 @@ use orbit_proto::*;
 use super::ThreadView;
 use crate::assets::Lucide;
 use crate::format;
+use crate::ui::NamedTooltip as _;
 
 /// One piece of background work.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -284,7 +285,7 @@ impl ThreadView {
             .ghost()
             .xsmall()
             .icon(Icon::new(Lucide::Square))
-            .tooltip("Stop this task")
+            .named_tooltip("Stop this task")
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.stop_task(item, window, cx);

@@ -21,6 +21,7 @@ use orbit_proto::{
 };
 
 use crate::app_state::AppState;
+use crate::ui::NamedTooltip as _;
 
 /// The page's size before the window has laid it out, in CSS pixels.
 const FIRST_SIZE: (u32, u32) = (1024, 720);
@@ -220,7 +221,7 @@ impl Render for HostBrowserView {
             .p_1()
             .border_b_1()
             .border_color(theme.border)
-            .child(Button::new("host-back").ghost().small().icon(IconName::ArrowLeft).disabled(!back || page.is_none()).on_click(
+            .child(Button::new("host-back").ghost().small().icon(IconName::ArrowLeft).named_tooltip("Back").disabled(!back || page.is_none()).on_click(
                 cx.listener(|this, _, _, cx| {
                     if let Some(page) = this.page {
                         this.command(HostBrowserCommand::Back { page }, cx);
@@ -228,7 +229,7 @@ impl Render for HostBrowserView {
                 }),
             ))
             .child(
-                Button::new("host-forward").ghost().small().icon(IconName::ArrowRight).disabled(!forward || page.is_none()).on_click(
+                Button::new("host-forward").ghost().small().icon(IconName::ArrowRight).named_tooltip("Forward").disabled(!forward || page.is_none()).on_click(
                     cx.listener(|this, _, _, cx| {
                         if let Some(page) = this.page {
                             this.command(HostBrowserCommand::Forward { page }, cx);
@@ -236,7 +237,7 @@ impl Render for HostBrowserView {
                     }),
                 ),
             )
-            .child(Button::new("host-reload").ghost().small().icon(IconName::RotateCw).loading(loading).disabled(page.is_none()).on_click(
+            .child(Button::new("host-reload").ghost().small().icon(IconName::RotateCw).named_tooltip("Reload").loading(loading).disabled(page.is_none()).on_click(
                 cx.listener(|this, _, _, cx| {
                     if let Some(page) = this.page {
                         this.command(HostBrowserCommand::Reload { page }, cx);

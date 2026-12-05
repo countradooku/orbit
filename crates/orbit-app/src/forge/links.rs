@@ -24,6 +24,7 @@ use orbit_proto::*;
 use super::glyph;
 use crate::app_state::AppState;
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 #[derive(Default)]
 struct Registry(HashMap<ThreadId, Entity<LinksPanel>>);
@@ -207,7 +208,7 @@ impl LinksPanel {
                         .icon(Icon::new(if watched { Lucide::BellRing } else { Lucide::Bell }))
                         .selected(watched)
                         .disabled(!open && !watched)
-                        .tooltip(if watched {
+                        .named_tooltip(if watched {
                             "Watching: the agent hears about failing checks, review comments and conflicts"
                         } else {
                             "Watch: tell the agent when checks fail, reviewers comment or it conflicts"
@@ -218,7 +219,7 @@ impl LinksPanel {
                         })),
                 )
             })
-            .child(Button::new(("link-menu", id)).ghost().xsmall().icon(IconName::Ellipsis).dropdown_menu(move |menu, _, _| {
+            .child(Button::new(("link-menu", id)).ghost().xsmall().icon(IconName::Ellipsis).named_tooltip("Link actions").dropdown_menu(move |menu, _, _| {
                 let (open_url, copy_url, unlink_url) = (menu_url.clone(), menu_url.clone(), menu_url.clone());
                 let view = view.clone();
                 menu.min_w(px(200.))

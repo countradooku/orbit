@@ -30,6 +30,7 @@ use super::find::Part;
 use super::rows::{marked, output_peek, toggle};
 use crate::assets::Lucide;
 use crate::format;
+use crate::ui::NamedTooltip as _;
 
 /// How long a chevron takes to turn.
 const CHEVRON_TURN: Duration = Duration::from_millis(200);
@@ -300,7 +301,7 @@ fn render_tool(
                                 .ghost()
                                 .xsmall()
                                 .icon(Lucide::ScanSearch)
-                                .tooltip("Inspect: full input and output")
+                                .named_tooltip("Inspect: full input and output")
                                 // Shown on hover only, so Tab skips it: Enter
                                 // opens the row, whose Inspect button shows.
                                 .tab_stop(false)

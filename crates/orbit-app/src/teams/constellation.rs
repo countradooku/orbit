@@ -29,6 +29,7 @@ use crate::assets::Lucide;
 use crate::shell::{Route, Workspace};
 use crate::thread::display_title;
 use crate::ui::Glyph;
+use crate::ui::NamedTooltip as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConstellationMode {
@@ -570,7 +571,7 @@ impl Render for Constellation {
                                     .ghost()
                                     .xsmall()
                                     .icon(Lucide::Maximize2)
-                                    .tooltip("Open the live agents map")
+                                    .named_tooltip("Open the live agents map")
                                     .on_click(cx.listener(|this, _, window, cx| this.open_galaxy(window, cx))),
                             ),
                     )

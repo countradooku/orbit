@@ -22,6 +22,7 @@ use super::{SLACK_MANIFEST, edit_guard, edit_options, guard, send, send_optimist
 use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::format::relative_time;
+use crate::ui::NamedTooltip as _;
 
 /// The page's name in Settings.
 pub const PAGE_TITLE: &str = "Bots";
@@ -542,7 +543,7 @@ fn guard_rules(window: &mut Window, cx: &mut App) -> AnyElement {
                     .ghost()
                     .xsmall()
                     .icon(Lucide::Trash)
-                    .tooltip(format!("Remove “{}”", rule.pattern.trim_end()))
+                    .named_tooltip(format!("Remove “{}”", rule.pattern.trim_end()))
                     .on_click(move |_, _, cx| {
                         let remove = remove.clone();
                         edit_guard(move |g| g.rules.retain(|r| r.pattern != remove), cx)

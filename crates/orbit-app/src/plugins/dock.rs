@@ -9,6 +9,7 @@ use gpui_kit::*;
 
 use super::panel::PanelView;
 use crate::app_state::AppState;
+use crate::ui::NamedTooltip as _;
 
 pub struct PluginDock {
     app: Entity<AppState>,
@@ -118,7 +119,7 @@ impl Render for PluginDock {
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::Close))
-                            .tooltip("Close panel")
+                            .named_tooltip("Close panel")
                             .on_click(cx.listener(move |this, _, _, cx| this.close(active, cx))),
                     ),
             )

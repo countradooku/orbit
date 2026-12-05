@@ -58,6 +58,7 @@ use state::{ReviewMarks, prefs, update_prefs};
 
 use crate::app_state::{AppEvent, AppState};
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 gpui_kit::actions!(
     review,
@@ -1307,7 +1308,7 @@ impl ReviewView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::ChevronUp)
-                        .tooltip("Previous match (Shift+Enter)")
+                        .named_tooltip("Previous match (Shift+Enter)")
                         .disabled(count == 0)
                         .on_click(cx.listener(|this, _, _, cx| this.step_find(false, cx))),
                 )
@@ -1316,7 +1317,7 @@ impl ReviewView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::ChevronDown)
-                        .tooltip("Next match (Enter)")
+                        .named_tooltip("Next match (Enter)")
                         .disabled(count == 0)
                         .on_click(cx.listener(|this, _, _, cx| this.step_find(true, cx))),
                 )
@@ -1325,7 +1326,7 @@ impl ReviewView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Close)
-                        .tooltip("Close (Esc)")
+                        .named_tooltip("Close (Esc)")
                         .on_click(cx.listener(|this, _, window, cx| this.on_close_find(&CloseFind, window, cx))),
                 )
                 .into_any_element(),
@@ -1931,7 +1932,7 @@ impl ReviewView {
                     .xsmall()
                     .ghost()
                     .icon(IconName::RefreshCw)
-                    .tooltip("Refresh (F5)")
+                    .named_tooltip("Refresh (F5)")
                     .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
             )
     }
@@ -2357,7 +2358,7 @@ fn render_hunk_marker(
         .xsmall()
         .compact()
         .icon(Icon::new(icon).text_color(color))
-        .tooltip(tip)
+        .named_tooltip(tip)
         .dropdown_menu(move |menu, _, _| {
             let mut menu = menu.min_w(px(220.));
             let v = view.clone();
@@ -2425,7 +2426,7 @@ fn file_menu(
     partial: bool,
     view: WeakEntity<ReviewView>,
 ) -> impl IntoElement {
-    Button::new(id).ghost().xsmall().compact().icon(IconName::Ellipsis).dropdown_menu(move |menu: PopupMenu, window, cx| {
+    Button::new(id).ghost().xsmall().compact().icon(IconName::Ellipsis).named_tooltip("File actions").dropdown_menu(move |menu: PopupMenu, window, cx| {
         // Where the file is on disk, and its first changed line.
         let target = view.upgrade().and_then(|v| {
             let v = v.read(cx);

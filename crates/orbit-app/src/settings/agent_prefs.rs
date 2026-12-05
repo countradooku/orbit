@@ -31,6 +31,7 @@ use orbit_proto::*;
 use super::kit::{NumberFieldOptions, RenderOptions, SettingField, SettingGroup, SettingItem};
 use crate::app_state::AppState;
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 
@@ -328,7 +329,7 @@ fn models_list(app: &Entity<AppState>, info: &ProviderInfo, cx: &App) -> AnyElem
                         .ghost()
                         .xsmall()
                         .icon(Lucide::ArrowUp)
-                        .tooltip("Move up")
+                        .named_tooltip("Move up")
                         .when(ix == 0, |b| b.invisible())
                         .on_click(nudge(-1)),
                 )
@@ -337,7 +338,7 @@ fn models_list(app: &Entity<AppState>, info: &ProviderInfo, cx: &App) -> AnyElem
                         .ghost()
                         .xsmall()
                         .icon(Lucide::ArrowDown)
-                        .tooltip("Move down")
+                        .named_tooltip("Move down")
                         .when(ix + 1 == count, |b| b.invisible())
                         .on_click(nudge(1)),
                 )
@@ -652,7 +653,7 @@ fn servers_list(app: &Entity<AppState>, scope: Scope, cx: &App) -> AnyElement {
                         .ghost()
                         .xsmall()
                         .icon(Lucide::Pencil)
-                        .tooltip("Edit…")
+                        .named_tooltip("Edit…")
                         .on_click(move |_, window, cx| open_server_dialog(edit_app.clone(), scope, Some(edit_server.clone()), window, cx)),
                 )
                 .child(
@@ -660,7 +661,7 @@ fn servers_list(app: &Entity<AppState>, scope: Scope, cx: &App) -> AnyElement {
                         .ghost()
                         .xsmall()
                         .icon(Lucide::Trash)
-                        .tooltip("Remove…")
+                        .named_tooltip("Remove…")
                         .on_click(move |_, window, cx| confirm_remove_server(remove_app.clone(), scope, remove_name.clone(), window, cx)),
                 )
                 .child(

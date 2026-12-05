@@ -35,6 +35,7 @@ use super::preview::large::{LargeText, MAX_LARGE, count_lines, render_large};
 use super::preview::{FilePreview, FilePreviewEvent, Format, format_of};
 use crate::app_state::{AppEvent, AppState};
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 gpui_kit::actions!(
     viewer,
@@ -957,13 +958,13 @@ impl Render for FileViewer {
                                 .icon(Lucide::TextWrap)
                                 .selected(wrap)
                                 .disabled(matches!(self.content, Content::Large(_)))
-                                .tooltip(if wrap { "Turn off word wrap" } else { "Turn on word wrap" })
+                                .named_tooltip(if wrap { "Turn off word wrap" } else { "Turn on word wrap" })
                                 .on_click(cx.listener(move |this, _, window, cx| this.set_wrap(!wrap, window, cx))),
                         )
                     })
                     .when(is_text || matches!(self.content, Content::Large(_)), |el| {
                         el.child(
-                            Button::new("viewer-copy").ghost().xsmall().icon(IconName::Copy).tooltip("Copy contents").on_click(
+                            Button::new("viewer-copy").ghost().xsmall().icon(IconName::Copy).named_tooltip("Copy contents").on_click(
                                 cx.listener(|this, _, window, cx| {
                                     if let Some(text) = this.copy_text(cx) {
                                         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -980,7 +981,7 @@ impl Render for FileViewer {
                                 .xsmall()
                                 .icon(Lucide::Save)
                                 .disabled(!dirty)
-                                .tooltip_with_action("Save", &SaveFile, Some(CONTEXT))
+                                .named_tooltip_with_action("Save", &SaveFile, Some(CONTEXT))
                                 .on_click(cx.listener(|this, _, window, cx| this.save_now(&SaveFile, window, cx))),
                         )
                     })
@@ -990,7 +991,7 @@ impl Render for FileViewer {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::ArrowDown)
-                                .tooltip_with_action("Go to line…", &GoToLine, Some(CONTEXT))
+                                .named_tooltip_with_action("Go to line…", &GoToLine, Some(CONTEXT))
                                 .on_click(cx.listener(|this, _, window, cx| this.open_goto(&GoToLine, window, cx))),
                         )
                     })
@@ -1001,7 +1002,7 @@ impl Render for FileViewer {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::ExternalLink)
-                                .tooltip(editor::open_label(cx))
+                                .named_tooltip(editor::open_label(cx))
                                 .on_click(move |_, _, cx| {
                                     let at = editor_view.upgrade().map(|v| v.read(cx).editor.read(cx).cursor_position());
                                     let (line, column) = (at.map(|p| p.line + 1), at.map(|p| p.character + 1));
@@ -1016,7 +1017,7 @@ impl Render for FileViewer {
                         let can_comment = is_text;
                         let has_copy = copy.is_some();
                         let html = self.format == Format::Html;
-                        Button::new("viewer-more").ghost().xsmall().icon(IconName::Ellipsis).dropdown_menu(move |menu, _, _| {
+                        Button::new("viewer-more").ghost().xsmall().icon(IconName::Ellipsis).named_tooltip("More actions").dropdown_menu(move |menu, _, _| {
                             let mut menu = menu;
                             if can_comment {
                                 let view = view.clone();
@@ -1077,7 +1078,7 @@ impl Render for FileViewer {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
-                            .tooltip("Close the file (Esc)")
+                            .named_tooltip("Close the file (Esc)")
                             .on_click(cx.listener(|this, _, window, cx| this.close(&CloseViewer, window, cx))),
                     ),
             )

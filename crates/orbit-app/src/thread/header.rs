@@ -34,6 +34,7 @@ use crate::actions::ToggleBrowser;
 use crate::assets::Lucide;
 use crate::forge::{ShipAction, ShipPill};
 use crate::{t, ui};
+use crate::ui::NamedTooltip as _;
 
 /// Below this width the header's controls show icons only.
 pub(super) const COMPACT_BELOW: Pixels = px(720.);
@@ -163,12 +164,19 @@ impl ThreadView {
                             .when_some(project, |el, p| el.child(div().min_w_0().truncate().child(p.name.clone())))
                             // A scratch thread has no repository: no branch to show or switch.
                             .when(project.is_some(), |el| {
+                                let git = state.git.get(&WorkspaceRoot::Thread(id));
+                                let spoken = match (git, &thread.workspace.branch) {
+                                    (Some(summary), _) if summary.repo => format!("Branch: {}", crate::project::describe(summary)),
+                                    (_, Some(branch)) => format!("Branch: on {branch}"),
+                                    _ => "Branch".to_owned(),
+                                };
                                 el.child("·").child(div().flex_none().child(crate::forge::branches::control(
                                     &self.app,
                                     id,
-                                    crate::project::GitBadge::new(("thread-git", id.0), state.git.get(&WorkspaceRoot::Thread(id)))
+                                    crate::project::GitBadge::new(("thread-git", id.0), git)
                                         .fallback_branch(thread.workspace.branch.clone())
                                         .compact(),
+                                    spoken,
                                     cx,
                                 )))
                             })
@@ -212,7 +220,7 @@ impl ThreadView {
                             .small()
                             .icon(Icon::new(Lucide::PanelRight))
                             .selected(self.right.shown())
-                            .tooltip_with_action(t!("thread_header.right_panel"), &crate::actions::ToggleRightPanel, Some("Thread"))
+                            .named_tooltip_with_action(t!("thread_header.right_panel"), &crate::actions::ToggleRightPanel, Some("Thread"))
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_right_panel(window, cx))),
                     ),
             )
@@ -496,7 +504,7 @@ fn open_control(id: ThreadId, folder: std::path::PathBuf, cx: &App) -> AnyElemen
         .ghost()
         .small()
         .icon(Icon::new(Lucide::SquareCode))
-        .tooltip_with_action(label, &crate::actions::OpenInEditor, Some("Workspace"))
+        .named_tooltip_with_action(label, &crate::actions::OpenInEditor, Some("Workspace"))
         .on_click(move |_, _, cx| crate::files::editor::open_folder(&open, cx));
     DropdownButton::new(("open-with", id.0))
         .ghost()

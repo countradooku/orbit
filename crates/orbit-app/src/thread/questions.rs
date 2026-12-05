@@ -282,7 +282,7 @@ impl Questions {
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Close)
-                                            .tooltip("Remove")
+                                            .named_tooltip("Remove")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(q) = this.questions.as_mut()
                                                     && let Some(files) = q.files.get_mut(&request)
@@ -327,6 +327,7 @@ impl Questions {
 }
 
 use gpui_kit::prelude::FluentBuilder as _;
+use crate::ui::NamedTooltip as _;
 
 #[cfg(test)]
 mod tests {

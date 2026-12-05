@@ -26,6 +26,7 @@ use orbit_markdown::paths::{MediaKind, media_kind};
 
 use super::markdown::Reply;
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 /// Where a picture comes from.
 #[derive(Clone)]
@@ -317,9 +318,9 @@ pub(crate) fn open(items: Vec<Media>, index: usize, window: &mut Window, cx: &mu
                     .w_full()
                     .gap_2()
                     .when(many, |el| {
-                        el.child(Button::new("media-prev").ghost().small().icon(Lucide::ChevronLeft).tooltip("Previous (←)").on_click(move |_, window, _| prev(false, window)))
+                        el.child(Button::new("media-prev").ghost().small().icon(Lucide::ChevronLeft).named_tooltip("Previous (←)").on_click(move |_, window, _| prev(false, window)))
                             .child(div().text_xs().text_color(theme.muted_foreground).child(format!("{} of {}", ix + 1, items.len())))
-                            .child(Button::new("media-next").ghost().small().icon(Lucide::ChevronRight).tooltip("Next (→)").on_click(move |_, window, _| next(true, window)))
+                            .child(Button::new("media-next").ghost().small().icon(Lucide::ChevronRight).named_tooltip("Next (→)").on_click(move |_, window, _| next(true, window)))
                     })
                     .child(div().flex_1())
                     .when(image, |el| {
@@ -328,7 +329,7 @@ pub(crate) fn open(items: Vec<Media>, index: usize, window: &mut Window, cx: &mu
                                 .ghost()
                                 .small()
                                 .icon(Lucide::ZoomOut)
-                                .tooltip("Zoom out")
+                                .named_tooltip("Zoom out")
                                 .disabled(zoom.get() <= 0.0)
                                 .on_click(move |_, window, _| {
                                     zoom_out.set(super::attachments::step_zoom(zoom_out.get(), false));
@@ -341,7 +342,7 @@ pub(crate) fn open(items: Vec<Media>, index: usize, window: &mut Window, cx: &mu
                                 .ghost()
                                 .small()
                                 .icon(Lucide::ZoomIn)
-                                .tooltip("Zoom in")
+                                .named_tooltip("Zoom in")
                                 .on_click(move |_, window, _| {
                                     zoom_in.set(super::attachments::step_zoom(zoom_in.get(), true));
                                     window.refresh();

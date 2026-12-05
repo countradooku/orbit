@@ -21,6 +21,7 @@ use orbit_proto::*;
 use super::{ForgeView, glyph, order};
 use crate::assets::Lucide;
 use crate::{format, ui};
+use crate::ui::NamedTooltip as _;
 
 /// Rows of placeholder text while a list loads for the first time.
 pub fn skeleton(cx: &App) -> Div {
@@ -689,7 +690,7 @@ fn quick_actions(pr: &PullRequest, busy: bool, cx: &mut Context<ForgeView>) -> D
             .xsmall()
             .ghost()
             .icon(icon)
-            .tooltip(tip)
+            .named_tooltip(tip)
             .disabled(busy)
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
@@ -791,7 +792,7 @@ fn views_button(view: &ForgeView, cx: &mut Context<ForgeView>) -> impl IntoEleme
     let handle = cx.weak_entity();
     let views = super::source_control::get(cx).pr_views.clone();
     let _ = view;
-    Button::new("forge-views").ghost().xsmall().icon(Icon::new(Lucide::Bookmark)).tooltip("Saved views").dropdown_menu(move |mut menu, window, cx| {
+    Button::new("forge-views").ghost().xsmall().icon(Icon::new(Lucide::Bookmark)).named_tooltip("Saved views").dropdown_menu(move |mut menu, window, cx| {
         menu = menu.min_w(px(220.));
         if views.is_empty() {
             menu = menu.item(PopupMenuItem::new("No saved views yet").disabled(true));

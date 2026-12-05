@@ -359,7 +359,7 @@ impl Render for Annotator {
             .small()
             .ghost()
             .icon(Lucide::Undo2)
-            .tooltip("Undo the last mark")
+            .named_tooltip("Undo the last mark")
             .disabled(self.marks.is_empty())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.marks.pop();
@@ -461,6 +461,7 @@ impl Render for Annotator {
 }
 
 use gpui_kit::prelude::FluentBuilder as _;
+use crate::ui::NamedTooltip as _;
 
 impl Composer {
     /// Opens the editor for the attached picture `hash`; Save replaces it

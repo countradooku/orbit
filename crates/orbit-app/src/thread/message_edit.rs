@@ -17,6 +17,7 @@ use orbit_proto::*;
 use super::ThreadView;
 use crate::assets::Lucide;
 use crate::format;
+use crate::ui::NamedTooltip as _;
 
 /// The message being edited.
 pub(crate) struct MessageEdit {
@@ -179,7 +180,7 @@ pub(crate) fn render(edit: &MessageEdit, weak: &WeakEntity<ThreadView>, busy: bo
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
-                            .tooltip(format!("Don’t send {}", a.name))
+                            .named_tooltip(format!("Don’t send {}", a.name))
                             .on_click(move |_, _, cx| {
                                 let _ = weak.update(cx, |this, cx| this.drop_edit_attachment(&hash, cx));
                             }),

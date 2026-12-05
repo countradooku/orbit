@@ -89,6 +89,7 @@ use terminal::TerminalPanel;
 use crate::actions::ToggleBrowser;
 use crate::forge::ShipAction;
 use crate::{format, ui};
+use crate::ui::NamedTooltip as _;
 
 pub use rows::Row;
 
@@ -1937,7 +1938,7 @@ impl ThreadView {
                     .ghost()
                     .xsmall()
                     .icon(IconName::ChevronUp)
-                    .tooltip("Previous match (Shift+Enter)")
+                    .named_tooltip("Previous match (Shift+Enter)")
                     .disabled(find.hits.is_empty())
                     .on_click(cx.listener(|this, _, _, cx| this.step_find(false, cx))),
             )
@@ -1946,7 +1947,7 @@ impl ThreadView {
                     .ghost()
                     .xsmall()
                     .icon(IconName::ChevronDown)
-                    .tooltip("Next match (Enter)")
+                    .named_tooltip("Next match (Enter)")
                     .disabled(find.hits.is_empty())
                     .on_click(cx.listener(|this, _, _, cx| this.step_find(true, cx))),
             )
@@ -1955,7 +1956,7 @@ impl ThreadView {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
-                    .tooltip("Close (Esc)")
+                    .named_tooltip("Close (Esc)")
                     .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
             );
         // In the flow above the timeline, not over it: a match is never

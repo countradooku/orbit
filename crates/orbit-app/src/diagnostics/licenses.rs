@@ -11,6 +11,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::ui::NamedTooltip as _;
 
 const LIST: &str = include_str!("../../assets/licenses.tsv");
 
@@ -96,7 +97,7 @@ impl LicensesView {
                             .ghost()
                             .xsmall()
                             .icon(IconName::ExternalLink)
-                            .tooltip("Open its repository")
+                            .named_tooltip("Open its repository")
                             .when(repo.is_empty(), |b| b.invisible())
                             .on_click(move |_, _, cx| cx.open_url(repo)),
                     )

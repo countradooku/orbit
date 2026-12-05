@@ -22,6 +22,7 @@ use orbit_proto::*;
 
 use super::Composer;
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 /// A queued message being edited in its row.
 ///
@@ -361,7 +362,7 @@ impl RenderOnce for QueuePanel {
                                 steer.update(cx, |c, cx| c.run(Command::SteerQueued { thread, item }, window, cx))
                             }),
                     )
-                    .child(Button::new(("queued-menu", item.0)).ghost().xsmall().icon(IconName::Ellipsis).dropdown_menu(
+                    .child(Button::new(("queued-menu", item.0)).ghost().xsmall().icon(IconName::Ellipsis).named_tooltip("Queued message actions").dropdown_menu(
                         move |menu_builder, _, _| {
                             let move_to = |to: usize| {
                                 let composer = menu.clone();

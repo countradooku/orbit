@@ -14,6 +14,9 @@
 //! * **Floating surfaces**: [`floating`] for surfaces Orbit draws itself,
 //!   [`open_dialog`] for dialogs, both from the theme's
 //!   [`crate::theme::radius_float`] and [`crate::theme::elevation`].
+//! * **Icon-only buttons** say what they do through [`NamedTooltip`]: the
+//!   tooltip is also the name VoiceOver reads (the kit reads a tooltip only
+//!   as a description). A test fails on an icon button with neither.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +30,29 @@ use orbit_proto::*;
 
 use crate::assets::Lucide;
 use crate::format;
+
+/// A tooltip that is also the button's accessible name.
+///
+/// A button is named by its label; an icon-only one has none, and the kit
+/// passes its tooltip on as a description only, so VoiceOver would announce
+/// a nameless "button". Use this wherever a button shows an icon and no text.
+pub trait NamedTooltip: Sized {
+    fn named_tooltip(self, text: impl Into<SharedString>) -> Self;
+    /// As [`Self::named_tooltip`], showing the action's shortcut too.
+    fn named_tooltip_with_action(self, text: impl Into<SharedString>, action: &dyn Action, context: Option<&str>) -> Self;
+}
+
+impl NamedTooltip for gpui_kit::component::button::Button {
+    fn named_tooltip(self, text: impl Into<SharedString>) -> Self {
+        let text = text.into();
+        self.accessibility_label(text.clone()).tooltip(text)
+    }
+
+    fn named_tooltip_with_action(self, text: impl Into<SharedString>, action: &dyn Action, context: Option<&str>) -> Self {
+        let text = text.into();
+        self.accessibility_label(text.clone()).tooltip_with_action(text, action, context)
+    }
+}
 
 /// What a thread's status lane shows, in priority order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -985,6 +1011,68 @@ mod motion_tests {
             }
         }
         assert!(ungated.is_empty(), "animations that ignore reduced motion (use ui::animate):\n{}", ungated.join("\n"));
+    }
+
+    /// The text of a builder chain starting at `from`: up to the `,` or `;`
+    /// that ends it, or the bracket that closes around it.
+    fn chain(code: &str, from: usize) -> &str {
+        let (mut depth, mut quoted, mut comment, mut prev) = (0i32, false, false, ' ');
+        for (ix, c) in code[from..].char_indices() {
+            match c {
+                '\n' if comment => comment = false,
+                _ if comment => {}
+                '"' if prev != '\\' => quoted = !quoted,
+                _ if quoted => {}
+                '/' if prev == '/' => comment = true,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return &code[from..from + ix];
+                    }
+                }
+                ',' | ';' if depth == 0 => return &code[from..from + ix],
+                _ => {}
+            }
+            prev = c;
+        }
+        &code[from..]
+    }
+
+    #[test]
+    fn chain_stops_where_the_builder_does() {
+        let code = r#"row.child(Button::new("x").icon(IconName::Close).tooltip("Close, now")).child(other);"#;
+        let from = code.find("Button::new").unwrap();
+        assert_eq!(chain(code, from), r#"Button::new("x").icon(IconName::Close).tooltip("Close, now")"#);
+        let commented = "Button::new(\"x\")\n    // red, so it reads\n    .icon(IconName::Square);";
+        assert!(chain(commented, 0).ends_with(".icon(IconName::Square)"), "a comma in a comment does not end the chain");
+    }
+
+    /// Lists buttons with no accessible name, icon-only or drawing their words
+    /// as children, whether their tooltip is their only words or they have none: VoiceOver would read them as a
+    /// nameless "button" (the kit passes a tooltip on as a description only).
+    /// Use `ui::NamedTooltip`, or `accessibility_label`.
+    #[test]
+    fn every_icon_button_has_a_name() {
+        let mut files = Vec::new();
+        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let mut nameless = Vec::new();
+        for (name, text) in &files {
+            let text = if name == "ui.rs" { text.split("mod motion_tests").next().unwrap_or_default() } else { text.as_str() };
+            for (at, _) in text.match_indices("Button::new(") {
+                let built = chain(text, at);
+                let named = [".label(", "accessibility_label", "named_tooltip"].iter().any(|p| built.contains(p));
+                // Words drawn as children are not read as the name either.
+                let wordless = built.contains(".icon(") || built.contains(".child(");
+                // A chain that may set its label in `.map` or `.when` is left
+                // to that code, unless its tooltip says it has none.
+                let elsewhere = [".map(", ".when(", ".when_some("].iter().any(|p| built.contains(p));
+                if wordless && !named && (built.contains(".tooltip") || !elsewhere) {
+                    nameless.push(format!("{name}:{}", text[..at].lines().count()));
+                }
+            }
+        }
+        assert!(nameless.is_empty(), "icon buttons with no accessible name (use ui::NamedTooltip):\n{}", nameless.join("\n"));
     }
 }
 

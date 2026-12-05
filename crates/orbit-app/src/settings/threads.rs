@@ -23,6 +23,7 @@ use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::row_layout::{RowItem, RowLayout, RowLine, RowToken};
 use crate::thread_menu;
+use crate::ui::NamedTooltip as _;
 
 /// The host's thread preferences as last received.
 pub(super) fn prefs(app: &Entity<AppState>, cx: &App) -> ThreadPrefs {
@@ -308,7 +309,7 @@ fn snooze_presets(app: Entity<AppState>) -> SettingItem {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Close)
-                        .tooltip("Remove")
+                        .named_tooltip("Remove")
                         .on_click(move |_, _, cx| set(&app, cx, |p| p.snooze_presets.retain(|x| *x != preset))),
                 )
         });
@@ -387,7 +388,7 @@ fn archived(app: Entity<AppState>) -> SettingItem {
                             .ghost()
                             .xsmall()
                             .icon(Lucide::Trash)
-                            .tooltip("Delete")
+                            .named_tooltip("Delete")
                             .on_click(move |_, window, cx| thread_menu::confirm_delete(delete.clone(), &record, window, cx)),
                     )
                     .into_any_element()

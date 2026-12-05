@@ -16,6 +16,7 @@ use orbit_proto::*;
 
 use super::ForgeView;
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 /// What is being changed: the pull request or the issue on show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,7 +365,7 @@ pub(crate) fn toolbar(view: &ForgeView, subject: Subject, cx: &mut Context<Forge
     let id = |name: &str| SharedString::from(format!("forge-{subject:?}-{name}"));
     let react = {
         let handle = handle.clone();
-        Button::new(id("react")).ghost().small().icon(Lucide::FaceSlightlySmilingPlus).tooltip("React").disabled(busy).dropdown_menu(move |mut menu, _, _| {
+        Button::new(id("react")).ghost().small().icon(Lucide::FaceSlightlySmilingPlus).named_tooltip("React").disabled(busy).dropdown_menu(move |mut menu, _, _| {
             for reaction in Reaction::ALL {
                 let handle = handle.clone();
                 menu = menu.item(PopupMenuItem::new(reaction.emoji()).on_click(move |_, window, cx| {

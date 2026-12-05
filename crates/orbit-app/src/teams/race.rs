@@ -18,6 +18,7 @@ use orbit_proto::*;
 use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::shell::Workspace;
+use crate::ui::NamedTooltip as _;
 
 /// Candidates in one race.
 pub const MAX_CANDIDATES: usize = 8;
@@ -210,7 +211,7 @@ impl RaceControl {
                             .xsmall()
                             .icon(IconName::Minus)
                             .disabled(count <= 1)
-                            .tooltip("Fewer")
+                            .named_tooltip("Fewer")
                             .on_click(cx.listener(|this, _, _, cx| this.set_count(this.count.saturating_sub(1), cx))),
                     )
                     .child(div().w(rems(1.5)).text_center().text_sm().child(if count < 2 { "Off".to_owned() } else { count.to_string() }))
@@ -220,7 +221,7 @@ impl RaceControl {
                             .xsmall()
                             .icon(IconName::Plus)
                             .disabled(count >= MAX_CANDIDATES)
-                            .tooltip("More")
+                            .named_tooltip("More")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let next = if this.count < 2 { 2 } else { this.count + 1 };
                                 this.set_count(next, cx)

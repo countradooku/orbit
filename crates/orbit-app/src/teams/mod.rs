@@ -43,6 +43,7 @@ use crate::assets::Lucide;
 use crate::shell::{Route, Workspace};
 use crate::thread::display_title;
 use crate::{format, ui};
+use crate::ui::NamedTooltip as _;
 
 // ── Shared vocabulary ───────────────────────────────────────────────────
 
@@ -363,7 +364,7 @@ impl TeamsPage {
                         .ghost()
                         .xsmall()
                         .icon(IconName::ChevronLeft)
-                        .tooltip("Teams and races")
+                        .named_tooltip("Teams and races")
                         .on_click(cx.listener(|this, _, window, cx| this.go(TeamsPageKind::Overview, window, cx))),
                 )
             })

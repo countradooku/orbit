@@ -27,6 +27,7 @@ use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::composer::{Composer, ComposerEvent};
 use crate::ui;
+use crate::ui::NamedTooltip as _;
 
 /// A side chat started this recently opens its panel by itself.
 const FRESH_MS: u64 = 30_000;
@@ -393,7 +394,7 @@ impl Render for SidePanel {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
-                            .tooltip(if !is_side {
+                            .named_tooltip(if !is_side {
                                 "Close"
                             } else if empty {
                                 "Close (nothing was asked, so the chat is deleted)"

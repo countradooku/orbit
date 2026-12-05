@@ -34,6 +34,7 @@ use orbit_proto::*;
 
 use super::{ThreadView, ThreadViewEvent};
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 gpui_kit::actions!(
     thread,
@@ -670,7 +671,7 @@ impl ThreadView {
                 .child(div().min_w_0().truncate().child(label))
                 .child({
                     let close = view.clone();
-                    Button::new(("right-tab-close", key)).ghost().xsmall().icon(IconName::Close).tooltip("Close tab").on_click(move |_, window, cx| {
+                    Button::new(("right-tab-close", key)).ghost().xsmall().icon(IconName::Close).named_tooltip("Close tab").on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         let _ = close.update(cx, |this, cx| this.close_tab(key, window, cx));
                     })
@@ -678,7 +679,7 @@ impl ThreadView {
         }));
         let new_tab = {
             let view = view.clone();
-            Button::new("right-tab-new").ghost().xsmall().icon(IconName::Plus).tooltip("New tab").dropdown_menu(move |menu, _, _| {
+            Button::new("right-tab-new").ghost().xsmall().icon(IconName::Plus).named_tooltip("New tab").dropdown_menu(move |menu, _, _| {
                 let mut menu = menu;
                 for (label, surface) in &items {
                     let (view, surface) = (view.clone(), surface.clone());
@@ -692,7 +693,7 @@ impl ThreadView {
         };
         let hide = {
             let view = view.clone();
-            Button::new("right-panel-hide").ghost().xsmall().icon(Lucide::PanelRight).tooltip("Hide the panel (Mod+Alt+B)").on_click(move |_, window, cx| {
+            Button::new("right-panel-hide").ghost().xsmall().icon(Lucide::PanelRight).named_tooltip("Hide the panel (Mod+Alt+B)").on_click(move |_, window, cx| {
                 let _ = view.update(cx, |this, cx| this.toggle_right_panel(window, cx));
             })
         };

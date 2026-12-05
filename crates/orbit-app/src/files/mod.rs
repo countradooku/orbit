@@ -42,6 +42,7 @@ use orbit_proto::*;
 use crate::app_state::{AppEvent, AppState};
 use crate::assets::Lucide;
 use viewer::{FileViewer, FileViewerEvent};
+use crate::ui::NamedTooltip as _;
 
 gpui_kit::actions!(
     files,
@@ -961,7 +962,7 @@ impl Render for FilesDock {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Search)
-                            .tooltip_with_action("Open file…", &QuickOpen, Some("Thread"))
+                            .named_tooltip_with_action("Open file…", &QuickOpen, Some("Thread"))
                             .on_click(cx.listener(|this, _, window, cx| this.quick_open(window, cx))),
                     )
                     // The less frequent panel commands share one menu, so the
@@ -973,7 +974,7 @@ impl Render for FilesDock {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Ellipsis)
-                            .tooltip("More")
+                            .named_tooltip("More")
                             .dropdown_menu(move |menu, _, _| {
                                 let (refresh, collapse) = (view.clone(), view.clone());
                                 let mut menu = menu
@@ -1000,7 +1001,7 @@ impl Render for FilesDock {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Close)
-                            .tooltip_with_action("Hide files", &ToggleFiles, Some("Thread"))
+                            .named_tooltip_with_action("Hide files", &ToggleFiles, Some("Thread"))
                             .on_click(cx.listener(|this, _, window, cx| this.set_open(false, window, cx))),
                     ),
             )

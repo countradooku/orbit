@@ -36,6 +36,7 @@ use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::shell::{Route, Workspace};
 use crate::{format, ui};
+use crate::ui::NamedTooltip as _;
 
 gpui_kit::actions!(orbit_automations, [NewAutomation, EditAutomation, SelectNextAutomation, SelectPreviousAutomation]);
 
@@ -538,7 +539,7 @@ impl AutomationsView {
         let starting = self.starting.contains(&id) || !a.state.pending.is_empty();
         let view = cx.weak_entity();
         let (v_pause, v_dup, v_del) = (view.clone(), view.clone(), view.clone());
-        let menu = Button::new("automation-more").ghost().small().icon(IconName::Ellipsis).tooltip("More").dropdown_menu(move |menu, _, _| {
+        let menu = Button::new("automation-more").ghost().small().icon(IconName::Ellipsis).named_tooltip("More").dropdown_menu(move |menu, _, _| {
             let (v_pause, v_dup, v_del) = (v_pause.clone(), v_dup.clone(), v_del.clone());
             menu.item(PopupMenuItem::new(if paused { "Resume" } else { "Pause" }).icon(if paused { IconName::Play } else { IconName::Pause }).on_click(
                 move |_, window, cx| {

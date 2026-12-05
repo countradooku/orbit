@@ -28,6 +28,7 @@ use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::shell::{Route, Workspace};
 use crate::{format, ui};
+use crate::ui::NamedTooltip as _;
 
 gpui_kit::actions!(orbit_workflows, [
     /// The Workflows page: durable multi-step runs.
@@ -635,7 +636,7 @@ impl WorkflowsView {
                                 .ghost()
                                 .small()
                                 .icon(Lucide::Trash)
-                                .tooltip("Delete this file")
+                                .named_tooltip("Delete this file")
                                 .on_click(cx.listener(move |this, _, window, cx| this.confirm_delete(name.clone(), window, cx))),
                         )
                     })

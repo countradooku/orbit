@@ -35,6 +35,7 @@ use orbit_proto::ItemId;
 
 use super::ThreadView;
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 const MATH: &str = "orbit-math";
 const MERMAID: &str = "orbit-mermaid";
@@ -453,7 +454,7 @@ fn tex_actions(base: &str, source: &Entity<bool>, tex: &str, show_source: bool) 
                 .ghost()
                 .xsmall()
                 .icon(if show_source { Lucide::Sigma } else { Lucide::Code })
-                .tooltip(if show_source { "Show formula" } else { "Show TeX" })
+                .named_tooltip(if show_source { "Show formula" } else { "Show TeX" })
                 .on_click(move |_, _, cx| flip(&toggle, cx)),
         )
         .child(Clipboard::new(ElementId::Name(format!("{base}-copy").into())).value(SharedString::from(tex.to_owned())))
@@ -461,7 +462,7 @@ fn tex_actions(base: &str, source: &Entity<bool>, tex: &str, show_source: bool) 
 }
 
 fn icon_button(id: String, icon: Lucide, tooltip: &'static str, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> AnyElement {
-    Button::new(ElementId::Name(id.into())).ghost().xsmall().icon(icon).tooltip(tooltip).on_click(on_click).into_any_element()
+    Button::new(ElementId::Name(id.into())).ghost().xsmall().icon(icon).named_tooltip(tooltip).on_click(on_click).into_any_element()
 }
 
 fn render_block(reply: &Reply, node: &MarkdownNode, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -938,7 +939,7 @@ pub(crate) fn table_actions(table: &gpui_kit::component::text::TableData, cx: &A
     h_flex()
         .w_full()
         .justify_end()
-        .child(Button::new("table-copy").ghost().xsmall().icon(Lucide::Copy).tooltip("Copy table").dropdown_menu(move |menu, _, _| {
+        .child(Button::new("table-copy").ghost().xsmall().icon(Lucide::Copy).named_tooltip("Copy table").dropdown_menu(move |menu, _, _| {
             let png = png.clone();
             menu.item(PopupMenuItem::new("Copy as Markdown").on_click(copy(markdown.clone())))
                 .item(PopupMenuItem::new("Copy as CSV").on_click(copy(csv.clone())))

@@ -654,6 +654,7 @@ impl InboxView {
             // The keys act on the selected card only, so only it shows them.
             let button = Button::new(("deck-opt", id.0 ^ ((n as u64 + 1) << 56)))
                 .small()
+                .accessibility_label(option.label.clone())
                 .child(
                     h_flex()
                         .gap_1p5()

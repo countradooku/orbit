@@ -30,6 +30,7 @@ use gpui_kit::*;
 
 use crate::assets::Lucide;
 use crate::t;
+use crate::ui::NamedTooltip as _;
 
 /// A run of the description.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,7 +242,7 @@ pub fn render(id: &str, body: &str, resolve: Option<Resolve>, cx: &App) -> AnyEl
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(IconName::ExternalLink))
-                        .tooltip(t!("video.open_in_browser"))
+                        .named_tooltip(t!("video.open_in_browser"))
                         .on_click(move |_, _, cx| super::ForgeView::open_url(&url, cx)),
                 )
                 .into_any_element(),

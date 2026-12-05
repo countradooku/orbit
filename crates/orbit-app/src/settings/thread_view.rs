@@ -14,6 +14,7 @@ use gpui_kit::*;
 use super::kit::{SettingField, SettingItem};
 use crate::assets::Lucide;
 use crate::thread::view_prefs::{Announcements, DetailItem, SideThreadTarget};
+use crate::ui::NamedTooltip as _;
 
 fn choice<T: Copy + PartialEq + Default + 'static>(
     all: &'static [T],
@@ -112,7 +113,7 @@ fn details_list(cx: &App) -> AnyElement {
                         .ghost()
                         .xsmall()
                         .icon(Lucide::ArrowUp)
-                        .tooltip("Move up")
+                        .named_tooltip("Move up")
                         .when(ix == 0, |b| b.invisible())
                         .on_click(move |_, _, cx| crate::prefs::update(cx, |p| p.thread_details.step(item, -1))),
                 )
@@ -121,7 +122,7 @@ fn details_list(cx: &App) -> AnyElement {
                         .ghost()
                         .xsmall()
                         .icon(Lucide::ArrowDown)
-                        .tooltip("Move down")
+                        .named_tooltip("Move down")
                         .when(ix + 1 == count, |b| b.invisible())
                         .on_click(move |_, _, cx| crate::prefs::update(cx, |p| p.thread_details.step(item, 1))),
                 )

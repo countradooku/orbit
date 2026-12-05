@@ -55,6 +55,7 @@ use crate::theme::{self, Preview};
 use crate::ui;
 use family::{Family, Variant};
 use orb::Swatch;
+use crate::ui::NamedTooltip as _;
 
 /// An orb, and the round button around it (room for the ring and badge),
 /// for a family of one or two variants; more share the same row and get
@@ -604,7 +605,7 @@ impl Render for ThemeCards {
 fn card_actions(family: &Family) -> impl IntoElement {
     let key = family.name.clone();
     let icon_button = |id: &str, icon: Icon, tooltip: &'static str| {
-        Button::new(SharedString::from(format!("{id}:{key}"))).ghost().xsmall().icon(icon).tooltip(tooltip)
+        Button::new(SharedString::from(format!("{id}:{key}"))).ghost().xsmall().icon(icon).named_tooltip(tooltip)
     };
     let mut row = h_flex().flex_none().gap_0p5();
     let copy = family.clone();

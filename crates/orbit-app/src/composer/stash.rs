@@ -19,6 +19,7 @@ use orbit_proto::*;
 
 use super::Composer;
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 /// A stashed prompt: its id and what was stashed.
 pub(super) type Stashed = (u64, Draft);
@@ -216,7 +217,7 @@ impl Composer {
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(Lucide::Trash))
-                            .tooltip("Delete this stashed prompt")
+                            .named_tooltip("Delete this stashed prompt")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.delete_stashed(id, cx);
@@ -252,7 +253,7 @@ impl Composer {
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::Close))
-                                .tooltip("Close the stash")
+                                .named_tooltip("Close the stash")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.stash_open = false;
                                     cx.notify();

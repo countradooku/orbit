@@ -21,6 +21,7 @@ use orbit_proto::*;
 use super::builder::{Builder, DAY_LETTERS, DAY_NAMES, Repeat};
 use crate::app_state::AppState;
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 /// Called with the saved automation's id.
 pub type OnSaved = Rc<dyn Fn(AutomationId, &mut Window, &mut App)>;
@@ -722,7 +723,7 @@ impl AutomationEditor {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Close)
-                                .tooltip("Remove")
+                                .named_tooltip("Remove")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.kept.remove(i);
                                     cx.notify();

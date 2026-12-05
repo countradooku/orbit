@@ -19,6 +19,7 @@ use crate::actions::{CloseTile, MaximizeTile};
 use crate::assets::Lucide;
 use crate::thread::{ThreadView, display_title};
 use crate::ui::StatusGlyph;
+use crate::ui::NamedTooltip as _;
 
 /// At most this many tiles: past six a tile is too small to read.
 pub const MAX_TILES: usize = 6;
@@ -154,7 +155,7 @@ pub fn tile(
                 .ghost()
                 .xsmall()
                 .icon(Icon::new(if maximized { Lucide::Minimize2 } else { Lucide::Maximize2 }))
-                .tooltip_with_action(if maximized { "Show all tiles" } else { "Maximize" }, &MaximizeTile, None)
+                .named_tooltip_with_action(if maximized { "Show all tiles" } else { "Maximize" }, &MaximizeTile, None)
                 .on_click(move |_, window, cx| window.dispatch_action(Box::new(MaximizeTile), cx)),
         )
         .child(
@@ -162,7 +163,7 @@ pub fn tile(
                 .ghost()
                 .xsmall()
                 .icon(Icon::new(gpui_kit::component::IconName::Close))
-                .tooltip_with_action("Close tile", &CloseTile, None)
+                .named_tooltip_with_action("Close tile", &CloseTile, None)
                 .on_click(move |_, window, cx| window.dispatch_action(Box::new(CloseTile), cx)),
         );
     v_flex()

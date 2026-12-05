@@ -28,6 +28,7 @@ use super::ThreadView;
 use crate::assets::Lucide;
 use crate::composer::ContextKind;
 use crate::format;
+use crate::ui::NamedTooltip as _;
 
 /// Previews read past this many bytes are cut (Save as… writes all of it).
 const PREVIEW_BYTES: usize = 256 * 1024;
@@ -219,7 +220,7 @@ impl ThreadView {
                                     .ghost()
                                     .small()
                                     .icon(Lucide::ZoomOut)
-                                    .tooltip("Zoom out")
+                                    .named_tooltip("Zoom out")
                                     .disabled(zoom.get() <= 0.0)
                                     .on_click(move |_, window, _| {
                                         zoom_out.set(step_zoom(zoom_out.get(), false));
@@ -232,7 +233,7 @@ impl ThreadView {
                                     .ghost()
                                     .small()
                                     .icon(Lucide::ZoomIn)
-                                    .tooltip("Zoom in")
+                                    .named_tooltip("Zoom in")
                                     .disabled(zoom.get() >= ZOOMS[ZOOMS.len() - 1])
                                     .on_click(move |_, window, _| {
                                         zoom_in.set(step_zoom(zoom_in.get(), true));

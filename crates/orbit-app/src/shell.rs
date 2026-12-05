@@ -35,6 +35,7 @@ use crate::thread::{ThreadView, ThreadViewEvent};
 use crate::tiles::{self, Direction, MAX_TILES};
 use crate::ui::{Attention, Glyph, StatusGlyph};
 use crate::{keymap, palette, prefs, settings, shortcuts, thread_menu};
+use crate::ui::NamedTooltip as _;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -949,7 +950,7 @@ impl Workspace {
                     .ghost()
                     .xsmall()
                     .icon(gpui_kit::assets::IconName::Maximize2)
-                    .tooltip("Back to the thread")
+                    .named_tooltip("Back to the thread")
                     .on_click(cx.listener(move |this, _, window, cx| this.navigate(Route::Thread(id), window, cx))),
             )
             .child(
@@ -957,7 +958,7 @@ impl Workspace {
                     .ghost()
                     .xsmall()
                     .icon(gpui_kit::assets::IconName::PictureInPicture2)
-                    .tooltip("Picture in picture")
+                    .named_tooltip("Picture in picture")
                     .on_click(cx.listener({
                         let view = view.clone();
                         move |this, _, window, cx| {
@@ -971,7 +972,7 @@ impl Workspace {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
-                    .tooltip("Close the mini player")
+                    .named_tooltip("Close the mini player")
                     .on_click(cx.listener(|this, _, _, cx| this.close_mini_player(cx))),
             );
         Some(
@@ -1917,10 +1918,12 @@ impl Workspace {
                 })
                 // A destination, so a Button; its glyph carries the color.
                 .when(needs_you > 0, |el| {
+                    let text = format!("{needs_you} need{} you", if needs_you == 1 { "s" } else { "" });
                     el.child(
                         Button::new("title-needs-you")
                             .ghost()
                             .small()
+                            .accessibility_label(text.clone())
                             .tooltip_with_action("Open the Inbox", &GoInbox, None)
                             .on_click(cx.listener(|this, _, window, cx| this.go_inbox(&GoInbox, window, cx)))
                             .child(
@@ -1928,7 +1931,7 @@ impl Workspace {
                                     .gap_1p5()
                                     .text_xs()
                                     .child(StatusGlyph::glyph("title-needs-glyph", Glyph::Question))
-                                    .child(format!("{needs_you} need{} you", if needs_you == 1 { "s" } else { "" })),
+                                    .child(text),
                             ),
                     )
                 })
@@ -2115,7 +2118,7 @@ impl Render for Workspace {
                                 .ghost()
                                 .xsmall()
                                 .icon(Lucide::PanelLeftOpen)
-                                .tooltip_with_action("Show sidebar", &ToggleSidebar, None)
+                                .named_tooltip_with_action("Show sidebar", &ToggleSidebar, None)
                                 .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(&ToggleSidebar, window, cx))),
                         ),
                     )

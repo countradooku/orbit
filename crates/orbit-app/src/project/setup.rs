@@ -26,6 +26,7 @@ use super::settings::{selected, update_now};
 use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::settings::kit::{RenderOptions, SettingField, SettingGroup, SettingItem};
+use crate::ui::NamedTooltip as _;
 
 /// Which layer the inherited rows edit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -648,7 +649,7 @@ pub(super) fn file_item(app: &Entity<AppState>) -> SettingItem {
                         .ghost()
                         .small()
                         .icon(Lucide::RefreshCw)
-                        .tooltip("Read the project folder again")
+                        .named_tooltip("Read the project folder again")
                         .on_click(move |_, _, cx| rescan.read(cx).send(Command::Workspace(WorkspaceCommand::Rescan { project: id }))),
                 )
                 .into_any_element()

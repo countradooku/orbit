@@ -152,7 +152,7 @@ pub(super) fn sign_in_button(app: &Entity<AppState>, instance: &str, name: &str)
         .ghost()
         .small()
         .icon(Icon::new(Lucide::LogIn))
-        .tooltip(format!("Runs {name}’s own sign-in in a terminal"))
+        .named_tooltip(format!("Runs {name}’s own sign-in in a terminal"))
         .on_click(move |_, window, cx| {
             let task = app.update(cx, |app, cx| app.call(Command::Providers(ProvidersCommand::SignIn { instance: instance.clone() }), cx));
             let (app, name, handle) = (app.clone(), name.clone(), window.window_handle());
@@ -570,7 +570,7 @@ impl Render for RegistryView {
                             .ghost()
                             .small()
                             .icon(IconName::RefreshCw)
-                            .tooltip("Read the registry again")
+                            .named_tooltip("Read the registry again")
                             .loading(self.loading && self.registry.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.load(true, cx))),
                     ),
@@ -596,6 +596,7 @@ struct ModelsFieldState {
 }
 
 use super::custom_models::{format_models, parse_models};
+use crate::ui::NamedTooltip as _;
 
 /// `instance`'s custom models.
 pub(super) fn custom_models(app: &Entity<AppState>, instance: &str, cx: &App) -> Vec<CustomModel> {
@@ -681,7 +682,7 @@ pub(super) fn secrets_editor(app: &Entity<AppState>, instance: SharedString, age
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
-                    .tooltip(format!("Remove {name}"))
+                    .named_tooltip(format!("Remove {name}"))
                     .on_click(move |_, window, cx| {
                         let command = ProvidersCommand::SetSecret { instance: instance.to_string(), name: remove.clone(), value: None };
                         send(&app, command, window, cx);

@@ -40,6 +40,7 @@ use super::find::Part;
 use crate::prefs::ToolVisibility;
 use crate::assets::Lucide;
 use crate::format;
+use crate::ui::NamedTooltip as _;
 
 /// A message longer than this many lines (as wrapped in the bubble, about
 /// `WRAP_CHARS` to a line) is clipped to `CLIPPED_HEIGHT`, about 176px,
@@ -957,7 +958,7 @@ fn render_user(
                 .child(Clipboard::new(("copy-user", id.0)).value(text.clone()))
                 .child({
                     let weak = weak.clone();
-                    Button::new(("link-user", id.0)).ghost().xsmall().icon(Lucide::Link).tooltip("Copy prompt link").dropdown_menu(
+                    Button::new(("link-user", id.0)).ghost().xsmall().icon(Lucide::Link).named_tooltip("Copy prompt link").dropdown_menu(
                         move |menu, _, _| {
                             let (plain, full) = (weak.clone(), weak.clone());
                             menu.item(PopupMenuItem::new("Copy prompt link").on_click(move |_, window, cx| {
@@ -976,7 +977,7 @@ fn render_user(
                             .ghost()
                             .xsmall()
                             .icon(Lucide::Pencil)
-                            .tooltip("Edit and resend from here")
+                            .named_tooltip("Edit and resend from here")
                             .on_click(move |_, window, cx| {
                                 let _ = weak.update(cx, |this, cx| this.start_edit(id, window, cx));
                             }),
@@ -1342,7 +1343,7 @@ fn render_assistant(
                             .ghost()
                             .xsmall()
                             .icon(Lucide::Reply)
-                            .tooltip("Reply: quotes your selection, or the whole reply")
+                            .named_tooltip("Reply: quotes your selection, or the whole reply")
                             .on_click(move |_, window, cx| {
                                 let _ = quote.update(cx, |this, cx| this.quote_reply(id, window, cx));
                             }),
@@ -1352,7 +1353,7 @@ fn render_assistant(
                             .ghost()
                             .xsmall()
                             .icon(Lucide::TextQuote)
-                            .tooltip("Cite: your selection (or the whole reply) as a quote chip with a comment")
+                            .named_tooltip("Cite: your selection (or the whole reply) as a quote chip with a comment")
                             .on_click(move |_, window, cx| {
                                 let _ = cite.update(cx, |this, cx| this.cite_reply(id, window, cx));
                             }),
@@ -1362,7 +1363,7 @@ fn render_assistant(
                             .ghost()
                             .xsmall()
                             .icon(Lucide::GitFork)
-                            .tooltip("Fork from here: a new thread with the history up to this reply")
+                            .named_tooltip("Fork from here: a new thread with the history up to this reply")
                             .on_click(move |_, window, cx| {
                                 let _ = fork.update(cx, |this, cx| this.fork_at(id, window, cx));
                             }),
@@ -1555,7 +1556,7 @@ fn code_block_actions(
                     .ghost()
                     .xsmall()
                     .icon(Lucide::SquareTerminal)
-                    .tooltip("Paste in terminal: the commands wait at the prompt for Enter")
+                    .named_tooltip("Paste in terminal: the commands wait at the prompt for Enter")
                     .on_click(move |_, window, cx| {
                         let input = shell_input(&run);
                         let _ = weak.update(cx, |this, cx| this.paste_in_terminal(&input, window, cx));
@@ -1570,7 +1571,7 @@ fn code_block_actions(
                     .xsmall()
                     .icon(Lucide::TextWrap)
                     .selected(wrap)
-                    .tooltip(match wrap {
+                    .named_tooltip(match wrap {
                         true => "Don’t wrap long lines: scroll sideways (this reply’s code)",
                         false => "Wrap long lines (this reply’s code)",
                     })
@@ -1964,7 +1965,7 @@ fn render_turn_end(
                         .ghost()
                         .xsmall()
                         .icon(IconName::Copy)
-                        .tooltip("Copy trace ID")
+                        .named_tooltip("Copy trace ID")
                         .on_click(move |_, window, cx| {
                             use gpui_kit::component::WindowExt as _;
                             let trace = orbit_core::telemetry::turn_trace_id(thread_id, turn);

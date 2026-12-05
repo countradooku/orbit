@@ -26,6 +26,7 @@ use super::{get, providers, update};
 use crate::app_state::AppState;
 use crate::assets::Lucide;
 use crate::ui;
+use crate::ui::NamedTooltip as _;
 
 /// Where a card's instance comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -366,7 +367,7 @@ fn header(app: &Entity<AppState>, card: &AgentCard) -> SettingItem {
                 .ghost()
                 .small()
                 .icon(Icon::new(Lucide::Undo2))
-                .tooltip(format!("Put {name}’s program, environment and folder back to Orbit’s defaults"))
+                .named_tooltip(format!("Put {name}’s program, environment and folder back to Orbit’s defaults"))
                 .on_click(move |_, _, cx| {
                     let id = id.clone();
                     update(cx, move |s| {
@@ -384,7 +385,7 @@ fn header(app: &Entity<AppState>, card: &AgentCard) -> SettingItem {
                 .ghost()
                 .small()
                 .icon(Icon::new(Lucide::Trash))
-                .tooltip(format!("Remove {name}…"))
+                .named_tooltip(format!("Remove {name}…"))
                 .on_click(move |_, window, cx| agent_editor::confirm_remove(id.clone(), name.clone(), window, cx))
         });
         let switch_id = id.clone();

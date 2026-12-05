@@ -15,6 +15,7 @@ use orbit_proto::*;
 
 use crate::app_state::AppState;
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 /// Folders shown at once; a folder with more says so.
 const MAX_SHOWN: usize = 400;
@@ -113,7 +114,7 @@ impl Render for BrowseView {
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::FolderUp))
-                            .tooltip("Parent folder")
+                            .named_tooltip("Parent folder")
                             .disabled(parent.is_none() || self.loading)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(parent) = parent.clone() {
@@ -126,7 +127,7 @@ impl Render for BrowseView {
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::House))
-                            .tooltip("Home folder")
+                            .named_tooltip("Home folder")
                             .disabled(self.loading)
                             .on_click(cx.listener(move |this, _, window, cx| this.go(home.clone(), window, cx))),
                     )

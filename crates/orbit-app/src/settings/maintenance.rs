@@ -12,6 +12,7 @@ use super::kit::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, Se
 use super::pages::{format_bytes, muted_value, reveal_button, switch};
 use super::{get, nav, update};
 use crate::app_state::AppState;
+use crate::ui::NamedTooltip as _;
 
 pub(super) fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
     SettingPage::new(nav::MAINTENANCE).groups([
@@ -28,7 +29,7 @@ pub(super) fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
                             .ghost()
                             .xsmall()
                             .icon(IconName::RefreshCw)
-                            .tooltip("Measure again")
+                            .named_tooltip("Measure again")
                             .on_click(|_, _, cx| super::measure_storage(cx)),
                     )
                 }),

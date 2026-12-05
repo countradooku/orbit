@@ -20,6 +20,7 @@ use orbit_proto::*;
 use super::AfterGit;
 use crate::app_state::AppState;
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 /// A branch name from a thread's title: `orbit/fix-the-parser`.
 pub fn suggested_branch(title: &str) -> String {
@@ -218,7 +219,7 @@ fn dialog(app: Entity<AppState>, thread: ThreadId, context: String, status: GitS
                     .icon(Lucide::Sparkles)
                     .loading(naming)
                     .disabled(naming)
-                    .tooltip("Name the branch from the changes")
+                    .named_tooltip("Name the branch from the changes")
                     .on_click(move |_, window, cx| {
                         let branch = branch.clone();
                         super::dialogs::generate(&app, thread, TextTask::BranchName, context.clone(), busy.clone(), window, cx, move |name, window, cx| {

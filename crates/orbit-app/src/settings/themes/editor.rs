@@ -35,6 +35,7 @@ use super::{custom, roles};
 use crate::assets::Lucide;
 use crate::theme::{self, Preview};
 use gpui_kit::base::actions::Cancel;
+use crate::ui::NamedTooltip as _;
 
 /// One theme of the family being edited.
 struct Draft {
@@ -621,7 +622,7 @@ impl ThemeEditor {
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(Lucide::Undo2))
-                        .tooltip("Use GPUI Kit's default")
+                        .named_tooltip("Use GPUI Kit's default")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(draft) = this.drafts.get_mut(this.active) {
                                 custom::set_colors(&mut draft.theme, [(role, None)]);

@@ -52,6 +52,7 @@ use crate::thread::display_title;
 use crate::ui::{self, Attention, Glyph, StatusGlyph};
 use rank::Match;
 use rows::Text;
+use crate::ui::NamedTooltip as _;
 
 /// A submenu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,7 +297,7 @@ fn render(session: &Rc<Session>, window: &mut Window, cx: &mut App) -> AnyElemen
                         .ghost()
                         .xsmall()
                         .icon(IconName::ChevronLeft)
-                        .tooltip("Back (Backspace)")
+                        .named_tooltip("Back (Backspace)")
                         .on_click(move |_, window, cx| pop(&back, window, cx)),
                 )
                 .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(cx.theme().foreground).child(title.clone()))

@@ -27,6 +27,7 @@ use super::pdf::{PdfDocument, PdfError};
 use super::table::{self, Table};
 use super::{Format, format_of, hex_lines};
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 /// Shown above a text file whose bytes are not all UTF-8.
 pub const NOT_UTF8_NOTICE: &str = "This file is not UTF-8 text: bytes Orbit can’t read show as \u{FFFD}. Open it in another app to see them.";
@@ -482,7 +483,7 @@ impl FilePreview {
                     .xsmall()
                     .icon(Lucide::TextWrap)
                     .selected(wrap)
-                    .tooltip(if wrap { "Turn off word wrap" } else { "Turn on word wrap" })
+                    .named_tooltip(if wrap { "Turn off word wrap" } else { "Turn on word wrap" })
                     .on_click(cx.listener(move |this, _, window, cx| this.set_wrap(!wrap, window, cx))),
             );
         }
@@ -495,7 +496,7 @@ impl FilePreview {
                         .ghost()
                         .xsmall()
                         .icon(Lucide::ZoomOut)
-                        .tooltip("Zoom out")
+                        .named_tooltip("Zoom out")
                         .disabled(ix == 0)
                         .on_click(cx.listener(move |this, _, _, cx| this.set_zoom(ZOOMS[ix.saturating_sub(1)], cx))),
                 )
@@ -505,7 +506,7 @@ impl FilePreview {
                         .ghost()
                         .xsmall()
                         .icon(Lucide::ZoomIn)
-                        .tooltip("Zoom in")
+                        .named_tooltip("Zoom in")
                         .disabled(ix + 1 >= ZOOMS.len())
                         .on_click(cx.listener(move |this, _, _, cx| this.set_zoom(ZOOMS[(ix + 1).min(ZOOMS.len() - 1)], cx))),
                 );
@@ -516,14 +517,14 @@ impl FilePreview {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Globe)
-                    .tooltip("Open in the preview browser")
+                    .named_tooltip("Open in the preview browser")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(FilePreviewEvent::OpenInBrowser))),
             );
         }
         // The file viewer copies the text of a file it shows itself.
         if let Some(text) = self.copy_text().filter(|_| !self.rendered_only) {
             bar = bar.child(
-                Button::new("preview-copy").ghost().xsmall().icon(IconName::Copy).tooltip("Copy contents").on_click(move |_, window, cx| {
+                Button::new("preview-copy").ghost().xsmall().icon(IconName::Copy).named_tooltip("Copy contents").on_click(move |_, window, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                     window.push_notification("Copied the contents", cx);
                 }),
@@ -839,7 +840,7 @@ impl FilePreview {
                             .ghost()
                             .small()
                             .icon(Lucide::Rewind)
-                            .tooltip("Back 10 seconds")
+                            .named_tooltip("Back 10 seconds")
                             .disabled(self.player.is_none())
                             .on_click(cx.listener(|this, _, _, cx| this.seek_by(-10.0, cx))),
                     )
@@ -848,7 +849,7 @@ impl FilePreview {
                             .primary()
                             .small()
                             .icon(if playing { Lucide::Pause } else { Lucide::Play })
-                            .tooltip(if playing { "Pause" } else { "Play" })
+                            .named_tooltip(if playing { "Pause" } else { "Play" })
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_play(play_clip.clone(), cx))),
                     )
                     .child(
@@ -856,7 +857,7 @@ impl FilePreview {
                             .ghost()
                             .small()
                             .icon(Lucide::FastForward)
-                            .tooltip("Forward 10 seconds")
+                            .named_tooltip("Forward 10 seconds")
                             .disabled(self.player.is_none())
                             .on_click(cx.listener(|this, _, _, cx| this.seek_by(10.0, cx))),
                     )

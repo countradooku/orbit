@@ -80,6 +80,7 @@ use menu::{Builtin, Suggestion};
 pub use queue::QueuePanel;
 pub use send::started_in_background;
 use trigger::{Trigger, TriggerKind};
+use crate::ui::NamedTooltip as _;
 
 /// Home's composer: a draft, the one place a background send applies.
 const DRAFT_CONTEXT: &str = "Composer draft";
@@ -2360,7 +2361,7 @@ impl Render for Composer {
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::Paperclip))
-                            .tooltip(t!("composer.attach"))
+                            .named_tooltip(t!("composer.attach"))
                             .dropdown_menu({
                                 let this = cx.weak_entity();
                                 move |menu, _, _| {

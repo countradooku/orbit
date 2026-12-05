@@ -66,6 +66,7 @@ use crate::shell::{Route, Workspace};
 use crate::row_layout::{RowForm, RowItem};
 use crate::ui::{self, Attention, Glyph, StatusGlyph};
 use crate::{format, i18n, prefs, t, thread::display_title, thread_menu, tn, undo};
+use crate::ui::NamedTooltip as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Section {
@@ -1483,7 +1484,7 @@ impl Sidebar {
         let any_titled = selected.iter().any(|t| t.turns > 0);
         // Read only on this host: triage stays (settle, snooze, read marks).
         let read_only = self.app.read(cx).read_only();
-        let action = |id: &'static str, icon: Icon, label: &'static str| Button::new(id).ghost().xsmall().icon(icon).tooltip(label);
+        let action = |id: &'static str, icon: Icon, label: &'static str| Button::new(id).ghost().xsmall().icon(icon).named_tooltip(label);
         v_flex()
             .flex_none()
             .mx_2()
@@ -2014,7 +2015,7 @@ impl Sidebar {
                                             .ghost()
                                             .xsmall()
                                             .icon(Lucide::SquarePen)
-                                            .tooltip(t!("sidebar.new_thread_in_project"))
+                                            .named_tooltip(t!("sidebar.new_thread_in_project"))
                                             .on_click(move |_, window, cx| {
                                                 window.dispatch_action(Box::new(NewThreadIn { project: project.0 }), cx)
                                             }),
@@ -2103,6 +2104,8 @@ impl Sidebar {
                             .ghost()
                             .xsmall()
                             .icon(quick_icon)
+                            // VoiceOver reads the verb; the drag is the tooltip's hint.
+                            .accessibility_label(quick_label)
                             .tooltip(format!("{quick_label} (drag over rows for several)"))
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
@@ -2714,7 +2717,7 @@ impl Render for Sidebar {
                         .xsmall()
                         .icon(Lucide::ListFilter)
                         .selected(filtered)
-                        .tooltip(if filtered { t!("sidebar.showing_some_projects") } else { t!("sidebar.show_only_some_projects") }),
+                        .named_tooltip(if filtered { t!("sidebar.showing_some_projects") } else { t!("sidebar.show_only_some_projects") }),
                 )
                 .content(move |_, _, cx| match this.upgrade() {
                     Some(sidebar) => sidebar.read(cx).render_project_filter(cx),
@@ -2761,7 +2764,7 @@ impl Render for Sidebar {
                             .small()
                             .icon(Lucide::ArrowLeft)
                             .disabled(!can_back)
-                            .tooltip_with_action(t!("sidebar.back"), &GoBack, None)
+                            .named_tooltip_with_action(t!("sidebar.back"), &GoBack, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(GoBack), cx)),
                     )
                     .child(
@@ -2770,7 +2773,7 @@ impl Render for Sidebar {
                             .small()
                             .icon(Lucide::ArrowRight)
                             .disabled(!can_forward)
-                            .tooltip_with_action(t!("sidebar.forward"), &GoForward, None)
+                            .named_tooltip_with_action(t!("sidebar.forward"), &GoForward, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(GoForward), cx)),
                     )
                     .child(
@@ -2786,7 +2789,7 @@ impl Render for Sidebar {
                             .ghost()
                             .small()
                             .icon(Lucide::Command)
-                            .tooltip_with_action(t!("sidebar.search_and_commands"), &OpenPalette, None)
+                            .named_tooltip_with_action(t!("sidebar.search_and_commands"), &OpenPalette, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenPalette), cx)),
                     )
                     .child(
@@ -2794,7 +2797,7 @@ impl Render for Sidebar {
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::SquarePen))
-                            .tooltip_with_action(t!("sidebar.new_thread"), &NewThread, None)
+                            .named_tooltip_with_action(t!("sidebar.new_thread"), &NewThread, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(NewThread), cx)),
                     ),
             )
@@ -2822,7 +2825,7 @@ impl Render for Sidebar {
                             .xsmall()
                             .icon(Lucide::FolderTree)
                             .selected(by_project)
-                            .tooltip(t!("sidebar.group_by_project"))
+                            .named_tooltip(t!("sidebar.group_by_project"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.by_project = !this.by_project;
                                 this.rebuild(cx);
@@ -2835,7 +2838,7 @@ impl Render for Sidebar {
                             .ghost()
                             .xsmall()
                             .icon(Lucide::FolderPlus)
-                            .tooltip_with_action(t!("sidebar.add_project"), &AddProject, None)
+                            .named_tooltip_with_action(t!("sidebar.add_project"), &AddProject, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(AddProject), cx)),
                     ),
             )
@@ -2905,7 +2908,7 @@ impl Render for Sidebar {
                             .ghost()
                             .small()
                             .icon(Lucide::Keyboard)
-                            .tooltip_with_action(t!("sidebar.keyboard_shortcuts"), &ShowShortcuts, None)
+                            .named_tooltip_with_action(t!("sidebar.keyboard_shortcuts"), &ShowShortcuts, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowShortcuts), cx)),
                     )
                     .child(
@@ -2913,7 +2916,7 @@ impl Render for Sidebar {
                             .ghost()
                             .small()
                             .icon(IconName::Settings)
-                            .tooltip_with_action(t!("sidebar.settings"), &OpenSettings, None)
+                            .named_tooltip_with_action(t!("sidebar.settings"), &OpenSettings, None)
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx)),
                     ),
             )

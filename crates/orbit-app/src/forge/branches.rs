@@ -62,8 +62,8 @@ pub fn open(app: &Entity<AppState>, thread: ThreadId, window: &mut Window, cx: &
 }
 
 /// The header's branch control: `badge` (the branch and its counts) as a
-/// button that opens the picker.
-pub fn control(app: &Entity<AppState>, thread: ThreadId, badge: impl IntoElement, cx: &App) -> AnyElement {
+/// button that opens the picker; `spoken` is the badge in words, its name.
+pub fn control(app: &Entity<AppState>, thread: ThreadId, badge: impl IntoElement, spoken: String, cx: &App) -> AnyElement {
     let open = cx.try_global::<Registry>().and_then(|r| r.0.get(&thread)).is_some_and(|p| p.read(cx).open);
     let (on_change, content) = (app.clone(), app.clone());
     Popover::new(("branch-picker", thread.0))
@@ -73,7 +73,15 @@ pub fn control(app: &Entity<AppState>, thread: ThreadId, badge: impl IntoElement
             let entity = picker(&on_change, thread, window, cx);
             entity.update(cx, |p, cx| p.set_open(*open, window, cx));
         })
-        .trigger(Button::new(("branch-picker-trigger", thread.0)).ghost().xsmall().compact().tooltip("Switch or create a branch").child(badge))
+        .trigger(
+            Button::new(("branch-picker-trigger", thread.0))
+                .ghost()
+                .xsmall()
+                .compact()
+                .accessibility_label(spoken)
+                .tooltip("Switch or create a branch")
+                .child(badge),
+        )
         .content(move |_, window, cx| picker(&content, thread, window, cx))
         .into_any_element()
 }

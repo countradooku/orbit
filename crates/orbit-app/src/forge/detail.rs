@@ -18,6 +18,7 @@ use orbit_proto::*;
 use super::{ForgeView, PrTab, check_key, glyph};
 use crate::assets::Lucide;
 use crate::{format, ui};
+use crate::ui::NamedTooltip as _;
 
 pub fn render(view: &mut ForgeView, window: &mut Window, cx: &mut Context<ForgeView>) -> AnyElement {
     let Some(detail) = view.pr.value.clone() else {
@@ -528,7 +529,7 @@ fn render_checks(view: &ForgeView, detail: &PullRequestDetail, cx: &mut Context<
                         .ghost()
                         .xsmall()
                         .icon(IconName::ExternalLink)
-                        .tooltip("Open on the host")
+                        .named_tooltip("Open on the host")
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             ForgeView::open_url(&url, cx)

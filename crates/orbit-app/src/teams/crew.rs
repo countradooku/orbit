@@ -20,6 +20,7 @@ use crate::app_state::{AppEvent, AppState};
 use crate::assets::Lucide;
 use crate::shell::{Route, Workspace};
 use crate::{format, ui};
+use crate::ui::NamedTooltip as _;
 
 /// How often the elapsed times move while someone works. Coarse on purpose:
 /// the clock reads in minutes, so a faster tick would only spend frames.
@@ -242,7 +243,7 @@ impl CrewStrip {
                                 .xsmall()
                                 .icon(Icon::new(Lucide::GitMerge))
                                 .loading(merging)
-                                .tooltip("Merge into the architect’s branch")
+                                .named_tooltip("Merge into the architect’s branch")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.merge(team_id, key.clone(), window, cx)
@@ -255,7 +256,7 @@ impl CrewStrip {
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(Lucide::Columns2))
-                                .tooltip("Open beside")
+                                .named_tooltip("Open beside")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.open(thread, true, window, cx)
@@ -333,7 +334,7 @@ impl Render for CrewStrip {
                     .ghost()
                     .xsmall()
                     .icon(if self.collapsed { IconName::ChevronDown } else { IconName::ChevronUp })
-                    .tooltip(if self.collapsed { "Show workers" } else { "Hide workers" })
+                    .named_tooltip(if self.collapsed { "Show workers" } else { "Hide workers" })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.collapsed = !this.collapsed;
                         cx.notify();

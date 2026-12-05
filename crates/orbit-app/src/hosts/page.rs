@@ -13,6 +13,7 @@ use orbit_net::remote::{HostKind, LinkPhase};
 use super::{dot, kind_icon, status_line};
 use crate::app_state::AppState;
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 /// The page's name in Settings.
 pub const PAGE_TITLE: &str = "Hosts";
@@ -207,7 +208,7 @@ fn hosts_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElemen
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::Route))
-                            .tooltip("Routes")
+                            .named_tooltip("Routes")
                             .on_click(move |_, window, cx| edit_routes(&routes_app, &routes_id, window, cx)),
                     )
                 })
@@ -217,7 +218,7 @@ fn hosts_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElemen
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::Pencil))
-                            .tooltip("Rename")
+                            .named_tooltip("Rename")
                             .on_click(move |_, window, cx| rename(&rename_app, &rename_id, window, cx)),
                     )
                 })
@@ -227,7 +228,7 @@ fn hosts_list(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElemen
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::Trash))
-                            .tooltip(if shown { "Show another host to remove this one" } else { "Remove" })
+                            .named_tooltip(if shown { "Show another host to remove this one" } else { "Remove" })
                             .disabled(shown)
                             .on_click(move |_, window, cx| remove(&remove_app, &remove_id, window, cx)),
                     )

@@ -89,7 +89,16 @@ pub fn title_bar(app: &Entity<AppState>, cx: &mut Context<Workspace>) -> Option<
                     super::front(&opened, cx);
                 }
             })
-            .trigger(Button::new("quota-rings-button").ghost().small().tooltip(tooltip).child(meter))
+            .trigger(
+                Button::new("quota-rings-button")
+                    .ghost()
+                    .small()
+                    // Its words are drawn as children, which a screen reader
+                    // does not read as the button's name.
+                    .accessibility_label(tooltip.replace('\n', ": "))
+                    .tooltip(tooltip)
+                    .child(meter),
+            )
             .content(move |_, _, cx| {
                 // A thread picked from the list opens, and the popover closes.
                 let (popover, workspace) = (cx.entity().downgrade(), workspace.clone());

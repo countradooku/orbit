@@ -15,6 +15,7 @@ use orbit_proto::*;
 use super::consent;
 use crate::app_state::AppState;
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 /// The page's name in Settings.
 pub const PAGE_TITLE: &str = "Plugins";
@@ -108,7 +109,7 @@ fn installed(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElement
         let (toggle_app, review_app, menu_app) = (app.clone(), app.clone(), app.clone());
         let (toggle_id, plugin) = (p.id.clone(), p.clone());
         let review_plugin = p.clone();
-        let menu = Button::new(SharedString::from(format!("plugin-more-{id}"))).ghost().small().icon(IconName::Ellipsis).tooltip("More").dropdown_menu(
+        let menu = Button::new(SharedString::from(format!("plugin-more-{id}"))).ghost().small().icon(IconName::Ellipsis).named_tooltip("More").dropdown_menu(
             move |menu, _, _| {
                 let (log_app, log_plugin) = (menu_app.clone(), plugin.clone());
                 let mut menu = menu.item(PopupMenuItem::new("Log…").icon(Lucide::ScrollText).on_click(move |_, window, cx| {
@@ -307,7 +308,7 @@ fn browse(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElement {
                             .ghost()
                             .small()
                             .icon(Icon::new(Lucide::Trash))
-                            .tooltip("Remove catalog")
+                            .named_tooltip("Remove catalog")
                             .on_click(move |_, window, cx| consent::run(&remove_app, PluginCommand::RemoveCatalog { name: remove_name.clone() }, window, cx)),
                     ),
             )

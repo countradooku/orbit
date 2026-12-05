@@ -19,6 +19,7 @@ use gpui_kit::*;
 use super::kit::{FieldPlace, ItemBody, RenderOptions, Run, SettingGroup, SettingItem, SettingPage};
 use super::search::{row_id, section_id, section_key};
 use crate::assets::Lucide;
+use crate::ui::NamedTooltip as _;
 
 /// The page frame's width.
 pub(super) const FRAME_REMS: f32 = 56.;
@@ -234,7 +235,7 @@ fn reset_button(item: &SettingItem) -> Button {
         .ghost()
         .xsmall()
         .icon(Icon::new(Lucide::Undo2))
-        .tooltip("Reset to default")
+        .named_tooltip("Reset to default")
         .on_click(move |_, window, cx| reset(window, cx))
 }
 
