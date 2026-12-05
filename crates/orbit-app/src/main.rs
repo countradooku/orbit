@@ -328,6 +328,7 @@ fn main() {
                 MenuItem::action("Fleet", actions::GoFleet),
                 MenuItem::action("Pull Requests", forge::GoPullRequests),
                 MenuItem::action("Automations", actions::GoAutomations),
+                MenuItem::action("Workflows", workflows::GoWorkflows),
                 MenuItem::separator(),
                 MenuItem::action("Next Thread That Needs You", actions::NextAttention),
             ]),
