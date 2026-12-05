@@ -682,10 +682,13 @@ fn repositories_are_fetched_in_the_background_and_worktrees_can_start_from_the_r
     });
     assert_ne!(git(&w.work, &["rev-parse", "main"]), remote_head, "the local branch is untouched");
 
-    // New worktrees start from the remote's main once asked to.
-    settings.worktrees_from_remote = true;
+    // New worktrees start from the remote's main once asked to
+    // (Settings › Workspace & Git).
     settings.auto_fetch = false;
     w.forge(ForgeCommand::SetSourceControl { settings: Box::new(settings) }).unwrap();
+    let mut general = *w.engine.subscribe(0, 0).recv().unwrap().snapshot.unwrap().settings;
+    general.new_projects.start_from_origin = true;
+    call(&w.engine, Command::UpdateSettings { settings: Box::new(general) });
     git(&w.work, &["update-ref", "-d", "refs/remotes/origin/main"]);
     let Reply::Thread(thread) =
         call(&w.engine, Command::CreateThread { project: Some(w.project), config: ThreadConfig::default(), worktree: true })

@@ -128,7 +128,7 @@ impl Orchestrator {
             include: config.include.clone(),
             ports: (config.ports > 0).then_some(config.ports),
             reserved: self.thread_port_blocks(Some(thread)),
-            from_origin: own.start_from_origin,
+            from_origin: Some(self.starts_from_origin(project)),
             submodules: own.submodules.or(file.submodules).unwrap_or_default(),
             sparse,
         }

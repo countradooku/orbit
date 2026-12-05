@@ -138,6 +138,34 @@ impl Orchestrator {
         Ok(Reply::Done)
     }
 
+    /// Moves each project's "Start new worktrees from the remote" from its
+    /// worktree overrides ([`ProjectWorktrees::start_from_origin`], once a
+    /// row of its own) to its setup, where Settings › Projects shows it;
+    /// the worktree override wins, as it did. Call at startup.
+    pub(crate) fn fold_project_start_from_origin(&mut self) {
+        let mut prefs = self.thread_prefs().clone();
+        let mut moved = false;
+        for (project, overrides) in &mut prefs.worktrees.projects {
+            let Some(on) = overrides.start_from_origin.take() else { continue };
+            moved = true;
+            let mut settings = self.project_setup(*project).settings;
+            if settings.start_from_origin != Some(on) && self.store.project(*project).is_some() {
+                settings.start_from_origin = Some(on);
+                if let Err(e) = self.set_project_setup(*project, settings) {
+                    log::warn!("{e}");
+                    return;
+                }
+            }
+        }
+        if moved {
+            let mut next = self.threads_snapshot();
+            next.prefs = prefs.sanitized();
+            if let Err(e) = self.set_threads_state(next) {
+                log::warn!("{e}");
+            }
+        }
+    }
+
     /// `WorkspaceCommand::SetDefaults`.
     pub(crate) fn set_project_defaults(&mut self, defaults: ProjectDefaults) -> CommandResult {
         let defaults = defaults.sanitized();

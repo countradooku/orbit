@@ -179,6 +179,60 @@ fn new_worktrees_start_from_the_remote_when_asked() {
 }
 
 #[test]
+fn source_controls_old_switch_folds_into_start_worktrees_from_origin() {
+    use crate::engine::source_control::{FILE, tests::v2_file};
+    // Workspace & Git's switch, Source control's, and the one switch after.
+    for (global, from_remote, merged) in [(false, false, false), (false, true, true), (true, false, true), (true, true, true)] {
+        let data = tempfile::tempdir().unwrap();
+        {
+            let h = Harness::open(data.path().to_owned());
+            let mut settings = h.settings.clone();
+            settings.new_projects.start_from_origin = global;
+            h.call(Command::UpdateSettings { settings: Box::new(settings) });
+            h.engine.shutdown();
+        }
+        std::fs::write(data.path().join(FILE), v2_file(from_remote, 45)).unwrap();
+        let h = Harness::open(data.path().to_owned());
+        let case = format!("Workspace & Git {global}, Source control {from_remote}");
+        assert_eq!(h.settings.new_projects.start_from_origin, merged, "{case}");
+        let file = std::fs::read(data.path().join(FILE)).unwrap();
+        assert_eq!(file[0], 3, "{case}: rewritten without the old switch");
+        let Reply::Forge(ForgeReply::SourceControl(kept)) = h.call(Command::Forge(ForgeCommand::SourceControl)) else { panic!() };
+        assert_eq!(kept.fetch_interval_secs, 45, "{case}: the rest is kept");
+        // Folded once: turned off, it stays off across a restart.
+        let mut settings = h.settings.clone();
+        settings.new_projects.start_from_origin = false;
+        h.call(Command::UpdateSettings { settings: Box::new(settings) });
+        h.engine.shutdown();
+        drop(h);
+        let h = Harness::open(data.path().to_owned());
+        assert!(!h.settings.new_projects.start_from_origin, "{case}");
+        h.engine.shutdown();
+    }
+}
+
+#[test]
+fn a_projects_old_worktree_override_moves_to_its_setup() {
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    init_repo(folder.path());
+    let project;
+    {
+        let h = Harness::open(data.path().to_owned());
+        project = add_project(&h, folder.path());
+        let overrides = ProjectWorktrees { start_from_origin: Some(false), branch_prefix: Some("team".into()), ..Default::default() };
+        h.call(Command::Threads(ThreadsCommand::SetProjectWorktrees { project, overrides: Box::new(overrides) }));
+        h.engine.shutdown();
+    }
+    let sub = Harness::open(data.path().to_owned()).engine.subscribe(0, 0).recv().unwrap();
+    let snapshot = sub.snapshot.unwrap();
+    let setup = snapshot.project_setup.iter().find(|(p, _)| *p == project).map(|(_, s)| s.settings.clone()).unwrap_or_default();
+    assert_eq!(setup.start_from_origin, Some(false), "the project's own choice, now in Settings › Projects");
+    let own = snapshot.threads_state.prefs.worktrees.project(Some(project));
+    assert_eq!((own.start_from_origin, own.branch_prefix.as_deref()), (None, Some("team/")), "the rest of the overrides stay");
+}
+
+#[test]
 fn a_clone_becomes_a_project_with_the_files_copied_from_another_machine() {
     let source = tempfile::tempdir().unwrap();
     init_repo(source.path());
