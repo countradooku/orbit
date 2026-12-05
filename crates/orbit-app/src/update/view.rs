@@ -409,7 +409,7 @@ pub fn settings_page(cx: &App) -> SettingPage {
                     Button::new("updates-whats-new")
                         .outline()
                         .small()
-                        .label("What’s new…")
+                        .label("What’s new")
                         .on_click(|_, window, cx| window.dispatch_action(Box::new(super::ShowWhatsNew), cx))
                 }),
             )

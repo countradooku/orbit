@@ -542,7 +542,7 @@ pub(super) fn icon_item(app: &Entity<AppState>, cx: &App) -> SettingItem {
                     Button::new("project-icon-picker")
                         .outline()
                         .small()
-                        .label("Change…")
+                        .label("Change")
                         .dropdown_caret(true)
                         .disabled(options.is_disabled())
                         .dropdown_menu(move |mut menu, _, _| {

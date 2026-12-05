@@ -288,7 +288,7 @@ pub fn help_settings_group() -> crate::settings::kit::SettingGroup {
         )
         .description("Saves Orbit’s logs and crash reports, with secrets removed, to a zip you can share. Nothing is sent.")
         .keywords(["logs", "crash", "support", "bug report"]),
-        SettingItem::new("About Orbit", command("help-about", "About Orbit…", || Box::new(crate::diagnostics::ShowAbout)))
+        SettingItem::new("About Orbit", command("help-about", "About Orbit", || Box::new(crate::diagnostics::ShowAbout)))
             .description("Version, commit, build and renderer.")
             .keywords(["version", "build", "commit"]),
     ])

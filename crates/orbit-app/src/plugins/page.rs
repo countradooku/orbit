@@ -181,7 +181,7 @@ fn installed(app: &Entity<AppState>, _: &mut Window, cx: &mut App) -> AnyElement
             .child(menu)
     });
     let install_app = app.clone();
-    let install = Button::new("plugins-install").outline().small().icon(IconName::Plus).label("Install…").dropdown_caret(true).dropdown_menu(
+    let install = Button::new("plugins-install").outline().small().icon(IconName::Plus).label("Install").dropdown_caret(true).dropdown_menu(
         move |menu, _, _| {
             let (a, b, c, d) = (install_app.clone(), install_app.clone(), install_app.clone(), install_app.clone());
             let menu = menu

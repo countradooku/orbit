@@ -792,7 +792,7 @@ pub(super) fn about(cx: &App) -> SettingPage {
                     Button::new("about-licenses")
                         .outline()
                         .small()
-                        .label("Show…")
+                        .label("Show licenses")
                         .on_click(|_, window, cx| crate::diagnostics::licenses::open(window, cx))
                 }),
             )
