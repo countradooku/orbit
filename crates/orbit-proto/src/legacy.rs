@@ -1687,7 +1687,6 @@ pub mod forge_files_v1 {
             Self {
                 auto_fetch: old.auto_fetch,
                 fetch_interval_secs: old.fetch_interval_secs,
-                worktrees_from_remote: old.worktrees_from_remote,
                 remove_agent_credits: old.remove_agent_credits,
                 text: crate::forge::TextGenSettings {
                     backend: t.backend,

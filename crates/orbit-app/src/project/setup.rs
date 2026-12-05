@@ -100,7 +100,9 @@ impl Field {
             Field::WorkspaceMode => "The project folder, or a worktree and branch of each thread's own.",
             Field::Submodules => "What a new worktree checks out.",
             Field::AutoPull => "Fast-forwards the default branch after a fetch, when it is clean and has no commits of its own.",
-            Field::StartFromOrigin => "New worktrees branch from the remote's base branch (origin/main), not the local one.",
+            Field::StartFromOrigin => {
+                "New worktrees branch from the remote's base branch (origin/main), not the local one. The default is Settings › Workspace & Git."
+            }
             Field::Grouping => "Clones and worktrees of one repository fold under one project.",
         }
     }
@@ -192,7 +194,9 @@ impl Field {
                 (file.and_then(|f| f.workspace_mode).map(mode_key), mode_key(WorkspaceMode::of(state.settings.workspace.worktree_by_default)))
             }
             Field::Submodules => (file.and_then(|f| f.submodules).map(submodules_key), "recursive"),
-            Field::AutoPull | Field::StartFromOrigin => (None, "off"),
+            Field::AutoPull => (None, "off"),
+            // Settings › Workspace & Git's "Start worktrees from the remote".
+            Field::StartFromOrigin => (None, bool_key(state.settings.new_projects.start_from_origin)),
             Field::Grouping => (None, "repository"),
         };
         resolve(own, self.machine_value(defaults), from_file, default)
@@ -358,7 +362,9 @@ impl Field {
                 (file.and_then(|f| f.workspace_mode).map(mode_key), mode_key(WorkspaceMode::of(state.settings.workspace.worktree_by_default)))
             }
             Field::Submodules => (file.and_then(|f| f.submodules).map(submodules_key), "recursive"),
-            Field::AutoPull | Field::StartFromOrigin => (None, "off"),
+            Field::AutoPull => (None, "off"),
+            // Settings › Workspace & Git's "Start worktrees from the remote".
+            Field::StartFromOrigin => (None, bool_key(state.settings.new_projects.start_from_origin)),
             Field::Grouping => (None, "repository"),
         };
         resolve(None, self.machine_value(defaults), from_file, default)

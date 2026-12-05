@@ -27,6 +27,10 @@ const V1: u8 = 1;
 /// Version 2 adds named generators, per-project overrides, merge methods
 /// and saved views; version 1 reads through `legacy::forge_files_v1`.
 const V2: u8 = 2;
+/// Version 3 drops "Start new worktrees from the remote", folded into
+/// Settings › Workspace & Git ([`NewProjectDefaults::start_from_origin`]);
+/// version 2 reads through [`v2`].
+const V3: u8 = 3;
 
 /// The longest wait between fetch rounds.
 const FETCH_MAX: Duration = Duration::from_secs(600);
@@ -34,22 +38,78 @@ const FETCH_MAX: Duration = Duration::from_secs(600);
 const IDLE_FACTOR: u32 = 8;
 
 pub(crate) fn load(path: &Path) -> SourceControlSettings {
-    let Ok(bytes) = std::fs::read(path) else { return SourceControlSettings::default() };
+    read(path).settings
+}
+
+/// The file as read, with what an older version said about starting new
+/// worktrees from the remote.
+pub(crate) struct Read {
+    pub(crate) settings: SourceControlSettings,
+    /// Versions 1 and 2 only: their "Start new worktrees from the remote".
+    pub(crate) from_remote: Option<bool>,
+}
+
+fn read(path: &Path) -> Read {
+    let defaults = |e: &dyn std::fmt::Display| {
+        log::warn!("{}: unreadable ({e}); using the defaults", path.display());
+        Read { settings: SourceControlSettings::default(), from_remote: None }
+    };
+    let Ok(bytes) = std::fs::read(path) else { return Read { settings: SourceControlSettings::default(), from_remote: None } };
     match bytes.split_first() {
-        Some((&V1, rest)) => decode::<orbit_proto::legacy::forge_files_v1::SourceControlSettings>(rest).map(Into::into).unwrap_or_else(|e| {
-            log::warn!("{}: unreadable ({e}); using the defaults", path.display());
-            SourceControlSettings::default()
-        }),
-        Some((&V2, rest)) => decode::<SourceControlSettings>(rest).unwrap_or_else(|e| {
-            log::warn!("{}: unreadable ({e}); using the defaults", path.display());
-            SourceControlSettings::default()
-        }),
-        _ => SourceControlSettings::default(),
+        Some((&V1, rest)) => match decode::<orbit_proto::legacy::forge_files_v1::SourceControlSettings>(rest) {
+            Ok(old) => Read { from_remote: Some(old.worktrees_from_remote), settings: old.into() },
+            Err(e) => defaults(&e),
+        },
+        Some((&V2, rest)) => match decode::<v2::SourceControlSettings>(rest) {
+            Ok(old) => Read { from_remote: Some(old.worktrees_from_remote), settings: old.into() },
+            Err(e) => defaults(&e),
+        },
+        Some((&V3, rest)) => match decode::<SourceControlSettings>(rest) {
+            Ok(settings) => Read { settings, from_remote: None },
+            Err(e) => defaults(&e),
+        },
+        _ => Read { settings: SourceControlSettings::default(), from_remote: None },
+    }
+}
+
+/// The file's layout at version 2 (with "Start new worktrees from the
+/// remote"), frozen.
+mod v2 {
+    use orbit_proto::*;
+
+    #[derive(wincode::SchemaWrite, wincode::SchemaRead)]
+    pub(super) struct SourceControlSettings {
+        pub auto_fetch: bool,
+        pub fetch_interval_secs: u32,
+        pub worktrees_from_remote: bool,
+        pub remove_agent_credits: bool,
+        pub text: TextGenSettings,
+        pub merge_method: Option<MergeMethod>,
+        pub repo_merge_methods: Vec<(String, MergeMethod)>,
+        pub projects: Vec<ProjectSourceControl>,
+        pub pr_views: Vec<PrView>,
+        pub issue_views: Vec<IssueView>,
+    }
+
+    impl From<SourceControlSettings> for orbit_proto::SourceControlSettings {
+        fn from(old: SourceControlSettings) -> Self {
+            Self {
+                auto_fetch: old.auto_fetch,
+                fetch_interval_secs: old.fetch_interval_secs,
+                remove_agent_credits: old.remove_agent_credits,
+                text: old.text,
+                merge_method: old.merge_method,
+                repo_merge_methods: old.repo_merge_methods,
+                projects: old.projects,
+                pr_views: old.pr_views,
+                issue_views: old.issue_views,
+            }
+        }
     }
 }
 
 pub(crate) fn save(path: &Path, settings: &SourceControlSettings) -> std::io::Result<()> {
-    let mut bytes = vec![V2];
+    let mut bytes = vec![V3];
     encode_into(settings, &mut bytes);
     super::integrations::write_private(path, &bytes)
 }
@@ -60,6 +120,24 @@ impl Orchestrator {
             self.forge.source_control = Some(load(&self.store.dir().join(FILE)));
         }
         self.forge.source_control.as_ref().expect("loaded above")
+    }
+
+    /// Folds an older file's "Start new worktrees from the remote" into
+    /// Settings › Workspace & Git's "Start worktrees from the remote": on when
+    /// either was on. The file is then written at version 3, so this runs
+    /// once. Call at startup.
+    pub(crate) fn fold_worktrees_from_remote(&mut self) {
+        let path = self.store.dir().join(FILE);
+        let Read { settings, from_remote: Some(from_remote) } = read(&path) else { return };
+        if let Err(e) = save(&path, &settings) {
+            log::warn!("{}: couldn’t rewrite ({e})", path.display());
+        }
+        self.forge.source_control = Some(settings);
+        let mut s = self.store.settings().clone();
+        if from_remote && !s.new_projects.start_from_origin {
+            s.new_projects.start_from_origin = true;
+            let _ = self.update_settings(s);
+        }
     }
 
     pub(crate) fn set_source_control(&mut self, settings: SourceControlSettings) -> CommandResult {
@@ -89,7 +167,7 @@ impl Orchestrator {
         roots
     }
 
-    /// "Start new worktrees from the remote": fetches the project's base
+    /// "Start worktrees from the remote": fetches the project's base
     /// branch (or the remote's default branch) first and starts the
     /// thread's branch from the remote's commit, without tracking it. Falls
     /// back to the local base when the remote can't be reached.
@@ -200,7 +278,7 @@ pub(crate) fn backoff(interval: Duration, strikes: u32) -> Duration {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -230,10 +308,40 @@ mod tests {
         let mut v1 = vec![V1];
         encode_into(&old, &mut v1);
         std::fs::write(&path, v1).unwrap();
-        let read = load(&path);
-        assert!(!read.auto_fetch && read.fetch_interval_secs == 45 && read.remove_agent_credits && read.pr_views.is_empty());
+        let Read { settings: got, from_remote } = read(&path);
+        assert!(!got.auto_fetch && got.fetch_interval_secs == 45 && got.remove_agent_credits && got.pr_views.is_empty());
+        assert_eq!(from_remote, Some(true), "version 1 says where worktrees started");
+        // Version 2, with "Start new worktrees from the remote", still reads.
+        std::fs::write(&path, v2_file(true, 90)).unwrap();
+        let Read { settings: got, from_remote } = read(&path);
+        assert_eq!((got.fetch_interval_secs, from_remote), (90, Some(true)));
+        std::fs::write(&path, v2_file(false, 30)).unwrap();
+        assert_eq!(read(&path).from_remote, Some(false));
+        save(&path, &s).unwrap();
+        assert_eq!(read(&path).from_remote, None, "version 3 has no such switch");
         std::fs::write(&path, [9, 1, 2]).unwrap();
         assert_eq!(load(&path), SourceControlSettings::default());
+    }
+
+    /// A version 2 file whose "Start new worktrees from the remote" is
+    /// `from_remote`.
+    pub(crate) fn v2_file(from_remote: bool, fetch_interval_secs: u32) -> Vec<u8> {
+        let d = SourceControlSettings::default();
+        let old = v2::SourceControlSettings {
+            auto_fetch: d.auto_fetch,
+            fetch_interval_secs,
+            worktrees_from_remote: from_remote,
+            remove_agent_credits: d.remove_agent_credits,
+            text: d.text,
+            merge_method: d.merge_method,
+            repo_merge_methods: d.repo_merge_methods,
+            projects: d.projects,
+            pr_views: d.pr_views,
+            issue_views: d.issue_views,
+        };
+        let mut bytes = vec![V2];
+        encode_into(&old, &mut bytes);
+        bytes
     }
 
     #[test]

@@ -179,12 +179,6 @@ pub fn page(app: &Entity<AppState>, cx: &mut App) -> SettingPage {
                 .disabled(!get(cx).auto_fetch)
                 .keywords(["fetch", "interval"]),
             SettingItem::new(
-                "Start new worktrees from the remote",
-                switch(|s| s.worktrees_from_remote, |s, v| s.worktrees_from_remote = v, false),
-            )
-            .description("Fetch the base branch first and start each new worktree from the remote’s commit instead of your local copy.")
-            .keywords(["worktree", "origin", "base branch"]),
-            SettingItem::new(
                 "Remove agent credits when merging",
                 switch(|s| s.remove_agent_credits, |s, v| s.remove_agent_credits = v, false),
             )

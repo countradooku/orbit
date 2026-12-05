@@ -1636,9 +1636,6 @@ pub struct SourceControlSettings {
     /// Seconds between fetches (at least [`MIN_FETCH_SECS`]); Orbit waits
     /// longer while nothing changes and after failures.
     pub fetch_interval_secs: u32,
-    /// New worktrees start from the remote's default branch (fetched
-    /// first) instead of the local one.
-    pub worktrees_from_remote: bool,
     /// Drop agents' `Co-Authored-By` and "Generated with" lines from the
     /// merge commit's message.
     pub remove_agent_credits: bool,
@@ -1659,7 +1656,6 @@ impl Default for SourceControlSettings {
         Self {
             auto_fetch: true,
             fetch_interval_secs: 30,
-            worktrees_from_remote: false,
             remove_agent_credits: false,
             text: TextGenSettings { follow_templates: true, ..Default::default() },
             merge_method: None,

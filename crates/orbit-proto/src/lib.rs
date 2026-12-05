@@ -198,7 +198,10 @@ pub use workspace::*;
 /// Version 57, inline videos in pull request descriptions: the address a
 /// host's upload plays from, read with the host's sign-in
 /// (`ForgeCommand::MediaAddress`, replied with `Reply::Text`).
-pub const PROTOCOL_VERSION: u16 = 57;
+/// Version 58, one switch for where new worktrees start:
+/// `SourceControlSettings` loses `worktrees_from_remote`, folded into
+/// `NewProjectDefaults::start_from_origin`.
+pub const PROTOCOL_VERSION: u16 = 58;
 
 /// WebSocket subprotocol name negotiated during the upgrade.
 pub const WS_SUBPROTOCOL: &str = "orbit.v1";

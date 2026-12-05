@@ -528,6 +528,8 @@ impl Orchestrator {
     /// reset); and snooze and quota timers are re-armed. Call once after
     /// startup.
     pub fn recover(&mut self) {
+        self.fold_worktrees_from_remote();
+        self.fold_project_start_from_origin();
         self.mark_linked();
         self.ensure_watch_loop();
         self.ensure_fetch_loop();
@@ -1223,23 +1225,19 @@ impl Orchestrator {
     }
 
     pub(crate) fn create_worktree(&mut self, thread: ThreadId, project: Project) {
-        // The project's own choice wins over Settings › Source control.
-        let from_remote = self.thread_prefs().worktrees.project(Some(project.id)).start_from_origin;
-        if from_remote.unwrap_or(self.source_control().worktrees_from_remote) {
+        if self.starts_from_origin(project.id) {
             return self.create_worktree_from_remote(thread, project);
         }
-        let mut base = project.base_branch.clone();
-        // "Start worktrees from the remote": the remote's branch, when the
-        // project has a remote (`origin/main`, else the remote's HEAD).
-        let setup = self.project_setup(project.id);
-        if setup.start_from_origin(self.project_defaults()).value && setup.scan.identity.as_ref().is_some_and(|i| i.remote.is_some()) {
-            base = Some(match base {
-                Some(branch) if !branch.starts_with("origin/") => format!("origin/{branch}"),
-                Some(branch) => branch,
-                None => "origin/HEAD".to_owned(),
-            });
-        }
+        let base = project.base_branch.clone();
         self.create_worktree_from(thread, project, base);
+    }
+
+    /// Whether `project`'s new worktrees start from the remote: the
+    /// project's own choice, else this machine's, else Settings ›
+    /// Workspace & Git.
+    pub(crate) fn starts_from_origin(&self, project: ProjectId) -> bool {
+        let global = self.store.settings().new_projects.start_from_origin;
+        self.project_setup(project).start_from_origin(self.project_defaults(), global).value
     }
 
     /// Like [`Self::create_worktree`], branching from `base` (`None`: the

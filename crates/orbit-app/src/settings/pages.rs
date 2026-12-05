@@ -576,12 +576,15 @@ pub(super) fn workspace(cx: &App) -> SettingPage {
             .managed("workspace.worktree_root")
             .keywords(["location", "path", "disk"]),
             SettingItem::new(
-                "Start worktrees from origin",
+                "Start worktrees from the remote",
                 switch(|s| s.new_projects.start_from_origin, |s, v| s.new_projects.start_from_origin = v, false),
             )
-            .description("Fetches first, so a new worktree starts from what others pushed. Offline, it starts from your local branch.")
+            .description(
+                "Fetches first, so a new worktree starts from what others pushed. Offline, it starts from your local branch. \
+                 A project can choose otherwise in Settings › Projects.",
+            )
             .managed("new_projects.start_from_origin")
-            .keywords(["origin", "fetch", "remote", "base branch", "upstream"]),
+            .keywords(["origin", "fetch", "remote", "base branch", "upstream", "worktree"]),
         ]),
         SettingGroup::new().title("New projects").item(
             SettingItem::new(

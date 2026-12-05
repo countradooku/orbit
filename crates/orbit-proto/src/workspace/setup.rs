@@ -409,8 +409,10 @@ impl ProjectSetup {
         resolve(self.settings.auto_pull, defaults.auto_pull, None, false)
     }
 
-    pub fn start_from_origin(&self, defaults: &ProjectDefaults) -> Resolved<bool> {
-        resolve(self.settings.start_from_origin, defaults.start_from_origin, None, false)
+    /// `global` is Settings › Workspace & Git's "Start worktrees from
+    /// origin" ([`crate::NewProjectDefaults::start_from_origin`]).
+    pub fn start_from_origin(&self, defaults: &ProjectDefaults, global: bool) -> Resolved<bool> {
+        resolve(self.settings.start_from_origin, defaults.start_from_origin, None, global)
     }
 
     /// Where a new thread works: the project's own choice

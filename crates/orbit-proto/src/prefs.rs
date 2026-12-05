@@ -231,7 +231,9 @@ pub struct ProjectWorktrees {
     pub branch_prefix: Option<String>,
     /// Added to the branch name instructions for this project.
     pub branch_instructions: Option<String>,
-    /// New worktrees start from the remote's copy of the base branch.
+    /// Retired: read once at startup into the project's setup
+    /// ([`crate::ProjectSettings::start_from_origin`]), then cleared.
+    /// Nothing else reads it.
     pub start_from_origin: Option<bool>,
     pub cleanup: CleanupOverride,
     /// `None` follows the checked-in file, else recursive.

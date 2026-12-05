@@ -1,8 +1,8 @@
 //! Settings › Projects › Worktree overrides: one project's own branch
-//! naming, start from the remote, automatic cleanup (Inherit, Off or its own
-//! rules), submodules and sparse patterns, the repositories a new worktree
-//! checks out in a folder holding several, and the approval of its checked-in
-//! worktree commands.
+//! naming, automatic cleanup (Inherit, Off or its own rules), submodules
+//! and sparse patterns, the repositories a new worktree checks out in a
+//! folder holding several, and the approval of its checked-in worktree
+//! commands.
 //!
 //! These live on the host beside its threads (`ThreadPrefs::worktrees`), not
 //! in the project's logged configuration; they change through
@@ -423,7 +423,7 @@ pub fn approve_dialog(app: Entity<AppState>, project: ProjectId, window: &mut Wi
 pub fn group(app: &Entity<AppState>, none: bool, is_repo: bool) -> SettingGroup {
     SettingGroup::new()
         .title("Worktree overrides")
-        .description("This project’s own choices. Inherit follows Settings › Threads, Settings › Source control and Settings › Maintenance.")
+        .description("This project’s own choices. Inherit follows Settings › Threads and Settings › Maintenance.")
         .items([
             SettingItem::new(
                 "Branch names",
@@ -450,28 +450,6 @@ pub fn group(app: &Entity<AppState>, none: bool, is_repo: bool) -> SettingGroup 
                 .description("What this project’s worktree branches start with.")
                 .keywords(["branch", "prefix"])
                 .disabled(none || !is_repo),
-            SettingItem::new(
-                "Start new worktrees from the remote",
-                choice(
-                    app,
-                    vec![("inherit", "Inherit"), ("on", "Yes"), ("off", "No")],
-                    |o| match o.start_from_origin {
-                        None => "inherit",
-                        Some(true) => "on",
-                        Some(false) => "off",
-                    },
-                    |o, v| {
-                        o.start_from_origin = match v {
-                            "on" => Some(true),
-                            "off" => Some(false),
-                            _ => None,
-                        }
-                    },
-                ),
-            )
-            .description("A new worktree branches from the remote’s copy of the base branch, fetched first.")
-            .keywords(["origin", "remote", "fetch", "base"])
-            .disabled(none),
             SettingItem::new(
                 "Automatic cleanup",
                 choice(
