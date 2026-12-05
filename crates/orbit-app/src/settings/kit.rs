@@ -347,6 +347,9 @@ pub struct SettingItem {
     pub(super) drawn_reset: Option<ResetHandler>,
     /// The settings path a managed policy can lock (`orbit_proto::policy`).
     pub(super) managed: Option<&'static str>,
+    /// What tells the row apart in its section, when its title may not
+    /// (rows made per project): its state and search target hang on it.
+    pub(super) key: Option<SharedString>,
 }
 
 impl SettingItem {
@@ -364,6 +367,7 @@ impl SettingItem {
             body: ItemBody::Field(Rc::new(field)),
             drawn_reset: None,
             managed: None,
+            key: None,
         }
     }
 
@@ -381,6 +385,7 @@ impl SettingItem {
             body: ItemBody::Element(Rc::new(move |options, window, cx| render(options, window, cx).into_any_element())),
             drawn_reset: None,
             managed: None,
+            key: None,
         }
     }
 
@@ -389,6 +394,22 @@ impl SettingItem {
     pub fn titled(mut self, title: impl Into<SharedString>) -> Self {
         self.title = Some(title.into());
         self
+    }
+
+    /// Keys the row by `key` instead of its title, for rows whose titles
+    /// can repeat (two projects of one name).
+    pub fn key(mut self, key: impl Into<SharedString>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    /// The row's key in its section: its own key, else its title, else
+    /// its place.
+    pub(super) fn row_key(&self, ix: usize) -> String {
+        match &self.key {
+            Some(key) => key.to_string(),
+            None => super::search::item_key(self.title.as_ref(), ix),
+        }
     }
 
     /// Words that find the row in search besides its title and page.

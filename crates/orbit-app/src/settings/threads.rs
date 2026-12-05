@@ -89,8 +89,9 @@ fn text(
 pub(super) fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
     let defaults = ThreadPrefs::default();
     let state = app.read(cx).state();
-    let mut projects: Vec<(ProjectId, String)> = state.active_projects().map(|p| (p.id, p.name.clone())).collect();
-    projects.sort_by_key(|(_, name)| name.to_lowercase());
+    let mut projects: Vec<(ProjectId, String, String)> =
+        state.active_projects().map(|p| (p.id, p.name.clone(), crate::format::tilde(&p.path))).collect();
+    projects.sort_by_key(|(_, name, path)| (name.to_lowercase(), path.clone()));
     SettingPage::new(nav::THREADS).groups([
         SettingGroup::new().title("Settling").items([
             SettingItem::new(
@@ -226,12 +227,16 @@ pub(super) fn page(app: &Entity<AppState>, cx: &App) -> SettingPage {
 }
 
 /// Each project's own title instructions and settle script.
-fn per_project(app: &Entity<AppState>, projects: &[(ProjectId, String)]) -> SettingGroup {
+/// Rows are keyed by project, not title: two projects can share a name, and
+/// then their rows name the folder under the title.
+fn per_project(app: &Entity<AppState>, projects: &[(ProjectId, String, String)]) -> SettingGroup {
     let mut group = SettingGroup::new()
         .title("Per project")
         .description("A project’s title instructions replace these. Its settle script runs when a thread settles.");
-    for (project, name) in projects {
+    for (project, name, path) in projects {
         let project = *project;
+        let twin = projects.iter().filter(|(_, n, _)| n == name).count() > 1;
+        let folder = |item: SettingItem| if twin { item.description(path.clone()) } else { item };
         group = group.items([
             SettingItem::new(
                 format!("{name}: title instructions"),
@@ -245,6 +250,7 @@ fn per_project(app: &Entity<AppState>, projects: &[(ProjectId, String)]) -> Sett
                     },
                 ),
             )
+            .key(format!("{}:title", project.0))
             .keywords(["title", "project", "instructions"]),
             SettingItem::new(
                 format!("{name}: settle script"),
@@ -258,8 +264,10 @@ fn per_project(app: &Entity<AppState>, projects: &[(ProjectId, String)]) -> Sett
                     },
                 ),
             )
+            .key(format!("{}:settle", project.0))
             .keywords(["settle", "script", "cleanup", "project", "teardown"]),
-        ]);
+        ]
+        .map(folder));
     }
     group
 }
@@ -580,3 +588,4 @@ fn next_form(token: RowToken) -> &'static str {
     let ix = forms.iter().position(|f| Some(*f) == token.form).unwrap_or(0);
     forms.get((ix + 1) % forms.len().max(1)).map_or("", |f| f.label())
 }
+

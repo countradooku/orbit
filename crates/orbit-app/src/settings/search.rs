@@ -136,7 +136,7 @@ pub fn index<'a>(pages: impl IntoIterator<Item = &'a SettingPage>) -> Vec<Entry>
                     section: group.title.clone(),
                     keywords: item.keywords.clone(),
                     description: item.description.clone(),
-                    target: row_id(&p, &skey, &item_key(Some(title), ix)),
+                    target: row_id(&p, &skey, &item.row_key(ix)),
                     advanced: item.advanced,
                 });
             }

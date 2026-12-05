@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::kit::{FieldPlace, ItemBody, RenderOptions, Run, SettingGroup, SettingItem, SettingPage};
-use super::search::{item_key, row_id, section_id, section_key};
+use super::search::{row_id, section_id, section_key};
 use crate::assets::Lucide;
 
 /// The page frame's width.
@@ -153,7 +153,7 @@ fn section(page: &str, gx: usize, group: &SettingGroup, frame: &Frame, window: &
         // Rows that are cards themselves sit on the page, one under another.
         let mut rows = v_flex().w_full().gap_3();
         for (ix, item) in normal.iter().chain(advanced.iter()) {
-            let id = row_id(page, &skey, &item_key(item.title.as_ref(), *ix));
+            let id = row_id(page, &skey, &item.row_key(*ix));
             let options = RenderOptions::new(Axis::Vertical, item.disabled);
             if let ItemBody::Element(render) = &item.body {
                 rows = rows.child(div().id(id.clone()).w_full().child(render(&options, window, cx)).map(|el| report_bounds(el, &id, frame)));
@@ -251,7 +251,7 @@ fn row(
     cx: &mut App,
 ) -> AnyElement {
     let theme = cx.theme().clone();
-    let id = row_id(page, skey, &item_key(item.title.as_ref(), ix));
+    let id = row_id(page, skey, &item.row_key(ix));
     let horizontal = item.layout == Axis::Horizontal && !frame.stacked;
     // A row a managed policy locks: read-only, with a lock saying by whom.
     let locked_by = item
